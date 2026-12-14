@@ -2743,6 +2743,27 @@ void HostController::respondBotAction(const QString &itemId, const QString &acti
         if (!msg.isEmpty()) setMessage(msg);
     });
 }
+void HostController::respondBotDecision(const QString &decisionId, const QString &action, const QVariantList &optionIds, const QString &note) {
+    if (!m_bridgeReady || decisionId.trimmed().isEmpty() || action.trimmed().isEmpty()) return;
+    QJsonObject params{
+        {"botId", m_selectedBotId},
+        {"decisionId", decisionId.trimmed()},
+        {"action", action.trimmed()}
+    };
+    QJsonArray ids;
+    for (const auto &v : optionIds) {
+        const QString s = v.toString().trimmed();
+        if (!s.isEmpty()) ids.append(s);
+    }
+    if (!ids.isEmpty()) params.insert("optionIds", ids);
+    if (!note.trimmed().isEmpty()) params.insert("note", note.trimmed());
+    command("bot.decision.respond", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res);
+        const auto msg = res.value("message").toString();
+        if (!msg.isEmpty()) setMessage(msg);
+    });
+}
 void HostController::controlBot(const QString &action, const QString &itemId, const QString &memoryEntry, bool force, const QString &groupId, const QString &nodeId) {
     if (!m_bridgeReady || action.trimmed().isEmpty()) return;
     QJsonObject params{{"botId", m_selectedBotId}, {"action", action.trimmed()}};

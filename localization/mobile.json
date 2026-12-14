@@ -2569,5 +2569,14 @@
   "已全部下载": "All downloaded",
   "未下载此关联文件": "Linked file not downloaded",
   "分享与导出": "Share & Export",
-  "导出 / 分享": "Export / Share"
+  "导出 / 分享": "Export / Share",
+  "待选": "To decide",
+  "展开决策卡": "Expand decision card",
+  "收起决策卡": "Collapse decision card",
+  "暂不处理": "Dismiss",
+  "输入补充说明": "Add a note",
+  "返回选项": "Back to options",
+  "补充说明": "Add note",
+  "确认选择": "Confirm",
+  "推荐": "Recommended"
 }

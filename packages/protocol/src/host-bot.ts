@@ -112,6 +112,38 @@ export const BotPendingActionSchema = z.strictObject({
 });
 export type BotPendingAction = z.infer<typeof BotPendingActionSchema>;
 
+export const BotAsyncDecisionSelectionModeSchema = z.enum(["single", "multi"]);
+export type BotAsyncDecisionSelectionMode = z.infer<typeof BotAsyncDecisionSelectionModeSchema>;
+
+export const BotAsyncDecisionOptionSchema = z.strictObject({
+  id: NonEmptyIdSchema,
+  label: z.string().min(1).max(160),
+  description: z.string().max(256).optional(),
+  recommended: z.boolean().optional(),
+  tone: z.enum(["primary", "default", "danger"]).optional(),
+});
+export type BotAsyncDecisionOption = z.infer<typeof BotAsyncDecisionOptionSchema>;
+
+/**
+ * BOT-DECISION-01: Non-blocking proactive decision card emitted by a Bot while working or
+ * after a milestone so the user can choose asynchronously without stalling Bot execution.
+ */
+export const BotAsyncDecisionSchema = z.strictObject({
+  decisionId: NonEmptyIdSchema,
+  title: z.string().min(1).max(200),
+  prompt: z.string().max(1024),
+  options: z.array(BotAsyncDecisionOptionSchema).min(1).max(6),
+  selectionMode: BotAsyncDecisionSelectionModeSchema.optional(),
+  allowCustomInput: z.boolean().optional(),
+  defaultHint: z.string().max(200).nullable().optional(),
+  relatedItemId: z.string().min(1).max(128).nullable().optional(),
+  replaceKey: z.string().min(1).max(128).nullable().optional(),
+  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  expiresAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
+});
+export type BotAsyncDecision = z.infer<typeof BotAsyncDecisionSchema>;
+
 export const BotDeskWorkspaceSchema = z.strictObject({
   repoPath: z.string().min(1).max(4096),
   name: z.string().min(1).max(128),
@@ -335,6 +367,7 @@ export const BotSummarySchema = z.strictObject({
   allowApprovalDelegation: z.boolean().optional(),
   runningCount: z.number().int().nonnegative().max(1024),
   needsYouCount: z.number().int().nonnegative().max(1024),
+  asyncDecisionCount: z.number().int().nonnegative().max(64).optional(),
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   isDefault: z.boolean().optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
@@ -406,6 +439,7 @@ export const HostBotSnapshotSchema = z.strictObject({
   deskDigest: BotDeskDigestSchema.nullable().optional(),
   settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),
   collabGroups: z.array(BotCollabGroupSchema).max(16).optional(),
+  asyncDecisions: z.array(BotAsyncDecisionSchema).max(16).optional(),
   bots: z.array(BotSummarySchema).max(32).optional(),
   templates: z.array(BotTemplateSchema).max(16).optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
@@ -521,6 +555,24 @@ export const HostBotRespondSchema = z.strictObject({
   note: z.string().max(1024).optional(),
 });
 export type HostBotRespond = z.infer<typeof HostBotRespondSchema>;
+
+export const HostBotDecisionRespondActionSchema = z.enum(["select", "custom", "dismiss"]);
+export type HostBotDecisionRespondAction = z.infer<typeof HostBotDecisionRespondActionSchema>;
+
+export const HostBotDecisionRespondSchema = z.strictObject({
+  type: z.literal("host.bot.decision.respond"),
+  requestId: RequestIdSchema,
+  botId: BotIdSchema.optional(),
+  decisionId: NonEmptyIdSchema,
+  action: HostBotDecisionRespondActionSchema,
+  optionIds: z.array(NonEmptyIdSchema).min(1).max(6).optional(),
+  note: z.string().max(2048).optional(),
+}).refine((msg) => {
+  if (msg.action === "select") return Array.isArray(msg.optionIds) && msg.optionIds.length > 0;
+  if (msg.action === "custom") return typeof msg.note === "string" && msg.note.trim().length > 0 && msg.optionIds === undefined;
+  return msg.optionIds === undefined;
+}, "invalid async decision response");
+export type HostBotDecisionRespond = z.infer<typeof HostBotDecisionRespondSchema>;
 
 export const BotWorkbenchCloseTargetSchema = z.strictObject({
   itemId: NonEmptyIdSchema,

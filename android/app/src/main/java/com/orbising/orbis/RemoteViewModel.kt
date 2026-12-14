@@ -380,6 +380,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun dismissHostBotItem(itemId: String? = null, clearCompleted: Boolean? = null) = active()?.dismissHostBotItem(itemId, clearCompleted)
     fun watchHostBotSession(runtimeId: String, watch: Boolean) = active()?.watchHostBotSession(runtimeId, watch)
     fun respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = null, note: String? = null) = active()?.respondHostBotAction(itemId, actionRequestId, decision, optionId, note)
+    fun respondHostBotDecision(decisionId: String, action: String, optionIds: List<String>? = null, note: String? = null) = active()?.respondHostBotDecision(decisionId, action, optionIds, note)
     internal fun closeWorkbenchCards(request: WorkbenchCloseRequest): Boolean =
         activeHostId.value == request.hostId && connectionFor(request.hostId)?.closeWorkbenchCards(request) == true
     fun controlHostBot(

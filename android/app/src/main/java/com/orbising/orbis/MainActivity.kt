@@ -3501,6 +3501,16 @@ internal fun ChatScreen(
 
                     if (isBotMainChat) {
                         val palette = LocalOrbisPalette.current
+                        OrbisBotChatDecisionDock(
+                            state = state,
+                            onRespondItem = { item, decision, optionId ->
+                                val reqId = item.pendingAction?.requestId ?: "act-${item.id}"
+                                model.respondHostBotAction(item.id, reqId, decision, optionId)
+                            },
+                            onRespondDecision = { decisionId, action, optionIds, note ->
+                                model.respondHostBotDecision(decisionId, action, optionIds, note)
+                            },
+                        )
                         Box(
                             Modifier
                                 .fillMaxWidth()

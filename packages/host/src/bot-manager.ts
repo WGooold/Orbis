@@ -58,6 +58,22 @@ import { WorkerProgress, WORKER_WAIT_HINT } from "./bot-worker-progress.js";
 import type { CodexMcpAlways } from "./codex-interactions.js";
 import { approvalKey, BotBackgroundQueue, requiresOriginalRequest, eventKey, recordActivity, type BotNotice } from "./bot-background-events.js";
 import {
+  expireOpenAsyncDecisions,
+  formatDecisionChoiceSummary,
+  formatDecisionDeliveryPayload,
+  formatDecisionsForSystemPrompt,
+  getUndeliveredAnsweredDecisions,
+  nextAsyncDecisionExpiry,
+  normalizePersistedAsyncDecisions,
+  proposeAsyncDecision,
+  respondAsyncDecision,
+  toWireAsyncDecisions,
+  withdrawAsyncDecision,
+  type PersistedBotAsyncDecision,
+  type ProposeAsyncDecisionInput,
+  type RespondAsyncDecisionInput,
+} from "./bot-async-decisions.js";
+import {
   changedSessions, exchangeKey, proposalId, restoreSuggestions, selectSuggestion, suggestionContext,
   suggestionKey, suggestionPrompt, suggestionText, type Candidate, type SessionExchange, type SessionVersion,
   type Suggestion, type SuggestionState,
@@ -209,6 +225,8 @@ type PersistedBotLedger = {
   engineThinking?: string | null;
   enginePermissionMode?: string | null;
   settledRecords?: BotSettledRecord[];
+  /** BOT-DECISION-01: Non-blocking proactive async decision cards owned by this Bot. */
+  asyncDecisions?: PersistedBotAsyncDecision[];
   /** Workbench presentation state only (ADR-0114). Hiding never deletes sessions, code, branches, or history. */
   workbenchHidden?: PersistedWorkbenchHidden;
 };
@@ -523,6 +541,8 @@ export class BotManager {
   #promptMutex: Promise<void> = Promise.resolve();
   readonly #autoReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #waitTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  #decisionExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+  readonly #inTurnConsumedDecisionIds = new Set<string>();
   readonly #runningWaitChecks = new Set<string>();
   readonly #repoRootCache = new Map<string, string | null>();
   readonly #listeners = new Set<(snapshot: HostBotSnapshot) => void>();
@@ -600,7 +620,7 @@ export class BotManager {
       sessionsRoot: this.#sessionsRoot,
       modelResolver: this.#modelResolver,
       preferredModelId: () => this.#ledgerCache?.modelId ?? null,
-      buildSystemPrompt: () => this.#buildForemanSystemPrompt(),
+      buildSystemPrompt: (context) => this.#buildForemanSystemPrompt(context),
       tools: [...codingTools, ...this.#foremanTools],
     });
 
@@ -628,6 +648,7 @@ export class BotManager {
   get skillsDir(): string { return join(this.#homeDir, "skills"); }
   get modelResolver(): BotModelResolver { return this.#modelResolver; }
   get coreEngine(): BotCoreEngine { return this.#coreEngine; }
+  get foremanTools(): readonly AgentTool[] { return this.#foremanTools; }
   get engineKind(): BotEngineKind { return this.#activeEngineKind; }
   get engineAdapter(): BotEngineAdapter { return this.#activeAdapter; }
   get engineSessionGeneration(): number { return this.#engineSessionGeneration; }
@@ -1391,6 +1412,7 @@ export class BotManager {
         if (this.#activeTurnKind === "background") {
           this.#activeTurnKind = null;
         }
+        this.#inTurnConsumedDecisionIds.clear();
         await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
       }
     });
@@ -1461,14 +1483,18 @@ export class BotManager {
         if (this.#activeTurnKind === "owner") {
           this.#activeTurnKind = null;
         }
+        this.#inTurnConsumedDecisionIds.clear();
         await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
       }
     });
   }
 
-  async drainPendingNotices(): Promise<void> {
+  async drainPendingNotices(options?: { cancelled?: boolean }): Promise<void> {
     const ledger = await this.#loadLedger();
     await this.#reconcileBotDiskAfterTurn(ledger);
+    if (!options?.cancelled) {
+      await this.#deliverPendingAsyncDecisions().catch(() => undefined);
+    }
   }
 
   async #closeDispatchedRuntime(
@@ -1660,6 +1686,11 @@ export class BotManager {
     this.#autoReleaseTimers.clear();
     for (const timer of this.#waitTimers.values()) clearTimeout(timer);
     this.#waitTimers.clear();
+    if (this.#decisionExpiryTimer !== null) {
+      clearTimeout(this.#decisionExpiryTimer);
+      this.#decisionExpiryTimer = null;
+    }
+    this.#inTurnConsumedDecisionIds.clear();
     if (this.#ensuringAdapter) {
       await this.#ensuringAdapter.catch(() => undefined);
     }
@@ -1929,6 +1960,8 @@ export class BotManager {
       if (rawRuntimeId !== canonicalId || rawSessionId !== canonicalId) needsMigrationSave = true;
       const workerPermissions = BotCodexPermissionsSchema.safeParse(raw.codexWorkerPermissions);
       const parsedEngineKind = BotEngineKindSchema.safeParse(raw.engineKind);
+      const restoredDecisions = normalizePersistedAsyncDecisions(raw.asyncDecisions, Date.now());
+      if (restoredDecisions.changed) needsMigrationSave = true;
       this.#ledgerCache = {
         version: 2,
         ...(raw.codexWorkerPermissions === undefined ? {} : {
@@ -1965,6 +1998,7 @@ export class BotManager {
         engineThinking: typeof raw.engineThinking === "string" && raw.engineThinking.trim() ? raw.engineThinking.trim().slice(0, 64) : null,
         enginePermissionMode: typeof raw.enginePermissionMode === "string" && raw.enginePermissionMode.trim() ? raw.enginePermissionMode.trim().slice(0, 64) : null,
         settledRecords: Array.isArray(raw.settledRecords) ? (raw.settledRecords as BotSettledRecord[]).slice(-64) : [],
+        asyncDecisions: restoredDecisions.decisions,
         workbenchHidden: parseWorkbenchHidden(raw.workbenchHidden),
       };
       if (needsMigrationSave) {
@@ -1996,6 +2030,7 @@ export class BotManager {
         engineThinking: null,
         enginePermissionMode: null,
         settledRecords: [],
+        asyncDecisions: [],
         workbenchHidden: { items: {} },
       };
     }
@@ -2384,7 +2419,7 @@ export class BotManager {
     await this.#persist(this.#internalStatePath, state);
   }
 
-  async #buildForemanSystemPrompt(): Promise<string> {
+  async #buildForemanSystemPrompt(context?: { inTurnContinuation?: boolean }): Promise<string> {
     const cb = this.#callbacks;
     const [ledger, internal, files, topics, installedSkills, peers, liveSessions] = await Promise.all([
       this.#loadLedger(),
@@ -2395,6 +2430,36 @@ export class BotManager {
       this.#peerCallbacks ? this.#peerCallbacks.listBots().catch(() => []) : Promise.resolve([]),
       cb ? cb.listSessions().catch(() => [] as readonly BotSessionSummary[]) : Promise.resolve([] as readonly BotSessionSummary[]),
     ]);
+    const now = Date.now();
+    const decisions = ledger.asyncDecisions ?? [];
+    let decisionsDirty = expireOpenAsyncDecisions(decisions, now);
+    const inTurnAnswers: PersistedBotAsyncDecision[] = [];
+    if (context?.inTurnContinuation && this.#activeEngineKind === "orbis" && this.#coreEngine.isRunning()) {
+      const undelivered = getUndeliveredAnsweredDecisions(decisions);
+      for (const d of undelivered) {
+        d.deliveredAt = now;
+        this.#inTurnConsumedDecisionIds.add(d.decisionId);
+        decisionsDirty = true;
+      }
+      for (const d of decisions) {
+        if (this.#inTurnConsumedDecisionIds.has(d.decisionId) && d.status === "answered" && d.response) {
+          inTurnAnswers.push(d);
+        }
+      }
+    }
+    if (decisionsDirty) {
+      ledger.asyncDecisions = decisions;
+      await this.#saveLedger(ledger).catch(() => undefined);
+    }
+    const asyncDecisionLines = formatDecisionsForSystemPrompt(decisions, now, { includeUndeliveredAnswers: false });
+    if (inTurnAnswers.length > 0) {
+      asyncDecisionLines.push("- 刚收到的用户异步决策（请直接在当前后续步骤中采纳，无需再重复发问）：");
+      for (const d of inTurnAnswers) {
+        const summary = formatDecisionChoiceSummary(d);
+        const ids = d.response?.optionIds?.length ? ` (${d.response.optionIds.join(",")})` : "";
+        asyncDecisionLines.push(`  - ${d.decisionId}「${d.title}」→ ${summary}${ids}`);
+      }
+    }
     const dispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
     const proposal = this.#ownerTurn.getStore()?.proposal;
     const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
@@ -2463,6 +2528,7 @@ export class BotManager {
       unwatchedExternalSessions,
       waits: internal.waits.map((w) => ({ id: w.id, label: w.name || w.prompt })),
       waitsCount: internal.waits.length,
+      asyncDecisionLines,
       peerBots: peers,
     }) + (proposal ? suggestionContext(proposal) : "");
   }
@@ -2756,6 +2822,10 @@ export class BotManager {
         });
         return { ok: res.status === "applied", status: res.status, message: res.message };
       },
+
+      proposeDecision: async (args) => this.#proposeAsyncDecision(args),
+      withdrawDecision: async (args) => this.#withdrawAsyncDecision(args),
+      listDecisions: async (args) => this.#listAsyncDecisions(args),
 
       waitCondition: async (args) => this.#registerWaitFromTool(args),
       cancelWait: async ({ waitId }) => {
@@ -3801,6 +3871,247 @@ export class BotManager {
         this.#scheduleWait(w.id, delay);
       }
     }
+    this.#rescheduleDecisionExpiry(ledger, now);
+  }
+
+  #rescheduleDecisionExpiry(ledger: PersistedBotLedger, now = Date.now()): void {
+    if (this.#decisionExpiryTimer !== null) {
+      clearTimeout(this.#decisionExpiryTimer);
+      this.#decisionExpiryTimer = null;
+    }
+    if (this.#disposed) return;
+    const nextAt = nextAsyncDecisionExpiry(ledger.asyncDecisions ?? [], now);
+    if (nextAt === null) return;
+    const delayMs = Math.min(2_147_483_647, Math.max(50, nextAt - now));
+    const timer = setTimeout(() => {
+      this.#decisionExpiryTimer = null;
+      void this.#expireDueAsyncDecisions().catch(() => undefined);
+    }, delayMs);
+    timer.unref?.();
+    this.#decisionExpiryTimer = timer;
+  }
+
+  async #expireDueAsyncDecisions(): Promise<void> {
+    if (this.#disposed) return;
+    let changed = false;
+    await this.#queueLedgerWrite(async () => {
+      const ledger = await this.#loadLedger();
+      const now = Date.now();
+      const list = (ledger.asyncDecisions ?? []).map((d) => ({ ...d, options: d.options.map((o) => ({ ...o })) }));
+      if (expireOpenAsyncDecisions(list, now)) {
+        await this.#commitLedger(ledger, { asyncDecisions: list });
+        changed = true;
+      }
+      this.#rescheduleDecisionExpiry(ledger, now);
+    });
+    if (changed && !this.#disposed) {
+      this.#notify(await this.read());
+    }
+  }
+
+  async #proposeAsyncDecision(args: ProposeAsyncDecisionInput): Promise<unknown> {
+    const outcome = await this.#queueLedgerWrite<
+      | { ok: true; decision: PersistedBotAsyncDecision; updated: boolean; openCount: number }
+      | { ok: false; error: string; openDecisionIds?: string[] }
+    >(async () => {
+      const ledger = await this.#loadLedger();
+      const now = Date.now();
+      const res = proposeAsyncDecision(ledger.asyncDecisions ?? [], args, now);
+      if (!res.ok) return res;
+      await this.#commitLedger(ledger, { asyncDecisions: res.decisions });
+      this.#rescheduleDecisionExpiry(ledger, now);
+      return {
+        ok: true,
+        decision: res.decision,
+        updated: res.updated,
+        openCount: res.decisions.filter((d) => d.status === "open").length,
+      };
+    });
+    if (!outcome.ok) return outcome;
+    const snapshot = await this.read();
+    this.#notify(snapshot);
+    return {
+      ok: true,
+      decisionId: outcome.decision.decisionId,
+      status: outcome.decision.status,
+      updated: outcome.updated,
+      openCount: outcome.openCount,
+    };
+  }
+
+  async #withdrawAsyncDecision(args: { decisionId?: string; replaceKey?: string; reason?: string }): Promise<unknown> {
+    const withdrawn = await this.#queueLedgerWrite<PersistedBotAsyncDecision | null>(async () => {
+      const ledger = await this.#loadLedger();
+      const now = Date.now();
+      const res = withdrawAsyncDecision(ledger.asyncDecisions ?? [], args, now);
+      if (!res.withdrawn) return null;
+      await this.#commitLedger(ledger, { asyncDecisions: res.decisions });
+      this.#rescheduleDecisionExpiry(ledger, now);
+      return res.withdrawn;
+    });
+    if (!withdrawn) {
+      return { ok: false, error: "未找到对应的未处理异步决策卡" };
+    }
+    const snapshot = await this.read();
+    this.#notify(snapshot);
+    return { ok: true, decisionId: withdrawn.decisionId, status: withdrawn.status };
+  }
+
+  async #listAsyncDecisions(args: { includeSettled?: boolean; acknowledge?: boolean }): Promise<unknown> {
+    const includeSettled = args.includeSettled !== false;
+    const acknowledge = args.acknowledge === true;
+    return this.#queueLedgerWrite(async () => {
+      const ledger = await this.#loadLedger();
+      const now = Date.now();
+      const list = (ledger.asyncDecisions ?? []).map((d) => ({ ...d, options: d.options.map((o) => ({ ...o })) }));
+      let dirty = expireOpenAsyncDecisions(list, now);
+      const undelivered = getUndeliveredAnsweredDecisions(list);
+      if (acknowledge && undelivered.length > 0) {
+        for (const d of undelivered) {
+          d.deliveredAt = now;
+          this.#inTurnConsumedDecisionIds.add(d.decisionId);
+        }
+        dirty = true;
+      }
+      if (dirty) {
+        await this.#commitLedger(ledger, { asyncDecisions: list });
+      }
+      const open = toWireAsyncDecisions(list, now);
+      const recent = includeSettled
+        ? list
+            .filter((d) => d.status !== "open")
+            .slice(-12)
+            .map((d) => ({
+              decisionId: d.decisionId,
+              title: d.title,
+              status: d.status,
+              updatedAt: d.updatedAt,
+              ...(d.response ? { response: d.response } : {}),
+              consumed: d.deliveredAt !== null && d.deliveredAt !== undefined,
+              ...(d.withdrawnReason ? { withdrawnReason: d.withdrawnReason } : {}),
+            }))
+        : [];
+      return {
+        open,
+        pendingAnswers: undelivered.map((d) => ({
+          decisionId: d.decisionId,
+          title: d.title,
+          summary: formatDecisionChoiceSummary(d),
+          response: d.response,
+          acknowledged: acknowledge,
+        })),
+        ...(includeSettled ? { recent } : {}),
+      };
+    });
+  }
+
+  async #deliverPendingAsyncDecisions(): Promise<boolean> {
+    const cb = this.#callbacks;
+    if (this.#disposed || !cb?.submitForemanPrompt) return false;
+    const delivery = await this.#queueLedgerWrite<{ displayText: string; promptText: string; ids: string[] } | null>(async () => {
+      const ledger = await this.#loadLedger();
+      if (!ledger.enabled) return null;
+      const busy = this.#foremanStatus(ledger) === "running" || this.#activeTurnKind !== null;
+      if (busy) return null;
+      const list = (ledger.asyncDecisions ?? []).map((d) => ({ ...d, options: d.options.map((o) => ({ ...o })) }));
+      const pending = getUndeliveredAnsweredDecisions(list);
+      if (pending.length === 0) return null;
+      const now = Date.now();
+      for (const d of pending) d.deliveredAt = now;
+      await this.#commitLedger(ledger, { asyncDecisions: list });
+      const formatted = formatDecisionDeliveryPayload(pending);
+      return { ...formatted, ids: pending.map((d) => d.decisionId) };
+    });
+    if (!delivery) return false;
+    const submitted = await Promise.resolve(
+      cb.submitForemanPrompt(this.#botId, delivery.promptText, {
+        displayText: delivery.displayText,
+        directOwner: true,
+      }),
+    ).catch(() => false);
+    if (!submitted) {
+      const rollbackIds = new Set(delivery.ids);
+      await this.#queueLedgerWrite(async () => {
+        const ledger = await this.#loadLedger();
+        const list = (ledger.asyncDecisions ?? []).map((d) => ({ ...d, options: d.options.map((o) => ({ ...o })) }));
+        let changed = false;
+        for (const d of list) {
+          if (rollbackIds.has(d.decisionId)) {
+            d.deliveredAt = null;
+            changed = true;
+          }
+        }
+        if (changed) {
+          await this.#commitLedger(ledger, { asyncDecisions: list });
+        }
+      });
+      return false;
+    }
+    return true;
+  }
+
+  async respondAsyncDecision(input: RespondAsyncDecisionInput): Promise<{
+    status: HostBotResultStatus;
+    message?: string;
+    snapshot: HostBotSnapshot;
+  }> {
+    const mutation = await this.#queueLedgerWrite<{
+      status: HostBotResultStatus;
+      message?: string;
+      shouldDeliver: boolean;
+      notifyChanged: boolean;
+      foremanBusy: boolean;
+    }>(async () => {
+      const ledger = await this.#loadLedger();
+      const now = Date.now();
+      const res = respondAsyncDecision(ledger.asyncDecisions ?? [], input, now);
+      if (res.status === "error") {
+        return {
+          status: "error",
+          message: res.message,
+          shouldDeliver: false,
+          notifyChanged: false,
+          foremanBusy: false,
+        };
+      }
+      if (res.status === "already_resolved") {
+        await this.#commitLedger(ledger, { asyncDecisions: res.decisions });
+        this.#rescheduleDecisionExpiry(ledger, now);
+        return {
+          status: "already_resolved",
+          message: res.message,
+          shouldDeliver: false,
+          notifyChanged: true,
+          foremanBusy: false,
+        };
+      }
+      await this.#commitLedger(ledger, { asyncDecisions: res.decisions });
+      this.#rescheduleDecisionExpiry(ledger, now);
+      return {
+        status: "applied",
+        shouldDeliver: res.shouldDeliver,
+        notifyChanged: true,
+        foremanBusy: this.#foremanStatus(ledger) === "running" || this.#activeTurnKind !== null,
+      };
+    });
+
+    const snapshot = await this.read();
+    if (mutation.notifyChanged) this.#notify(snapshot);
+
+    let resultMessage = mutation.message;
+    if (mutation.status === "applied" && mutation.shouldDeliver) {
+      if (mutation.foremanBusy) {
+        resultMessage = "已收到选择，将在当前步骤后生效";
+      } else {
+        await this.#deliverPendingAsyncDecisions();
+      }
+    }
+
+    return {
+      status: mutation.status,
+      ...(resultMessage ? { message: resultMessage } : {}),
+      snapshot: await this.read(),
+    };
   }
 
   #cancelAutoRelease(itemId: string): void {
@@ -4374,6 +4685,7 @@ export class BotManager {
       deskDigest: { generatedAt: now, gitReady: true, externalSessions, recentWorkspaces },
       settledRecords: visibleSettledRecords.slice(-64),
       collabGroups: [],
+      asyncDecisions: ledger.enabled ? toWireAsyncDecisions(ledger.asyncDecisions ?? [], now) : [],
       projectDirs: [...boundDirs],
       knownDirectories,
     };
@@ -4734,9 +5046,11 @@ export class BotManager {
       }
       const id = ledger.enabled ? this.runtimeId : null;
       await this.#commitLedger(ledger, {
-        engineSessionId: null, runtimeId: id, sessionId: id, notices: [],
+        engineSessionId: null, runtimeId: id, sessionId: id, notices: [], asyncDecisions: [],
         ...(ledger.suggestions ? { suggestions: { seen: ledger.suggestions.seen } } : {}),
       });
+      this.#inTurnConsumedDecisionIds.clear();
+      this.#rescheduleDecisionExpiry(ledger);
       this.#engineSessionGeneration++;
       this.#conversation++;
       this.#deliveredBaseline = null;

@@ -11,6 +11,7 @@ import {
   type BotThinkingLevel,
   type HostBotActivatedTarget,
   type HostBotControl,
+  type HostBotDecisionRespondAction,
   type HostBotRespondDecision,
   type HostBotResultStatus,
   type HostBotSnapshot,
@@ -220,6 +221,7 @@ export class BotFleetManager {
       allowApprovalDelegation: snap.allowApprovalDelegation,
       runningCount: snap.runningCount,
       needsYouCount: snap.needsYouCount,
+      asyncDecisionCount: snap.asyncDecisions?.length ?? 0,
       updatedAt: Date.now(),
       isDefault: snap.isDefault ?? (snap.botId === ORBIS_DEFAULT_BOT_ID),
       projectDirs: snap.projectDirs ?? [],
@@ -544,6 +546,24 @@ export class BotFleetManager {
       actionRequestId: input.actionRequestId,
       decision: input.decision,
       ...(input.optionId !== undefined ? { optionId: input.optionId } : {}),
+      ...(input.note !== undefined ? { note: input.note } : {}),
+    });
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  async respondAsyncDecision(input: {
+    botId?: string;
+    decisionId: string;
+    action: HostBotDecisionRespondAction;
+    optionIds?: string[];
+    note?: string;
+  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const manager = await this.getManager(input.botId);
+    const res = await manager.respondAsyncDecision({
+      decisionId: input.decisionId,
+      action: input.action,
+      ...(input.optionIds !== undefined ? { optionIds: input.optionIds } : {}),
       ...(input.note !== undefined ? { note: input.note } : {}),
     });
     const enriched = await this.enrichSnapshot(res.snapshot);

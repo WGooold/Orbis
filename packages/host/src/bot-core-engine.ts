@@ -43,7 +43,7 @@ export interface BotCoreEngineOptions {
   cwd: string;
   modelResolver: BotModelResolver;
   tools: AgentTool[];
-  buildSystemPrompt: () => string | Promise<string>;
+  buildSystemPrompt: (context?: { inTurnContinuation?: boolean }) => string | Promise<string>;
   thinkingLevel?: BotThinkingLevel;
   preferredModelId?: () => string | null | undefined;
   onEvent?: (event: BotCoreStreamEvent) => void;
@@ -287,9 +287,11 @@ export class BotCoreEngine {
         // Pi 1.x derives its read-only system prompt from the transcript. Refresh only the
         // request copy, including after a tool changes skills, retaining Pi's tool declarations.
         transformContext: async (messages, signal) => {
-          const content = await this.options.buildSystemPrompt();
-          const system = { ...getCurrentSystemMessage(messages), role: "system" as const, content, timestamp: 0 };
           const log = messages.filter(m => m.role !== "system");
+          const inTurnContinuation =
+            this.runAbort !== null && log.length > 0 && log.at(-1)?.role === "toolResult";
+          const content = await this.options.buildSystemPrompt({ inTurnContinuation });
+          const system = { ...getCurrentSystemMessage(messages), role: "system" as const, content, timestamp: 0 };
           // Called for every request, including tool continuations. Agent keeps its own
           // unmodified snapshot until the prompt's new messages are safely appended.
           const next = await compactBotContext(agent, log, this.compaction, signal, { system });
