@@ -1,11 +1,79 @@
+import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { uptime } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import {
   TOOL_PAGE_BODY_MAX_BYTES, ToolContentLocatorSchema, ToolContentReadRequestSchema, createToolContentPage,
   agentKeyId, toolContentLocatorId, toolIdentityId, type AgentKey, type ToolContentGap, type ToolContentLocator, type ToolContentPage,
   type ToolContentReadIdentity, type ToolContentReadRequest,
 } from "@orbis/protocol";
+
+const execFileAsync = promisify(execFile);
+const activeLockOwners = new Map<string, string>();
+const REBOOT_CLOCK_SLACK_MS = 60_000;
+const CORRUPT_LOCK_RETRY_DELAY_MS = 50;
+
+type LockMetadata = {
+  pid?: unknown;
+  id?: unknown;
+  createdAt?: unknown;
+  bootAt?: unknown;
+  processName?: unknown;
+};
+
+export type ProcessToolContentStoreOptions = {
+  now?: () => number;
+  uptimeSeconds?: () => number;
+  lookupProcessName?: (pid: number) => Promise<string | undefined>;
+};
+
+async function defaultLookupProcessName(pid: number): Promise<string | undefined> {
+  try {
+    if (process.platform === "win32") {
+      const { stdout } = await execFileAsync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
+        timeout: 2_000, windowsHide: true,
+      });
+      const match = /^"([^"]+)"\s*,\s*"(\d+)"/m.exec(stdout);
+      if (match && Number(match[2]) === pid) return basename(match[1]!).toLowerCase();
+      return undefined;
+    }
+    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "comm="], { timeout: 2_000 });
+    const trimmed = stdout.trim();
+    return trimmed ? basename(trimmed).toLowerCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function matchesExpectedProducerProcess(actualName: string, recordedName?: string): boolean {
+  const actual = basename(actualName.trim()).toLowerCase();
+  if (!actual) return true;
+  if (recordedName?.trim()) {
+    const expected = basename(recordedName.trim()).toLowerCase();
+    if (actual === expected) return true;
+    return actual.replace(/\.exe$/u, "") === expected.replace(/\.exe$/u, "");
+  }
+  const stem = actual.replace(/\.exe$/u, "");
+  return stem === "node" || stem === "bun" || stem.includes("orbis");
+}
+
+function parseLockMetadata(raw: string): { pid: number; createdAt?: number; bootAt?: number; processName?: string } | undefined {
+  try {
+    const parsed = JSON.parse(raw) as LockMetadata | null;
+    if (!parsed || typeof parsed !== "object") return undefined;
+    if (typeof parsed.pid !== "number" || !Number.isSafeInteger(parsed.pid) || parsed.pid <= 0) return undefined;
+    return {
+      pid: parsed.pid,
+      ...(typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt) ? { createdAt: parsed.createdAt } : {}),
+      ...(typeof parsed.bootAt === "number" && Number.isFinite(parsed.bootAt) ? { bootAt: parsed.bootAt } : {}),
+      ...(typeof parsed.processName === "string" && parsed.processName.trim() ? { processName: parsed.processName } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
 
 export const TOOL_CONTENT_DEFAULTS = {
   perPartBytes: 16 * 1024 * 1024, perToolBytes: 16 * 1024 * 1024, producerBytes: 64 * 1024 * 1024, maxParts: 256,
@@ -36,17 +104,68 @@ export interface ToolContentReader {
   cancel(owner: string, readId: string): Promise<void>;
 }
 
-/** Reclaim only this producer's lock after the OS proves its former process no longer exists. */
-export async function createProcessToolContentStore(directory: string, producerId: string): Promise<ToolContentStore> {
+/** Reclaim this producer's lock when the former owner is proven dead, predates OS boot, was reused by an unrelated process, or left corrupt metadata. */
+export async function createProcessToolContentStore(
+  directory: string,
+  producerId: string,
+  options: ProcessToolContentStoreOptions = {},
+): Promise<ToolContentStore> {
   const hash = createHash("sha256").update(producerId).digest("hex");
+  const lockPath = join(directory, `tool-content-${hash}.lock`);
+  const lockKey = resolve(lockPath);
   let reclaimStale = false;
-  try {
-    const lock = JSON.parse(await readFile(join(directory, `tool-content-${hash}.lock`), "utf8")) as { pid?: unknown };
-    if (typeof lock.pid === "number" && Number.isSafeInteger(lock.pid) && lock.pid > 0) {
-      try { process.kill(lock.pid, 0); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") reclaimStale = true; }
+  if (!activeLockOwners.has(lockKey)) {
+    let raw: string | undefined;
+    let fileMtimeMs: number | undefined;
+    try {
+      [raw, fileMtimeMs] = await Promise.all([
+        readFile(lockPath, "utf8"),
+        stat(lockPath).then(info => info.mtimeMs, () => undefined),
+      ]);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-  } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (raw !== undefined) {
+      let lock = parseLockMetadata(raw);
+      if (lock === undefined) {
+        // Brief re-read avoids reclaiming a sibling process's brand-new lock mid-write.
+        await new Promise(resolveDelay => setTimeout(resolveDelay, CORRUPT_LOCK_RETRY_DELAY_MS));
+        try {
+          const retryRaw = await readFile(lockPath, "utf8");
+          lock = parseLockMetadata(retryRaw);
+          if (lock === undefined) reclaimStale = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+      if (lock !== undefined) {
+        const now = (options.now ?? Date.now)();
+        const currentBootAt = now - (options.uptimeSeconds ?? uptime)() * 1000;
+        const predatesBoot = lock.bootAt !== undefined
+          ? currentBootAt - lock.bootAt > REBOOT_CLOCK_SLACK_MS
+          : lock.createdAt !== undefined
+            ? lock.createdAt < currentBootAt - REBOOT_CLOCK_SLACK_MS
+            : fileMtimeMs !== undefined && fileMtimeMs < currentBootAt - REBOOT_CLOCK_SLACK_MS;
+        if (lock.pid === process.pid || predatesBoot) {
+          reclaimStale = true;
+        } else {
+          try {
+            process.kill(lock.pid, 0);
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            // ESRCH means dead; EPERM means another user/SYSTEM process reused the PID.
+            if (code === "ESRCH" || code === "EPERM") reclaimStale = true;
+          }
+          if (!reclaimStale) {
+            const actualProcessName = await (options.lookupProcessName ?? defaultLookupProcessName)(lock.pid);
+            if (actualProcessName !== undefined && !matchesExpectedProducerProcess(actualProcessName, lock.processName)) {
+              reclaimStale = true;
+            }
+          }
+        }
+      }
+    }
+  }
   return ToolContentStore.create({ directory, producerId, reclaimStale });
 }
 
@@ -64,6 +183,8 @@ export class ToolContentStore implements ToolContentReader {
   readonly #clock: () => number;
   readonly #root: string;
   readonly #lockPath: string;
+  readonly #lockKey: string;
+  readonly #lockId: string;
   readonly #maintenance: ReturnType<typeof setInterval>;
   #maintenanceFailures = 0;
   #bytes = 0;
@@ -77,8 +198,9 @@ export class ToolContentStore implements ToolContentReader {
   #tail: Promise<unknown> = Promise.resolve();
   #closed = false;
 
-  private constructor(root: string, lockPath: string, limits: Limits, clock: () => number) {
-    this.#root = root; this.#lockPath = lockPath; this.#limits = limits; this.#clock = clock;
+  private constructor(root: string, lockPath: string, lockKey: string, lockId: string, limits: Limits, clock: () => number) {
+    this.#root = root; this.#lockPath = lockPath; this.#lockKey = lockKey; this.#lockId = lockId;
+    this.#limits = limits; this.#clock = clock;
     this.#maintenance = setInterval(() => {
       void this.sweep().catch(error => {
         if (!(error instanceof ToolContentReadError && error.reason === "busy")) this.#maintenanceFailures++;
@@ -102,13 +224,28 @@ export class ToolContentStore implements ToolContentReader {
     const producerHash = createHash("sha256").update(options.producerId).digest("hex");
     const root = join(options.directory, `tool-content-${producerHash}`);
     const lockPath = join(options.directory, `tool-content-${producerHash}.lock`);
+    const lockKey = resolve(lockPath);
+    const lockId = randomUUID();
+    const now = Date.now();
+    const lockPayload = JSON.stringify({
+      pid: process.pid,
+      id: lockId,
+      createdAt: now,
+      bootAt: Math.round(now - uptime() * 1000),
+      processName: basename(process.execPath).toLowerCase(),
+    });
     if (options.reclaimStale === true) await rm(lockPath, { force: true });
-    await writeFile(lockPath, JSON.stringify({ pid: process.pid }), { flag: "wx" });
+    await writeFile(lockPath, lockPayload, { flag: "wx" });
+    activeLockOwners.set(lockKey, lockId);
     try {
       // Remove only this exclusively-owned producer directory, including files from a previous crash.
       await rm(root, { recursive: true, force: true }); await mkdir(root);
-      return new ToolContentStore(root, lockPath, limits, options.clock ?? Date.now);
-    } catch (error) { await rm(lockPath, { force: true }); throw error; }
+      return new ToolContentStore(root, lockPath, lockKey, lockId, limits, options.clock ?? Date.now);
+    } catch (error) {
+      if (activeLockOwners.get(lockKey) === lockId) activeLockOwners.delete(lockKey);
+      await rm(lockPath, { force: true });
+      throw error;
+    }
   }
 
   get usage(): { retainedBytes: number; parts: number; reads: number; pendingBytes: number; maintenanceFailures: number;
@@ -352,7 +489,15 @@ export class ToolContentStore implements ToolContentReader {
     clearInterval(this.#maintenance);
     this.#closed = true; await this.#tail;
     await rm(this.#root, { recursive: true, force: true });
-    await rm(this.#lockPath, { force: true });
+    if (activeLockOwners.get(this.#lockKey) === this.#lockId) activeLockOwners.delete(this.#lockKey);
+    try {
+      const parsed = JSON.parse(await readFile(this.#lockPath, "utf8")) as LockMetadata | null;
+      if (!parsed || typeof parsed !== "object" || parsed.id === undefined || parsed.id === this.#lockId) {
+        await rm(this.#lockPath, { force: true });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") await rm(this.#lockPath, { force: true });
+    }
     this.#parts.clear(); this.#leases.clear(); this.#expired.clear(); this.#requests.clear(); this.#bytes = 0;
   }
 }

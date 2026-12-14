@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
@@ -40,6 +40,59 @@ describe("producer tool content store (ADR-0045)", () => {
     expect((await other.read("owner", request())).text).toBe("other producer");
     await expect(createProcessToolContentStore(directory, "dead")).rejects.toMatchObject({ code: "EEXIST" });
     kill.mockRestore();
+  });
+
+  // Prevent permanent EEXIST startup loops on Windows/POSIX when stale lock files survive crashes, reboots, PID reuse, or truncated writes.
+  it("reclaims stale locks across same-PID leaks, OS reboots, EPERM/unrelated PID reuse, and corrupt metadata while protecting live producers", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "orbis-stale-lock-cases-")); directories.push(directory);
+    const lockFor = (producerId: string) => join(directory, `tool-content-${createHash("sha256").update(producerId).digest("hex")}.lock`);
+
+    // 1. Orphaned same-PID lock (no active store in this process) is reclaimed, then a second concurrent open still rejects EEXIST.
+    await writeFile(lockFor("same-pid"), JSON.stringify({ pid: process.pid }));
+    const samePid = await createProcessToolContentStore(directory, "same-pid"); stores.push(samePid);
+    await expect(createProcessToolContentStore(directory, "same-pid")).rejects.toMatchObject({ code: "EEXIST" });
+
+    // 2. Legacy lock whose mtime predates OS boot (and new lock with older bootAt) is reclaimed even if the PID is alive after reboot.
+    const livePid = process.pid + 10_000;
+    const now = Date.now();
+    const bootAt = now - 300_000;
+    await writeFile(lockFor("pre-boot"), JSON.stringify({ pid: livePid }));
+    const oldTime = new Date(bootAt - 120_000);
+    await utimes(lockFor("pre-boot"), oldTime, oldTime);
+    await writeFile(lockFor("pre-boot-meta"), JSON.stringify({ pid: livePid, createdAt: bootAt - 120_000, bootAt: bootAt - 600_000 }));
+    const killAlive = vi.spyOn(process, "kill").mockImplementation(() => true);
+    const preBoot = await createProcessToolContentStore(directory, "pre-boot", {
+      now: () => now, uptimeSeconds: () => 300, lookupProcessName: async () => "node.exe",
+    }); stores.push(preBoot);
+    const preBootMeta = await createProcessToolContentStore(directory, "pre-boot-meta", {
+      now: () => now, uptimeSeconds: () => 300, lookupProcessName: async () => "node.exe",
+    }); stores.push(preBootMeta);
+    killAlive.mockRestore();
+
+    // 3. EPERM (Windows SYSTEM / elevated / other-user process reused the PID) is reclaimed.
+    await writeFile(lockFor("eperm"), JSON.stringify({ pid: livePid, createdAt: now, bootAt }));
+    const killEperm = vi.spyOn(process, "kill").mockImplementation(() => {
+      throw Object.assign(new Error("denied"), { code: "EPERM" });
+    });
+    const eperm = await createProcessToolContentStore(directory, "eperm", { now: () => now, uptimeSeconds: () => 300 });
+    stores.push(eperm);
+    killEperm.mockRestore();
+
+    // 4. Same-user PID reuse by an unrelated executable is reclaimed, whereas a live matching node process is NOT clobbered.
+    await writeFile(lockFor("reused-pid"), JSON.stringify({ pid: livePid, createdAt: now, bootAt, processName: "node.exe" }));
+    await writeFile(lockFor("live-node"), JSON.stringify({ pid: livePid, createdAt: now, bootAt, processName: "node.exe" }));
+    const killReused = vi.spyOn(process, "kill").mockImplementation(() => true);
+    const reused = await createProcessToolContentStore(directory, "reused-pid", {
+      now: () => now, uptimeSeconds: () => 300, lookupProcessName: async () => "chrome.exe",
+    }); stores.push(reused);
+    await expect(createProcessToolContentStore(directory, "live-node", {
+      now: () => now, uptimeSeconds: () => 300, lookupProcessName: async () => "node.exe",
+    })).rejects.toMatchObject({ code: "EEXIST" });
+    killReused.mockRestore();
+
+    // 5. Truncated/corrupt lock file from power loss is reclaimed instead of failing with SyntaxError.
+    await writeFile(lockFor("corrupt"), "{");
+    const corrupt = await createProcessToolContentStore(directory, "corrupt"); stores.push(corrupt);
   });
   it("retains 10 MiB without shared-state payloads and reads only bounded pages", async () => {
     const store = await make();
