@@ -777,9 +777,10 @@ final class OrbisUITests: XCTestCase {
         let menu = app.buttons["bot-chat-menu"]
         XCTAssertTrue(composer.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["orbis-bot-workbench-entry"].isHittable)
-        XCTAssertTrue(app.buttons["orbis-bot-settings"].isHittable)
+        XCTAssertTrue(menu.isHittable)
         composer.tap(); composer.typeText("bot draft")
         menu.tap()
+        XCTAssertTrue(app.buttons["orbis-bot-settings"].waitForExistence(timeout: 4))
         let history = app.buttons["bot-chat-history"]
         XCTAssertTrue(history.waitForExistence(timeout: 4))
         history.tap()
@@ -812,14 +813,19 @@ final class OrbisUITests: XCTestCase {
                                              "--preview-shared-workspace", "--preview-reduce-motion"])
         defer { app.terminate() }
         let input = app.descendants(matching: .any)["orbis-bot-cold-input"].firstMatch
+        let menu = app.buttons["bot-chat-menu"]
         XCTAssertTrue(input.waitForExistence(timeout: 8))
         input.tap(); input.typeText("cold draft")
-        XCTAssertFalse(app.buttons["bot-chat-menu"].exists)
-        app.buttons["chat-downloads"].tap()
+        XCTAssertTrue(menu.isHittable)
+        menu.tap()
+        XCTAssertFalse(app.buttons["bot-chat-history"].exists)
+        let downloads = app.buttons["chat-downloads"]
+        XCTAssertTrue(downloads.waitForExistence(timeout: 4)); downloads.tap()
         XCTAssertTrue(app.staticTexts["下载"].waitForExistence(timeout: 4))
         app.buttons["返回"].firstMatch.tap()
         XCTAssertTrue(input.waitForExistence(timeout: 5))
         XCTAssertTrue((input.value as? String)?.contains("cold draft") == true)
+        menu.tap()
         let workspace = app.buttons["orbis-bot-workspace-btn"]
         XCTAssertTrue(waitUntilEnabled(workspace, timeout: 4)); workspace.tap()
         XCTAssertTrue(app.staticTexts["工作区"].waitForExistence(timeout: 5))
@@ -835,16 +841,21 @@ final class OrbisUITests: XCTestCase {
         let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-bot-cold-failure", "--preview-reduce-motion"])
         defer { app.terminate() }
         let input = app.descendants(matching: .any)["orbis-bot-cold-input"].firstMatch
+        let menu = app.buttons["bot-chat-menu"]
         XCTAssertTrue(input.waitForExistence(timeout: 8))
+        XCTAssertTrue(menu.isHittable)
+        menu.tap()
         XCTAssertFalse(app.buttons["orbis-bot-workspace-btn"].exists)
-        XCTAssertTrue(app.buttons["chat-downloads"].isHittable)
+        XCTAssertFalse(app.buttons["bot-chat-history"].exists)
+        XCTAssertTrue(app.buttons["chat-downloads"].waitForExistence(timeout: 4))
+        input.tap()
+        XCTAssertTrue(app.buttons["chat-downloads"].waitForNonExistence(timeout: 4))
         input.tap(); input.typeText("check draft")
         let send = app.buttons["orbis-bot-cold-send"]
         XCTAssertTrue(waitUntilEnabled(send, timeout: 3)); send.tap()
         XCTAssertTrue(app.buttons["orbis-bot-wake-retry"].waitForExistence(timeout: 5))
         XCTAssertTrue((input.value as? String)?.contains("check draft") == true)
         XCTAssertTrue(send.isEnabled)
-        XCTAssertFalse(app.buttons["bot-chat-menu"].exists)
         capture("bot-cold-draft-recovery", app: app)
     }
 
@@ -7068,6 +7079,95 @@ final class OrbisUITests: XCTestCase {
             confirmSwitch.tap()
             XCTAssertTrue(settingsSheet.waitForNonExistence(timeout: 8), "确认切换底座后设置表应自动关闭")
         }
+    }
+
+    // BOT-DECISION-01: Floating non-blocking async decision cards above Bot main chat composer.
+    func testBotAsyncDecisionCards() {
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_UI_SCREENSHOT_DIR"]
+        if let shotsDir, !shotsDir.isEmpty {
+            try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+        }
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.35)
+            capture(name, app: app)
+            if let shotsDir, !shotsDir.isEmpty {
+                let data = XCUIScreen.main.screenshot().pngRepresentation
+                try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+            }
+        }
+
+        // 1. Light mode full interactive lifecycle
+        let app = launch("home", dark: false, arguments: [
+            "--preview-reset-design",
+            "--preview-host-bot",
+            "--preview-bot-async-decisions",
+            "--preview-reduce-motion",
+        ])
+        defer { app.terminate() }
+
+        let card = app.descendants(matching: .any)["orbis-bot-async-decision-card"].firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: 10), "Bot 主聊天页输入框上方应展示异步决策卡片")
+        XCTAssertTrue(app.staticTexts["是否同步修改 Android 端"].waitForExistence(timeout: 4))
+        XCTAssertTrue(app.staticTexts["1/2"].exists)
+        XCTAssertTrue(app.staticTexts["默认先修 iOS 端"].exists)
+        saveShot("ios-01-async-card-1-light", app: app)
+
+        // 2. Collapse to compact pill & re-expand
+        let collapseBtn = app.buttons["收起决策卡"]
+        XCTAssertTrue(collapseBtn.waitForExistence(timeout: 4))
+        collapseBtn.tap()
+        let collapsedPill = app.buttons["orbis-bot-chat-decision-collapsed"]
+        XCTAssertTrue(collapsedPill.waitForExistence(timeout: 4), "点击收起后应显示紧凑待选胶囊")
+        saveShot("ios-02-async-collapsed-light", app: app)
+        collapsedPill.tap()
+        XCTAssertTrue(card.waitForExistence(timeout: 4), "点击紧凑胶囊应重新展开决策卡")
+
+        // 3. Page to card 2 (multi-select), pick option & confirm
+        let nextBtn = app.buttons["orbis-bot-async-next"]
+        XCTAssertTrue(nextBtn.waitForExistence(timeout: 4), "多卡时应显示切卡按钮")
+        nextBtn.tap()
+        XCTAssertTrue(app.staticTexts["顺带收尾加餐项"].waitForExistence(timeout: 5), "点击下一张应切换到第 2 张多选卡片")
+        XCTAssertTrue(app.staticTexts["2/2"].exists)
+        let optUnit = app.buttons["orbis-bot-async-opt-unit"]
+        XCTAssertTrue(optUnit.waitForExistence(timeout: 4))
+        optUnit.tap()
+        saveShot("ios-03-async-card-2-multi-light", app: app)
+
+        let confirmBtn = app.buttons["确认选择"]
+        XCTAssertTrue(confirmBtn.waitForExistence(timeout: 4))
+        confirmBtn.tap()
+        XCTAssertTrue(app.staticTexts["是否同步修改 Android 端"].waitForExistence(timeout: 5), "提交第 2 张后应回到剩余的第 1 张卡")
+        saveShot("ios-04-after-multi-confirm-light", app: app)
+
+        // 4. Custom reply on card 1 -> resolves last card cleanly
+        let customBtn = app.buttons["补充说明"]
+        XCTAssertTrue(customBtn.waitForExistence(timeout: 4))
+        customBtn.tap()
+        let field = app.textFields["输入补充说明"]
+        XCTAssertTrue(field.waitForExistence(timeout: 4))
+        field.tap()
+        field.typeText("先修 iOS 并补单测")
+        saveShot("ios-05-custom-reply-light", app: app)
+        let sendBtn = app.buttons["发送"].firstMatch
+        XCTAssertTrue(sendBtn.waitForExistence(timeout: 4))
+        sendBtn.tap()
+        XCTAssertTrue(card.waitForNonExistence(timeout: 6), "全部决策卡处理完后吸底槽应平滑退场")
+        saveShot("ios-06-resolved-empty-light", app: app)
+        app.terminate()
+
+        // 5. Dark mode visual capture
+        let darkApp = launch("home", dark: true, arguments: [
+            "--preview-reset-design",
+            "--preview-host-bot",
+            "--preview-bot-async-decisions",
+            "--preview-reduce-motion",
+        ])
+        defer { darkApp.terminate() }
+        let darkCard = darkApp.descendants(matching: .any)["orbis-bot-async-decision-card"].firstMatch
+        XCTAssertTrue(darkCard.waitForExistence(timeout: 10), "暗色模式应正常展示异步决策卡片")
+        saveShot("ios-07-async-card-1-dark", app: darkApp)
     }
 
 }

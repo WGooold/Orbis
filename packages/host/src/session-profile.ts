@@ -92,6 +92,14 @@ export function resolveSessionFeatures(
   return { ...base, ...overrides };
 }
 
+export interface SessionToolApprovalContext {
+  readonly rawName?: string | undefined;
+  readonly rawTitle?: string | undefined;
+  readonly trackedTitle?: string | undefined;
+  readonly trackedToolName?: string | undefined;
+  readonly rawInput?: unknown;
+}
+
 export interface SessionProfile {
   readonly role: "standard" | "bot_foreman" | "bot_worker";
   /** Optional stable public runtime/session ID (e.g. `orbis-bot` / `orbis-bot:<botId>`). */
@@ -102,7 +110,7 @@ export interface SessionProfile {
   /** Overlays additional slash commands (e.g. Bot `skill:*`) after feature filtering. */
   readonly capabilitiesOverlay?: ((commands: readonly RuntimeSlashCommand[]) => RuntimeSlashCommand[]) | undefined;
   /** Returns true to auto-approve a tool permission request (e.g. Orbis Foreman MCP tools). */
-  readonly autoApproveTool?: ((toolName: string, kind?: string) => boolean) | undefined;
+  readonly autoApproveTool?: ((toolName: string, kind?: string, context?: SessionToolApprovalContext) => boolean) | undefined;
 }
 
 export function createStandardSessionProfile(): SessionProfile {

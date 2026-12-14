@@ -403,6 +403,7 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
       turnCompleted: true,
       lastAssistantSummary: "已完成",
     });
+    statuses.set(rFail.runtimeId, "idle");
     await manager.observeRuntimeUpdate({
       runtimeId: rFail.runtimeId,
       status: "error",
@@ -425,13 +426,14 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
     const snapAfter = HostBotSnapshotSchema.parse(await manager.read());
     expect(snapAfter.items.map(i => i.id)).toEqual([rActive.itemId]);
 
-    // Non-destructive guarantees: zero sessions closed, unmerged worktree & commit intact,
-    // hidden items remain in managedRuntimeIds so they never leak into externalSessions
-    expect(closeCalls).toEqual([]);
+    // Idle finished worker runtimes are released cleanly (no archive, no ghost online worker),
+    // while unmerged worktree, commits, and session history remain intact and managedSessionIds retains session ownership.
+    expect(closeCalls).toEqual(expect.arrayContaining([rDone.runtimeId, rFail.runtimeId]));
+    expect(closeCalls).not.toContain(rActive.runtimeId);
     expect((await stat(rDone.cwd)).isDirectory()).toBe(true);
     expect((await exec("git", ["rev-parse", "HEAD"], { cwd: rDone.cwd })).stdout.trim()).toBe(unmergedHead);
     expect(await readFile(join(rDone.cwd, "feature.txt"), "utf8")).toBe("important unmerged work\n");
-    expect(snapAfter.managedRuntimeIds).toContain(rDone.runtimeId);
+    expect(snapAfter.managedSessionIds).toContain(rDone.runtimeId.replace(/^[^:]+:/, ""));
 
     // 3. Persist across Host restart & query via list_workbench(status=hidden)
     await manager.dispose();
@@ -832,12 +834,9 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
     try {
       faux.setResponses([
         fauxAssistantMessage([
-          { type: "thinking", thinking: "checking read-only command" },
-          fauxText("ALLOW_ONCE"),
-        ]),
-        fauxAssistantMessage([fauxText("```json\n{\"kind\":\"detail\",\"choice\":0}\n```")]),
+          { type: "thinking", thinking: "checking an isolated response" },
+          fauxText("```json\n{\"kind\":\"detail\",\"choice\":0}\n```")]),
       ]);
-      expect(await engine.reviewReadOnly("/bin/pwd", AbortSignal.timeout(5000))).toBe(true);
       expect(await engine.reviewJson("sys", { q: 1 }, AbortSignal.timeout(5000))).toEqual({ kind: "detail", choice: 0 });
     } finally {
       await engine.close();

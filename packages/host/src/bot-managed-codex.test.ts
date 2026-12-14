@@ -447,8 +447,6 @@ describe("BotManagedCodexSession (ADR-0115 Phase 2)", () => {
       },
       sendPrompt: async () => false,
       runtimeStatus: () => "offline",
-      pendingInteractions: () => [],
-      respondInteraction: async () => false,
       createEngineAdapter: (input) =>
         new BotManagedCodexSession({
           botId: input.botId,

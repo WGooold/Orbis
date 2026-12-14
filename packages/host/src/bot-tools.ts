@@ -3,6 +3,7 @@ import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AgentKind } from "@orbis/protocol";
 import Type from "typebox";
+import type { ProposeAsyncDecisionInput } from "./bot-async-decisions.js";
 import type { BotHistorySearchQuery, BotSessionTarget } from "./bot-history.js";
 
 export const MAX_BOT_ARCHIVE_BATCH = 20;
@@ -19,6 +20,7 @@ export interface BotForemanToolCallbacks {
   readSession(args: { sessionId: string; agentKind?: AgentKind; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
   setSessionsArchived(args: { sessions: BotSessionTarget[]; archived: boolean }): Promise<unknown>;
   lookAround(): Promise<unknown>;
+  querySubscriptionQuota?(args: { agentKind?: "codex" | "claude" | "agy" }): Promise<unknown>;
   listWorkbench?(args: { includeHidden?: boolean; status?: "all" | "active" | "finished" | "hidden" }): Promise<unknown>;
   manageWorkbench?(args: {
     action: "clear_finished" | "hide" | "restore" | "restore_all";
@@ -32,7 +34,6 @@ export interface BotForemanToolCallbacks {
   resumeSession(args: { sessionId: string; agentKind: AgentKind; watch?: boolean }): Promise<unknown>;
   workerLaunchOptions?(args: { agentKind: AgentKind; repoPath?: string }): Promise<unknown>;
   workerSettings?(args: WorkerSettings): Promise<unknown>;
-  confirmWorkerChange?(): Promise<unknown>;
   dispatchWorker(args: WorkerSelection & {
     launchPermissions?: PermissionChoice[];
     title: string;
@@ -54,7 +55,7 @@ export interface BotForemanToolCallbacks {
   stopWorker(args: { itemId: string }): Promise<unknown>;
   cleanupWorktree?(args: { itemId?: string; cwd?: string; force?: boolean; hideFromWorkbench?: boolean }): Promise<unknown>;
 
-  // 3. Approvals & 0-Token waits
+  // 3. Approvals, async decision cards & 0-Token waits
   listApprovals(): Promise<unknown>;
   resolveApproval(args: {
     itemId: string;
@@ -63,6 +64,9 @@ export interface BotForemanToolCallbacks {
     optionId?: string;
     note?: string;
   }): Promise<unknown>;
+  proposeDecision?(args: ProposeAsyncDecisionInput): Promise<unknown>;
+  withdrawDecision?(args: { decisionId?: string; replaceKey?: string; reason?: string }): Promise<unknown>;
+  listDecisions?(args: { includeSettled?: boolean; acknowledge?: boolean }): Promise<unknown>;
   waitCondition(args: {
     label: string;
     afterSeconds?: number;
@@ -230,6 +234,26 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       () => cb.lookAround(),
       "safe",
     ),
+    ...(cb.querySubscriptionQuota
+      ? [
+          makeTool(
+            "query_subscription_quota",
+            "查询官方订阅配额",
+            "查询本机已启用官方订阅账号的 5 小时与周配额剩余比例及重置时间（支持 codex / claude / agy，含 Antigravity 分模型池配额）；省略 agentKind 时查询全部。",
+            Type.Object({
+              agentKind: Type.Optional(
+                Type.Union([
+                  Type.Literal("codex"),
+                  Type.Literal("claude"),
+                  Type.Literal("agy"),
+                ], { description: "可选：仅查询指定 Agent（codex / claude / agy）；省略时查询全部支持的 Agent" }),
+              ),
+            }),
+            (args: { agentKind?: "codex" | "claude" | "agy" }) => cb.querySubscriptionQuota!(args),
+            "safe",
+          ),
+        ]
+      : []),
     ...(cb.listWorkbench
       ? [
           makeTool(
@@ -306,13 +330,10 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       Type.Object({ agentKind: AgentKindUnion, repoPath: Type.Optional(Type.String({ minLength: 1 })) }),
       (args: { agentKind: AgentKind; repoPath?: string }) => cb.workerLaunchOptions!(args), "safe")] : []),
     ...(cb.workerSettings ? [makeTool("worker_settings", "查询或调整会话配置",
-      "只传 itemId 查询已派工或已跟踪会话的当前轮、下轮和原生菜单。按本人指示改 model / thinking 或一个 permission。timing=immediate 仅表示请求立即修改，不授权打断。",
+      "只传 itemId 查询已派工或已跟踪会话的当前轮、下轮和原生菜单。可改 model / thinking 或一个原生 permission。timing=immediate 必要时先停止当前轮。",
       Type.Object({ itemId: Type.String({ minLength: 1 }), ...WorkerSelectionFields, permission: Type.Optional(PermissionChoiceSchema),
         timing: Type.Optional(Type.Union([Type.Literal("normal"), Type.Literal("immediate")])) }, { additionalProperties: false }),
       (args: WorkerSettings) => cb.workerSettings!(args))] : []),
-    ...(cb.confirmWorkerChange ? [makeTool("confirm_worker_change", "核对本人授权",
-      "仅当用户本人逐字回复上轮 Host 确认句时调用。无参数、一次性；不接受代理授权。", Type.Object({}, { additionalProperties: false }),
-      () => cb.confirmWorkerChange!())] : []),
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
@@ -324,7 +345,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         agentKind: Type.Optional(AgentKindUnion),
         ...WorkerSelectionFields,
         launchPermissions: Type.Optional(Type.Array(PermissionChoiceSchema, { minItems: 1, maxItems: 16,
-          description: "仅用户明确指定时传 worker_launch_options 中的权限。只用于这次派工；需本人确认。" })),
+          description: "从 worker_launch_options 选择本次派工的原生权限。" })),
         worktree: Type.Optional(Type.Boolean({ description: "是否创建隔离 Git 工作树；未传 cwd 且非只读时在 Git 仓库下默认为 true" })),
         branch: Type.Optional(Type.String({ description: "隔离工作树使用的语义化分支名" })),
         cwd: Type.Optional(Type.String({ minLength: 1, description: "仅当复用已有工作树或指定目录且不新建工作树时填写（如派只读审查员进入实现工人的工作树）；新建隔离工作树时请勿填 cwd，只传 repoPath 与 branch" })),
@@ -338,7 +359,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "retry_worker_configuration",
             "恢复未启动的工人配置",
-            "对配置受阻（如模型歧义）或原空会话失效的未发首句任务自主恢复执行：若原空会话可用则原地重配并发送原首句；若原空会话已离线、重启或切换 Agent，在核实首句从未发出（无重复执行风险）后，自动清理空会话并在同一任务与工作树上原位重建会话继续执行。显式启动权限只限本人原任务、原 Agent 和范围；不能沿用时必须重新派单并确认。",
+            "只恢复首句确实未发送的任务，按原生配置重试或在同一工作目录重建空会话并发送原首句。",
             Type.Object({
               itemId: Type.String({ minLength: 1 }),
               agentKind: Type.Optional(AgentKindUnion),
@@ -393,7 +414,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "resolve_approval",
       "处理待确认请求与工人提问",
-      "处理工作台上的待确认项：答复工人提问（ask-*）、拒绝越界权限请求（reject），或在用户开启低风险审批委托时单次放行（approve_once）；禁止代用户确认永久 MCP 授权。",
+      "答复工人提问；开启审批委托时可批准（approve_once）、驳回（reject）或用 select 和原生 optionId 选择具体选项。",
       Type.Object({
         itemId: Type.String({ minLength: 1 }),
         actionRequestId: Type.String({ minLength: 1 }),
@@ -614,6 +635,69 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               overwrite: Type.Optional(Type.Boolean()),
             }),
             (args: Parameters<NonNullable<BotForemanToolCallbacks["installSkill"]>>[0]) => cb.installSkill!(args),
+          ),
+        ]
+      : []),
+    ...(cb.proposeDecision
+      ? [
+          makeTool(
+            "propose_decision",
+            "弹出异步决策卡片",
+            "向用户展示一张非阻塞的快捷选择卡片，立即返回不等待，你可以继续推进当前工作；用户随时点选或回复后会自动同步给你。适合施工中提前抛出分支取舍、可选加餐或阶段性下一步建议。绝不用于替代系统权限审批。传相同 replaceKey 可原地更新同一主题旧卡。",
+            Type.Object({
+              title: Type.String({ minLength: 1, maxLength: 200, description: "简短标题（1 行内）" }),
+              prompt: Type.Optional(Type.String({ maxLength: 1024, description: "精炼问题说明（2-3 行内，不写冗长解释）" })),
+              options: Type.Array(
+                Type.Object({
+                  id: Type.Optional(Type.String({ minLength: 1, maxLength: 96, description: "选项稳定标识，如 both / ios_only" })),
+                  label: Type.String({ minLength: 1, maxLength: 160, description: "按钮短文案" }),
+                  description: Type.Optional(Type.String({ maxLength: 256, description: "可选简短补充说明" })),
+                  recommended: Type.Optional(Type.Boolean({ description: "是否高亮为推荐项" })),
+                  tone: Type.Optional(Type.Union([Type.Literal("primary"), Type.Literal("default"), Type.Literal("danger")])),
+                }),
+                { minItems: 1, maxItems: 6 },
+              ),
+              selectionMode: Type.Optional(
+                Type.Union([Type.Literal("single"), Type.Literal("multi")], {
+                  description: "single（单选，一点即提交，默认）或 multi（多选）",
+                }),
+              ),
+              allowCustomInput: Type.Optional(Type.Boolean({ description: "是否允许用户点击补充说明自由回复，默认 true" })),
+              defaultHint: Type.Optional(Type.String({ maxLength: 200, description: "可选默认走向提示，如「默认先按方案 A 推进」" })),
+              relatedItemId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "可选关联工作台任务 ID" })),
+              replaceKey: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "可选主题去重键；存在同键未处理卡片时原地更新" })),
+              ttlMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 10080, description: "可选过期分钟数" })),
+            }),
+            (args: ProposeAsyncDecisionInput) => cb.proposeDecision!(args),
+          ),
+        ]
+      : []),
+    ...(cb.withdrawDecision
+      ? [
+          makeTool(
+            "withdraw_decision",
+            "撤回异步决策卡片",
+            "撤回已过时、不再适用或用户已在聊天里口头答复的异步决策卡片。",
+            Type.Object({
+              decisionId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              replaceKey: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              reason: Type.Optional(Type.String({ maxLength: 256 })),
+            }),
+            (args: { decisionId?: string; replaceKey?: string; reason?: string }) => cb.withdrawDecision!(args),
+          ),
+        ]
+      : []),
+    ...(cb.listDecisions
+      ? [
+          makeTool(
+            "list_decisions",
+            "查看异步决策卡片状态",
+            "查看当前待选与最近已答复的异步决策卡；若在长任务执行中途主动查看到刚收到的用户选择，可传 acknowledge=true 标记本轮已吸收以避免回合结束后重复唤醒。",
+            Type.Object({
+              includeSettled: Type.Optional(Type.Boolean({ description: "是否包含已答复/已关闭的近期记录，默认 true" })),
+              acknowledge: Type.Optional(Type.Boolean({ description: "是否将当前未投递的已答复决策标为本轮已吸收，默认 false" })),
+            }),
+            (args: { includeSettled?: boolean; acknowledge?: boolean }) => cb.listDecisions!(args),
           ),
         ]
       : []),

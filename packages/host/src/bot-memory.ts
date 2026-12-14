@@ -793,7 +793,7 @@ export function buildTurnContextDelta(
   if (prev.allowApprovalDelegation !== next.allowApprovalDelegation) {
     sections.push(
       next.allowApprovalDelegation
-        ? "- 权限代批策略已更新：后台仅可代批低风险单次请求，严禁永久授权。"
+        ? "- 权限代批策略已更新：已开启审批委托，结合任务上下文调用 resolve_approval 处理工人请求，或交给用户决定。"
         : "- 权限代批策略已更新：已关闭自动代批，审批须由用户本人确认。",
     );
   }

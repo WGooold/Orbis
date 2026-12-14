@@ -15,7 +15,7 @@ function createTestCore(overrides: {
   appendTranscript?: (records: Array<{ role: "user" | "assistant"; text: string; timestamp: number }>) => Promise<void>;
   clearTranscript?: () => Promise<void>;
   executeTurn: (
-    request: { promptText: string; displayText: string; silentUserBubble?: boolean },
+    request: { promptText: string; displayText: string; silentUserBubble?: boolean | undefined },
     driver: ManagedSessionTurnDriver,
   ) => Promise<ManagedSessionTurnOutcome>;
   abortTurn?: () => Promise<void>;
@@ -35,8 +35,8 @@ function createTestCore(overrides: {
     profile: () => profile,
     transcript: {
       read: overrides.readTranscript ?? (async () => []),
-      appendMany: overrides.appendTranscript,
-      clear: overrides.clearTranscript,
+      ...(overrides.appendTranscript ? { appendMany: overrides.appendTranscript } : {}),
+      ...(overrides.clearTranscript ? { clear: overrides.clearTranscript } : {}),
     },
     buildMetadata: ({ status, sessionLeafId, contextUsage }) => ({
       runtimeId: "orbis-bot:test",

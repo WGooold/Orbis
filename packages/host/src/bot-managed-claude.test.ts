@@ -423,8 +423,6 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
       },
       sendPrompt: async () => false,
       runtimeStatus: () => "offline",
-      pendingInteractions: () => [],
-      respondInteraction: async () => false,
       createEngineAdapter: (input) =>
         new BotManagedClaudeSession({
           botId: input.botId,

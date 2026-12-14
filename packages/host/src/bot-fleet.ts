@@ -11,6 +11,7 @@ import {
   type BotThinkingLevel,
   type HostBotActivatedTarget,
   type HostBotControl,
+  type HostBotDecisionRespondAction,
   type HostBotRespondDecision,
   type HostBotResultStatus,
   type HostBotSnapshot,
@@ -76,7 +77,7 @@ export class BotFleetManager {
   #callbacks: BotHostCallbacks | undefined;
   #providers: ProviderManager | undefined;
   #extensions: ExtensionManager | undefined;
-  #loaded = false;
+  #loading: Promise<void> | undefined;
   #registry: PersistedBotRegistry = { version: 1, bots: [] };
   #askHandler: BotFleetAskHandler | undefined;
   readonly #askDepth = new AsyncLocalStorage<number>();
@@ -220,6 +221,7 @@ export class BotFleetManager {
       allowApprovalDelegation: snap.allowApprovalDelegation,
       runningCount: snap.runningCount,
       needsYouCount: snap.needsYouCount,
+      asyncDecisionCount: snap.asyncDecisions?.length ?? 0,
       updatedAt: Date.now(),
       isDefault: snap.isDefault ?? (snap.botId === ORBIS_DEFAULT_BOT_ID),
       projectDirs: snap.projectDirs ?? [],
@@ -230,27 +232,68 @@ export class BotFleetManager {
     homeDirs: Set<string>;
     runtimeIds: Set<string>;
     sessionIds: Set<string>;
+    engineSessionIds: Set<string>;
+    engineRuntimeIds: Set<string>;
+    foremanSessionIds: Set<string>;
+    activeWorkerRuntimeIds: Set<string>;
+    activeWorkerSessionIds: Set<string>;
   }> {
     await this.#ensureLoaded();
     const homeDirs = new Set<string>();
     const runtimeIds = new Set<string>();
     const sessionIds = new Set<string>();
+    const engineSessionIds = new Set<string>();
+    const engineRuntimeIds = new Set<string>();
+    const foremanSessionIds = new Set<string>();
+    const activeWorkerRuntimeIds = new Set<string>();
+    const activeWorkerSessionIds = new Set<string>();
     const managers = [...this.#managers.values()].filter((m) => m.botId !== excludeBotId);
     const sets = await Promise.all(managers.map((m) => m.ownedTargetSet(includeWatches)));
     for (const s of sets) {
       homeDirs.add(s.homeDir);
       for (const rid of s.runtimeIds) runtimeIds.add(rid);
       for (const sid of s.sessionIds) sessionIds.add(sid);
+      for (const sid of s.engineSessionIds) {
+        engineSessionIds.add(sid);
+        foremanSessionIds.add(sid);
+      }
+      for (const rid of s.engineRuntimeIds) {
+        engineRuntimeIds.add(rid);
+        if (isBotRuntimeId(rid)) foremanSessionIds.add(rid);
+      }
+      for (const rid of s.activeWorkerRuntimeIds) activeWorkerRuntimeIds.add(rid);
+      for (const sid of s.activeWorkerSessionIds) activeWorkerSessionIds.add(sid);
     }
-    return { homeDirs, runtimeIds, sessionIds };
+    return {
+      homeDirs,
+      runtimeIds,
+      sessionIds,
+      engineSessionIds,
+      engineRuntimeIds,
+      foremanSessionIds,
+      activeWorkerRuntimeIds,
+      activeWorkerSessionIds,
+    };
   }
 
-  async collectOwnedTargets(includeWatches = false): Promise<{ homeDirs: string[]; runtimeIds: string[]; sessionIds: string[] }> {
+  async collectOwnedTargets(includeWatches = false): Promise<{
+    homeDirs: string[];
+    runtimeIds: string[];
+    sessionIds: string[];
+    engineSessionIds: string[];
+    engineRuntimeIds: string[];
+    activeWorkerRuntimeIds: string[];
+    activeWorkerSessionIds: string[];
+  }> {
     const all = await this.#collectFleetTargets(undefined, includeWatches);
     return {
       homeDirs: [...all.homeDirs],
       runtimeIds: [...all.runtimeIds],
       sessionIds: [...all.sessionIds],
+      engineSessionIds: [...all.engineSessionIds],
+      engineRuntimeIds: [...all.engineRuntimeIds],
+      activeWorkerRuntimeIds: [...all.activeWorkerRuntimeIds],
+      activeWorkerSessionIds: [...all.activeWorkerSessionIds],
     };
   }
 
@@ -275,18 +318,26 @@ export class BotFleetManager {
     const [bots, allTargets] = await Promise.all([this.listSummaries(), this.#collectFleetTargets()]);
     const templates: BotTemplate[] = [...BUILTIN_BOT_TEMPLATES];
     const mergedRuntimeIds = [
-      ...new Set([...(snapshot.managedRuntimeIds ?? []), ...allTargets.runtimeIds]),
+      ...new Set([
+        ...(snapshot.managedRuntimeIds ?? []),
+        ...allTargets.engineRuntimeIds,
+        ...allTargets.activeWorkerRuntimeIds,
+      ]),
     ].slice(0, 256);
     const mergedSessionIds = [
-      ...new Set([...(snapshot.managedSessionIds ?? []), ...allTargets.sessionIds]),
+      ...new Set([
+        ...(snapshot.managedSessionIds ?? []),
+        ...allTargets.foremanSessionIds,
+        ...allTargets.activeWorkerSessionIds,
+      ]),
     ].slice(0, 256);
     const peerTargets = await this.#collectFleetTargets(snapshot.botId ?? ORBIS_DEFAULT_BOT_ID);
     const filteredExternal = snapshot.deskDigest?.externalSessions
       ? snapshot.deskDigest.externalSessions.filter((s) => {
           if (isBotRuntimeId(s.runtimeId) || (s.sessionId && isBotRuntimeId(s.sessionId))) return false;
           if (BotFleetManager.#isUnderAnyDir(s.cwd, allTargets.homeDirs) || BotFleetManager.#isInternalBotStatePath(s.cwd)) return false;
-          if (peerTargets.runtimeIds.has(s.runtimeId)) return false;
-          if (s.sessionId && peerTargets.sessionIds.has(s.sessionId)) return false;
+          if (peerTargets.engineRuntimeIds.has(s.runtimeId) || peerTargets.activeWorkerRuntimeIds.has(s.runtimeId)) return false;
+          if (s.sessionId && (peerTargets.foremanSessionIds.has(s.sessionId) || peerTargets.activeWorkerSessionIds.has(s.sessionId))) return false;
           return true;
         })
       : undefined;
@@ -419,6 +470,7 @@ export class BotFleetManager {
     await rm(join(this.#botsDir, id), { recursive: true, force: true }).catch(() => {});
 
     const fallback = await this.read(ORBIS_DEFAULT_BOT_ID);
+    this.#callbacks?.onChanged?.(fallback);
     this.#emit(fallback);
     return { status: "applied", message: "已删除 Bot", snapshot: fallback };
   }
@@ -494,6 +546,24 @@ export class BotFleetManager {
       actionRequestId: input.actionRequestId,
       decision: input.decision,
       ...(input.optionId !== undefined ? { optionId: input.optionId } : {}),
+      ...(input.note !== undefined ? { note: input.note } : {}),
+    });
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  async respondAsyncDecision(input: {
+    botId?: string;
+    decisionId: string;
+    action: HostBotDecisionRespondAction;
+    optionIds?: string[];
+    note?: string;
+  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const manager = await this.getManager(input.botId);
+    const res = await manager.respondAsyncDecision({
+      decisionId: input.decisionId,
+      action: input.action,
+      ...(input.optionIds !== undefined ? { optionIds: input.optionIds } : {}),
       ...(input.note !== undefined ? { note: input.note } : {}),
     });
     const enriched = await this.enrichSnapshot(res.snapshot);
@@ -739,8 +809,8 @@ export class BotFleetManager {
           ) {
             return false;
           }
-          if (s.runtimeId && peerTargets.runtimeIds.has(s.runtimeId)) return false;
-          if (s.sessionId && peerTargets.sessionIds.has(s.sessionId)) return false;
+          if (s.runtimeId && (peerTargets.engineRuntimeIds.has(s.runtimeId) || peerTargets.activeWorkerRuntimeIds.has(s.runtimeId))) return false;
+          if (s.sessionId && (peerTargets.foremanSessionIds.has(s.sessionId) || peerTargets.activeWorkerSessionIds.has(s.sessionId))) return false;
           return true;
         });
       },
@@ -784,9 +854,13 @@ export class BotFleetManager {
     }
   }
 
-  async #ensureLoaded(): Promise<void> {
-    if (this.#loaded) return;
-    this.#loaded = true;
+  #ensureLoaded(): Promise<void> {
+    // Warmup, foreground reads and runtime activation may race at startup.
+    // None may observe the constructor's default-only directory mid-read.
+    return this.#loading ??= this.#loadRegistry();
+  }
+
+  async #loadRegistry(): Promise<void> {
     try {
       const raw = JSON.parse(await readFile(this.#registryPath, "utf8")) as Partial<PersistedBotRegistry>;
       const entries = Array.isArray(raw.bots) ? raw.bots : [];

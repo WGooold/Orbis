@@ -376,6 +376,7 @@ struct ChatComposerView: View, Equatable {
             if !textOnly { AttachmentStrip(actions: actions, tasks: facts.attached, preparing: facts.preparing) }
             if slash && !textOnly && !voiceInput.isActive { SlashPickerView(commands: facts.commands, selected: $selectedCommand, input: draft, onHistory: onHistory).padding(.top, 10) }
             if isBotMainChat {
+                OrbisBotChatDecisionDock(connection: actions.connection)
                 VStack(spacing: 0) {
                     draftField
                         .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 4)

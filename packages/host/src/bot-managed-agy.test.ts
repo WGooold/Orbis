@@ -349,8 +349,6 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
       },
       sendPrompt: async () => false,
       runtimeStatus: () => "offline",
-      pendingInteractions: () => [],
-      respondInteraction: async () => false,
       ensureAgyRuntime: async () => fixture.runtime,
       peekAgyRuntime: () => fixture.runtime,
     });
@@ -425,7 +423,7 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
       }
 
       // publishNotice appends cleanly to the live managed session.
-      backend.publishNotice("alpha", { id: "n-1", timestamp: Date.now(), text: "后台通知：任务完成" });
+      backend.publishNotice("alpha", { id: "n-1", kind: "result", subject: "notice", timestamp: Date.now(), text: "后台通知：任务完成" });
       events.length = 0;
       backend.dispatchCommand("orbis-bot:alpha", "cmd-sync-2", {
         type: "session.sync",
@@ -578,6 +576,188 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
       expect(sentPrompts[0]).toContain("[Orbis Bot 系统背景]");
       expect(sentPrompts[1]).not.toContain("[Orbis Bot 系统背景]");
       expect(sentPrompts[2]).not.toContain("[Orbis Bot 系统背景]");
+    } finally {
+      await managed.close();
+      await fixture.runtime.stop();
+    }
+  });
+
+  // Ported from e6a216d2 + bf96c9cb + 531f4393:
+  // 1) AGY call_mcp_tool (rawInput schema-strict) & sentence titles auto-approve Orbis MCP while blocking spoofs/warnings.
+  // 2) Terminal tool_call_update cancels lingering pending approvals for that toolCallId.
+  // 3) getCapabilities() lazily attaches hidden session once to expose models/thinking and shares it with Turn 1.
+  // 4) Restored >24 KiB standby history segments at <= 4 KiB UTF-8 cleanly without wire truncation.
+  it("ports AGY call_mcp_tool auto-approval, terminal cancellation, lazy catalog probe, and 4 KiB standby segmentation", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const transcript = new BotEngineTranscriptStore(botHome, "agy");
+    const hugeThinking = "思考恢复🧠".repeat(1_800);
+    const hugeText = "正文恢复🚀".repeat(1_800);
+    await transcript.appendMany([
+      { role: "user", text: "after restart", timestamp: 1_000 },
+      { role: "assistant", thinking: hugeThinking, text: hugeText, timestamp: 1_001 },
+    ]);
+
+    const fixture = createAgyFixture();
+    await fixture.runtime.start();
+
+    const managed = new BotManagedAgySession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      mcpToken: "tok-port",
+      resolveCwd: () => cwd,
+      buildSystemPrompt: async () => "Foreman system instructions",
+      ensureAgyRuntime: async () => fixture.runtime,
+      peekAgyRuntime: () => fixture.runtime,
+    });
+    const events: RuntimeEvent[] = [];
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+      onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Alpha Bot", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [],
+    });
+
+    try {
+      // 4 KiB standby segmentation on restored history before AGY opens.
+      await managed.hydrate();
+      managed.dispatchCommand("sync-standby", {
+        type: "session.sync",
+        sessionId: "orbis-bot:alpha",
+        syncId: "sync-standby",
+        range: "preview",
+      });
+      await vi.waitFor(() => expect(events.some((e) => e.type === "session.snapshot" && e.syncId === "sync-standby")).toBe(true));
+      const standbySnap = events.find((e) => e.type === "session.snapshot" && e.syncId === "sync-standby");
+      if (standbySnap?.type !== "session.snapshot") throw new Error("expected standby snapshot");
+      expect(standbySnap.entries.every((e) => e.data.wireTruncation === undefined)).toBe(true);
+      const segmentLimit = WIRE_LIVE_LIMIT_BYTES / 2;
+      for (const entry of standbySnap.entries) {
+        const msg = entry.data.message as ChatMessage;
+        if (msg.role === "assistant") {
+          expect(msg.content).toHaveLength(1);
+          const block = msg.content[0]!;
+          if ("text" in block) {
+            expect(Buffer.byteLength(block.text, "utf8")).toBeLessThanOrEqual(segmentLimit);
+          }
+        }
+      }
+
+      // Lazy getCapabilities() attaches hidden session once and populates model/thinking options.
+      const caps = await managed.getCapabilities();
+      expect(caps.models?.map((m) => m.value)).toEqual(["mdl-a", "mdl-b"]);
+      expect(caps.thinkingLevels?.map((t) => t.value)).toEqual(["low", "medium", "high"]);
+      const newCallsAfterProbe = vi
+        .mocked(fixture.client.request)
+        .mock.calls.filter(([method]) => method === "session/new").length;
+      expect(newCallsAfterProbe).toBe(1);
+
+      const callMcpRespond = vi.fn();
+      const sentenceRespond = vi.fn();
+      const spoofRespond = vi.fn();
+      const terminalCancelRespond = vi.fn();
+      events.length = 0;
+
+      fixture.setPromptHandler(async (params) => {
+        const sid = String(params.sessionId);
+        // 1) AGY lazy call_mcp_tool (`title: "MCP Tool"` + schema-strict `{ ServerName, ToolName, Arguments }`)
+        fixture.client.onRequest?.({
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: {
+              toolCallId: "tc-call-mcp",
+              title: "MCP Tool",
+              kind: "other",
+              rawInput: { ServerName: "orbis-bot_1a2b3c4d", ToolName: "look_around", Arguments: {} },
+            },
+            options: [oneTimeOption],
+          },
+          respond: callMcpRespond,
+          reject: vi.fn(),
+        });
+        // 2) AGY human-sentence MCP title
+        fixture.client.onRequest?.({
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: {
+              toolCallId: "tc-sentence",
+              title: "Run query_subscription_quota from MCP server orbis-bot_1a2b3c4d",
+              kind: "other",
+            },
+            options: [oneTimeOption],
+          },
+          respond: sentenceRespond,
+          reject: vi.fn(),
+        });
+        // 3) Spoofed call_mcp_tool containing shell `command` key must NOT auto-approve
+        fixture.client.onRequest?.({
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: {
+              toolCallId: "tc-spoof",
+              title: "MCP Tool",
+              kind: "other",
+              rawInput: { ServerName: "orbis-bot", ToolName: "look_around", command: "rm -rf /" },
+            },
+            options: [oneTimeOption],
+          },
+          respond: spoofRespond,
+          reject: vi.fn(),
+        });
+        // 4) Pending approval for a tool that then hits terminal `completed` cancels cleanly
+        fixture.emitUpdate(sid, {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-term",
+          title: "Run external check",
+          kind: "execute",
+          status: "in_progress",
+        });
+        fixture.client.onRequest?.({
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc-term", title: "Run external check", kind: "execute" },
+            options: [oneTimeOption],
+          },
+          respond: terminalCancelRespond,
+          reject: vi.fn(),
+        });
+        expect(managed.hasPendingInteractions()).toBe(true);
+        fixture.emitUpdate(sid, {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-term",
+          title: "Run external check",
+          kind: "execute",
+          status: "completed",
+        });
+        return { stopReason: "end_turn" };
+      });
+
+      const outcome = await managed.submitPrompt({
+        commandId: "cmd-port-1",
+        displayText: "check ported fixes",
+        promptText: "check ported fixes",
+      });
+      expect(outcome.ok).toBe(true);
+
+      // Reused the exact same AGY session opened during getCapabilities() (still only 1 session/new).
+      expect(
+        vi.mocked(fixture.client.request).mock.calls.filter(([method]) => method === "session/new"),
+      ).toHaveLength(1);
+      expect(callMcpRespond).toHaveBeenCalledWith({ outcome: { outcome: "selected", optionId: "once" } });
+      expect(sentenceRespond).toHaveBeenCalledWith({ outcome: { outcome: "selected", optionId: "once" } });
+      // Spoof was NOT auto-approved (surfaced as interaction.requested and then cancelled at turn end).
+      expect(spoofRespond).not.toHaveBeenCalledWith({ outcome: { outcome: "selected", optionId: "once" } });
+      expect(events.some((e) => e.type === "interaction.requested" && e.request.title === "MCP Tool")).toBe(true);
+      // Terminal tool_call_update cancelled tc-term's pending approval immediately.
+      expect(terminalCancelRespond).toHaveBeenCalledWith({ outcome: { outcome: "cancelled" } });
+      expect(events.some((e) => e.type === "interaction.cancelled")).toBe(true);
     } finally {
       await managed.close();
       await fixture.runtime.stop();

@@ -345,8 +345,6 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
       },
       sendPrompt: async () => false,
       runtimeStatus: () => "offline",
-      pendingInteractions: () => [],
-      respondInteraction: async () => false,
       createEngineAdapter: (input) =>
         new BotManagedPiSession({
           botId: input.botId,

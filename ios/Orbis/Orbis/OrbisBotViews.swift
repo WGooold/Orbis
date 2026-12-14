@@ -1820,7 +1820,10 @@ struct OrbisBotLiveWorkbench: View {
                                          onInspectCollabGroup: { activeCollabGroupId = $0 })
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     VStack(alignment: .leading, spacing: 12) {
-                        if board.hintCount == 0 && external.isEmpty {
+                        if (snap == nil || (snap?.revision == 0 && board.hintCount == 0 && external.isEmpty)) && store.connection != .offline && (store.botError?.isEmpty != false) {
+                            OrbisWorkbenchLoadingSkeleton()
+                                .accessibilityIdentifier("orbis-bot-workbench-loading")
+                        } else if board.hintCount == 0 && external.isEmpty {
                             VStack(spacing: 14) {
                                 ZStack {
                                     Image(systemName: "square.grid.2x2")
@@ -2376,6 +2379,439 @@ struct OrbisBotDecisionDock: View {
         }
         .buttonStyle(.plain)
         .disabled(store.connection != .secured)
+    }
+}
+
+/// BOT-DECISION-01: Floating decision dock pinned directly above the Bot main chat composer.
+/// Surfaces blocking worker approvals at highest priority and non-blocking Bot async decision
+/// cards below them without reflowing or jittering the transcript reading anchor.
+struct OrbisBotChatDecisionDock: View {
+    @ObservedObject var connection: HostConnection
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.orbisReduceMotion) private var reduceMotion
+    @State private var collapsed = false
+    @State private var activeIndex = 0
+    @State private var selectedIds: Set<String> = []
+    @State private var customMode = false
+    @State private var customText = ""
+    @State private var knownDecisionIds: [String] = []
+
+    var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let snap = connection.botSnapshot
+        let delegating = snap?.allowApprovalDelegation == true
+        let blockingItem = snap?.workbench.visibleItems.first { $0.needsPersonalDecision(delegating: delegating) }
+        let decisions = snap?.asyncDecisions ?? []
+        let hasBlocking = blockingItem != nil
+        let hasAsync = !decisions.isEmpty
+
+        Group {
+            if hasBlocking || hasAsync {
+                VStack(spacing: 0) {
+                    if collapsed {
+                        collapsedBar(
+                            blockingItem: blockingItem,
+                            decisions: decisions,
+                            botRunning: snap?.status == "running",
+                            palette: palette
+                        )
+                    } else if let item = blockingItem {
+                        blockingItemCard(item: item, asyncCount: decisions.count, palette: palette)
+                    } else if !decisions.isEmpty {
+                        let safeIndex = min(max(0, activeIndex), decisions.count - 1)
+                        asyncDecisionCard(
+                            decision: decisions[safeIndex],
+                            index: safeIndex,
+                            total: decisions.count,
+                            botRunning: snap?.status == "running",
+                            palette: palette
+                        )
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
+                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(reduceMotion ? nil : InteractionMotion.panel, value: collapsed)
+        .animation(reduceMotion ? nil : InteractionMotion.panel, value: decisions.map(\.decisionId))
+        .animation(reduceMotion ? nil : InteractionMotion.panel, value: blockingItem?.id)
+        .onChange(of: decisions.map(\.decisionId)) { _, nextIds in
+            let prevSet = Set(knownDecisionIds)
+            if nextIds.contains(where: { !prevSet.contains($0) }) {
+                collapsed = false
+            }
+            knownDecisionIds = nextIds
+            if nextIds.isEmpty {
+                activeIndex = 0
+                selectedIds = []
+                customMode = false
+                customText = ""
+            } else if activeIndex >= nextIds.count {
+                activeIndex = max(0, nextIds.count - 1)
+                selectedIds = []
+                customMode = false
+                customText = ""
+            }
+        }
+        .onChange(of: activeIndex) { _, _ in
+            selectedIds = []
+            customMode = false
+            customText = ""
+        }
+    }
+
+    private func collapsedBar(
+        blockingItem: BotDispatchItemUi?,
+        decisions: [BotAsyncDecisionUi],
+        botRunning: Bool,
+        palette: OrbisPalette
+    ) -> some View {
+        let isBlocking = blockingItem != nil
+        let tint = isBlocking ? palette.warning : palette.accent
+        let total = (isBlocking ? 1 : 0) + decisions.count
+        let previewTitle = blockingItem?.title ?? decisions.first?.title ?? ""
+        return Button {
+            withAnimation(reduceMotion ? nil : InteractionMotion.panel) { collapsed = false }
+        } label: {
+            HStack(spacing: 8) {
+                OrbisBotStatusDot(status: isBlocking ? "needs_you" : (botRunning ? "running" : "idle"), palette: palette)
+                Text(isBlocking ? L10n.tr("待确认") : L10n.tr("待选"))
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(tint)
+                BotCountCapsuleBadge(text: "\(total)", tint: tint, background: tint.opacity(0.16))
+                Text(previewTitle)
+                    .font(.orbisCaption(.medium))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(palette.secondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 40)
+            .neuSurface(inset: false, radius: 20, intensity: 0.42)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("orbis-bot-chat-decision-collapsed")
+    }
+
+    private func blockingItemCard(item: BotDispatchItemUi, asyncCount: Int, palette: OrbisPalette) -> some View {
+        let action = item.pendingAction
+        let reqId = action?.requestId ?? "act-\(item.id)"
+        let localWait = action == nil && item.agentKind == "claude"
+        let promptText = localWait
+            ? L10n.tr("等待电脑端处理，请检查 Claude Code 终端")
+            : ((action?.prompt.isEmpty == false ? action?.prompt : item.pendingPrompt) ?? L10n.tr("等待确认"))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(palette.warning)
+                Text(localWait ? L10n.tr("等待电脑端处理") : L10n.tr("需要你确认"))
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(palette.warning)
+                if asyncCount > 0 {
+                    BotCountCapsuleBadge(
+                        text: "+\(asyncCount)",
+                        tint: palette.accent,
+                        background: palette.accent.opacity(0.14)
+                    )
+                }
+                Spacer(minLength: 4)
+                Button {
+                    withAnimation(reduceMotion ? nil : InteractionMotion.panel) { collapsed = true }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.title)
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                Text(promptText)
+                    .font(.orbisCaption())
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let options = action?.options, !options.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(options.prefix(3)) { opt in
+                        let isDanger = opt.tone == "danger" || opt.id == "reject"
+                        let isPrimary = opt.tone == "primary" || opt.id == "approve_once"
+                        Button {
+                            let decision = opt.id == "reject" ? "reject" : (opt.id == "approve_once" || opt.id == "approve_session" ? opt.id : "select")
+                            connection.respondHostBotAction(itemId: item.id, actionRequestId: reqId, decision: decision, optionId: decision == "select" ? opt.id : nil)
+                        } label: {
+                            Text(opt.label)
+                                .font(.orbisLabel(.semibold))
+                                .foregroundStyle(isDanger ? palette.error : (isPrimary ? palette.accent : palette.text))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .neuSurface(inset: false, radius: 12, intensity: 0.4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(connection.connection != .secured)
+                    }
+                }
+            } else if !localWait && action?.kind != "approval" {
+                HStack(spacing: 8) {
+                    chatDockButton(L10n.tr("驳回"), tint: palette.error, palette: palette) {
+                        connection.respondHostBotAction(itemId: item.id, actionRequestId: reqId, decision: "reject")
+                    }
+                    chatDockButton(L10n.tr("批准一次"), tint: palette.accent, palette: palette) {
+                        connection.respondHostBotAction(itemId: item.id, actionRequestId: reqId, decision: "approve_once")
+                    }
+                }
+            }
+        }
+        .neuSurface(radius: OrbisRadius.card, padding: 14)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("orbis-bot-chat-blocking-dock")
+    }
+
+    private func asyncDecisionCard(
+        decision: BotAsyncDecisionUi,
+        index: Int,
+        total: Int,
+        botRunning: Bool,
+        palette: OrbisPalette
+    ) -> some View {
+        let compactRow = !decision.isMultiSelect && decision.options.count <= 3 &&
+            decision.options.allSatisfy { ($0.description ?? "").isEmpty && $0.label.count <= 10 }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                OrbisBotStatusDot(status: botRunning ? "running" : "idle", palette: palette)
+                Text(decision.title)
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                if total > 1 {
+                    HStack(spacing: 2) {
+                        Button {
+                            activeIndex = (index - 1 + total) % total
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.secondary)
+                                .frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("orbis-bot-async-prev")
+                        Text("\(index + 1)/\(total)")
+                            .font(.orbisCaption(.semibold).monospacedDigit())
+                            .foregroundStyle(palette.accent)
+                        Button {
+                            activeIndex = (index + 1) % total
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.secondary)
+                                .frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("orbis-bot-async-next")
+                    }
+                }
+                Button {
+                    withAnimation(reduceMotion ? nil : InteractionMotion.panel) { collapsed = true }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("收起决策卡"))
+                Button {
+                    connection.respondHostBotDecision(decisionId: decision.decisionId, action: "dismiss")
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .disabled(connection.connection != .secured)
+                .accessibilityLabel(L10n.tr("暂不处理"))
+            }
+
+            if !decision.prompt.isEmpty {
+                Text(decision.prompt)
+                    .font(.orbisCaption())
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let hint = decision.defaultHint, !hint.isEmpty {
+                Text(hint)
+                    .font(.orbisCaption())
+                    .foregroundStyle(palette.accent.opacity(0.85))
+                    .lineLimit(1)
+            }
+
+            if customMode {
+                HStack(spacing: 8) {
+                    TextField(L10n.tr("输入补充说明"), text: $customText)
+                        .font(.orbisBody())
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .neuSurface(inset: true, radius: 12, intensity: 0.4)
+                    Button {
+                        let trimmed = customText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        connection.respondHostBotDecision(decisionId: decision.decisionId, action: "custom", note: trimmed)
+                        customText = ""
+                        customMode = false
+                    } label: {
+                        Text(L10n.tr("发送"))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 44)
+                            .neuSurface(inset: false, radius: 12, intensity: 0.4)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(connection.connection != .secured || customText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } else if compactRow {
+                HStack(spacing: 8) {
+                    ForEach(decision.options) { opt in
+                        let isDanger = opt.tone == "danger"
+                        let isPrimary = opt.recommended || opt.tone == "primary"
+                        Button {
+                            connection.respondHostBotDecision(decisionId: decision.decisionId, action: "select", optionIds: [opt.id])
+                        } label: {
+                            Text(opt.label)
+                                .font(.orbisLabel(.semibold))
+                                .foregroundStyle(isDanger ? palette.error : (isPrimary ? palette.accent : palette.text))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .neuSurface(inset: false, radius: 12, intensity: 0.4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(connection.connection != .secured)
+                        .accessibilityIdentifier("orbis-bot-async-opt-\(opt.id)")
+                    }
+                }
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(decision.options) { opt in
+                        let selected = selectedIds.contains(opt.id)
+                        let isDanger = opt.tone == "danger"
+                        let isPrimary = opt.recommended || opt.tone == "primary"
+                        Button {
+                            if decision.isMultiSelect {
+                                if selected { selectedIds.remove(opt.id) } else { selectedIds.insert(opt.id) }
+                            } else {
+                                connection.respondHostBotDecision(decisionId: decision.decisionId, action: "select", optionIds: [opt.id])
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                if decision.isMultiSelect {
+                                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 16, weight: .semibold))
+                                        .foregroundStyle(selected ? palette.accent : palette.secondary)
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(opt.label)
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(isDanger ? palette.error : (isPrimary || selected ? palette.accent : palette.text))
+                                        .lineLimit(1)
+                                    if let desc = opt.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.orbisCaption())
+                                            .foregroundStyle(palette.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                                if opt.recommended && !decision.isMultiSelect {
+                                    BotStatusCapsuleBadge(
+                                        text: L10n.tr("推荐"),
+                                        tint: palette.accent,
+                                        background: palette.accent.opacity(0.14)
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                            .neuSurface(inset: selected, radius: 12, intensity: 0.4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(connection.connection != .secured)
+                        .accessibilityIdentifier("orbis-bot-async-opt-\(opt.id)")
+                    }
+                }
+            }
+
+            if decision.isMultiSelect || decision.allowCustomInput {
+                HStack(spacing: 8) {
+                    if decision.allowCustomInput {
+                        Button {
+                            withAnimation(reduceMotion ? nil : InteractionMotion.state) {
+                                customMode.toggle()
+                                if !customMode { customText = "" }
+                            }
+                        } label: {
+                            Text(customMode ? L10n.tr("返回选项") : L10n.tr("补充说明"))
+                                .font(.orbisCaption(.medium))
+                                .foregroundStyle(palette.secondary)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 32)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer(minLength: 4)
+                    if decision.isMultiSelect && !customMode {
+                        Button {
+                            let ordered = decision.options.map(\.id).filter { selectedIds.contains($0) }
+                            guard !ordered.isEmpty else { return }
+                            connection.respondHostBotDecision(decisionId: decision.decisionId, action: "select", optionIds: ordered)
+                            selectedIds = []
+                        } label: {
+                            Text(L10n.tr("确认选择"))
+                                .font(.orbisLabel(.semibold))
+                                .foregroundStyle(selectedIds.isEmpty ? palette.secondary : palette.accent)
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 40)
+                                .neuSurface(inset: false, radius: 12, intensity: 0.4)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(connection.connection != .secured || selectedIds.isEmpty)
+                    }
+                }
+            }
+        }
+        .neuSurface(radius: OrbisRadius.card, padding: 14)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("orbis-bot-async-decision-card")
+    }
+
+    private func chatDockButton(_ title: String, tint: Color, palette: OrbisPalette, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.orbisLabel(.semibold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .neuSurface(inset: false, radius: 12, intensity: 0.4)
+        }
+        .buttonStyle(.plain)
+        .disabled(connection.connection != .secured)
     }
 }
 
@@ -2977,53 +3413,73 @@ struct OrbisBotWorkspaceView: View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
         let actions = store.chatScreens.actions
-        if let rt = activeBotRuntime, actions.isCurrent, actions.runtimeId == rt.runtimeId,
-           actions.sessionId == rt.sessionId,
-           let chat = ChatView(model: store.chatScreens, onBack: {}, onHistory: onHistory,
-                               onDownloads: onDownloads, onReturnToNewSession: {},
-                               customTopBar: AnyView(header(runtime: rt, palette: palette))) {
-            chat
-                .environment(\.orbisIsBotMainChat, true)
-                .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
-                .environment(\.orbisBotFormationCoordinator, formationCoordinator)
-                .environment(\.openChatFilePreview, onOpenFilePreview)
-                .environment(\.orbisVisible, visualActive && page != .workbench)
-                .id(actions.target.pageIdentity)
-        } else {
-            // No ChatView yet: the Host still owns downloads and the shared workspace.
-            let owner = store.activeConnection
-            let key = owner.botOpeningDraftKey
-            VStack(spacing: 0) {
-                header(runtime: nil, palette: palette)
-                coldShell(palette: palette, snap: snap)
+        let readyChat: (RuntimeSummary, ChatView)? = {
+            guard let rt = activeBotRuntime, actions.isCurrent,
+                  actions.runtimeId == rt.runtimeId, actions.sessionId == rt.sessionId,
+                  let chat = ChatView(model: store.chatScreens, onBack: {}, onHistory: onHistory,
+                                      onDownloads: onDownloads, onReturnToNewSession: {},
+                                      customTopBar: AnyView(header(runtime: rt, palette: palette))) else {
+                return nil
             }
-            .background(palette.base.ignoresSafeArea())
-            .environment(\.sharedWorkspacePresentation, coldWorkspace)
-            .orbisBottomSheet(isPresented: $coldWorkspace.isOpen) {
-                if let key, owner.supportsSharedWorkspace, owner.connection == .secured {
-                    SharedWorkspaceSheetView(
-                        connection: owner, agentKind: nil, agentTitleOverride: snap?.name ?? "Orbis Bot",
-                        runtimeStatus: snap?.status ?? "idle", sessionCwds: snap?.projectDirs ?? [],
-                        fullScreen: $coldWorkspace.fullScreen,
-                        onQuickAsk: owner.supportsHostBot && !owner.botBusy && snap?.enabled != false ? { text in
-                            guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
-                            sendColdPrompt(text)
-                        } : nil,
-                        onInsertReference: { path in
-                            guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
-                            coldInput = ComputerPathMention.appendingReference(path, to: coldInput)
-                            owner.editBotOpeningDraft(coldInput, key: key)
-                        }, onClose: { coldWorkspace.isOpen = false }
-                    )
-                    .orbisSheet([.medium, .large])
+            return (rt, chat)
+        }()
+        let phase = resolveBotChatPresentationPhase(
+            hasReadyChat: readyChat != nil,
+            hasActiveRuntime: activeBotRuntime != nil,
+            connected: store.connection == .secured,
+            supportsHostBot: store.supportsHostBot,
+            botSnapshot: snap,
+            botBusy: store.botBusy,
+            botError: store.botError
+        )
+        Group {
+            if phase == .activeChat, let (rt, chat) = readyChat {
+                chat
+                    .environment(\.orbisIsBotMainChat, true)
+                    .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
+                    .environment(\.orbisBotFormationCoordinator, formationCoordinator)
+                    .environment(\.openChatFilePreview, onOpenFilePreview)
+                    .environment(\.orbisVisible, visualActive && page != .workbench)
+                    .id(actions.target.pageIdentity)
+                    .transition(.opacity)
+            } else {
+                // No ChatView yet: the Host still owns downloads and the shared workspace.
+                let owner = store.activeConnection
+                let key = owner.botOpeningDraftKey
+                VStack(spacing: 0) {
+                    header(runtime: activeBotRuntime, palette: palette)
+                    coldShell(palette: palette, snap: snap, phase: phase)
+                }
+                .background(palette.base.ignoresSafeArea())
+                .transition(.opacity)
+                .environment(\.sharedWorkspacePresentation, coldWorkspace)
+                .orbisBottomSheet(isPresented: $coldWorkspace.isOpen) {
+                    if let key, owner.supportsSharedWorkspace, owner.connection == .secured {
+                        SharedWorkspaceSheetView(
+                            connection: owner, agentKind: nil, agentTitleOverride: snap?.name ?? "Orbis Bot",
+                            runtimeStatus: snap?.status ?? "idle", sessionCwds: snap?.projectDirs ?? [],
+                            fullScreen: $coldWorkspace.fullScreen,
+                            onQuickAsk: owner.supportsHostBot && !owner.botBusy && snap?.enabled != false ? { text in
+                                guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
+                                sendColdPrompt(text)
+                            } : nil,
+                            onInsertReference: { path in
+                                guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
+                                coldInput = ComputerPathMention.appendingReference(path, to: coldInput)
+                                owner.editBotOpeningDraft(coldInput, key: key)
+                            }, onClose: { coldWorkspace.isOpen = false }
+                        )
+                        .orbisSheet([.medium, .large])
+                    }
+                }
+                .onDisappear { coldWorkspace.isOpen = false }
+                .onChange(of: key) { _, _ in coldWorkspace.isOpen = false }
+                .onChange(of: owner.supportsSharedWorkspace && owner.connection == .secured) { _, ready in
+                    if !ready { coldWorkspace.isOpen = false }
                 }
             }
-            .onDisappear { coldWorkspace.isOpen = false }
-            .onChange(of: key) { _, _ in coldWorkspace.isOpen = false }
-            .onChange(of: owner.supportsSharedWorkspace && owner.connection == .secured) { _, ready in
-                if !ready { coldWorkspace.isOpen = false }
-            }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: phase)
     }
 
     private func navigate(_ destination: BotWorkspacePage) {
@@ -3175,11 +3631,13 @@ struct OrbisBotWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?) -> some View {
-        let autoWakePending = store.connection == .secured && snap?.enabled == true &&
-            (snap?.sessionId?.isEmpty == false) && activeBotRuntime == nil &&
-            store.botError == nil && autoWokenSessionId != snap?.sessionId
-        let waking = store.botBusy || autoWakePending
+    private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?, phase: BotChatPresentationPhase) -> some View {
+        let waking = phase == .loading
+        let loadingStatusText: String = {
+            if store.connection != .secured { return L10n.tr("正在连接电脑…") }
+            if activeBotRuntime != nil { return L10n.tr("正在加载会话…") }
+            return L10n.tr("正在连接 {0}…", snap?.name ?? "Orbis Bot")
+        }()
         let trimmed = coldInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let owner = store.activeConnection
         let key = owner.botOpeningDraftKey
@@ -3191,7 +3649,7 @@ struct OrbisBotWorkspaceView: View {
         ]
 
         let coldBannerMessage: String? = {
-            guard let snap else { return nil }
+            guard !waking, let snap else { return nil }
             if snap.engineKind == "orbis" {
                 return snap.modelReady ? nil : L10n.tr("未配置模型，工作台与审批功能仍可正常使用")
             }
@@ -3221,12 +3679,8 @@ struct OrbisBotWorkspaceView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     if waking {
-                        OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "running", size: 72, showStatusDot: true, ringColor: palette.base, animated: true)
-                        ProgressView().tint(palette.accent)
-                        Text(L10n.tr("正在连接 {0}…", snap?.name ?? "Orbis Bot"))
-                            .font(.orbisBody(.semibold))
-                            .foregroundStyle(palette.text)
-                            .multilineTextAlignment(.center)
+                        OrbisChatLoadingSkeleton(statusText: loadingStatusText)
+                            .accessibilityIdentifier("orbis-bot-loading-skeleton")
                     } else if let err = store.botError, !err.isEmpty {
                         OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "failed", size: 72, showStatusDot: true, ringColor: palette.base)
                         Text(err)

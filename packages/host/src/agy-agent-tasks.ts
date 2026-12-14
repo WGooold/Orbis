@@ -775,7 +775,7 @@ export class AgyAgentTasks {
   readonly #onChange: ((inventory: AgentTaskInventory) => void) | undefined;
   readonly #cache = new Map<string, CachedFile>();
   readonly #waitingChildren = new Set<string>();
-  readonly #liveDiscovered = new Set<string>();
+  readonly #initialChildIds = new Set<string>();
   #inventory: AgentTaskInventory = agentTaskInventory([], "unknown");
   #baseItems: AgentTask[] = [];
   #baseAvailability: AgentTaskInventory["availability"] = "unknown";
@@ -961,7 +961,8 @@ export class AgyAgentTasks {
       if (items.length >= MAX_TASKS) { partial = true; break; }
       visited.add(child.id);
 
-      if (this.#hasCompletedScan) this.#liveDiscovered.add(child.id);
+      // Re-reading a child already present at attachment is not evidence of a new spawn.
+      if (!this.#hasCompletedScan) this.#initialChildIds.add(child.id);
       const killed = ancestorKilled || child.killed;
       const childRead = await readConversationTranscript(brainDir, child.id, this.#cache);
       if (this.#disposed || generation !== this.#generation) return undefined;
@@ -991,7 +992,7 @@ export class AgyAgentTasks {
         transcript: childRead.kind === "ok" ? childRead.parsed : childRead.kind,
         ...(childRead.kind === "ok" ? { transcriptMtimeMs: childRead.mtimeMs } : {}),
         spawnTimeMs: child.spawnTimeMs,
-        liveDiscovered: this.#liveDiscovered.has(child.id),
+        liveDiscovered: !this.#initialChildIds.has(child.id),
         connectedAtMs: this.#connectedAtMs,
       });
 

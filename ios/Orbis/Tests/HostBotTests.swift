@@ -356,6 +356,19 @@ struct HostBotTests {
         #expect(resolveEffectiveBotMode(storedMode: nil, supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "classic", supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: true, botSnapshot: snap) == true)
+        #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: false, botSnapshot: nil, capabilitiesKnown: false) == true)
+        #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: false, botSnapshot: nil, capabilitiesKnown: true) == false)
+
+        // Loading phase resolution never flashes the default welcome page while connecting,
+        // waiting for the snapshot, waking an existing session, or binding ChatView.
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: true, hasActiveRuntime: true, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: nil) == .activeChat)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: true, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: false, supportsHostBot: false, botSnapshot: nil, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: nil, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: "wake failed") == .error)
+        let freshEmptySnap = HostBotSnapshotUi(revision: 1, enabled: true, name: "Orbis Bot", availableAgents: ["pi"], homeDir: "/tmp", worktreeRoot: nil, sessionId: nil, runtimeId: nil, status: "idle", soul: "", memory: "", runningCount: 0, needsYouCount: 0, items: [])
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: freshEmptySnap, botBusy: false, botError: nil) == .coldEmpty)
 
         let legacyV1Ready: [String: Any] = [
             "type": "device.ready",
@@ -1999,5 +2012,86 @@ extension HostBotTests {
         #expect(uncachedWriter.modelLabel == "Claude Sonnet")
         #expect(uncachedWriter.modelReady == true)
         #expect(uncachedWriter.thinkingLevel == "medium")
+    }
+
+    @Test("Parses async decision cards and encodes host.bot.decision.respond payloads (BOT-DECISION-01)")
+    func parsesAsyncDecisionsAndEncodesResponses() throws {
+        let snap = try #require(parseHostBotSnapshot([
+            "revision": 12,
+            "enabled": true,
+            "botId": "default",
+            "name": "Orbis Bot",
+            "homeDir": "/tmp/bot",
+            "status": "running",
+            "soul": "Rule",
+            "memory": "",
+            "items": [],
+            "asyncDecisions": [
+                [
+                    "decisionId": "dec-1",
+                    "title": "是否同步修改 Android",
+                    "prompt": "我先修 iOS，你顺手定一下要不要同步改 Android",
+                    "selectionMode": "multi",
+                    "allowCustomInput": true,
+                    "defaultHint": "默认先修 iOS",
+                    "createdAt": 1000,
+                    "updatedAt": 1001,
+                    "options": [
+                        ["id": "both", "label": "双端一起改", "description": "保持一致", "recommended": true, "tone": "primary"],
+                        ["id": "ios_only", "label": "先只改 iOS"],
+                    ],
+                ],
+            ],
+            "bots": [
+                ["id": "default", "name": "Orbis Bot", "enabled": true, "status": "running", "runtimeId": "orbis-bot", "asyncDecisionCount": 1],
+            ],
+        ]))
+
+        #expect(snap.asyncDecisions.count == 1)
+        let card = try #require(snap.asyncDecisions.first)
+        #expect(card.decisionId == "dec-1")
+        #expect(card.isMultiSelect)
+        #expect(card.defaultHint == "默认先修 iOS")
+        #expect(card.options.count == 2)
+        #expect(card.options[0].recommended == true)
+        #expect(snap.bots.first?.asyncDecisionCount == 1)
+
+        // Switching to an uncached Bot clears async decisions
+        let switched = try #require(projectOptimisticBotSnapshot(current: snap, cachedById: [:], targetBotId: "default"))
+        #expect(switched.asyncDecisions.isEmpty)
+
+        let selectMsg = buildHostBotDecisionRespondMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "req-1",
+            decisionId: "dec-1",
+            action: "select",
+            optionIds: ["both", "ios_only"],
+            botId: "default"
+        )
+        #expect(selectMsg["type"] as? String == "host.bot.decision.respond")
+        #expect(selectMsg["decisionId"] as? String == "dec-1")
+        #expect(selectMsg["action"] as? String == "select")
+        #expect(selectMsg["optionIds"] as? [String] == ["both", "ios_only"])
+
+        let customMsg = buildHostBotDecisionRespondMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "req-2",
+            decisionId: "dec-1",
+            action: "custom",
+            note: "顺便检查桌面端",
+            botId: "default"
+        )
+        #expect(customMsg["action"] as? String == "custom")
+        #expect(customMsg["note"] as? String == "顺便检查桌面端")
+        #expect(customMsg["optionIds"] == nil)
+
+        let dismissMsg = buildHostBotDecisionRespondMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "req-3",
+            decisionId: "dec-1",
+            action: "dismiss"
+        )
+        #expect(dismissMsg["action"] as? String == "dismiss")
+        #expect(dismissMsg["optionIds"] == nil)
     }
 }

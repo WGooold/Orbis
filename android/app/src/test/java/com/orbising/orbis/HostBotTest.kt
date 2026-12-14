@@ -611,6 +611,42 @@ class HostBotTest {
         assertTrue(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = true, botSnapshot = parsed))
         assertFalse(resolveEffectiveBotMode(OrbisAppMode.Classic, supportsHostBot = true, botSnapshot = parsed))
         assertFalse(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = false, botSnapshot = parsed))
+        assertTrue(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = false, botSnapshot = null, capabilitiesKnown = false))
+        assertFalse(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = false, botSnapshot = null, capabilitiesKnown = true))
+
+        assertEquals(
+            BotChatPresentationPhase.ActiveChat,
+            resolveBotChatPresentationPhase(hasReadyChat = true, hasActiveRuntime = true, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = true, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = false, supportsHostBot = false, botSnapshot = null, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = null, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Error,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = "wake failed"),
+        )
+        val freshEmptySnap = HostBotSnapshotUi(
+            revision = 1, enabled = true, name = "Orbis Bot", availableAgents = listOf("pi"),
+            homeDir = "/tmp", worktreeRoot = null, sessionId = null, runtimeId = null,
+            status = "idle", soul = "", memory = "", runningCount = 0, needsYouCount = 0, items = emptyList(),
+        )
+        assertEquals(
+            BotChatPresentationPhase.ColdEmpty,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = freshEmptySnap, botBusy = false, botError = null),
+        )
 
         val rtBot = RuntimeSummary(runtimeId = "rt-bot", name = "Bot", cwd = "/tmp/bot/home", status = "idle", sessionId = "s-bot", agentKind = "pi")
         val rtWorker = RuntimeSummary(runtimeId = "rt-worker-1", name = "Worker", cwd = "/repo/wt/item-1", status = "running", sessionId = "s-worker-1", agentKind = "codex")
@@ -2139,5 +2175,93 @@ class HostBotTest {
         assertEquals(0.75f, status.contextProgress)
         assertEquals(ContextUsageSeverity.Elevated, status.severity)
         assertNotNull(status.contextLabel)
+    }
+
+    @Test
+    fun parsesAsyncDecisionsAndBuildsRespondPayloads() {
+        val raw = Json.parseToJsonElement(
+            """
+            {
+              "revision": 15,
+              "enabled": true,
+              "botId": "default",
+              "name": "Orbis Bot",
+              "homeDir": "/tmp/bot",
+              "status": "running",
+              "soul": "Rule",
+              "memory": "",
+              "items": [],
+              "asyncDecisions": [
+                {
+                  "decisionId": "dec-1",
+                  "title": "是否同步修改 Android",
+                  "prompt": "我先修 iOS，你顺手定一下要不要一起改 Android",
+                  "selectionMode": "multi",
+                  "allowCustomInput": true,
+                  "defaultHint": "默认先修 iOS",
+                  "createdAt": 1000,
+                  "updatedAt": 1002,
+                  "options": [
+                    {"id": "both", "label": "双端一起改", "description": "保持一致", "recommended": true, "tone": "primary"},
+                    {"id": "ios_only", "label": "先只改 iOS"}
+                  ]
+                }
+              ],
+              "bots": [
+                {"id": "default", "name": "Orbis Bot", "enabled": true, "status": "running", "runtimeId": "orbis-bot", "asyncDecisionCount": 1},
+                {"id": "coder", "name": "Coder", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:coder"}
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val snap = parseHostBotSnapshot(raw)
+        assertNotNull(snap)
+        assertEquals(1, snap!!.asyncDecisions.size)
+        val card = snap.asyncDecisions.first()
+        assertEquals("dec-1", card.decisionId)
+        assertTrue(card.isMultiSelect)
+        assertEquals("默认先修 iOS", card.defaultHint)
+        assertEquals(2, card.options.size)
+        assertTrue(card.options[0].recommended)
+        assertEquals(1, snap.bots.first().asyncDecisionCount)
+
+        // Switching to an uncached Bot clears asyncDecisions
+        val switched = projectOptimisticBotSelection(RemoteState(botSnapshot = snap), "coder")
+        assertTrue(switched.nextState.botSnapshot!!.asyncDecisions.isEmpty())
+
+        val selectPayload = buildHostBotDecisionRespondPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-1",
+            decisionId = "dec-1",
+            action = "select",
+            optionIds = listOf("both", "ios_only"),
+            botId = "default",
+        )
+        assertEquals("host.bot.decision.respond", selectPayload["type"]?.jsonPrimitive?.content)
+        assertEquals("dec-1", selectPayload["decisionId"]?.jsonPrimitive?.content)
+        assertEquals("select", selectPayload["action"]?.jsonPrimitive?.content)
+        assertEquals(2, selectPayload["optionIds"]?.jsonArray?.size)
+
+        val customPayload = buildHostBotDecisionRespondPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-2",
+            decisionId = "dec-1",
+            action = "custom",
+            note = "顺便检查桌面端",
+            botId = "default",
+        )
+        assertEquals("custom", customPayload["action"]?.jsonPrimitive?.content)
+        assertEquals("顺便检查桌面端", customPayload["note"]?.jsonPrimitive?.content)
+        assertNull(customPayload["optionIds"])
+
+        val dismissPayload = buildHostBotDecisionRespondPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-3",
+            decisionId = "dec-1",
+            action = "dismiss",
+        )
+        assertEquals("dismiss", dismissPayload["action"]?.jsonPrimitive?.content)
+        assertNull(dismissPayload["optionIds"])
     }
 }

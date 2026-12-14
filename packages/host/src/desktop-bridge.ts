@@ -206,6 +206,7 @@ input.on("line", line => {
         case "bot.item.dismiss": result = await runtime.dismissBotItem(p); break;
         case "bot.watch": result = await runtime.watchBotSession(p); break;
         case "bot.respond": result = await runtime.respondBotAction(p); break;
+        case "bot.decision.respond": result = await runtime.respondBotDecision(p); break;
         case "bot.control": result = await runtime.controlBot(p); break;
         case "github.star.check": result = await runtime.checkGitHubStar(); break;
         case "github.star.put": result = await runtime.starGitHubRepo(); break;

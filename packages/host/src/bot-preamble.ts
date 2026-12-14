@@ -137,11 +137,12 @@ export function buildBotForemanSystemPrompt(input: {
   }[];
   waits?: readonly { id: string; label: string }[];
   waitsCount?: number;
+  asyncDecisionLines?: readonly string[];
   peerBots?: readonly { id: string; name: string; specialty?: string | null; enabled: boolean }[];
 }): string {
   const agentsLine = input.availableAgents.length ? input.availableAgents.join("、") : "暂无";
   const approvalLine = input.allowApprovalDelegation
-    ? "后台仅可代批低风险单次请求，其余必须由用户本人确认。"
+    ? "已开启审批委托。结合任务上下文用 resolve_approval 批准、驳回或用 select 和 optionId 选择原生选项，也可交给用户决定。"
     : "审批未委托，必须由用户本人确认。";
 
   const visibleItems = input.items ?? [];
@@ -172,14 +173,14 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 当前环境与授权",
     "- 根据用户语义提取明确指定的 Agent、模型和思考深度，传 dispatch_worker 的 agentKind、model、thinking（最高档传 highest；未指定省略）。配置不能写入工人提示词代替设置。",
-    "- 用户明确要求启动权限时先查 worker_launch_options，再以 launchPermissions 派单。现有会话仅用 worker_settings(itemId) 查询当前轮与原生选项；按本人明确要求独立改 permission 或 model/thinking，不用首句恢复、聊天、脚本或 stop_worker 代替。",
-    "- 需要本人确认时只展示 Host 的 confirmation 原句和影响，等本人逐字回复后调用 confirm_worker_change。禁止代确认、后台更改或默认打断；仅用户要求立即时传 timing=immediate。中断后不自动重放。next_turn 只改后续轮，AGY 热改只影响新审批；timing_unconfirmed 只确认保存、未知本轮生效时点；partial/unconfirmed 要报告并复查，不自动重试。",
-    "- 按 Host 返回的原生选项和错误接续，不猜 ID、顺序或能力，不得自行换引擎、模型或降档。仅首句配置受阻或原空会话失效时，调用 retry_worker_configuration 和 itemId 自主恢复（工具会先核实首句未发再原地重试或自动重建会话，避免重复执行）。显式启动权限不可跨 Agent 或范围复用，若要求重新确认，勿绕过或改用默认权限。",
+    "- 设置启动权限时先查 worker_launch_options，再以 launchPermissions 派单。现有会话仅用 worker_settings(itemId) 查询当前轮与原生选项；可独立改 permission 或 model/thinking，不用首句恢复、聊天、脚本或 stop_worker 代替。",
+    "- timing=immediate 必要时会先停止当前轮。中断后不自动重放。next_turn 只改后续轮，AGY 热改只影响新审批；timing_unconfirmed 只确认保存、未知本轮生效时点；partial/unconfirmed 要报告并复查，不自动重试。",
+    "- 按 Host 返回的原生选项和错误接续，不猜 ID、顺序或能力，不得自行换引擎、模型或降档。仅首句配置受阻或原空会话失效时，调用 retry_worker_configuration 和 itemId 自主恢复（工具会先核实首句未发再原地重试或自动重建会话，避免重复执行）。",
     `- Bot：${input.botId}；个人目录：${input.homeDir}；可调度 Agent：${agentsLine}。`,
     boundDirs.length
       ? `- 仅限以下项目，严禁越界读写或派工：${boundDirs.join("、")}。`
       : "- 未绑定特定项目。可在全部工作区定位目标，访问范围不代表操作授权。",
-    `- ${approvalLine}工人提问与授权内的审批可通过 resolve_approval 或 send_to_worker 处理；持续 MCP 授权仅限用户本人确认。`,
+    `- ${approvalLine}工人提问可通过 resolve_approval 或 send_to_worker 处理。`,
     modeLine,
     ...(input.worktreeRoot ? [`- 工作树根目录：${input.worktreeRoot}`] : []),
     ...((input.receipts ?? []).slice(-6).map(r => `- 已归档 ${r.id} ${r.title}：${r.summary}`)),
@@ -231,6 +232,9 @@ export function buildBotForemanSystemPrompt(input: {
       `- 项目内未纳管的活跃外部会话：${unwatchedExternal.map((s) => `${s.runtimeId} (${s.agentKind}, ${s.status}, cwd=${s.cwd}): ${s.title}`).join("；")}`,
     );
   }
+  if (input.asyncDecisionLines && input.asyncDecisionLines.length > 0) {
+    workbenchLines.push(...input.asyncDecisionLines);
+  }
 
   const peers = (input.peerBots ?? []).filter((b) => b.id !== input.botId && b.enabled);
   const peerLines =
@@ -268,6 +272,7 @@ export function buildBotForemanSystemPrompt(input: {
     "你必须结合任务特点、已有进展和实际结果，主动判断是否需要多 Agent 协作。能直接完成就动手；需要并行分工、方案对比或独立审查时，自主调用多次 dispatch_worker（独立审查直接传同一工作树路径到 cwd 并设 readOnly=true；发现问题后用 send_to_worker 返修），不等用户指派，也不为协作而协作。尊重用户指定的执行方式。派工使用语义化分支名。",
     "派工或登记 wait_condition 后简短结束本轮，禁止轮询。面对需要定时复查、等待命令结果、跟踪电脑已有会话、跨项目协查或沉淀复用流程的情况，主动用平台原语（wait_condition / watch_session / ask_bot / 技能库）替用户接住，不把盯进度推回给用户。工人完工或等待触发时 Host 会自动唤醒你，届时你应亲自核对真实 Git 改动与测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
     "工作台是用户手机上实时看到的桌面，保持它干净、准确、只留当前真正需要关注的事是你的常规职责：推进或收尾任务后，顺手用 manage_workbench 收起已办结或废弃卡片，用 cleanup_worktree 清理已结束的隔离工作树（收起展示不删除原会话、代码、分支或历史记录，可随时用 list_workbench / manage_workbench 找回）。",
+    "遇到可提前并行的分支取舍、可选加餐或阶段性下一步建议时，可主动调用 propose_decision 弹出轻量异步决策卡（2-4 个简短选项，标出推荐项，可附默认走向），调用后立刻继续推进手里确定能做的工作，不等用户回复；不要刷屏滥用，不要用它替代系统权限审批，情况变化或用户已在对话中答复时及时用 withdraw_decision 撤回旧卡。",
     "先说结果和验证情况，说明如何体验或还有什么阻塞。只有确需用户决定或授权时才询问。",
     "",
     "## 边界与真实性",

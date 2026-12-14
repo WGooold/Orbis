@@ -2011,9 +2011,7 @@ fun SharedWorkspaceSheetContent(
                         }
 
                         loading && entries.isEmpty() -> {
-                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
-                            }
+                            ListLoadingSkeleton(rows = 4, modifier = Modifier.fillMaxSize())
                         }
 
                         filteredEntries.isEmpty() -> {

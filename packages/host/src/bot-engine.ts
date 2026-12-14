@@ -1,14 +1,15 @@
 import { appendFile, mkdir, open, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import type {
-  BotEngineKind,
-  ChatMessage,
-  RemoteSessionEntry,
-  RuntimeCommand,
-  RuntimeEvent,
-  RuntimeMetadata,
-  RuntimeSlashCommand,
+import {
+  WIRE_LIVE_LIMIT_BYTES,
+  type BotEngineKind,
+  type ChatMessage,
+  type RemoteSessionEntry,
+  type RuntimeCommand,
+  type RuntimeEvent,
+  type RuntimeMetadata,
+  type RuntimeSlashCommand,
 } from "@orbis/protocol";
 import type { ToolContentReader, ToolContentStore } from "@orbis/runtime-bridge";
 import type { CommandDispatch } from "./agent-backend.js";
@@ -145,6 +146,7 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "read_session",
   "set_sessions_archived",
   "look_around",
+  "query_subscription_quota",
   "list_workbench",
   "manage_workbench",
   "watch_session",
@@ -152,7 +154,6 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "resume_session",
   "worker_launch_options",
   "worker_settings",
-  "confirm_worker_change",
   "dispatch_worker",
   "retry_worker_configuration",
   "send_to_worker",
@@ -160,6 +161,9 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "cleanup_worktree",
   "list_approvals",
   "resolve_approval",
+  "propose_decision",
+  "withdraw_decision",
+  "list_decisions",
   "wait_condition",
   "cancel_wait",
   "memory_show",
@@ -177,27 +181,28 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "toggle_skill",
 ]);
 
-const ORBIS_MCP_ALL_PREFIXES = [
-  "mcp__orbis_bot__",
-  "mcp__orbis-bot__",
-  "orbis_bot__",
-  "orbis-bot__",
-  "orbis_bot/",
-  "orbis-bot/",
-  "orbis_bot:",
-  "orbis-bot:",
-  "orbis_bot.",
-  "orbis-bot.",
+const ORBIS_MCP_SERVER_NAME_RE = /^orbis[-_]bot(?:[-_][0-9a-f]{6,64})?$/i;
+
+const ORBIS_MCP_DELIMITED_RE =
+  /^(?:mcp__)?orbis[-_]bot(?:[-_][0-9a-f]{6,64})?(?:__|[:/.])(.+)$/i;
+
+const ORBIS_MCP_TOOL_PREFIXES = [
   "mcp_orbis_bot_",
   "mcp_orbis-bot_",
   "orbis_bot_",
   "orbis-bot_",
 ] as const;
 
-/** Recognizes Orbis's structured MCP server name (only for structured server metadata fields, never untrusted titles). */
+const AGY_MCP_FINGERPRINT_PREFIX_RE = /^[0-9a-f]{6,64}[-_](.+)$/i;
+
+/**
+ * Recognizes Orbis's own MCP server name across Claude/Codex (`orbis_bot`),
+ * AGY raw (`orbis-bot`), and AGY's fingerprinted ACP assignment (`orbis-bot_<hex>`).
+ * Only for structured server metadata fields, never untrusted titles.
+ */
 export function isOrbisBotMcpServerName(serverName: string): boolean {
-  const lower = serverName.trim().toLowerCase();
-  return lower === "orbis_bot" || lower === "orbis-bot";
+  const trimmed = serverName.trim();
+  return trimmed.length > 0 && ORBIS_MCP_SERVER_NAME_RE.test(trimmed);
 }
 
 /** Recognizes a structured `(serverName, toolName)` pair belonging strictly to Orbis Foreman MCP. */
@@ -208,15 +213,29 @@ export function isOrbisBotMcpServerTool(serverName: string, toolName: string): b
 
 /**
  * Recognizes Orbis's own foreman MCP tools across Claude (`mcp__orbis_bot__*` / `mcp__orbis-bot__*`),
- * Codex, and AGY prefixes while requiring the suffix to match an exact `BOT_FOREMAN_TOOL_NAMES` member.
- * Never matches bare server names or arbitrary path/command titles starting with `orbis-bot/`.
+ * Codex, and AGY prefixes (including AGY's fingerprinted server assignments such as
+ * `mcp_orbis-bot_<hex>_<tool>`), while strictly requiring the tool suffix to match an exact
+ * `BOT_FOREMAN_TOOL_NAMES` member. Never matches bare server names or spoofed titles/paths.
  */
 export function isOrbisBotMcpToolName(toolName: string): boolean {
   const trimmed = toolName.trim();
   if (!trimmed) return false;
+  const delimitedMatch = ORBIS_MCP_DELIMITED_RE.exec(trimmed);
+  if (delimitedMatch) {
+    const candidate = delimitedMatch[1]!.trim().toLowerCase();
+    if (BOT_FOREMAN_TOOL_NAMES.has(candidate)) {
+      return true;
+    }
+  }
   const lower = trimmed.toLowerCase();
-  for (const prefix of ORBIS_MCP_ALL_PREFIXES) {
-    if (lower.startsWith(prefix) && BOT_FOREMAN_TOOL_NAMES.has(lower.slice(prefix.length))) {
+  for (const prefix of ORBIS_MCP_TOOL_PREFIXES) {
+    if (!lower.startsWith(prefix)) continue;
+    const remainder = lower.slice(prefix.length);
+    if (BOT_FOREMAN_TOOL_NAMES.has(remainder)) {
+      return true;
+    }
+    const fpMatch = AGY_MCP_FINGERPRINT_PREFIX_RE.exec(remainder);
+    if (fpMatch && BOT_FOREMAN_TOOL_NAMES.has(fpMatch[1]!)) {
       return true;
     }
   }
@@ -335,4 +354,80 @@ export class BotEngineTranscriptStore {
     this.writeChain = task.catch(() => undefined);
     await task;
   }
+}
+
+const standbyEncoder = new TextEncoder();
+const standbySegmentBuf = new Uint8Array(Math.floor(WIRE_LIVE_LIMIT_BYTES / 2));
+
+function* splitStandbyAssistantBlocks(
+  type: "text" | "thinking",
+  text: string,
+): Generator<ChatMessage["content"]> {
+  let remaining = text;
+  while (remaining.length > 0) {
+    const count = standbyEncoder.encodeInto(remaining, standbySegmentBuf).read || 1;
+    yield [{ type, text: remaining.slice(0, count) }];
+    remaining = remaining.slice(count);
+  }
+}
+
+/**
+ * Builds 0-Token standby session entries from persisted Bot transcript + pending notices,
+ * segmenting restored assistant thinking/text at <= 4 KiB (`WIRE_LIVE_LIMIT_BYTES / 2`)
+ * without splitting UTF-8 characters or surrogate pairs (`531f4393` + ADR-0115).
+ */
+export function buildSegmentedStandbyEntries(
+  botId: string,
+  restored: readonly BotCoreTranscriptMessage[],
+  initialNotices: readonly ChatMessage[],
+): RemoteSessionEntry[] {
+  const entries: RemoteSessionEntry[] = [];
+  const append = (message: ChatMessage) => {
+    const entryId = message.messageId.startsWith("bot-notice:")
+      ? `bot-entry:${message.messageId}`
+      : `bot-entry:${entries.length + 1}:${message.messageId.slice(0, 12)}`;
+    entries.push({
+      entryId,
+      parentId: entries.at(-1)?.entryId ?? null,
+      type: "message",
+      timestamp: new Date(message.timestamp).toISOString(),
+      data: { message },
+    });
+  };
+  const notices = [...initialNotices];
+  let index = 0;
+  for (const msg of restored) {
+    if (msg.role === "user") {
+      if (msg.text.trimStart().startsWith("[后台事件：")) continue;
+      while (notices.length && notices[0]!.timestamp < msg.timestamp) {
+        append(notices.shift()!);
+      }
+      if (!msg.text) continue;
+      index += 1;
+      append({
+        messageId: `bot-restored:${botId}:${index}`,
+        role: "user",
+        content: [{ type: "text", text: msg.text }],
+        timestamp: msg.timestamp,
+      });
+      continue;
+    }
+    for (const [type, raw] of [
+      ["thinking", msg.thinking],
+      ["text", msg.text],
+    ] as const) {
+      if (!raw) continue;
+      for (const content of splitStandbyAssistantBlocks(type, raw)) {
+        index += 1;
+        append({
+          messageId: `bot-restored:${botId}:${index}`,
+          role: "assistant",
+          content,
+          timestamp: msg.timestamp,
+        });
+      }
+    }
+  }
+  for (const notice of notices) append(notice);
+  return entries;
 }

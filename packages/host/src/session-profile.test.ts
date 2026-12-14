@@ -40,8 +40,18 @@ describe("SessionProfile policy filters (ADR-0115)", () => {
       { name: "runtime.close", source: "builtin", closeGeneration: "g1" },
     ];
     expect(applySessionCapabilitiesPolicy(commands, profile)).toEqual(commands);
-    expect(shouldForwardSessionEvent({ type: "execution.tasks", tasks: [] }, profile)).toBe(true);
-    expect(shouldForwardSessionEvent({ type: "execution.activity", activities: [] }, profile)).toBe(true);
+    expect(
+      shouldForwardSessionEvent(
+        { type: "execution.tasks", tasks: { availability: "ready", items: [], truncated: false } },
+        profile,
+      ),
+    ).toBe(true);
+    expect(
+      shouldForwardSessionEvent(
+        { type: "execution.activity", compaction: "unavailable", retry: "unavailable" },
+        profile,
+      ),
+    ).toBe(true);
   });
 
   // Bot foreman profile strips workingBranch, hides runtime.close, filters slash commands to allowlist, and keeps contextUsage + skills.
@@ -123,12 +133,16 @@ describe("SessionProfile policy filters (ADR-0115)", () => {
     );
     expect(noTreeCmds.map((c) => c.name)).toEqual(["model"]);
 
-    const taskEvent: RuntimeEvent = { type: "execution.tasks", tasks: [] };
+    const taskEvent: RuntimeEvent = {
+      type: "execution.tasks",
+      tasks: { availability: "ready", items: [], truncated: false },
+    };
     const activityEvent: RuntimeEvent = { type: "execution.activity", compaction: "unavailable", retry: "unavailable" };
     const changesEvent: RuntimeEvent = {
-      type: "session.changes.summaries",
-      sessionId: "s1",
-      turns: [],
+      type: "session.changes.failed",
+      requestId: "req-1",
+      runtimeId: "orbis-bot:restricted",
+      reason: "unavailable",
     };
     const turnEvent: RuntimeEvent = { type: "turn.started", turnId: "t1", startedAt: 1 };
     expect(shouldForwardSessionEvent(taskEvent, restricted)).toBe(false);

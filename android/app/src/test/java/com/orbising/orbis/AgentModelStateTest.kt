@@ -2,6 +2,7 @@ package com.orbising.orbis
 
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -15,6 +16,69 @@ import org.junit.Test
  * 同一身份的重复读取整份替换——而不是把「没读到」悄悄渲染成「没有」。
  */
 class AgentModelStateTest {
+    // A stale permission dialog must not submit to a new engine on the same
+    // Bot route, even if both engines advertise an identical setting and mode.
+    @Test fun `bot permission submissions require the original engine and permission snapshot`() {
+        val id = canonicalBotRuntimeId("reviewer")
+        val management = RuntimePermissionManagement("Ask", "Details", "restricted", emptyList())
+        val bot = RuntimeSummary(id, "Reviewer", "/review", "idle", sessionId = id, agentKind = "pi", botRole = "foreman",
+            domainAvailability = mapOf("permissions" to "ready"), permissionManagement = management)
+        val key = "agent|pi|$id"
+        val domain = AgentStateDomainView("permissions", "epoch", 3, "ready", "complete", 1)
+        fun snapshot(row: AgentStateDomainView) = mapOf(key to AgentStateSnapshotView(key, "agent", "r", domains = mapOf("permissions" to row)))
+        val live = RemoteState(hostId = "host", supportsHostBot = true, selectedRuntimeId = id, e2eReady = true,
+            runtimes = mapOf(id to bot), botSnapshot = HostBotSnapshotUi(botId = "reviewer", engineKind = "agy"),
+            agentStateSnapshots = snapshot(domain))
+        val target = requireNotNull(live.botPermissionTarget(id, id))
+        assertTrue(live.canApplyBotPermissions(target))
+        assertTrue(live.copy(agentStateSnapshots = snapshot(domain.copy(checkedAt = 2))).canApplyBotPermissions(target))
+        for (stale in listOf(
+            live.copy(botSnapshot = live.botSnapshot!!.copy(engineKind = "claude")),
+            live.copy(agentStateSnapshots = snapshot(domain.copy(revision = 4))),
+            live.copy(agentStateSnapshots = snapshot(domain.copy(modelEpoch = "next"))),
+            live.copy(runtimes = mapOf(id to bot.copy(permissionManagement = management.copy(summary = "Auto")))),
+            live.copy(runtimes = mapOf(id to bot.copy(domainAvailability = mapOf("permissions" to "unknown")))),
+            live.copy(selectedRuntimeId = "orbis-bot"), live.copy(hostId = "other"), live.copy(botBusy = true),
+        )) assertFalse(stale.canApplyBotPermissions(target))
+    }
+
+    // A secondary Bot may have only a provisional runtime when the tab mounts.
+    // A late release must not downgrade its controls to an ordinary home read.
+    @Test fun `foreman controls follow engine and bot without a new runtime or chat page`() {
+        val main = RuntimeSummary("orbis-bot", "Main", "/main", "idle", sessionId = "orbis-bot")
+        val id = canonicalBotRuntimeId("reviewer")
+        val bot = RuntimeSummary(id, "Reviewer", "/review", "idle", sessionId = id, botRole = "foreman")
+        val interests = ModelInterests().replacing(id, "chat", CHAT_AGENT_MODEL_DOMAINS.toSet()).replacing(id, "chat", emptySet())
+        for (runtime in listOf(main, bot)) {
+            assertTrue(interests.agentDomains(runtime).containsAll(listOf("permissions", "model", "capabilities")))
+        }
+        assertEquals(HOME_AGENT_MODEL_DOMAINS, interests.agentDomains(bot.copy(runtimeId = "worker", botRole = "worker")))
+        val baseline = RemoteState(hostId = "host", supportsHostBot = true, selectedRuntimeId = id,
+            runtimes = mapOf(id to bot, main.runtimeId to main), botSnapshot = HostBotSnapshotUi(botId = "reviewer"))
+        val switched = baseline.copy(botSnapshot = baseline.botSnapshot!!.copy(engineKind = "agy"))
+        assertEquals(id, switched.botControlsRefreshTarget(baseline))
+        assertEquals(id, switched.botControlsRefreshTarget(switched.copy(runtimes = emptyMap())))
+        assertNull(switched.botControlsRefreshTarget(switched))
+        assertTrue(switched.ownsBotComposer(id, id))
+        val read = AgentStateRead("agent|pi|$id", "agent", interests.agentDomains(bot).toSet(), id, id, "pi", stateFormat = "compact-v2")
+        fun apply(state: RemoteState, rev: Int, model: String, permissions: String) = reduce(state, """{
+            "type":"agent.state.snapshot","protocolVersion":$PROTOCOL_VERSION,"requestId":"controls","scope":"agent",
+            "runtimeId":"$id","sessionId":"$id","agentKind":"pi","modelEpoch":"epoch","stateFormat":"compact-v2",
+            "domains":[{"domain":"model","modelEpoch":"epoch","revision":$rev,"checkedAt":1,"availability":"ready","completeness":"complete","value":$model},
+            {"domain":"permissions","modelEpoch":"epoch","revision":$rev,"checkedAt":1,"availability":"ready","completeness":"complete","value":$permissions}],
+            "missing":[],"truncated":false}""")
+        val live = apply(switched.copy(agentStateReads = mapOf("controls" to read)), 1,
+            """{"provider":"agy","id":"neon","thinkingLevel":"high"}""",
+            """{"management":{"summary":"Ask","details":"Detail","tone":"restricted","settings":[]}}""")
+        assertEquals("Ask", live.runtimes[id]?.permissionManagement?.summary)
+        assertEquals("high", live.runtimes[id]?.thinkingLevel)
+        assertEquals(main, live.runtimes[main.runtimeId])
+        val cleared = apply(live, 2, "null", "null").runtimes.getValue(id)
+        assertNull(cleared.permissionManagement)
+        assertNull(cleared.model)
+        assertNull(cleared.thinkingLevel)
+    }
+
     // FT-G04: compact identity is interpreted only under its selected format and
     // cannot inherit a higher revision from the released identity representation.
     @Test fun `compact static identity hydrates status and isolates representation revisions`() {

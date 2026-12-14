@@ -922,6 +922,7 @@ ApplicationWindow {
             var a = list[i]
             var badge = agyMethodBadge(a.authMethod)
             var subtitle = (a.email && a.email !== a.label) ? a.email : (a.gcpProject || "")
+            var supportsQuota = a.authMethod === "oauth-personal" || a.authMethod === "oauth-business"
             rows.push({
                 id: a.id,
                 label: a.label || a.email || badge || "Antigravity",
@@ -930,8 +931,9 @@ ApplicationWindow {
                 active: a.active === true && host.agySetup.source === "saved",
                 isNative: false,
                 canRename: true,
-                canReauth: a.authMethod === "oauth-personal" || a.authMethod === "oauth-business",
+                canReauth: supportsQuota,
                 canRemove: true,
+                providerId: supportsQuota ? a.id : "",
                 authMethod: a.authMethod || "oauth-personal",
                 gcpProject: a.gcpProject || "",
                 gcpLocation: a.gcpLocation || ""
@@ -3500,8 +3502,9 @@ ApplicationWindow {
                                             kind: "agy"
                                             title: "账号"
                                             accounts: agyCard.agyAccounts
+                                            quotas: host.providerQuotas
                                             canAdd: agyCard.editable
-                                            busy: agyCard.checking || host.accountSwitching
+                                            busy: agyCard.checking || host.accountSwitching || host.busy
                                             addExpanded: agyCard.addingAccount || agyCard.signingIn
                                             statusText: agyCard.checking ? "处理中"
                                                 : agyCard.backend?.ready === true ? "ACP 已连接"
@@ -3526,6 +3529,9 @@ ApplicationWindow {
                                                 }
                                             }
                                             onRemoveRequested: function(accountId, label) { window.openAccountRemove("agy", accountId, label) }
+                                            onQuotaRefreshRequested: function(providerId) {
+                                                if (providerId) host.querySubscription(providerId, "agy")
+                                            }
                                         }
                                         ColumnLayout {
                                             id: agyFormSection
@@ -4984,7 +4990,7 @@ ApplicationWindow {
                                                 Layout.fillWidth: true
                                             }
                                             Label {
-                                                text: "5 步完成配对，无需手动配置 OAuth 密钥"
+                                                text: "6 步完成配对，无需手动配置 OAuth 密钥"
                                                 color: Theme.inkMuted
                                                 font.pixelSize: 12
                                                 Layout.fillWidth: true
@@ -5057,13 +5063,19 @@ ApplicationWindow {
                                                     step: "4",
                                                     title: "输入一次性授权码完成配对",
                                                     path: "核对 Google 回调域名 → 粘贴 8 位授权码 → 允许连接",
-                                                    note: "授权码仅用一次，配对后自动作废；接新设备点「生成新授权码」。\n确认信任本机的 Orbis MCP 后，在 Gemini 侧栏点击 Customize（若未显示，先点 More）→ Connectors → 刚配对的 Orbis 应用，在 App actions 下将每个工具的下拉选项设为 Always allow（始终允许）；部分操作仍需确认。"
+                                                    note: "授权码仅用一次，配对后自动作废；接新设备点「生成新授权码」。"
                                                 },
                                                 {
                                                     step: "5",
-                                                    title: "在对话中用 @ 调用本机",
-                                                    path: "对话框输入 @ → 选择本机应用",
-                                                    note: "可读写文件、搜索目录、查系统信息与跑命令，手机端同步可用。"
+                                                    title: "设置工具调用权限",
+                                                    path: "侧栏 Customize（未显示先点 More）→ Connectors → 刚配对的 Orbis 应用 → App actions",
+                                                    note: "确认信任本机的 Orbis MCP 后，将 App actions 下每个工具的下拉选项设为 Always allow（始终允许），减少重复弹窗；部分操作仍需确认。"
+                                                },
+                                                {
+                                                    step: "6",
+                                                    title: "在任务模式下用 @ 调用本机",
+                                                    path: "切换至任务模式 → 对话框输入 @ → 选择本机 Orbis 应用",
+                                                    note: "推荐在任务模式下通过 @ 使用该 MCP，可读写文件、搜索目录、查系统信息与跑命令，手机端同步可用。"
                                                 }
                                             ]
                                             delegate: RowLayout {

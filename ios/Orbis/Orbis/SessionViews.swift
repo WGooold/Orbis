@@ -277,8 +277,13 @@ struct SessionDrawerView: View, Equatable {
                 // Measure every group so the scroll extent never retains an old lazy estimate.
                 VStack(spacing: 8) {
                     if directories.isEmpty {
-                        OrbisEmptyState(symbol: searching ? "magnifyingglass" : "folder", title: emptyTitle)
-                            .padding(.top, 40)
+                        if !searching && (store.activeConnection.homeRuntimesLoading || store.hostState.catalogLoading) {
+                            OrbisDirectoryLoadingSkeleton()
+                                .accessibilityIdentifier("drawer-loading-skeleton")
+                        } else {
+                            OrbisEmptyState(symbol: searching ? "magnifyingglass" : "folder", title: emptyTitle)
+                                .padding(.top, 40)
+                        }
                     }
                     ForEach(visibleDirectories) { directory in
                         directoryGroup(directory, selectedIds: selectedIds).transition(.opacity.combined(with: .offset(y: 4)))

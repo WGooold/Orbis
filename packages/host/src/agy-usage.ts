@@ -106,8 +106,8 @@ async function readAgyKeyringSecret(): Promise<string | undefined> {
   }
 }
 
-async function readAccessToken(stateDir: string, auth: AgyAuthConfig, now = Date.now()): Promise<string> {
-  const profile = agyProfile(stateDir, auth.authMethod);
+async function readAccessToken(stateDir: string, auth: AgyAuthConfig, now = Date.now(), instanceId?: string): Promise<string> {
+  const profile = agyProfile(stateDir, auth.authMethod, instanceId);
   const tokenPath = join(profile.geminiDir, profile.appDataDir, "antigravity-oauth-token");
   let source: string | undefined;
   try { source = await readFile(tokenPath, "utf8"); }
@@ -199,11 +199,11 @@ function aggregateWindows(pools: SubscriptionQuotaPool[]): SubscriptionQuotaWind
 
 /** Reads quota from Google's Cloud Code endpoint using the CLI-owned OAuth token; tokens never leave this function. */
 export async function queryAgySubscriptionQuota(stateDir: string, auth: AgyAuthConfig,
-  fetcher: AgyUsageFetch = proxyFetch, now = Date.now()): Promise<SubscriptionQuota> {
+  fetcher: AgyUsageFetch = proxyFetch, now = Date.now(), instanceId?: string): Promise<SubscriptionQuota> {
   if (auth.authMethod !== "oauth-personal" && auth.authMethod !== "oauth-business") {
     throw new ProviderError("API Key 和 Agent Platform 不提供 Google 账号订阅配额");
   }
-  const accessToken = await readAccessToken(stateDir, auth, now);
+  const accessToken = await readAccessToken(stateDir, auth, now, instanceId);
   const primary = auth.authMethod === "oauth-personal" ? GOOGLE_DAILY : GOOGLE_PROD;
   const endpoints = [primary, primary === GOOGLE_DAILY ? GOOGLE_PROD : GOOGLE_DAILY];
   let rejected = false;

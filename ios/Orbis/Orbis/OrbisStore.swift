@@ -4928,6 +4928,7 @@ final class HostConnection: ObservableObject {
                     )))
                 }
                 botSnapshot = parsed
+                refreshBotControls(previous: prev)
                 let newActiveRt = runtimes.first(where: { isBotMainRuntime($0, snapshot: parsed) })
                 let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: parsed) || isAnyBotMainRuntime($0, snapshot: prev) } ?? false
                 if let newActiveRt {
@@ -4991,6 +4992,9 @@ final class HostConnection: ObservableObject {
                 botError = errMessage?.isEmpty == false ? errMessage : L10n.tr("Bot 配置已在其他端更新，请重试")
             } else {
                 botError = nil
+                if reqId.hasPrefix("host-bot-dec:"), let note = errMessage, !note.isEmpty {
+                    setActionFeedback(note)
+                }
             }
             botLastResultStatus = status
             botResultSequence &+= 1
@@ -5023,6 +5027,7 @@ final class HostConnection: ObservableObject {
                     runtimes.append(provisional)
                 }
             }
+            refreshBotControls(previous: previousBot)
             if act?.runtimeId == nil {
                 let newActiveRt = botSnapshot.flatMap { s in runtimes.first(where: { isBotMainRuntime($0, snapshot: s) }) }
                 let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: botSnapshot) || isAnyBotMainRuntime($0, snapshot: previousBot) } ?? false
@@ -6723,6 +6728,17 @@ final class HostConnection: ObservableObject {
         resourceError = nil
     }
 
+    // A Bot result can create the route itself. Directory replay and an already
+    // mounted chat are not evidence that the new engine has been subscribed.
+    private func refreshBotControls(previous: HostBotSnapshotUi?) {
+        guard let bot = botSnapshot, bot.enabled, bot.botId == selectedBotId else { return }
+        let id = (bot.runtimeId?.isEmpty == false) ? bot.runtimeId! : canonicalBotRuntimeId(bot.botId)
+        guard let runtime = runtimes.first(where: { $0.runtimeId == id }),
+              runtime.sessionId == (bot.sessionId ?? id) else { return }
+        let changed = previous?.botId != bot.botId || previous?.engineKind != bot.engineKind || previous?.enabled != true
+        agentState.subscribe(runtime: runtime, force: changed)
+    }
+
     private func parseHostBotSnapshotPreservingEngines(_ dict: [String: Any], fallback: HostBotSnapshotUi? = nil) -> HostBotSnapshotUi? {
         guard var parsed = parseHostBotSnapshot(dict) else { return nil }
         if (dict["availableEngines"] as? [[String: Any]]) == nil {
@@ -7048,6 +7064,21 @@ final class HostConnection: ObservableObject {
     func respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = nil, note: String? = nil) {
         guard connection == .secured, supportsHostBot, !itemId.isEmpty, !actionRequestId.isEmpty else { return }
         _ = transport.send(buildHostBotRespondMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-rsp:" + UUID().uuidString, itemId: itemId, actionRequestId: actionRequestId, decision: decision, optionId: optionId, note: note, botId: selectedBotId))
+    }
+
+    func respondHostBotDecision(decisionId: String, action: String, optionIds: [String]? = nil, note: String? = nil) {
+        guard connection == .secured, supportsHostBot, !decisionId.isEmpty else { return }
+        _ = transport.send(
+            buildHostBotDecisionRespondMessage(
+                protocolVersion: orbisProtocolVersion,
+                requestId: "host-bot-dec:" + UUID().uuidString,
+                decisionId: decisionId,
+                action: action,
+                optionIds: optionIds,
+                note: note,
+                botId: selectedBotId
+            )
+        )
     }
 
     func controlHostBot(

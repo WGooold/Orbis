@@ -496,6 +496,7 @@ final class HostState: ObservableObject {
     }
 
     var providersLoading: Bool { pendingDomains.contains("providers") }
+    var catalogLoading: Bool { pendingDomains.contains("catalog") }
     var providerSummary: HostJSON? {
         providerSummary(for: providerKind)
     }

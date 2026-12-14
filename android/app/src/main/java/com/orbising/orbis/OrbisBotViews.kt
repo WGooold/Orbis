@@ -2497,7 +2497,16 @@ internal fun OrbisBotLiveWorkbench(
             },
         )
         HorizontalDivider(thickness = 1.dp, color = palette.hairline)
-        if (board.hintCount == 0 && unwatchedExternals.isEmpty() && cards.records.isEmpty()) {
+        if ((snap == null || (snap.revision == 0 && board.hintCount == 0 && unwatchedExternals.isEmpty())) && state.connection != RelayConnection.OFFLINE && state.botError.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            ) {
+                BotWorkbenchSkeleton()
+            }
+        } else if (board.hintCount == 0 && unwatchedExternals.isEmpty() && cards.records.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -2548,7 +2557,9 @@ internal fun OrbisBotLiveWorkbench(
                 OrbisBotDecisionDock(state, onRespond, onOpenItem, onControlCollab, ::setCanvasGroup)
             }
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (board.hintCount == 0 && unwatchedExternals.isEmpty()) {
+                if (snap == null && state.connection != RelayConnection.OFFLINE && state.botError.isNullOrBlank()) {
+                    BotWorkbenchSkeleton()
+                } else if (board.hintCount == 0 && unwatchedExternals.isEmpty()) {
                     Column(
                         Modifier.fillMaxWidth().padding(vertical = 72.dp).testTag("orbis-bot-workbench-empty"),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -3216,6 +3227,493 @@ internal fun OrbisBotDecisionDock(
     }
 }
 
+/**
+ * BOT-DECISION-01: Floating decision dock pinned directly above the Bot main chat composer.
+ * Prioritizes blocking worker approvals and surfaces non-blocking Bot async decision cards
+ * without shifting or re-measuring the transcript list.
+ */
+@Composable
+internal fun OrbisBotChatDecisionDock(
+    state: RemoteState,
+    onRespondItem: (BotDispatchItemUi, String, String?) -> Unit,
+    onRespondDecision: (decisionId: String, action: String, optionIds: List<String>?, note: String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val snap = state.botSnapshot ?: return
+    val palette = LocalOrbisPalette.current
+    val blockingItem = snap.workbench.visibleItems.firstOrNull {
+        it.needsPersonalDecision(snap.allowApprovalDelegation)
+    }
+    val decisions = snap.asyncDecisions
+    val hasContent = blockingItem != null || decisions.isNotEmpty()
+    val decisionIds = remember(decisions) { decisions.map { it.decisionId } }
+
+    var collapsed by rememberSaveable(snap.botId) { mutableStateOf(false) }
+    var activeIndex by rememberSaveable(snap.botId) { mutableStateOf(0) }
+    var selectedIds by remember(snap.botId) { mutableStateOf(setOf<String>()) }
+    var customMode by remember(snap.botId) { mutableStateOf(false) }
+    var customText by remember(snap.botId) { mutableStateOf("") }
+    var knownIds by remember(snap.botId) { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(decisionIds) {
+        val prev = knownIds.toSet()
+        if (decisionIds.any { it !in prev }) {
+            collapsed = false
+        }
+        knownIds = decisionIds
+        if (decisionIds.isEmpty()) {
+            activeIndex = 0
+            selectedIds = emptySet()
+            customMode = false
+            customText = ""
+        } else if (activeIndex >= decisionIds.size) {
+            activeIndex = (decisionIds.size - 1).coerceAtLeast(0)
+            selectedIds = emptySet()
+            customMode = false
+            customText = ""
+        }
+    }
+    LaunchedEffect(activeIndex) {
+        selectedIds = emptySet()
+        customMode = false
+        customText = ""
+    }
+
+    AnimatedVisibility(
+        visible = hasContent,
+        enter = fadeIn(tween(InteractionMotion.duration(InteractionMotion.Panel), easing = InteractionMotion.ReplyEase)) +
+            expandVertically(tween(InteractionMotion.duration(InteractionMotion.Collapse), easing = InteractionMotion.ReplyEase)),
+        exit = fadeOut(tween(InteractionMotion.duration(InteractionMotion.Exit))) +
+            shrinkVertically(tween(InteractionMotion.duration(InteractionMotion.Exit))),
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+        ) {
+            if (collapsed) {
+                val isBlocking = blockingItem != null
+                val tint = if (isBlocking) palette.warning else palette.accent
+                val total = (if (isBlocking) 1 else 0) + decisions.size
+                val previewTitle = blockingItem?.title ?: decisions.firstOrNull()?.title.orEmpty()
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 40.dp)
+                        .testTag("orbis-bot-chat-decision-collapsed"),
+                    shape = RoundedCornerShape(20.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.42f,
+                    onClick = { collapsed = false },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OrbisBotStatusDot(
+                            status = when {
+                                isBlocking -> "needs_you"
+                                snap.status == "running" -> "running"
+                                else -> "idle"
+                            },
+                            palette = palette,
+                        )
+                        Text(
+                            text = if (isBlocking) L10n.tr("待确认") else L10n.tr("待选"),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = tint,
+                        )
+                        BotCountCapsuleBadge(
+                            text = "$total",
+                            color = tint,
+                            background = tint.copy(alpha = 0.16f),
+                        )
+                        Text(
+                            text = previewTitle,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            Icons.Filled.ExpandLess,
+                            contentDescription = L10n.tr("展开决策卡"),
+                            tint = palette.muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            } else if (blockingItem != null) {
+                val action = blockingItem.pendingAction
+                BotWorkbenchCard(
+                    modifier = Modifier.testTag("orbis-bot-chat-blocking-dock"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OrbisBotStatusDot(status = "needs_you", palette = palette)
+                        Text(
+                            text = blockingItem.title,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.ink,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (decisions.isNotEmpty()) {
+                            BotCountCapsuleBadge(
+                                text = "+${decisions.size}",
+                                color = palette.accent,
+                                background = palette.accent.copy(alpha = 0.14f),
+                            )
+                        }
+                        IconButton(onClick = { collapsed = true }, modifier = Modifier.size(32.dp)) {
+                            Icon(Icons.Filled.ExpandMore, contentDescription = L10n.tr("收起决策卡"), tint = palette.muted)
+                        }
+                    }
+                    Text(
+                        text = if (action == null && blockingItem.agentKind == "claude") L10n.tr("等待电脑端处理，请检查 Claude Code 终端")
+                        else action?.prompt?.takeIf(String::isNotBlank)
+                            ?: action?.title?.takeIf(String::isNotBlank)
+                            ?: blockingItem.pendingPrompt?.takeIf(String::isNotBlank)
+                            ?: L10n.tr("需要你确认下一步操作"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (action != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (action.options.isNotEmpty()) {
+                                action.options.take(3).forEach { opt ->
+                                    val isApprove = opt.tone == "primary" || opt.id == "approve" || opt.id == "allow" || opt.id == "approve_once"
+                                    val isDanger = opt.tone == "danger" || opt.id == "reject" || opt.id == "deny"
+                                    val decision = botDockDecision(action.kind, opt.id)
+                                    NeumorphTextButton(
+                                        text = opt.label,
+                                        onClick = { onRespondItem(blockingItem, decision, opt.id) },
+                                        enabled = state.e2eReady && !state.botBusy,
+                                        filled = isApprove,
+                                        danger = isDanger,
+                                        dismissOnClick = false,
+                                    )
+                                }
+                            } else if (action.kind != "approval") {
+                                NeumorphTextButton(
+                                    text = L10n.tr("拒绝"),
+                                    onClick = { onRespondItem(blockingItem, "reject", null) },
+                                    enabled = state.e2eReady && !state.botBusy,
+                                    danger = true,
+                                    dismissOnClick = false,
+                                )
+                                NeumorphTextButton(
+                                    text = L10n.tr("批准一次"),
+                                    onClick = { onRespondItem(blockingItem, "approve_once", null) },
+                                    enabled = state.e2eReady && !state.botBusy,
+                                    filled = true,
+                                    dismissOnClick = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            } else if (decisions.isNotEmpty()) {
+                val safeIndex = activeIndex.coerceIn(0, decisions.lastIndex)
+                val decision = decisions[safeIndex]
+                val total = decisions.size
+                val compactRow = !decision.isMultiSelect && decision.options.size <= 3 &&
+                    decision.options.all { it.description.isNullOrBlank() && it.label.length <= 10 }
+
+                key(decision.decisionId) {
+                    BotWorkbenchCard(
+                        modifier = Modifier.testTag("orbis-bot-async-decision-card"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            OrbisBotStatusDot(
+                                status = if (snap.status == "running") "running" else "idle",
+                                palette = palette,
+                            )
+                            Text(
+                                text = decision.title,
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.ink,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (total > 1) {
+                                IconButton(
+                                    onClick = { activeIndex = (safeIndex - 1 + total) % total },
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(Icons.Filled.ChevronLeft, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                                }
+                                Text(
+                                    text = "${safeIndex + 1}/$total",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accent,
+                                )
+                                IconButton(
+                                    onClick = { activeIndex = (safeIndex + 1) % total },
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(Icons.Filled.ChevronRight, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = { collapsed = true },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.Filled.ExpandMore, contentDescription = L10n.tr("收起决策卡"), tint = palette.muted, modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = { onRespondDecision(decision.decisionId, "dismiss", null, null) },
+                                enabled = state.e2eReady,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(Icons.Filled.Close, contentDescription = L10n.tr("暂不处理"), tint = palette.muted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+
+                        if (decision.prompt.isNotBlank()) {
+                            Text(
+                                text = decision.prompt,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.muted,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        decision.defaultHint?.takeIf(String::isNotBlank)?.let { hint ->
+                            Text(
+                                text = hint,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.accent.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        if (customMode) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                NeumorphSurface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    style = NeumorphStyle.Pressed,
+                                    shadowScale = 0.4f,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        contentAlignment = Alignment.CenterStart,
+                                    ) {
+                                        if (customText.isEmpty()) {
+                                            Text(
+                                                text = L10n.tr("输入补充说明"),
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = palette.muted,
+                                            )
+                                        }
+                                        androidx.compose.foundation.text.BasicTextField(
+                                            value = customText,
+                                            onValueChange = { customText = it },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = palette.ink),
+                                            cursorBrush = androidx.compose.ui.graphics.SolidColor(palette.accent),
+                                            singleLine = true,
+                                        )
+                                    }
+                                }
+                                NeumorphTextButton(
+                                    text = L10n.tr("发送"),
+                                    onClick = {
+                                        val trimmed = customText.trim()
+                                        if (trimmed.isNotEmpty()) {
+                                            onRespondDecision(decision.decisionId, "custom", null, trimmed)
+                                            customText = ""
+                                            customMode = false
+                                        }
+                                    },
+                                    enabled = state.e2eReady && customText.isNotBlank(),
+                                    filled = true,
+                                    dismissOnClick = false,
+                                )
+                            }
+                        } else if (compactRow) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                decision.options.forEach { opt ->
+                                    val isDanger = opt.tone == "danger"
+                                    val isPrimary = opt.recommended || opt.tone == "primary"
+                                    NeumorphTextButton(
+                                        text = opt.label,
+                                        onClick = { onRespondDecision(decision.decisionId, "select", listOf(opt.id), null) },
+                                        enabled = state.e2eReady,
+                                        filled = isPrimary,
+                                        danger = isDanger,
+                                        dismissOnClick = false,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("orbis-bot-async-opt-${opt.id}"),
+                                    )
+                                }
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                decision.options.forEach { opt ->
+                                    val selected = opt.id in selectedIds
+                                    val isDanger = opt.tone == "danger"
+                                    val isPrimary = opt.recommended || opt.tone == "primary"
+                                    NeumorphSurface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = RemoteUi.TouchTarget)
+                                            .testTag("orbis-bot-async-opt-${opt.id}")
+                                            .clickable(
+                                                enabled = state.e2eReady,
+                                                role = Role.Button,
+                                            ) {
+                                                if (decision.isMultiSelect) {
+                                                    selectedIds = if (selected) selectedIds - opt.id else selectedIds + opt.id
+                                                } else {
+                                                    onRespondDecision(decision.decisionId, "select", listOf(opt.id), null)
+                                                }
+                                            },
+                                        shape = RoundedCornerShape(12.dp),
+                                        style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                        shadowScale = 0.4f,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            if (decision.isMultiSelect) {
+                                                Icon(
+                                                    if (selected) Icons.Filled.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                                    contentDescription = null,
+                                                    tint = if (selected) palette.accent else palette.muted,
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                            Column(
+                                                modifier = Modifier.weight(1f),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                            ) {
+                                                Text(
+                                                    text = opt.label,
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = when {
+                                                        isDanger -> palette.danger
+                                                        isPrimary || selected -> palette.accent
+                                                        else -> palette.ink
+                                                    },
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                opt.description?.takeIf(String::isNotBlank)?.let { desc ->
+                                                    Text(
+                                                        text = desc,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = palette.muted,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                            if (opt.recommended && !decision.isMultiSelect) {
+                                                BotStatusCapsuleBadge(
+                                                    text = L10n.tr("推荐"),
+                                                    color = palette.accent,
+                                                    background = palette.accent.copy(alpha = 0.14f),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (decision.isMultiSelect || decision.allowCustomInput) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                if (decision.allowCustomInput) {
+                                    TextButton(
+                                        onClick = {
+                                            customMode = !customMode
+                                            if (!customMode) customText = ""
+                                        },
+                                    ) {
+                                        Text(
+                                            text = if (customMode) L10n.tr("返回选项") else L10n.tr("补充说明"),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = palette.muted,
+                                        )
+                                    }
+                                } else {
+                                    Spacer(Modifier.width(1.dp))
+                                }
+                                if (decision.isMultiSelect && !customMode) {
+                                    NeumorphTextButton(
+                                        text = L10n.tr("确认选择"),
+                                        onClick = {
+                                            val ordered = decision.options.map { it.id }.filter { it in selectedIds }
+                                            if (ordered.isNotEmpty()) {
+                                                onRespondDecision(decision.decisionId, "select", ordered, null)
+                                                selectedIds = emptySet()
+                                            }
+                                        },
+                                        enabled = state.e2eReady && selectedIds.isNotEmpty(),
+                                        filled = true,
+                                        dismissOnClick = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Both pages stay composed: switching pages must not replace a draft or reset either scroll owner. */
 @Composable
 internal fun BotWorkspacePages(
@@ -3411,30 +3909,48 @@ internal fun OrbisBotWorkspaceScreen(
             },
         ) { onOpenWorkbench ->
             val botChipScrollState = rememberScrollState()
+            val phase = resolveBotChatPresentationPhase(
+                hasReadyChat = effectiveBotRuntime != null,
+                hasActiveRuntime = effectiveBotRuntime != null,
+                connected = state.e2eReady,
+                supportsHostBot = state.supportsHostBot,
+                botSnapshot = snap,
+                botBusy = state.botBusy,
+                botError = state.botError,
+            )
 
-            if (effectiveBotRuntime != null) {
-                // Runtime selection ownership lives in MainActivity (resolveBotTabRuntimeSelection) so blocking overlays
-                // and worker sessions can clear or switch selectedRuntimeId without underlay ping-pong sync storms.
-                OrbisBotTheme {
-                    ChatScreen(
-                        state = state,
-                        model = model,
-                        firstDraftSend = firstDraftSend,
-                        onFirstDraftSend = onFirstDraftSend,
-                        onAbandonLaunch = onAbandonLaunch,
-                        isBotMainChat = true,
-                        overrideRuntimeId = effectiveBotRuntime.runtimeId,
-                        botChipScrollState = botChipScrollState,
-                        onOpenBotSettings = onOpenBotSettings,
-                        onOpenBotDrawer = onOpenDrawer,
-                        showBotDrawerButton = showDrawerButton,
-                        onOpenWorkbench = onOpenWorkbench,
-                    )
+            AnimatedContent(
+                targetState = (phase == BotChatPresentationPhase.ActiveChat && effectiveBotRuntime != null) to snap?.botId,
+                transitionSpec = {
+                    fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn))) togetherWith
+                        fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut)))
+                },
+                label = "orbis-bot-chat-phase",
+            ) { (showActiveChat, _) ->
+                val activeRt = effectiveBotRuntime
+                if (showActiveChat && activeRt != null) {
+                    // Runtime selection ownership lives in MainActivity (resolveBotTabRuntimeSelection) so blocking overlays
+                    // and worker sessions can clear or switch selectedRuntimeId without underlay ping-pong sync storms.
+                    OrbisBotTheme {
+                        ChatScreen(
+                            state = state,
+                            model = model,
+                            firstDraftSend = firstDraftSend,
+                            onFirstDraftSend = onFirstDraftSend,
+                            onAbandonLaunch = onAbandonLaunch,
+                            isBotMainChat = true,
+                            overrideRuntimeId = activeRt.runtimeId,
+                            botChipScrollState = botChipScrollState,
+                            onOpenBotSettings = onOpenBotSettings,
+                            onOpenBotDrawer = onOpenDrawer,
+                            showBotDrawerButton = showDrawerButton,
+                            onOpenWorkbench = onOpenWorkbench,
+                        )
+                    }
+                } else {
+                    OrbisBotColdChat(state, model, activeBotRuntime, phase, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton, onOpenDownloads)
                 }
-                return@BotWorkspacePages
             }
-
-            OrbisBotColdChat(state, model, activeBotRuntime, autoWokenSessionKey, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton, onOpenDownloads)
         }
     }
 }
@@ -3444,7 +3960,7 @@ private fun OrbisBotColdChat(
     state: RemoteState,
     model: RemoteViewModel,
     activeBotRuntime: RuntimeSummary?,
-    autoWokenSessionKey: String?,
+    phase: BotChatPresentationPhase,
     onOpenBotSettings: () -> Unit,
     onOpenWorkbench: () -> Unit,
     onOpenDrawer: (() -> Unit)?,
@@ -3467,9 +3983,12 @@ private fun OrbisBotColdChat(
             draft = directiveInput.takeIf { overrideText == null })
     }
 
-    val autoWakePending = state.e2eReady && snap?.enabled == true && !snap.sessionId.isNullOrBlank() &&
-        activeBotRuntime == null && state.botError == null && autoWokenSessionKey != snap.sessionId
-    val waking = state.botBusy || autoWakePending
+    val waking = phase == BotChatPresentationPhase.Loading
+    val loadingStatusText = when {
+        !state.e2eReady -> L10n.tr("正在连接电脑…")
+        activeBotRuntime != null -> L10n.tr("正在加载会话…")
+        else -> L10n.tr("正在启动 Bot…")
+    }
     val canCompose = owner != null && state.supportsHostBot && snap?.enabled != false && !state.botBusy
     val canSend = canCompose && state.e2eReady
     val canSendDirective = canSend && directiveInput.isNotBlank()
@@ -3595,6 +4114,16 @@ private fun OrbisBotColdChat(
                 }
             },
         ) { innerPadding ->
+            if (waking) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .testTag("orbis-bot-loading-skeleton"),
+                ) {
+                    ChatTranscriptSkeleton(statusText = loadingStatusText)
+                }
+            } else {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -3713,6 +4242,7 @@ private fun OrbisBotColdChat(
                         }
                     }
                 }
+            }
             }
         }
     }

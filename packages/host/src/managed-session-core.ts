@@ -25,7 +25,11 @@ import {
 } from "@orbis/runtime-bridge";
 import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
-import type { BotEngineTranscriptStore, BotManagedSessionCallbacks } from "./bot-engine.js";
+import {
+  buildSegmentedStandbyEntries,
+  type BotEngineTranscriptStore,
+  type BotManagedSessionCallbacks,
+} from "./bot-engine.js";
 import {
   applySessionCapabilitiesPolicy,
   applySessionMetadataPolicy,
@@ -160,46 +164,24 @@ function* segmentAssistantText(
   type: "text" | "thinking",
   text: string,
 ): Generator<{ start: boolean; delta: string; content: ChatMessage["content"] }> {
-  const last = previous?.content.at(-1);
+  const last = previous?.content[0];
   let prefix = previous?.role === "assistant" && last?.type === type ? last.text : "";
-  const existingBlocks = previous?.role === "assistant" ? previous.content : [];
-  const otherBytes = existingBlocks.reduce((acc, b, idx) => {
-    if (idx === existingBlocks.length - 1 && b.type === type) return acc;
-    return acc + ("text" in b ? Buffer.byteLength(b.text, "utf8") : 0);
-  }, 0);
-
   let remaining = text;
-  let firstChunk = true;
   while (remaining.length > 0) {
-    const usedBytes = firstChunk ? otherBytes + Buffer.byteLength(prefix, "utf8") : Buffer.byteLength(prefix, "utf8");
+    const usedBytes = Buffer.byteLength(prefix, "utf8");
     const available = Math.max(0, SEGMENT_BUDGET_BYTES - usedBytes);
     const count = available > 0 ? encoder.encodeInto(remaining, segmentScratch.subarray(0, available)).read : 0;
     if (count > 0) {
       const delta = remaining.slice(0, count);
-      const nextText = prefix + delta;
-      const content: ChatMessage["content"] =
-        firstChunk && existingBlocks.length > 0 && prefix
-          ? [...existingBlocks.slice(0, -1), { type, text: nextText }]
-          : firstChunk && existingBlocks.length > 0 && !prefix && otherBytes + Buffer.byteLength(delta, "utf8") <= SEGMENT_BUDGET_BYTES
-            ? [...existingBlocks, { type, text: nextText }]
-            : [{ type, text: nextText }];
-      const start =
-        !firstChunk ||
-        existingBlocks.length === 0 ||
-        (!prefix && otherBytes + Buffer.byteLength(delta, "utf8") > SEGMENT_BUDGET_BYTES);
-      yield { start, delta, content };
+      yield { start: !prefix, delta, content: [{ type, text: prefix + delta }] };
       remaining = remaining.slice(count);
-      firstChunk = false;
-      prefix = "";
-    } else {
-      // Current message segment is full; flush into a brand-new segment on next iteration.
-      firstChunk = false;
-      prefix = "";
-      const fallbackCount = encoder.encodeInto(remaining, segmentScratch).read || 1;
-      const delta = remaining.slice(0, fallbackCount);
+    } else if (!prefix) {
+      const fallback = encoder.encodeInto(remaining, segmentScratch).read || 1;
+      const delta = remaining.slice(0, fallback);
       yield { start: true, delta, content: [{ type, text: delta }] };
-      remaining = remaining.slice(fallbackCount);
+      remaining = remaining.slice(fallback);
     }
+    prefix = "";
   }
 }
 
@@ -1038,6 +1020,14 @@ export class ManagedSessionCore {
 
   #beginTool(turn: ActiveTurnState, toolCallId: string, toolName: string, args?: Record<string, unknown>): void {
     const prev = turn.tools.get(toolCallId);
+    if (prev?.phase === "finished") return;
+    if (!prev && turn.assistant) {
+      const assistant = turn.assistant;
+      delete turn.assistant;
+      this.#commitMessage(turn, assistant);
+      this.#source?.discardLiveMessage(assistant.messageId);
+      this.#source?.flushPending();
+    }
     const wireId =
       prev?.tool.toolCallId ??
       `bot-tool:${createHash("sha256")
@@ -1055,8 +1045,6 @@ export class ManagedSessionCore {
         }
       }
     }
-    // Never regress an already-finished tool back to running or overwrite its original order.
-    const isFinished = prev?.phase === "finished";
     const summary = createToolSummary({
       tool: {
         agent: {
@@ -1067,20 +1055,17 @@ export class ManagedSessionCore {
         toolCallId: wireId,
       },
       toolName: toolName || prev?.toolName || "bot_tool",
-      phase: isFinished ? "finished" : "running",
+      phase: "running",
       turnId: prev?.turnId ?? turn.subTurnId,
       order: prev?.order ?? turn.tools.size,
       contents,
-      ...(isFinished && prev?.isError !== undefined ? { isError: prev.isError } : {}),
       ...(inputSummary ? { inputSummary } : {}),
-      ...(isFinished && prev?.resultSummary?.text ? { resultSummary: prev.resultSummary.text } : {}),
-      ...(isFinished && prev?.errorSummary?.text ? { errorSummary: prev.errorSummary.text } : {}),
     });
     turn.tools.set(toolCallId, summary);
     this.#source?.upsertMessage({
       message: { messageId: wireId, role: "tool", timestamp: Date.now(), content: [], toolSummary: summary },
-      finished: isFinished,
-      contentComplete: isFinished,
+      finished: false,
+      contentComplete: false,
     });
   }
 
@@ -1092,6 +1077,13 @@ export class ManagedSessionCore {
     isError: boolean,
   ): void {
     const prev = turn.tools.get(toolCallId);
+    if (prev?.phase === "finished") return;
+    if (!prev && turn.assistant) {
+      const assistant = turn.assistant;
+      delete turn.assistant;
+      this.#commitMessage(turn, assistant);
+      this.#source?.discardLiveMessage(assistant.messageId);
+    }
     const wireId =
       prev?.tool.toolCallId ??
       `bot-tool:${createHash("sha256")
@@ -1130,11 +1122,16 @@ export class ManagedSessionCore {
       ...(conciseResult ? (isError ? { errorSummary: conciseResult } : { resultSummary: conciseResult }) : {}),
     });
     turn.tools.set(toolCallId, summary);
-    this.#source?.upsertMessage({
-      message: { messageId: wireId, role: "tool", timestamp: Date.now(), content: [], toolSummary: summary },
-      finished: true,
-      contentComplete: true,
-    });
+    const toolMsg: ChatMessage = {
+      messageId: wireId,
+      role: "tool",
+      timestamp: Date.now(),
+      content: [],
+      toolSummary: summary,
+    };
+    this.#commitMessage(turn, toolMsg);
+    this.#source?.discardLiveMessage(wireId);
+    this.#source?.flushPending();
   }
 
   #commitMessage(turn: ActiveTurnState, message: ChatMessage): void {
@@ -1167,17 +1164,6 @@ export class ManagedSessionCore {
       delete turn.assistant;
       this.#commitMessage(turn, assistant);
       this.#source?.discardLiveMessage(assistant.messageId);
-    }
-    for (const summary of turn.tools.values()) {
-      if (summary.phase === "finished") {
-        this.#commitMessage(turn, {
-          messageId: summary.tool.toolCallId,
-          role: "tool",
-          timestamp: endedAt,
-          content: [],
-          toolSummary: summary,
-        });
-      }
     }
 
     const persisted = [...turn.subTurnPersisted];
@@ -1261,17 +1247,6 @@ export class ManagedSessionCore {
         const assistant = turn.assistant;
         delete turn.assistant;
         this.#commitMessage(turn, assistant);
-      }
-      for (const summary of turn.tools.values()) {
-        if (summary.phase === "finished") {
-          this.#commitMessage(turn, {
-            messageId: summary.tool.toolCallId,
-            role: "tool",
-            timestamp: endedAt,
-            content: [],
-            toolSummary: summary,
-          });
-        }
       }
     }
 
@@ -1469,29 +1444,8 @@ export class ManagedSessionCore {
     if (this.#hydrating) return this.#hydrating;
     const task = (async () => {
       const restored = await this.#options.transcript.read();
-      const entries: RemoteSessionEntry[] = [];
-      const notices = [...(this.#host?.getBotIdentity().notices ?? [])];
-      let index = 0;
-      for (const msg of restored) {
-        if (msg.role === "user") {
-          if (msg.text.trimStart().startsWith("[后台事件：")) continue;
-          while (notices.length && notices[0]!.timestamp < msg.timestamp) {
-            appendEntry(entries, notices.shift()!);
-          }
-        }
-        index += 1;
-        const content: ChatMessage["content"] = [];
-        if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
-        if (msg.text) content.push({ type: "text", text: msg.text });
-        if (content.length === 0) continue;
-        appendEntry(entries, {
-          messageId: `bot-restored:${this.#options.botId}:${index}`,
-          role: msg.role,
-          content,
-          timestamp: msg.timestamp,
-        });
-      }
-      for (const notice of notices) appendEntry(entries, notice);
+      const notices = this.#host?.getBotIdentity().notices ?? [];
+      const entries = buildSegmentedStandbyEntries(this.#options.botId, restored, notices);
       if (this.#entries.length === 0) {
         this.#entries = entries;
       }

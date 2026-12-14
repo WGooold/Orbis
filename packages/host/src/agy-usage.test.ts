@@ -138,6 +138,22 @@ describe("AGY-23 subscription quota", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("reads Enterprise OAuth tokens from non-default instanceId profiles", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-agy-instance-"));
+    try {
+      const instanceId = "orbis:agy:account:ent-2";
+      const profile = agyProfile(root, business.authMethod, instanceId);
+      await mkdir(join(profile.geminiDir, profile.appDataDir), { recursive: true });
+      await writeFile(
+        join(profile.geminiDir, profile.appDataDir, "antigravity-oauth-token"),
+        JSON.stringify({ token: { access_token: "oauth-access-secret", refresh_token: "refresh-secret", expiry: "2099-01-01T00:00:00Z" } }),
+      );
+      const fetcher = fetchResult({ buckets: [{ bucketId: "gemini-pro", window: "5h", remainingFraction: 0.6 }] });
+      const quota = await queryAgySubscriptionQuota(root, business, fetcher, Date.parse("2026-11-27T00:00:00Z"), instanceId);
+      expect(quota.windows[0]?.remainingPercent).toBe(60);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("decodes Go keyring's byte-preserving encodings and macOS security hex output", () => {
     expect(decodeAgyKeyringSecret(Buffer.from(`go-keyring-base64:${Buffer.from("secret").toString("base64")}`))).toBe("secret");
     expect(decodeAgyKeyringSecret(Buffer.from(`go-keyring-encoded:${Buffer.from("secret").toString("hex")}`))).toBe("secret");

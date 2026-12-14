@@ -689,4 +689,118 @@ describe("host-bot protocol (ADR-0107 v2)", () => {
       snapshot: { ...snapshot, spawnMode: "headless" },
     }).success).toBe(false);
   });
+
+  it("validates async decision cards on snapshot and host.bot.decision.respond requests (BOT-DECISION-01)", () => {
+    const decision = {
+      decisionId: "dec-1",
+      title: "是否同步修改 Android",
+      prompt: "我先修 iOS 端，你顺手定一下要不要一起改 Android 端",
+      options: [
+        { id: "both", label: "双端一起改", description: "保持双端行为一致", recommended: true, tone: "primary" as const },
+        { id: "ios_only", label: "先只改 iOS" },
+      ],
+      selectionMode: "single" as const,
+      allowCustomInput: true,
+      defaultHint: "默认先修 iOS 端",
+      relatedItemId: "item-42",
+      replaceKey: "platform-scope",
+      createdAt: 1000,
+      updatedAt: 1000,
+      expiresAt: 2000,
+    };
+
+    const snap: HostBotSnapshot = {
+      revision: 9,
+      enabled: true,
+      name: "Orbis Bot",
+      availableAgents: ["codex"],
+      homeDir: "/Users/test/.orbis/bot/home",
+      worktreeRoot: null,
+      sessionId: "orbis-bot",
+      runtimeId: ORBIS_BOT_RUNTIME_ID,
+      status: "running",
+      soul: "Rule",
+      memory: "",
+      runningCount: 1,
+      needsYouCount: 0,
+      items: [],
+      asyncDecisions: [decision],
+      bots: [
+        {
+          id: "default",
+          name: "Orbis Bot",
+          enabled: true,
+          status: "running",
+          runtimeId: ORBIS_BOT_RUNTIME_ID,
+          runningCount: 1,
+          needsYouCount: 0,
+          asyncDecisionCount: 1,
+          updatedAt: 1000,
+        },
+      ],
+    };
+
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-dec-snap",
+      snapshot: snap,
+    }).success).toBe(true);
+
+    // Valid responses: single-select, multi-select with note, custom text, dismiss
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.decision.respond",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-d1",
+      botId: "default",
+      decisionId: "dec-1",
+      action: "select",
+      optionIds: ["both"],
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.decision.respond",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-d2",
+      decisionId: "dec-1",
+      action: "select",
+      optionIds: ["both", "ios_only"],
+      note: "先跑单测",
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.decision.respond",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-d3",
+      decisionId: "dec-1",
+      action: "custom",
+      note: "顺便也检查下桌面端",
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.decision.respond",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-d4",
+      decisionId: "dec-1",
+      action: "dismiss",
+    }).success).toBe(true);
+
+    // Invalid responses rejected strictly
+    for (const invalid of [
+      { action: "select" },
+      { action: "select", optionIds: [] },
+      { action: "custom" },
+      { action: "custom", note: "   " },
+      { action: "custom", note: "ok", optionIds: ["both"] },
+      { action: "dismiss", optionIds: ["both"] },
+      { action: "select", optionIds: ["both"], extra: true },
+    ]) {
+      expect(DeviceE2ePayloadSchema.safeParse({
+        type: "host.bot.decision.respond",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-bad",
+        decisionId: "dec-1",
+        ...invalid,
+      }).success).toBe(false);
+    }
+  });
 });

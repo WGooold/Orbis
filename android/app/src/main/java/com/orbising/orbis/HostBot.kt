@@ -45,7 +45,41 @@ internal fun resolveEffectiveBotMode(
     appMode: OrbisAppMode,
     supportsHostBot: Boolean,
     botSnapshot: HostBotSnapshotUi?,
-): Boolean = supportsHostBot && botSnapshot?.enabled != false && appMode == OrbisAppMode.Bot
+    capabilitiesKnown: Boolean = true,
+): Boolean = (supportsHostBot || !capabilitiesKnown) && botSnapshot?.enabled != false && appMode == OrbisAppMode.Bot
+
+internal enum class BotChatPresentationPhase {
+    ActiveChat,
+    Loading,
+    Error,
+    ColdEmpty,
+}
+
+/**
+ * Prevents the Bot page from flashing the default welcome/cold shell while
+ * connecting, fetching the initial snapshot, waking an existing session, or
+ * binding the active Bot runtime to ChatScreen.
+ */
+internal fun resolveBotChatPresentationPhase(
+    hasReadyChat: Boolean,
+    hasActiveRuntime: Boolean,
+    connected: Boolean,
+    supportsHostBot: Boolean,
+    botSnapshot: HostBotSnapshotUi?,
+    botBusy: Boolean,
+    botError: String?,
+): BotChatPresentationPhase {
+    if (hasReadyChat) return BotChatPresentationPhase.ActiveChat
+    if (hasActiveRuntime) return BotChatPresentationPhase.Loading
+    if (botBusy) return BotChatPresentationPhase.Loading
+    if (!botError.isNullOrBlank()) return BotChatPresentationPhase.Error
+    if (!connected) return BotChatPresentationPhase.Loading
+    if (supportsHostBot && botSnapshot == null) return BotChatPresentationPhase.Loading
+    if (botSnapshot?.enabled == true && !botSnapshot.sessionId.isNullOrBlank()) {
+        return BotChatPresentationPhase.Loading
+    }
+    return BotChatPresentationPhase.ColdEmpty
+}
 
 data class BotPendingActionOptionUi(
     val id: String,
@@ -64,6 +98,31 @@ data class BotPendingActionUi(
     val allowsFreeform: Boolean = false,
     val createdAt: Long = 0L,
 )
+
+data class BotAsyncDecisionOptionUi(
+    val id: String,
+    val label: String,
+    val description: String? = null,
+    val recommended: Boolean = false,
+    val tone: String? = null,
+)
+
+data class BotAsyncDecisionUi(
+    val decisionId: String,
+    val title: String,
+    val prompt: String = "",
+    val options: List<BotAsyncDecisionOptionUi> = emptyList(),
+    val selectionMode: String = "single",
+    val allowCustomInput: Boolean = true,
+    val defaultHint: String? = null,
+    val relatedItemId: String? = null,
+    val replaceKey: String? = null,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val expiresAt: Long? = null,
+) {
+    val isMultiSelect: Boolean get() = selectionMode == "multi"
+}
 
 data class BotDeskSessionUi(
     val runtimeId: String,
@@ -257,6 +316,7 @@ data class BotSummaryUi(
     val homeDir: String? = null,
     val runningCount: Int = 0,
     val needsYouCount: Int = 0,
+    val asyncDecisionCount: Int = 0,
     val isDefault: Boolean = false,
     val decisionMode: String? = null,
     val projectDirs: List<String> = emptyList(),
@@ -301,6 +361,7 @@ data class HostBotSnapshotUi(
     val deskDigest: BotDeskDigestUi? = null,
     val settledRecords: List<BotSettledRecordUi> = emptyList(),
     val collabGroups: List<BotCollabGroupUi> = emptyList(),
+    val asyncDecisions: List<BotAsyncDecisionUi> = emptyList(),
     val botId: String = "default",
     val specialty: String? = null,
     val avatarColor: String? = null,
@@ -518,6 +579,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         deskDigest = parseBotDeskDigest(obj["deskDigest"] as? JsonObject),
         settledRecords = settled,
         collabGroups = parseBotCollabGroups(obj["collabGroups"] as? JsonArray),
+        asyncDecisions = parseBotAsyncDecisions(obj["asyncDecisions"] as? JsonArray),
         botId = explicitBotId ?: "default",
         specialty = obj["specialty"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         avatarColor = obj["avatarColor"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
@@ -594,6 +656,47 @@ private fun parseBotTemplates(arr: JsonArray?): List<BotTemplateUi> {
     }
 }
 
+internal fun parseBotAsyncDecisions(arr: JsonArray?): List<BotAsyncDecisionUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val row = el as? JsonObject ?: return@mapNotNull null
+        val decisionId = row["decisionId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val title = row["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val options = (row["options"] as? JsonArray).orEmpty().mapNotNull { optEl ->
+            val opt = optEl as? JsonObject ?: return@mapNotNull null
+            val id = opt["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            val label = opt["label"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            BotAsyncDecisionOptionUi(
+                id = id,
+                label = label,
+                description = opt["description"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+                recommended = opt["recommended"]?.jsonPrimitive?.booleanOrNull ?: false,
+                tone = opt["tone"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            )
+        }
+        if (options.isEmpty()) return@mapNotNull null
+        val mode = if (row["selectionMode"]?.jsonPrimitive?.contentOrNull == "multi") "multi" else "single"
+        BotAsyncDecisionUi(
+            decisionId = decisionId,
+            title = title,
+            prompt = row["prompt"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim().orEmpty(),
+            options = options,
+            selectionMode = mode,
+            allowCustomInput = row["allowCustomInput"]?.jsonPrimitive?.booleanOrNull ?: true,
+            defaultHint = row["defaultHint"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            relatedItemId = row["relatedItemId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            replaceKey = row["replaceKey"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            createdAt = row["createdAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            updatedAt = row["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            expiresAt = row["expiresAt"]?.jsonPrimitive?.longOrNull,
+        )
+    }
+}
+
 internal fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
     if (arr == null) return emptyList()
     return arr.mapNotNull { el ->
@@ -613,6 +716,7 @@ internal fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
             homeDir = o["homeDir"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             runningCount = o["runningCount"]?.jsonPrimitive?.intOrNull ?: 0,
             needsYouCount = o["needsYouCount"]?.jsonPrimitive?.intOrNull ?: 0,
+            asyncDecisionCount = o["asyncDecisionCount"]?.jsonPrimitive?.intOrNull ?: 0,
             isDefault = o["isDefault"]?.jsonPrimitive?.booleanOrNull ?: (id == "default"),
             decisionMode = decisionModeOf(o),
             projectDirs = (o["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
@@ -737,12 +841,50 @@ internal data class BotOpening(val requestId: String, val botId: String, val dra
     }
 }
 
+// host.bot can install a provisional foreman without runtime.online. Re-read
+// after an engine change even though the Bot keeps both routing identifiers.
+internal fun RemoteState.botControlsRefreshTarget(previous: RemoteState): String? {
+    val snap = botSnapshot?.takeIf { it.enabled } ?: return null
+    val id = snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)
+    val session = snap.sessionId?.takeIf(String::isNotBlank) ?: id
+    if (runtimes[id]?.sessionId != session) return null
+    val old = previous.botSnapshot
+    return id.takeIf { old == null || !old.enabled || old.botId != snap.botId || old.engineKind != snap.engineKind ||
+        previous.runtimes[id]?.sessionId != session || old.runtimeId != snap.runtimeId || old.sessionId != snap.sessionId }
+}
+
 /** Only the selected Bot's own runtime may dispatch commands from the embedded composer. */
 internal fun RemoteState.ownsBotComposer(runtimeId: String, sessionId: String?): Boolean {
     val actual = runtimes[runtimeId] ?: return false
     return supportsHostBot && sessionId != null && selectedRuntimeId == runtimeId && actual.sessionId == sessionId &&
         isBotMainRuntime(actual, botSnapshot)
 }
+
+// Bot engine switches keep both routing IDs. Key the editor and its delayed
+// callback by the same immutable permission snapshot, not just the composer.
+internal data class BotPermissionTarget(
+    val hostId: String,
+    val botId: String,
+    val runtimeId: String,
+    val sessionId: String,
+    val engineKind: String,
+    val modelEpoch: String?,
+    val revision: Long?,
+    val management: RuntimePermissionManagement,
+)
+
+internal fun RemoteState.botPermissionTarget(runtimeId: String, sessionId: String?): BotPermissionTarget? {
+    if (sessionId == null || !ownsBotComposer(runtimeId, sessionId)) return null
+    val snapshot = botSnapshot ?: return null
+    val runtime = runtimes[runtimeId] ?: return null
+    if (runtime.domainAvailability["permissions"] != "ready") return null
+    val permissions = agentStateSnapshots["agent|${runtime.agentKind.orEmpty()}|$sessionId"]?.domains?.get("permissions")
+    return BotPermissionTarget(hostId ?: return null, snapshot.botId, runtimeId, sessionId, snapshot.engineKind,
+        permissions?.modelEpoch, permissions?.revision, runtime.permissionManagement ?: return null)
+}
+
+internal fun RemoteState.canApplyBotPermissions(target: BotPermissionTarget): Boolean =
+    e2eReady && !botBusy && botPermissionTarget(target.runtimeId, target.sessionId) == target
 
 internal fun isBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
     if (snap == null || !snap.enabled) return false
@@ -926,6 +1068,27 @@ internal fun buildHostBotRespondPayload(
     put("decision", decision)
     if (!optionId.isNullOrBlank()) put("optionId", optionId)
     if (!note.isNullOrBlank()) put("note", note)
+}
+
+internal fun buildHostBotDecisionRespondPayload(
+    v: Int,
+    reqId: String,
+    decisionId: String,
+    action: String,
+    optionIds: List<String>? = null,
+    note: String? = null,
+    botId: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.decision.respond")
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    put("decisionId", decisionId)
+    put("action", action)
+    val cleanedIds = optionIds?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    if (cleanedIds.isNotEmpty()) put("optionIds", JsonArray(cleanedIds.map(::JsonPrimitive)))
+    val trimmedNote = note?.trim().orEmpty()
+    if (trimmedNote.isNotEmpty()) put("note", trimmedNote)
 }
 
 internal fun buildHostBotControlPayload(
@@ -1118,6 +1281,7 @@ internal fun projectOptimisticBotSelection(
         items = emptyList(),
         settledRecords = emptyList(),
         collabGroups = emptyList(),
+        asyncDecisions = emptyList(),
         deskDigest = null,
     )
     val optimisticSnap = base.copy(

@@ -1479,7 +1479,7 @@ export class DesktopRuntime {
             return this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified);
           },
           agySubscriptionSupported: () => this.#agySubscriptionSupported(),
-          queryAgySubscription: () => queryAgySubscriptionQuota(this.#stateDir, this.#agyAuthConfig()),
+          queryAgySubscription: () => queryAgySubscriptionQuota(this.#stateDir, this.#agyAuthConfig(), undefined, Date.now(), this.#agyInstanceId()),
           createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() }), hostId, agySubmissionFence(this.#stateDir)),
         } : {}),
         ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),
@@ -2494,6 +2494,18 @@ export class DesktopRuntime {
     return fetchProviderModels(await this.#resolveStoredModelFetchCredential(selected, id, preview.fields));
   }
   async querySubscription(kind: string, id: string): ReturnType<ProviderManager["querySubscription"]> {
+    if (kind === "agy") {
+      if (this.#qa) throw new ProviderError("当前环境不支持 Antigravity 订阅配额查询");
+      const trimmedId = id.trim();
+      const providers = await this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified);
+      if (trimmedId && trimmedId !== "antigravity" && !providers.some(p => p.id === trimmedId && p.enabled)) {
+        throw new ProviderError("请先切换到该 Antigravity 账号，再查询当前订阅配额");
+      }
+      if (!this.#agySubscriptionSupported()) {
+        throw new ProviderError("当前 Antigravity 认证不提供 Google 账号订阅配额");
+      }
+      return queryAgySubscriptionQuota(this.#stateDir, this.#agyAuthConfig(), undefined, Date.now(), this.#agyInstanceId());
+    }
     const selected = providerKind(kind);
     const current = await this.#requireProviderEnabled(selected);
     return this.#providers.querySubscription(selected, id, current);
@@ -3208,6 +3220,26 @@ export class DesktopRuntime {
       decision: decision as import("@orbis/protocol").HostBotRespondDecision,
       ...(typeof input.optionId === "string" ? { optionId: input.optionId } : {}),
       ...(typeof input.note === "string" ? { note: input.note } : {}),
+    });
+  }
+
+  respondBotDecision(input: Record<string, unknown>) {
+    const decisionId = typeof input.decisionId === "string" ? input.decisionId.trim() : "";
+    const action = typeof input.action === "string" ? input.action.trim() : "";
+    if (!decisionId) throw new BotError("缺少决策卡片标识");
+    if (action !== "select" && action !== "custom" && action !== "dismiss") {
+      throw new BotError("不支持的决策卡片操作");
+    }
+    const optionIds = Array.isArray(input.optionIds)
+      ? input.optionIds.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+      : undefined;
+    const note = typeof input.note === "string" ? input.note : undefined;
+    return this.#bot.respondAsyncDecision({
+      ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
+      decisionId,
+      action,
+      ...(optionIds && optionIds.length > 0 ? { optionIds } : {}),
+      ...(note !== undefined ? { note } : {}),
     });
   }
 

@@ -9,19 +9,27 @@ import {
   type AgyApprovalMode,
 } from "./agy-permissions.js";
 import { record, type AcpRequest, type JsonObject } from "./acp-client.js";
+import type { SessionToolApprovalContext } from "./session-profile.js";
 
 const extensionId = "orbis.agy.acp";
 export const cancelAgyPermission = (rpc: AcpRequest): void => rpc.respond({ outcome: { outcome: "cancelled" } });
 const selectPermission = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
 
+export interface AgyTrackedToolContext {
+  readonly kind?: string | undefined;
+  readonly acpTitle?: string | undefined;
+  readonly toolName?: string | undefined;
+  readonly rawInput?: unknown;
+}
+
 export interface AgyApprovalsOptions {
-  readonly autoApproveTool?: ((toolName: string, kind?: string) => boolean) | undefined;
+  readonly autoApproveTool?: ((toolName: string, kind?: string, context?: SessionToolApprovalContext) => boolean) | undefined;
   readonly richInteractions?: boolean | undefined;
 }
 
 /** The native callback and options stay in the owned connection. App IDs cannot select an unoffered option. */
 export class AgyApprovals {
-  readonly #pending = new Map<string, { rpc: AcpRequest; request: InteractionRequest; decode: (response: InteractionResponse) => JsonObject | undefined; timer: NodeJS.Timeout; childId?: string }>();
+  readonly #pending = new Map<string, { rpc: AcpRequest; request: InteractionRequest; decode: (response: InteractionResponse) => JsonObject | undefined; timer: NodeJS.Timeout; childId?: string; toolCallId?: string }>();
   constructor(
     private readonly runtimeId: string,
     private readonly emit: (event: RuntimeEvent) => void,
@@ -36,8 +44,12 @@ export class AgyApprovals {
     return ids;
   }
 
-  add(rpc: AcpRequest, mode: AgyApprovalMode, trackedKind?: string): void {
-    const childId = agyChildIdFromToolCallId(record(rpc.params.toolCall).toolCallId);
+  add(rpc: AcpRequest, mode: AgyApprovalMode, tracked?: string | AgyTrackedToolContext): void {
+    const trackedCtx: AgyTrackedToolContext | undefined = typeof tracked === "string" ? { kind: tracked } : tracked;
+    const trackedKind = trackedCtx?.kind;
+    const rawToolCallId = record(rpc.params.toolCall).toolCallId;
+    const toolCallId = typeof rawToolCallId === "string" && rawToolCallId ? rawToolCallId : undefined;
+    const childId = agyChildIdFromToolCallId(rawToolCallId);
     if (rpc.method === "elicitation/create") {
       if (this.options?.richInteractions === false) { rpc.respond({ action: "decline" }); return; }
       const form = agyElicitation(rpc.params);
@@ -46,7 +58,7 @@ export class AgyApprovals {
       this.#add(rpc, { ...this.#identity(), title: message || "Antigravity CLI", kind: "questionnaire", questions: form.questions }, response => {
         const content = form.decode(response);
         return content ? { action: "accept", content } : undefined;
-      }, childId);
+      }, childId, toolCallId);
       return;
     }
     const options = rpc.params.options;
@@ -75,7 +87,14 @@ export class AgyApprovals {
     const [once, anotherOnce] = selectable.filter(option => option.kind === "allow_once");
     // Prefer structured tool.name over display title so a spoofed title cannot shadow a real tool name;
     // never bypass interaction_* / agy.security.warning / kind-mismatch / restricted side-effect kinds.
-    const approvalCandidateName = rawName || rawTitle;
+    const approvalCandidateName = rawName || rawTitle || trackedCtx?.acpTitle || trackedCtx?.toolName || "";
+    const approvalContext: SessionToolApprovalContext = {
+      ...(rawName ? { rawName } : {}),
+      ...(rawTitle ? { rawTitle } : {}),
+      ...(trackedCtx?.acpTitle ? { trackedTitle: trackedCtx.acpTitle } : {}),
+      ...(trackedCtx?.toolName ? { trackedToolName: trackedCtx.toolName } : {}),
+      rawInput: tool.rawInput !== undefined ? tool.rawInput : trackedCtx?.rawInput,
+    };
     const customAutoApproved = Boolean(
       once &&
         !anotherOnce &&
@@ -83,7 +102,7 @@ export class AgyApprovals {
         approvalCandidateName &&
         isSafeAgyAutoApprovalRequest(rpc.params, once.meta, trackedKind) &&
         !(effectiveKind && RESTRICTED_AGY_TOOL_KINDS.has(effectiveKind)) &&
-        this.options.autoApproveTool(approvalCandidateName, effectiveKind),
+        this.options.autoApproveTool(approvalCandidateName, effectiveKind, approvalContext),
     );
     if (
       once &&
@@ -104,15 +123,24 @@ export class AgyApprovals {
     this.#add(rpc, { ...this.#identity(), kind: "select", title, toolName: title.slice(0, 256), options: visible }, response => {
       const optionId = response.kind === "select" ? choices.get(response.value) : undefined;
       return optionId ? selectPermission(optionId) : undefined;
-    }, childId);
+    }, childId, toolCallId);
+  }
+
+  cancelForToolCall(toolCallId: string): void {
+    if (!toolCallId || this.#pending.size === 0) return;
+    const matching: string[] = [];
+    for (const [requestId, item] of this.#pending) {
+      if (item.toolCallId === toolCallId) matching.push(requestId);
+    }
+    for (const requestId of matching) this.#cancel(requestId, "cancelled");
   }
 
   #identity() { return { runtimeId: this.runtimeId, requestId: randomUUID(), extensionId, expiresAt: Date.now() + 120_000 }; }
 
-  #add(rpc: AcpRequest, request: InteractionRequest, decode: (response: InteractionResponse) => JsonObject | undefined, childId?: string): void {
+  #add(rpc: AcpRequest, request: InteractionRequest, decode: (response: InteractionResponse) => JsonObject | undefined, childId?: string, toolCallId?: string): void {
     const timer = setTimeout(() => this.#cancel(request.requestId, "timeout"), request.expiresAt - Date.now());
     timer.unref();
-    this.#pending.set(request.requestId, { rpc, request, decode, timer, ...(childId ? { childId } : {}) });
+    this.#pending.set(request.requestId, { rpc, request, decode, timer, ...(childId ? { childId } : {}), ...(toolCallId ? { toolCallId } : {}) });
     this.emit({ type: "interaction.requested", request });
     this.onChange?.();
   }

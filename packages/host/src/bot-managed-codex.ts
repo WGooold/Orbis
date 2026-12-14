@@ -20,6 +20,7 @@ import { CODEX_STARTUP_ARGS, codexWorkspaceApprovalArgs } from "./agent-startup.
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import {
   BotEngineTranscriptStore,
+  buildSegmentedStandbyEntries,
   isOrbisBotMcpToolName,
   type BotEngineAdapter,
   type BotEngineCapabilities,
@@ -219,6 +220,7 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
   #permissionMode: CodexBotPermissionMode;
   #lastPromptDigest: string | null = null;
   #lastLiveMetadata: RuntimeMetadata | null = null;
+  #lastLiveCommands: readonly RuntimeSlashCommand[] | null = null;
   #closed = false;
 
   readonly toolContents: ToolContentReader = {
@@ -328,7 +330,20 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
       label: p.label,
       description: p.description,
     }));
+    const mapOptions = (name: "model" | "thinking"): BotEngineCapabilityOption[] | undefined => {
+      const raw = this.#lastLiveCommands?.find((c) => c.name === name)?.argument?.options;
+      if (!raw || raw.length === 0) return undefined;
+      return raw.map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+        ...(opt.description ? { description: opt.description } : {}),
+      }));
+    };
+    const models = mapOptions("model");
+    const thinkingLevels = mapOptions("thinking");
     return {
+      ...(models ? { models } : {}),
+      ...(thinkingLevels ? { thinkingLevels } : {}),
       permissionModes,
       currentModel,
       currentModelInfo: modelInfo,
@@ -861,6 +876,9 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
           this.#host?.onStateChanged?.();
           return;
         }
+        if (event.type === "runtime.capabilities") {
+          this.#lastLiveCommands = event.capabilities.commands;
+        }
         this.#host?.onEvent(event);
       },
     });
@@ -973,29 +991,8 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
     if (this.#standbyHydrating) return this.#standbyHydrating;
     const task = (async () => {
       const restored = await this.#transcript.read();
-      const entries: RemoteSessionEntry[] = [];
-      const notices = [...(this.#host?.getBotIdentity().notices ?? [])];
-      let index = 0;
-      for (const msg of restored) {
-        if (msg.role === "user") {
-          if (msg.text.trimStart().startsWith("[后台事件：")) continue;
-          while (notices.length && notices[0]!.timestamp < msg.timestamp) {
-            appendStandbyEntry(entries, notices.shift()!);
-          }
-        }
-        index += 1;
-        const content: ChatMessage["content"] = [];
-        if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
-        if (msg.text) content.push({ type: "text", text: msg.text });
-        if (content.length === 0) continue;
-        appendStandbyEntry(entries, {
-          messageId: `bot-restored:${this.#options.botId}:${index}`,
-          role: msg.role,
-          content,
-          timestamp: msg.timestamp,
-        });
-      }
-      for (const notice of notices) appendStandbyEntry(entries, notice);
+      const notices = this.#host?.getBotIdentity().notices ?? [];
+      const entries = buildSegmentedStandbyEntries(this.#options.botId, restored, notices);
       if (!this.#handle && this.#standbyEntries.length === 0) {
         this.#standbyEntries = entries;
       }

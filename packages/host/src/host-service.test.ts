@@ -72,6 +72,7 @@ import { type RelayServer } from "@orbis/relay";
 import { createBusinessRelayServer as createRelayServer, relayBusinessHostOptions } from "./fixtures/relay-business-transport.js";
 
 import type { HermesGatewayRpcClient } from "./hermes-gateway-rpc.js";
+import { BotManager } from "./bot-manager.js";
 import { HostService, channelForDeviceMessage } from "./host-service.js";
 import { HostRelayClient } from "./relay-client.js";
 import * as pushRelayConfig from "./config.js";
@@ -816,6 +817,39 @@ describe("host end-to-end over relay", () => {
   let stateDir: string | undefined;
   let proxy: TcpProxy | undefined;
 
+  it("forwards native Bot approval choices and resolves default approve/deny against the live menu", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-approval-"));
+    relay = await startRelay(stateDir);
+    const bot = new BotManager(stateDir);
+    const attach = vi.spyOn(bot, "attachHost");
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      stateDir, botManager: bot, reconnect: false, lan: false });
+    await host.start();
+    const callbacks = attach.mock.calls[0]![0]!;
+    const { url, token } = host.loopback!.descriptor!;
+    const runtimeId = "pi-bot-approval";
+    runtime = await TestRuntime.connect({ url, token, metadata: { runtimeId, sessionId: "native", name: "fixture", cwd: stateDir, status: "running" } });
+    await runtime.next();
+    let seq = 0;
+    const submit = async (decision: "approve" | "deny", values?: string[], optionId?: string) => {
+      const key = { runtimeId, requestId: `approval-${++seq}`, extensionId: "ask" };
+      runtime!.publish(seq, { type: "interaction.requested", request: { ...key, title: "Proceed?", expiresAt: Date.now() + 60_000,
+        ...(values ? { kind: "select" as const, options: values.map(value => ({ value, label: value })) } : { kind: "confirm" as const }) } });
+      await vi.waitFor(async () => expect(await callbacks.listApprovals!({ runtimeId })).toContainEqual(expect.objectContaining(key)));
+      expect(await callbacks.respondApproval!({ ...key, decision, reason: "test", ...(optionId ? { optionId } : {}) })).toMatchObject({ ok: true });
+      return (await runtime!.next()).command;
+    };
+    expect(await submit("approve")).toMatchObject({ response: { kind: "confirm", value: true } });
+    expect(await submit("deny")).toMatchObject({ response: { kind: "confirm", value: false } });
+    const choices = ["reject_once", "allow_always", "allow_once"];
+    expect(await submit("approve", choices)).toMatchObject({ response: { kind: "select", value: "allow_once" } });
+    expect(await submit("approve", choices, "allow_always")).toMatchObject({ response: { kind: "select", value: "allow_always" } });
+    expect(await submit("deny", choices)).toMatchObject({ response: { kind: "select", value: "reject_once" } });
+    expect(await submit("deny", ["accept"])).toMatchObject({ response: { kind: "cancel" } });
+    expect(await submit("approve", ["reject", "other", "accept"])).toMatchObject({ response: { kind: "select", value: "accept" } });
+    expect(await submit("approve", ["deny", "other"])).toMatchObject({ response: { kind: "select", value: "other" } });
+  });
+
   it("persists Android version reports received only through the encrypted device channel", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-android-version-e2e-"));
     relay = await startRelay(stateDir);
@@ -927,6 +961,100 @@ describe("host end-to-end over relay", () => {
     expect(failure).toMatchObject({ type: "provider.subscription.result", requestId: "quota-failed", id: claude.id, error: expect.any(String) });
     expect(JSON.stringify(failure)).not.toContain("secret-upstream-body");
     query.mockRestore();
+  });
+
+  it("exposes subscription quota queries for codex, claude, and agy to BotManager without leaking upstream errors", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-quota-e2e-"));
+    relay = await startRelay(stateDir);
+    const paths = { pi: join(stateDir, "pi"), codex: join(stateDir, "codex"), dsh: join(stateDir, "dsh") };
+    await mkdir(paths.codex, { recursive: true });
+    await writeFile(join(paths.codex, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "local-only", account_id: "account" } }));
+    const providers = new ProviderManager(stateDir, paths);
+    const claudeOfficial = (await providers.list("claude"))[0]!;
+    await providers.switch("claude", claudeOfficial.id);
+    const codexOfficial = (await providers.list("codex"))[0]!;
+    await providers.switch("codex", codexOfficial.id);
+    const claudeQuota = {
+      checkedAt: 100,
+      windows: [
+        { name: "five_hour" as const, remainingPercent: 82, resetsAt: 200 },
+        { name: "seven_day" as const, remainingPercent: 64, resetsAt: 300 },
+      ],
+    };
+    const agyQuota = {
+      checkedAt: 101,
+      windows: [
+        { name: "five_hour" as const, remainingPercent: 75, resetsAt: 210 },
+        { name: "seven_day" as const, remainingPercent: 50, resetsAt: 310 },
+      ],
+      pools: [
+        {
+          id: "gemini",
+          label: "Gemini",
+          windows: [
+            { name: "five_hour" as const, remainingPercent: 75, resetsAt: 210 },
+            { name: "seven_day" as const, remainingPercent: 50, resetsAt: 310 },
+          ],
+        },
+      ],
+    };
+    const queryProviderSub = vi.spyOn(providers, "querySubscription").mockImplementation(async (kind) => {
+      if (kind === "claude") return claudeQuota;
+      throw new Error("raw-secret-upstream-error");
+    });
+    let agyQuotaEnabled = true;
+    const queryAgySubscription = vi.fn(async () => agyQuota);
+    const bot = new BotManager(stateDir);
+    const attach = vi.spyOn(bot, "attachHost");
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      stateDir,
+      botManager: bot,
+      providers,
+      reconnect: false,
+      lan: false,
+      createAgyRuntime: () => new AgyRuntime(async () => { throw new Error("fixture AGY process is not started"); }),
+      agyCredentialConfigured: () => true,
+      agyCredentialVerified: () => true,
+      agyListProviders: async () => [{
+        id: "agy-1", kind: "agy", name: "alice@gmail.com", enabled: true, mode: "exclusive",
+        globalDefault: true, official: true, subscriptionSupported: agyQuotaEnabled,
+      }],
+      agySubscriptionSupported: () => agyQuotaEnabled,
+      queryAgySubscription,
+    });
+    await host.start();
+    const callbacks = attach.mock.calls[0]![0]!;
+    const all = await callbacks.querySubscriptionQuota!({}) as {
+      checkedAt: number;
+      results: Array<{ agentKind: string; status: string; providerId?: string; providerName?: string; quota?: unknown; error?: string }>;
+    };
+    expect(all.results).toEqual([
+      expect.objectContaining({ agentKind: "codex", status: "error", providerId: codexOfficial.id, error: "订阅配额查询失败" }),
+      expect.objectContaining({ agentKind: "claude", status: "ok", providerId: claudeOfficial.id, quota: claudeQuota }),
+      expect.objectContaining({ agentKind: "agy", status: "ok", providerId: "agy-1", providerName: "alice@gmail.com", quota: agyQuota }),
+    ]);
+    expect(JSON.stringify(all)).not.toContain("raw-secret-upstream-error");
+
+    const agyOnly = await callbacks.querySubscriptionQuota!({ agentKind: "agy" }) as {
+      results: Array<{ agentKind: string; status: string; quota?: unknown }>;
+    };
+    expect(agyOnly.results).toHaveLength(1);
+    expect(agyOnly.results[0]).toMatchObject({ agentKind: "agy", status: "ok", quota: agyQuota });
+    expect(queryAgySubscription).toHaveBeenCalledTimes(2);
+
+    agyQuotaEnabled = false;
+    const agyUnsupported = await callbacks.querySubscriptionQuota!({ agentKind: "agy" }) as {
+      results: Array<{ agentKind: string; status: string; error?: string }>;
+    };
+    expect(agyUnsupported.results[0]).toMatchObject({
+      agentKind: "agy",
+      status: "unavailable",
+      error: "当前 Antigravity 认证不提供 Google 账号订阅配额",
+    });
+    queryProviderSub.mockRestore();
   });
 
   afterEach(async () => {

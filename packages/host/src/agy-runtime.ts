@@ -100,9 +100,14 @@ const clippedToolName = (title: unknown): string => {
   return trimmed.slice(0, end).trim();
 };
 const epochTime = (value: unknown) => typeof value === "string" ? Math.max(0, Date.parse(value) || 0) : 0;
-/** Model selection and Host tool approvals are configured in an opened session. Apps always send the permission container. */
-const chosenConfiguration = (values: AgentActivateContext["configuration"]): boolean => values !== undefined
-  && (values.model !== undefined || values.thinking !== undefined || Object.keys(values.permissions ?? {}).length > 0);
+function chosenConfiguration(values: AgentActivateContext["configuration"]): AgyApprovalMode {
+  const mode = values?.permissions?.[AGY_APPROVAL_SETTING] ?? "ask";
+  if (values?.model !== undefined || values?.thinking !== undefined || !isAgyApprovalMode(mode) ||
+      Object.keys(values?.permissions ?? {}).some(id => id !== AGY_APPROVAL_SETTING)) {
+    throw new ActivationError("agent_unsupported", "Antigravity ACP 建会前仅支持工具审批设置");
+  }
+  return mode;
+}
 type Prompt = Extract<RuntimeCommand, { type: "user_message" }>;
 type Delivery = NonNullable<Prompt["delivery"]>;
 type Queued = { id: string; command: Prompt; delivery: Delivery; managedPrompt?: ManagedPromptContext };
@@ -111,7 +116,7 @@ type Receipt = { fingerprint: string; status: "pending" | "success" | "failure" 
 type Turn = {
   id: string; startedAt: number; user: ChatMessage; assistant?: ChatMessage; persistedMessages: { messageId: string; entryId: string }[];
   stops: Set<string>; commands: Set<string>; projectedBytes: number; sent: boolean; stopping: boolean; overflow: boolean; queued?: Queued;
-  tools: Map<string, { summary: ToolSummary; kind: string | undefined }>;
+  tools: Map<string, { summary: ToolSummary; kind: string | undefined; acpTitle?: string | undefined; rawInput?: unknown }>;
   silentUserBubble?: boolean;
   assistantText: string;
   settle?: (outcome: ManagedSessionTurnOutcome) => void;
@@ -654,7 +659,7 @@ export class AgyRuntime implements AgentBackend {
   async setArchived(): Promise<void> { throw new Error("Antigravity CLI ACP 不支持归档"); }
   async sessionConfiguration(cwd: string) {
     await this.#checkDirectory(cwd);
-    return { binding: "agy-acp-v1:isolated", defaults: {}, models: [], permissions: [] };
+    return { binding: "agy-acp-v1:isolated", defaults: {}, models: [], permissions: agyPermissionMetadata("ask").permissionManagement!.settings };
   }
   syncNotifications(runtimeId: string): void {
     const session = this.#active.get(runtimeId);
@@ -709,7 +714,7 @@ export class AgyRuntime implements AgentBackend {
   async #activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
     const client = this.#client;
     if (!client || this.#stopping) throw new ActivationError("agent_unsupported", this.#reason);
-    if (chosenConfiguration(context?.configuration)) throw new ActivationError("agent_unsupported", "Antigravity ACP 未提供新建前的模型或权限目录");
+    const approvalMode = chosenConfiguration(context?.configuration);
     const requireCurrent = () => {
       context?.requireCurrent?.();
       if (client !== this.#client || this.#stopping) throw new ActivationError("spawn_failed", "Antigravity CLI 连接已变化");
@@ -793,7 +798,7 @@ export class AgyRuntime implements AgentBackend {
       if (inactive) this.#recentReceipts.delete(inactive);
     }
     const session: Active = { nativeId, row: { ...row, ...(replay.title === undefined ? {} : { name: replay.title }), messageCount: entries.length }, entries, source, preparer: new SessionSyncPreparer(), receipts, turn: undefined, queue: [], deliveries: new Map(),
-      approvals, approvalMode: "ask", tasks, generation: randomUUID(), closing: false, bytes: replay.bytes, hasLiveTitle: replay.title !== undefined, options: replay.options ?? {},
+      approvals, approvalMode, tasks, generation: randomUUID(), closing: false, bytes: replay.bytes, hasLiveTitle: replay.title !== undefined, options: replay.options ?? {},
       configuring: false, configRevision: 0, context: replay.context, profile: createStandardSessionProfile() };
     this.#active.set(id, session);
     this.#nativeToPublic.set(nativeId, id);
@@ -828,7 +833,18 @@ export class AgyRuntime implements AgentBackend {
     }
     const tracked = typeof id === "string" && session.turn ? session.turn.tools.get(id) : undefined;
     const mode = session.turn?.sent && tracked?.summary.phase !== "finished" ? session.approvalMode : "ask";
-    session.approvals.add(rpc, mode, tracked?.kind);
+    session.approvals.add(
+      rpc,
+      mode,
+      tracked
+        ? {
+            kind: tracked.kind,
+            acpTitle: tracked.acpTitle,
+            toolName: tracked.summary.toolName,
+            rawInput: tracked.rawInput,
+          }
+        : undefined,
+    );
   }
 
   async #close(session: Active, client: AgyConnection, commandId: string): Promise<void> {
@@ -1434,6 +1450,8 @@ export class AgyRuntime implements AgentBackend {
       return;
     }
     if (active) active.tasks.noteAcpToolUpdate(update);
+    const isTerminalStatus = update.status === "completed" || update.status === "failed" || update.status === "cancelled";
+    if (active && isTerminalStatus) active.approvals.cancelForToolCall(key);
     const turn = active?.turn;
     if (!active || !turn || turn.overflow) return;
     const previous = turn.tools.get(key);
@@ -1444,7 +1462,9 @@ export class AgyRuntime implements AgentBackend {
     }
     const summary = this.#toolSummary(sessionId, key, update, turn.tools.size, previous?.summary, turn.id);
     const kind = update.kind == null ? previous?.kind : typeof update.kind === "string" && update.kind.length <= 32 ? update.kind : "unknown";
-    turn.tools.set(key, { summary, kind });
+    const acpTitle = clippedToolName(update.title) || previous?.acpTitle;
+    const rawInput = update.rawInput !== undefined ? update.rawInput : update.input !== undefined ? update.input : update.arguments !== undefined ? update.arguments : previous?.rawInput;
+    turn.tools.set(key, { summary, kind, ...(acpTitle ? { acpTitle } : {}), ...(rawInput !== undefined ? { rawInput } : {}) });
     const message: ChatMessage = { messageId: summary.tool.toolCallId, role: "tool", timestamp: Date.now(), content: [], toolSummary: summary };
     if (summary.phase === "finished") this.#commit(active, message);
     else this.#live(active, message);

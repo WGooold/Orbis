@@ -63,6 +63,23 @@ private struct NavigationRoot: View, Equatable {
 
     init(store: OrbisStore) {
         self.store = store
+        let allowPreviewBot = ProcessInfo.processInfo.arguments.contains("--preview-host-bot")
+        #if DEBUG
+        let hasPreview = ProcessInfo.processInfo.arguments.contains { $0.hasPrefix("--preview-") }
+        #else
+        let hasPreview = false
+        #endif
+        let nav = store.chatScreens.navigation
+        if (allowPreviewBot || !hasPreview),
+           resolveEffectiveBotMode(
+               storedMode: OrbisAppModePreference.shared.mode.rawValue,
+               supportsHostBot: nav.supportsHostBot,
+               botSnapshot: nav.botSnapshot,
+               capabilitiesKnown: nav.hostConnected || nav.supportsHostBot
+           ) {
+            _rootTab = State(initialValue: .bot)
+            _displayedRoot = State(initialValue: .bot)
+        }
         #if DEBUG
         let preview = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--preview-screen=") }?.split(separator: "=").last.map(String.init)
         switch preview {
@@ -456,7 +473,12 @@ private struct NavigationRoot: View, Equatable {
     private var effectiveBotMode: Bool {
         let allowPreviewBot = ProcessInfo.processInfo.arguments.contains("--preview-host-bot")
         guard allowPreviewBot || !hasPreviewOverride else { return false }
-        return resolveEffectiveBotMode(storedMode: OrbisAppModePreference.shared.mode.rawValue, supportsHostBot: facts.supportsHostBot, botSnapshot: facts.botSnapshot)
+        return resolveEffectiveBotMode(
+            storedMode: OrbisAppModePreference.shared.mode.rawValue,
+            supportsHostBot: facts.supportsHostBot,
+            botSnapshot: facts.botSnapshot,
+            capabilitiesKnown: facts.hostConnected || facts.supportsHostBot
+        )
     }
 
     private var primaryHomeTab: RootTab {

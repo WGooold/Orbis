@@ -1396,6 +1396,19 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         }
         QTRY_VERIFY(!modelSelectBtn->isVisible() && engineBadgeBtn->isVisible());
         QTRY_COMPARE(statusLabel->property("text").toString(), QString("空闲"));
+        auto *projDirChip0 = findVisualItem(botPane, "botProjectDirChip_0");
+        QTRY_VERIFY(projDirChip0 && projDirChip0->isVisible());
+        {
+            const QPointF badgeCenter = engineBadgeBtn->mapToScene(QPointF(engineBadgeBtn->width() / 2.0, engineBadgeBtn->height() / 2.0));
+            const QPointF statusCenter = statusLabel->mapToScene(QPointF(statusLabel->width() / 2.0, statusLabel->height() / 2.0));
+            const QPointF dirChipTop = projDirChip0->mapToScene(QPointF(0.0, 0.0));
+            QVERIFY2(qAbs(badgeCenter.y() - statusCenter.y()) <= 6.0,
+                     qPrintable(QString("Expected engineBadgeBtn in title row with statusLabel, badgeY=%1 statusY=%2")
+                                    .arg(badgeCenter.y()).arg(statusCenter.y())));
+            QVERIFY2(badgeCenter.y() < dirChipTop.y(),
+                     qPrintable(QString("Expected engineBadgeBtn above project dir chip row, badgeY=%1 dirTopY=%2")
+                                    .arg(badgeCenter.y()).arg(dirChipTop.y())));
+        }
         QTRY_VERIFY(findVisualItem(botPane, "botRosterEngineBadge_bot-2") != nullptr
                     && findVisualItem(botPane, "botRosterEngineBadge_bot-2")->isVisible());
         saveMultiShot(QStringLiteral("desktop-03-codex-hero-and-roster.png"));

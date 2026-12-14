@@ -262,17 +262,17 @@ struct ChatTranscriptView: View, Equatable {
 
     @ViewBuilder
     private func botAwareEmptyState(state: ChatTranscriptState) -> some View {
+        let awaitingBaseline = !state.hasConfirmedBaseline && (state.syncing || (state.connection == .secured && !state.cached))
         if let bot = botChatIdentity {
             BotInitialSyncAwareEmptyView(
                 bot: bot,
                 status: state.status ?? "idle",
-                syncingUnconfirmed: state.syncing && !state.hasConfirmedBaseline,
+                syncingUnconfirmed: awaitingBaseline,
                 formationCoordinator: botFormationCoordinator,
                 onFocusComposer: { setComposerFocused(true) }
             )
         } else {
-            OrbisEmptyState(symbol: "bubble.left.and.bubble.right",
-                title: (state.syncing && !state.hasConfirmedBaseline) ? L10n.tr("正在加载会话") : L10n.tr("继续这段会话"))
+            RegularChatInitialSyncAwareEmptyView(syncingUnconfirmed: awaitingBaseline)
         }
     }
 
@@ -729,27 +729,33 @@ private struct BotInitialSyncAwareEmptyView: View {
     var body: some View {
         let p = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         Group {
-            if !syncingUnconfirmed || graceElapsed {
+            if syncingUnconfirmed {
+                if graceElapsed {
+                    OrbisChatLoadingSkeleton(statusText: L10n.tr("正在同步对话…"))
+                        .transition(.opacity)
+                } else {
+                    Color.clear
+                }
+            } else {
                 VStack(spacing: 18) {
                     VStack(spacing: 10) {
-                        OrbisBotCharacterAvatar(avatarId: bot.avatarId, status: status, size: 64, animated: !syncingUnconfirmed)
+                        OrbisBotCharacterAvatar(avatarId: bot.avatarId, status: status, size: 64, animated: true)
                         Text(bot.name)
                             .font(.orbisTitle())
                             .foregroundStyle(p.text)
-                        Text(syncingUnconfirmed ? L10n.tr("正在同步对话…") : L10n.tr("随时待命，直接交代任务或挑选协作阵型"))
+                        Text(L10n.tr("随时待命，直接交代任务或挑选协作阵型"))
                             .font(.orbisCaption())
                             .foregroundStyle(p.secondary)
                             .multilineTextAlignment(.center)
                     }
-                    if !syncingUnconfirmed, let coordinator = formationCoordinator {
+                    if let coordinator = formationCoordinator {
                         OrbisBotCoordinatorEmptyCards(coordinator: coordinator, onPicked: onFocusComposer)
                             .frame(maxWidth: 420)
                     }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 24)
-            } else {
-                Color.clear
+                .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -759,7 +765,40 @@ private struct BotInitialSyncAwareEmptyView: View {
                 return
             }
             graceElapsed = false
-            try? await Task.sleep(nanoseconds: 180_000_000)
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            if !Task.isCancelled {
+                graceElapsed = true
+            }
+        }
+    }
+}
+
+private struct RegularChatInitialSyncAwareEmptyView: View {
+    let syncingUnconfirmed: Bool
+    @State private var graceElapsed = false
+
+    var body: some View {
+        Group {
+            if syncingUnconfirmed {
+                if graceElapsed {
+                    OrbisChatLoadingSkeleton(statusText: L10n.tr("正在加载会话…"))
+                        .transition(.opacity)
+                } else {
+                    Color.clear
+                }
+            } else {
+                OrbisEmptyState(symbol: "bubble.left.and.bubble.right", title: L10n.tr("继续这段会话"))
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: syncingUnconfirmed) {
+            if !syncingUnconfirmed {
+                graceElapsed = false
+                return
+            }
+            graceElapsed = false
+            try? await Task.sleep(nanoseconds: 160_000_000)
             if !Task.isCancelled {
                 graceElapsed = true
             }

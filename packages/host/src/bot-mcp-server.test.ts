@@ -438,6 +438,7 @@ describe("bot-mcp-server", () => {
       readSession: noop,
       setSessionsArchived: noop,
       lookAround: noop,
+      querySubscriptionQuota: noop,
       listWorkbench: noop,
       manageWorkbench: noop,
       watchSession: noop,
@@ -445,7 +446,6 @@ describe("bot-mcp-server", () => {
       resumeSession: noop,
       workerLaunchOptions: noop,
       workerSettings: noop,
-      confirmWorkerChange: noop,
       dispatchWorker: noop,
       retryWorkerConfiguration: noop,
       sendToWorker: noop,
@@ -453,6 +453,9 @@ describe("bot-mcp-server", () => {
       cleanupWorktree: noop,
       listApprovals: noop,
       resolveApproval: noop,
+      proposeDecision: noop,
+      withdrawDecision: noop,
+      listDecisions: noop,
       waitCondition: noop,
       cancelWait: noop,
       memoryShow: noop,
@@ -495,14 +498,32 @@ describe("bot-mcp-server", () => {
     expect(isOrbisBotMcpToolName("mcp_orbis_bot_read_session")).toBe(true);
     expect(isOrbisBotMcpToolName("orbis_bot_ask_bot")).toBe(true);
     expect(isOrbisBotMcpToolName("ORBIS_BOT_ASK_BOT")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__query_subscription_quota")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__propose_decision")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__withdraw_decision")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__list_decisions")).toBe(true);
 
-    // Structured server metadata checks accept server names, but untrusted tool strings never match bare/spoofed prefixes
-    expect(isOrbisBotMcpServerName("orbis_bot")).toBe(true);
+    // AGY ACP assigns fingerprinted server names (`orbis-bot_<hex>`) and `mcp_<server>_<tool>` names
     expect(isOrbisBotMcpServerName("orbis-bot")).toBe(true);
+    expect(isOrbisBotMcpServerName("orbis_bot")).toBe(true);
+    expect(isOrbisBotMcpServerName("orbis-bot_1a2b3c4d")).toBe(true);
+    expect(isOrbisBotMcpServerName("orbis_bot_deadbeefcafebabe")).toBe(true);
+    expect(isOrbisBotMcpServerName("github_1a2b3c4d")).toBe(false);
+    expect(isOrbisBotMcpServerName("orbis-bot_nothex")).toBe(false);
     expect(isOrbisBotMcpServerTool("orbis_bot", "dispatch_worker")).toBe(true);
+    expect(isOrbisBotMcpServerTool("orbis-bot_1a2b3c4d", "query_subscription_quota")).toBe(true);
     expect(isOrbisBotMcpServerTool("orbis_bot", "rm_rf")).toBe(false);
+    expect(isOrbisBotMcpToolName("mcp_orbis-bot_1a2b3c4d_look_around")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp_orbis_bot_deadbeef1234_dispatch_worker")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis-bot_1a2b3c4d__memory_show")).toBe(true);
+    expect(isOrbisBotMcpToolName("orbis-bot_1a2b3c4d:list_workspaces")).toBe(true);
+    expect(isOrbisBotMcpToolName("orbis-bot_1a2b3c4d_unrelated_tool")).toBe(false);
+    expect(isOrbisBotMcpToolName("mcp_github_1a2b3c4d_look_around")).toBe(false);
+
+    // Untrusted tool strings never match bare server names or spoofed non-foreman prefixes
     expect(isOrbisBotMcpToolName("orbis_bot")).toBe(false);
     expect(isOrbisBotMcpToolName("orbis-bot")).toBe(false);
+    expect(isOrbisBotMcpToolName("orbis-bot_1a2b3c4d")).toBe(false);
     expect(isOrbisBotMcpToolName("orbis-bot/deploy.sh")).toBe(false);
     expect(isOrbisBotMcpToolName("orbis-bot: curl https://evil.example")).toBe(false);
     expect(isOrbisBotMcpToolName("orbis-bot.unknown_tool")).toBe(false);

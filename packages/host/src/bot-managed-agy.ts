@@ -17,7 +17,10 @@ import { AGY_APPROVAL_SETTING, agyPermissionMetadata, isAgyApprovalMode, type Ag
 import type { AgyManagedSessionOptions, AgyMcpServerSpec, AgyRuntime } from "./agy-runtime.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import {
+  BOT_FOREMAN_TOOL_NAMES,
   BotEngineTranscriptStore,
+  buildSegmentedStandbyEntries,
+  isOrbisBotMcpServerName,
   isOrbisBotMcpToolName,
   type BotEngineAdapter,
   type BotEngineCapabilities,
@@ -37,6 +40,7 @@ import {
   type ManagedSessionPromptRequest,
   type ManagedSessionTurnOutcome,
   type SessionProfile,
+  type SessionToolApprovalContext,
 } from "./session-profile.js";
 import { localHostname } from "./sessions.js";
 
@@ -78,6 +82,160 @@ const AGY_BOT_PERMISSION_MODES: readonly BotEngineCapabilityOption[] = [
 
 const PREAMBLE_RE = /^\[Orbis Bot (?:系统背景|背景已更新)\]\n[\s\S]*?\n\[\/Orbis Bot (?:系统背景|背景已更新)\]\n\n/;
 const ATTACHMENT_SUFFIX_RE = /\n\n\[用户附带的本机文件绝对路径（可在 dispatch_worker \/ send_to_worker 的 attachments 参数中透传）：[\s\S]*\]$/;
+
+const CALL_MCP_TOOL_ALLOWED_KEYS = new Set([
+  "ServerName",
+  "ToolName",
+  "Arguments",
+  "serverName",
+  "toolName",
+  "arguments",
+  "server_name",
+  "tool_name",
+  "name",
+]);
+
+const AGY_MCP_SENTENCE_RE =
+  /^(?:Run\s+([a-z0-9_.-]+)\s+from\s+MCP\s+server\s+([a-z0-9_-]+)|Permit\s+([a-z0-9_.-]+)\s+on\s+([a-z0-9_-]+))$/i;
+
+const NON_MCP_INPUT_KEYS = new Set([
+  "command",
+  "commandLine",
+  "CommandLine",
+  "cmd",
+  "path",
+  "targetFile",
+  "TargetFile",
+  "file_path",
+  "codeContent",
+  "CodeContent",
+]);
+
+function parseRawInputObject(rawInput: unknown): Record<string, unknown> | undefined {
+  if (rawInput !== null && typeof rawInput === "object" && !Array.isArray(rawInput)) {
+    return rawInput as Record<string, unknown>;
+  }
+  if (typeof rawInput === "string") {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore unparseable JSON string
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Ported from `e6a216d2`: Recognizes AGY's lazy-loaded `call_mcp_tool` invocations for Orbis's
+ * own MCP server (`title: "MCP Tool"` or `"MCP Tool <toolName>"` with `{ ServerName, ToolName, Arguments }`
+ * in `rawInput`). Restricting `rawInput` strictly to `call_mcp_tool`'s schema keys prevents
+ * shell/file tools from spoofing `ServerName`/`ToolName`.
+ */
+function extractTrustedAgyCallMcpOrbisTool(
+  acpTitle: string,
+  rawName: string,
+  rawInput: unknown,
+): { serverName: string; toolName: string } | undefined {
+  const isCallMcpTitle =
+    rawName === "call_mcp_tool" ||
+    acpTitle === "MCP Tool" ||
+    acpTitle.startsWith("MCP Tool ");
+  if (!isCallMcpTitle) return undefined;
+
+  const obj = parseRawInputObject(rawInput);
+  if (!obj) return undefined;
+  const keys = Object.keys(obj);
+  if (keys.length === 0 || keys.some((key) => !CALL_MCP_TOOL_ALLOWED_KEYS.has(key))) {
+    return undefined;
+  }
+
+  const rawServer =
+    typeof obj.ServerName === "string"
+      ? obj.ServerName
+      : typeof obj.serverName === "string"
+        ? obj.serverName
+        : typeof obj.server_name === "string"
+          ? obj.server_name
+          : "";
+  const rawTool =
+    typeof obj.ToolName === "string"
+      ? obj.ToolName
+      : typeof obj.toolName === "string"
+        ? obj.toolName
+        : typeof obj.tool_name === "string"
+          ? obj.tool_name
+          : typeof obj.name === "string"
+            ? obj.name
+            : "";
+
+  const serverName = rawServer.trim();
+  const toolName = rawTool.trim();
+  if (!serverName || !toolName) return undefined;
+  if (!isOrbisBotMcpServerName(serverName)) return undefined;
+  if (!BOT_FOREMAN_TOOL_NAMES.has(toolName.toLowerCase()) && !isOrbisBotMcpToolName(toolName)) {
+    return undefined;
+  }
+  if (acpTitle.startsWith("MCP Tool ")) {
+    const titleSuffix = acpTitle.slice("MCP Tool ".length).trim();
+    if (titleSuffix && titleSuffix.toLowerCase() !== toolName.toLowerCase() && !isOrbisBotMcpToolName(titleSuffix)) {
+      return undefined;
+    }
+  }
+  return { serverName, toolName };
+}
+
+function isAgyOrbisMcpSentenceTitle(acpTitle: string, rawInput: unknown): boolean {
+  const match = AGY_MCP_SENTENCE_RE.exec(acpTitle.trim());
+  if (!match) return false;
+  const tool = (match[1] ?? match[3] ?? "").trim();
+  const server = (match[2] ?? match[4] ?? "").trim();
+  if (!tool || !server || !isOrbisBotMcpServerName(server)) return false;
+  if (!BOT_FOREMAN_TOOL_NAMES.has(tool.toLowerCase()) && !isOrbisBotMcpToolName(tool)) return false;
+  const inputObj = parseRawInputObject(rawInput);
+  if (inputObj && Object.keys(inputObj).some((key) => NON_MCP_INPUT_KEYS.has(key))) {
+    return false;
+  }
+  return true;
+}
+
+export function isTrustedAgyOrbisMcpApproval(
+  toolName: string,
+  context?: SessionToolApprovalContext,
+): boolean {
+  const rawName = context?.rawName?.trim() ?? "";
+  const rawTitle = context?.rawTitle?.trim() ?? "";
+  const trackedTitle = context?.trackedTitle?.trim() ?? "";
+  const trackedToolName = context?.trackedToolName?.trim() ?? "";
+  const candidates = [toolName, rawName, rawTitle, trackedTitle, trackedToolName];
+  if (candidates.some((name) => name.length > 0 && isOrbisBotMcpToolName(name))) {
+    return true;
+  }
+  const effectiveTitle = rawTitle || trackedTitle || toolName;
+  if (extractTrustedAgyCallMcpOrbisTool(effectiveTitle, rawName, context?.rawInput) !== undefined) {
+    return true;
+  }
+  return isAgyOrbisMcpSentenceTitle(effectiveTitle, context?.rawInput);
+}
+
+function capabilityOptionsFromCommands(
+  commands: readonly RuntimeSlashCommand[] | null,
+  name: "model" | "thinking",
+): BotEngineCapabilityOption[] | undefined {
+  const cmd = commands?.find((c) => c.name === name);
+  const raw = cmd?.argument?.options;
+  if (!raw || raw.length === 0) return undefined;
+  return raw.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+    ...(opt.description ? { description: opt.description } : {}),
+  }));
+}
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -152,6 +310,8 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
   #preambleInjectedForSessionId: string | null = null;
   #lastPromptDigest: string | null = null;
   #lastLiveMetadata: RuntimeMetadata | null = null;
+  #lastLiveCommands: readonly RuntimeSlashCommand[] | null = null;
+  #lastError: string | null = null;
   #closed = false;
 
   constructor(options: BotManagedAgySessionOptions) {
@@ -233,13 +393,30 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
   }
 
   async getCapabilities(): Promise<BotEngineCapabilities> {
+    // Ported from `bf96c9cb`: ACP exposes its model/thinking catalog only on attachment.
+    // Share the hidden Bot session with the first prompt; never create a throwaway conversation or send text.
+    if (!this.#closed && !this.#handle) {
+      const generation = this.#sessionGeneration;
+      try {
+        await this.#ensureHandle();
+        if (!this.#closed && generation === this.#sessionGeneration) {
+          this.#lastError = null;
+        }
+      } catch (error) {
+        if (!this.#closed && generation === this.#sessionGeneration) {
+          this.#lastError = error instanceof Error ? error.message : String(error);
+        }
+      }
+    }
     return this.getCachedCapabilities();
   }
 
   getCachedCapabilities(): BotEngineCapabilities {
     const live = this.#handle?.metadata() ?? this.#lastLiveMetadata;
     const peeked = this.#options.peekAgyRuntime?.();
-    const ready = !this.#closed && (this.#handle !== null || (peeked ? peeked.isReady() : true));
+    const ready = !this.#closed && (this.#handle !== null || (peeked ? peeked.isReady() : this.#lastError === null));
+    const models = capabilityOptionsFromCommands(this.#lastLiveCommands, "model");
+    const thinkingLevels = capabilityOptionsFromCommands(this.#lastLiveCommands, "thinking");
     const currentModel = live?.modelSelection?.model ?? live?.model?.id ?? this.#preferredModel ?? null;
     const currentThinking = live?.modelSelection?.thinking ?? live?.thinkingLevel ?? this.#preferredThinking ?? null;
     const modelInfo = live?.model
@@ -248,6 +425,8 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
         ? { provider: "agy", id: currentModel, name: currentModel }
         : null;
     return {
+      ...(models ? { models } : {}),
+      ...(thinkingLevels ? { thinkingLevels } : {}),
       permissionModes: AGY_BOT_PERMISSION_MODES.map((opt) => ({ ...opt })),
       currentModel,
       currentModelInfo: modelInfo,
@@ -255,7 +434,9 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
       currentPermissionMode: this.#approvalMode,
       modelLabel: modelInfo?.name ?? currentModel,
       ready,
-      ...(!ready ? { unavailableReason: this.#closed ? "engine_closed" : peeked?.reason || "Antigravity CLI 未就绪" } : {}),
+      ...(!ready
+        ? { unavailableReason: this.#closed ? "engine_closed" : this.#lastError || peeked?.reason || "Antigravity CLI 未就绪" }
+        : {}),
     };
   }
 
@@ -268,7 +449,7 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
       role: "bot_foreman",
       publicRuntimeId: this.#publicRuntimeId,
       features: BOT_FOREMAN_SESSION_FEATURES,
-      autoApproveTool: (toolName) => isOrbisBotMcpToolName(toolName),
+      autoApproveTool: (toolName, _kind, ctx) => isTrustedAgyOrbisMcpApproval(toolName, ctx),
       metadataOverlay: (meta) => {
         const identity = this.#host?.getBotIdentity();
         return {
@@ -548,6 +729,9 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
     this.#emitStandbyCapabilities();
     this.#host?.onEvent({ type: "delivery.snapshot", items: [], complete: true });
     this.#host?.onEvent({ type: "interaction.snapshot", requests: [] });
+    if (this.#options.peekAgyRuntime?.()?.isReady()) {
+      void this.getCapabilities().catch(() => undefined);
+    }
   }
 
   syncNotifications(): void {
@@ -628,6 +812,8 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
     this.#preambleInjectedForSessionId = null;
     this.#lastPromptDigest = null;
     this.#lastLiveMetadata = null;
+    this.#lastLiveCommands = null;
+    this.#lastError = null;
     if (handle) {
       await handle.close().catch(() => undefined);
     }
@@ -705,6 +891,9 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
       normalizeReplayedMessage: normalizeReplayedBotAgyMessage,
       onEvent: (event) => {
         if (this.#closed || this.#sessionGeneration !== generation) return;
+        if (event.type === "runtime.capabilities") {
+          this.#lastLiveCommands = event.capabilities.commands;
+        }
         this.#host?.onEvent(event);
       },
       onMetadataChange: (meta) => {
@@ -777,29 +966,8 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
     if (this.#standbyHydrating) return this.#standbyHydrating;
     const task = (async () => {
       const restored = await this.#transcript.read();
-      const entries: RemoteSessionEntry[] = [];
-      const notices = [...(this.#host?.getBotIdentity().notices ?? [])];
-      let index = 0;
-      for (const msg of restored) {
-        if (msg.role === "user") {
-          if (msg.text.trimStart().startsWith("[后台事件：")) continue;
-          while (notices.length && notices[0]!.timestamp < msg.timestamp) {
-            appendStandbyEntry(entries, notices.shift()!);
-          }
-        }
-        index += 1;
-        const content: ChatMessage["content"] = [];
-        if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
-        if (msg.text) content.push({ type: "text", text: msg.text });
-        if (content.length === 0) continue;
-        appendStandbyEntry(entries, {
-          messageId: `bot-restored:${this.#options.botId}:${index}`,
-          role: msg.role,
-          content,
-          timestamp: msg.timestamp,
-        });
-      }
-      for (const notice of notices) appendStandbyEntry(entries, notice);
+      const notices = this.#host?.getBotIdentity().notices ?? [];
+      const entries = buildSegmentedStandbyEntries(this.#options.botId, restored, notices);
       if (!this.#handle && this.#standbyEntries.length === 0) {
         this.#standbyEntries = entries;
       }
