@@ -6884,5 +6884,18 @@ async function writeAtomicFile(path: string, content: string, mode: number): Pro
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${randomBytes(4).toString("hex")}.tmp`;
   await writeFile(tmp, content, { mode });
-  await rename(tmp, path);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmp, path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (process.platform === "win32" && (code === "EPERM" || code === "EBUSY" || code === "EACCES") && attempt < 5) {
+        await new Promise((resolve) => setTimeout(resolve, 30 * (attempt + 1)));
+        continue;
+      }
+      await rm(tmp, { force: true }).catch(() => {});
+      throw error;
+    }
+  }
 }

@@ -28,6 +28,33 @@
 #include "MotionPreferences.h"
 #ifdef Q_OS_MACOS
 #include "HostRendering.h"
+#elif defined(Q_OS_WIN)
+#include <cstdio>
+#include <cstring>
+#include <qt_windows.h>
+static LONG WINAPI smokeHoldExceptionHandler(EXCEPTION_POINTERS *info) {
+    if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    void *frames[24]{};
+    const USHORT count = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+    std::fprintf(stderr, "[smoke-hold] exc=0x%08lx frames=%u\n", static_cast<unsigned long>(code), static_cast<unsigned>(count));
+    for (USHORT i = 0; i < count; ++i) {
+        HMODULE mod = nullptr;
+        char modName[260]{};
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(frames[i]), &mod) && mod) {
+            GetModuleFileNameA(mod, modName, sizeof(modName) - 1);
+            const char *base = std::strrchr(modName, '\\');
+            std::fprintf(stderr, "  #%u %s+0x%llx\n", static_cast<unsigned>(i), base ? base + 1 : modName,
+                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(mod)));
+        } else {
+            std::fprintf(stderr, "  #%u %p\n", static_cast<unsigned>(i), frames[i]);
+        }
+    }
+    std::fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 #elif defined(Q_OS_LINUX) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -291,6 +318,9 @@ int main(int argc, char *argv[]) {
             std::fflush(stderr);
         }
     };
+#ifdef Q_OS_WIN
+    if (parser.isSet("smoke-hold")) AddVectoredExceptionHandler(1, smokeHoldExceptionHandler);
+#endif
     smokeHoldTrace("before-ensureWindow");
     if (!(unloadWhenHidden && parser.isSet("tray")) && !ensureWindow()) return 3;
     smokeHoldTrace("after-ensureWindow");
