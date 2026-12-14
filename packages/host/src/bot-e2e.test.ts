@@ -350,8 +350,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
   });
 
   // Real foreman tool, manager, Host callbacks and runtime; the ACP peer alone is a fixture.
-  it.each(["initial", "retry", "withdrawn"])("gates the first AGY worker prompt on selection and withdrawal (%s)", async scenario => {
-    const correct = scenario !== "initial";
+  it.each(["permissions-only", "initial", "retry", "withdrawn"])("applies AGY launch permissions before the first prompt (%s)", async scenario => {
+    const correct = scenario === "retry" || scenario === "withdrawn";
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-agy-"));
     tempDirs.push(stateDir);
     const cwd = join(stateDir, "repo");
@@ -404,7 +404,14 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     };
     try {
       let feedback = await call("dispatch_worker", { title: "task", prompt: "Implement fixture task", repoPath: cwd,
-        agentKind: "agy", model: correct ? "Absent" : "Neon", thinking: "highest" });
+        agentKind: "agy", ...(scenario === "permissions-only" ? {} : { model: correct ? "Absent" : "Neon", thinking: "highest" }),
+        launchPermissions: [{ settingId: "agy-tool-approval", value: "auto-tools" }] });
+      if (scenario === "permissions-only") {
+        expect(trace).toEqual(["new", "prompt:default:small"]);
+        expect(first[0]).toContain("Implement fixture task");
+        expect(first[0]).not.toContain("auto-tools");
+        return;
+      }
       if (correct) {
         expect(feedback).toContain("retry_worker_configuration");
         expect(trace).toEqual(["new"]);
@@ -427,12 +434,10 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       expect(first[0]).not.toContain("Neon");
       if (scenario === "initial") {
         const itemId = (await bot.read()).items[0]!.id;
-        expect(await call("worker_settings", { itemId })).toContain("agy-tool-approval");
+        expect(JSON.parse(JSON.parse(await call("worker_settings", { itemId })).content[0].text).state.permissions.settings[0])
+          .toMatchObject({ id: "agy-tool-approval", currentValue: "auto-tools" });
         expect(await call("worker_settings", { itemId, thinking: "small" })).toContain("idle_required");
-        const reply = await call("worker_settings", { itemId, permission: { settingId: "agy-tool-approval", value: "auto-edit" }, timing: "immediate" });
-        const confirmation = JSON.parse(JSON.parse(reply).content[0].text).confirmation;
-        expect(confirmation).toContain("auto-edit");
-        const applied = await call("confirm_worker_change", {}, confirmation);
+        const applied = await call("worker_settings", { itemId, permission: { settingId: "agy-tool-approval", value: "auto-edit" }, timing: "immediate" });
         expect(applied).toContain("confirmed");
         expect(applied).toContain("auto-edit");
         expect(client.notify).not.toHaveBeenCalledWith("session/cancel", expect.anything());
@@ -878,7 +883,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
   });
 
   // ADR-0114: verify Codex worker dispatch, followUp guidance, interruption handling, and natural completion wakeup.
-  it.each(["interrupted", "completed", "missing-id", "idle", "queue", "next-turn", "drift", "late-drift"])("runs owner-confirmed worker changes through Host and Codex without closing or replaying the worker (%s)", async scenario => {
+  it.each(["interrupted", "completed", "missing-id", "idle", "queue", "next-turn", "drift", "late-drift", "native-menu"])("runs direct worker changes through Host and Codex without closing or replaying the worker (%s)", async scenario => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-settings-"));
     tempDirs.push(stateDir);
     const cwd = join(stateDir, "project");
@@ -898,6 +903,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         if (method === "configRequirements/read") return { requirements: null };
         if (method === "thread/start") {
           calls.push(`start:${params.sandbox}`);
+          if (params.approvalPolicy) native.approvalPolicy = params.approvalPolicy;
           return { thread: { id: threadId, cwd, turns: [] }, ...native };
         }
         if (method === "turn/start") { calls.push("prompt"); return { turn: { id: "t" } }; }
@@ -940,10 +946,20 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         return send(params);
       });
     }
-    const launch = await tool("dispatch_worker", { title: "job", prompt: "work", repoPath: cwd, agentKind: "codex", model: "model-a", thinking: "low",
-      launchPermissions: [{ settingId: "sandbox", value: "readOnly" }] });
-    expect(calls).toEqual([]);
-    const started = await tool("confirm_worker_change", {}, launch.confirmation);
+    const launchPermissions = [{ settingId: "sandbox", value: "readOnly" }];
+    if (scenario === "native-menu") {
+      const options = await tool("worker_launch_options", { agentKind: "codex", repoPath: cwd });
+      expect(options.permissions).toContainEqual(expect.objectContaining({ id: "approvals",
+        options: expect.arrayContaining([expect.objectContaining({ value: "never" })]) }));
+      launchPermissions.push({ settingId: "approvals", value: "never" });
+    }
+    const started = await tool("dispatch_worker", { title: "job", prompt: "work", repoPath: cwd, agentKind: "codex", model: "model-a", thinking: "low",
+      launchPermissions });
+    if (scenario === "native-menu") {
+      expect(started).toMatchObject({ ok: true, launchPermissions: { approvals: "never" } });
+      expect(native.approvalPolicy).toBe("never");
+      return;
+    }
     if (scenario.endsWith("drift")) {
       expect(started).toMatchObject({ ok: false, status: "needs_you", retry: "retry_worker_configuration" });
       expect(await tool("send_to_worker", { itemId: started.itemId, message: "skip" })).toMatchObject({ ok: false });
@@ -960,13 +976,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const choice = await tool("worker_settings", { itemId, model: "model-b", thinking: "high" });
     expect(choice).toMatchObject({ status: "next_turn", state: { selected: { model: "model-b", thinking: "high" } } });
     const change = await tool("worker_settings", { itemId, permission: { settingId: "approvals", value: "on-request" } });
-    expect(change.status).toBe("needs_confirmation");
-    expect(await tool("confirm_worker_change", {}, change.confirmation)).toMatchObject({ ok: true, status: "next_turn" });
+    expect(change).toMatchObject({ ok: true, status: "next_turn" });
     if (scenario === "queue") await tool("send_to_worker", { itemId, message: "queued" });
-    const urgent = await tool("worker_settings", { itemId, permission: { settingId: "approvals", value: "untrusted" }, timing: "immediate" });
-    expect(urgent.status).toBe("needs_interrupt");
-    expect(calls).toEqual(["start:read-only", "prompt", "write:on-request"]);
-    const result = tool("confirm_worker_change", {}, urgent.confirmation);
+    const result = tool("worker_settings", { itemId, permission: { settingId: "approvals", value: "untrusted" }, timing: "immediate" });
     if (scenario === "queue") {
       expect(await result).toMatchObject({ ok: false, interrupted: false });
       expect(calls).toEqual(["start:read-only", "prompt", "write:on-request"]);
@@ -1223,11 +1235,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(options.map(o => o.label)).toEqual(["允许一次", "始终允许 (Always Allow)", "取消"]);
     const pending = () => callbacks.listApprovals!({ runtimeId });
     expect(await pending()).toMatchObject([{ requestId, extensionId, options, description: expect.stringContaining("Editor") }]);
-    expect(await callbacks.respondApproval!({ runtimeId, requestId, extensionId, decision: "approve", reason: "dock" })).toMatchObject({ ok: false });
-    expect(respond).not.toHaveBeenCalled();
-    phone.send({ type: "runtime.command", runtimeId, commandId: "native-manual", command: {
-      type: "interaction.respond", requestId, extensionId, response: { kind: "select", value: options[1]!.value } } });
-    await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }));
+    expect(await callbacks.respondApproval!({ runtimeId, requestId, extensionId, decision: "approve", reason: "dock" }))
+      .toMatchObject({ ok: true, chosenLabel: "允许一次" });
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: null }));
     expect(await pending()).toEqual([]);
     server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "tool-request" });
     await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
@@ -1244,18 +1254,14 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const scoped = (await pending())[0]!;
     expect(scoped.mcpAlways).toMatchObject({ value: "2", tool: "example", connector: "app_test" });
     const target = { runtimeId, requestId: scoped.requestId, extensionId: scoped.extensionId, decision: "approve" as const, reason: "test" };
-    for (const changed of [{ connector: "other" }, { tool: "other" }, { value: "1" }, { turnId: "stale" }]) {
-      expect(await callbacks.respondApproval!({ ...target, mcpAlways: { ...scoped.mcpAlways!, ...changed } })).toMatchObject({ ok: false });
-    }
-    expect(await callbacks.respondApproval!({ ...target, once: "2" })).toMatchObject({ ok: false });
+    expect(await callbacks.respondApproval!({ ...target, optionId: "obsolete" })).toMatchObject({ ok: false });
     const worker = () => bot.read().then(b => b.items.find(i => i.runtimeId === runtimeId)!);
-    await vi.waitFor(async () => expect((await worker()).pendingAction?.options.map(o => o.id)).toEqual(["delegate_mcp_always"]));
+    await vi.waitFor(async () => expect((await worker()).pendingAction?.options.map(o => o.id)).toEqual(scoped.options!.map(o => o.value)));
     const { id, pendingAction } = await worker();
     expect(pendingAction?.prompt).toContain("app_test");
     expect(persistent).not.toHaveBeenCalled();
-    faux.setResponses([fauxAssistantMessage([fauxText("ALLOW_ALWAYS")])]);
     phone.send({ type: "host.bot.respond", requestId: "delegate-apps", itemId: id,
-      actionRequestId: pendingAction!.requestId, decision: "select", optionId: "delegate_mcp_always" });
+      actionRequestId: pendingAction!.requestId, decision: "select", optionId: "2" });
     expect(await phone.waitFor(m => m.requestId === "delegate-apps")).toMatchObject({ type: "host.bot.result", status: "applied" });
     await vi.waitFor(() => expect(persistent).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }));
     expect(await pending()).toEqual([]);
@@ -1276,7 +1282,9 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(await pending()).toHaveLength(1);
     expect((await pending())[0]?.mcpAlways).toBeUndefined();
     expect((await pending())[0]?.options).toEqual(scoped.options);
-    expect(unverified).not.toHaveBeenCalled();
+    expect(await callbacks.respondApproval!({ ...target, requestId: (await pending())[0]!.requestId, decision: "deny" }))
+      .toMatchObject({ ok: true, chosenLabel: "取消" });
+    await vi.waitFor(() => expect(unverified).toHaveBeenCalledTimes(1));
     server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "other-server" });
 
     const openAndSend = async (input: Parameters<typeof callbacks.activateSession>[0]) => {

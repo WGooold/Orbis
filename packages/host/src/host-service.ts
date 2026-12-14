@@ -37,8 +37,6 @@ import type { SessionVersion } from "./bot-suggestions.js";
 import type { BotArchiveOutcome, BotSessionTarget } from "./bot-history.js";
 import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
-import { CODEX_MCP_REQUEST } from "./codex-interactions.js";
-import { requiresOriginalRequest } from "./bot-background-events.js";
 import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { LiveActivityPublisher } from "./live-activity.js";
@@ -3855,10 +3853,8 @@ export class HostService {
               .filter(o => o.value.length > 0)
           : undefined;
         const backend = this.#backends.find(b => b.ownsRuntime(rt.runtimeId));
-        const readOnly = backend?.delegableRead?.(rt.runtimeId, req.requestId);
         const mcpAlways = backend?.mcpAlways?.(rt.runtimeId, req.requestId);
         out.push({
-          ...(readOnly ? { readOnly } : {}),
           ...(mcpAlways ? { mcpAlways } : {}),
           ...(typeof req.expiresAt === "number" ? { expiresAt: req.expiresAt } : {}),
           runtimeId: rt.runtimeId,
@@ -3882,51 +3878,35 @@ export class HostService {
     requestId: string,
     extensionId: string,
     decision: "approve" | "deny",
-    once?: string,
-    policy?: BotPendingApproval["mcpAlways"],
+    optionId?: string,
   ): { ok: boolean; error?: string; chosenLabel?: string } {
-    const target = this.#botListApprovals(runtimeId, null).find(a => a.requestId === requestId);
-    if (!target || target.extensionId !== extensionId || (once !== undefined && target.readOnly?.once !== once)) {
-      return { ok: false, error: "Approval request is no longer pending" };
-    }
-    if (!policy && requiresOriginalRequest(target)) return { ok: false, error: "请在原会话中核对请求" };
-    let response: InteractionResponse | undefined;
-    let chosenLabel: string | undefined;
-    if (policy) {
-      const live = target.mcpAlways;
-      if (decision !== "approve" || once !== undefined || !live || target.kind !== "select" ||
-          target.toolName !== CODEX_MCP_REQUEST || extensionId !== "codex" ||
-          (target.agentKind !== "codex" && target.agentKind !== "codexDesktop") ||
-          live.server !== policy.server || live.connector !== policy.connector || live.tool !== policy.tool ||
-          live.turnId !== policy.turnId || live.value !== policy.value || !target.options?.some(o => o.value === live.value)) {
-        return { ok: false, error: "原始权限范围或选项已失效" };
-      }
-      response = { kind: "select", value: live.value };
-    } else if (target.kind === "confirm") {
+    const target = this.#botListApprovals(runtimeId, null).find(a => a.requestId === requestId && a.extensionId === extensionId);
+    if (!target) return { ok: false, error: "Approval request is no longer pending" };
+    let response: InteractionResponse;
+    let chosenLabel: string;
+    if (target.kind === "confirm") {
       response = { kind: "confirm", value: decision === "approve" };
-      chosenLabel = decision === "approve" ? "confirm:true" : "confirm:false";
-    } else if (decision === "approve") {
-      const option = target.options?.find(o => o.value === target.readOnly?.once);
-      if (!option) return { ok: false, error: "请在原会话中核对请求" };
-      response = { kind: "select", value: option.value };
-      chosenLabel = option.label;
+      chosenLabel = `confirm:${response.value}`;
+    } else if (target.kind === "select") {
+      const options = target.options ?? [];
+      const reject = (o: typeof options[number]) => /reject|deny|decline|cancel|拒绝|驳回|取消/i.test(`${o.value} ${o.label}`);
+      const option = optionId !== undefined ? options.find(o => o.value === optionId)
+        : decision === "deny" ? options.find(reject)
+        : options.find(o => !reject(o) && /once|一次|单次/i.test(`${o.value} ${o.label}`))
+          ?? options.find(o => /^(approve|accept|allow)$/i.test(o.value))
+          ?? options.find(o => !reject(o));
+      if (!option && (optionId !== undefined || decision === "approve")) return { ok: false, error: "未找到可用的原生选项" };
+      response = option ? { kind: "select", value: option.value } : { kind: "cancel" };
+      chosenLabel = option?.label ?? "cancel";
     } else {
-      response = { kind: "cancel" };
-      chosenLabel = "cancel";
+      return { ok: false, error: "请在原会话填写请求" };
     }
     const cid = `bot:approval:${randomUUID()}`;
     const cmd: RuntimeCommand = { type: "interaction.respond", requestId, extensionId, response };
     for (const b of this.#backends) {
       if (b.isReady() && b.ownsRuntime(runtimeId)) {
         const res = b.dispatchCommand(runtimeId, cid, cmd);
-        if (res === "handled") {
-          // Codex reports a dispatch as handled even on a synchronous send failure.
-          // Its proof is consumed on successful submission, not before it.
-          if ((once !== undefined && b.delegableRead?.(runtimeId, requestId)) || (policy && b.mcpAlways?.(runtimeId, requestId))) {
-            return { ok: false, error: "Submission not confirmed" };
-          }
-          return { ok: true, ...(chosenLabel ? { chosenLabel } : {}) };
-        }
+        if (res === "handled") return { ok: true, chosenLabel };
         return { ok: false, error: res === "offline" ? "Target session offline" : "Backend does not support approval response" };
       }
     }
@@ -4056,7 +4036,7 @@ export class HostService {
         if (!current() || this.#disabledSources.has(kind)) throw new AgentLaunchRevoked();
         return catalog;
       },
-      workerSettings: async (target, request, authorization) => {
+      workerSettings: async (target, request) => {
         const { runtimeId, sessionId, agentKind: kind, watched } = target;
         const current = this.#sourceCurrent(kind);
         const backend = this.#backends.find(b => b.kind === kind && b.ownsRuntime(runtimeId));
@@ -4089,7 +4069,7 @@ export class HostService {
           },
           ...(backend.sessionConfiguration && (isCodexKind(kind) || kind === OPENCODE_KIND || kind === "dsh" || kind === "dshDesktop")
             ? { catalog: () => backend.sessionConfiguration!(target.cwd, "session-only") } : {}),
-        }, authorization);
+        });
         const stamp = kind === AGY_KIND && outcome.applied ? this.#agy?.workerConfigurationStamp(runtimeId) : undefined;
         return stamp ? { ...outcome, agyBinding: stamp } : outcome;
       },
@@ -4149,8 +4129,8 @@ export class HostService {
       },
       readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
-      respondApproval: async ({ runtimeId, requestId, extensionId, decision, once, mcpAlways }) =>
-        this.#botRespondApproval(runtimeId, requestId, extensionId, decision, once, mcpAlways),
+      respondApproval: async ({ runtimeId, requestId, extensionId, decision, optionId }) =>
+        this.#botRespondApproval(runtimeId, requestId, extensionId, decision, optionId),
       publishBotNotice: (botId, notice) => {
         this.#botBackend?.publishNotice(botId, notice);
         if (notice.kind === "suggestion") return; // Chat only, never an approval push.
@@ -4207,7 +4187,6 @@ export class HostService {
         };
         const context: AgentActivateContext = {
           deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: kind === "claude" ? "tui" : "headless",
-          ...(activateConfiguration ? { configuration: activateConfiguration } : {}),
           ...(requireCurrent ? { requireCurrent } : {}),
           ...(freshWorker ? { onCreated: async ({ sessionId }) => recordCreation(sessionId) } : {}),
         };
@@ -4229,10 +4208,11 @@ export class HostService {
                 const saved = await this.#sessionConfigurations.read(kind, target.cwd, catalog.binding);
                 for (const id of savedCodexPermissionIds) {
                   const value = saved.values.permissions?.[id];
-                  if (value !== undefined) permissions[id] = value;
+                  if (value === undefined) continue;
+                  if (!validCodexWorkerPermissions({ [id]: value }, false)) throw new BotError("已保存的权限不适用于 Codex 子会话，请在 Bot 设置中重新选择");
+                  permissions[id] = value;
                 }
               }
-              if (!validCodexWorkerPermissions(permissions, false)) throw new BotError("已保存的权限不适用于 Codex 子会话，请在 Bot 设置中重新选择");
               // Project binding limits where the Bot may dispatch, not the worker's sandbox.
               if (permissions.sandbox === "dangerFullAccess") {
                 if (permissions.network === "enabled") delete permissions.network;
@@ -4257,6 +4237,7 @@ export class HostService {
             if (!backend.sessionConfiguration) throw new BotError("没有可核实的原生启动权限目录");
             releaseProvider = await this.#providerGate.enter(providerGroup(kind));
             workerCatalog = await backend.sessionConfiguration(target.cwd, "session-only");
+            activateConfiguration = { ...activateConfiguration, permissions: launchPermissions };
             validateSessionConfiguration(workerCatalog, { permissions: launchPermissions });
             context.requireCurrent = checkLaunch;
             checkLaunch();
@@ -4267,8 +4248,7 @@ export class HostService {
             const catalog = kind === AGY_KIND ? undefined : workerCatalog ?? await backend.sessionConfiguration?.(target.cwd, "session-only");
             if (kind === AGY_KIND || catalog?.binding === "dsh-acp") {
               context.workerSelection = requested;
-              delete context.configuration;
-              activateConfiguration = undefined;
+              activateConfiguration = launchPermissions ? { permissions: launchPermissions } : undefined;
             } else {
               if (!catalog) throw new BotError(`${kind} 无可验证的原生模型目录`);
               selected = resolveWorkerCatalog(catalog, requested);
@@ -4279,7 +4259,7 @@ export class HostService {
             context.requireCurrent = checkLaunch;
             checkLaunch();
           }
-          if (launchBinding !== undefined && workerCatalog?.binding !== launchBinding) throw new BotError("启动权限后端已变化，请重新派工并确认");
+          if (launchBinding !== undefined && workerCatalog?.binding !== launchBinding) throw new BotError("启动权限后端已变化，请重新派工");
           if (activateConfiguration) context.configuration = activateConfiguration;
           if (codexWorker) {
             context.requireCurrent = checkLaunch;

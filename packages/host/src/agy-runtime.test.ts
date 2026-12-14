@@ -145,17 +145,28 @@ describe("Antigravity ACP backend", () => {
     } finally { await runtime.stop(); }
   });
 
-  // Apps always send the permission container, while ACP has no pre-session catalog: an empty selection must not block launch.
-  it("accepts an empty pre-session selection and still refuses chosen settings", async () => {
+  it.each([undefined, {}, { "agy-tool-approval": "ask" }, { "agy-tool-approval": "auto-edit" }, { "agy-tool-approval": "auto-tools" }])(
+    "initializes the native approval setting before the first prompt: %j", async permissions => {
+      const { runtime } = setup();
+      await runtime.start();
+      try {
+        const catalog = await runtime.sessionConfiguration(process.cwd());
+        expect(catalog).toMatchObject({ defaults: {}, models: [], permissions: [{ id: "agy-tool-approval", currentValue: "ask" }] });
+        expect(catalog.permissions[0]?.options.map(o => o.value)).toEqual(["ask", "auto-edit", "auto-tools"]);
+        await runtime.activate({ type: "new", cwd: process.cwd() }, permissions ? { configuration: { permissions } } : {});
+        expect(runtime.directoryEntries().find(r => r.sessionId === "agy:fresh")?.permissions?.approvalPolicy)
+          .toBe(permissions?.["agy-tool-approval"] ?? "ask");
+      } finally { await runtime.stop(); }
+    });
+
+  it("rejects model, thinking and unknown permission choices before session creation", async () => {
     const { runtime } = setup();
     await runtime.start();
     try {
-      expect(await runtime.activate({ type: "new", cwd: process.cwd() }, { configuration: { permissions: {} } }))
-        .toEqual({ sessionId: "agy:fresh", spawnMode: "headless" });
-      await expect(runtime.activate({ type: "new", cwd: process.cwd() }, { configuration: { model: "mdl-a" } }))
-        .rejects.toThrow("未提供新建前的模型或权限目录");
-      await expect(runtime.activate({ type: "new", cwd: process.cwd() }, { configuration: { permissions: { sandbox: "readOnly" } } }))
-        .rejects.toThrow("未提供新建前的模型或权限目录");
+      for (const configuration of [{ model: "mdl-a" }, { thinking: "high" }, { permissions: { sandbox: "readOnly" } },
+        { permissions: { "agy-tool-approval": "unknown" } }]) {
+        await expect(runtime.activate({ type: "new", cwd: process.cwd() }, { configuration })).rejects.toThrow("仅支持工具审批设置");
+      }
     } finally { await runtime.stop(); }
   });
 

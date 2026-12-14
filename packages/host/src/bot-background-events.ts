@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import type { BotDispatchItem } from "@orbis/protocol";
-import { CODEX_MCP_REQUEST } from "./codex-interactions.js";
 import type { BotPendingApproval } from "./bot-manager.js";
 
 /** Only these records can cross into the synthetic chat source. Never model input. */
@@ -27,29 +26,8 @@ export function approvalKey(item: BotDispatchItem, req: BotPendingApproval): str
   return req.mcpAlways ? eventKey(...identity, req.mcpAlways, req.options?.map(o => [o.value, o.label])) : eventKey(...identity);
 }
 
-// Workbench shortcuts cannot express arbitrary input or MCP persistence.
 export function requiresOriginalRequest(req: BotPendingApproval): boolean {
-  if (req.toolName === CODEX_MCP_REQUEST) return true;
-  if (req.kind === "confirm") return false;
-  // A label is not evidence of a one-shot choice, even for a human shortcut.
-  return req.kind !== "select" || !req.readOnly || !req.options?.some(o => o.value === req.readOnly?.once);
-}
-
-export function isReadOperation(operation: unknown): operation is string {
-  return typeof operation === "string" && ["pwd", "/bin/pwd", "/bin/ls", "/bin/ls -1"].includes(operation);
-}
-
-const ONE_SHOT_APPROVAL_LABELS = new Set(["允许一次", "allow once", "allow_once"]);
-
-/** A model may veto, never extend, the adapter's exact one-shot capability. */
-export function eligibleApproval(item: BotDispatchItem, req: BotPendingApproval): boolean {
-  const chosenLabel = req.options?.find(o => o.value === req.readOnly?.once)?.label?.trim().toLowerCase() ?? "";
-  return item.origin !== "watched" && !!item.sessionId && item.sessionId === req.sessionId &&
-    item.runtimeId === req.runtimeId && item.agentKind === "codex" && req.agentKind === "codex" &&
-    req.extensionId === "codex" && req.kind === "select" && req.toolName === "commandExecution" &&
-    !!req.readOnly && isReadOperation(req.readOnly.operation) && req.readOnly.cwd === item.cwd &&
-    !!req.requestId && /^\d+$/.test(req.readOnly.once) &&
-    ONE_SHOT_APPROVAL_LABELS.has(chosenLabel);
+  return req.kind !== "confirm" && req.kind !== "select";
 }
 
 /** Per manager, deadline includes queue time. Hold the slot until actual exit even
