@@ -36,11 +36,12 @@ ApplicationWindow {
         })
     }
     property int page: 0
-    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "Bot", "用量"]
+    property var pageNames: ["概览", "设备", "Agent", "设置", "诊断", "资源", "扩展", "Bot", "用量", "Gemini MCP"]
     // 资源监控已融入概览页，page 5 保留作为「进程明细」与托盘菜单的二级页入口；
     // 设置（3）收在侧边栏底栏图标，诊断（4）收在设置页二级入口；
-    // 扩展（Skill 与 MCP）与用量统计收归 Agent 二级页，page 6 / page 8 保留由 Agent 页入口进入。
-    property var sidebarPageOrder: [0, 1, 2]
+    // 扩展（Skill 与 MCP）与用量统计收归 Agent 二级页，page 6 / page 8 保留由 Agent 页入口进入；
+    // Gemini MCP（9）作为一级导航入口与概览、设备、Agent 同级展示。
+    property var sidebarPageOrder: [0, 1, 2, 9]
     readonly property int sidebarActivePage: (window.page === 6 || window.page === 8) ? 2 : window.page === 5 ? 0 : window.page
     Shortcut { sequence: StandardKey.Preferences; onActivated: window.selectPage(3) }
     property var expandedOverviewAgents: ({})
@@ -1920,7 +1921,7 @@ ApplicationWindow {
                         onClicked: window.selectPage(pageIndex)
                         contentItem: RowLayout {
                             spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "bot", "bar_chart"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "bot", "bar_chart", "cloud"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                             Label { text: pageButton.pageTitle; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; font.weight: pageButton.navSelected ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
                             Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
@@ -2065,7 +2066,7 @@ ApplicationWindow {
                     ColumnLayout {
                         spacing: 7
                         Label { text: window.pageNames[window.page]; font.pixelSize: Theme.display; font.weight: Font.DemiBold; color: Theme.ink }
-                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "管理本机 Bot 的配置、记忆与派发任务。", "统计本机各 Agent 的 Token 消耗与估算费用。"][window.page] }
+                        Hint { text: ["让电脑上的 Agent，随时与你连接。", "管理这台电脑信任的手机。", "管理电脑上的 Agent。", "按照你的工作习惯设置 Orbis。", "了解连接状态，快速定位问题。", "查看进程、内存与 CPU 占用，管理受管会话与服务。", "统一管理所有 Agent 的 Skill 与 MCP。", "管理本机 Bot 的配置、记忆与派发任务。", "统计本机各 Agent 的 Token 消耗与估算费用。", "通过端到端加密隧道，让 Gemini 网页端与手机端安全连接本机。"][window.page] }
                     }
                     Item { Layout.fillWidth: true }
                     ActionButton {
@@ -4853,157 +4854,281 @@ ApplicationWindow {
                             Field { id: relayField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; placeholderText: "wss://服务器地址/relay" }
                             ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, host.codexEnabled, nameField.text, host.dshEnabled, host.dshWebUrl, host.piIntegrationEnabled, host.claudeIntegrationEnabled, "") }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
+                            Heading { text: "支持 Orbis"; Layout.topMargin: 8 }
                             RowLayout {
-                                id: geminiMcpHeaderRow
-                                property bool userToggled: false
-                                property bool userOpen: false
-                                readonly property bool guideExpanded: userToggled ? userOpen : (host.geminiMcpEnabled && host.geminiMcpAuthorizedClients === 0)
-                                Layout.fillWidth: true; Layout.topMargin: 8; spacing: 10
-                                Heading { text: "Gemini 网页端 MCP"; Layout.fillWidth: true }
-                                RowTextButton {
-                                    objectName: "toggleGeminiMcpGuideBtn"
-                                    symbol: "info"
-                                    text: geminiMcpHeaderRow.guideExpanded ? "收起使用教程" : "使用教程"
-                                    onClicked: {
-                                        geminiMcpHeaderRow.userOpen = !geminiMcpHeaderRow.guideExpanded
-                                        geminiMcpHeaderRow.userToggled = true
+                                Layout.fillWidth: true; spacing: 12
+                                Label { text: "在 GitHub 上为 Orbis 点 Star"; color: Theme.ink; font.pixelSize: Theme.body; Layout.fillWidth: true }
+                                Row {
+                                    objectName: "settingsGithubStarStatus"
+                                    visible: host.githubStarState === "starred"
+                                    spacing: 6
+                                    SymbolIcon {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        name: "star.fill"
+                                        color: Theme.warning
+                                        width: 16; height: 16
+                                    }
+                                    Label {
+                                        objectName: "settingsGithubStarStatusLabel"
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "已点过 Star，感谢支持"
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.label
+                                        font.weight: Font.Medium
                                     }
                                 }
-                            }
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 14
-                                ColumnLayout {
-                                    Layout.fillWidth: true; spacing: 4
-                                    Label { text: "允许 Gemini 网页端通过端到端加密隧道控制本机"; color: Theme.ink; font.pixelSize: Theme.body; font.weight: Font.Medium; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-                                    RowLayout {
-                                        visible: host.geminiMcpEnabled || host.geminiMcpState !== "off"
-                                        spacing: 8
-                                        StatusDot {
-                                            color: host.geminiMcpState === "ready" ? Theme.success : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.accent)
-                                            syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
-                                        }
-                                        Label {
-                                            color: host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.inkMuted
-                                            font.pixelSize: 12
-                                            wrapMode: Text.WordWrap
-                                            Layout.fillWidth: true
-                                            text: host.geminiMcpState === "ready" ? "已就绪，端到端 TLS 1.3 加密连接中"
-                                                : host.geminiMcpState === "issuing_cert" ? "正在本机签发 HTTPS 证书"
-                                                : host.geminiMcpState === "connecting" ? "正在连接中继隧道"
-                                                : host.geminiMcpState === "ct_alert" ? (host.geminiMcpError || "检测到异常证书，已断开隧道")
-                                                : host.geminiMcpState === "error" ? (host.geminiMcpError || "连接失败")
-                                                : "未启用"
-                                        }
-                                    }
-                                }
-                                AgentLatch {
-                                    objectName: "toggleGeminiMcpBtn"
-                                    powered: host.geminiMcpEnabled
-                                    enabled: host.bridgeReady && !host.busy
-                                    onClicked: host.setGeminiMcpEnabled(!host.geminiMcpEnabled)
+                                ActionButton {
+                                    objectName: "settingsGithubStarButton"
+                                    visible: host.githubStarState !== "starred"
+                                    symbol: host.githubStarState === "web" ? "open_in_new" : "star"
+                                    primary: true
+                                    loading: host.githubStarState === "starring"
+                                    enabled: host.githubStarState !== "starring"
+                                    text: host.githubStarState === "starring" ? "正在 Star…"
+                                        : host.githubStarState === "web" ? "打开 GitHub"
+                                        : "Star on GitHub"
+                                    onClicked: host.starOnGitHub(false)
                                 }
                             }
+
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
+                            Heading { text: "诊断"; Layout.topMargin: 8 }
                             RowLayout {
-                                visible: host.geminiMcpEnabled && host.geminiMcpUrl.length > 0
-                                Layout.fillWidth: true; spacing: 10
-                                Field {
-                                    objectName: "geminiMcpUrlField"
+                                Layout.fillWidth: true; spacing: 12
+                                Label { text: "连接诊断与本次运行日志"; color: Theme.ink; font.pixelSize: Theme.body; Layout.fillWidth: true }
+                                ActionButton {
+                                    objectName: "page-button-4"
+                                    text: "打开诊断"
+                                    symbol: "chevron_right"
+                                    onClicked: window.selectPage(4)
+                                }
+                            }
+                        }
+                    }
+
+                    ColumnLayout {
+                        visible: window.page === 4; Layout.fillWidth: true; spacing: 16
+                        Card {
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent; spacing: 16
+                                Heading { text: "连接诊断" }
+                                RowLayout { spacing: 10; ActionButton { text: "运行检查"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.diagnose() } ActionButton { text: "复制诊断"; onClicked: host.copyDiagnostics() } ActionButton { text: "导出文件"; onClicked: host.exportDiagnostics() } ActionButton { text: "数据目录"; onClicked: host.openDataDirectory() } }
+                            }
+                        }
+                        Card {
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent; spacing: 16
+                                Heading { text: "本次运行日志" }
+                                Loader {
+                                    active: window.visible && window.page === 4
                                     Layout.fillWidth: true
-                                    readOnly: true
-                                    text: host.geminiMcpUrl
-                                }
-                                ActionButton {
-                                    objectName: "copyGeminiMcpUrlBtn"
-                                    text: "复制地址"
-                                    onClicked: host.copyGeminiMcpUrl()
+                                    Layout.preferredHeight: 320
+                                    sourceComponent: DiagnosticLogView { surfaceColor: Theme.surfaceBase; textColor: Theme.inkMuted; highlightColor: Theme.highlight; shadeColor: Theme.shade; logModel: host.logModel }
                                 }
                             }
-                            RowLayout {
-                                visible: host.geminiMcpEnabled && host.geminiMcpPairingCode.length > 0
-                                Layout.fillWidth: true; spacing: 10
-                                Field {
-                                    objectName: "geminiMcpPairingCodeField"
-                                    Layout.fillWidth: true
-                                    readOnly: true
-                                    text: "一次性授权码：" + host.geminiMcpPairingCode
-                                }
-                                ActionButton {
-                                    objectName: "copyGeminiMcpPairingCodeBtn"
-                                    text: "复制授权码"
-                                    onClicked: host.copyGeminiMcpPairingCode()
-                                }
-                                ActionButton {
-                                    objectName: "regenerateGeminiMcpPairingCodeBtn"
-                                    text: "换一个"
-                                    onClicked: host.regenerateGeminiMcpPairingCode()
-                                }
+                        }
+                    }
+                    Loader {
+                        active: window.page === 5
+                        visible: window.page === 5
+                        Layout.fillWidth: true
+                        sourceComponent: ResourceManagerView {
+                            activePolling: window.visible && window.page === 5
+                        }
+                    }
+
+                    Loader {
+                        active: window.page === 6
+                        visible: window.page === 6
+                        Layout.fillWidth: true
+                        sourceComponent: ExtensionsPane {
+                            controller: host
+                        }
+                    }
+                    Loader {
+                        active: window.page === 7
+                        visible: window.page === 7
+                        Layout.fillWidth: true
+                        sourceComponent: OrbisBotPane {
+                            controller: host
+                            onOpenProvidersRequested: window.goAgent("")
+                        }
+                    }
+
+                    Loader {
+                        active: window.page === 8
+                        visible: window.page === 8
+                        Layout.fillWidth: true
+                        sourceComponent: TokenUsagePane {
+                            controller: host
+                            Component.onCompleted: {
+                                selectedRange = window.usageRange
+                                selectedAgent = window.usageAgent
+                                selectedModel = window.usageModel
+                                trendMetric = window.usageTrendMetric
+                                detailTab = window.usageDetailTab
                             }
-                            RowLayout {
-                                visible: host.geminiMcpEnabled
-                                Layout.fillWidth: true; spacing: 10
-                                Label {
-                                    objectName: "geminiMcpAuthSummary"
-                                    Layout.fillWidth: true
-                                    color: Theme.inkMuted
-                                    font.pixelSize: 12
-                                    wrapMode: Text.WordWrap
-                                    text: host.geminiMcpAuthorizedClients > 0
-                                        ? ("已授权 " + host.geminiMcpAuthorizedClients + " 个 Gemini 客户端，仅已授权客户端可操作本机")
-                                        : "首次连接需在浏览器授权页输入上方一次性授权码，配对后自动失效"
-                                }
-                                ActionButton {
-                                    objectName: "newGeminiMcpPairingCodeBtn"
-                                    visible: host.geminiMcpPairingCode.length === 0
-                                    text: "生成新授权码"
-                                    onClicked: host.regenerateGeminiMcpPairingCode()
-                                }
-                                ActionButton {
-                                    objectName: "revokeGeminiMcpGrantsBtn"
-                                    visible: host.geminiMcpAuthorizedClients > 0
-                                    text: "撤销授权"
-                                    onClicked: host.revokeGeminiMcpGrants()
-                                }
-                            }
-                            Item {
-                                id: geminiMcpGuidePanel
-                                objectName: "geminiMcpGuidePanel"
-                                visible: geminiMcpHeaderRow.guideExpanded
-                                Layout.fillWidth: true
-                                Layout.topMargin: 8
-                                implicitHeight: geminiMcpGuideCol.implicitHeight + 40
-                                Surface {
-                                    anchors.fill: parent; anchors.margins: -8; margin: 8
-                                    cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.35
-                                }
-                                ColumnLayout {
-                                    id: geminiMcpGuideCol
-                                    x: 20; y: 20; width: parent.width - 40; spacing: 16
-                                    RowLayout {
-                                        Layout.fillWidth: true; spacing: 10
-                                        ColumnLayout {
-                                            Layout.fillWidth: true; spacing: 2
-                                            Label {
-                                                text: "Gemini 网页端接入指南"
-                                                color: Theme.ink
-                                                font.pixelSize: Theme.body
-                                                font.weight: Font.DemiBold
-                                                Layout.fillWidth: true
+                            onSelectedRangeChanged: window.usageRange = selectedRange
+                            onSelectedAgentChanged: window.usageAgent = selectedAgent
+                            onSelectedModelChanged: window.usageModel = selectedModel
+                            onTrendMetricChanged: window.usageTrendMetric = trendMetric
+                            onDetailTabChanged: window.usageDetailTab = detailTab
+                        }
+                    }
+
+                    ColumnLayout {
+                        id: geminiMcpPage
+                        objectName: "geminiMcpPage"
+                        visible: window.page === 9
+                        Layout.fillWidth: true; spacing: 20
+                        Card {
+                            objectName: "geminiMcpStatusCard"
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent; spacing: 14
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 14
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 6
+                                        Heading { text: "Gemini 网页端 MCP"; Layout.fillWidth: true }
+                                        Label { text: "允许 Gemini 网页端通过端到端加密隧道控制本机"; color: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                                        RowLayout {
+                                            visible: host.geminiMcpEnabled || host.geminiMcpState !== "off"
+                                            spacing: 8
+                                            StatusDot {
+                                                color: host.geminiMcpState === "ready" ? Theme.success : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.accent)
+                                                syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
                                             }
                                             Label {
-                                                text: "6 步完成配对，无需手动配置 OAuth 密钥"
-                                                color: Theme.inkMuted
+                                                color: host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.inkMuted
                                                 font.pixelSize: 12
+                                                wrapMode: Text.WordWrap
                                                 Layout.fillWidth: true
+                                                text: host.geminiMcpState === "ready" ? "已就绪，端到端 TLS 1.3 加密连接中"
+                                                    : host.geminiMcpState === "issuing_cert" ? "正在本机签发 HTTPS 证书"
+                                                    : host.geminiMcpState === "connecting" ? "正在连接中继隧道"
+                                                    : host.geminiMcpState === "ct_alert" ? (host.geminiMcpError || "检测到异常证书，已断开隧道")
+                                                    : host.geminiMcpState === "error" ? (host.geminiMcpError || "连接失败")
+                                                    : "未启用"
                                             }
                                         }
-                                        ActionButton {
-                                            objectName: "openGeminiWebFromGuideBtn"
-                                            text: "打开 Gemini"
-                                            implicitHeight: 34
-                                            font.pixelSize: Theme.caption
-                                            onClicked: Qt.openUrlExternally("https://gemini.google.com")
+                                    }
+                                    AgentLatch {
+                                        objectName: "toggleGeminiMcpBtn"
+                                        powered: host.geminiMcpEnabled
+                                        enabled: host.bridgeReady && !host.busy
+                                        onClicked: host.setGeminiMcpEnabled(!host.geminiMcpEnabled)
+                                    }
+                                }
+                                RowLayout {
+                                    visible: host.geminiMcpEnabled && host.geminiMcpUrl.length > 0
+                                    Layout.fillWidth: true; spacing: 10
+                                    Field {
+                                        objectName: "geminiMcpUrlField"
+                                        Layout.fillWidth: true
+                                        readOnly: true
+                                        text: host.geminiMcpUrl
+                                    }
+                                    ActionButton {
+                                        objectName: "copyGeminiMcpUrlBtn"
+                                        text: "复制地址"
+                                        onClicked: host.copyGeminiMcpUrl()
+                                    }
+                                }
+                                RowLayout {
+                                    visible: host.geminiMcpEnabled && host.geminiMcpPairingCode.length > 0
+                                    Layout.fillWidth: true; spacing: 10
+                                    Field {
+                                        objectName: "geminiMcpPairingCodeField"
+                                        Layout.fillWidth: true
+                                        readOnly: true
+                                        text: "一次性授权码：" + host.geminiMcpPairingCode
+                                    }
+                                    ActionButton {
+                                        objectName: "copyGeminiMcpPairingCodeBtn"
+                                        text: "复制授权码"
+                                        onClicked: host.copyGeminiMcpPairingCode()
+                                    }
+                                    ActionButton {
+                                        objectName: "regenerateGeminiMcpPairingCodeBtn"
+                                        text: "换一个"
+                                        onClicked: host.regenerateGeminiMcpPairingCode()
+                                    }
+                                }
+                                RowLayout {
+                                    visible: host.geminiMcpEnabled
+                                    Layout.fillWidth: true; spacing: 10
+                                    Label {
+                                        objectName: "geminiMcpAuthSummary"
+                                        Layout.fillWidth: true
+                                        color: Theme.inkMuted
+                                        font.pixelSize: 12
+                                        wrapMode: Text.WordWrap
+                                        text: host.geminiMcpAuthorizedClients > 0
+                                            ? ("已授权 " + host.geminiMcpAuthorizedClients + " 个 Gemini 客户端，仅已授权客户端可操作本机")
+                                            : "首次连接需在浏览器授权页输入上方一次性授权码，配对后自动失效"
+                                    }
+                                    ActionButton {
+                                        objectName: "newGeminiMcpPairingCodeBtn"
+                                        visible: host.geminiMcpPairingCode.length === 0
+                                        text: "生成新授权码"
+                                        onClicked: host.regenerateGeminiMcpPairingCode()
+                                    }
+                                    ActionButton {
+                                        objectName: "revokeGeminiMcpGrantsBtn"
+                                        visible: host.geminiMcpAuthorizedClients > 0
+                                        text: "撤销授权"
+                                        onClicked: host.revokeGeminiMcpGrants()
+                                    }
+                                }
+                            }
+                        }
+
+                        Card {
+                            id: geminiMcpGuideCard
+                            objectName: "geminiMcpGuideCard"
+                            property bool userToggled: false
+                            property bool userOpen: false
+                            readonly property bool guideExpanded: userToggled ? userOpen : (host.geminiMcpAuthorizedClients === 0)
+                            Layout.fillWidth: true
+                            ColumnLayout {
+                                anchors.fill: parent; spacing: 16
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 10
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 2
+                                        Heading { text: "Gemini 网页端接入指南"; Layout.fillWidth: true }
+                                        Label {
+                                            text: "6 步完成配对，无需手动配置 OAuth 密钥"
+                                            color: Theme.inkMuted
+                                            font.pixelSize: 12
+                                            Layout.fillWidth: true
                                         }
                                     }
+                                    RowTextButton {
+                                        objectName: "toggleGeminiMcpGuideBtn"
+                                        symbol: "info"
+                                        text: geminiMcpGuideCard.guideExpanded ? "收起教程" : "展开教程"
+                                        onClicked: {
+                                            geminiMcpGuideCard.userOpen = !geminiMcpGuideCard.guideExpanded
+                                            geminiMcpGuideCard.userToggled = true
+                                        }
+                                    }
+                                    ActionButton {
+                                        objectName: "openGeminiWebFromGuideBtn"
+                                        text: "打开 Gemini"
+                                        implicitHeight: 34
+                                        font.pixelSize: Theme.caption
+                                        onClicked: Qt.openUrlExternally("https://gemini.google.com")
+                                    }
+                                }
+                                ColumnLayout {
+                                    id: geminiMcpGuidePanel
+                                    objectName: "geminiMcpGuidePanel"
+                                    visible: geminiMcpGuideCard.guideExpanded
+                                    Layout.fillWidth: true; spacing: 16
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 8
                                         Label {
@@ -5174,128 +5299,6 @@ ApplicationWindow {
                                     }
                                 }
                             }
-                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
-                            Heading { text: "支持 Orbis"; Layout.topMargin: 8 }
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 12
-                                Label { text: "在 GitHub 上为 Orbis 点 Star"; color: Theme.ink; font.pixelSize: Theme.body; Layout.fillWidth: true }
-                                Row {
-                                    objectName: "settingsGithubStarStatus"
-                                    visible: host.githubStarState === "starred"
-                                    spacing: 6
-                                    SymbolIcon {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        name: "star.fill"
-                                        color: Theme.warning
-                                        width: 16; height: 16
-                                    }
-                                    Label {
-                                        objectName: "settingsGithubStarStatusLabel"
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: "已点过 Star，感谢支持"
-                                        color: Theme.inkMuted
-                                        font.pixelSize: Theme.label
-                                        font.weight: Font.Medium
-                                    }
-                                }
-                                ActionButton {
-                                    objectName: "settingsGithubStarButton"
-                                    visible: host.githubStarState !== "starred"
-                                    symbol: host.githubStarState === "web" ? "open_in_new" : "star"
-                                    primary: true
-                                    loading: host.githubStarState === "starring"
-                                    enabled: host.githubStarState !== "starring"
-                                    text: host.githubStarState === "starring" ? "正在 Star…"
-                                        : host.githubStarState === "web" ? "打开 GitHub"
-                                        : "Star on GitHub"
-                                    onClicked: host.starOnGitHub(false)
-                                }
-                            }
-
-                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
-                            Heading { text: "诊断"; Layout.topMargin: 8 }
-                            RowLayout {
-                                Layout.fillWidth: true; spacing: 12
-                                Label { text: "连接诊断与本次运行日志"; color: Theme.ink; font.pixelSize: Theme.body; Layout.fillWidth: true }
-                                ActionButton {
-                                    objectName: "page-button-4"
-                                    text: "打开诊断"
-                                    symbol: "chevron_right"
-                                    onClicked: window.selectPage(4)
-                                }
-                            }
-                        }
-                    }
-
-                    ColumnLayout {
-                        visible: window.page === 4; Layout.fillWidth: true; spacing: 16
-                        Card {
-                            Layout.fillWidth: true
-                            ColumnLayout {
-                                anchors.fill: parent; spacing: 16
-                                Heading { text: "连接诊断" }
-                                RowLayout { spacing: 10; ActionButton { text: "运行检查"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.diagnose() } ActionButton { text: "复制诊断"; onClicked: host.copyDiagnostics() } ActionButton { text: "导出文件"; onClicked: host.exportDiagnostics() } ActionButton { text: "数据目录"; onClicked: host.openDataDirectory() } }
-                            }
-                        }
-                        Card {
-                            Layout.fillWidth: true
-                            ColumnLayout {
-                                anchors.fill: parent; spacing: 16
-                                Heading { text: "本次运行日志" }
-                                Loader {
-                                    active: window.visible && window.page === 4
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 320
-                                    sourceComponent: DiagnosticLogView { surfaceColor: Theme.surfaceBase; textColor: Theme.inkMuted; highlightColor: Theme.highlight; shadeColor: Theme.shade; logModel: host.logModel }
-                                }
-                            }
-                        }
-                    }
-                    Loader {
-                        active: window.page === 5
-                        visible: window.page === 5
-                        Layout.fillWidth: true
-                        sourceComponent: ResourceManagerView {
-                            activePolling: window.visible && window.page === 5
-                        }
-                    }
-
-                    Loader {
-                        active: window.page === 6
-                        visible: window.page === 6
-                        Layout.fillWidth: true
-                        sourceComponent: ExtensionsPane {
-                            controller: host
-                        }
-                    }
-                    Loader {
-                        active: window.page === 7
-                        visible: window.page === 7
-                        Layout.fillWidth: true
-                        sourceComponent: OrbisBotPane {
-                            controller: host
-                            onOpenProvidersRequested: window.goAgent("")
-                        }
-                    }
-
-                    Loader {
-                        active: window.page === 8
-                        visible: window.page === 8
-                        Layout.fillWidth: true
-                        sourceComponent: TokenUsagePane {
-                            controller: host
-                            Component.onCompleted: {
-                                selectedRange = window.usageRange
-                                selectedAgent = window.usageAgent
-                                selectedModel = window.usageModel
-                                trendMetric = window.usageTrendMetric
-                                detailTab = window.usageDetailTab
-                            }
-                            onSelectedRangeChanged: window.usageRange = selectedRange
-                            onSelectedAgentChanged: window.usageAgent = selectedAgent
-                            onSelectedModelChanged: window.usageModel = selectedModel
-                            onTrendMetricChanged: window.usageTrendMetric = trendMetric
-                            onDetailTabChanged: window.usageDetailTab = detailTab
                         }
                     }
                     Item { Layout.preferredHeight: 30 }
