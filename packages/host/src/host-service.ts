@@ -445,6 +445,7 @@ export class HostService {
   readonly #workerControls = new WorkerControlLane();
   readonly #botWorkerRuntimes = new Set<string>();
   readonly #botWorkerSessions = new Set<string>();
+  readonly #botEngineSessions = new Set<string>();
   readonly #fileChanges: TurnFileChangeService;
   readonly #fileChangeTurns: TurnChangeCoordinator;
   readonly #changeSubscribers = new Map<string, { runtimeId: string; agentId: string }>();
@@ -1351,13 +1352,13 @@ export class HostService {
   #startManagedAgy(lease: AgentLifecycleLease, autoStart = true): void {
     if (!this.#options.createAgyRuntime || !lease.isCurrent() || this.#agy) return;
     const runtime = this.#agy = this.#options.createAgyRuntime(this.#identity.hostId);
-    for (const sid of this.#botWorkerSessions) {
+    for (const sid of this.#botEngineSessions) {
       if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
     }
     void this.#seedBotOwnedTargets()
       .then((owned) => {
         if (this.#agy !== runtime) return;
-        for (const sid of owned.sessionIds) {
+        for (const sid of owned.engineSessionIds) {
           if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
         }
       })
@@ -1430,7 +1431,7 @@ export class HostService {
     const runtime = this.#agy;
     if (runtime) {
       const botOwned = await this.#seedBotOwnedTargets().catch(() => undefined);
-      for (const sid of botOwned?.sessionIds ?? this.#botWorkerSessions) {
+      for (const sid of botOwned?.engineSessionIds ?? this.#botEngineSessions) {
         if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
       }
     }
@@ -2152,15 +2153,31 @@ export class HostService {
     }
   }
 
-  async #seedBotOwnedTargets(): Promise<{ homeDirs: string[]; runtimeIds: Set<string>; sessionIds: Set<string> }> {
+  async #seedBotOwnedTargets(): Promise<{
+    homeDirs: string[];
+    runtimeIds: Set<string>;
+    sessionIds: Set<string>;
+    engineSessionIds: Set<string>;
+  }> {
     const manager = this.#options.botManager;
     const homeDirs: string[] = [];
     if (manager) {
-      const owned = await manager.collectOwnedTargets().catch(() => ({ homeDirs: [] as string[], runtimeIds: [] as string[], sessionIds: [] as string[] }));
+      const owned = await manager.collectOwnedTargets().catch(() => ({
+        homeDirs: [] as string[],
+        runtimeIds: [] as string[],
+        sessionIds: [] as string[],
+        engineSessionIds: [] as string[],
+      }));
       for (const dir of owned.homeDirs) if (dir) homeDirs.push(dir);
       for (const rid of owned.runtimeIds) if (rid && !isBotRuntimeId(rid)) this.#botWorkerRuntimes.add(rid);
       for (const sid of owned.sessionIds) {
         if (sid && !isBotRuntimeId(sid)) {
+          this.#botWorkerSessions.add(sid);
+        }
+      }
+      for (const sid of owned.engineSessionIds ?? []) {
+        if (sid && !isBotRuntimeId(sid)) {
+          this.#botEngineSessions.add(sid);
           this.#botWorkerSessions.add(sid);
           if (isAgyId(sid)) this.#agy?.registerHiddenSessionId(sid);
         }
@@ -2170,6 +2187,7 @@ export class HostService {
       homeDirs,
       runtimeIds: this.#botWorkerRuntimes,
       sessionIds: this.#botWorkerSessions,
+      engineSessionIds: this.#botEngineSessions,
     };
   }
 
@@ -4394,6 +4412,7 @@ export class HostService {
       peekAgyRuntime: () => this.#agy,
       claudeConfigDir: () => this.#claudeConfigDir,
       onExternalEngineSessionBound: (_botId, engineKind, engineSessionId) => {
+        this.#botEngineSessions.add(engineSessionId);
         this.#botWorkerSessions.add(engineSessionId);
         if (engineKind === "agy") {
           this.#agy?.registerHiddenSessionId(engineSessionId);
