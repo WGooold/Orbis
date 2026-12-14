@@ -231,21 +231,47 @@ export class BotFleetManager {
     runtimeIds: Set<string>;
     sessionIds: Set<string>;
     engineSessionIds: Set<string>;
+    engineRuntimeIds: Set<string>;
+    foremanSessionIds: Set<string>;
+    activeWorkerRuntimeIds: Set<string>;
+    activeWorkerSessionIds: Set<string>;
   }> {
     await this.#ensureLoaded();
     const homeDirs = new Set<string>();
     const runtimeIds = new Set<string>();
     const sessionIds = new Set<string>();
     const engineSessionIds = new Set<string>();
+    const engineRuntimeIds = new Set<string>();
+    const foremanSessionIds = new Set<string>();
+    const activeWorkerRuntimeIds = new Set<string>();
+    const activeWorkerSessionIds = new Set<string>();
     const managers = [...this.#managers.values()].filter((m) => m.botId !== excludeBotId);
     const sets = await Promise.all(managers.map((m) => m.ownedTargetSet(includeWatches)));
     for (const s of sets) {
       homeDirs.add(s.homeDir);
       for (const rid of s.runtimeIds) runtimeIds.add(rid);
       for (const sid of s.sessionIds) sessionIds.add(sid);
-      for (const sid of s.engineSessionIds) engineSessionIds.add(sid);
+      for (const sid of s.engineSessionIds) {
+        engineSessionIds.add(sid);
+        foremanSessionIds.add(sid);
+      }
+      for (const rid of s.engineRuntimeIds) {
+        engineRuntimeIds.add(rid);
+        if (isBotRuntimeId(rid)) foremanSessionIds.add(rid);
+      }
+      for (const rid of s.activeWorkerRuntimeIds) activeWorkerRuntimeIds.add(rid);
+      for (const sid of s.activeWorkerSessionIds) activeWorkerSessionIds.add(sid);
     }
-    return { homeDirs, runtimeIds, sessionIds, engineSessionIds };
+    return {
+      homeDirs,
+      runtimeIds,
+      sessionIds,
+      engineSessionIds,
+      engineRuntimeIds,
+      foremanSessionIds,
+      activeWorkerRuntimeIds,
+      activeWorkerSessionIds,
+    };
   }
 
   async collectOwnedTargets(includeWatches = false): Promise<{
@@ -253,6 +279,9 @@ export class BotFleetManager {
     runtimeIds: string[];
     sessionIds: string[];
     engineSessionIds: string[];
+    engineRuntimeIds: string[];
+    activeWorkerRuntimeIds: string[];
+    activeWorkerSessionIds: string[];
   }> {
     const all = await this.#collectFleetTargets(undefined, includeWatches);
     return {
@@ -260,6 +289,9 @@ export class BotFleetManager {
       runtimeIds: [...all.runtimeIds],
       sessionIds: [...all.sessionIds],
       engineSessionIds: [...all.engineSessionIds],
+      engineRuntimeIds: [...all.engineRuntimeIds],
+      activeWorkerRuntimeIds: [...all.activeWorkerRuntimeIds],
+      activeWorkerSessionIds: [...all.activeWorkerSessionIds],
     };
   }
 
@@ -284,18 +316,26 @@ export class BotFleetManager {
     const [bots, allTargets] = await Promise.all([this.listSummaries(), this.#collectFleetTargets()]);
     const templates: BotTemplate[] = [...BUILTIN_BOT_TEMPLATES];
     const mergedRuntimeIds = [
-      ...new Set([...(snapshot.managedRuntimeIds ?? []), ...allTargets.runtimeIds]),
+      ...new Set([
+        ...(snapshot.managedRuntimeIds ?? []),
+        ...allTargets.engineRuntimeIds,
+        ...allTargets.activeWorkerRuntimeIds,
+      ]),
     ].slice(0, 256);
     const mergedSessionIds = [
-      ...new Set([...(snapshot.managedSessionIds ?? []), ...allTargets.sessionIds]),
+      ...new Set([
+        ...(snapshot.managedSessionIds ?? []),
+        ...allTargets.foremanSessionIds,
+        ...allTargets.activeWorkerSessionIds,
+      ]),
     ].slice(0, 256);
     const peerTargets = await this.#collectFleetTargets(snapshot.botId ?? ORBIS_DEFAULT_BOT_ID);
     const filteredExternal = snapshot.deskDigest?.externalSessions
       ? snapshot.deskDigest.externalSessions.filter((s) => {
           if (isBotRuntimeId(s.runtimeId) || (s.sessionId && isBotRuntimeId(s.sessionId))) return false;
           if (BotFleetManager.#isUnderAnyDir(s.cwd, allTargets.homeDirs) || BotFleetManager.#isInternalBotStatePath(s.cwd)) return false;
-          if (peerTargets.runtimeIds.has(s.runtimeId)) return false;
-          if (s.sessionId && peerTargets.sessionIds.has(s.sessionId)) return false;
+          if (peerTargets.engineRuntimeIds.has(s.runtimeId) || peerTargets.activeWorkerRuntimeIds.has(s.runtimeId)) return false;
+          if (s.sessionId && (peerTargets.foremanSessionIds.has(s.sessionId) || peerTargets.activeWorkerSessionIds.has(s.sessionId))) return false;
           return true;
         })
       : undefined;
@@ -428,6 +468,7 @@ export class BotFleetManager {
     await rm(join(this.#botsDir, id), { recursive: true, force: true }).catch(() => {});
 
     const fallback = await this.read(ORBIS_DEFAULT_BOT_ID);
+    this.#callbacks?.onChanged?.(fallback);
     this.#emit(fallback);
     return { status: "applied", message: "已删除 Bot", snapshot: fallback };
   }
@@ -748,8 +789,8 @@ export class BotFleetManager {
           ) {
             return false;
           }
-          if (s.runtimeId && peerTargets.runtimeIds.has(s.runtimeId)) return false;
-          if (s.sessionId && peerTargets.sessionIds.has(s.sessionId)) return false;
+          if (s.runtimeId && (peerTargets.engineRuntimeIds.has(s.runtimeId) || peerTargets.activeWorkerRuntimeIds.has(s.runtimeId))) return false;
+          if (s.sessionId && (peerTargets.foremanSessionIds.has(s.sessionId) || peerTargets.activeWorkerSessionIds.has(s.sessionId))) return false;
           return true;
         });
       },
