@@ -98,10 +98,10 @@ internal fun NeumorphMenu(
 internal fun NeumorphMenuItem(
     text: @Composable () -> Unit,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier,
     leadingIcon: (@Composable () -> Unit)? = null,
     trailingIcon: (@Composable () -> Unit)? = null,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
 ) {
     NeumorphSurface(modifier = modifier, onClick = onClick, enabled = enabled, shape = RemoteUi.ControlShape, shadowScale = 0.4f) {
         Row(

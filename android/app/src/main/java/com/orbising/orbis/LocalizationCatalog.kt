@@ -1088,6 +1088,7 @@ internal object LocalizationCatalog {
         "尚未连接到电脑，连接建立后才能操作会话" to "Not connected to the computer. Connect before using session actions.",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "尚未选择目录" to "No folders selected",
         "尚未选择目录，点击右上角可一次多选" to "No folders yet. Tap top right to multi-select",
         "尚未配置 OpenClaw Gateway。请在电脑的 Orbis Host → OpenClaw 保存本机端口或远程地址。" to "OpenClaw Gateway is not configured. On your computer, open Orbis Host → OpenClaw and save a local port or remote address.",
         "尚未配置总管大模型，顶部活态工作台与拍板能力仍可零消耗正常使用" to "Foreman model is not configured yet; the live workbench and decision dock remain available at zero token cost",
@@ -1237,9 +1238,9 @@ internal object LocalizationCatalog {
         "已省略部分内容" to "Some content omitted",
         "已确认结项" to "Settled",
         "已移除 {0} 个供应商。" to "Removed {0} providers.",
-        "已读取 {0} 个" to "Loaded {0}",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "已读取 {0} 个" to "Loaded {0}",
         "已读取全部差异" to "Entire diff loaded",
         "已读取内容达到 2 MiB 缓存上限，可清空已读内容后继续" to "Loaded content reached the 2 MiB cache limit. Clear it to continue.",
         "已读取差异达到 2 MiB 显示上限" to "Loaded diff reached the 2 MiB display limit",
@@ -1389,9 +1390,9 @@ internal object LocalizationCatalog {
         "急停协作组" to "Stop Group",
         "总管" to "Bot",
         "总管单流与活态工作台" to "Single stream and live workbench",
-        "总管按复杂度自行判断" to "Foreman decides based on task complexity",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "总管按复杂度自行判断" to "Foreman decides based on task complexity",
         "总管设置" to "Bot settings",
         "总管设置已保存" to "Bot settings saved",
         "总管配置已在其他端更新" to "Bot settings changed on another device",
@@ -1541,9 +1542,9 @@ internal object LocalizationCatalog {
         "收起键盘" to "Dismiss keyboard",
         "改用 {0} 并重新连接" to "Use {0} and reconnect",
         "放回输入框" to "Restore to composer",
-        "放大 1.75x" to "Zoom 1.75x",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "放大 1.75x" to "Zoom 1.75x",
         "放弃更改" to "Discard changes",
         "敏捷" to "Low",
         "数据" to "Data",
@@ -1670,6 +1671,7 @@ internal object LocalizationCatalog {
         "暂时无法读取此轮文件变化。" to "This turn's file changes are temporarily unavailable.",
         "暂时无法读取轮次差异，请稍后重试" to "This turn's diff is temporarily unavailable. Try again shortly.",
         "暂时无法连接电脑，请检查网络并确认电脑上的 Orbis Host 已打开" to "Could not connect to the computer. Check the network and make sure Orbis Host is running.",
+        "更多操作" to "More actions",
         "更换会话" to "Change session",
         "更新" to "Update",
         "更新包校验失败，请重试" to "Update verification failed. Try again.",
@@ -1692,10 +1694,10 @@ internal object LocalizationCatalog {
         "有内容因超长被截断（原始 {0} 字节）" to "Some content was truncated (originally {0} bytes)",
         "有历史" to "Has history",
         "有待处理的交互。" to "An interaction is awaiting a response.",
-        "有新版本" to "New version available",
-        "有缺口" to "Has gaps",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "有新版本" to "New version available",
+        "有缺口" to "Has gaps",
         "有（{0}…）" to "Available ({0}…)",
         "服务核心" to "Service Core",
         "期望 hs2，收到 {0}" to "Expected hs2, received {0}",
@@ -1844,10 +1846,10 @@ internal object LocalizationCatalog {
         "核对原启动" to "Check previous launch",
         "核对结果" to "Check result",
         "核对送达状态" to "Check delivery status",
-        "核对配置" to "Check configuration",
-        "桌面" to "Desktop",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "核对配置" to "Check configuration",
+        "桌面" to "Desktop",
         "桌面启动" to "Open in Desktop",
         "桌面应用托管" to "Managed by Desktop App",
         "桌面托管" to "Desktop-managed",
@@ -1996,10 +1998,10 @@ internal object LocalizationCatalog {
         "没有可显示的 MCP 服务" to "No MCP servers to display",
         "没有可显示的 Skill" to "No Skills to display",
         "没有可读取的会话" to "No readable sessions",
-        "没有已启用的 Agent" to "No Agents enabled",
-        "没有已归档的会话" to "No archived sessions",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "没有已启用的 Agent" to "No Agents enabled",
+        "没有已归档的会话" to "No archived sessions",
         "没有待发送的内容" to "Nothing waiting to send",
         "没有找到匹配的目录或会话" to "No matching folders or sessions",
         "没有文件" to "No files",
@@ -2148,10 +2150,10 @@ internal object LocalizationCatalog {
         "电脑端无法完成操作。" to "Computer could not complete the operation.",
         "电脑端无法完成该会话请求" to "Computer could not complete this session request",
         "电脑端无法完成读取" to "Computer could not complete the read",
-        "电脑端暂不支持" to "Not yet supported by computer",
-        "电脑端服务" to "Computer Service",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "电脑端暂不支持" to "Not yet supported by computer",
+        "电脑端服务" to "Computer Service",
         "电脑端未能完成请求，请重试" to "Your computer could not complete the request. Try again.",
         "电脑端未能确认 OpenClaw 配置。请在电脑检查 Orbis Host 的状态和诊断，再重试。" to "Your computer could not confirm the OpenClaw configuration. Check Orbis Host status and diagnostics on the computer, then try again.",
         "电脑端未能确认 OpenClaw 配置，请检查电脑端 Orbis 后重试" to "Your computer could not confirm the OpenClaw configuration. Check Orbis on your computer and try again.",
@@ -2300,10 +2302,10 @@ internal object LocalizationCatalog {
         "结束本次等待？" to "Stop waiting for this launch?",
         "结束等待" to "Stop waiting",
         "结束语音输入" to "Finish voice input",
-        "结束进程 {0}？" to "End process {0}?",
-        "结果" to "Result",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "结束进程 {0}？" to "End process {0}?",
+        "结果" to "Result",
         "结果被上限截断" to "Results truncated at the limit",
         "结项归档" to "Settle",
         "给 Bot 发消息…" to "Message Bot…",
@@ -2452,10 +2454,10 @@ internal object LocalizationCatalog {
         "请求范围不可读取。" to "Requested range is unreadable.",
         "请确认电脑上的配对窗口还开着，再扫一次二维码" to "Make sure the pairing window is open on the computer, then scan again",
         "请输入 {0}–{1} 个字符" to "Enter {0}–{1} characters",
-        "请选择 {0}–{1} 项" to "Select {0}–{1} items",
-        "请选择新的导出文件路径。" to "Choose a new export file path.",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "请选择 {0}–{1} 项" to "Select {0}–{1} items",
+        "请选择新的导出文件路径。" to "Choose a new export file path.",
         "请选择电脑上存在的绝对工作目录" to "Select an existing working directory on the computer.",
         "请重试" to "Try again",
         "请重试。" to "Try again.",
@@ -2604,10 +2606,10 @@ internal object LocalizationCatalog {
         "连接已断开，请重新读取" to "Disconnected. Reload.",
         "连接已断开，请重试。" to "Disconnected. Try again.",
         "连接已断开，连接后可应用设置" to "Disconnected. Apply settings after reconnecting.",
-        "连接已断开，连接后可重试" to "Disconnected. Retry after reconnecting.",
-        "连接延迟" to "Connection latency",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "连接已断开，连接后可重试" to "Disconnected. Retry after reconnecting.",
+        "连接延迟" to "Connection latency",
         "连接建立后会自动读一次" to "Loaded automatically after connecting",
         "连接方式" to "Connection method",
         "连接无法继续，请重新连接" to "The connection cannot continue. Connect again.",
@@ -2756,10 +2758,10 @@ internal object LocalizationCatalog {
         "需要相机权限才能扫描配对二维码。" to "Camera access is required to scan a pairing QR code.",
         "需要重新配对" to "Pairing required again",
         "露娜" to "Luna",
-        "非配对连接收到 pair 帧" to "Received pair frame outside pairing mode",
-        "项目名称" to "Project name",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "非配对连接收到 pair 帧" to "Received pair frame outside pairing mode",
+        "项目名称" to "Project name",
         "预览" to "Preview",
         "预览 {0}" to "Preview {0}",
         "预览不可用" to "Preview unavailable",
@@ -2771,6 +2773,7 @@ internal object LocalizationCatalog {
         "高风险命令与关键决策仍需手动确认" to "High-risk commands and key decisions still require confirmation",
         "高风险命令与架构分叉仍交由你拍板" to "High-risk commands and architectural choices still require your decision",
         "默认" to "Default",
+        "默认使用首个目录名" to "Defaults to first folder name",
         "默认深度" to "Default reasoning",
         "默认（需要时询问）" to "Default (ask when needed)",
         "（" to " (",

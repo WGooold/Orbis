@@ -18,12 +18,12 @@ const timestamp = (value: unknown): number | null => typeof value === "number" &
 /** Presence is local evidence. We deliberately never turn it into a claim that the remote credential is valid. */
 export function publicProviderAuthentication(profile: ProviderProfile | undefined, managedAccountIds: ReadonlySet<string>, defaultAccountId?: string): HostProviderAuthentication {
   if (!profile) return { availability: "unknown", method: "unknown", credentialPresent: null, bindingReady: null, verified: null };
-  if (profile.kind === "claude" && claudeOfficial(profile.config)) return { availability: "unknown", method: "native_oauth", credentialPresent: null, bindingReady: null, verified: null };
   if (profile.authBinding) {
     const bound = profile.authBinding.accountId ?? defaultAccountId;
     const present = bound !== undefined && managedAccountIds.has(bound);
     return { availability: "ready", method: "managed_account", credentialPresent: present, bindingReady: present, verified: null };
   }
+  if (profile.kind === "claude" && claudeOfficial(profile.config)) return { availability: "unknown", method: "native_oauth", credentialPresent: null, bindingReady: null, verified: null };
   if (profile.kind === "codex") {
     const tokens = object(object(profile.config.auth).tokens);
     if (codexOfficial(profile.config) && ["access_token", "refresh_token", "id_token", "account_id"].every(key => text(tokens[key]))) {

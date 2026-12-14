@@ -185,9 +185,9 @@ ColumnLayout {
     component OriginBadge: Rectangle {
         id: badge
         property bool builtin: false
-        implicitHeight: 20
-        implicitWidth: badgeLabel.implicitWidth + 12
-        radius: Theme.radiusXs
+        implicitHeight: 22
+        implicitWidth: Theme.capsuleWidth(22, badgeLabel.implicitWidth, false, false, 0, 0)
+        radius: 11
         color: builtin ? Qt.alpha(Theme.warning, 0.16) : Theme.surfaceLift
         Label {
             id: badgeLabel
@@ -911,8 +911,8 @@ ColumnLayout {
                                         elide: Text.ElideRight; Layout.fillWidth: true; Layout.minimumWidth: 60
                                     }
                                     Rectangle {
-                                        implicitHeight: 18; implicitWidth: transBadgeLbl.implicitWidth + 10
-                                        radius: 4; color: Theme.accentSoft
+                                        implicitHeight: 22; implicitWidth: Theme.capsuleWidth(22, transBadgeLbl.implicitWidth, false, false, 0, 0)
+                                        radius: 11; color: Theme.accentSoft
                                         Label { id: transBadgeLbl; anchors.centerIn: parent; text: String(mcpRow.modelData.transport || "stdio").toUpperCase(); color: Theme.accent; font.pixelSize: Theme.caption; font.weight: Font.DemiBold }
                                     }
                                     OriginBadge { visible: mcpRow.isBuiltin; builtin: mcpRow.isBuiltin }

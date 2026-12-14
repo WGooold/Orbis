@@ -123,7 +123,7 @@ function progress(card, displayName) {
         const active = nodes.filter(n => n.status === "running" || n.status === "rejected" || n.verdict === "request_changes")
         parts.push(active.slice(0, 2).map(stage).join(" + ") || statusLabel(card.status))
     }
-    return parts.join(" · ")
+    return parts.join("  ")
 }
 
 // Mirror the canvas gates: a graph may have several independent pick_one joins.

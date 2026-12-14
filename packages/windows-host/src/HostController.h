@@ -140,6 +140,10 @@ class HostController : public QObject {
     Q_PROPERTY(QString piDefaultProvider READ piDefaultProvider NOTIFY changed)
     Q_PROPERTY(QStringList checkingProviderIds READ checkingProviderIds NOTIFY changed)
     Q_PROPERTY(bool providerModelsLoading READ providerModelsLoading NOTIFY changed)
+    Q_PROPERTY(QVariantMap codexAccounts READ codexAccounts NOTIFY accountsChanged)
+    Q_PROPERTY(QVariantMap claudeAccounts READ claudeAccounts NOTIFY accountsChanged)
+    Q_PROPERTY(QVariantMap claudeLogin READ claudeLogin NOTIFY claudeLoginChanged)
+    Q_PROPERTY(bool accountSwitching READ accountSwitching NOTIFY accountsChanged)
     /** HOST-STAR-01: GitHub Star state ("checking", "notStarred", "web", "starring", "starred"). */
     Q_PROPERTY(QString githubStarState READ githubStarState NOTIFY githubStarChanged)
     Q_PROPERTY(bool githubStarPromptVisible READ githubStarPromptVisible NOTIFY githubStarChanged)
@@ -266,6 +270,10 @@ public:
     QString piDefaultProvider() const { return m_piDefaultProvider; }
     QStringList checkingProviderIds() const;
     bool providerModelsLoading() const { return m_methods.values().contains("provider.models"); }
+    QVariantMap codexAccounts() const { return m_codexAccounts; }
+    QVariantMap claudeAccounts() const { return m_claudeAccounts; }
+    QVariantMap claudeLogin() const { return m_claudeLogin; }
+    bool accountSwitching() const { return m_accountSwitching; }
     QString githubStarState() const { return m_githubStarState; }
     bool githubStarPromptVisible() const { return m_githubStarPromptVisible; }
     bool githubStarPromptCompleted() const { return m_githubStarPromptCompleted; }
@@ -333,6 +341,18 @@ public:
     Q_INVOKABLE void querySubscription(const QString &id);
     Q_INVOKABLE void fetchProviderModels(const QVariantMap &draft);
     Q_INVOKABLE void oauthAccount(const QString &operation, const QString &id = "");
+    Q_INVOKABLE void loadAccounts(const QString &kind);
+    Q_INVOKABLE void selectAccount(const QString &kind, const QString &accountId = "");
+    Q_INVOKABLE void renameAccount(const QString &kind, const QString &accountId, const QString &displayName);
+    Q_INVOKABLE void removeAccount(const QString &kind, const QString &accountId);
+    Q_INVOKABLE void startClaudeLogin(const QString &targetId = "");
+    Q_INVOKABLE void cancelClaudeLogin();
+    Q_INVOKABLE void startAgyAccountLogin(const QString &authMethod, const QString &gcpProject = "", const QString &gcpLocation = "", const QString &targetId = "", const QString &label = "");
+    Q_INVOKABLE void saveAgyAccountCredential(const QString &key, const QString &authMethod, const QString &gcpProject = "", const QString &gcpLocation = "", const QString &label = "", const QString &accountId = "");
+    Q_INVOKABLE void selectAgyAccount(const QString &accountId);
+    Q_INVOKABLE void renameAgyAccount(const QString &accountId, const QString &label);
+    Q_INVOKABLE void removeAgyAccount(const QString &accountId);
+    Q_INVOKABLE void copyText(const QString &text);
     Q_INVOKABLE void openProvider(const QString &id);
     Q_INVOKABLE void saveProvider(const QVariantMap &draft);
     Q_INVOKABLE void switchProvider(const QString &id, bool enabled);
@@ -429,6 +449,8 @@ signals:
     void hermesRemoteChanged();
     void providersChanged();
     void providerPresetsChanged();
+    void accountsChanged();
+    void claudeLoginChanged();
     void paired();
     void providerDraftReady(const QVariantMap &draft);
     void providerPreviewReady(const QVariantMap &draft);
@@ -628,6 +650,10 @@ private:
     QVariantList m_providers;
     QVariantList m_providerPresets;
     QVariantMap m_providerQuotas;
+    QVariantMap m_codexAccounts;
+    QVariantMap m_claudeAccounts;
+    QVariantMap m_claudeLogin;
+    bool m_accountSwitching = false;
     QString m_providerKind = "codex";
     QString m_piDefaultProvider;
     QVariantMap m_agentExtensions;

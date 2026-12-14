@@ -109,6 +109,7 @@ import {
   type BotDispatchItem,
   type AgentKind,
   type HostProviderSummary,
+  type SubscriptionQuota,
   type AgentSessionSummary,
   type CodexDesktopAttach,
   type CodexLaunchMode,
@@ -345,6 +346,10 @@ export type HostServiceOptions = {
   agyCredentialConfigured?: () => boolean;
   agyCredentialVerified?: () => boolean;
   agyAuthenticationMethod?: () => "managed_account" | "native_oauth" | "api_key" | "none" | "unknown";
+  agyListProviders?: () => Promise<ProviderSummary[]>;
+  agySwitchAccount?: (id: string) => Promise<ProviderSummary[]>;
+  agySubscriptionSupported?: () => boolean;
+  queryAgySubscription?: () => Promise<SubscriptionQuota>;
   createOpenCodeConnection?: () => OpenCodeServiceConnection;
   /** 按需启动并连接 Codex Desktop；返回的 runtime 会被动态挂载到本服务。 */
   ensureCodexDesktop?: () => Promise<CodexRuntime | undefined>;
@@ -753,10 +758,13 @@ export class HostService {
       try {
         if (kind === "agy" && this.#options.createAgyRuntime) {
           const authenticated = this.#options.agyCredentialConfigured?.() === true;
-          summary = { agentKind: "agy", availability: "ready", current: authenticated ? "antigravity" : null,
-            profiles: [{ id: "antigravity", name: "Antigravity", enabled: authenticated, globalDefault: true,
-              mode: "exclusive", official: true, subscriptionSupported: false }],
-            profilesTruncated: false, authenticated, authentication: { availability: authenticated ? "ready" : "unknown",
+          const agyProfiles = this.#options.agyListProviders ? await this.#options.agyListProviders() : [{ id: "antigravity", kind: "agy" as const, name: "Antigravity", enabled: authenticated, globalDefault: true,
+            mode: "exclusive" as const, official: true, subscriptionSupported: this.#options.agySubscriptionSupported?.() === true }];
+          const activeAgy = agyProfiles.find(p => p.enabled);
+          summary = { agentKind: "agy", availability: "ready", current: activeAgy?.id ?? (authenticated ? "antigravity" : null),
+            profiles: agyProfiles.slice(0, 64).map(p => ({ id: p.id, name: p.name, enabled: p.enabled, globalDefault: p.globalDefault === true,
+              mode: p.mode, official: p.official === true, subscriptionSupported: p.subscriptionSupported === true })),
+            profilesTruncated: agyProfiles.length > 64, authenticated, authentication: { availability: authenticated ? "ready" : "unknown",
               method: this.#options.agyAuthenticationMethod?.() ?? (authenticated ? "unknown" : "none"),
               credentialPresent: authenticated, bindingReady: authenticated,
               verified: this.#options.agyCredentialVerified?.() === true ? true : null },
@@ -2325,16 +2333,38 @@ export class HostService {
       if (request.kind === "agy") {
         if (request.type === "provider.list") {
           const authenticated = this.#options.agyCredentialConfigured?.() === true;
-          const providers: ProviderSummary[] = [{ id: "antigravity", kind: "agy", name: "Antigravity", enabled: authenticated,
+          const providers: ProviderSummary[] = this.#options.agyListProviders ? await this.#options.agyListProviders() : [{ id: "antigravity", kind: "agy", name: "Antigravity", enabled: authenticated,
             mode: "exclusive", globalDefault: true, official: true,
-            subscriptionSupported: false }];
+            subscriptionSupported: this.#options.agySubscriptionSupported?.() === true }];
           send(providerResult(request, providers));
           return;
         }
-        if (request.type !== "provider.subscription" || request.id !== "antigravity") throw new ProviderError("Antigravity 供应商请求无效");
-        // AGY-18: a client with cached support still needs a correlated, local rejection.
-        // Native Google sign-in is for ACP only; never use its credentials to query quota.
-        throw new ProviderError("Antigravity 不支持查询订阅配额");
+        if (request.type === "provider.switch") {
+          if (!this.#options.agySwitchAccount) throw new ProviderError("此 Host 暂不支持切换 Antigravity 账号");
+          const providers = await this.changeProvider("agy", () => this.#options.agySwitchAccount!(request.id!));
+          requireCurrent();
+          send(providerResult(request, providers));
+          this.announceProviderChange("agy", deviceId);
+          void this.refreshProviderFacts();
+          return;
+        }
+        if (request.type !== "provider.subscription" || !request.id) throw new ProviderError("Antigravity 供应商请求无效");
+        if (this.#options.agyListProviders) {
+          const providers = await this.#options.agyListProviders();
+          if (request.id !== "antigravity" && !providers.some(p => p.id === request.id && p.enabled)) {
+            throw new ProviderError("Antigravity 供应商请求无效");
+          }
+        } else if (request.id !== "antigravity") {
+          throw new ProviderError("Antigravity 供应商请求无效");
+        }
+        if (this.#options.agySubscriptionSupported?.() !== true || !this.#options.queryAgySubscription) {
+          throw new ProviderError("当前 Antigravity 认证不提供 Google 账号订阅配额");
+        }
+        const quota = await this.#options.queryAgySubscription();
+        requireCurrent();
+        send({ type: "provider.subscription.result", protocolVersion: PROTOCOL_VERSION, requestId: request.requestId,
+          kind: request.kind, id: request.id, quota });
+        return;
       }
       const manager = this.#options.providers;
       if (!manager) throw new ProviderError("此 Host 尚未启用供应商管理，请升级并重启 Host");
@@ -2675,10 +2705,25 @@ export class HostService {
       await this.#startLan();
     }
     await this.#fileChanges.initialize();
-    this.#toolContentStore ??= await createProcessToolContentStore(join(this.#stateDir, "temporary-content"), "host");
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    if (!this.#toolContentStore) {
+      const store = await createProcessToolContentStore(join(this.#stateDir, "temporary-content"), "host").catch(error => {
+        this.#options.log?.(`临时工具内容存储不可用，已降级启动：${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      });
+      if (store) {
+        if (this.#providerFactsClosing || this.#serviceClosed) {
+          await store.dispose().catch(() => undefined);
+          return;
+        }
+        this.#toolContentStore = store;
+      }
+    }
     this.#toolDiagnosticTimer ??= setInterval(() => this.#flushToolDiagnostics(), 30_000);
     this.#toolDiagnosticTimer.unref();
-    for (const backend of this.#backends) backend.setToolContentStore?.(this.#toolContentStore, this.#identity.hostId);
+    if (this.#toolContentStore) {
+      for (const backend of this.#backends) backend.setToolContentStore?.(this.#toolContentStore, this.#identity.hostId);
+    }
 
     if (this.#options.loopback !== false) {
       const loopback = new HostLoopbackServer({
@@ -4547,64 +4592,69 @@ export class HostService {
     // Close publication gates before the first await: pending provider reads can
     // settle while file-change captures and comparisons are being drained.
     this.#providerFactsClosing = true;
-    const stoppedOpenCode = !this.#managedPolicy ? this.#stopOpenCode() : undefined;
-    clearTimeout(this.#catalogRefreshTimer); this.#catalogRefreshTimer = undefined;
-    this.#providerFactsGeneration++;
-    this.#modelLifecycle = "stopping";
-    this.#unsubscribeEnablement?.();
-    this.#unsubscribeEnablement = undefined;
-    this.#unsubscribeExtensions?.();
-    this.#unsubscribeExtensions = undefined;
-    await this.#botBackend?.stop().catch(() => undefined);
-    this.#options.botManager?.attachHost(undefined);
-    if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
-    else await this.#stopManagedOpenClaw();
-    await stoppedOpenCode;
-    if (!this.#managedPolicy) await Promise.all(Object.values(this.#kimi).map(runtime => runtime?.stop()));
-    if (!this.#managedPolicy) await this.#hermes?.close().catch(() => undefined);
-    await this.#liveActivities.close();
-    for (const kind of DSH_KINDS) { clearTimeout(this.#dsh[kind].recoveryTimer); this.#dsh[kind].recoveryTimer = undefined; }
-    this.#workerControls.close();
-    this.#commandOwners.close();
-    for (const timer of this.#bootstrapReplayTimers.values()) clearTimeout(timer);
-    this.#bootstrapReplayTimers.clear();
-    this.refreshHostFacts();
-    clearInterval(this.#toolDiagnosticTimer); this.#toolDiagnosticTimer = undefined; this.#flushToolDiagnostics();
-    // HOST-PREP-05: a DeepSeek start still in flight (a Web service lock may take a minute) does not hold
-    // the pause. Its pending attach sees #providerFactsClosing and stops the runtime it receives.
-    this.#toolContentService.close();
-    await this.#fileChangeTurns.close();
-    await this.#fileChanges.close();
-    this.#changeSubscribers.clear();
-    this.#toolIngestion.clear(); this.#toolInventory.dispose();
-    this.#piToolContents.close();
-    this.#notifications.close();
-    if (!this.#managedPolicy) this.#stopClaudeBridge();
-    await this.#desktopLedgerWrite;
-    this.#sessionSync.close();
-    this.#agentStateSubscriptions.close();
-    this.#compactStateSubscriptions.close(); this.#compactState.close();
-    this.#pairing.close();
-    await this.#lan?.stop();
-    this.#lan = undefined;
-    for (const link of this.#links.values()) link.close();
-    this.#links.clear();
-    this.#dropPendingLivePatches();
-    this.#historyInterests.clear();
-    this.#catalogQueryDevices.clear();
-    await this.#loopback?.stop();
-    this.#loopback = undefined;
-    await this.#relay?.stop();
-    this.#relay = undefined;
-    await this.#persistChain;
-    // 上传索引与 `.part` 句柄同样是脱离调用栈的写。进程退出前不等它们，下次启动就少一截
-    // 可续传的状态——用户要重传的不是几个分片，是整个文件。
-    await this.#uploads.flush();
-    await this.#toolContentStore?.dispose(); this.#toolContentStore = undefined;
-    await Promise.allSettled([...this.#providerFactsPending]);
-    this.#modelLifecycle = "stopped";
-    this.refreshHostFacts();
-    this.#serviceClosed = true;
+    try {
+      const stoppedOpenCode = !this.#managedPolicy ? this.#stopOpenCode() : undefined;
+      clearTimeout(this.#catalogRefreshTimer); this.#catalogRefreshTimer = undefined;
+      this.#providerFactsGeneration++;
+      this.#modelLifecycle = "stopping";
+      this.#unsubscribeEnablement?.();
+      this.#unsubscribeEnablement = undefined;
+      this.#unsubscribeExtensions?.();
+      this.#unsubscribeExtensions = undefined;
+      await this.#botBackend?.stop().catch(() => undefined);
+      this.#options.botManager?.attachHost(undefined);
+      if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
+      else await this.#stopManagedOpenClaw();
+      await stoppedOpenCode;
+      if (!this.#managedPolicy) await Promise.all(Object.values(this.#kimi).map(runtime => runtime?.stop()));
+      if (!this.#managedPolicy) await this.#hermes?.close().catch(() => undefined);
+      await this.#liveActivities.close();
+      for (const kind of DSH_KINDS) { clearTimeout(this.#dsh[kind].recoveryTimer); this.#dsh[kind].recoveryTimer = undefined; }
+      this.#workerControls.close();
+      this.#commandOwners.close();
+      for (const timer of this.#bootstrapReplayTimers.values()) clearTimeout(timer);
+      this.#bootstrapReplayTimers.clear();
+      this.refreshHostFacts();
+      clearInterval(this.#toolDiagnosticTimer); this.#toolDiagnosticTimer = undefined; this.#flushToolDiagnostics();
+      // HOST-PREP-05: a DeepSeek start still in flight (a Web service lock may take a minute) does not hold
+      // the pause. Its pending attach sees #providerFactsClosing and stops the runtime it receives.
+      this.#toolContentService.close();
+      await this.#fileChangeTurns.close();
+      await this.#fileChanges.close();
+      this.#changeSubscribers.clear();
+      this.#toolIngestion.clear(); this.#toolInventory.dispose();
+      this.#piToolContents.close();
+      this.#notifications.close();
+      if (!this.#managedPolicy) this.#stopClaudeBridge();
+      await this.#desktopLedgerWrite;
+      this.#sessionSync.close();
+      this.#agentStateSubscriptions.close();
+      this.#compactStateSubscriptions.close(); this.#compactState.close();
+      this.#pairing.close();
+      await this.#lan?.stop();
+      this.#lan = undefined;
+      for (const link of this.#links.values()) link.close();
+      this.#links.clear();
+      this.#dropPendingLivePatches();
+      this.#historyInterests.clear();
+      this.#catalogQueryDevices.clear();
+      await this.#loopback?.stop();
+      this.#loopback = undefined;
+      await this.#relay?.stop();
+      this.#relay = undefined;
+      await this.#persistChain;
+      // 上传索引与 `.part` 句柄同样是脱离调用栈的写。进程退出前不等它们，下次启动就少一截
+      // 可续传的状态——用户要重传的不是几个分片，是整个文件。
+      await this.#uploads.flush();
+      await Promise.allSettled([...this.#providerFactsPending]);
+      this.#modelLifecycle = "stopped";
+      this.refreshHostFacts();
+      this.#serviceClosed = true;
+    } finally {
+      const store = this.#toolContentStore;
+      this.#toolContentStore = undefined;
+      await store?.dispose().catch(() => undefined);
+    }
   }
 
   /**

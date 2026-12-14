@@ -188,13 +188,14 @@ internal fun OrbisBotCollabMiniStrip(
     palette: OrbisPalette,
     onOpenCanvas: () -> Unit,
 ) {
+    val stripShape = RoundedCornerShape(botConcentricRadius(24.dp, 16.dp))
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 48.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(stripShape)
             .background(palette.material.base)
-            .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+            .border(1.dp, palette.hairline, stripShape)
             .clickable(onClick = onOpenCanvas)
             .padding(horizontal = 12.dp, vertical = 6.dp)
             .testTag("orbis-bot-collab-mini-${group.groupId}"),
@@ -297,9 +298,10 @@ internal fun OrbisBotCollabCanvasDialog(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+            .clip(RoundedCornerShape(topStart = 32.dp, topEnd = 32.dp))
             .background(palette.material.base)
-            .padding(16.dp)
+            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 20.dp)
+            .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
             .testTag("orbis-bot-collab-canvas-sheet"),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -307,9 +309,9 @@ internal fun OrbisBotCollabCanvasDialog(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
                     if (group.status == "draft") L10n.tr("协作阵型草案") else L10n.tr("协作拓扑画布"),
                     color = palette.ink,
@@ -324,19 +326,13 @@ internal fun OrbisBotCollabCanvasDialog(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Box(
-                modifier = Modifier
-                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(palette.material.lift)
-                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
-                    .clickable(onClick = onDismiss)
-                    .padding(horizontal = 12.dp)
-                    .testTag("orbis-bot-collab-canvas-close"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(L10n.tr("关闭"), color = palette.ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-            }
+            NeumorphIconButton(
+                onClick = onDismiss,
+                icon = OrbisSymbols.Close,
+                contentDescription = L10n.tr("关闭"),
+                compact = true,
+                modifier = Modifier.testTag("orbis-bot-collab-canvas-close"),
+            )
         }
 
         if (group.status == "draft") {
@@ -346,20 +342,23 @@ internal fun OrbisBotCollabCanvasDialog(
                 fontSize = 12.sp,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(RemoteUi.ControlShape)
                     .background(palette.accentSoft)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             )
         }
 
         // Layered node graph with live Bezier curves & dashed feedback arcs
+        val graphOuterRadius = 24.dp
+        val graphPadding = 12.dp
+        val graphNodeRadius = botConcentricRadius(graphOuterRadius, graphPadding)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
+                .clip(RoundedCornerShape(graphOuterRadius))
                 .background(palette.material.lift)
-                .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
-                .padding(12.dp),
+                .border(1.dp, palette.hairline, RoundedCornerShape(graphOuterRadius))
+                .padding(graphPadding),
         ) {
             Canvas(modifier = Modifier.matchParentSize()) {
                 group.edges.forEach { edge ->
@@ -421,12 +420,12 @@ internal fun OrbisBotCollabCanvasDialog(
                                         nodeBounds[node.nodeId] = coords.boundsInParent()
                                     }
                                     .alpha(if (node.status == "skipped") 0.52f else 1f)
-                                    .clip(RoundedCornerShape(12.dp))
+                                    .clip(RoundedCornerShape(graphNodeRadius))
                                     .background(palette.material.base)
                                     .border(
                                         width = if (isSelected) 2.dp else 1.dp,
                                         color = if (isSelected) palette.accent else statusCol.copy(alpha = 0.65f),
-                                        shape = RoundedCornerShape(12.dp),
+                                        shape = RoundedCornerShape(graphNodeRadius),
                                     )
                                     .clickable { selectedNodeId = node.nodeId }
                                     .padding(horizontal = 10.dp, vertical = 8.dp)
@@ -527,11 +526,11 @@ internal fun OrbisBotCollabCanvasDialog(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        if (group.status == "draft") L10n.tr("草案待确认") else collabNodeStatusDisplayName(selectedNode.status),
-                        color = if (group.status == "draft") palette.accent else collabStatusColor(selectedNode.status, palette),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    val badgeCol = if (group.status == "draft") palette.accent else collabStatusColor(selectedNode.status, palette)
+                    BotStatusCapsuleBadge(
+                        text = if (group.status == "draft") L10n.tr("草案待确认") else collabNodeStatusDisplayName(selectedNode.status),
+                        color = badgeCol,
+                        background = badgeCol.copy(alpha = 0.14f),
                     )
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -566,29 +565,38 @@ internal fun OrbisBotCollabCanvasDialog(
                         ) {
                             candidateAgents.forEach { agent ->
                                 val active = agent == selectedNode.agentKind
+                                val pillHeight = 36.dp
+                                val textPad = botCapsuleTextPadding(pillHeight)
                                 Box(
                                     modifier = Modifier
-                                        .defaultMinSize(minHeight = 48.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(if (active) palette.accentSoft else palette.material.base)
-                                        .border(
-                                            width = if (active) 1.5.dp else 1.dp,
-                                            color = if (active) palette.accent else palette.hairline,
-                                            shape = RoundedCornerShape(12.dp),
-                                        )
+                                        .heightIn(min = RemoteUi.TouchTarget)
                                         .clickable(enabled = connected && !active) {
                                             onControl("set_collab_node_agent", group.groupId, selectedNode.nodeId, agent)
                                         }
-                                        .padding(horizontal = 12.dp)
                                         .testTag("orbis-bot-collab-swap-agent-${selectedNode.nodeId}-$agent"),
                                     contentAlignment = Alignment.Center,
                                 ) {
-                                    Text(
-                                        AgentCatalog.botDisplayName(agent),
-                                        color = if (active) palette.accent else palette.ink,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .height(pillHeight)
+                                            .clip(CircleShape)
+                                            .background(if (active) palette.accentSoft else palette.material.base)
+                                            .border(
+                                                width = if (active) 1.5.dp else 1.dp,
+                                                color = if (active) palette.accent else palette.hairline,
+                                                shape = CircleShape,
+                                            )
+                                            .padding(horizontal = textPad),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            AgentCatalog.botDisplayName(agent),
+                                            color = if (active) palette.accent else palette.ink,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                            maxLines = 1,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -599,14 +607,16 @@ internal fun OrbisBotCollabCanvasDialog(
                 val detail = if (selectedNode.status == "running") selectedNode.activitySummary ?: selectedNode.summary
                     else selectedNode.summary ?: selectedNode.activitySummary
                 if (!detail.isNullOrBlank()) {
+                    val detailShape = RoundedCornerShape(botConcentricRadius(24.dp, 16.dp))
                     Text(
                         detail,
                         color = palette.muted,
                         fontSize = 12.sp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.material.base)
+                            .clip(detailShape)
+                            .background(palette.material.lift)
+                            .border(1.dp, palette.hairline, detailShape)
                             .padding(10.dp),
                     )
                 }
@@ -676,9 +686,13 @@ internal fun OrbisBotCollabCanvasDialog(
                 }
             }
             if (group.nodes.none { it.isDispatchNode } && (group.status == "running" || group.status == "needs_you")) {
-                CollabActionButton(L10n.tr("停止协作组"), primary = false, enabled = connected, palette = palette) {
-                    onControl("stop_collab_group", group.groupId, null, null)
-                }
+                NeumorphTextButton(
+                    text = L10n.tr("停止协作组"),
+                    onClick = { onControl("stop_collab_group", group.groupId, null, null) },
+                    enabled = connected,
+                    danger = true,
+                    dismissOnClick = false,
+                )
             }
         }
     }
@@ -696,11 +710,11 @@ private fun CollabActionButton(
     Box(
         modifier = Modifier
             .defaultMinSize(minHeight = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(RemoteUi.ControlShape)
             .background(if (primary) palette.accentSoft else palette.material.base)
-            .border(1.dp, if (primary) palette.accent.copy(alpha = 0.55f) else palette.hairline, RoundedCornerShape(10.dp))
+            .border(1.dp, if (primary) palette.accent.copy(alpha = 0.55f) else palette.hairline, RemoteUi.ControlShape)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp)
+            .padding(horizontal = 16.dp)
             .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
         contentAlignment = Alignment.Center,
     ) {

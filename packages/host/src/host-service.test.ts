@@ -849,10 +849,17 @@ describe("host end-to-end over relay", () => {
     const paths = { pi: join(stateDir, "pi"), codex: join(stateDir, "codex"), dsh: join(stateDir, "dsh") };
     const providers = new ProviderManager(stateDir, paths);
     await providers.save("pi", "custom", "Custom", { apiKey: "never-send-this", baseUrl: "https://example.com/v1", api: "openai-completions", models: [{ id: "model" }] }, true, false, { notes: "private-notes-never-send", usageScript: { enabled: false, language: "javascript", timeout: 10, code: "private-script-never-send" } });
+    const agyQuota = { checkedAt: 101, windows: [{ name: "five_hour" as const, remainingPercent: 40, resetsAt: 200 },
+      { name: "seven_day" as const, remainingPercent: 70, resetsAt: 300 }], pools: [{ id: "gemini-pro", label: "Gemini", windows: [
+        { name: "five_hour" as const, remainingPercent: 40, resetsAt: 200 }, { name: "seven_day" as const, remainingPercent: 70, resetsAt: 300 },
+      ] }] };
+    let agyQuotaEnabled = true;
+    const queryAgySubscription = vi.fn(async () => agyQuota);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false, providers,
       createAgyRuntime: () => new AgyRuntime(async () => { throw new Error("fixture AGY process is not started"); }),
       agyCredentialConfigured: () => true, agyCredentialVerified: () => true,
-      agyAuthenticationMethod: () => "native_oauth" });
+      agyAuthenticationMethod: () => "native_oauth", agySubscriptionSupported: () => agyQuotaEnabled,
+      queryAgySubscription });
     await host.start();
     const opened = await host!.openPairingWindow();
     const connected = await TestDevice.connect({ relayUrl: relay!.url, relayHttpBase: relay!.url.replace(/^ws/u, "http"),
@@ -872,21 +879,26 @@ describe("host end-to-end over relay", () => {
     expect(JSON.stringify(list)).not.toContain("never-send-this");
     expect(JSON.stringify(list)).not.toContain("private-notes-never-send");
     expect(JSON.stringify(list)).not.toContain("private-script-never-send");
-    // AGY-18: even a verified OAuth login advertises no quota; stale clients get a terminal reply.
+    // AGY-23: verified Google OAuth advertises and serves subscription quota; non-subscription auth rejects locally.
     device.sendData(JSON.stringify({ type: "provider.list", protocolVersion: PROTOCOL_VERSION, requestId: "agy-list", kind: "agy" }));
     expect(await device.receiveReply("agy-list")).toMatchObject({ type: "provider.result", kind: "agy",
-      providers: [{ id: "antigravity", enabled: true, subscriptionSupported: false }] });
+      providers: [{ id: "antigravity", enabled: true, subscriptionSupported: true }] });
     device.sendData(JSON.stringify({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "agy-provider-state", scope: "host", domains: ["providers"] }));
     expect(await device.receiveReply("agy-provider-state")).toMatchObject({ type: "agent.state.snapshot", domains: [
       { domain: "providers", value: { providers: expect.arrayContaining([expect.objectContaining({
-        agentKind: "agy", authenticated: true, profiles: [expect.objectContaining({ id: "antigravity", subscriptionSupported: false })],
+        agentKind: "agy", authenticated: true, profiles: [expect.objectContaining({ id: "antigravity", subscriptionSupported: true })],
       })]) } },
     ] });
     device.sendData(JSON.stringify({ type: "provider.subscription", protocolVersion: PROTOCOL_VERSION, requestId: "agy-quota", kind: "agy", id: "antigravity" }));
-    const agyQuotaReply = await device.receiveReply("agy-quota");
-    expect(agyQuotaReply).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota", kind: "agy", id: "antigravity",
-      error: "Antigravity 不支持查询订阅配额" });
-    expect(agyQuotaReply).not.toHaveProperty("quota");
+    expect(await device.receiveReply("agy-quota")).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota", kind: "agy", id: "antigravity", quota: agyQuota });
+    expect(queryAgySubscription).toHaveBeenCalledOnce();
+    agyQuotaEnabled = false;
+    device.sendData(JSON.stringify({ type: "provider.subscription", protocolVersion: PROTOCOL_VERSION, requestId: "agy-quota-unsupported", kind: "agy", id: "antigravity" }));
+    const agyQuotaUnsupported = await device.receiveReply("agy-quota-unsupported");
+    expect(agyQuotaUnsupported).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota-unsupported", kind: "agy", id: "antigravity",
+      error: "当前 Antigravity 认证不提供 Google 账号订阅配额" });
+    expect(agyQuotaUnsupported).not.toHaveProperty("quota");
+    agyQuotaEnabled = true;
     // ADR-0064 (v0.1.30): retired voice.cleanup.provider.request returns unavailable immediately so 0.1.30 clients fall back cleanly.
     device.sendData(JSON.stringify({ type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: "voice-providers", action: "providers" }));
     expect(await device.receiveReply("voice-providers")).toEqual({ type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: "voice-providers", error: "unavailable" });

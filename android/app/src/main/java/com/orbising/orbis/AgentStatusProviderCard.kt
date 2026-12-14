@@ -1,5 +1,6 @@
 package com.orbising.orbis
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -122,18 +124,34 @@ internal fun AgentStatusProviderCard(
                         .clickable(interactionSource = interactions, indication = null, enabled = available, role = Role.Button) { glyphActivation++; menuOpen = true }
                         .semantics { contentDescription = L10n.tr("切换 {0} 供应商", agentTitle(kind)) },
                         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally)) {
-                        Icon(OrbisSymbols.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp).actionGlyphMotion(glyphActivation), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Icon(OrbisSymbols.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp).actionGlyphMotion(glyphActivation), tint = if (providers.size > 1) accent else MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(L10n.tr("切换"), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        if (providers.size > 1) {
+                            Box(
+                                modifier = Modifier
+                                    .background(accent.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = providers.size.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = accent,
+                                )
+                            }
+                        }
                     }
                     NeumorphMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                         providers.forEach { provider ->
+                            val agyLocked = provider.kind == "agy" && providers.size <= 1 && !provider.enabled
                             NeumorphMenuItem(text = { Text(provider.name) },
                                 leadingIcon = {
                                     if (provider.official) AgentIcon(agentBrand(kind), description = L10n.tr("官方供应商"))
                                     else Icon(Icons.Rounded.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
                                 },
                                 trailingIcon = { if (provider.enabled) Icon(OrbisSymbols.Check, contentDescription = L10n.tr("已启用"), modifier = Modifier.size(18.dp)) },
-                                enabled = available && (!provider.enabled || provider.additive),
+                                enabled = available && !agyLocked && (!provider.enabled || provider.additive),
                                 onClick = { menuOpen = false; onSwitch(provider, state.hostId) })
                         }
                     }

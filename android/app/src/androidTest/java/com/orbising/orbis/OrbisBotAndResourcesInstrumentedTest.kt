@@ -409,14 +409,14 @@ class OrbisBotAndResourcesInstrumentedTest {
             val back = compose.onNodeWithTag("orbis-bot-workbench-return")
             entry.assertIsDisplayed().assertHasClickAction()
             compose.onNodeWithTag("orbis-bot-decision-dock").assertDoesNotExist()
-            // BOT-TOOLBAR-01：工作台与设置同排，独立点击区域在设置右侧。
-            val settings = compose.onNodeWithTag("orbis-bot-settings")
-            val settingsBounds = settings.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
+            // BOT-TOOLBAR-01：工作台与更多菜单同排，独立点击区域在菜单右侧。
+            val more = compose.onNodeWithTag("bot-session-actions")
+            val moreBounds = more.assertIsDisplayed().assertHasClickAction().fetchSemanticsNode().boundsInRoot
             val entryBounds = entry.fetchSemanticsNode().boundsInRoot
-            assertTrue(entryBounds.left >= settingsBounds.right)
-            assertEquals(settingsBounds.center.y, entryBounds.center.y, 1f)
+            assertTrue(entryBounds.left >= moreBounds.right)
+            assertEquals(moreBounds.center.y, entryBounds.center.y, 1f)
             // BOT-TOOLBAR-02：提醒角标不能改变圆形按钮尺寸或盖住点击区域。
-            assertEquals(settingsBounds.size, entryBounds.size)
+            assertEquals(moreBounds.size, entryBounds.size)
             capture("orbis-bot-toolbar-$suffix", wholeWindow = true)
             if (InstrumentationRegistry.getInstrumentation()
                     .targetContext.resources.configuration.smallestScreenWidthDp < 600) {
@@ -453,11 +453,13 @@ class OrbisBotAndResourcesInstrumentedTest {
             compose.runOnIdle { assertEquals(listOf("rt-claude", "rt-claude", "rt-codex"), openedRuntimes) }
 
             back.performClick()
-            settings.performClick()
+            more.performClick()
+            compose.onNodeWithTag("orbis-bot-settings").assertIsDisplayed().performClick()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()
             compose.onNodeWithText("Bot 设置").assertIsDisplayed()
             compose.onNodeWithTag("orbis-bot-open-direct-sessions").assertDoesNotExist()
             compose.onNodeWithTag("orbis-bot-soul-input").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-doc-tab-memory").performClick()
             compose.onNodeWithTag("orbis-bot-memory-input").performScrollTo().assertIsDisplayed()
             capture("orbis-bot-settings-$suffix", wholeWindow = true)
 
@@ -815,6 +817,8 @@ class OrbisBotAndResourcesInstrumentedTest {
             //    - Verify Secondary Bot's own soul ("审查助手专属准则：严查回归与边界") is loaded, NOT Default Bot's!
             //    - Verify "删除 Bot" confirmation dialog opens cleanly without crashing!
             //    - Direct sessions are reached through the drawer, never through Bot settings.
+            compose.onNodeWithTag("bot-session-actions").performClick()
+            compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settings").performClick()
             compose.waitForIdle()
             compose.onNodeWithTag("orbis-bot-settings-sheet").assertIsDisplayed()

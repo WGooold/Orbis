@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { InteractionRequest, InteractionResponse, RuntimeCommand, RuntimeEvent } from "@orbis/protocol";
+import { agyChildIdFromToolCallId } from "./agy-agent-tasks.js";
 import { agyElicitation } from "./agy-elicitation.js";
 import { canAutoApproveAgyTool, type AgyApprovalMode } from "./agy-permissions.js";
 import { record, type AcpRequest, type JsonObject } from "./acp-client.js";
@@ -10,11 +11,17 @@ const selectPermission = (optionId: string) => ({ outcome: { outcome: "selected"
 
 /** The native callback and options stay in the owned connection. App IDs cannot select an unoffered option. */
 export class AgyApprovals {
-  readonly #pending = new Map<string, { rpc: AcpRequest; request: InteractionRequest; decode: (response: InteractionResponse) => JsonObject | undefined; timer: NodeJS.Timeout }>();
-  constructor(private readonly runtimeId: string, private readonly emit: (event: RuntimeEvent) => void) {}
+  readonly #pending = new Map<string, { rpc: AcpRequest; request: InteractionRequest; decode: (response: InteractionResponse) => JsonObject | undefined; timer: NodeJS.Timeout; childId?: string }>();
+  constructor(private readonly runtimeId: string, private readonly emit: (event: RuntimeEvent) => void, private readonly onChange?: () => void) {}
   requests(): InteractionRequest[] { return [...this.#pending.values()].map(item => item.request); }
+  waitingChildIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const item of this.#pending.values()) if (item.childId) ids.add(item.childId);
+    return ids;
+  }
 
   add(rpc: AcpRequest, mode: AgyApprovalMode, trackedKind?: string): void {
+    const childId = agyChildIdFromToolCallId(record(rpc.params.toolCall).toolCallId);
     if (rpc.method === "elicitation/create") {
       const form = agyElicitation(rpc.params);
       if (!form || this.#pending.size >= 16) { rpc.respond({ action: "decline" }); return; }
@@ -22,7 +29,7 @@ export class AgyApprovals {
       this.#add(rpc, { ...this.#identity(), title: message || "Antigravity CLI", kind: "questionnaire", questions: form.questions }, response => {
         const content = form.decode(response);
         return content ? { action: "accept", content } : undefined;
-      });
+      }, childId);
       return;
     }
     const options = rpc.params.options;
@@ -55,16 +62,17 @@ export class AgyApprovals {
     this.#add(rpc, { ...this.#identity(), kind: "select", title, toolName: title.slice(0, 256), options: visible }, response => {
       const optionId = response.kind === "select" ? choices.get(response.value) : undefined;
       return optionId ? selectPermission(optionId) : undefined;
-    });
+    }, childId);
   }
 
   #identity() { return { runtimeId: this.runtimeId, requestId: randomUUID(), extensionId, expiresAt: Date.now() + 120_000 }; }
 
-  #add(rpc: AcpRequest, request: InteractionRequest, decode: (response: InteractionResponse) => JsonObject | undefined): void {
+  #add(rpc: AcpRequest, request: InteractionRequest, decode: (response: InteractionResponse) => JsonObject | undefined, childId?: string): void {
     const timer = setTimeout(() => this.#cancel(request.requestId, "timeout"), request.expiresAt - Date.now());
     timer.unref();
-    this.#pending.set(request.requestId, { rpc, request, decode, timer });
+    this.#pending.set(request.requestId, { rpc, request, decode, timer, ...(childId ? { childId } : {}) });
     this.emit({ type: "interaction.requested", request });
+    if (childId) this.onChange?.();
   }
 
   respond(command: Extract<RuntimeCommand, { type: "interaction.respond" }>): boolean {
@@ -77,6 +85,7 @@ export class AgyApprovals {
     this.#take(command.requestId);
     pending.rpc.respond(response);
     this.emit({ type: "interaction.resolved", requestId: command.requestId, source: "remote" });
+    if (pending.childId) this.onChange?.();
     return true;
   }
 
@@ -100,5 +109,6 @@ export class AgyApprovals {
       else cancelAgyPermission(item.rpc);
     } catch { /* The pending request no longer owns a writable pipe. */ }
     this.emit({ type: "interaction.cancelled", requestId, reason });
+    if (item.childId) this.onChange?.();
   }
 }

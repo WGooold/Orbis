@@ -248,6 +248,7 @@ ColumnLayout {
 
                     Surface {
                         anchors.fill: parent
+                        anchors.margins: -4
                         cornerRadius: 19
                         inset: true
                         margin: 4
@@ -267,7 +268,7 @@ ColumnLayout {
                                 readonly property bool selected: root.selectedRange === modelData.id
                                 objectName: "usage-range-" + modelData.id
                                 implicitHeight: 30
-                                implicitWidth: Math.max(48, rangeLbl.implicitWidth + 20)
+                                implicitWidth: Math.max(48, Theme.capsuleWidth(30, rangeLbl.implicitWidth, false, false, 0, 0))
                                 hoverEnabled: true
                                 onClicked: {
                                     if (root.selectedRange !== modelData.id) {
@@ -1168,6 +1169,7 @@ ColumnLayout {
 
                     Surface {
                         anchors.fill: parent
+                        anchors.margins: -4
                         cornerRadius: 17
                         inset: true
                         margin: 4
@@ -1190,7 +1192,7 @@ ColumnLayout {
                                 readonly property bool selected: root.trendMetric === modelData.id
                                 objectName: "usage-metric-" + modelData.id
                                 implicitHeight: 26
-                                implicitWidth: Math.max(48, metricLbl.implicitWidth + 18)
+                                implicitWidth: Math.max(48, Theme.capsuleWidth(26, metricLbl.implicitWidth, false, false, 0, 0))
                                 hoverEnabled: true
                                 onClicked: root.trendMetric = modelData.id
                                 background: Rectangle {
@@ -1468,6 +1470,7 @@ ColumnLayout {
 
                     Surface {
                         anchors.fill: parent
+                        anchors.margins: -4
                         cornerRadius: 18
                         inset: true
                         margin: 4
@@ -1490,7 +1493,7 @@ ColumnLayout {
                                 readonly property bool selected: root.detailTab === modelData.id
                                 objectName: "usage-tab-" + modelData.id
                                 implicitHeight: 28
-                                implicitWidth: Math.max(68, detailTabLbl.implicitWidth + 22)
+                                implicitWidth: Math.max(68, Theme.capsuleWidth(28, detailTabLbl.implicitWidth, false, false, 0, 0))
                                 hoverEnabled: true
                                 onClicked: root.detailTab = modelData.id
                                 background: Rectangle {

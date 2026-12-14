@@ -768,35 +768,7 @@ internal fun RemoteApp(
             },
         ) {
             if (effectiveBotMode) {
-                val density = LocalDensity.current
-                val screenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
-                val drawerWidthPx = with(density) { (screenWidthDp.dp * 0.85f).coerceAtMost(310.dp).toPx() }
-                val shiftPx = with(density) { 18.dp.toPx() }
-                val animatorsOn = android.animation.ValueAnimator.areAnimatorsEnabled()
-                Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                if (!animatorsOn || drawerWidthPx <= 0f) return@graphicsLayer
-                                val rawOffset = compactDrawerState.currentOffset
-                                val progress = if (rawOffset.isNaN()) {
-                                    if (compactDrawerState.targetValue == DrawerValue.Open) 1f else 0f
-                                } else {
-                                    ((rawOffset + drawerWidthPx) / drawerWidthPx).coerceIn(0f, 1f)
-                                }
-                                if (progress <= 0.002f) return@graphicsLayer
-                                val scale = 1f - 0.055f * progress
-                                scaleX = scale
-                                scaleY = scale
-                                translationX = shiftPx * progress
-                                shape = RoundedCornerShape((24f * progress).dp)
-                                clip = true
-                            },
-                    ) {
-                        rootHomeContent()
-                    }
-                }
+                BotDrawerDepthHost(compactDrawerState, rootHomeContent)
             } else {
                 rootHomeContent()
             }
@@ -857,352 +829,251 @@ internal fun RemoteApp(
                 { addingHost = false; model.clearPairingError() }
             } else null,
         )
-        else -> {
-            // 所有首页下一级整页共用导航容器；根配对和 sheet 保持独立的呈现方式（M14）。
-            // 首页始终留在同一个组合位置，返回后立即可点。
-            Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-                if (permanentDirectory) {
-                    RemotePermanentDirectoryPane(
-                        effectiveBotMode = effectiveBotMode,
-                        state = state,
-                        homeState = homeState,
-                        homeUi = homeUi,
-                        model = model,
-                        hosts = hosts,
-                        homeTab = homeTab,
-                        botTabAvailable = botTabAvailable,
-                        botBadgeTone = botBadgeTone,
-                        onCancelLaunchIntro = ::cancelLaunchIntro,
-                        onAddingHost = { addingHost = true },
-                        onOpenDirectRuntime = ::openDirectRuntime,
-                        onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
-                        onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
-                        onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
-                        onClearAllDownloads = { allDownloadsOpen = false },
-                        onNewSession = { host, cwd ->
-                            cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
-                            homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
-                            newSessionCwd = cwd; newSessionOpen = true
-                        },
-                        onSelectTab = { tab ->
+        else -> RemoteAppShellFrame(
+            permanentDirectory = permanentDirectory,
+            sidebar = {
+                if (effectiveBotMode) {
+                    Box(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
+                        OrbisBotDrawer(
+                            state = state,
+                            model = model,
+                            hosts = hosts,
+                            onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
+                            onUnpairHost = model::unpair,
+                            onAddHost = { addingHost = true },
+                            onSelectBot = { botId -> if (botId != state.botSnapshot?.botId) model.selectHostBot(botId) },
+                            onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
+                            onOpenRuntime = ::openDirectRuntime,
+                            onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
+                            onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
+                            onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
+                            onReconnect = model::retryFeedbackConnection,
+                            permanent = true,
+                        )
+                    }
+                } else {
+                    Column(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            SessionDrawer(homeState, hosts,
+                                onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
+                                onUnpairHost = model::unpair, onAddHost = { addingHost = true },
+                                onOpenSession = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session) },
+                                onResumeCodex = { host, session, mode -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session, mode) },
+                                onOpenHistory = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openOfflineSession(host, session) },
+                                onNewSession = { host, cwd ->
+                                    cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
+                                    homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
+                                    newSessionCwd = cwd; newSessionOpen = true
+                                },
+                                onSetArchived = model::setSessionArchivedOn, preparedCatalog = homeUi?.catalog,
+                                onRequestProviders = model::refreshProviderFacts, permanent = true,
+                                onCatalogVisibility = model::setCatalogVisible,
+                                onNextCatalogPage = model::loadNextCatalogPage,
+                                onCatalogQuery = model::setCatalogQuery)
+                        }
+                        HomeTabBar(homeTab, onSelect = { tab ->
                             model.selectOfflineSession(null)
                             allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
                             if (tab != HomeTab.Bot) model.selectRuntime(null)
                             switchRootTab(tab)
-                        },
-                    )
+                        }, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null,
+                            showBotTab = botTabAvailable, botMode = effectiveBotMode, botBadgeTone = botBadgeTone)
+                    }
                 }
-                RemoteMainStage(
-                    modifier = Modifier.weight(1f).fillMaxHeight(),
-                    state = state,
-                    hosts = hosts,
-                    pairingError = pairingError,
-                    pairingInProgress = pairingInProgress,
-                    model = model,
-                    context = context,
-                    effectiveBotMode = effectiveBotMode,
-                    permanentDirectory = permanentDirectory,
-                    compactDrawerOpen = compactDrawerState.isOpen,
-                    basePage = basePage,
-                    topPage = topPage,
-                    page = page,
-                    homeTab = homeTab,
-                    activeBotRuntime = activeBotRuntime,
-                    draftOrigin = draftOrigin,
-                    firstDraftSend = firstDraftSend,
-                    newSessionOpen = newSessionOpen,
-                    rootHome = rootHome,
-                    renderRuntimeList = renderRuntimeList,
-                    onCloseSessionDraft = ::closeSessionDraft,
-                    onOpenNewSessionDraft = ::openNewSessionDraft,
-                    onReturnFromChatOverlay = ::returnFromChatOverlay,
-                    onClearFirstDraftSend = { firstDraftSend = null },
-                    onSetAddingHost = { addingHost = it },
-                    onSetAllDownloadsOpen = { allDownloadsOpen = it },
-                    onSetResourcesOpen = { resourcesOpen = it },
-                    onSetSessionsOverlayOpen = { sessionsOverlayOpen = it },
-                    onSetProvidersOverlayOpen = { providersOverlayOpen = it },
-                    onSetSettingsOverlayOpen = { settingsOverlayOpen = it },
-                    onSetViewingBotWorkerOverlay = { viewingBotWorkerOverlay = it },
-                    onSetHomeTab = { homeTab = it },
-                    onOpenExtensions = { extensionsSheetOpen = true },
-                )
-            }
-        }
+            },
+            main = {
+                val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
+                val bannerTransition = remember { MutableTransitionState(visibleBanner != null) }
+                bannerTransition.targetState = visibleBanner != null
+                val bannerOccupiesTop = bannerTransition.currentState || bannerTransition.targetState
+                val feedbackGeometry = LocalFeedbackGeometry.current
+                val toastAnchor = when (page) {
+                    HomeOverlay.Chat -> when (feedbackGeometry.chatNestedPage) {
+                        "history" -> feedbackGeometry.historyPreviewTop
+                        "downloads" -> null
+                        else -> listOfNotNull(feedbackGeometry.composerTop, feedbackGeometry.chatOverlayTop).minOrNull()
+                    }
+                    null -> if (permanentDirectory) null else feedbackGeometry.tabsTop
+                    else -> null
+                }
+                // A covered surface may hide the toast, but must not reset its lifetime.
+                val toast = state.feedback.toast
+                LaunchedEffect(toast?.id) {
+                    if (toast != null && toast.action == null) {
+                        delay(InteractionMotion.ToastHold)
+                        model.dismissToast(toast.id)
+                    }
+                }
+                val visibleToast = toast?.takeIf {
+                    !(page == null && !permanentDirectory && compactDrawerState.isOpen)
+                }
+                val maxMainWidth = if (page == HomeOverlay.Chat && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 1140.dp else 720.dp
+                Column(Modifier.widthIn(max = maxMainWidth).fillMaxSize()) {
+                    FeedbackBannerSlot(
+                        notice = visibleBanner,
+                        visibleState = bannerTransition,
+                        onDismiss = model::clearError,
+                    ) { action ->
+                        when (action) {
+                            FeedbackAction.REPAIR -> addingHost = true
+                            FeedbackAction.RECHECK -> model.retryFeedbackConnection()
+                            FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
+                                AppUpdateController.triggerOneClickOrFallback(context)
+                                else if (effectiveBotMode) { allDownloadsOpen = false; resourcesOpen = false; sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true }
+                                else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; homeTab = HomeTab.Settings }
+                            FeedbackAction.UNDO -> Unit
+                        }
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
+                    ) {
+                        // Two fixed page layers keep primary overlays (Sessions / Providers / Settings) mounted
+                        // under pushed detail pages (Chat / Downloads / Resources / Pairing / OfflineHistory), so
+                        // returning from a session opened inside Sessions reveals Sessions directly instead of
+                        // exposing rootHome (Bot) and replaying Sessions' entrance animation.
+                        OrbisPageHost(
+                            onBack = {
+                                when (topPage) {
+                                    HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
+                                    HomeOverlay.OfflineHistory -> {
+                                        model.selectOfflineSession(null)
+                                        if (homeTab == HomeTab.Bot && activeBotRuntime != null && basePage == null) {
+                                            model.selectRuntime(activeBotRuntime.runtimeId)
+                                        }
+                                    }
+                                    HomeOverlay.Chat -> returnFromChatOverlay()
+                                    HomeOverlay.Downloads -> allDownloadsOpen = false
+                                    HomeOverlay.Resources -> resourcesOpen = false
+                                    else -> Unit
+                                }
+                            },
+                            underlay = {
+                                OrbisPageHost(
+                                    onBack = {
+                                        when (basePage) {
+                                            HomeOverlay.Sessions -> if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false
+                                            HomeOverlay.Providers -> providersOverlayOpen = false
+                                            HomeOverlay.Settings -> settingsOverlayOpen = false
+                                            else -> Unit
+                                        }
+                                    },
+                                    underlay = rootHome,
+                                    open = basePage != null,
+                                    contentKey = basePage,
+                                ) {
+                                    when (basePage) {
+                                        HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false }
+                                        HomeOverlay.Providers -> ProviderDialScreen(
+                                            state = state, hosts = hosts,
+                                            onSelectHost = model::selectHost,
+                                            onLoad = model::loadAgentProviders,
+                                            onEnable = model::switchAgentProvider,
+                                            onQuerySubscription = model::querySubscription,
+                                            showBack = true,
+                                            onAgentEnabled = model::setAgentEnabled,
+                                            onAgentRefresh = model::refreshAgentEnablement,
+                                            onDismissAgentReview = model::dismissAgentDialReview,
+                                            onOpenExtensions = if (mobileAgentExtensionsEnabled) ({ extensionsSheetOpen = true }) else null,
+                                        )
+                                        HomeOverlay.Settings -> StatusScreen(
+                                            state, model, model.pairingStatus(),
+                                            onBack = { settingsOverlayOpen = false },
+                                            root = false,
+                                            onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
+                                            onOpenResources = { resourcesOpen = true },
+                                        )
+                                        else -> Unit
+                                    }
+                                }
+                            },
+                            open = topPage != null,
+                            contentKey = topPage,
+                            canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
+                            expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
+                        ) {
+                            when (topPage) {
+                                HomeOverlay.Pairing -> PairingScreen(
+                                    error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
+                                    pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { addingHost = false } },
+                                    clearError = { model.clearPairingError(); model.clearError() },
+                                    onCancel = { addingHost = false; model.clearPairingError() },
+                                )
+                                HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
+                                    OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
+                                }
+                                HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
+                                    state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
+                                    ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
+                                        onAbandonLaunch = { openNewSessionDraft(it) },
+                                        onBackOverride = ::returnFromChatOverlay)
+                                }
+                                HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
+                                HomeOverlay.Resources -> ResourceManagerScreen(
+                                    snapshot = state.hostResourceSnapshot,
+                                    loading = state.hostResourcesLoading,
+                                    actionBusy = state.hostResourceActionBusy,
+                                    errorMessage = state.hostResourceError,
+                                    connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
+                                    supported = state.supportsHostResources,
+                                    onBack = { resourcesOpen = false },
+                                    onRefresh = model::refreshHostResources,
+                                    onRunAction = model::runHostResourceAction,
+                                    onDismissError = model::clearHostResourceError,
+                                    onOpenSession = { rid ->
+                                        resourcesOpen = false
+                                        val isBotMain = isSelectedAnyBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)
+                                        if (effectiveBotMode) {
+                                            viewingBotWorkerOverlay = !isBotMain
+                                            homeTab = HomeTab.Bot
+                                        } else {
+                                            viewingBotWorkerOverlay = false
+                                            homeTab = if (isBotMain) HomeTab.Bot else HomeTab.Chat
+                                        }
+                                        model.selectRuntime(rid)
+                                    },
+                                )
+                                else -> Unit
+                            }
+                        }
+                        FeedbackOverlay(
+                            notice = visibleToast,
+                            bottom = true,
+                            anchor = toastAnchor,
+                            onDismiss = model::dismissToast,
+                        ) { action ->
+                            when (action) {
+                                FeedbackAction.UNDO -> { homeTab = HomeTab.Chat; openNewSessionDraft() }
+                                FeedbackAction.REPAIR -> addingHost = true
+                                FeedbackAction.RECHECK -> model.retryFeedbackConnection()
+                                FeedbackAction.SETTINGS -> if (effectiveBotMode) { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true } else { homeTab = HomeTab.Settings }
+                            }
+                        }
+                    }
+                }
+            },
+        )
     }
     if (mobileAgentExtensionsEnabled && extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
     if (botSettingsOpen) OrbisBotSettingsSheet(state, model) { botSettingsOpen = false }
 }
 
 @Composable
-private fun RemotePermanentDirectoryPane(
-    effectiveBotMode: Boolean,
-    state: RemoteState,
-    homeState: RemoteState,
-    homeUi: HomeUiSnapshot?,
-    model: RemoteViewModel,
-    hosts: List<HostSnapshot>,
-    homeTab: HomeTab,
-    botTabAvailable: Boolean,
-    botBadgeTone: String?,
-    onCancelLaunchIntro: () -> Unit,
-    onAddingHost: () -> Unit,
-    onOpenDirectRuntime: (RuntimeSummary) -> Unit,
-    onOpenSessions: () -> Unit,
-    onOpenProviders: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onClearAllDownloads: () -> Unit,
-    onNewSession: (String, String?) -> Unit,
-    onSelectTab: (HomeTab) -> Unit,
-) {
-    if (effectiveBotMode) {
-        Box(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
-            OrbisBotDrawer(
-                state = state,
-                model = model,
-                hosts = hosts,
-                onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
-                onUnpairHost = model::unpair,
-                onAddHost = onAddingHost,
-                onSelectBot = { botId -> if (botId != state.botSnapshot?.botId) model.selectHostBot(botId) },
-                onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
-                onOpenRuntime = onOpenDirectRuntime,
-                onOpenSessions = onOpenSessions,
-                onOpenProviders = onOpenProviders,
-                onOpenSettings = onOpenSettings,
-                onReconnect = model::retryFeedbackConnection,
-                permanent = true,
-            )
-        }
-    } else {
-        Column(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                SessionDrawer(homeState, hosts,
-                    onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
-                    onUnpairHost = model::unpair, onAddHost = onAddingHost,
-                    onOpenSession = { host, session -> onCancelLaunchIntro(); onClearAllDownloads(); model.openSession(host, session) },
-                    onResumeCodex = { host, session, mode -> onCancelLaunchIntro(); onClearAllDownloads(); model.openSession(host, session, mode) },
-                    onOpenHistory = { host, session -> onCancelLaunchIntro(); onClearAllDownloads(); model.openOfflineSession(host, session) },
-                    onNewSession = onNewSession,
-                    onSetArchived = model::setSessionArchivedOn, preparedCatalog = homeUi?.catalog,
-                    onRequestProviders = model::refreshProviderFacts, permanent = true,
-                    onCatalogVisibility = model::setCatalogVisible,
-                    onNextCatalogPage = model::loadNextCatalogPage,
-                    onCatalogQuery = model::setCatalogQuery)
-            }
-            HomeTabBar(homeTab, onSelect = onSelectTab, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null,
-                showBotTab = botTabAvailable, botMode = effectiveBotMode, botBadgeTone = botBadgeTone)
-        }
-    }
-}
-
-@Composable
-private fun RemoteMainStage(
-    modifier: Modifier,
-    state: RemoteState,
-    hosts: List<HostSnapshot>,
-    pairingError: String?,
-    pairingInProgress: Boolean,
-    model: RemoteViewModel,
-    context: android.content.Context,
-    effectiveBotMode: Boolean,
+private fun RemoteAppShellFrame(
     permanentDirectory: Boolean,
-    compactDrawerOpen: Boolean,
-    basePage: HomeOverlay?,
-    topPage: HomeOverlay?,
-    page: HomeOverlay?,
-    homeTab: HomeTab,
-    activeBotRuntime: RuntimeSummary?,
-    draftOrigin: androidx.compose.ui.geometry.Rect?,
-    firstDraftSend: FirstDraftSend?,
-    newSessionOpen: Boolean,
-    rootHome: @Composable () -> Unit,
-    renderRuntimeList: @Composable ((() -> Unit)?) -> Unit,
-    onCloseSessionDraft: () -> Unit,
-    onOpenNewSessionDraft: (String?) -> Unit,
-    onReturnFromChatOverlay: () -> Unit,
-    onClearFirstDraftSend: () -> Unit,
-    onSetAddingHost: (Boolean) -> Unit,
-    onSetAllDownloadsOpen: (Boolean) -> Unit,
-    onSetResourcesOpen: (Boolean) -> Unit,
-    onSetSessionsOverlayOpen: (Boolean) -> Unit,
-    onSetProvidersOverlayOpen: (Boolean) -> Unit,
-    onSetSettingsOverlayOpen: (Boolean) -> Unit,
-    onSetViewingBotWorkerOverlay: (Boolean) -> Unit,
-    onSetHomeTab: (HomeTab) -> Unit,
-    onOpenExtensions: () -> Unit,
+    sidebar: @Composable () -> Unit,
+    main: @Composable () -> Unit,
 ) {
-    Box(modifier, contentAlignment = Alignment.TopCenter) {
-        val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
-        val bannerTransition = remember { MutableTransitionState(visibleBanner != null) }
-        bannerTransition.targetState = visibleBanner != null
-        val bannerOccupiesTop = bannerTransition.currentState || bannerTransition.targetState
-        val feedbackGeometry = LocalFeedbackGeometry.current
-        val toastAnchor = when (page) {
-            HomeOverlay.Chat -> when (feedbackGeometry.chatNestedPage) {
-                "history" -> feedbackGeometry.historyPreviewTop
-                "downloads" -> null
-                else -> listOfNotNull(feedbackGeometry.composerTop, feedbackGeometry.chatOverlayTop).minOrNull()
-            }
-            null -> if (permanentDirectory) null else feedbackGeometry.tabsTop
-            else -> null
+    // 所有首页下一级整页共用导航容器；根配对和 sheet 保持独立的呈现方式（M14）。
+    // 首页始终留在同一个组合位置，返回后立即可点。
+    Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+        if (permanentDirectory) {
+            sidebar()
         }
-        // A covered surface may hide the toast, but must not reset its lifetime.
-        val toast = state.feedback.toast
-        LaunchedEffect(toast?.id) {
-            if (toast != null && toast.action == null) {
-                delay(InteractionMotion.ToastHold)
-                model.dismissToast(toast.id)
-            }
-        }
-        val visibleToast = toast?.takeIf {
-            !(page == null && !permanentDirectory && compactDrawerOpen)
-        }
-        val maxMainWidth = if (page == HomeOverlay.Chat && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 1140.dp else 720.dp
-        Column(Modifier.widthIn(max = maxMainWidth).fillMaxSize()) {
-            FeedbackBannerSlot(
-                notice = visibleBanner,
-                visibleState = bannerTransition,
-                onDismiss = model::clearError,
-            ) { action ->
-                when (action) {
-                    FeedbackAction.REPAIR -> onSetAddingHost(true)
-                    FeedbackAction.RECHECK -> model.retryFeedbackConnection()
-                    FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
-                        AppUpdateController.triggerOneClickOrFallback(context)
-                        else if (effectiveBotMode) { onSetAllDownloadsOpen(false); onSetResourcesOpen(false); onSetSessionsOverlayOpen(false); onSetProvidersOverlayOpen(false); onSetSettingsOverlayOpen(true) }
-                        else { model.selectRuntime(null); model.selectOfflineSession(null); onSetAllDownloadsOpen(false); onSetResourcesOpen(false); onSetHomeTab(HomeTab.Settings) }
-                    FeedbackAction.UNDO -> Unit
-                }
-            }
-            Box(
-                Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
-            ) {
-                // Two fixed page layers keep primary overlays (Sessions / Providers / Settings) mounted
-                // under pushed detail pages (Chat / Downloads / Resources / Pairing / OfflineHistory), so
-                // returning from a session opened inside Sessions reveals Sessions directly instead of
-                // exposing rootHome (Bot) and replaying Sessions' entrance animation.
-                OrbisPageHost(
-                    onBack = {
-                        when (topPage) {
-                            HomeOverlay.Pairing -> { onSetAddingHost(false); model.clearPairingError() }
-                            HomeOverlay.OfflineHistory -> {
-                                model.selectOfflineSession(null)
-                                if (homeTab == HomeTab.Bot && activeBotRuntime != null && basePage == null) {
-                                    model.selectRuntime(activeBotRuntime.runtimeId)
-                                }
-                            }
-                            HomeOverlay.Chat -> onReturnFromChatOverlay()
-                            HomeOverlay.Downloads -> onSetAllDownloadsOpen(false)
-                            HomeOverlay.Resources -> onSetResourcesOpen(false)
-                            else -> Unit
-                        }
-                    },
-                    underlay = {
-                        OrbisPageHost(
-                            onBack = {
-                                when (basePage) {
-                                    HomeOverlay.Sessions -> if (newSessionOpen) onCloseSessionDraft() else onSetSessionsOverlayOpen(false)
-                                    HomeOverlay.Providers -> onSetProvidersOverlayOpen(false)
-                                    HomeOverlay.Settings -> onSetSettingsOverlayOpen(false)
-                                    else -> Unit
-                                }
-                            },
-                            underlay = rootHome,
-                            open = basePage != null,
-                            contentKey = basePage,
-                        ) {
-                            when (basePage) {
-                                HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) onCloseSessionDraft() else onSetSessionsOverlayOpen(false) }
-                                HomeOverlay.Providers -> ProviderDialScreen(
-                                    state = state, hosts = hosts,
-                                    onSelectHost = model::selectHost,
-                                    onLoad = model::loadAgentProviders,
-                                    onEnable = model::switchAgentProvider,
-                                    onQuerySubscription = model::querySubscription,
-                                    showBack = true,
-                                    onAgentEnabled = model::setAgentEnabled,
-                                    onAgentRefresh = model::refreshAgentEnablement,
-                                    onDismissAgentReview = model::dismissAgentDialReview,
-                                    onOpenExtensions = if (mobileAgentExtensionsEnabled) onOpenExtensions else null,
-                                )
-                                HomeOverlay.Settings -> StatusScreen(
-                                    state, model, model.pairingStatus(),
-                                    onBack = { onSetSettingsOverlayOpen(false) },
-                                    root = false,
-                                    onOpenAgent = { onSetSettingsOverlayOpen(false); onSetProvidersOverlayOpen(true) },
-                                    onOpenResources = { onSetResourcesOpen(true) },
-                                )
-                                else -> Unit
-                            }
-                        }
-                    },
-                    open = topPage != null,
-                    contentKey = topPage,
-                    canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
-                    expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
-                ) {
-                    when (topPage) {
-                        HomeOverlay.Pairing -> PairingScreen(
-                            error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
-                            pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { onSetAddingHost(false) } },
-                            clearError = { model.clearPairingError(); model.clearError() },
-                            onCancel = { onSetAddingHost(false); model.clearPairingError() },
-                        )
-                        HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
-                            OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
-                        }
-                        HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
-                            state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
-                            ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = onClearFirstDraftSend,
-                                onAbandonLaunch = onOpenNewSessionDraft,
-                                onBackOverride = onReturnFromChatOverlay)
-                        }
-                        HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { onSetAllDownloadsOpen(false) })
-                        HomeOverlay.Resources -> ResourceManagerScreen(
-                            snapshot = state.hostResourceSnapshot,
-                            loading = state.hostResourcesLoading,
-                            actionBusy = state.hostResourceActionBusy,
-                            errorMessage = state.hostResourceError,
-                            connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
-                            supported = state.supportsHostResources,
-                            onBack = { onSetResourcesOpen(false) },
-                            onRefresh = model::refreshHostResources,
-                            onRunAction = model::runHostResourceAction,
-                            onDismissError = model::clearHostResourceError,
-                            onOpenSession = { rid ->
-                                onSetResourcesOpen(false)
-                                val isBotMain = isSelectedAnyBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)
-                                if (effectiveBotMode) {
-                                    onSetViewingBotWorkerOverlay(!isBotMain)
-                                    onSetHomeTab(HomeTab.Bot)
-                                } else {
-                                    onSetViewingBotWorkerOverlay(false)
-                                    onSetHomeTab(if (isBotMain) HomeTab.Bot else HomeTab.Chat)
-                                }
-                                model.selectRuntime(rid)
-                            },
-                        )
-                        else -> Unit
-                    }
-                }
-                FeedbackOverlay(
-                    notice = visibleToast,
-                    bottom = true,
-                    anchor = toastAnchor,
-                    onDismiss = model::dismissToast,
-                ) { action ->
-                    when (action) {
-                        FeedbackAction.UNDO -> { onSetHomeTab(HomeTab.Chat); onOpenNewSessionDraft(null) }
-                        FeedbackAction.REPAIR -> onSetAddingHost(true)
-                        FeedbackAction.RECHECK -> model.retryFeedbackConnection()
-                        FeedbackAction.SETTINGS -> if (effectiveBotMode) { onSetSessionsOverlayOpen(false); onSetProvidersOverlayOpen(false); onSetSettingsOverlayOpen(true) } else { onSetHomeTab(HomeTab.Settings) }
-                    }
-                }
-            }
+        Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
+            main()
         }
     }
 }
@@ -3013,34 +2884,41 @@ internal fun ChatScreen(
                     modelLabel = sessionModel.model,
                     thinkingLevel = sessionModel.thinking,
                     isChatSyncing = displayReadPending,
-                    sessionActions = {
-                        var expanded by remember(presentationIdentity) { mutableStateOf(false) }
-                        Box {
-                            NeumorphIconButton(
-                                onClick = { expanded = true }, icon = Icons.Rounded.MoreVert,
-                                contentDescription = L10n.tr("会话操作"), size = 40.dp,
-                                modifier = Modifier.testTag("bot-session-actions"),
-                            )
-                            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                                if (chatItems.isNotEmpty()) DropdownMenuItem(
-                                    text = { Text(L10n.tr("会话历史")) },
-                                    onClick = { expanded = false; historyOpen = true },
+                    sessionMenuItems = { dismiss ->
+                        val palette = LocalOrbisPalette.current
+                        if (chatItems.isNotEmpty()) DropdownMenuItem(
+                            text = { Text(L10n.tr("会话历史"), color = palette.ink, fontWeight = FontWeight.Medium) },
+                            leadingIcon = {
+                                Icon(OrbisSymbols.History, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = { dismiss(); historyOpen = true },
+                        )
+                        if (state.hostId != null) DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (activeDownloadCount > 0) L10n.tr("{0} 个文件正在下载", activeDownloadCount)
+                                    else L10n.tr("打开下载"),
+                                    color = palette.ink,
+                                    fontWeight = FontWeight.Medium,
                                 )
-                                if (state.hostId != null) DropdownMenuItem(
-                                    text = { Text(if (activeDownloadCount > 0) L10n.tr("{0} 个文件正在下载", activeDownloadCount) else L10n.tr("打开下载")) },
-                                    onClick = { expanded = false; downloadManagerOpen = true },
-                                )
-                                if (state.e2eReady) DropdownMenuItem(
-                                    enabled = !displayReadPending,
-                                    text = { Text(L10n.tr("刷新会话")) },
-                                    onClick = {
-                                        expanded = false
-                                        model.refreshHostBot()
-                                        if (ownsCurrentComposer()) model.refreshRuntime(runtimeId, explicitRetry = true)
-                                    },
-                                )
-                            }
-                        }
+                            },
+                            leadingIcon = {
+                                Icon(OrbisSymbols.Download, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = { dismiss(); downloadManagerOpen = true },
+                        )
+                        if (state.e2eReady) DropdownMenuItem(
+                            enabled = !displayReadPending,
+                            text = { Text(L10n.tr("刷新会话"), color = palette.ink, fontWeight = FontWeight.Medium) },
+                            leadingIcon = {
+                                Icon(OrbisSymbols.Refresh, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                dismiss()
+                                model.refreshHostBot()
+                                if (ownsCurrentComposer()) model.refreshRuntime(runtimeId, explicitRetry = true)
+                            },
+                        )
                     },
                     chipScrollState = botChipScrollState,
                     onOpenModelConfig = if (ownsComposer && rewindCommands.any { it.name == "model" || it.name == "thinking" }) { { modelConfigurationOpen = true } } else null,

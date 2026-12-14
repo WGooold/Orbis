@@ -207,7 +207,7 @@ struct OrbisBotCollabMiniStrip: View {
             }
             .padding(.horizontal, 12)
             .frame(minHeight: 48)
-            .neuSurface(inset: true, radius: 12, intensity: 0.35)
+            .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: 16), intensity: 0.35)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("orbis-bot-collab-mini-\(group.groupId)")
@@ -255,12 +255,11 @@ struct OrbisBotCollabCanvasSheet: View {
                             .foregroundStyle(palette.text)
                         if let g = group {
                             let doneCount = g.nodes.filter { $0.status == "completed" }.count
-                            Text(collabModeDisplayName(g.mode))
-                                .font(.orbisCaption(.semibold))
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(palette.accentSoft, in: Capsule())
+                            BotStatusCapsuleBadge(
+                                text: collabModeDisplayName(g.mode),
+                                tint: palette.accent,
+                                background: palette.accentSoft
+                            )
                             Text("\(doneCount)/\(g.nodes.count)")
                                 .font(.orbisCaption())
                                 .monospacedDigit()
@@ -291,13 +290,14 @@ struct OrbisBotCollabCanvasSheet: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 10)
-                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(palette.accentSoft))
+                                .background(RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous).fill(palette.accentSoft))
                         }
 
                         layeredGraphView(group: g, edges: edges, selectedId: selectedNode?.nodeId, palette: palette)
 
                         let feedbackEdges = edges.filter { $0.kind == "review_feedback" }
                         if !feedbackEdges.isEmpty {
+                            let loopHeight: CGFloat = 26
                             HStack(spacing: 6) {
                                 Image(systemName: "arrow.uturn.backward")
                                     .font(.system(size: 11, weight: .semibold))
@@ -307,8 +307,10 @@ struct OrbisBotCollabCanvasSheet: View {
                                     .monospacedDigit()
                                     .foregroundStyle(palette.warning)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.leading, orbisCapsuleIconPadding(height: loopHeight, glyphSize: 11))
+                            .padding(.trailing, orbisCapsuleTextPadding(height: loopHeight))
+                            .offset(x: orbisCapsuleOpticalShift(height: loopHeight, hasLeadingGlyph: true, hasTrailingGlyph: false))
+                            .frame(height: loopHeight)
                             .background(palette.warning.opacity(0.14), in: Capsule())
                         }
 
@@ -486,7 +488,7 @@ struct OrbisBotCollabCanvasSheet: View {
                 }
             }
         }
-        .neuSurface(inset: true, radius: 18, intensity: 0.42)
+        .neuSurface(inset: true, radius: OrbisRadius.card, intensity: 0.42)
     }
 
     @ViewBuilder
@@ -575,15 +577,20 @@ struct OrbisBotCollabCanvasSheet: View {
                                         agentKind: agent
                                     )
                                 } label: {
+                                    let pillHeight: CGFloat = 36
                                     HStack(spacing: 6) {
                                         AgentEmblem(kind: agent, size: 15, recessed: false)
                                         Text(AgentCatalog.botDisplayName(for: agent))
                                             .font(.orbisCaption(active ? .semibold : .medium))
                                             .foregroundStyle(active ? palette.accent : palette.text)
                                     }
-                                    .padding(.horizontal, 12)
+                                    .padding(.leading, orbisCapsuleIconPadding(height: pillHeight, glyphSize: 15))
+                                    .padding(.trailing, orbisCapsuleTextPadding(height: pillHeight))
+                                    .offset(x: orbisCapsuleOpticalShift(height: pillHeight, hasLeadingGlyph: true, hasTrailingGlyph: false))
+                                    .frame(height: pillHeight)
+                                    .neuSurface(inset: active, radius: pillHeight / 2, intensity: 0.38)
                                     .frame(minHeight: 44)
-                                    .neuSurface(inset: active, radius: 12, intensity: 0.38)
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(store.connection != .secured || active)
@@ -604,7 +611,7 @@ struct OrbisBotCollabCanvasSheet: View {
                     .foregroundStyle(palette.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
-                    .neuSurface(inset: true, radius: 10, intensity: 0.3)
+                    .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: 16), intensity: 0.3)
                     .allowsHitTesting(false)
             }
 

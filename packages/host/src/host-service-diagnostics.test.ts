@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { HostService } from "./host-service.js";
 import type { ProviderManager } from "./provider-manager.js";
 import type { AgentKind, HostProviderSummary } from "@orbis/protocol";
+import { ToolContentStore } from "@orbis/runtime-bridge";
 
 /**
  * 诊断目录接线的端到端验证：真的 HostService + 真的状态目录（不启动网络端点）。
@@ -143,5 +144,26 @@ describe("HostService 的诊断目录", () => {
     await service.refreshProviderFacts();
     const after = service.readHostProviders()?.providers.find(entry => entry.agentKind === "dsh");
     expect(after?.switching).toBeNull();
+  });
+
+  // Verify HostService degrades temporary tool-content storage rather than failing startup with EEXIST if another live lock holds it.
+  it("临时工具内容锁被占用时降级启动，不阻断 Host 主流程", async () => {
+    const holder = await ToolContentStore.create({ directory: join(dir, "temporary-content"), producerId: "host" });
+    const logs: string[] = [];
+    try {
+      const service = await HostService.create({
+        relayUrl: "ws://127.0.0.1:9",
+        credential: "test-credential",
+        stateDir: dir,
+        loopback: false,
+        lan: false,
+        log: line => logs.push(line),
+      });
+      services.push(service);
+      await expect(service.start()).rejects.not.toThrow(/EEXIST/u);
+      expect(logs.some(line => line.includes("临时工具内容存储不可用，已降级启动"))).toBe(true);
+    } finally {
+      await holder.dispose();
+    }
   });
 });
