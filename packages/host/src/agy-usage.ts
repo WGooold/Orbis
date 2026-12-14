@@ -1,0 +1,239 @@
+import { execFile } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import type { SubscriptionQuota, SubscriptionQuotaPool, SubscriptionQuotaWindow } from "@orbis/protocol";
+import { agyProfile } from "./agy-auth.js";
+import type { AgyAuthConfig } from "./agy-auth.js";
+import { ProviderError } from "./provider-error.js";
+import { proxyFetch, responseJson } from "./provider-network.js";
+
+const GOOGLE_DAILY = "https://daily-cloudcode-pa.googleapis.com";
+const GOOGLE_PROD = "https://cloudcode-pa.googleapis.com";
+const MAX_RESPONSE_BYTES = 1_048_576;
+const MAX_BUCKETS = 32;
+type AgyUsageFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+const execute = promisify(execFile);
+
+type JsonObject = Record<string, unknown>;
+const object = (value: unknown): JsonObject => value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : {};
+const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
+const boundedText = (value: unknown, max: number): string => text(value).replace(/\p{Cc}/gu, "").slice(0, max);
+const missing = (error: unknown): boolean => object(error).code === "ENOENT";
+
+// ORBIS_NO_KEYCHAIN=1 keeps isolated runs on credential files, avoiding macOS prompts after re-signing.
+const keychainDisabled = (): boolean => {
+  const value = (process.env.ORBIS_NO_KEYCHAIN ?? "").toLowerCase();
+  return value === "1" || value === "true";
+};
+
+/** go-keyring prefixes UTF-8 when the platform's credential store cannot retain it directly. */
+export function decodeAgyKeyringSecret(secret: ArrayLike<number>): string {
+  const value = new TextDecoder().decode(Uint8Array.from(secret));
+  if (value.startsWith("go-keyring-base64:")) return Buffer.from(value.slice("go-keyring-base64:".length), "base64").toString("utf8");
+  if (value.startsWith("go-keyring-encoded:")) return Buffer.from(value.slice("go-keyring-encoded:".length), "hex").toString("utf8");
+  return value;
+}
+
+/** macOS `security find-generic-password -w` prints hex when the keychain item contains newlines or non-ASCII bytes. */
+export function decodeMacosSecuritySecret(trimmed: string): string {
+  if (!trimmed) return "";
+  if (/^[0-9a-f]+$/iu.test(trimmed) && trimmed.length % 2 === 0) {
+    const decoded = decodeAgyKeyringSecret(Buffer.from(trimmed, "hex"));
+    if (decoded.trimStart().startsWith("{")) return decoded;
+  }
+  return decodeAgyKeyringSecret(Buffer.from(trimmed, "utf8"));
+}
+
+const WINDOWS_CRED_READ_SCRIPT = [
+  "$code = @'",
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public static class OrbisCredRead {",
+  "  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]",
+  "  struct CREDENTIAL {",
+  "    public uint Flags; public uint Type; public string TargetName; public string Comment;",
+  "    public long LastWritten; public uint CredentialBlobSize; public IntPtr CredentialBlob;",
+  "    public uint Persist; public uint AttributeCount; public IntPtr Attributes;",
+  "    public string TargetAlias; public string UserName;",
+  "  }",
+  "  [DllImport(\"advapi32.dll\", SetLastError = true, CharSet = CharSet.Unicode)]",
+  "  static extern bool CredRead(string target, uint type, uint flags, out IntPtr ptr);",
+  "  [DllImport(\"advapi32.dll\", SetLastError = true)]",
+  "  static extern void CredFree(IntPtr ptr);",
+  "  public static string Read(string target) {",
+  "    IntPtr ptr;",
+  "    if (!CredRead(target, 1, 0, out ptr)) return \"\";",
+  "    try {",
+  "      var cred = (CREDENTIAL)Marshal.PtrToStructure(ptr, typeof(CREDENTIAL));",
+  "      if (cred.CredentialBlobSize == 0 || cred.CredentialBlobSize > 1048576 || cred.CredentialBlob == IntPtr.Zero) return \"\";",
+  "      var bytes = new byte[cred.CredentialBlobSize];",
+  "      Marshal.Copy(cred.CredentialBlob, bytes, 0, bytes.Length);",
+  "      return Convert.ToBase64String(bytes);",
+  "    } finally { CredFree(ptr); }",
+  "  }",
+  "}",
+  "'@",
+  "Add-Type -TypeDefinition $code | Out-Null",
+  "[Console]::Out.Write([OrbisCredRead]::Read('gemini:antigravity'))",
+].join("\n");
+
+async function readAgyKeyringSecret(): Promise<string | undefined> {
+  try {
+    if (process.platform === "darwin") {
+      if (keychainDisabled()) return undefined;
+      const { stdout } = await execute("/usr/bin/security", ["find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"],
+        { timeout: 8_000, maxBuffer: 256_000 });
+      const trimmed = stdout.trim();
+      return trimmed ? decodeMacosSecuritySecret(trimmed) : undefined;
+    }
+    if (process.platform === "win32") {
+      const { stdout } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_CRED_READ_SCRIPT],
+        { timeout: 8_000, maxBuffer: 2_097_152, windowsHide: true });
+      const trimmed = stdout.trim();
+      return trimmed ? decodeAgyKeyringSecret(Buffer.from(trimmed, "base64")) : undefined;
+    }
+    if (process.platform === "linux") {
+      const { stdout } = await execute("secret-tool", ["lookup", "service", "gemini", "username", "antigravity"],
+        { timeout: 8_000, maxBuffer: 256_000 });
+      const trimmed = stdout.trim();
+      return trimmed ? decodeAgyKeyringSecret(Buffer.from(trimmed, "utf8")) : undefined;
+    }
+    return undefined;
+  } catch {
+    // A missing/locked keyring is an unavailable credential source, not an auth token to log.
+    return undefined;
+  }
+}
+
+async function readAccessToken(stateDir: string, auth: AgyAuthConfig, now = Date.now()): Promise<string> {
+  const profile = agyProfile(stateDir, auth.authMethod);
+  const tokenPath = join(profile.geminiDir, profile.appDataDir, "antigravity-oauth-token");
+  let source: string | undefined;
+  try { source = await readFile(tokenPath, "utf8"); }
+  catch (error) {
+    if (!missing(error)) throw new ProviderError("无法读取 Antigravity CLI 登录状态，请稍后重试");
+  }
+  // The personal CLI code flow is forced to its private profile file. Enterprise ACP may use the
+  // native keyring, which is read in place and never copied into Orbis storage.
+  if (!source && auth.authMethod === "oauth-business") source = await readAgyKeyringSecret();
+  if (!source) throw new ProviderError("未找到 Google 账号登录，请先在 Host 登录 Antigravity");
+  let token: JsonObject;
+  try { token = object(JSON.parse(source)); }
+  catch { throw new ProviderError("Antigravity CLI 登录状态无法识别，请重新登录"); }
+  const credentials = object(token.token);
+  const accessToken = text(credentials.access_token);
+  const expiry = typeof credentials.expiry === "string" ? Date.parse(credentials.expiry) : NaN;
+  if (!accessToken || !Number.isFinite(expiry) || expiry <= now + 60_000) {
+    throw new ProviderError("Antigravity 登录已过期，请在 Host 重新登录后重试");
+  }
+  // Avoid retaining the CLI's serialized refresh credential beyond parsing the access token.
+  source = undefined;
+  token = {};
+  return accessToken;
+}
+
+function bucketWindow(bucket: JsonObject): SubscriptionQuotaWindow | undefined {
+  const name = bucket.window === "5h" ? "five_hour" : bucket.window === "weekly" ? "seven_day" : undefined;
+  const remainingFraction = bucket.remainingFraction;
+  if (!name || typeof remainingFraction !== "number" || !Number.isFinite(remainingFraction)) return undefined;
+  const fraction = Math.max(0, Math.min(1, remainingFraction));
+  const parsedReset = typeof bucket.resetTime === "string" ? Date.parse(bucket.resetTime) : NaN;
+  const resetsAt = Number.isSafeInteger(parsedReset) && parsedReset >= 0 ? parsedReset : null;
+  return { name, remainingPercent: Math.round(fraction * 10_000) / 100, resetsAt };
+}
+
+function familyLabel(bucketId: string, groupName: string): string {
+  if (bucketId.startsWith("gemini-argon-")) return groupName || "Gemini Argon";
+  if (bucketId.startsWith("gemini-carbon-")) return groupName || "Gemini Carbon";
+  if (bucketId.startsWith("gemini-")) return "Gemini";
+  if (bucketId.startsWith("3p-")) return "Claude & GPT (shared)";
+  return groupName || bucketId;
+}
+
+function poolsFromSummary(value: unknown): SubscriptionQuotaPool[] {
+  const summary = object(value);
+  const groups = Array.isArray(summary.groups) ? summary.groups.map(object) : [];
+  const useGroups = groups.some(group => Array.isArray(group.buckets) && group.buckets.length > 0)
+    ? groups : [{ buckets: summary.buckets }];
+  const pools = new Map<string, { id: string; label: string; values: Partial<Record<"five_hour" | "seven_day", SubscriptionQuotaWindow>> }>();
+  for (const group of useGroups) {
+    const groupName = boundedText(group.displayName, 128);
+    const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    for (const value of buckets) {
+      const bucket = object(value);
+      if (bucket.disabled === true) continue;
+      const id = boundedText(bucket.bucketId, 256);
+      const window = bucketWindow(bucket);
+      if (!id || !window) continue;
+      const previous = pools.get(id);
+      if (previous) {
+        // Keep the stricter duplicate reading if both Cloud Code hosts return the same bucket.
+        const old = previous.values[window.name];
+        if (!old || (window.remainingPercent ?? 100) < (old.remainingPercent ?? 100)) previous.values[window.name] = window;
+        continue;
+      }
+      if (pools.size >= MAX_BUCKETS) continue;
+      pools.set(id, { id, label: familyLabel(id, groupName), values: { [window.name]: window } });
+    }
+  }
+  return [...pools.values()].map(pool => ({ id: pool.id, label: pool.label,
+    windows: (["five_hour", "seven_day"] as const).map(name => pool.values[name] ?? { name, remainingPercent: null, resetsAt: null }) }));
+}
+
+function aggregateWindows(pools: SubscriptionQuotaPool[]): SubscriptionQuotaWindow[] {
+  return (["five_hour", "seven_day"] as const).map(name => {
+    const values = pools.flatMap(pool => pool.windows).filter(window => window.name === name && window.remainingPercent !== null);
+    const strictest = values.reduce<SubscriptionQuotaWindow | undefined>((best, candidate) =>
+      !best || candidate.remainingPercent! < best.remainingPercent! ? candidate : best, undefined);
+    return { name, remainingPercent: strictest?.remainingPercent ?? null, resetsAt: strictest?.resetsAt ?? null };
+  });
+}
+
+/** Reads quota from Google's Cloud Code endpoint using the CLI-owned OAuth token; tokens never leave this function. */
+export async function queryAgySubscriptionQuota(stateDir: string, auth: AgyAuthConfig,
+  fetcher: AgyUsageFetch = proxyFetch, now = Date.now()): Promise<SubscriptionQuota> {
+  if (auth.authMethod !== "oauth-personal" && auth.authMethod !== "oauth-business") {
+    throw new ProviderError("API Key 和 Agent Platform 不提供 Google 账号订阅配额");
+  }
+  const accessToken = await readAccessToken(stateDir, auth, now);
+  const primary = auth.authMethod === "oauth-personal" ? GOOGLE_DAILY : GOOGLE_PROD;
+  const endpoints = [primary, primary === GOOGLE_DAILY ? GOOGLE_PROD : GOOGLE_DAILY];
+  let rejected = false;
+  let rateLimited = false;
+  const results = await Promise.all(endpoints.map(async endpoint => {
+    let response: Response | undefined;
+    try {
+      response = await fetcher(`${endpoint}/v1internal:retrieveUserQuotaSummary`, {
+        method: "POST", redirect: "manual", signal: AbortSignal.timeout(10_000),
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: "application/json",
+          "Content-Type": "application/json", "User-Agent": `antigravity/hub/2.24.0 (aidev_client; os_type=${process.platform}; arch=${process.arch}; cl=963137146)` },
+        body: JSON.stringify(auth.authMethod === "oauth-business" && auth.gcpProject ? { project: auth.gcpProject } : {}),
+      });
+      if (response.status === 401 || response.status === 403) { rejected = true; await response.body?.cancel(); return []; }
+      if (response.status === 429) { rateLimited = true; await response.body?.cancel(); return []; }
+      if (!response.ok) { await response.body?.cancel(); return []; }
+      return poolsFromSummary(await responseJson(response, MAX_RESPONSE_BYTES));
+    } catch {
+      await response?.body?.cancel().catch(() => {});
+      return [];
+    }
+  }));
+  const byId = new Map<string, SubscriptionQuotaPool>();
+  // The selected tier wins duplicate windows; the alternate host fills unreported windows.
+  for (const pool of results.flat()) {
+    const previous = byId.get(pool.id);
+    if (!previous) { byId.set(pool.id, pool); continue; }
+    byId.set(pool.id, { ...previous, windows: previous.windows.map(window => {
+      const alternate = pool.windows.find(item => item.name === window.name);
+      return window.remainingPercent === null && alternate && alternate.remainingPercent !== null ? alternate : window;
+    }) });
+  }
+  const pools = [...byId.values()].slice(0, MAX_BUCKETS);
+  if (!pools.some(pool => pool.windows.some(window => window.remainingPercent !== null))) {
+    if (rejected) throw new ProviderError("Google 登录已失效或没有读取配额的权限，请在 Host 重新登录后重试");
+    if (rateLimited) throw new ProviderError("Google 配额查询过于频繁，请稍后重试");
+    throw new ProviderError("Google 没有返回可用的 Antigravity 配额，请稍后重试");
+  }
+  return { checkedAt: now, windows: aggregateWindows(pools), pools };
+}
