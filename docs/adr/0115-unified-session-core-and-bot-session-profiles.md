@@ -1,6 +1,6 @@
 # ADR-0115: 统一会话内核与 Bot 可插拔特性配置（SessionProfile）
 
-- 状态：Accepted（Phase 0–1 已实施；Phase 2–5 按本决策演进）
+- 状态：Implemented（Phase 0–5 已全部实施）
 - 日期：2026-12-14
 - 关联：ADR-0038（线路截断与取全文）、ADR-0045（工具摘要与按需读取）、ADR-0064（协议兼容边界）、ADR-0107（Orbis Bot 常驻总管）、ADR-0111（项目范围多 Bot）、ADR-0114（Bot 自主掌控与极简基建）
 
@@ -21,7 +21,9 @@
 
 ### 1. 单一事实源引擎层（Single Source of Truth）
 
-每种 Agent 引擎在 Host 中只保留一套标准运行时实现（`AgyRuntime`、`CodexRuntime`、`ClaudeModsBridge` / Claude 后端、Pi 后端，以及内置无外部依赖的 `OrbisCoreBackend`）。普通会话与 Bot 会话均运行在相同的标准会话状态机之上，不再平行维护第二套 `bot-engine-*.ts` 协议客户端。
+每种 Agent 引擎在 Host 中只保留一套统一实现，不再平行维护四套 `bot-engine-*.ts` 协议适配器：
+- 具备常驻守护进程/原生多会话运行时的引擎（`AgyRuntime`、`CodexRuntime`）直接通过 `openManagedSession(...)` 复用标准 `Active` 会话状态机。
+- 无头进程或进程内引擎（Claude Code `stream-json`、Pi RPC 与内置 `BotCoreEngine`）统一托管在共享标准投影内核 `ManagedSessionCore`（`packages/host/src/managed-session-core.ts`）之上，统一提供分段防截断、`contextUsage`、`execution.activity`、`execution.tasks`、`ToolContentStore` 工具按需读全文、富交互问卷、`followUp`/`steer` 队列与 0-Token 待机恢复。
 
 ### 2. 声明式会话特性配置（`SessionProfile` / `SessionFeatureFlags`）
 
@@ -64,20 +66,33 @@
 
 ---
 
-## 分阶段演进路线
+## 分阶段演进路线（已全部落地）
 
-- **Phase 0（骨架与策略契约）**：落地 `session-profile.ts`（`SessionFeatureFlags`、`SessionProfile`、`ManagedSessionHandle` 及策略过滤器）并在 `BotForemanBackend` 接入通用托管会话路由。
-- **Phase 1（AGY 率先统一）**：在 `AgyRuntime` 提供 `openManagedSession(...)` 复用标准 `Active` 会话路径，删除 `bot-engine-agy.ts` 与 `openExternalSession` 平行通道；AGY Bot 同步获得单轮分段防截断、`contextUsage`、`execution.tasks`、问卷审批、`session/load` 完整工具回放与 `readSessionEntry`。
-- **Phase 2（Codex 统一）**：在 `CodexRuntime` 提供 `openManagedSession(...)`，移除 `bot-engine-codex.ts`，同步原生 `steer`、`execution.activity`、工具按需详情与富问卷。
-- **Phase 3（Claude Code 统一）**：统一无头 Claude 会话通道，移除 `bot-engine-claude.ts`。
-- **Phase 4（Pi 统一与 `OrbisCore` 标准化）**：统一 Pi 会话通道并移除 `bot-engine-pi.ts`；将内置 `BotCoreEngine` 对齐标准 `ManagedSessionHandle`（补齐压缩活动、工具全文按需读取与结构化附件）。
-- **Phase 5（移动端去特判收口）**：清理 Android / iOS 中不属于 Bot 壳层的 `isBotMainChat` 分叉，改为由后端下发域与能力驱动。
+- **Phase 0（骨架与策略契约）**：落地 `session-profile.ts`（`SessionFeatureFlags`、`SessionProfile`、`ManagedSessionHandle` 及策略过滤器）并在 `BotForemanBackend` 接入通用托管会话路由与 `ToolContentReader` 转发。
+- **Phase 1（AGY 统一）**：在 `AgyRuntime` 提供 `openManagedSession(...)` 复用标准 `Active` 会话路径，删除 `bot-engine-agy.ts` 与 `openExternalSession` 平行通道；AGY Bot 同步获得单轮分段防截断、`contextUsage`、`execution.tasks`、问卷审批、`session/load` 完整工具回放与 `readSessionEntry`。
+- **Phase 2（Codex 统一）**：扩展 `CodexDaemon` stdio 模式并在 `CodexRuntime` 提供 `openManagedSession(...)`，通过 `bot-managed-codex.ts` 接入并删除 `bot-engine-codex.ts`，同步原生 `steer`、`execution.activity`、工具按需详情与富问卷。
+- **Phase 3（Claude Code 统一）**：抽离共享内核 `managed-session-core.ts` 并落地 `bot-managed-claude.ts`，删除 `bot-engine-claude.ts`，同步输出分段、`contextUsage`、压缩活动、工具全文按需读取与 `AskUserQuestion` 问卷。
+- **Phase 4（Pi 与 OrbisCore 统一）**：基于 `managed-session-core.ts` 落地 `bot-managed-pi.ts` 与 `bot-managed-orbis.ts`，删除 `bot-engine-pi.ts`；将内置 `BotCoreEngine` 与 Pi RPC 对齐标准分段、`contextUsage`、压缩/重试活动、工具全文按需读取、原生 `steer` 与 `/compact`。
+- **Phase 5（移动端去特判收口）**：
+  - Android / iOS 将 Bot 历史页模式改为由后端能力清单中的 `/tree` 命令驱动（默认线性检索，若 Profile 开启 `historyTree` 则自动切换分支树）。
+  - Android 统一顶部状态行 `ChatStatusHeaderRow`（最小触控高度 `RemoteUi.TouchTarget`），修复 Bot 截断消息右上角「完整内容」按钮纵向裁剪问题。
+  - Android / iOS `OrbisBotTopBar` 同步展示 `execution.activity` 压缩中状态；iOS `AgentState` 补齐 `identity` 域 `botRole` 保留；两端复用标准 `contextUsage` 进度条与高水位提示。
 
 ---
 
 ## 代码指针
 
 - 策略契约与托管会话接口：`packages/host/src/session-profile.ts`
-- AGY 统一会话入口与审批自动放行：`packages/host/src/agy-runtime.ts`、`packages/host/src/agy-approval.ts`
-- Bot 托管会话路由与 AGY 待机桥接：`packages/host/src/bot-foreman-backend.ts`、`packages/host/src/bot-manager.ts`、`packages/host/src/bot-managed-agy.ts`
-- 专项回归测试：`packages/host/src/session-profile.test.ts`、`packages/host/src/agy-runtime.test.ts`、`packages/host/src/bot-managed-agy.test.ts`、`packages/host/src/bot-foreman-backend.test.ts`、`packages/host/src/bot-multi-engine.test.ts`
+- 共享无头托管内核：`packages/host/src/managed-session-core.ts`
+- 统一 Bot 托管会话路由与总管编排：`packages/host/src/bot-foreman-backend.ts`、`packages/host/src/bot-manager.ts`、`packages/host/src/bot-engine.ts`
+- 五大引擎统一实现：
+  - AGY：`packages/host/src/agy-runtime.ts`、`packages/host/src/agy-approval.ts`、`packages/host/src/bot-managed-agy.ts`
+  - Codex：`packages/host/src/codex-daemon.ts`、`packages/host/src/codex-runtime.ts`、`packages/host/src/bot-managed-codex.ts`
+  - Claude Code：`packages/host/src/bot-managed-claude.ts`
+  - Pi：`packages/host/src/bot-managed-pi.ts`
+  - OrbisCore：`packages/host/src/bot-core-engine.ts`、`packages/host/src/bot-managed-orbis.ts`
+- 移动端能力对齐与去特判：`android/app/src/main/java/com/orbising/orbis/MainActivity.kt`、`android/app/src/main/java/com/orbising/orbis/OrbisBotViews.kt`、`ios/Orbis/Orbis/AgentState.swift`、`ios/Orbis/Orbis/OrbisBotViews.swift`
+- 专项回归测试：
+  - Host：`packages/host/src/session-profile.test.ts`、`packages/host/src/bot-managed-agy.test.ts`、`packages/host/src/bot-managed-codex.test.ts`、`packages/host/src/bot-managed-claude.test.ts`、`packages/host/src/bot-managed-pi.test.ts`、`packages/host/src/bot-managed-orbis.test.ts`、`packages/host/src/bot-foreman-backend.test.ts`、`packages/host/src/bot-multi-engine.test.ts`、`packages/host/src/bot-autonomy.test.ts`、`packages/host/src/bot-e2e.test.ts`、`packages/host/src/agy-runtime.test.ts`、`packages/host/src/codex-runtime.test.ts`、`packages/host/src/host-service.test.ts`
+  - Android：`android/app/src/test/java/com/orbising/orbis/HostBotTest.kt`、`android/app/src/test/java/com/orbising/orbis/ComposerStatusTest.kt`、`android/app/src/androidTest/java/com/orbising/orbis/ChatStatusLayoutInstrumentedTest.kt`
+  - iOS：`ios/Orbis/Tests/AgentStateTests.swift`、`ios/Orbis/Tests/HostBotTests.swift`
