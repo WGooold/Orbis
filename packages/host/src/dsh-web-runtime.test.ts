@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RuntimeEventSchema, type RuntimeEvent } from "@orbis/protocol";
-import type { DshWebConnection } from "./dsh-web-client.js";
+import { DshWebUnconfirmedError, type DshWebConnection } from "./dsh-web-client.js";
 import { DSH_DESKTOP_FLAVOR, DshWebRuntime } from "./dsh-web-runtime.js";
 import { AgentConversationState } from "./agent-conversation-state.js";
 import { AgentStateRegistry, type StateScope } from "./agent-state-registry.js";
@@ -69,17 +69,17 @@ describe("DeepSeek Web runtime adapter", () => {
     const confirmed = { ...initial, default: { provider: "deepseek-account", model: "account-model" } };
     const initialization = deferred<void>(); let prepared = false;
     f.request.mockImplementation(async (method, args) => {
-      if (method === "session/modelCatalog") return prepared ? confirmed : initial;
-      if (method === "session/initializeDefaultModel") { await initialization.promise; prepared = true; return; }
+      if (method === "models/catalog") return prepared ? confirmed : initial;
+      if (method === "models/initializeDefaultModel") { await initialization.promise; prepared = true; return; }
       if (method === "session/create") { expect(prepared).toBe(true); return { sessionId: "account-session" }; }
       return inherited(method, args);
     });
     f.list([{ ...f.live("account-session", mode === "live"), cwd }]);
     await f.runtime.start();
-    expect(f.request.mock.calls.some(([method]) => method === "session/initializeDefaultModel")).toBe(false);
+    expect(f.request.mock.calls.some(([method]) => method === "models/initializeDefaultModel")).toBe(false);
     const operation = mode === "configuration" ? f.runtime.sessionConfiguration()
       : f.runtime.activate(mode === "new" ? { type: "new", cwd } : { type: "resume", sessionId: "dsh:account-session" });
-    await vi.waitFor(() => expect(f.request).toHaveBeenCalledWith("session/initializeDefaultModel", {}));
+    await vi.waitFor(() => expect(f.request).toHaveBeenCalledWith("models/initializeDefaultModel", {}));
     expect(f.request.mock.calls.some(([method]) => method === "session/create")).toBe(false);
     initialization.resolve();
     if (mode === "configuration") expect(await operation).toMatchObject({ defaults: { model: JSON.stringify(confirmed.default) } });
@@ -91,7 +91,7 @@ describe("DeepSeek Web runtime adapter", () => {
   it("uses the same catalog name for unchanged DeepSeek request and selection", async () => {
     const f = discoveryFixture();
     const inherited = f.request.getMockImplementation()!;
-    f.request.mockImplementation((method, args) => method === "session/modelCatalog"
+    f.request.mockImplementation((method, args) => method === "models/catalog"
       ? Promise.resolve({ default: { provider: "deepseek-official", model: "deepseek-flash", reasoningEffort: "high" },
         groups: [{ id: "deepseek-official", models: [{ id: "deepseek-flash", name: "DeepSeek V4.1 Flash" }] }] })
       : inherited(method, args));
@@ -442,7 +442,7 @@ describe("DeepSeek Web runtime adapter", () => {
     let enabled = false;
     f.request.mockImplementation(async method => {
       if (method === "session/list") return { items: [f.live("busy", true)] };
-      if (method === "session/modelCatalog") return { default: { provider: "custom", model: "same-id" }, groups: [
+      if (method === "models/catalog") return { default: { provider: "custom", model: "same-id" }, groups: [
         { id: "other", models: [{ id: "same-id" }] },
         { id: "custom", models: [{ id: "same-id", ...(enabled ? { reasoning: { efforts: [{ id: "high", name: "High" }] } } : {}) }] },
       ] };
@@ -544,7 +544,7 @@ describe("DeepSeek Web runtime adapter", () => {
     const f = discoveryFixture(); f.list([f.live("busy", true)]);
     const base = f.request.getMockImplementation()!;
     f.request.mockImplementation(async (method, args) => {
-      if (method === "session/modelCatalog") return { default: { provider: "custom", model: "gpt-6-astra" }, groups: [
+      if (method === "models/catalog") return { default: { provider: "custom", model: "gpt-6-astra" }, groups: [
         { id: "custom", name: "Custom", models: [{ id: "gpt-6-astra", name: "GPT-6 Astra" }] },
         { id: "deepseek-official", name: "DeepSeek", models: [{ id: "deepseek-flash", name: "DeepSeek V4.1 Flash", reasoning: {
           efforts: [{ id: "high", name: "高" }, { id: "low", name: "低" }], defaultEffort: "high",
@@ -568,7 +568,7 @@ describe("DeepSeek Web runtime adapter", () => {
       metadata: expect.objectContaining({ thinkingLevel: "high" }) }) }));
     // 重新读目录（手机重连时会做）不能把会话模型改回部署默认值。
     f.runtime.announce();
-    await vi.waitFor(() => expect(f.request).toHaveBeenCalledWith("session/modelCatalog", {}));
+    await vi.waitFor(() => expect(f.request).toHaveBeenCalledWith("models/catalog", {}));
     await Promise.resolve();
     expect(entry()?.model?.id).toBe("deepseek-flash");
     // 迟到的旧投影不能覆盖更新的事实。
@@ -588,7 +588,7 @@ describe("DeepSeek Web runtime adapter", () => {
     const f = discoveryFixture(); f.list([f.live("cold")]);
     const base = f.request.getMockImplementation()!;
     f.request.mockImplementation(async (method, args) => {
-      if (method === "session/modelCatalog") return { default: { provider: "custom", model: "gpt-6-astra" }, groups: [
+      if (method === "models/catalog") return { default: { provider: "custom", model: "gpt-6-astra" }, groups: [
         { id: "deepseek-official", models: [{ id: "deepseek-flash", name: "DeepSeek V4.1 Flash" }] },
       ] };
       return base(method, args);
@@ -610,7 +610,7 @@ describe("DeepSeek Web runtime adapter", () => {
     const f = discoveryFixture(); f.list([f.live("busy", true)]);
     const base = f.request.getMockImplementation()!;
     f.request.mockImplementation(async (method, args) => {
-      if (method === "session/modelCatalog") return { default: { provider: "custom", model: "gpt-6-astra" }, groups: [
+      if (method === "models/catalog") return { default: { provider: "custom", model: "gpt-6-astra" }, groups: [
         { id: "custom", models: [{ id: "gpt-6-astra", name: "GPT-6 Astra", reasoning: { efforts: [{ id: "high", name: "高" }, { id: "max", name: "最高" }] } }] },
       ] };
       if (method === "session/selectModel") {
@@ -674,7 +674,7 @@ describe("DeepSeek Web runtime adapter", () => {
     const base = f.request.getMockImplementation()!; let badSkills = true; let badModels = true;
     f.request.mockImplementation(async (method, args) => {
       if (method === "skills/list" && badSkills) throw new Error("skills unavailable");
-      if (method === "session/modelCatalog" && badModels) throw new Error("models unavailable");
+      if (method === "models/catalog" && badModels) throw new Error("models unavailable");
       return base(method, args);
     });
     await f.runtime.start();
@@ -699,13 +699,13 @@ describe("DeepSeek Web runtime adapter", () => {
   });
   it("only follows working ordinary Agents and keeps resumable cold and idle sessions in the catalog", async () => {
     const f = discoveryFixture();
-    f.list([f.live("busy", true), f.live("idle"), { ...f.live("cold"), agentAvailable: false }, f.live("archived"), { ...f.live("child"), origin: "subagent" }]);
+    f.list([f.live("busy", true), f.live("idle"), { ...f.live("cold"), agentAvailable: false }, f.live("archived"), { ...f.live("child"), origin: "subagent" }, { ...f.live("side"), origin: "side", parentSessionId: "busy" }, { ...f.live("rewound"), origin: "rewind", parentSessionId: "busy" }]);
     await f.runtime.start();
     expect(f.runtime.directoryEntries()).toEqual([
       expect.objectContaining({ sessionId: "dsh:busy", status: "running", sessionName: "Title busy" }),
     ]);
     expect(f.follows()).toHaveLength(1);
-    expect((await f.runtime.catalog()).map(item => item.sessionId)).toEqual(["dsh:busy", "dsh:idle", "dsh:cold"]);
+    expect((await f.runtime.catalog()).map(item => item.sessionId)).toEqual(["dsh:busy", "dsh:idle", "dsh:cold", "dsh:rewound"]);
     expect(f.request.mock.calls.some(([method]) => method === "session/create" || method === "workspace/create")).toBe(false);
     expect(f.metadata).toHaveBeenCalled();
   });
@@ -869,7 +869,7 @@ describe("DeepSeek Web runtime adapter", () => {
     const baseRequest = f.request.getMockImplementation()!;
     let unavailable = true;
     f.request.mockImplementation((method, args) => {
-      if (unavailable && ["skills/list", "session/modelCatalog"].includes(method)) return Promise.reject(new Error("DSH Web is disconnected"));
+      if (unavailable && ["skills/list", "models/catalog"].includes(method)) return Promise.reject(new Error("DSH Web is disconnected"));
       return baseRequest(method, args);
     });
     f.list([f.live("browser", true)]); await f.runtime.start();
@@ -883,8 +883,7 @@ describe("DeepSeek Web runtime adapter", () => {
     expect(skillsReads()).toBe(before);
     f.subscriptions[0]!.frame({ type: "baseline", value: { archivedSessionIds: [] } });
     await vi.waitFor(() => expect(skillsReads()).toBe(before + 1));
-    await vi.waitFor(() => expect(notifications().map(item => item.code)).not.toEqual(expect.arrayContaining(["dsh.skills", "dsh.models"])));
-    expect(notifications().some(item => ["dsh.skills", "dsh.models"].includes(item.code))).toBe(false);
+    await vi.waitFor(() => expect(notifications().some(item => ["dsh.skills", "dsh.models"].includes(item.code))).toBe(false));
   });
 
   it("keeps a pending preview behind native membership and archive verification on reconnect", async () => {
@@ -1644,12 +1643,27 @@ describe("DeepSeek Web runtime adapter", () => {
       expect(f.client.respondEvent).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1000);
       expect(second.closed).toBe(true);
-      expect(f.client.respondEvent).toHaveBeenCalledWith("timed-1", { kind: "rejected", error: { name: "AbortError", message: "timeout", code: "ASK_TIMED_OUT" } });
+      expect(f.client.respondEvent).toHaveBeenCalledWith("timed-1", {
+        kind: "rejected",
+        error: { name: "UserQuestionError", message: "ask_user_question timed out before the user answered", code: "ASK_TIMED_OUT" },
+      });
     } finally { vi.useRealTimers(); }
   });
 
-  it("cancels question UI with the native waterfall and delegates unsupported requests", async () => {
+  it("cancels question UI with ASK_CANCELLED, syncs native cancel, and delegates unsupported requests", async () => {
     const f = discoveryFixture(); f.list([f.live("browser", true)]); await f.runtime.start();
+    f.client.onEvent?.({ type: "waterfall", event: "user-questions/request", eventId: "q-user", agentId: "browser", request: { questions: [{ id: "q", question: "输入" }] } });
+    f.runtime.dispatchCommand("dsh:browser", "cancel-q", { type: "interaction.respond", requestId: "q-user", extensionId: "dsh", response: { kind: "cancel" } });
+    await vi.waitFor(() => expect(f.client.respondEvent).toHaveBeenCalledWith("q-user", {
+      kind: "rejected",
+      error: { name: "UserQuestionError", message: "the user cancelled ask_user_question", code: "ASK_CANCELLED" },
+    }));
+    f.client.onEvent?.({ type: "waterfall", event: "approval/request", eventId: "approval-cancel", agentId: "browser", request: {} });
+    f.runtime.dispatchCommand("dsh:browser", "cancel-a", { type: "interaction.respond", requestId: "approval-cancel", extensionId: "dsh", response: { kind: "cancel" } });
+    await vi.waitFor(() => expect(f.client.respondEvent).toHaveBeenCalledWith("approval-cancel", {
+      kind: "rejected",
+      error: { name: "AbortError", message: "cancelled" },
+    }));
     f.client.onEvent?.({ type: "waterfall", event: "user-questions/request", eventId: "q", agentId: "browser", request: { questions: [{ id: "q", question: "输入" }] } });
     f.client.onEvent?.({ type: "cancel", eventId: "q" });
     expect(f.events).toContainEqual(expect.objectContaining({ event: { type: "interaction.cancelled", requestId: "q", reason: "cancelled" } }));
@@ -1766,14 +1780,30 @@ describe("DeepSeek Desktop flavor", () => {
     const cwd = await mkdtemp(join(tmpdir(), "orbis-dsh-desktop-")); roots.push(cwd);
     const inherited = f.request.getMockImplementation()!;
     f.request.mockImplementation(async (method, args) => {
-      if (method === "session/modelCatalog") return { default: { provider: "deepseek-official", model: "deepseek-flash" }, groups: [{ id: "deepseek-account", models: [{ id: "m" }] }] };
+      if (method === "models/catalog") return { default: { provider: "deepseek-official", model: "deepseek-flash" }, groups: [{ id: "deepseek-account", models: [{ id: "m" }] }] };
       if (method === "session/create") return { sessionId: "created" };
       return inherited(method, args);
     });
     await f.runtime.start();
     expect(await f.runtime.activate({ type: "new", cwd })).toMatchObject({ sessionId: "dsh-desktop:created" });
-    expect(f.request.mock.calls.some(([method]) => method === "session/initializeDefaultModel" || method === "credentials/set" || method === "settings/describe")).toBe(false);
+    expect(f.request.mock.calls.some(([method]) => method === "models/initializeDefaultModel" || method === "session/initializeDefaultModel" || method === "credentials/set" || method === "settings/describe")).toBe(false);
     expect(await f.runtime.currentProvider()).toBeUndefined();
     await expect(f.runtime.reloadProviderConfiguration({})).rejects.toThrow("原生供应商设置");
+  });
+
+  it("supports legacy 0.2.2-rc.2 session/modelCatalog fallback on HTTP 404 across Desktop and Web runtime", async () => {
+    const f = discoveryFixture(undefined, { flavor: DSH_DESKTOP_FLAVOR });
+    const cwd = await mkdtemp(join(tmpdir(), "orbis-dsh-legacy-")); roots.push(cwd);
+    const inherited = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (method, args) => {
+      if (method === "models/catalog") throw new DshWebUnconfirmedError("DSH Web models/catalog: HTTP 404");
+      if (method === "session/modelCatalog") return { default: { provider: "deepseek-official", model: "deepseek-flash" }, groups: [{ id: "deepseek-official", models: [{ id: "deepseek-flash" }] }] };
+      if (method === "session/create") return { sessionId: "created" };
+      return inherited(method, args);
+    });
+    await f.runtime.start();
+    const config = await f.runtime.sessionConfiguration(cwd);
+    expect(config.defaults).toMatchObject({ model: JSON.stringify({ provider: "deepseek-official", model: "deepseek-flash" }) });
+    expect(f.request).toHaveBeenCalledWith("session/modelCatalog", {});
   });
 });

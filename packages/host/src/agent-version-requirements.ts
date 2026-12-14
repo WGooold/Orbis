@@ -10,7 +10,7 @@ type AgentVersionRequirement =
   | { kind: "unknown" };
 
 // HOST-AGENT-VERSION-DSH-01: shared known-good Web and Desktop protocol baseline, not a semver range.
-const DSH_BASELINE_VERSION = "0.2.2-rc.2";
+const DSH_BASELINE_VERSION = "0.3.0-rc.2";
 
 /** HOST-AGENT-VERSION-01: desktop metadata, not a launch gate or a paired-protocol field. */
 export const agentVersionRequirements = {

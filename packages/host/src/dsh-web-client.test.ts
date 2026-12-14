@@ -288,7 +288,7 @@ describe("DSH Web transport", () => {
     backend.sockets[0]!.send(JSON.stringify({ type: "end", streamId: backend.opens[0]!.streamId }));
     await vi.waitFor(() => expect(client.onReconnect).toHaveBeenCalledOnce());
     expect(client.onExit).not.toHaveBeenCalled();
-    await expect(client.request("session/modelCatalog", {})).resolves.toEqual({ accepted: true });
+    await expect(client.request("models/catalog", {})).resolves.toEqual({ accepted: true });
   });
 
   it("opens a subscription added by onReconnect only once in the new generation", async () => {

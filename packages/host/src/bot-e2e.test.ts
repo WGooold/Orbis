@@ -626,7 +626,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       if (method === "session/list") return { items: [] };
       if (method === "workspace/create") return { workspace: { workspaceId: "project" } };
       if (method === "session/create") return { sessionId: `worker-${++created}` };
-      if (method === "session/modelCatalog") return { default: { provider: "deepseek-official" },
+      if (method === "models/catalog") return { default: { provider: "deepseek-official" },
         groups: [{ id: "deepseek-account", models: [{ id: "fixture" }] }] };
       if (method === "permissionPresets/catalog") return { options: [{ value: "workspace-write" }, { value: "danger-full-access" }] };
       if (method === "commands/execute") return { result: { kind: "success" } };
@@ -659,7 +659,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(commands()).toEqual([]);
     await callbacks.activateSession({ ...input, configuration: { permissions: { "permission-preset": "workspace-write" } },
       launchPermissions: { "permission-preset": "workspace-write" } });
-    expect(request.mock.calls.map(([name]) => name)).not.toContain("session/initializeDefaultModel");
+    expect(request.mock.calls.map(([name]) => name)).not.toContain("models/initializeDefaultModel");
     expect(commands()).toEqual([["commands/execute", { agentId: "worker-2", line: "/permission workspace-write", submittedAttachments: [] }]]);
   });
 

@@ -2,8 +2,8 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import type { DshWebConnection } from "./dsh-web-client.js";
-import { applyDshWebProvider, dshWebLaunchEnvironment, prepareDshWebModelCatalog } from "./dsh-web-provider.js";
+import { DshWebRemoteError, DshWebUnconfirmedError, type DshWebConnection } from "./dsh-web-client.js";
+import { applyDshWebProvider, dshWebLaunchEnvironment, dshWebModelCatalog, prepareDshWebModelCatalog } from "./dsh-web-provider.js";
 
 const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
@@ -42,7 +42,7 @@ it("initializes a keyless Web profile through DSH and rereads its confirmed acco
   const confirmed = { ...accountCatalog, default: { provider: "deepseek-account", model: "account-model", reasoningEffort: "high" } };
   const request = vi.fn().mockResolvedValueOnce(accountCatalog).mockResolvedValueOnce(undefined).mockResolvedValueOnce(confirmed);
   expect(await prepareDshWebModelCatalog({ request } as unknown as DshWebConnection)).toEqual(confirmed);
-  expect(request.mock.calls).toEqual([["session/modelCatalog", {}], ["session/initializeDefaultModel", {}], ["session/modelCatalog", {}]]);
+  expect(request.mock.calls).toEqual([["models/catalog", {}], ["models/initializeDefaultModel", {}], ["models/catalog", {}]]);
 });
 
 it.each([
@@ -54,17 +54,36 @@ it.each([
 ])("retains native defaults without an account-only initialization condition: %j", async catalog => {
   const request = vi.fn().mockResolvedValue(catalog);
   expect(await prepareDshWebModelCatalog({ request } as unknown as DshWebConnection)).toEqual(catalog);
-  expect(request.mock.calls).toEqual([["session/modelCatalog", {}]]);
+  expect(request.mock.calls).toEqual([["models/catalog", {}]]);
 });
 
 it("honors a native no-op when an API key exists but its model catalog is unavailable", async () => {
   const request = vi.fn().mockResolvedValue(accountCatalog);
   expect(await prepareDshWebModelCatalog({ request } as unknown as DshWebConnection)).toEqual(accountCatalog);
-  expect(request.mock.calls.map(call => call[0])).toEqual(["session/modelCatalog", "session/initializeDefaultModel", "session/modelCatalog"]);
+  expect(request.mock.calls.map(call => call[0])).toEqual(["models/catalog", "models/initializeDefaultModel", "models/catalog"]);
 });
 
 it("propagates failed native initialization without inventing a confirmed model", async () => {
   const request = vi.fn().mockResolvedValueOnce(accountCatalog).mockRejectedValueOnce(new Error("profile write refused"));
   await expect(prepareDshWebModelCatalog({ request } as unknown as DshWebConnection)).rejects.toThrow("profile write refused");
   expect(request).toHaveBeenCalledTimes(2);
+});
+
+it("falls back to legacy session model endpoints only when models namespace is absent (0.2.2-rc.2)", async () => {
+  const confirmed = { ...accountCatalog, default: { provider: "deepseek-account", model: "account-model" } };
+  const request = vi.fn(async (method: string) => {
+    if (method === "models/catalog") throw new DshWebUnconfirmedError("DSH Web models/catalog: HTTP 404");
+    if (method === "session/modelCatalog") return request.mock.calls.filter(([name]) => name === "session/modelCatalog").length === 1 ? accountCatalog : confirmed;
+    if (method === "session/initializeDefaultModel") return undefined;
+    throw new Error(`unexpected ${method}`);
+  });
+  expect(await prepareDshWebModelCatalog({ request } as unknown as DshWebConnection)).toEqual(confirmed);
+  expect(request.mock.calls.map(([name]) => name)).toEqual([
+    "models/catalog", "session/modelCatalog", "session/initializeDefaultModel", "session/modelCatalog",
+  ]);
+  const unavailable = vi.fn().mockRejectedValueOnce(new DshWebRemoteError("gateway/method-unavailable", "missing")).mockResolvedValueOnce(confirmed);
+  expect(await dshWebModelCatalog({ request: unavailable } as unknown as DshWebConnection)).toEqual(confirmed);
+  const denied = vi.fn().mockRejectedValueOnce(new DshWebRemoteError("models/provider-credentials-unavailable", "credentials unavailable"));
+  await expect(dshWebModelCatalog({ request: denied } as unknown as DshWebConnection)).rejects.toThrow("credentials unavailable");
+  expect(denied).toHaveBeenCalledTimes(1);
 });

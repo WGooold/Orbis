@@ -237,7 +237,7 @@ export class DshWebDiscovery {
     if (!this.#workspaceReady || !this.#catalogReady || this.#archives === undefined || this.#closed) return;
     const live = new Set<string>();
     for (const item of this.#rows.values()) {
-      if (item.agentAvailable !== true || item.origin === "subagent" || this.#archives.has(item.sessionId) || typeof item.cwd !== "string") continue;
+      if (item.agentAvailable !== true || item.origin === "subagent" || item.origin === "side" || this.#archives.has(item.sessionId) || typeof item.cwd !== "string") continue;
       live.add(item.sessionId);
       const title = this.titles.read(item.sessionId, item);
       this.#callbacks.live({ sessionId: item.sessionId, cwd: item.cwd, running: item.running === true,

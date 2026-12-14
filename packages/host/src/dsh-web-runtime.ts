@@ -22,7 +22,7 @@ import { dshPermissionOptions, dshPermissions } from "./dsh-permissions.js";
 import { dshUserQuestionInteraction, dshUserQuestionAnswer } from "./dsh-user-questions.js";
 import { dshPermissionManagement } from "./permission-management.js";
 import { ActivationError } from "./spawner.js";
-import { applyDshWebProvider, prepareDshWebModelCatalog } from "./dsh-web-provider.js";
+import { applyDshWebProvider, dshWebModelCatalog, prepareDshWebModelCatalog } from "./dsh-web-provider.js";
 import { DshWebDiscovery, type DshLiveSession } from "./dsh-web-discovery.js";
 import { hasActiveAgentTasks } from "./agent-tasks.js";
 
@@ -69,8 +69,16 @@ const webEntrySeqOrUndefined = (entryId: string | null | undefined): number | un
   return Number.isSafeInteger(seq) ? seq : undefined;
 };
 
+function dshInteractionRejection(kind: InteractionRequest["kind"], reason: "cancelled" | "timeout" | "disconnected" | "owner_closed") {
+  if (kind === "questionnaire") {
+    if (reason === "timeout") return { name: "UserQuestionError", message: "ask_user_question timed out before the user answered", code: "ASK_TIMED_OUT" };
+    if (reason === "cancelled") return { name: "UserQuestionError", message: "the user cancelled ask_user_question", code: "ASK_CANCELLED" };
+  }
+  return { name: "AbortError", message: reason };
+}
+
 type Approval = { id: string; session: WebSession; interaction: InteractionRequest; timer?: NodeJS.Timeout; releaseWait?: () => void; responding?: boolean };
-/** 会话实际选中的模型与思考档位；`session/modelCatalog.default` 只是部署默认值，不是会话事实。 */
+/** 会话实际选中的模型与思考档位；`models/catalog.default`（兼容旧版 `session/modelCatalog`）只是部署默认值，不是会话事实。 */
 type ModelSelection = { provider: string; model: string; reasoningEffort?: string };
 type WebSession = {
   source: RecoverableSessionSource;
@@ -336,7 +344,7 @@ export class DshWebRuntime implements AgentBackend {
   currentProvider(): Promise<string | undefined> { return Promise.resolve(this.#flavor.managesProvider ? "deepseek-web" : undefined); }
   /** Web initializes a fresh profile's account default (DSH-ACCOUNT-01); Desktop's profile belongs to Desktop. */
   async #prepareModelCatalog(allowProfileRepair = true): Promise<Obj> {
-    return allowProfileRepair && this.#flavor.managesProvider ? await prepareDshWebModelCatalog(this.#client) : object(await this.#client.request("session/modelCatalog", {}));
+    return allowProfileRepair && this.#flavor.managesProvider ? await prepareDshWebModelCatalog(this.#client) : await dshWebModelCatalog(this.#client);
   }
   async hasActiveWork(): Promise<boolean> {
     if (this.#activating.size > 0 || this.#approvals.size > 0
@@ -385,7 +393,7 @@ export class DshWebRuntime implements AgentBackend {
       const cwd = typeof item.cwd === "string" ? item.cwd : undefined;
       // Subagent identities require their durable parent address and cannot be
       // resumed through ordinary session/create. Blank sessions are browser drafts.
-      if (!id || !cwd || archiveIds.has(id) !== archived || item.origin === "subagent" || (!includeBlank && item.blank === true)) return [];
+      if (!id || !cwd || archiveIds.has(id) !== archived || item.origin === "subagent" || item.origin === "side" || (!includeBlank && item.blank === true)) return [];
       const local = this.#sessions.get(this.#publicId(id));
       const title = this.#discovery.titles.read(id, item);
       const normalizedTitle = typeof title === "string" ? title.trim().slice(0, 256) : undefined;
@@ -482,7 +490,7 @@ export class DshWebRuntime implements AgentBackend {
   async #configureLaunch(id: string, values: SessionConfigurationValues, requireCurrent?: () => void): Promise<Obj | undefined> {
     let selected: Obj | undefined;
     if (values.model !== undefined) {
-      const chosen = this.#findModel(object(await this.#client.request("session/modelCatalog", {})), values.model);
+      const chosen = this.#findModel(await dshWebModelCatalog(this.#client), values.model);
       if (!chosen) throw new Error("DeepSeek 模型选项已失效");
       requireCurrent?.();
       const result = object(await this.#client.request("session/selectModel", { request: { sessionId: id, ...chosen,
@@ -751,7 +759,7 @@ export class DshWebRuntime implements AgentBackend {
       return;
     }
     if (name === "model") {
-      const catalog = session.modelCatalog ?? object(await this.#client.request("session/modelCatalog", {}));
+      const catalog = session.modelCatalog ?? await dshWebModelCatalog(this.#client);
       const model = this.#findModel(catalog, args.trim());
       if (!model) throw new Error("找不到模型");
       const result = await this.#changeSelection(session, { provider: model.provider, model: model.model, ...(model.reasoningEffort ? { reasoningEffort: model.reasoningEffort } : {}) });
@@ -856,7 +864,7 @@ export class DshWebRuntime implements AgentBackend {
     pending.responding = true;
     try {
       await this.#client.respondEvent(pending.id, response.kind === "cancel"
-        ? { kind: "rejected", error: { name: "AbortError", message: "cancelled" } }
+        ? { kind: "rejected", error: dshInteractionRejection(pending.interaction.kind, "cancelled") }
         : { kind: "result", value });
     } catch (error) { pending.responding = false; throw error; }
     if (this.#approvals.get(command.requestId) !== pending) return;
@@ -935,8 +943,7 @@ export class DshWebRuntime implements AgentBackend {
   #cancelApproval(id: string, reason: "cancelled" | "timeout" | "disconnected" | "owner_closed"): void {
     const pending = this.#approvals.get(id); if (!pending) return;
     clearTimeout(pending.timer); this.#approvals.delete(id); pending.releaseWait?.();
-    const timedOut = reason === "timeout" && pending.interaction.kind === "questionnaire";
-    void this.#client.respondEvent(pending.id, { kind: "rejected", error: { name: "AbortError", message: reason, ...(timedOut ? { code: "ASK_TIMED_OUT" } : {}) } }).catch(() => {});
+    void this.#client.respondEvent(pending.id, { kind: "rejected", error: dshInteractionRejection(pending.interaction.kind, reason) }).catch(() => {});
     this.#emit(pending.session, { type: "interaction.cancelled", requestId: id, reason });
   }
   #cancelSessionApprovals(session: WebSession, reason: "cancelled" | "owner_closed"): void { for (const [id, item] of this.#approvals) if (item.session === session) this.#cancelApproval(id, reason); }
@@ -1619,7 +1626,7 @@ export class DshWebRuntime implements AgentBackend {
   async #loadModelCatalog(session: WebSession): Promise<void> {
     const generation = ++session.modelGeneration;
     try {
-      const catalog = object(await this.#client.request("session/modelCatalog", {}));
+      const catalog = await dshWebModelCatalog(this.#client);
       if (generation !== session.modelGeneration || this.#sessions.get(this.#publicId(session.id)) !== session) return;
       // 目录只提供模型名与可选档位；会话实际选择来自 `modelSelection` 投影，不能在这里覆盖。
       session.modelCatalog = catalog;

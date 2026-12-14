@@ -65,8 +65,8 @@ describe("QA-ACT-02 isolated desktop bridge", () => {
       expect(result.agentVersionRequirements).toMatchObject({
         claude: { kind: "minimum", version: "2.1.287" },
         codexDesktop: { kind: "unknown" },
-        dsh: { kind: "baseline", version: "0.2.2-rc.2" },
-        dshDesktop: { kind: "baseline", version: "0.2.2-rc.2" },
+        dsh: { kind: "baseline", version: "0.3.0-rc.2" },
+        dshDesktop: { kind: "baseline", version: "0.3.0-rc.2" },
         kimiCode: { kind: "minimum", version: "2.6.3" },
         kimiCodeDesktop: { kind: "embeddedServiceMinimum", version: process.platform === "win32" ? "2.8.1" : "2.6.2" },
         opencode: { kind: "minimum", version: "2.3.2" },

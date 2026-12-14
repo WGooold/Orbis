@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseDocument } from "yaml";
 import { record } from "./dsh-client.js";
-import type { DshWebConnection } from "./dsh-web-client.js";
+import { DshWebRemoteError, DshWebUnconfirmedError, type DshWebConnection } from "./dsh-web-client.js";
 
 /** Private launch metadata, removed before spawning the shared Web process. */
 export const DSH_PROVIDER_ENV = "ORBIS_DSH_PROVIDER_ENV";
@@ -22,16 +22,42 @@ export function dshWebLaunchEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessE
   return launch;
 }
 
+const isMissingModelsRemote = (error: unknown, method: string): boolean =>
+  error instanceof DshWebRemoteError && (error.code === "gateway/service-unavailable" || error.code === "gateway/method-unavailable")
+  || error instanceof DshWebUnconfirmedError && error.message === `DSH Web ${method}: HTTP 404`;
+
+async function requestModelsRemote(
+  client: DshWebConnection,
+  method: string,
+  fallback: string,
+): Promise<{ value: unknown; legacy: boolean }> {
+  try {
+    return { value: await client.request(method, {}), legacy: false };
+  } catch (error) {
+    if (!isMissingModelsRemote(error, method)) throw error;
+    return { value: await client.request(fallback, {}), legacy: true };
+  }
+}
+
+export async function dshWebModelCatalog(client: DshWebConnection): Promise<Record<string, unknown>> {
+  return record((await requestModelsRemote(client, "models/catalog", "session/modelCatalog")).value);
+}
+
 /** DSH-ACCOUNT-01: a fresh Web profile can inherit an API-key default after account login in another profile. */
 export async function prepareDshWebModelCatalog(client: DshWebConnection): Promise<Record<string, unknown>> {
-  const catalog = record(await client.request("session/modelCatalog", {}));
+  const initial = await requestModelsRemote(client, "models/catalog", "session/modelCatalog");
+  const catalog = record(initial.value);
   const groups = (Array.isArray(catalog.groups) ? catalog.groups : []).map(record);
   const available = (provider: string) => groups.some(group => group.id === provider && Array.isArray(group.models) && group.models.length > 0);
   if (record(catalog.default).provider !== "deepseek-official" || available("deepseek-official") || !available("deepseek-account")) return catalog;
   // Use DSH's own credential check and profile persistence. An unavailable model
   // listing alone cannot prove that a configured API key should be replaced.
-  await client.request("session/initializeDefaultModel", {});
-  return record(await client.request("session/modelCatalog", {}));
+  if (initial.legacy) {
+    await client.request("session/initializeDefaultModel", {});
+    return record(await client.request("session/modelCatalog", {}));
+  }
+  await requestModelsRemote(client, "models/initializeDefaultModel", "session/initializeDefaultModel");
+  return await dshWebModelCatalog(client);
 }
 
 function includes(actual: unknown, expected: unknown): boolean {
