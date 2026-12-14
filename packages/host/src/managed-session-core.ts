@@ -64,14 +64,18 @@ type PendingInteraction = {
 };
 
 type ActiveTurnState = {
-  id: string;
+  subTurnId: string;
   userId: string;
   startedAt: number;
+  subTurnStartedAt: number;
   request: ManagedSessionPromptRequest;
   userMessage?: ChatMessage;
   assistant?: ChatMessage;
   assistantText: string;
-  persistedMessages: { messageId: string; entryId: string }[];
+  subTurnPersisted: { messageId: string; entryId: string }[];
+  hasCommittedSubTurn: boolean;
+  delivered: boolean;
+  syntheticErrorReply: boolean;
   tools: Map<string, ToolSummary>;
   commands: Set<string>;
   stops: Set<string>;
@@ -80,12 +84,18 @@ type ActiveTurnState = {
   settle: (outcome: ManagedSessionTurnOutcome) => void;
 };
 
+export interface ManagedTranscriptMirror {
+  read(): Promise<BotCoreTranscriptMessage[]>;
+  appendMany?(messages: readonly BotCoreTranscriptMessage[]): Promise<void>;
+  clear?(): Promise<void>;
+}
+
 export interface ManagedSessionCoreOptions {
   readonly botId: string;
   readonly publicRuntimeId: string;
   readonly agentKind: AgentKind;
   readonly profile: () => SessionProfile;
-  readonly transcript: BotEngineTranscriptStore;
+  readonly transcript: ManagedTranscriptMirror;
   readonly buildMetadata: (base: {
     readonly status: RuntimeMetadata["status"];
     readonly sessionLeafId: string | null;
@@ -288,17 +298,28 @@ export class ManagedSessionCore {
       (event) => this.#emit(event),
       { coalesceMs: 40 },
     );
-    void this.#hydrateStandby().then(() => {
+    void this.hydrate().then(() => {
       if (!this.#closed) {
-        this.#reconcileSource();
         this.publishMetadata();
       }
     });
   }
 
+  async hydrate(): Promise<void> {
+    await this.#hydrateStandby();
+    if (!this.#closed) {
+      this.#reconcileSource();
+    }
+  }
+
   detachHost(): void {
     this.#host = null;
     this.#source = null;
+    this.#hydrated = false;
+    this.#hydrating = null;
+    this.#entries = [];
+    this.#receipts.clear();
+    this.#deliveries.clear();
   }
 
   isRunning(): boolean {
@@ -488,9 +509,8 @@ export class ManagedSessionCore {
           this.emitCommandResult(commandId, "failure", "session_mismatch");
           return "handled";
         }
-        void this.#hydrateStandby().then(() => {
+        const emitSync = () => {
           if (this.#closed) return;
-          this.#reconcileSource();
           this.#source?.flushPending();
           const published = this.#source?.published();
           this.#emit(
@@ -504,7 +524,12 @@ export class ManagedSessionCore {
           );
           this.announce();
           this.emitCommandResult(commandId, "success");
-        });
+        };
+        if (this.#hydrated) {
+          emitSync();
+        } else {
+          void this.hydrate().then(() => emitSync());
+        }
         return "handled";
       }
 
@@ -667,7 +692,9 @@ export class ManagedSessionCore {
     settle: (outcome: ManagedSessionTurnOutcome) => void,
     queued?: QueuedTurn,
   ): Promise<void> {
-    await this.#hydrateStandby();
+    if (!this.#hydrated) {
+      await this.hydrate();
+    }
     if (this.#closed) {
       settle({ ok: false, outcome: "aborted", text: "" });
       return;
@@ -685,13 +712,17 @@ export class ManagedSessionCore {
         };
 
     const turn: ActiveTurnState = {
-      id: randomUUID(),
+      subTurnId: randomUUID(),
       userId,
       startedAt,
+      subTurnStartedAt: startedAt,
       request,
       ...(userMessage ? { userMessage } : {}),
       assistantText: "",
-      persistedMessages: [],
+      subTurnPersisted: [],
+      hasCommittedSubTurn: false,
+      delivered: false,
+      syntheticErrorReply: false,
       tools: new Map(),
       commands: new Set(request.commandId ? [request.commandId] : []),
       stops: new Set(),
@@ -700,20 +731,15 @@ export class ManagedSessionCore {
       settle,
     };
     this.#activeTurn = turn;
-    request.onTurnStart?.();
 
     if (request.commandId) this.emitCommandResult(request.commandId, "pending");
     if (userMessage) this.#upsertLive(userMessage);
-    const startedEv: RuntimeEvent = { type: "turn.started", turnId: turn.id, startedAt };
+    const startedEv: RuntimeEvent = { type: "turn.started", turnId: turn.subTurnId, startedAt };
     this.#source?.observe(startedEv);
     this.#source?.flushPending();
     this.#emit(startedEv);
     this.publishMetadata();
     this.#host?.onStateChanged?.();
-
-    if (queued && !request.silentUserBubble) {
-      this.#recordDelivery(queued, "delivered");
-    }
 
     const driver: ManagedSessionTurnDriver = {
       appendText: (delta) => {
@@ -746,7 +772,36 @@ export class ManagedSessionCore {
 
     let outcome: ManagedSessionTurnOutcome;
     try {
-      outcome = await this.#options.executeTurn(request, driver);
+      const prepared = request.prepare ? await request.prepare() : undefined;
+      if (turn.stopping || this.#closed || this.#activeTurn !== turn) {
+        outcome = { ok: false, outcome: "aborted", text: turn.assistantText };
+      } else if (prepared?.ok === false) {
+        outcome = {
+          ok: false,
+          outcome: "error",
+          text: turn.assistantText,
+          errorMessage: prepared.errorMessage ?? "Bot 当前已停用",
+        };
+      } else {
+        if (queued && !request.silentUserBubble) {
+          turn.delivered = true;
+          this.#recordDelivery(queued, "delivered");
+        }
+        const effectiveRequest: ManagedSessionPromptRequest = prepared
+          ? {
+              ...request,
+              promptText: prepared.promptText,
+              ...(prepared.images && prepared.images.length > 0 ? { images: prepared.images } : {}),
+            }
+          : request;
+        const runEngine = () => this.#options.executeTurn(effectiveRequest, driver);
+        if (prepared?.runInScope) {
+          outcome = await prepared.runInScope(runEngine, () => request.onTurnStart?.());
+        } else {
+          request.onTurnStart?.();
+          outcome = await runEngine();
+        }
+      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const isAbort =
@@ -763,10 +818,22 @@ export class ManagedSessionCore {
       return;
     }
 
-    if (outcome.outcome === "completed" && !turn.assistant && turn.persistedMessages.length === 0 && outcome.text.trim()) {
+    if (
+      outcome.outcome === "completed" &&
+      !turn.assistant &&
+      turn.subTurnPersisted.length === 0 &&
+      !turn.hasCommittedSubTurn &&
+      outcome.text.trim()
+    ) {
       turn.assistantText = outcome.text;
       this.#appendAssistantChunk(turn, "text", outcome.text);
-    } else if (outcome.outcome === "error" && !turn.assistant && turn.persistedMessages.length === 0 && !turn.stopping) {
+    } else if (
+      outcome.outcome === "error" &&
+      !turn.assistant &&
+      turn.subTurnPersisted.length === 0 &&
+      !turn.stopping
+    ) {
+      turn.syntheticErrorReply = true;
       const fallback = `模型调用未能完成：${outcome.errorMessage || "未知错误"}`;
       this.#appendAssistantChunk(turn, "text", fallback);
     }
@@ -855,7 +922,7 @@ export class ManagedSessionCore {
 
   #beginTool(turn: ActiveTurnState, toolCallId: string, toolName: string, args?: Record<string, unknown>): void {
     const wireId = `bot-tool:${createHash("sha256")
-      .update(JSON.stringify([this.#options.publicRuntimeId, turn.id, toolCallId]))
+      .update(JSON.stringify([this.#options.publicRuntimeId, turn.subTurnId, toolCallId]))
       .digest("hex")
       .slice(0, 32)}`;
     const inputSummary = formatToolInputSummary(toolName, args);
@@ -878,7 +945,7 @@ export class ManagedSessionCore {
       },
       toolName,
       phase: "running",
-      turnId: turn.id,
+      turnId: turn.subTurnId,
       order: turn.tools.size,
       contents,
       ...(inputSummary ? { inputSummary } : {}),
@@ -902,7 +969,7 @@ export class ManagedSessionCore {
     const wireId =
       prev?.tool.toolCallId ??
       `bot-tool:${createHash("sha256")
-        .update(JSON.stringify([this.#options.publicRuntimeId, turn.id, toolCallId]))
+        .update(JSON.stringify([this.#options.publicRuntimeId, turn.subTurnId, toolCallId]))
         .digest("hex")
         .slice(0, 32)}`;
     const contents: NonNullable<ToolSummary["contents"]> = [...(prev?.contents ?? [])];
@@ -929,7 +996,7 @@ export class ManagedSessionCore {
       },
       toolName: toolName || prev?.toolName || "bot_tool",
       phase: "finished",
-      turnId: turn.id,
+      turnId: turn.subTurnId,
       order: prev?.order ?? turn.tools.size,
       contents,
       isError,
@@ -945,28 +1012,37 @@ export class ManagedSessionCore {
   }
 
   #commitMessage(turn: ActiveTurnState, message: ChatMessage): void {
-    if (turn.userMessage && turn.persistedMessages.length === 0) {
+    if (turn.userMessage && turn.subTurnPersisted.length === 0 && message !== turn.userMessage) {
       const userEntryId = appendEntry(this.#entries, turn.userMessage);
-      turn.persistedMessages.push({ messageId: turn.userMessage.messageId, entryId: userEntryId });
+      turn.subTurnPersisted.push({ messageId: turn.userMessage.messageId, entryId: userEntryId });
       this.#emit({ type: "message.finished", message: turn.userMessage });
       this.#source?.discardLiveMessage(turn.userMessage.messageId);
       delete turn.userMessage;
     }
     const entryId = appendEntry(this.#entries, message);
-    turn.persistedMessages.push({ messageId: message.messageId, entryId });
+    turn.subTurnPersisted.push({ messageId: message.messageId, entryId });
+    if (message === turn.userMessage) {
+      delete turn.userMessage;
+    }
     if (message.role !== "tool") {
       this.#emit({ type: "message.finished", message });
     }
-    this.#source?.reconcile(this.#entries, this.#entries.at(-1)?.entryId ?? null, turn.persistedMessages);
+    this.#source?.reconcile(this.#entries, this.#entries.at(-1)?.entryId ?? null, turn.subTurnPersisted);
   }
 
   #commitSegment(turn: ActiveTurnState, endedAt = Date.now()): void {
-    if (turn.assistant && turn.assistant.content.length > 0) {
-      this.#commitMessage(turn, turn.assistant);
-      this.#source?.discardLiveMessage(turn.assistant.messageId);
-      delete turn.assistant;
+    // Close the current model/tool sub-turn with outcome="unknown" and open a fresh sub-turn
+    // without completing the prompt or draining its queue (matching Pi adapter semantics).
+    if (turn.userMessage) {
+      this.#commitMessage(turn, turn.userMessage);
     }
-    for (const [id, summary] of [...turn.tools.entries()]) {
+    if (turn.assistant && turn.assistant.content.length > 0) {
+      const assistant = turn.assistant;
+      delete turn.assistant;
+      this.#commitMessage(turn, assistant);
+      this.#source?.discardLiveMessage(assistant.messageId);
+    }
+    for (const summary of turn.tools.values()) {
       if (summary.phase === "finished") {
         this.#commitMessage(turn, {
           messageId: summary.tool.toolCallId,
@@ -975,10 +1051,47 @@ export class ManagedSessionCore {
           content: [],
           toolSummary: summary,
         });
-        this.#source?.discardLiveMessage(summary.tool.toolCallId);
-        turn.tools.delete(id);
       }
     }
+
+    const persisted = [...turn.subTurnPersisted];
+    const finishedEvent: RuntimeEvent = {
+      type: "turn.finished",
+      turnId: turn.subTurnId,
+      startedAt: turn.subTurnStartedAt,
+      durationMs: Math.max(0, endedAt - turn.subTurnStartedAt),
+      outcome: "unknown",
+      persistedMessages: persisted,
+    };
+
+    this.#source?.transaction(() => {
+      this.#source!.observe(finishedEvent);
+      for (const summary of turn.tools.values()) {
+        this.#source!.discardLiveMessage(summary.tool.toolCallId);
+      }
+      this.#source!.reconcile(this.#entries, this.#entries.at(-1)?.entryId ?? null, persisted);
+    });
+    this.#source?.flushPending();
+    this.#emit(finishedEvent);
+
+    if (persisted.length > 0) {
+      turn.hasCommittedSubTurn = true;
+    }
+
+    turn.subTurnId = randomUUID();
+    turn.subTurnStartedAt = endedAt;
+    turn.subTurnPersisted = [];
+    turn.tools.clear();
+    delete turn.assistant;
+
+    const nextStarted: RuntimeEvent = {
+      type: "turn.started",
+      turnId: turn.subTurnId,
+      startedAt: turn.subTurnStartedAt,
+    };
+    this.#source?.observe(nextStarted);
+    this.#source?.flushPending();
+    this.#emit(nextStarted);
   }
 
   #finishActiveTurn(
@@ -993,18 +1106,35 @@ export class ManagedSessionCore {
       this.emitCommandResult(cmdId, receiptStatus, receiptStatus === "failure" ? outcome.errorMessage : undefined);
     }
 
+    const hasRealAssistantContent =
+      (Boolean(turn.assistant && turn.assistant.content.length > 0) && !turn.syntheticErrorReply) ||
+      turn.subTurnPersisted.length > 0;
+    if (turn.queued && !turn.hasCommittedSubTurn && !turn.request.silentUserBubble && receiptStatus !== "success") {
+      if (receiptStatus === "cancelled" && !hasRealAssistantContent) {
+        this.#recordDelivery(turn.queued, "cancelled");
+      } else if (!turn.delivered) {
+        this.#recordDelivery(turn.queued, "rejected");
+      }
+    }
+
     const endedAt = Date.now();
     const keepMessages =
       receiptStatus === "success" ||
       Boolean(turn.assistant && turn.assistant.content.length > 0) ||
-      turn.persistedMessages.length > 0;
+      turn.subTurnPersisted.length > 0;
+
+    const liveUserToDiscard = turn.userMessage?.messageId;
+    const liveAssistantToDiscard = turn.assistant?.messageId;
+    const liveToolsToDiscard = [...turn.tools.values()].map((s) => s.tool.toolCallId);
 
     if (keepMessages) {
-      if (turn.userMessage && turn.persistedMessages.length === 0) {
+      if (turn.userMessage && turn.subTurnPersisted.length === 0) {
         this.#commitMessage(turn, turn.userMessage);
       }
       if (turn.assistant && turn.assistant.content.length > 0) {
-        this.#commitMessage(turn, turn.assistant);
+        const assistant = turn.assistant;
+        delete turn.assistant;
+        this.#commitMessage(turn, assistant);
       }
       for (const summary of turn.tools.values()) {
         if (summary.phase === "finished") {
@@ -1021,19 +1151,19 @@ export class ManagedSessionCore {
 
     const finishedEvent: RuntimeEvent = {
       type: "turn.finished",
-      turnId: turn.id,
-      startedAt: turn.startedAt,
-      durationMs: Math.max(0, endedAt - turn.startedAt),
+      turnId: turn.subTurnId,
+      startedAt: turn.subTurnStartedAt,
+      durationMs: Math.max(0, endedAt - turn.subTurnStartedAt),
       outcome: receiptStatus === "success" ? "completed" : receiptStatus === "cancelled" ? "cancelled" : "failed",
-      persistedMessages: turn.persistedMessages,
+      persistedMessages: turn.subTurnPersisted,
     };
 
     this.#source?.transaction(() => {
       this.#source!.observe(finishedEvent);
-      if (turn.userMessage) this.#source!.discardLiveMessage(turn.userMessage.messageId);
-      if (turn.assistant) this.#source!.discardLiveMessage(turn.assistant.messageId);
-      for (const summary of turn.tools.values()) this.#source!.discardLiveMessage(summary.tool.toolCallId);
-      this.#source!.reconcile(this.#entries, this.#entries.at(-1)?.entryId ?? null, turn.persistedMessages);
+      if (liveUserToDiscard) this.#source!.discardLiveMessage(liveUserToDiscard);
+      if (liveAssistantToDiscard) this.#source!.discardLiveMessage(liveAssistantToDiscard);
+      for (const toolId of liveToolsToDiscard) this.#source!.discardLiveMessage(toolId);
+      this.#source!.reconcile(this.#entries, this.#entries.at(-1)?.entryId ?? null, turn.subTurnPersisted);
     });
     this.#source?.flushPending();
     this.#emit(finishedEvent);
@@ -1048,7 +1178,7 @@ export class ManagedSessionCore {
 
     // Persist concise mirror for 0-Token standby recovery after Host restart.
     const finalText = (outcome.text || turn.assistantText).trim();
-    if (!this.#closed && finalText) {
+    if (!this.#closed && finalText && this.#options.transcript.appendMany) {
       const records: BotCoreTranscriptMessage[] = [];
       if (!turn.request.silentUserBubble && turn.request.displayText.trim()) {
         records.push({ role: "user", text: turn.request.displayText, timestamp: turn.startedAt });
@@ -1066,6 +1196,23 @@ export class ManagedSessionCore {
         void this.#runTurn(next.id, next.request, next.settle, next);
       }
     });
+  }
+
+  async stop(): Promise<void> {
+    for (const item of this.#queue.splice(0)) {
+      const receipt = this.#receipts.get(item.id);
+      if (receipt) receipt.status = "failure";
+      if (!item.request.silentUserBubble) {
+        this.#recordDelivery(item, "rejected", "Bot 会话已重置或离线");
+      }
+      item.settle({ ok: false, outcome: "aborted", text: "" });
+    }
+    if (this.#activeTurn) {
+      const active = this.#activeTurn;
+      active.stopping = true;
+      await this.#options.abortTurn().catch(() => undefined);
+    }
+    this.#source?.flushPending();
   }
 
   async reset(): Promise<void> {
@@ -1088,7 +1235,7 @@ export class ManagedSessionCore {
     this.#activity = { type: "execution.activity", retry: "unavailable", compaction: "unavailable" };
     this.#tasks = { availability: "unavailable", items: [], truncated: false };
     this.#toolCapture?.invalidate(this.#options.publicRuntimeId);
-    await this.#options.transcript.clear().catch(() => undefined);
+    await this.#options.transcript.clear?.().catch(() => undefined);
     this.#reconcileSource();
     this.#source?.flushPending();
     if (!this.#closed) {

@@ -43,11 +43,12 @@ import {
 } from "@orbis/protocol";
 import { isAgyApprovalMode } from "./agy-permissions.js";
 import type { AgyRuntime } from "./agy-runtime.js";
-import { BOT_ENGINE_LABELS, OrbisCoreEngineAdapter, type BotEngineAdapter } from "./bot-engine.js";
+import { BOT_ENGINE_LABELS, type BotEngineAdapter } from "./bot-engine.js";
 import { BotManagedAgySession } from "./bot-managed-agy.js";
 import { BotManagedClaudeSession } from "./bot-managed-claude.js";
 import { BotManagedCodexSession } from "./bot-managed-codex.js";
-import { PiBotEngineAdapter } from "./bot-engine-pi.js";
+import { BotManagedOrbisSession } from "./bot-managed-orbis.js";
+import { BotManagedPiSession } from "./bot-managed-pi.js";
 import type { ManagedSessionTurnOutcome } from "./session-profile.js";
 import { handleBotMcpJsonRpc } from "./bot-mcp-server.js";
 import { sharedViewBackend } from "./shared-session-view.js";
@@ -492,7 +493,7 @@ export class BotManager {
   readonly #mcpToken = randomBytes(32).toString("base64url");
   readonly #foremanTools: AgentTool[];
   readonly #coreEngine: BotCoreEngine;
-  readonly #orbisAdapter: OrbisCoreEngineAdapter;
+  readonly #orbisAdapter: BotManagedOrbisSession;
   #activeAdapter: BotEngineAdapter;
   #activeEngineKind: BotEngineKind = "orbis";
   #activeAdapterBuiltWithoutHost = false;
@@ -610,10 +611,19 @@ export class BotManager {
       tools: [...codingTools, ...this.#foremanTools],
     });
 
-    this.#orbisAdapter = new OrbisCoreEngineAdapter({
+    this.#orbisAdapter = new BotManagedOrbisSession({
+      botId: this.#botId,
+      botHome: this.#homeDir,
       engine: this.#coreEngine,
       modelResolver: this.#modelResolver,
       getPreferredModelId: () => this.#ledgerCache?.modelId ?? null,
+      onConfigureModel: async (modelId) => {
+        await this.configure({ modelId });
+      },
+      onConfigureThinking: async (thinkingLevel) => {
+        const res = await this.configure({ thinkingLevel });
+        return res.status !== "error";
+      },
     });
     this.#activeAdapter = this.#orbisAdapter;
 
@@ -726,7 +736,7 @@ export class BotManager {
 
     switch (kind) {
       case "pi":
-        return new PiBotEngineAdapter({
+        return new BotManagedPiSession({
           botId: this.#botId,
           botHome: this.#homeDir,
           stateDir: this.#stateDir,
@@ -735,6 +745,15 @@ export class BotManager {
           initialSessionId,
           initialModel,
           initialThinking,
+          onSessionBound: (nativeSessionId) => {
+            void this.recordExternalEngineSession(nativeSessionId).catch(() => undefined);
+          },
+          onPreferencesChanged: (prefs) => {
+            void this.updateEnginePreferences({
+              ...(prefs.model !== undefined ? { model: prefs.model } : {}),
+              ...(prefs.thinking !== undefined ? { thinking: prefs.thinking } : {}),
+            }).catch(() => undefined);
+          },
         });
       case "agy": {
         const initialApprovalMode =
@@ -1497,6 +1516,99 @@ export class BotManager {
         await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
       }
     });
+  }
+
+  /**
+   * ADR-0115: Prepares a Bot managed turn (ledger, suggestion, memory delta, owner provenance)
+   * right when the turn starts running (after synchronous receipt/queue admission).
+   */
+  async prepareManagedPrompt(input: {
+    readonly isBackground: boolean;
+    readonly displayText: string;
+    readonly rawPrompt: string;
+  }): Promise<{
+    readonly ok: boolean;
+    readonly effectivePrompt: string;
+    readonly errorMessage?: string;
+    readonly runInScope: <T>(fn: () => Promise<T>, onTurnStart: () => void) => Promise<T>;
+  }> {
+    if (this.#disposed) {
+      return {
+        ok: false,
+        effectivePrompt: input.rawPrompt,
+        errorMessage: "bot_disposed",
+        runInScope: async (fn) => fn(),
+      };
+    }
+    const at = Date.now();
+    const conversation = input.isBackground ? this.#conversation : ++this.#conversation;
+    const ledger = await this.#loadLedger();
+    if (!ledger.enabled) {
+      return {
+        ok: false,
+        effectivePrompt: input.rawPrompt,
+        errorMessage: "Bot 当前已停用",
+        runInScope: async (fn) => fn(),
+      };
+    }
+    const proposal = input.isBackground
+      ? await this.#takeSuggestion(ledger)
+      : await this.#takeSuggestion(ledger, at);
+    if (this.#disposed) {
+      return {
+        ok: false,
+        effectivePrompt: input.rawPrompt,
+        errorMessage: "bot_disposed",
+        runInScope: async (fn) => fn(),
+      };
+    }
+    const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
+    const effectivePrompt = delta ? `${delta}\n\n${input.rawPrompt}` : input.rawPrompt;
+    const ownerTurn: OwnerTurnContext | undefined = input.isBackground
+      ? undefined
+      : {
+          text: input.displayText,
+          conversation,
+          at,
+          turn: randomUUID(),
+          ...(proposal ? { proposal } : {}),
+        };
+    const runInScope = async <T>(fn: () => Promise<T>, onTurnStart: () => void): Promise<T> => {
+      let activated = false;
+      const activate = () => {
+        activated = true;
+        if (ownerTurn) {
+          this.#activeTurnKind = "owner";
+          this.#activeOwnerTurn = ownerTurn;
+        } else {
+          this.#activeTurnKind = "background";
+          this.#activeOwnerTurn = undefined;
+        }
+        onTurnStart();
+      };
+      try {
+        return ownerTurn
+          ? await this.#ownerTurn.run(ownerTurn, () => {
+              activate();
+              return fn();
+            })
+          : await this.#ownerTurn.exit(() => {
+              activate();
+              return fn();
+            });
+      } finally {
+        if (activated) {
+          if (ownerTurn) {
+            if (this.#activeOwnerTurn === ownerTurn) this.#activeOwnerTurn = undefined;
+            if (this.#activeTurnKind === "owner" && !this.#activeOwnerTurn) this.#activeTurnKind = null;
+          } else if (this.#activeTurnKind === "background") {
+            this.#activeTurnKind = null;
+          }
+        }
+        await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
+      }
+    };
+    return { ok: true, effectivePrompt, runInScope };
   }
 
   /**

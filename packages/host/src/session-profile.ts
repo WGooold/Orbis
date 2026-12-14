@@ -153,6 +153,15 @@ export function shouldForwardSessionEvent(
   return true;
 }
 
+export interface ManagedSessionPreparedPrompt {
+  readonly promptText: string;
+  readonly images?: readonly ImageContent[] | undefined;
+  readonly ok?: boolean | undefined;
+  readonly errorMessage?: string | undefined;
+  /** Optional scope wrapper around the underlying engine execution (preserves AsyncLocalStorage & post-turn hooks). */
+  readonly runInScope?: (<T>(fn: () => Promise<T>, onTurnStart: () => void) => Promise<T>) | undefined;
+}
+
 export interface ManagedSessionPromptRequest {
   readonly commandId?: string | undefined;
   readonly messageId?: string | undefined;
@@ -167,6 +176,8 @@ export interface ManagedSessionPromptRequest {
   readonly silentUserBubble?: boolean | undefined;
   /** Invoked when the turn actually begins executing on the runtime (after any queue wait). */
   readonly onTurnStart?: (() => void) | undefined;
+  /** Optional preparation hook run when the turn starts executing (after synchronous receipt/queue registration). */
+  readonly prepare?: (() => Promise<ManagedSessionPreparedPrompt>) | undefined;
 }
 
 export interface ManagedSessionTurnOutcome {

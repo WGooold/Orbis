@@ -449,8 +449,12 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
     this.#core.announce();
   }
 
+  async hydrate(): Promise<void> {
+    await this.#core.hydrate();
+  }
+
   async stop(): Promise<void> {
-    await this.#abortCurrentTurn();
+    await this.#core.stop();
   }
 
   async abort(): Promise<void> {

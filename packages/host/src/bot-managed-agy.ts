@@ -423,21 +423,35 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
       return { ok: false, text: "", outcome: "error", errorMessage: message };
     }
 
+    const prepared = request.prepare ? await request.prepare() : undefined;
+    if (prepared?.ok === false) {
+      const message = prepared.errorMessage || "Bot 当前已停用";
+      if (request.commandId) this.#emitCommandResult(request.commandId, "failure", message);
+      return { ok: false, text: "", outcome: "error", errorMessage: message };
+    }
+    const basePromptText = prepared?.promptText ?? request.promptText;
+    const effectiveImages = prepared?.images && prepared.images.length > 0 ? prepared.images : request.images;
+
     const systemPrompt = (await this.#options.buildSystemPrompt()).trim();
     const digest = sha256Hex(systemPrompt);
-    let effectivePrompt = request.promptText;
+    let effectivePrompt = basePromptText;
     if (systemPrompt.length > 0) {
       if (this.#preambleInjectedForSessionId !== handle.nativeSessionId) {
-        effectivePrompt = `[Orbis Bot 系统背景]\n${systemPrompt}\n[/Orbis Bot 系统背景]\n\n${request.promptText}`;
+        effectivePrompt = `[Orbis Bot 系统背景]\n${systemPrompt}\n[/Orbis Bot 系统背景]\n\n${basePromptText}`;
       } else if (digest !== this.#lastPromptDigest) {
-        effectivePrompt = `[Orbis Bot 背景已更新]\n${systemPrompt}\n[/Orbis Bot 背景已更新]\n\n${request.promptText}`;
+        effectivePrompt = `[Orbis Bot 背景已更新]\n${systemPrompt}\n[/Orbis Bot 背景已更新]\n\n${basePromptText}`;
       }
     }
 
-    const outcome = await handle.submitPrompt({
-      ...request,
-      promptText: effectivePrompt,
-    });
+    const runTurn = () =>
+      handle.submitPrompt({
+        ...request,
+        promptText: effectivePrompt,
+        ...(effectiveImages && effectiveImages.length > 0 ? { images: effectiveImages } : {}),
+      });
+    const outcome = prepared?.runInScope
+      ? await prepared.runInScope(runTurn, () => request.onTurnStart?.())
+      : await runTurn();
 
     if (this.#handle === handle && outcome.outcome !== "error") {
       this.#preambleInjectedForSessionId = handle.nativeSessionId;

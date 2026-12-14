@@ -475,6 +475,7 @@ export class BotForemanBackend {
       this.#active.set(runtimeId, session);
       if (managed) {
         this.#attachManaged(session, managed);
+        await managed.hydrate?.();
       } else {
         session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
         source.transaction(() => {
@@ -1648,7 +1649,7 @@ export class BotForemanBackend {
     return managed.dispatchCommand(commandId, command);
   }
 
-  async #runManagedPrompt(
+  #runManagedPrompt(
     session: ActiveBotSession,
     params: {
       readonly commandId?: string | undefined;
@@ -1662,53 +1663,63 @@ export class BotForemanBackend {
     },
   ): Promise<void> {
     const managed = session.managed;
-    if (!managed) return;
-    try {
-      const [{ images, nonImagePaths }, basePrompt, config] = await Promise.all([
-        loadImageAttachments(params.attachments),
-        session.manager.expandSkillPrompt(params.rawPrompt),
-        session.manager.readIdentityConfig(),
-      ]);
-      if (this.#stopped || this.#active.get(session.runtimeId) !== session || session.managed !== managed) {
-        if (params.commandId) this.#result(session, params.commandId, "cancelled");
-        return;
-      }
-      if (!config.enabled) {
-        if (params.commandId) this.#result(session, params.commandId, "failure", "Bot 当前已停用");
-        return;
-      }
-      const allPaths = params.attachments ?? [];
-      const promptWithAttachments =
-        allPaths.length > 0
-          ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`
-          : basePrompt;
-      await session.manager.executeManagedPrompt({
-        isBackground: params.isBackground,
-        displayText: params.displayText,
-        rawPrompt: promptWithAttachments,
-        submit: (effectivePrompt, onTurnStart) =>
-          managed.submitPrompt({
-            commandId: params.commandId,
-            messageId: params.messageId,
-            displayText: params.displayText,
-            promptText: effectivePrompt,
-            ...(images.length > 0 ? { images } : {}),
-            ...(params.attachments && params.attachments.length > 0 ? { attachments: params.attachments } : {}),
-            ...(params.delivery ? { delivery: params.delivery } : {}),
-            silentUserBubble: params.silentUserBubble,
-            onTurnStart,
-          }),
+    if (!managed) return Promise.resolve();
+    const pending = managed.submitPrompt({
+      commandId: params.commandId,
+      messageId: params.messageId,
+      displayText: params.displayText,
+      promptText: params.rawPrompt,
+      ...(params.attachments && params.attachments.length > 0 ? { attachments: params.attachments } : {}),
+      ...(params.delivery ? { delivery: params.delivery } : {}),
+      silentUserBubble: params.silentUserBubble,
+      prepare: async () => {
+        const [{ images, nonImagePaths }, basePrompt, config] = await Promise.all([
+          loadImageAttachments(params.attachments),
+          session.manager.expandSkillPrompt(params.rawPrompt),
+          session.manager.readIdentityConfig(),
+        ]);
+        if (this.#stopped || this.#active.get(session.runtimeId) !== session || session.managed !== managed) {
+          return { ok: false, promptText: basePrompt, errorMessage: "bot_offline" };
+        }
+        if (!config.enabled) {
+          return { ok: false, promptText: basePrompt, errorMessage: "Bot 当前已停用" };
+        }
+        if (session.engineKind === "orbis") {
+          await session.manager.coreEngine.setThinkingLevel(config.thinkingLevel);
+        }
+        const allPaths = params.attachments ?? [];
+        const promptWithAttachments =
+          allPaths.length > 0
+            ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`
+            : basePrompt;
+        const prepared = await session.manager.prepareManagedPrompt({
+          isBackground: params.isBackground,
+          displayText: params.displayText,
+          rawPrompt: promptWithAttachments,
+        });
+        if (!prepared.ok) {
+          return {
+            ok: false,
+            promptText: prepared.effectivePrompt,
+            errorMessage: prepared.errorMessage ?? "Bot 当前已停用",
+          };
+        }
+        return {
+          ok: true,
+          promptText: prepared.effectivePrompt,
+          ...(images.length > 0 ? { images } : {}),
+          runInScope: prepared.runInScope,
+        };
+      },
+    });
+    return pending
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (!this.#stopped && this.#active.get(session.runtimeId) === session && !managed.isRunning()) {
+          void session.manager.drainPendingNotices();
+        }
       });
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      if (params.commandId) {
-        this.#result(session, params.commandId, "failure", detail || "Bot 回合未能完成");
-      }
-    } finally {
-      if (!this.#stopped && this.#active.get(session.runtimeId) === session && !managed.isRunning()) {
-        void session.manager.drainPendingNotices();
-      }
-    }
   }
 
   #metadata(session: ActiveBotSession): RuntimeMetadata {

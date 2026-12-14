@@ -29,6 +29,8 @@ export type BotCoreStreamEvent =
   | { type: "thinking_delta"; delta: string }
   | { type: "tool_start"; toolName: string; toolCallId: string; args?: Record<string, unknown> }
   | { type: "tool_end"; toolName: string; toolCallId: string; isError: boolean; resultText?: string }
+  | { type: "context_usage"; tokens: number; contextWindow: number }
+  | { type: "compaction_status"; phase: "running" | "idle" | "failed" }
   | { type: "turn_end"; text: string; outcome: "completed" | "aborted" | "error"; errorMessage?: string };
 
 export interface BotCoreTranscriptMessage {
@@ -564,7 +566,15 @@ export class BotCoreEngine {
     // synthetic truncated-call results. Keep the original until summarization succeeds.
     const end = recovery ? agent.state.messages.lastIndexOf(last) : agent.state.messages.length;
     const log = agent.state.messages.slice(0, end).filter(m => m.role !== "system");
-    const next = await compactBotContext(agent, log, this.compaction, signal, { overflow, recovery });
+    this.emit({ type: "compaction_status", phase: "running" });
+    let next: BotCompaction | undefined;
+    try {
+      next = await compactBotContext(agent, log, this.compaction, signal, { overflow, recovery });
+    } catch (error) {
+      this.emit({ type: "compaction_status", phase: "failed" });
+      throw error;
+    }
+    this.emit({ type: "compaction_status", phase: "idle" });
     if (!next || signal.aborted) return false;
     this.compaction = next;
     if (recovery) agent.state.messages.splice(end);
@@ -598,6 +608,20 @@ export class BotCoreEngine {
         endedAt = undefined;
       } else if (ev.type === "turn_end") {
         endedAt = Date.now();
+        const msg = (ev as { message?: { role?: string; usage?: { totalTokens?: number; input?: number; cacheRead?: number; cacheWrite?: number } } }).message;
+        const contextWindow = agent.state.model?.contextWindow;
+        if (msg?.role === "assistant" && msg.usage && typeof contextWindow === "number" && contextWindow > 0) {
+          const u = msg.usage;
+          const tokens =
+            typeof u.totalTokens === "number" && u.totalTokens > 0
+              ? u.totalTokens
+              : (typeof u.input === "number" ? u.input : 0) +
+                (typeof u.cacheRead === "number" ? u.cacheRead : 0) +
+                (typeof u.cacheWrite === "number" ? u.cacheWrite : 0);
+          if (tokens > 0) {
+            this.emit({ type: "context_usage", tokens, contextWindow });
+          }
+        }
       } else if (ev.type === "turn_start" && endedAt !== undefined) {
         this.emit({ type: "turn_boundary", endedAt });
         endedAt = undefined;

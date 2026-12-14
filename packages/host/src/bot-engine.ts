@@ -105,6 +105,7 @@ export interface BotManagedSessionHost {
   setToolContentStore?(store: ToolContentStore, hostId: string): void;
   attachHost(callbacks: BotManagedSessionCallbacks): void;
   detachHost(): void;
+  hydrate?(): Promise<void>;
   isRunning(): boolean;
   hasPendingInteractions(): boolean;
   metadata(): RuntimeMetadata;

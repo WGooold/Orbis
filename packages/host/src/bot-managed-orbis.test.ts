@@ -1,0 +1,157 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  RuntimeEventSchema,
+  WIRE_LIVE_LIMIT_BYTES,
+  type ChatMessage,
+  type RuntimeEvent,
+  type RuntimeMetadata,
+} from "@orbis/protocol";
+import { ToolContentStore } from "@orbis/runtime-bridge";
+import type { BotCoreEngine, BotCoreStreamEvent } from "./bot-core-engine.js";
+import { BotManagedOrbisSession } from "./bot-managed-orbis.js";
+import type { BotModelResolver } from "./bot-model-resolver.js";
+
+function createFakeOrbisCore(onPrompt: (emit: (ev: BotCoreStreamEvent) => void, text: string) => Promise<{ ok: boolean; text: string; outcome: "completed" | "aborted" | "error"; errorMessage?: string }>) {
+  const listeners = new Set<(ev: BotCoreStreamEvent) => void>();
+  const emit = (ev: BotCoreStreamEvent) => {
+    for (const l of listeners) l(ev);
+  };
+  let running = false;
+  const engine = {
+    subscribe: (l: (ev: BotCoreStreamEvent) => void) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    isRunning: () => running,
+    getSessionId: () => "orbis-core-sess-1",
+    getModelState: () => ({
+      thinkingLevel: "medium" as const,
+      supportedThinkingLevels: ["off", "low", "medium", "high"] as const,
+      modelLabel: "GPT-5.4",
+      modelReady: true,
+    }),
+    getActiveModelInfo: () => ({ provider: "openai", id: "gpt-5.4", name: "GPT-5.4" }),
+    probeModel: vi.fn(async () => ({ ready: true as const, modelLabel: "GPT-5.4" })),
+    setThinkingLevel: vi.fn(async () => {}),
+    readPersistedTranscript: vi.fn(async () => []),
+    prompt: vi.fn(async (text: string) => {
+      running = true;
+      try {
+        return await onPrompt(emit, text);
+      } finally {
+        running = false;
+      }
+    }),
+    abort: vi.fn(async () => {}),
+    resetSession: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+  } as unknown as BotCoreEngine;
+
+  const modelResolver = {
+    listCandidates: vi.fn(async () => [
+      { provider: "openai", id: "gpt-5.4", label: "GPT-5.4", providerLabel: "OpenAI" },
+    ]),
+  } as unknown as BotModelResolver;
+
+  return { engine, modelResolver };
+}
+
+describe("BotManagedOrbisSession (ADR-0115 Phase 4)", () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  // Built-in OrbisCore engine delivers segmentation, contextUsage, compaction activity, and ToolContentStore full tool reads.
+  it("delivers wire segmentation, contextUsage, compaction activity, and on-demand tool content reads", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-managed-orbis-"));
+    dirs.push(root);
+    const toolStore = await ToolContentStore.create({
+      directory: join(root, "tool-store"),
+      producerId: "test-orbis-bot",
+    });
+
+    const hugeReply = "O".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.75));
+    const fullToolOutput = "ORBIS_CORE_TOOL_LINE\n".repeat(30);
+    const { engine, modelResolver } = createFakeOrbisCore(async (emit) => {
+      emit({ type: "compaction_status", phase: "running" });
+      emit({ type: "compaction_status", phase: "idle" });
+      emit({ type: "tool_start", toolName: "bash", toolCallId: "oc-1", args: { command: "git status" } });
+      emit({ type: "tool_end", toolName: "bash", toolCallId: "oc-1", isError: false, resultText: fullToolOutput });
+      emit({ type: "text_delta", delta: hugeReply });
+      emit({ type: "context_usage", tokens: 32_000, contextWindow: 128_000 });
+      return { ok: true, outcome: "completed", text: hugeReply };
+    });
+
+    const managed = new BotManagedOrbisSession({
+      botId: "default",
+      botHome: root,
+      engine,
+      modelResolver,
+    });
+    managed.setToolContentStore(toolStore, "host-local");
+
+    const events: RuntimeEvent[] = [];
+    const metas: RuntimeMetadata[] = [];
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+      onMetadataChange: (meta) => metas.push(meta),
+      getBotIdentity: () => ({ botName: "Orbis Bot", homeDir: root, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [{ name: "skill:daily", description: "Daily", source: "skill" }],
+    });
+
+    try {
+      const outcome = await managed.submitPrompt({
+        commandId: "c1",
+        messageId: "m1",
+        displayText: "检查状态",
+        promptText: "检查状态",
+      });
+      expect(outcome).toEqual({ ok: true, outcome: "completed", text: hugeReply });
+
+      // Context usage published on metadata (32k / 128k = 25%).
+      expect(managed.metadata().contextUsage).toEqual({ tokens: 32_000, contextWindow: 128_000, percent: 25 });
+
+      // Compaction execution.activity emitted.
+      expect(events.some((e) => e.type === "execution.activity" && e.compaction !== "unavailable" && e.compaction.phase === "running")).toBe(true);
+
+      // Wire segmentation + ToolContentStore on-demand read.
+      events.length = 0;
+      managed.dispatchCommand("sync-1", {
+        type: "session.sync",
+        sessionId: "orbis-bot",
+        syncId: "s1",
+        range: "preview",
+      });
+      await vi.waitFor(() => expect(events.some((e) => e.type === "session.snapshot")).toBe(true));
+      const snap = events.find((e) => e.type === "session.snapshot");
+      if (snap?.type === "session.snapshot") {
+        const assistantEntries = snap.entries.filter((e) => (e.data.message as ChatMessage | undefined)?.role === "assistant");
+        expect(assistantEntries.length).toBeGreaterThanOrEqual(2);
+        const toolEntry = snap.entries.find((e) => (e.data.message as ChatMessage | undefined)?.role === "tool");
+        const toolSummary = (toolEntry?.data.message as ChatMessage | undefined)?.toolSummary;
+        const page = await managed.toolContents.read("dev-1", {
+          type: "session.tool.content.read",
+          requestId: "oc-tc-1",
+          viewerId: "viewer-1",
+          offset: 0,
+          runtimeId: "orbis-bot",
+          locator: { projectionVersion: 1, tool: toolSummary!.tool, part: "output" },
+          read: null,
+          maxBytes: 4096,
+        });
+        expect(page.text).toContain("ORBIS_CORE_TOOL_LINE");
+      }
+    } finally {
+      await managed.close();
+      await toolStore.dispose();
+    }
+  });
+});
