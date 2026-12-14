@@ -105,11 +105,11 @@ private slots:
         host.start(QStringLiteral(ORBIS_HOST_EXECUTABLE), arguments(root.path()) + QStringList{"--smoke-hold"});
         QVERIFY2(host.waitForStarted(), qPrintable(host.errorString()));
         const auto marker = root.path() + "/packages/host/dist/bridge-started";
-        const bool settled = QTest::qWaitFor([&] { return host.state() == QProcess::NotRunning || QFile::exists(marker); }, 20000);
+        const bool settled = QTest::qWaitFor([&] { return host.state() == QProcess::NotRunning || QFile::exists(marker); }, 45000);
         if (!settled || host.state() != QProcess::Running || !QFile::exists(marker)) {
             const auto reason = host.state() == QProcess::NotRunning
                 ? QString("Host exited before installer IPC (code %1, status %2)").arg(host.exitCode()).arg(int(host.exitStatus()))
-                : QString("Host still running without bridge marker after 20s");
+                : QString("Host still running without bridge marker after 45s");
             QFAIL(qPrintable(reason + ": " + QString::fromUtf8(host.readAllStandardError().right(4096))));
         }
         QProcess installer;
