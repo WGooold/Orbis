@@ -4928,6 +4928,7 @@ final class HostConnection: ObservableObject {
                     )))
                 }
                 botSnapshot = parsed
+                refreshBotControls(previous: prev)
                 let newActiveRt = runtimes.first(where: { isBotMainRuntime($0, snapshot: parsed) })
                 let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: parsed) || isAnyBotMainRuntime($0, snapshot: prev) } ?? false
                 if let newActiveRt {
@@ -5026,6 +5027,7 @@ final class HostConnection: ObservableObject {
                     runtimes.append(provisional)
                 }
             }
+            refreshBotControls(previous: previousBot)
             if act?.runtimeId == nil {
                 let newActiveRt = botSnapshot.flatMap { s in runtimes.first(where: { isBotMainRuntime($0, snapshot: s) }) }
                 let wasViewingBot = selectedRuntime.map { isAnyBotMainRuntime($0, snapshot: botSnapshot) || isAnyBotMainRuntime($0, snapshot: previousBot) } ?? false
@@ -6724,6 +6726,17 @@ final class HostConnection: ObservableObject {
 
     func clearResourceError() {
         resourceError = nil
+    }
+
+    // A Bot result can create the route itself. Directory replay and an already
+    // mounted chat are not evidence that the new engine has been subscribed.
+    private func refreshBotControls(previous: HostBotSnapshotUi?) {
+        guard let bot = botSnapshot, bot.enabled, bot.botId == selectedBotId else { return }
+        let id = (bot.runtimeId?.isEmpty == false) ? bot.runtimeId! : canonicalBotRuntimeId(bot.botId)
+        guard let runtime = runtimes.first(where: { $0.runtimeId == id }),
+              runtime.sessionId == (bot.sessionId ?? id) else { return }
+        let changed = previous?.botId != bot.botId || previous?.engineKind != bot.engineKind || previous?.enabled != true
+        agentState.subscribe(runtime: runtime, force: changed)
     }
 
     private func parseHostBotSnapshotPreservingEngines(_ dict: [String: Any], fallback: HostBotSnapshotUi? = nil) -> HostBotSnapshotUi? {

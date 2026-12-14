@@ -931,7 +931,7 @@ internal class HostConnection(
         val current = mutableState.value
         val runtime = current.runtimes[runtimeId] ?: return
         val sessionId = runtime.sessionId ?: return
-        val domains = synchronized(modelInterestLock) { modelInterests.domains(runtimeId, HOME_AGENT_MODEL_DOMAINS, AGENT_MODEL_DOMAINS) }
+        val domains = synchronized(modelInterestLock) { modelInterests.agentDomains(runtime) }
         requestModel("agent", domains, runtimeId, sessionId,
             runtime.agentKind ?: current.sessions[sessionId]?.agentKind, force)
     }
@@ -1761,6 +1761,7 @@ internal class HostConnection(
                 else -> baseNext
             }
         }
+        targetRtId?.let { refreshAgentModel(it) }
         if (shouldSelectTarget && targetRtId != null) {
             browserPreview.close()
             selectRuntime(targetRtId)
@@ -3584,9 +3585,13 @@ internal class HostConnection(
         return true
     }
 
-    fun updatePermissions(settingId: String, value: String): String? {
-        val runtimeId = mutableState.value.selectedRuntimeId ?: return null
-        if (mutableState.value.runtimes[runtimeId]?.domainAvailability?.get("permissions") != "ready") {
+    fun updatePermissions(settingId: String, value: String, target: BotPermissionTarget? = null): String? {
+        // Validate against the connection's live state, not a captured Compose
+        // state, and route the command using that very same state read.
+        val current = mutableState.value
+        if (target != null && !current.canApplyBotPermissions(target)) return null
+        val runtimeId = current.selectedRuntimeId ?: return null
+        if (current.runtimes[runtimeId]?.domainAvailability?.get("permissions") != "ready") {
             refreshAgentModel(runtimeId, force = true)
             return null
         }
@@ -4512,6 +4517,7 @@ internal class HostConnection(
                     if ((msgType == "host.bot.snapshot" || msgType == "host.bot.result" || botMsg.isTrackedBotError()) &&
                         !botMsg.hasUnsupportedProtocolVersion()) {
                         var selectedBotRt: String? = null
+                        var refreshControls: String? = null
                         var shouldDeselectOldBot = false
                         val fallbackErr = L10n.tr("唤醒 Bot 失败，请重试")
                         updateState { cur ->
@@ -4523,6 +4529,7 @@ internal class HostConnection(
                                 selectedBotRt = reduced.selectRuntimeId
                                 shouldDeselectOldBot = reduced.deselectOldBot
                                 val baseNext = reduced.nextState
+                                refreshControls = baseNext.botControlsRefreshTarget(cur)
                                 when {
                                     reduced.selectRuntimeId != null -> {
                                         val cleaned = if (baseNext.selectedRuntimeId != reduced.selectRuntimeId) {
@@ -4541,6 +4548,7 @@ internal class HostConnection(
                                 }
                             } else cur
                         }
+                        refreshControls?.let { refreshAgentModel(it, force = true) }
                         if (selectedBotRt != null) {
                             browserPreview.close()
                             selectRuntime(selectedBotRt)

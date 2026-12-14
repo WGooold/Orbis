@@ -3238,13 +3238,16 @@ internal fun ChatScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.End,
                                 ) {
-                                    androidx.compose.runtime.key(runtimeId, sessionId) {
+                                    val target = state.botPermissionTarget(runtimeId, sessionId)
+                                    androidx.compose.runtime.key(target) {
                                         RuntimePermissionsStatus(
                                             permissionManagement = runtime.permissionManagement,
-                                            connected = state.e2eReady && runtime.domainAvailability["permissions"] == "ready",
+                                            connected = target != null && state.e2eReady && !state.botBusy,
                                             idle = runtime.status == "idle" && conversation.interactions.isEmpty() && conversation.queuedMessages.isEmpty(),
                                             commandResults = state.commandResults,
-                                            onApply = model::updatePermissions,
+                                            onApply = { setting, value ->
+                                                target?.let { model.updateBotPermissions(it, setting, value) }
+                                            },
                                         )
                                     }
                                 }

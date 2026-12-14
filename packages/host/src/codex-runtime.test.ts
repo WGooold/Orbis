@@ -2556,28 +2556,6 @@ describe("CodexRuntime", () => {
     expect(h.runtime.activeThreadIds()).toEqual(["th-1"]);
   });
 
-  it("only supplies a native once capability for exact unmodified, scoped read operations", async () => {
-    const h = makeHarness();
-    await activate(h);
-    const rt = h.runtime.runtimeIdFor("th-1");
-    let seq = 0;
-    const request = (extra: Record<string, unknown>) => {
-      h.serverRequest({ id: `srv-${++seq}`, method: "item/commandExecution/requestApproval",
-        params: { threadId: "th-1", turnId: "t1", command: "/bin/pwd", cwd: "/repo", ...extra } });
-      const event = [...h.events].reverse().find(e => e.type === "interaction.requested");
-      if (event?.type !== "interaction.requested") throw new Error("missing request");
-      return event.request.requestId;
-    };
-    const id = request({ availableDecisions: ["acceptForSession", "accept", "decline"] });
-    expect(h.runtime.delegableRead(rt, id)).toEqual({ operation: "/bin/pwd", cwd: "/repo", once: "1" });
-    expect(h.runtime.delegableRead("other", id)).toBeUndefined();
-    for (const unsafe of [{ command: "/bin/pwd && echo extra" }, { additionalPermissions: { network: { enabled: true } } },
-      { availableDecisions: ["acceptForSession", "decline"] }, { networkApprovalContext: { host: "example.org" } },
-      { command: ["/bin/pwd"] }, { elevated: true }, { kind: "stdin" }, { proposedExecpolicyAmendment: ["/bin/pwd"] }]) {
-      expect(h.runtime.delegableRead(rt, request(unsafe))).toBeUndefined();
-    }
-  });
-
   it("审批闭环：字符串命令 → 手机选择 → app-server 确认后关闭", async () => {
     const h = makeHarness();
     await activate(h);

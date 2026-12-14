@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -151,6 +151,36 @@ describe("AGY-22 transcript subagent parser", () => {
 });
 
 describe("AGY-22 AgyAgentTasks filesystem tracker", () => {
+  // A second scan of unchanged history must not turn abandoned children into
+  // polling work. Children first observed after attachment still count as live.
+  it("keeps pre-connection children historical across rescans", async () => {
+    const brainDir = await mkdtemp(join(tmpdir(), "orbis-agy-rescan-"));
+    const now = Date.now();
+    const old = new Date(now - 86_400_000);
+    const tracker = new AgyAgentTasks("root-session", { brainDir, connectedAtMs: now, pollMs: 0 });
+    const step = { source: "MODEL", status: "DONE", created_at: old.toISOString() };
+    const spawn = (index: number, id: string) => [
+      { ...step, step_index: index, type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: {} }] },
+      { ...step, step_index: index + 1, type: "GENERIC", content: `Created the following subagent:\n{"conversationId":"${id}"}\n` },
+    ];
+    try {
+      const root = await writeTranscript(brainDir, "root-session", [...spawn(0, "abandoned"), ...spawn(2, "missing")]);
+      const child = await writeTranscript(brainDir, "abandoned", [{ ...step, step_index: 0, type: "GENERIC", status: "RUNNING" }]);
+      await utimes(child, old, old);
+      const statuses = () => Object.fromEntries(tracker.snapshot().items.map(item => [item.id, item.status]));
+      await tracker.refresh();
+      expect(statuses()).toEqual({ abandoned: "unknown", missing: "unknown" });
+      await tracker.refresh();
+      expect(statuses()).toEqual({ abandoned: "unknown", missing: "unknown" });
+      await appendFile(root, jsonl(spawn(4, "new-child")));
+      await tracker.refresh();
+      expect(statuses()).toEqual({ abandoned: "unknown", missing: "unknown", "new-child": "pending" });
+    } finally {
+      tracker.dispose();
+      await rm(brainDir, { recursive: true, force: true });
+    }
+  });
+
   // End-to-end lifecycle: spawn -> running -> nested grandchild -> waiting -> idle -> resumed -> failed -> ancestor kill propagation -> stale.
   it("tracks nested subagents across incremental updates, full-transcript fallback, waiting overlay, and kill propagation", async () => {
     const brainDir = await mkdtemp(join(tmpdir(), "orbis-agy-tasks-"));

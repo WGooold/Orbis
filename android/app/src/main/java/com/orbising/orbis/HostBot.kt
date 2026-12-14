@@ -807,12 +807,50 @@ internal data class BotOpening(val requestId: String, val botId: String, val dra
     }
 }
 
+// host.bot can install a provisional foreman without runtime.online. Re-read
+// after an engine change even though the Bot keeps both routing identifiers.
+internal fun RemoteState.botControlsRefreshTarget(previous: RemoteState): String? {
+    val snap = botSnapshot?.takeIf { it.enabled } ?: return null
+    val id = snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)
+    val session = snap.sessionId?.takeIf(String::isNotBlank) ?: id
+    if (runtimes[id]?.sessionId != session) return null
+    val old = previous.botSnapshot
+    return id.takeIf { old == null || !old.enabled || old.botId != snap.botId || old.engineKind != snap.engineKind ||
+        previous.runtimes[id]?.sessionId != session || old.runtimeId != snap.runtimeId || old.sessionId != snap.sessionId }
+}
+
 /** Only the selected Bot's own runtime may dispatch commands from the embedded composer. */
 internal fun RemoteState.ownsBotComposer(runtimeId: String, sessionId: String?): Boolean {
     val actual = runtimes[runtimeId] ?: return false
     return supportsHostBot && sessionId != null && selectedRuntimeId == runtimeId && actual.sessionId == sessionId &&
         isBotMainRuntime(actual, botSnapshot)
 }
+
+// Bot engine switches keep both routing IDs. Key the editor and its delayed
+// callback by the same immutable permission snapshot, not just the composer.
+internal data class BotPermissionTarget(
+    val hostId: String,
+    val botId: String,
+    val runtimeId: String,
+    val sessionId: String,
+    val engineKind: String,
+    val modelEpoch: String?,
+    val revision: Long?,
+    val management: RuntimePermissionManagement,
+)
+
+internal fun RemoteState.botPermissionTarget(runtimeId: String, sessionId: String?): BotPermissionTarget? {
+    if (sessionId == null || !ownsBotComposer(runtimeId, sessionId)) return null
+    val snapshot = botSnapshot ?: return null
+    val runtime = runtimes[runtimeId] ?: return null
+    if (runtime.domainAvailability["permissions"] != "ready") return null
+    val permissions = agentStateSnapshots["agent|${runtime.agentKind.orEmpty()}|$sessionId"]?.domains?.get("permissions")
+    return BotPermissionTarget(hostId ?: return null, snapshot.botId, runtimeId, sessionId, snapshot.engineKind,
+        permissions?.modelEpoch, permissions?.revision, runtime.permissionManagement ?: return null)
+}
+
+internal fun RemoteState.canApplyBotPermissions(target: BotPermissionTarget): Boolean =
+    e2eReady && !botBusy && botPermissionTarget(target.runtimeId, target.sessionId) == target
 
 internal fun isBotMainRuntime(runtime: RuntimeSummary, snap: HostBotSnapshotUi?): Boolean {
     if (snap == null || !snap.enabled) return false

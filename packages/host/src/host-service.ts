@@ -37,8 +37,6 @@ import type { SessionVersion } from "./bot-suggestions.js";
 import type { BotArchiveOutcome, BotSessionTarget } from "./bot-history.js";
 import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
-import { CODEX_MCP_REQUEST } from "./codex-interactions.js";
-import { requiresOriginalRequest } from "./bot-background-events.js";
 import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { LiveActivityPublisher } from "./live-activity.js";
@@ -445,6 +443,10 @@ export class HostService {
   readonly #workerControls = new WorkerControlLane();
   readonly #botWorkerRuntimes = new Set<string>();
   readonly #botWorkerSessions = new Set<string>();
+  readonly #pendingBotWorkerRuntimes = new Set<string>();
+  readonly #pendingBotWorkerSessions = new Set<string>();
+  readonly #botEngineRuntimes = new Set<string>();
+  readonly #botEngineSessions = new Set<string>();
   readonly #fileChanges: TurnFileChangeService;
   readonly #fileChangeTurns: TurnChangeCoordinator;
   readonly #changeSubscribers = new Map<string, { runtimeId: string; agentId: string }>();
@@ -1351,13 +1353,13 @@ export class HostService {
   #startManagedAgy(lease: AgentLifecycleLease, autoStart = true): void {
     if (!this.#options.createAgyRuntime || !lease.isCurrent() || this.#agy) return;
     const runtime = this.#agy = this.#options.createAgyRuntime(this.#identity.hostId);
-    for (const sid of this.#botWorkerSessions) {
+    for (const sid of this.#botEngineSessions) {
       if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
     }
     void this.#seedBotOwnedTargets()
       .then((owned) => {
         if (this.#agy !== runtime) return;
-        for (const sid of owned.sessionIds) {
+        for (const sid of owned.engineSessionIds) {
           if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
         }
       })
@@ -1385,8 +1387,13 @@ export class HostService {
       if (!current()) return;
       this.#invalidateCatalog();
       this.#broadcastDeviceReady(AGY_KIND);
-      void this.#botBackend?.refreshAllBots();
-      if (runtime.isReady()) { connected = true; return; }
+      // An AGY Bot's capability probe can start AGY itself. Don't let a failed
+      // start or disconnect trigger another start through the Bot refresh.
+      if (runtime.isReady()) {
+        connected = true;
+        void this.#botBackend?.refreshAllBots();
+        return;
+      }
       // One transport-only reconnect after losing a previously verified backend.
       // Never reload a turn or repeat a create/send; explicit actions can retry readiness.
       if (connected) {
@@ -1430,7 +1437,7 @@ export class HostService {
     const runtime = this.#agy;
     if (runtime) {
       const botOwned = await this.#seedBotOwnedTargets().catch(() => undefined);
-      for (const sid of botOwned?.sessionIds ?? this.#botWorkerSessions) {
+      for (const sid of botOwned?.engineSessionIds ?? this.#botEngineSessions) {
         if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
       }
     }
@@ -2025,14 +2032,24 @@ export class HostService {
       ...(request.agentKind === undefined ? {} : { agentKind: request.agentKind }),
       ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
     };
+    // A Bot snapshot may reach the phone before directory warmup. Join the
+    // exact foreman's activation before resolving its first live subscription.
+    if (request.scope === "agent" && request.runtimeId && this.#deviceHasBot(deviceId) &&
+        (request.sessionId === undefined || request.sessionId === request.runtimeId) &&
+        isBotRuntimeId(request.runtimeId) && !this.#agentFacts.scopeOf(request.runtimeId)) {
+      const botId = parseBotIdFromRuntimeId(request.runtimeId);
+      if (botId && botRuntimeId(botId) === request.runtimeId) {
+        await this.#botBackend?.ensureBotOnline(botId).catch(() => null);
+      }
+    }
     const scope = this.#resolveAgentStateScope(deviceId, request);
     if (scope?.kind === "host" && (request.domains === undefined || request.domains.includes("catalog"))) await this.readHostRange();
     if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId) || view !== this.#agentView(deviceId)) return;
-    const isBotForemanScope = (request.runtimeId !== undefined && isBotRuntimeId(request.runtimeId))
-      || (scope?.kind === "agent" && isBotRuntimeId(scope.key.sessionId));
+    const isBotForemanScope = (request.runtimeId !== undefined && (isBotRuntimeId(request.runtimeId) || this.#isBotEngineRuntime(request.runtimeId, request.sessionId)))
+      || (scope?.kind === "agent" && (isBotRuntimeId(scope.key.sessionId) || this.#botEngineSessions.has(scope.key.sessionId)));
     const isBotWorkerScope = !isBotForemanScope && (
       (request.runtimeId !== undefined && this.#isBotWorkerRuntime(request.runtimeId, request.sessionId))
-      || (scope?.kind === "agent" && this.#botWorkerSessions.has(scope.key.sessionId))
+      || (scope?.kind === "agent" && (this.#botWorkerSessions.has(scope.key.sessionId) || this.#pendingBotWorkerSessions.has(scope.key.sessionId)))
     );
     if (scope?.kind === "agent" && (isBotForemanScope
       ? !this.#deviceHasBot(deviceId)
@@ -2097,15 +2114,20 @@ export class HostService {
     return this.#options.botManager !== undefined && this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_BOT) === true;
   }
 
+  #isBotEngineRuntime(runtimeId: string, sessionId?: string): boolean {
+    if (this.#botEngineRuntimes.has(runtimeId)) return true;
+    if (sessionId && this.#botEngineSessions.has(sessionId)) return true;
+    const scope = this.#agentFacts?.scopeOf(runtimeId);
+    return scope?.kind === "agent" && this.#botEngineSessions.has(scope.key.sessionId);
+  }
+
   #isBotWorkerRuntime(runtimeId: string, sessionId?: string): boolean {
-    if (this.#botWorkerRuntimes.has(runtimeId)) return true;
-    if (sessionId && this.#botWorkerSessions.has(sessionId)) {
-      this.#botWorkerRuntimes.add(runtimeId);
+    if (this.#botWorkerRuntimes.has(runtimeId) || this.#pendingBotWorkerRuntimes.has(runtimeId)) return true;
+    if (sessionId && (this.#botWorkerSessions.has(sessionId) || this.#pendingBotWorkerSessions.has(sessionId))) {
       return true;
     }
     const scope = this.#agentFacts?.scopeOf(runtimeId);
-    if (scope?.kind === "agent" && this.#botWorkerSessions.has(scope.key.sessionId)) {
-      this.#botWorkerRuntimes.add(runtimeId);
+    if (scope?.kind === "agent" && (this.#botWorkerSessions.has(scope.key.sessionId) || this.#pendingBotWorkerSessions.has(scope.key.sessionId))) {
       return true;
     }
     return false;
@@ -2116,65 +2138,138 @@ export class HostService {
       || runtime.botRole === "worker"
       || isBotRuntimeId(runtime.runtimeId)
       || (runtime.sessionId !== undefined && isBotRuntimeId(runtime.sessionId))
+      || this.#isBotEngineRuntime(runtime.runtimeId, runtime.sessionId)
       || this.#isBotWorkerRuntime(runtime.runtimeId, runtime.sessionId);
   }
 
   #stampRuntimeBotRole(runtime: RuntimeMetadata): RuntimeMetadata {
-    if (runtime.botRole === "foreman" || runtime.botRole === "worker") {
-      if (runtime.botRole === "worker") {
-        this.#botWorkerRuntimes.add(runtime.runtimeId);
-        if (runtime.sessionId) this.#botWorkerSessions.add(runtime.sessionId);
-      }
-      return runtime;
-    }
-    if (isBotRuntimeId(runtime.runtimeId) || (runtime.sessionId !== undefined && isBotRuntimeId(runtime.sessionId))) {
+    if (runtime.botRole === "foreman") return runtime;
+    if (
+      isBotRuntimeId(runtime.runtimeId)
+      || (runtime.sessionId !== undefined && isBotRuntimeId(runtime.sessionId))
+      || this.#isBotEngineRuntime(runtime.runtimeId, runtime.sessionId)
+    ) {
       return { ...runtime, botRole: "foreman" };
     }
     if (this.#isBotWorkerRuntime(runtime.runtimeId, runtime.sessionId)) {
-      if (runtime.sessionId) this.#botWorkerSessions.add(runtime.sessionId);
       return { ...runtime, botRole: "worker" };
+    }
+    if (runtime.botRole === "worker") {
+      const next = { ...runtime };
+      delete next.botRole;
+      return next;
     }
     return runtime;
   }
 
-  #syncBotOwnedFromSnapshot(snapshot: HostBotSnapshot): void {
-    for (const item of snapshot.items) {
-      if (item.origin !== "watched") {
-        if (item.runtimeId) this.#botWorkerRuntimes.add(item.runtimeId);
-        if (item.sessionId) this.#botWorkerSessions.add(item.sessionId);
+  #applyActiveBotWorkers(nextRuntimes: ReadonlySet<string>, nextSessions: ReadonlySet<string>): void {
+    const rawOnline = this.#rawOnlineRuntimes();
+    const beforeRoles = new Map<string, RuntimeMetadata["botRole"]>();
+    for (const rt of rawOnline) {
+      beforeRoles.set(rt.runtimeId, this.#stampRuntimeBotRole(rt).botRole);
+    }
+
+    this.#botWorkerRuntimes.clear();
+    for (const rid of nextRuntimes) {
+      if (rid && !isBotRuntimeId(rid) && !this.#botEngineRuntimes.has(rid)) {
+        this.#botWorkerRuntimes.add(rid);
+        this.#pendingBotWorkerRuntimes.delete(rid);
       }
     }
-    for (const rid of snapshot.managedRuntimeIds ?? []) {
-      if (rid && !isBotRuntimeId(rid)) this.#botWorkerRuntimes.add(rid);
+    this.#botWorkerSessions.clear();
+    for (const sid of nextSessions) {
+      if (sid && !isBotRuntimeId(sid) && !this.#botEngineSessions.has(sid)) {
+        this.#botWorkerSessions.add(sid);
+        this.#pendingBotWorkerSessions.delete(sid);
+      }
     }
-    for (const sid of snapshot.managedSessionIds ?? []) {
-      if (sid && !isBotRuntimeId(sid)) this.#botWorkerSessions.add(sid);
-    }
-  }
 
-  async #seedBotOwnedTargets(): Promise<{ homeDirs: string[]; runtimeIds: Set<string>; sessionIds: Set<string> }> {
-    const manager = this.#options.botManager;
-    const homeDirs: string[] = [];
-    if (manager) {
-      const owned = await manager.collectOwnedTargets().catch(() => ({ homeDirs: [] as string[], runtimeIds: [] as string[], sessionIds: [] as string[] }));
-      for (const dir of owned.homeDirs) if (dir) homeDirs.push(dir);
-      for (const rid of owned.runtimeIds) if (rid && !isBotRuntimeId(rid)) this.#botWorkerRuntimes.add(rid);
-      for (const sid of owned.sessionIds) {
-        if (sid && !isBotRuntimeId(sid)) {
-          this.#botWorkerSessions.add(sid);
-          if (isAgyId(sid)) this.#agy?.registerHiddenSessionId(sid);
+    let changedAny = false;
+    for (const rt of rawOnline) {
+      const after = this.#stampRuntimeBotRole(rt);
+      if (beforeRoles.get(rt.runtimeId) !== after.botRole) {
+        changedAny = true;
+        if (!this.#serviceClosed && !this.#providerFactsClosing) {
+          this.#publishRuntimeEvent(after.runtimeId, { type: "runtime.metadata", metadata: after });
+          for (const id of this.#links.keys()) {
+            this.#sendToDevice(id, { type: "runtime.online", runtime: after });
+          }
         }
       }
     }
+    if (changedAny) this.refreshHostFacts();
+  }
+
+  #syncBotOwnedFromSnapshot(snapshot: HostBotSnapshot): void {
+    const nextRuntimes = new Set<string>();
+    const nextSessions = new Set<string>();
+    if (snapshot.enabled) {
+      for (const item of snapshot.items) {
+        if (item.origin !== "watched") {
+          if (item.runtimeId && !isBotRuntimeId(item.runtimeId)) nextRuntimes.add(item.runtimeId);
+          if (item.sessionId && !isBotRuntimeId(item.sessionId)) nextSessions.add(item.sessionId);
+        }
+      }
+    }
+    for (const rid of snapshot.managedRuntimeIds ?? []) {
+      if (rid && !isBotRuntimeId(rid)) nextRuntimes.add(rid);
+    }
+    for (const sid of snapshot.managedSessionIds ?? []) {
+      if (sid && !isBotRuntimeId(sid)) nextSessions.add(sid);
+    }
+    this.#applyActiveBotWorkers(nextRuntimes, nextSessions);
+  }
+
+  async #seedBotOwnedTargets(): Promise<{
+    homeDirs: string[];
+    runtimeIds: Set<string>;
+    sessionIds: Set<string>;
+    engineSessionIds: Set<string>;
+  }> {
+    const manager = this.#options.botManager;
+    const homeDirs: string[] = [];
+    const owned = manager ? await manager.collectOwnedTargets().catch(() => undefined) : undefined;
+    if (owned) {
+      for (const dir of owned.homeDirs) if (dir) homeDirs.push(dir);
+      for (const rid of owned.engineRuntimeIds ?? []) {
+        if (rid && !isBotRuntimeId(rid)) this.#botEngineRuntimes.add(rid);
+      }
+      for (const sid of owned.engineSessionIds ?? []) {
+        if (sid && !isBotRuntimeId(sid)) {
+          this.#botEngineSessions.add(sid);
+          if (isAgyId(sid)) this.#agy?.registerHiddenSessionId(sid);
+        }
+      }
+      const activeRuntimes = new Set<string>(
+        (owned.activeWorkerRuntimeIds ?? []).filter(rid => Boolean(rid) && !isBotRuntimeId(rid)),
+      );
+      const activeSessions = new Set<string>(
+        (owned.activeWorkerSessionIds ?? []).filter(sid => Boolean(sid) && !isBotRuntimeId(sid)),
+      );
+      this.#applyActiveBotWorkers(activeRuntimes, activeSessions);
+    }
+    const runtimeIds = new Set<string>([
+      ...(owned?.runtimeIds ?? []),
+      ...this.#botWorkerRuntimes,
+      ...this.#pendingBotWorkerRuntimes,
+      ...this.#botEngineRuntimes,
+    ]);
+    const sessionIds = new Set<string>([
+      ...(owned?.sessionIds ?? []),
+      ...this.#botWorkerSessions,
+      ...this.#pendingBotWorkerSessions,
+      ...this.#botEngineSessions,
+    ]);
     return {
       homeDirs,
-      runtimeIds: this.#botWorkerRuntimes,
-      sessionIds: this.#botWorkerSessions,
+      runtimeIds,
+      sessionIds,
+      engineSessionIds: this.#botEngineSessions,
     };
   }
 
   #allowsDeviceRuntime(deviceId: string, runtimeId: string): boolean {
-    if (isBotRuntimeId(runtimeId)) {
+    if (isBotRuntimeId(runtimeId) || this.#isBotEngineRuntime(runtimeId)) {
       return this.#deviceHasBot(deviceId);
     }
     if (this.#isBotWorkerRuntime(runtimeId) && !this.#deviceHasBot(deviceId)) {
@@ -2441,12 +2536,17 @@ export class HostService {
    * 「主页面多出一条用户目录」的假进程）。会话激活时 onMetadataChange 会重播
    * runtime.online 把它补进目录。
    */
-  #runtimesSnapshot(): RuntimeMetadata[] {
+  #rawOnlineRuntimes(): RuntimeMetadata[] {
     const runtimes = [...this.localRuntimes];
     for (const backend of this.#backends) {
       if (this.#disabledSources.has(backend.kind)) continue;
       runtimes.push(...(backend.directoryEntries?.() ?? []));
     }
+    return runtimes;
+  }
+
+  #runtimesSnapshot(): RuntimeMetadata[] {
+    const runtimes = this.#rawOnlineRuntimes();
     if (this.#botBackend) {
       runtimes.push(...this.#botBackend.directoryEntries());
     }
@@ -2702,7 +2802,7 @@ export class HostService {
       },
       onAuthenticationError: error => this.#options.onRelayAuthenticationError?.(error),
       ...(this.#options.reconnect === undefined ? {} : { reconnect: this.#options.reconnect }),
-      onStateChange: (state) => {
+      onStateChange: (state, disconnect) => {
         this.#liveActivities.setConnected(state === "connected");
         if (state === "connected") {
           // 重连后必须把出口重新挂回去：`detach` 连出口一起摘掉，而出口只在链路**第一次**
@@ -2718,7 +2818,8 @@ export class HostService {
         }
         this.#options.onStateChange?.(state);
         this.recordDiagnostic({ scope: "host", agentKind: null, sessionId: null, category: "transport",
-          severity: state === "connected" ? "info" : "warning", message: `Relay connection: ${state}` });
+          severity: state === "connected" ? "info" : "warning", message: `Relay connection: ${state}`,
+          ...(disconnect ? { detail: { cause: disconnect.cause, closeCode: String(disconnect.closeCode) } } : {}) });
         this.refreshHostFacts();
       },
       onProtocolError: (code, message, transferId, targetDeviceId) => {
@@ -3855,10 +3956,8 @@ export class HostService {
               .filter(o => o.value.length > 0)
           : undefined;
         const backend = this.#backends.find(b => b.ownsRuntime(rt.runtimeId));
-        const readOnly = backend?.delegableRead?.(rt.runtimeId, req.requestId);
         const mcpAlways = backend?.mcpAlways?.(rt.runtimeId, req.requestId);
         out.push({
-          ...(readOnly ? { readOnly } : {}),
           ...(mcpAlways ? { mcpAlways } : {}),
           ...(typeof req.expiresAt === "number" ? { expiresAt: req.expiresAt } : {}),
           runtimeId: rt.runtimeId,
@@ -3882,51 +3981,35 @@ export class HostService {
     requestId: string,
     extensionId: string,
     decision: "approve" | "deny",
-    once?: string,
-    policy?: BotPendingApproval["mcpAlways"],
+    optionId?: string,
   ): { ok: boolean; error?: string; chosenLabel?: string } {
-    const target = this.#botListApprovals(runtimeId, null).find(a => a.requestId === requestId);
-    if (!target || target.extensionId !== extensionId || (once !== undefined && target.readOnly?.once !== once)) {
-      return { ok: false, error: "Approval request is no longer pending" };
-    }
-    if (!policy && requiresOriginalRequest(target)) return { ok: false, error: "请在原会话中核对请求" };
-    let response: InteractionResponse | undefined;
-    let chosenLabel: string | undefined;
-    if (policy) {
-      const live = target.mcpAlways;
-      if (decision !== "approve" || once !== undefined || !live || target.kind !== "select" ||
-          target.toolName !== CODEX_MCP_REQUEST || extensionId !== "codex" ||
-          (target.agentKind !== "codex" && target.agentKind !== "codexDesktop") ||
-          live.server !== policy.server || live.connector !== policy.connector || live.tool !== policy.tool ||
-          live.turnId !== policy.turnId || live.value !== policy.value || !target.options?.some(o => o.value === live.value)) {
-        return { ok: false, error: "原始权限范围或选项已失效" };
-      }
-      response = { kind: "select", value: live.value };
-    } else if (target.kind === "confirm") {
+    const target = this.#botListApprovals(runtimeId, null).find(a => a.requestId === requestId && a.extensionId === extensionId);
+    if (!target) return { ok: false, error: "Approval request is no longer pending" };
+    let response: InteractionResponse;
+    let chosenLabel: string;
+    if (target.kind === "confirm") {
       response = { kind: "confirm", value: decision === "approve" };
-      chosenLabel = decision === "approve" ? "confirm:true" : "confirm:false";
-    } else if (decision === "approve") {
-      const option = target.options?.find(o => o.value === target.readOnly?.once);
-      if (!option) return { ok: false, error: "请在原会话中核对请求" };
-      response = { kind: "select", value: option.value };
-      chosenLabel = option.label;
+      chosenLabel = `confirm:${response.value}`;
+    } else if (target.kind === "select") {
+      const options = target.options ?? [];
+      const reject = (o: typeof options[number]) => /reject|deny|decline|cancel|拒绝|驳回|取消/i.test(`${o.value} ${o.label}`);
+      const option = optionId !== undefined ? options.find(o => o.value === optionId)
+        : decision === "deny" ? options.find(reject)
+        : options.find(o => !reject(o) && /once|一次|单次/i.test(`${o.value} ${o.label}`))
+          ?? options.find(o => /^(approve|accept|allow)$/i.test(o.value))
+          ?? options.find(o => !reject(o));
+      if (!option && (optionId !== undefined || decision === "approve")) return { ok: false, error: "未找到可用的原生选项" };
+      response = option ? { kind: "select", value: option.value } : { kind: "cancel" };
+      chosenLabel = option?.label ?? "cancel";
     } else {
-      response = { kind: "cancel" };
-      chosenLabel = "cancel";
+      return { ok: false, error: "请在原会话填写请求" };
     }
     const cid = `bot:approval:${randomUUID()}`;
     const cmd: RuntimeCommand = { type: "interaction.respond", requestId, extensionId, response };
     for (const b of this.#backends) {
       if (b.isReady() && b.ownsRuntime(runtimeId)) {
         const res = b.dispatchCommand(runtimeId, cid, cmd);
-        if (res === "handled") {
-          // Codex reports a dispatch as handled even on a synchronous send failure.
-          // Its proof is consumed on successful submission, not before it.
-          if ((once !== undefined && b.delegableRead?.(runtimeId, requestId)) || (policy && b.mcpAlways?.(runtimeId, requestId))) {
-            return { ok: false, error: "Submission not confirmed" };
-          }
-          return { ok: true, ...(chosenLabel ? { chosenLabel } : {}) };
-        }
+        if (res === "handled") return { ok: true, chosenLabel };
         return { ok: false, error: res === "offline" ? "Target session offline" : "Backend does not support approval response" };
       }
     }
@@ -4056,7 +4139,7 @@ export class HostService {
         if (!current() || this.#disabledSources.has(kind)) throw new AgentLaunchRevoked();
         return catalog;
       },
-      workerSettings: async (target, request, authorization) => {
+      workerSettings: async (target, request) => {
         const { runtimeId, sessionId, agentKind: kind, watched } = target;
         const current = this.#sourceCurrent(kind);
         const backend = this.#backends.find(b => b.kind === kind && b.ownsRuntime(runtimeId));
@@ -4089,7 +4172,7 @@ export class HostService {
           },
           ...(backend.sessionConfiguration && (isCodexKind(kind) || kind === OPENCODE_KIND || kind === "dsh" || kind === "dshDesktop")
             ? { catalog: () => backend.sessionConfiguration!(target.cwd, "session-only") } : {}),
-        }, authorization);
+        });
         const stamp = kind === AGY_KIND && outcome.applied ? this.#agy?.workerConfigurationStamp(runtimeId) : undefined;
         return stamp ? { ...outcome, agyBinding: stamp } : outcome;
       },
@@ -4149,8 +4232,8 @@ export class HostService {
       },
       readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
-      respondApproval: async ({ runtimeId, requestId, extensionId, decision, once, mcpAlways }) =>
-        this.#botRespondApproval(runtimeId, requestId, extensionId, decision, once, mcpAlways),
+      respondApproval: async ({ runtimeId, requestId, extensionId, decision, optionId }) =>
+        this.#botRespondApproval(runtimeId, requestId, extensionId, decision, optionId),
       publishBotNotice: (botId, notice) => {
         this.#botBackend?.publishNotice(botId, notice);
         if (notice.kind === "suggestion") return; // Chat only, never an approval push.
@@ -4195,7 +4278,19 @@ export class HostService {
         let workerCatalog: Awaited<ReturnType<NonNullable<AgentBackend["sessionConfiguration"]>>> | undefined;
         let activateConfiguration = kind === AGY_KIND || (isCodexKind(kind) && !codexWorker) ? undefined : configuration;
 
-        if (isWorkerPurpose && target.type === "resume") this.#botWorkerSessions.add(target.sessionId);
+        const pendingSessions: string[] = [];
+        const pendingRuntimes: string[] = [];
+        const trackPendingSession = (sid: string | undefined) => {
+          if (!sid || isBotRuntimeId(sid)) return;
+          this.#pendingBotWorkerSessions.add(sid);
+          pendingSessions.push(sid);
+        };
+        const trackPendingRuntime = (rid: string | undefined) => {
+          if (!rid || isBotRuntimeId(rid)) return;
+          this.#pendingBotWorkerRuntimes.add(rid);
+          pendingRuntimes.push(rid);
+        };
+        if (isWorkerPurpose && target.type === "resume") trackPendingSession(target.sessionId);
         let createdId: string | undefined;
         const recordCreation = (id: string | undefined) => {
           if (!freshWorker) return;
@@ -4203,11 +4298,10 @@ export class HostService {
             throw new BotError("后端未返回独立的新工人会话");
           }
           createdId = id;
-          this.#botWorkerSessions.add(id);
+          trackPendingSession(id);
         };
         const context: AgentActivateContext = {
           deviceId: "host:bot", legacyCodexSpawn: false, spawnMode: kind === "claude" ? "tui" : "headless",
-          ...(activateConfiguration ? { configuration: activateConfiguration } : {}),
           ...(requireCurrent ? { requireCurrent } : {}),
           ...(freshWorker ? { onCreated: async ({ sessionId }) => recordCreation(sessionId) } : {}),
         };
@@ -4229,10 +4323,11 @@ export class HostService {
                 const saved = await this.#sessionConfigurations.read(kind, target.cwd, catalog.binding);
                 for (const id of savedCodexPermissionIds) {
                   const value = saved.values.permissions?.[id];
-                  if (value !== undefined) permissions[id] = value;
+                  if (value === undefined) continue;
+                  if (!validCodexWorkerPermissions({ [id]: value }, false)) throw new BotError("已保存的权限不适用于 Codex 子会话，请在 Bot 设置中重新选择");
+                  permissions[id] = value;
                 }
               }
-              if (!validCodexWorkerPermissions(permissions, false)) throw new BotError("已保存的权限不适用于 Codex 子会话，请在 Bot 设置中重新选择");
               // Project binding limits where the Bot may dispatch, not the worker's sandbox.
               if (permissions.sandbox === "dangerFullAccess") {
                 if (permissions.network === "enabled") delete permissions.network;
@@ -4257,6 +4352,7 @@ export class HostService {
             if (!backend.sessionConfiguration) throw new BotError("没有可核实的原生启动权限目录");
             releaseProvider = await this.#providerGate.enter(providerGroup(kind));
             workerCatalog = await backend.sessionConfiguration(target.cwd, "session-only");
+            activateConfiguration = { ...activateConfiguration, permissions: launchPermissions };
             validateSessionConfiguration(workerCatalog, { permissions: launchPermissions });
             context.requireCurrent = checkLaunch;
             checkLaunch();
@@ -4267,8 +4363,7 @@ export class HostService {
             const catalog = kind === AGY_KIND ? undefined : workerCatalog ?? await backend.sessionConfiguration?.(target.cwd, "session-only");
             if (kind === AGY_KIND || catalog?.binding === "dsh-acp") {
               context.workerSelection = requested;
-              delete context.configuration;
-              activateConfiguration = undefined;
+              activateConfiguration = launchPermissions ? { permissions: launchPermissions } : undefined;
             } else {
               if (!catalog) throw new BotError(`${kind} 无可验证的原生模型目录`);
               selected = resolveWorkerCatalog(catalog, requested);
@@ -4279,7 +4374,7 @@ export class HostService {
             context.requireCurrent = checkLaunch;
             checkLaunch();
           }
-          if (launchBinding !== undefined && workerCatalog?.binding !== launchBinding) throw new BotError("启动权限后端已变化，请重新派工并确认");
+          if (launchBinding !== undefined && workerCatalog?.binding !== launchBinding) throw new BotError("启动权限后端已变化，请重新派工");
           if (activateConfiguration) context.configuration = activateConfiguration;
           if (codexWorker) {
             context.requireCurrent = checkLaunch;
@@ -4305,8 +4400,8 @@ export class HostService {
           if (sessionId) found = await this.#waitForBotRuntime(backend, sessionId, freshWorker ? beforeIds : undefined, launchPermissions);
           if (!found?.runtimeId) throw new BotError(`${kind} 会话已激活但未能上线，请重试`);
           if (isWorkerPurpose) {
-            this.#botWorkerRuntimes.add(found.runtimeId);
-            if (found.sessionId) this.#botWorkerSessions.add(found.sessionId);
+            trackPendingRuntime(found.runtimeId);
+            if (found.sessionId) trackPendingSession(found.sessionId);
             const liveMeta = this.#runtimesSnapshot().find(r => r.runtimeId === found!.runtimeId);
             if (liveMeta) {
               this.#publishRuntimeEvent(liveMeta.runtimeId, { type: "runtime.metadata", metadata: liveMeta });
@@ -4333,6 +4428,8 @@ export class HostService {
           }
           if (binding && !binding.blocked) assertWorkerSelection(binding.confirmed, workerLiveSelection(kind, found));
         } catch (error) {
+          for (const rid of pendingRuntimes) this.#pendingBotWorkerRuntimes.delete(rid);
+          for (const sid of pendingSessions) this.#pendingBotWorkerSessions.delete(sid);
           // Some backends report creation before applying startup configuration.
           // On failure close only that fresh attachment, never a user session.
           if (createdId) {
@@ -4394,7 +4491,7 @@ export class HostService {
       peekAgyRuntime: () => this.#agy,
       claudeConfigDir: () => this.#claudeConfigDir,
       onExternalEngineSessionBound: (_botId, engineKind, engineSessionId) => {
-        this.#botWorkerSessions.add(engineSessionId);
+        this.#botEngineSessions.add(engineSessionId);
         if (engineKind === "agy") {
           this.#agy?.registerHiddenSessionId(engineSessionId);
         }
@@ -4412,7 +4509,9 @@ export class HostService {
   }
 
   #freshWorkerRuntime(runtimeId: string, sessionId: string | null, kind: AgentKind | null): RuntimeMetadata | undefined {
-    if (!sessionId || !this.#botWorkerSessions.has(sessionId) || !this.#botWorkerRuntimes.has(runtimeId)) return undefined;
+    const knownSession = Boolean(sessionId && (this.#botWorkerSessions.has(sessionId) || this.#pendingBotWorkerSessions.has(sessionId)));
+    const knownRuntime = this.#botWorkerRuntimes.has(runtimeId) || this.#pendingBotWorkerRuntimes.has(runtimeId);
+    if (!sessionId || !knownSession || !knownRuntime) return undefined;
     if (!this.#backends.some(b => b.kind === kind && b.ownsRuntime(runtimeId))) return undefined;
     return this.#runtimesSnapshot().find(r => r.runtimeId === runtimeId && r.sessionId === sessionId);
   }
@@ -6365,7 +6464,9 @@ export class HostService {
     };
     requireCurrent();
     if (live[0] === selected) {
-      this.#sendActivated(deviceId, requestId, selected.kind, selected.servingActivation(route.threadId)!, id);
+      const serving = selected.servingActivation(route.threadId)!;
+      this.#notifyBotActivatedResume(selected, serving.sessionId ?? selected.legacySessionIdFor(route.threadId));
+      this.#sendActivated(deviceId, requestId, selected.kind, serving, id);
       return;
     }
     // Never end another connection to satisfy a mode choice. A loaded peer may
@@ -6380,6 +6481,7 @@ export class HostService {
     // between the observation and resume (including clients outside Orbis).
     const activated = await selected.activateNative({ type: "resume", sessionId: route.threadId }, { ...context, requireCurrent });
     this.#invalidateCatalog();
+    this.#notifyBotActivatedResume(selected, activated.sessionId ?? selected.legacySessionIdFor(route.threadId));
     this.#sendActivated(deviceId, requestId, selected.kind, activated, id);
   }
 
@@ -6399,6 +6501,8 @@ export class HostService {
   #busyBotTarget(backend: AgentBackend, identities: Set<string>) {
     return this.#runtimesSnapshot().some(r => identities.has(r.sessionId ?? r.runtimeId) || identities.has(r.runtimeId)) ||
       [...identities].some(id => this.#botWorkerSessions.has(id) || this.#botWorkerRuntimes.has(id) ||
+        this.#pendingBotWorkerSessions.has(id) || this.#pendingBotWorkerRuntimes.has(id) ||
+        this.#botEngineSessions.has(id) || this.#botEngineRuntimes.has(id) ||
         this.#agentFacts.hasUnfinishedSession(backend.kind, id) ||
         (backend instanceof CodexRuntime && this.#agentFacts.hasUnfinishedSession(backend.kind === "codex" ? "codexDesktop" : "codex", id)));
   }
@@ -6749,6 +6853,7 @@ export class HostService {
           if (backend.kind === OPENCLAW_KIND) requireCurrent();
           // 恢复会话会把它带进活跃 thread 目录（Codex），同样要失效缓存。
           this.#invalidateCatalog();
+          this.#notifyBotActivatedResume(backend, activated.sessionId ?? target.sessionId);
           this.#sendActivated(deviceId, requestId, backend.kind, activated);
           return;
         } catch (error) {
@@ -7117,7 +7222,7 @@ export class HostService {
 
   readonly #pushWakeReceipts = new PushWakeReceipts();
   #wakeDevices(category: "task-completed" | "approval-requested", eventId: string, runtimeId: string, sessionId?: string): void {
-    if (this.#isBotWorkerRuntime(runtimeId, sessionId)) return;
+    if (this.#isBotWorkerRuntime(runtimeId, sessionId) || this.#isBotEngineRuntime(runtimeId, sessionId)) return;
     if ((runtimeId.startsWith(OPENCLAW_PREFIX) || runtimeId.startsWith("hermes:")) || !this.#pushWakeReceipts.observe(category, eventId)) return;
     // APNS-L19: capture each phone's interest at the semantic edge. Defer the
     // reachability probe until the event has been queued for its E2E recipients.
@@ -7236,9 +7341,33 @@ export class HostService {
     }
   }
 
+  #notifyBotActivatedResume(backend: AgentBackend, sessionId: string | undefined): void {
+    const manager = this.#options.botManager;
+    if (!manager || !sessionId) return;
+    const snapshot = this.#runtimesSnapshot();
+    const rt = snapshot.find(r => r.sessionId === sessionId && backend.ownsRuntime(r.runtimeId))
+      ?? snapshot.find(r => r.sessionId === sessionId);
+    if (!rt) return;
+    const st = rt.status;
+    void manager.observeRuntimeUpdate({
+      online: true,
+      agentKind: backend.kind,
+      runtimeId: rt.runtimeId,
+      sessionId: rt.sessionId ?? sessionId,
+      cwd: rt.cwd,
+      ...(rt.runtimeId.startsWith("claude:") ? { localWait: this.#claudeModsBridge.statusOf(rt.runtimeId) === "waiting_local_interaction" } : {}),
+      ...(st === "waiting_local_interaction"
+        ? { reconcileApprovals: true }
+        : st === "idle" || st === "running" || st === "error"
+          ? { status: st }
+          : {}),
+    }).catch(() => undefined);
+  }
+
   #broadcastDeviceMessage(message: RelayToDeviceMessage): void {
     if (message.type === "runtime.offline") {
       // Reclaim the connection immediately. Only the worker-facing reminder is debounced.
+      this.#pendingBotWorkerRuntimes.delete(message.runtimeId);
       const scope = this.#agentFacts.scopeOf(message.runtimeId);
       void this.#options.botManager?.observeRuntimeUpdate({
         runtimeId: message.runtimeId, status: "offline",
@@ -7253,10 +7382,13 @@ export class HostService {
       const rt = message.runtime;
       const st = rt.status;
       const scope = this.#agentFacts.scopeOf(rt.runtimeId);
+      const agentKind = scope?.kind === "agent"
+        ? scope.key.agentKind
+        : this.#backends.find(b => b.ownsRuntime(rt.runtimeId))?.kind;
       void this.#options.botManager?.observeRuntimeUpdate({
         online: true,
         ...(rt.runtimeId.startsWith("claude:") ? { localWait: this.#claudeModsBridge.statusOf(rt.runtimeId) === "waiting_local_interaction" } : {}),
-        ...(scope?.kind === "agent" ? { agentKind: scope.key.agentKind } : {}),
+        ...(agentKind ? { agentKind } : {}),
         runtimeId: rt.runtimeId,
         sessionId: rt.sessionId ?? null,
         cwd: rt.cwd,

@@ -4,16 +4,19 @@ import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai";
 import {
   BOT_ENGINE_KINDS,
+  ChatMessageSchema,
   DEVICE_FEATURE_AGY,
   HostBotSnapshotSchema,
   RuntimeEventSchema,
   RuntimeMetadataSchema,
+  WIRE_LIVE_LIMIT_BYTES,
   botRuntimeId,
   type AgentKind,
   type AgentPermissionsState,
   type BotDispatchItem,
   type BotEngineKind,
   type BotEngineOption,
+  type ChatMessage,
   type RuntimeEvent,
   type RuntimeMetadata,
 } from "@orbis/protocol";
@@ -159,6 +162,10 @@ class MockExternalEngineAdapter implements BotEngineAdapter {
 
   async readPersistedTranscript(): Promise<BotCoreTranscriptMessage[]> {
     return [...this.#transcript];
+  }
+
+  setPersistedTranscript(entries: readonly BotCoreTranscriptMessage[]): void {
+    this.#transcript = [...entries];
   }
 
   async prompt(text: string, options?: BotEnginePromptOptions): Promise<string> {
@@ -404,6 +411,221 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     }
   });
 
+  // A native binding can arrive just before reset enqueues its ledger write,
+  // yet finish loading the ledger after reset. The adapter identity is unchanged.
+  it("discards a queued old binding across same-engine reset and accepts the next session", async () => {
+    const { fleet, stateDir, boundSessions } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const adapter = manager.engineAdapter as MockExternalEngineAdapter;
+    const ledgerId = async () => JSON.parse(await readFile(join(stateDir, "bots", "reviewer", "orbis-bot.json"), "utf8")).engineSessionId;
+    await manager.recordExternalEngineSession("agy:first", adapter);
+    let pending: Promise<void> | undefined;
+    vi.spyOn(manager, "ensureEngineAdapter").mockImplementationOnce(() => {
+      queueMicrotask(() => { pending = manager.recordExternalEngineSession("agy:obsolete", adapter); });
+      return Promise.resolve(adapter);
+    });
+    await manager.resetSession();
+    expect(pending).toBeDefined();
+    await pending;
+    expect(manager.engineAdapter).toBe(adapter);
+    expect(await ledgerId()).toBeNull();
+    expect(boundSessions.map(s => s.engineSessionId)).toEqual(["agy:first"]);
+    adapter.emit({ type: "session_bound", engineSessionId: "agy:new" });
+    await vi.waitFor(() => expect(boundSessions.map(s => s.engineSessionId)).toEqual(["agy:first", "agy:new"]));
+    expect(await ledgerId()).toBe("agy:new");
+  });
+
+  // A failed native reset must not leave the reused adapter permanently muted.
+  it("keeps capability events subscribed if the same adapter fails to reset", async () => {
+    const { fleet, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const adapter = manager.engineAdapter as MockExternalEngineAdapter;
+    vi.spyOn(adapter, "resetSession").mockRejectedValueOnce(new Error("transcript cleanup failed"));
+    await expect(manager.resetSession()).rejects.toThrow("transcript cleanup failed");
+    collector.metadata.length = 0;
+    adapter.emit({ type: "capabilities_changed", capabilities: adapter.getCachedCapabilities() });
+    expect(collector.metadata.map(m => m.runtimeId)).toEqual([manager.runtimeId]);
+  });
+
+  // Cold reset must cancel a blocked restore, then serialize new subscriptions
+  // behind native cleanup. No stale session should ever be announced.
+  it("replaces an in-flight cold restore without publishing pre-reset history", async () => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const { botId, runtimeId, engineAdapter } = manager;
+    await backend.takeBotOffline(botId);
+    collector.metadata.length = 0;
+    collector.events.length = 0;
+    let releaseRead!: () => void, releaseReset!: () => void;
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    const resetGate = new Promise<void>(resolve => { releaseReset = resolve; });
+    const read = vi.spyOn(engineAdapter, "readPersistedTranscript").mockImplementationOnce(async () => {
+      await readGate;
+      return [{ role: "assistant", text: "obsolete history", timestamp: 1 }];
+    });
+    const reset = vi.spyOn(engineAdapter, "resetSession").mockImplementationOnce(() => resetGate);
+    const old = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    const clearing = manager.resetSession();
+    await vi.waitFor(() => expect(reset).toHaveBeenCalledTimes(1));
+    const subscriber = backend.ensureBotOnline(botId);
+    releaseRead();
+    expect(await old).toBeNull();
+    expect(collector.metadata.filter(m => m.runtimeId === runtimeId)).toEqual([]);
+    expect(collector.events.filter(e => e.runtimeId === runtimeId)).toEqual([]);
+    expect(read).toHaveBeenCalledTimes(1);
+    releaseReset();
+    await clearing;
+    expect(await subscriber).toEqual({ runtimeId, sessionId: runtimeId });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(collector.metadata.filter(m => m.runtimeId === runtimeId)).toHaveLength(1);
+  });
+
+  // Refresh may be loading an adapter's transcript when a newer switch wins.
+  // The late read must not repopulate the new session even on the same route.
+  it("drops an old metadata restore when another engine resets the runtime", async () => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    const { botId, runtimeId } = manager;
+    vi.spyOn(backend, "resetBotSession").mockResolvedValueOnce(undefined);
+    await manager.configure({ engineKind: "agy" });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const read = vi.spyOn(manager.engineAdapter, "readPersistedTranscript").mockImplementationOnce(async () => {
+      await gate;
+      return [{ role: "assistant", text: "wrong engine", timestamp: 1 }];
+    });
+    const refreshing = backend.refreshBotMetadata(botId);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    await manager.configure({ engineKind: "codex" });
+    release();
+    await refreshing;
+    backend.dispatchCommand(runtimeId, "verify-clean", {
+      type: "session.sync", sessionId: runtimeId, syncId: "clean", range: "preview",
+    });
+    const snapshot = await collector.waitForEvent<Extract<RuntimeEvent, { type: "session.snapshot" }>>(
+      row => row.runtimeId === runtimeId && row.event.type === "session.snapshot" && row.event.syncId === "clean",
+    );
+    expect(snapshot.entries).toEqual([]);
+  });
+
+  // Claude fills its catalog cache without emitting a second native event. A
+  // permission change during the read must not permanently suppress the menus.
+  it("publishes a slow Claude catalog after a faster permission update", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const { fleet, collector } = await createMultiEngineHarness({
+      adapterOverrides: () => ({ models: [], thinkingLevels: [] }),
+      onAdapterCreated: adapter => {
+        const cached = adapter.getCachedCapabilities.bind(adapter);
+        vi.spyOn(adapter, "getCapabilities").mockImplementation(async () => {
+          await gate;
+          vi.spyOn(adapter, "getCachedCapabilities").mockImplementation(() => ({
+            ...cached(), models: [{ value: "opus", label: "Opus" }, { value: "sonnet", label: "Sonnet" }],
+            thinkingLevels: [{ value: "low", label: "Low" }, { value: "high", label: "High" }],
+          }));
+          return adapter.getCachedCapabilities();
+        });
+      },
+    });
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "claude" });
+    const adapter = manager.engineAdapter as MockExternalEngineAdapter;
+    expect(adapter.getCapabilities).toHaveBeenCalled();
+    collector.events.length = 0;
+    await adapter.setPermissionMode("acceptEdits");
+    const menu = (loaded: boolean) => collector.waitForEvent<Extract<RuntimeEvent, { type: "runtime.capabilities" }>>(
+      row => row.runtimeId === manager.runtimeId && row.event.type === "runtime.capabilities" &&
+        row.event.capabilities.commands.some(c => c.name === "model") === loaded,
+    );
+    expect((await menu(false)).capabilities.commands.map(c => c.name)).toContain("permission");
+    release();
+    expect((await menu(true)).capabilities.commands.map(c => c.name)).toEqual(expect.arrayContaining(["model", "thinking", "permission"]));
+    expect(adapter.getCachedCapabilities().currentPermissionMode).toBe("acceptEdits");
+  });
+
+  // A state subscription may be the first reader of a cold secondary Bot.
+  // Invalidation must work even when there is no #active session to remove.
+  it.each(["disable", "delete", "stop"])("does not resurrect a cold Bot after %s during restore", async action => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    await backend.takeBotOffline(manager.botId);
+    const { runtimeId, botId } = manager;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const restore = vi.spyOn(manager.engineAdapter, "readPersistedTranscript").mockImplementationOnce(async () => {
+      await gate;
+      return [];
+    });
+    collector.metadata.length = 0;
+    collector.events.length = 0;
+    const pending = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(1));
+    if (action === "disable") await manager.configure({ enabled: false });
+    else if (action === "delete") await fleet.delete(botId);
+    else await backend.stop();
+    release();
+    expect(await pending).toBeNull();
+    expect(backend.directoryEntries().some(r => r.runtimeId === runtimeId)).toBe(false);
+    expect(collector.metadata.some(r => r.runtimeId === runtimeId)).toBe(false);
+    expect(collector.events.some(e => e.runtimeId === runtimeId)).toBe(false);
+  });
+
+  // A cancelled read's finally must not remove the replacement activation.
+  it("shares only the new online generation after offline and recovers secondary permissions", async () => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const { botId, runtimeId } = manager;
+    await backend.takeBotOffline(botId);
+    collector.metadata.length = 0;
+    const releases: Array<() => void> = [];
+    const restore = vi.spyOn(manager.engineAdapter, "readPersistedTranscript").mockImplementation(() =>
+      new Promise(resolve => releases.push(() => resolve([]))));
+    const old = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    await backend.takeBotOffline(botId);
+    const fresh = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    releases[0]!();
+    expect(await old).toBeNull();
+    const concurrent = backend.ensureBotOnline(botId);
+    releases[1]!();
+    for (const result of await Promise.all([fresh, concurrent])) expect(result).toEqual({ runtimeId, sessionId: runtimeId });
+    expect(restore).toHaveBeenCalledTimes(2);
+    expect(collector.metadata.filter(r => r.runtimeId === runtimeId)).toHaveLength(1);
+    expect(backend.directoryEntries().find(r => r.runtimeId === runtimeId)?.permissionManagement).toBeDefined();
+  });
+
+  // No previous active session is required to publish controls. A late native
+  // binding from the old adapter must not overwrite the next engine's ledger.
+  it("brings a cold secondary foreman online on switch and ignores obsolete bindings", async () => {
+    const { fleet, backend, boundSessions } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await backend.takeBotOffline(manager.botId);
+    expect(backend.runtimeStatus(manager.runtimeId)).toBe("offline");
+    await manager.configure({ engineKind: "agy" });
+    expect(backend.directoryEntries().find(r => r.runtimeId === manager.runtimeId)?.permissionManagement).toBeDefined();
+    const previous = manager.engineAdapter;
+    await manager.configure({ engineKind: "codex" });
+    await manager.recordExternalEngineSession("agy:late", previous);
+    expect(boundSessions).toEqual([]);
+    expect(manager.engineKind).toBe("codex");
+    expect(fleet.defaultManager.engineKind).toBe("orbis");
+  });
+
   it("switches engines (orbis -> claude -> codex), retires old engineSessionId, resets chat entries, and preserves soul/memory/projectDirs/items", async () => {
     const stateDir = await makeTempDir("orbis-switch-engine-");
     const projectDir = join(stateDir, "project");
@@ -517,6 +739,7 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     await vi.waitFor(async () => {
       const owned = await fleet.defaultManager.ownedTargetSet();
       expect(owned.sessionIds).toContain("claude-ext-sess-99");
+      expect(owned.engineSessionIds).toContain("claude-ext-sess-99");
     });
     expect(boundSessions).toContainEqual({
       botId,
@@ -547,14 +770,17 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     expect(toCodex.snapshot.engineKind).toBe("codex");
     expect(claudeAdapter!.closed).toBe(true);
 
-    // Old Claude session ID must remain retired in ownedTargetSet(), managedSessionIds, and internal-state.json.
+    // Old Claude session ID must remain retired in ownedTargetSet(), engineSessionIds, managedSessionIds, and internal-state.json.
     const ownedAfter = await fleet.defaultManager.ownedTargetSet();
     expect(ownedAfter.sessionIds).toContain("claude-ext-sess-99");
+    expect(ownedAfter.engineSessionIds).toContain("claude-ext-sess-99");
+    expect((await fleet.collectOwnedTargets()).engineSessionIds).toContain("claude-ext-sess-99");
     expect(toCodex.snapshot.managedSessionIds).toContain("claude-ext-sess-99");
     const internalState = JSON.parse(
       await readFile(join(stateDir, "bot", "internal-state.json"), "utf8"),
-    ) as { retiredBotSessionIds?: string[] };
+    ) as { retiredBotSessionIds?: string[]; retiredEngineSessionIds?: string[] };
     expect(internalState.retiredBotSessionIds).toContain("claude-ext-sess-99");
+    expect(internalState.retiredEngineSessionIds).toContain("claude-ext-sess-99");
 
     // Chat entries must have been reset on engine switch.
     backend.dispatchCommand(botRt, "cmd-sync-after", {
@@ -1596,5 +1822,185 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
 
     expect(statesOf("msg-q-2")).toEqual(["accepted", "rejected"]);
     expect(statesOf("msg-q-3")).toEqual(["accepted", "delivered"]);
+  });
+
+  // AGY/external Bot engines without turn_boundary must segment long turns live and restore oversized transcripts without wireTruncation.
+  it("segments long AGY Bot turns live without truncation and restores oversized transcripts cleanly on restart", async () => {
+    const { fleet, backend, collector, adapters } = await createMultiEngineHarness();
+
+    const created = await fleet.create({ name: "LongAgyBot", engineKind: "agy" });
+    expect(created.status).toBe("applied");
+    const botId = created.snapshot.botId!;
+    const botRt = botRuntimeId(botId);
+    const agyAdapter = adapters.find((a) => a.init.botId === botId && a.kind === "agy")!;
+    expect(agyAdapter).toBeDefined();
+
+    await backend.ensureBotOnline(botId);
+
+    let releaseTurn!: () => void;
+    const waitRelease = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    let streamedReached!: () => void;
+    const waitStreamed = new Promise<void>((resolve) => {
+      streamedReached = resolve;
+    });
+
+    const longThinking = "深度分析🧭".repeat(960); // ~15 KiB (> 8 KiB live limit)
+    const longText = "分段输出🎉".repeat(960); // ~15 KiB (> 8 KiB live limit)
+
+    agyAdapter.promptHandler = async (self) => {
+      self.emit({ type: "thinking_delta", delta: longThinking });
+      self.emit({ type: "thinking_delta", delta: "思考尾" });
+      self.emit({ type: "tool_start", toolCallId: "agy-tc-1", toolName: "read", args: { path: "README.md" } });
+      self.emit({ type: "tool_end", toolCallId: "agy-tc-1", toolName: "read", isError: false, resultText: "ok" });
+      self.emit({ type: "text_delta", delta: longText });
+      self.emit({ type: "text_delta", delta: "正文尾" });
+      streamedReached();
+      await waitRelease;
+      return `${longText}正文尾`;
+    };
+
+    expect(
+      backend.dispatchCommand(botRt, "cmd-agy-long", {
+        type: "user_message",
+        text: "run long agy turn",
+        messageId: "msg-agy-long",
+      }),
+    ).toBe("handled");
+
+    await waitStreamed;
+
+    // Mid-turn preview must show the untruncated tail in live and already hold committed segments + finished tool in history.
+    backend.dispatchCommand(botRt, "cmd-agy-mid-sync", {
+      type: "session.sync",
+      sessionId: botRt,
+      syncId: "sync-agy-mid",
+      range: "preview",
+    });
+    const midSnap = await collector.waitForEvent<Extract<RuntimeEvent, { type: "session.snapshot" }>>(
+      ({ runtimeId, event }) =>
+        runtimeId === botRt && event.type === "session.snapshot" && event.syncId === "sync-agy-mid",
+    );
+    expect(midSnap.live?.messages).toHaveLength(1);
+    expect(midSnap.live?.messages[0]?.message.content[0]).toMatchObject({
+      type: "text",
+      text: expect.stringMatching(/正文尾$/u),
+    });
+    expect("truncated" in (midSnap.live?.messages[0]?.message.content[0] ?? {})).toBe(false);
+    expect(midSnap.entries.every((e) => e.data.wireTruncation === undefined)).toBe(true);
+    expect(
+      collector.events.some(({ runtimeId, event }) => runtimeId === botRt && event.type === "turn.finished"),
+    ).toBe(false);
+
+    releaseTurn();
+    const finished = await collector.waitForEvent<Extract<RuntimeEvent, { type: "turn.finished" }>>(
+      ({ runtimeId, event }) => runtimeId === botRt && event.type === "turn.finished",
+    );
+    expect(finished.outcome).toBe("completed");
+    const liveMessages = await Promise.all(
+      (finished.persistedMessages ?? []).map(async ({ entryId }) =>
+        ChatMessageSchema.parse((await backend.readSessionEntry(botRt, botRt, entryId))?.data.message) as ChatMessage,
+      ),
+    );
+    expect(liveMessages.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(liveMessages.filter((m) => m.role === "tool")).toHaveLength(1);
+    expect(
+      liveMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "text").map((b) => b.text).join(""),
+    ).toBe(`${longText}正文尾`);
+
+    // Simulate Host restart with an oversized (> 24 KiB each) persisted transcript in the AGY adapter.
+    const hugeThinking = "重启恢复思考🧠".repeat(1_800);
+    const hugeText = "重启恢复正文🚀".repeat(1_800);
+    agyAdapter.setPersistedTranscript([
+      { role: "user", text: "after restart prompt", timestamp: 10_000 },
+      { role: "assistant", thinking: hugeThinking, text: hugeText, timestamp: 11_000 },
+    ]);
+
+    await backend.takeBotOffline(botId, "restart_test");
+    await backend.ensureBotOnline(botId);
+
+    const restoredEntries: Extract<RuntimeEvent, { type: "session.snapshot" }>["entries"] = [];
+    let beforeEntryId: string | undefined;
+    for (let page = 0; page < 12; page++) {
+      const syncId = `sync-agy-restore-${page}`;
+      backend.dispatchCommand(botRt, `cmd-${syncId}`, {
+        type: "session.sync",
+        sessionId: botRt,
+        syncId,
+        range: beforeEntryId ? "history" : "preview",
+        ...(beforeEntryId ? { beforeEntryId } : {}),
+      });
+      const snap = await collector.waitForEvent<Extract<RuntimeEvent, { type: "session.snapshot" }>>(
+        ({ runtimeId, event }) => runtimeId === botRt && event.type === "session.snapshot" && event.syncId === syncId,
+      );
+      restoredEntries.unshift(...snap.entries);
+      if (!snap.hasOlder || snap.entries.length === 0) break;
+      beforeEntryId = snap.entries[0]!.entryId;
+    }
+
+    expect(restoredEntries.every((e) => e.data.wireTruncation === undefined)).toBe(true);
+    const segmentLimit = WIRE_LIVE_LIMIT_BYTES / 2;
+    const restoredMessages = restoredEntries.map((e) => ChatMessageSchema.parse(e.data.message) as ChatMessage);
+    for (const msg of restoredMessages.filter((m) => m.role === "assistant")) {
+      expect(msg.content).toHaveLength(1);
+      const block = msg.content[0]!;
+      if ("text" in block) {
+        expect(Buffer.byteLength(block.text, "utf8")).toBeLessThanOrEqual(segmentLimit);
+        expect(Buffer.from(block.text, "utf8").toString("utf8")).toBe(block.text);
+      }
+    }
+    expect(
+      restoredMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "thinking").map((b) => b.text).join(""),
+    ).toBe(hugeThinking);
+    expect(
+      restoredMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "text").map((b) => b.text).join(""),
+    ).toBe(hugeText);
+  });
+
+  // Worker session IDs must stay in sessionIds (for ordinary device filtering) without polluting engineSessionIds.
+  it("separates foreman engineSessionIds from dispatched worker sessionIds in owned targets", async () => {
+    const stateDir = await makeTempDir("orbis-bot-owned-sep-");
+    const fleet = new BotFleetManager(stateDir, {
+      modelResolver: makeEmptyModelResolver(),
+    });
+    fleets.push(fleet);
+    const manager = fleet.defaultManager;
+    await manager.recordExternalEngineSession("agy:foreman-old");
+    await manager.recordExternalEngineSession("agy:foreman-current");
+    const ledgerPath = join(stateDir, "orbis-bot.json");
+    const ledger = JSON.parse(await readFile(ledgerPath, "utf8")) as { items: unknown[] };
+    ledger.items.push({
+      id: "item-agy-worker-1",
+      title: "AGY worker",
+      repoPath: stateDir,
+      cwd: stateDir,
+      branch: null,
+      agentKind: "agy",
+      sessionId: "agy:worker-sess-1",
+      runtimeId: null,
+      status: "completed",
+      summary: "done",
+      pendingPrompt: null,
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    await writeFile(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`, "utf8");
+
+    const reloaded = new BotFleetManager(stateDir, {
+      modelResolver: makeEmptyModelResolver(),
+    });
+    fleets.push(reloaded);
+    const owned = await reloaded.defaultManager.ownedTargetSet();
+    expect(owned.sessionIds).toEqual(
+      expect.arrayContaining(["agy:foreman-old", "agy:foreman-current", "agy:worker-sess-1"]),
+    );
+    expect(owned.engineSessionIds).toEqual(expect.arrayContaining(["agy:foreman-old", "agy:foreman-current"]));
+    expect(owned.engineSessionIds).not.toContain("agy:worker-sess-1");
+
+    const fleetOwned = await reloaded.collectOwnedTargets();
+    expect(fleetOwned.sessionIds).toContain("agy:worker-sess-1");
+    expect(fleetOwned.engineSessionIds).toEqual(expect.arrayContaining(["agy:foreman-old", "agy:foreman-current"]));
+    expect(fleetOwned.engineSessionIds).not.toContain("agy:worker-sess-1");
   });
 });

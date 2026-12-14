@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { RuntimeSlashCommandArgumentSchema, type AgentCapabilityItem, type AgentKind, type RuntimeCommand,
   type RuntimeEvent, type RuntimeMetadata, type SessionConfigurationCatalog } from "@orbis/protocol";
-import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { isCodexKind } from "./codex-history-catalog.js";
 import { resolveWorkerChoice, type WorkerSelection } from "./bot-worker-selection.js";
 
@@ -19,11 +18,10 @@ export type WorkerPort = {
 };
 export type WorkerControlResult = {
   ok: boolean;
-  status: "current" | "confirmed" | "next_turn" | "needs_interrupt" | "needs_confirmation" | "idle_required" |
+  status: "current" | "confirmed" | "next_turn" | "needs_interrupt" | "idle_required" |
     "unsupported" | "failed" | "unconfirmed" | "timing_unconfirmed" | "partial";
   error?: string;
   interrupted?: boolean;
-  confirmationKey?: string;
   state?: ReturnType<typeof settingsView>;
   applied?: WorkerSelection;
   agyBinding?: { generation: string; revision: number };
@@ -108,7 +106,7 @@ export class WorkerControlLane {
     });
   }
 
-  async run(target: WorkerTarget, request: WorkerSettings, port: WorkerPort, authorization?: string): Promise<WorkerControlResult> {
+  async run(target: WorkerTarget, request: WorkerSettings, port: WorkerPort): Promise<WorkerControlResult> {
     const { runtimeId, agentKind: kind } = target;
     const { permission, model, thinking } = request;
     const write = !!permission || model !== undefined || thinking !== undefined;
@@ -146,22 +144,15 @@ export class WorkerControlLane {
         return { ...unsupported("会话没有可核实的原生选项"), state };
       }
       const hot = permission && kind === "agy";
-      if (permission && isCodexKind(kind) && !validCodexWorkerPermissions({ [permission.settingId]: permission.value }, false)) {
-        return { ...unsupported("Bot 不允许此 Codex 权限选项"), state };
-      }
       if (state.active && !permission && ((model && state.whileRunning.model === "idle_required") ||
           (thinking && state.whileRunning.thinking === "idle_required"))) {
         return { ok: false, status: "idle_required", error: "原生配置需等会话空闲", state };
       }
       const interrupt = !!permission && state.active && !hot && request.timing === "immediate";
-      if (interrupt && target.watched) return { ...unsupported("已跟踪的普通会话不能由 Bot 停止"), state };
       if (state.active && !hot && request.timing === "immediate" && (!interrupt || !isCodexKind(kind) || !state.currentTurn?.turnId)) {
         return { ok: false, status: "needs_interrupt", error: "无法安全热改或确认可中断的目标回合；未执行", state };
       }
       if (permission) {
-        const key = JSON.stringify([generation, runtimeId, target.sessionId, target.cwd, kind, request.itemId, permission.settingId,
-          permission.value, interrupt, state.currentTurn?.turnId, state.permissions?.settings.map(s => [s.id, s.currentValue])]);
-        if (authorization !== key) return { ok: false, status: interrupt ? "needs_interrupt" : "needs_confirmation", confirmationKey: key, state };
         if (interrupt) {
           await this.#command(runtimeId, port.send, { type: "stop" });
           interrupted = true;

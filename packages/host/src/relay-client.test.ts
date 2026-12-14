@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import type { AddressInfo } from "node:net";
+import type { AddressInfo, Socket } from "node:net";
 import { describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { PROTOCOL_VERSION } from "@orbis/protocol";
@@ -36,7 +36,98 @@ const expectHandshakeFailure = async (response: object, expected: RegExp, expect
   }
 };
 
+async function readyRelayOptions(server: WebSocketServer) {
+  await once(server, "listening");
+  server.on("connection", socket => socket.once("message", () => {
+    socket.send(JSON.stringify({ type: "runtime.ready", protocolVersion: PROTOCOL_VERSION, runtimeId: "host-1" }));
+  }));
+  return {
+    relayUrl: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    credential: "secret",
+    runtime: { runtimeId: "host-1", name: "Host", cwd: "/", status: "idle" as const },
+    onFrame: () => undefined,
+  };
+}
+
 describe("Host Relay handshake errors", () => {
+  // A reachable TCP peer can stop responding before the WebSocket upgrade. The
+  // authentication timeout is not running yet; the next dial must still happen.
+  it("redials after a stalled upgrade and authenticates on the replacement socket", async () => {
+    let attempts = 0;
+    let stalled: Socket | undefined;
+    const server = new WebSocketServer({
+      host: "127.0.0.1", port: 0,
+      verifyClient: (info, accept) => {
+        if (++attempts === 2) stalled = info.req.socket;
+        else accept(true);
+      },
+    });
+    const client = new HostRelayClient({
+      ...await readyRelayOptions(server),
+      openTimeoutMs: 250, maxReconnectDelayMs: 10,
+    });
+    try {
+      await client.start();
+      for (const socket of server.clients) socket.terminate();
+      await vi.waitFor(() => {
+        expect(attempts).toBe(3);
+        expect(client.state).toBe("connected");
+      }, { timeout: 2_000 });
+    } finally {
+      stalled?.destroy();
+      await client.stop();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  // stop() can race the same half-open upgrade. ws emits an asynchronous
+  // error on termination; no uncaught error or extra reconnect may escape.
+  it("stops while the initial upgrade is pending", async () => {
+    let stalled: Socket | undefined;
+    const server = new WebSocketServer({
+      host: "127.0.0.1", port: 0,
+      verifyClient: (info, accept) => {
+        if (stalled) accept(false);
+        else stalled = info.req.socket;
+      },
+    });
+    const client = new HostRelayClient(await readyRelayOptions(server));
+    const starting = client.start();
+    try {
+      await vi.waitFor(() => expect(stalled).toBeDefined());
+      const rejected = expect(starting).rejects.toThrow("Host Relay stopped");
+      await client.stop();
+      await rejected;
+      expect(client.state).toBe("closed");
+    } finally {
+      stalled?.destroy();
+      await client.stop();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  // Both missed pongs and abrupt peer closes can produce 1006. Preserve the
+  // local trigger without persisting a peer's arbitrary reason string.
+  it.each(["heartbeat_timeout", "socket_close"] as const)("distinguishes %s in disconnect diagnostics", async cause => {
+    const onStateChange = vi.fn();
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0, autoPong: false });
+    const client = new HostRelayClient({
+      ...await readyRelayOptions(server), onStateChange,
+      heartbeatIntervalMs: cause === "heartbeat_timeout" ? 50 : 0, reconnect: false,
+    });
+    try {
+      await client.start();
+      if (cause === "socket_close") {
+        for (const socket of server.clients) socket.close(1001, "do not log");
+      }
+      await vi.waitFor(() => expect(client.state).toBe("closed"));
+      expect(onStateChange).toHaveBeenCalledWith("reconnecting", { cause, closeCode: cause === "socket_close" ? 1001 : 1006 });
+    } finally {
+      await client.stop();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
   it("prompts an update when Relay sends the dedicated version error", async () => {
     await expectHandshakeFailure({
       type: "protocol.error",

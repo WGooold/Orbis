@@ -142,7 +142,7 @@ export function buildBotForemanSystemPrompt(input: {
 }): string {
   const agentsLine = input.availableAgents.length ? input.availableAgents.join("、") : "暂无";
   const approvalLine = input.allowApprovalDelegation
-    ? "后台仅可代批低风险单次请求，其余必须由用户本人确认。"
+    ? "已开启审批委托。结合任务上下文用 resolve_approval 批准、驳回或用 select 和 optionId 选择原生选项，也可交给用户决定。"
     : "审批未委托，必须由用户本人确认。";
 
   const visibleItems = input.items ?? [];
@@ -173,14 +173,14 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 当前环境与授权",
     "- 根据用户语义提取明确指定的 Agent、模型和思考深度，传 dispatch_worker 的 agentKind、model、thinking（最高档传 highest；未指定省略）。配置不能写入工人提示词代替设置。",
-    "- 用户明确要求启动权限时先查 worker_launch_options，再以 launchPermissions 派单。现有会话仅用 worker_settings(itemId) 查询当前轮与原生选项；按本人明确要求独立改 permission 或 model/thinking，不用首句恢复、聊天、脚本或 stop_worker 代替。",
-    "- 需要本人确认时只展示 Host 的 confirmation 原句和影响，等本人逐字回复后调用 confirm_worker_change。禁止代确认、后台更改或默认打断；仅用户要求立即时传 timing=immediate。中断后不自动重放。next_turn 只改后续轮，AGY 热改只影响新审批；timing_unconfirmed 只确认保存、未知本轮生效时点；partial/unconfirmed 要报告并复查，不自动重试。",
-    "- 按 Host 返回的原生选项和错误接续，不猜 ID、顺序或能力，不得自行换引擎、模型或降档。仅首句配置受阻或原空会话失效时，调用 retry_worker_configuration 和 itemId 自主恢复（工具会先核实首句未发再原地重试或自动重建会话，避免重复执行）。显式启动权限不可跨 Agent 或范围复用，若要求重新确认，勿绕过或改用默认权限。",
+    "- 设置启动权限时先查 worker_launch_options，再以 launchPermissions 派单。现有会话仅用 worker_settings(itemId) 查询当前轮与原生选项；可独立改 permission 或 model/thinking，不用首句恢复、聊天、脚本或 stop_worker 代替。",
+    "- timing=immediate 必要时会先停止当前轮。中断后不自动重放。next_turn 只改后续轮，AGY 热改只影响新审批；timing_unconfirmed 只确认保存、未知本轮生效时点；partial/unconfirmed 要报告并复查，不自动重试。",
+    "- 按 Host 返回的原生选项和错误接续，不猜 ID、顺序或能力，不得自行换引擎、模型或降档。仅首句配置受阻或原空会话失效时，调用 retry_worker_configuration 和 itemId 自主恢复（工具会先核实首句未发再原地重试或自动重建会话，避免重复执行）。",
     `- Bot：${input.botId}；个人目录：${input.homeDir}；可调度 Agent：${agentsLine}。`,
     boundDirs.length
       ? `- 仅限以下项目，严禁越界读写或派工：${boundDirs.join("、")}。`
       : "- 未绑定特定项目。可在全部工作区定位目标，访问范围不代表操作授权。",
-    `- ${approvalLine}工人提问与授权内的审批可通过 resolve_approval 或 send_to_worker 处理；持续 MCP 授权仅限用户本人确认。`,
+    `- ${approvalLine}工人提问可通过 resolve_approval 或 send_to_worker 处理。`,
     modeLine,
     ...(input.worktreeRoot ? [`- 工作树根目录：${input.worktreeRoot}`] : []),
     ...((input.receipts ?? []).slice(-6).map(r => `- 已归档 ${r.id} ${r.title}：${r.summary}`)),

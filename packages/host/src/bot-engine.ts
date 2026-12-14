@@ -99,7 +99,6 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "resume_session",
   "worker_launch_options",
   "worker_settings",
-  "confirm_worker_change",
   "dispatch_worker",
   "retry_worker_configuration",
   "send_to_worker",

@@ -15,13 +15,16 @@ import WebSocket from "ws";
 
 export type HostRelayState = "connecting" | "connected" | "reconnecting" | "closed";
 
+// Never surface exception text or peer-supplied close reasons in diagnostics.
+type RelayDisconnect = { cause: "heartbeat_timeout" | "socket_error" | "socket_close"; closeCode: number };
+
 export type HostRelayClientOptions = {
   relayUrl: string;
   credential: string;
   runtime: RuntimeMetadata;
   /** 收到对端（手机）发来的 v2 帧。 */
   onFrame: (envelope: EnvelopeV2) => void;
-  onStateChange?: (state: HostRelayState) => void;
+  onStateChange?: (state: HostRelayState, disconnect?: RelayDisconnect) => void;
   /** Relay 明确回绝了一次转发，例如目标设备不在线、或下载路由已丢失（`transferId` 随附）。 */
   onProtocolError?: (code: string, message: string, transferId?: string, targetDeviceId?: string) => void;
   /** Authentication refusals include reconnects, separately from forwarding errors. */
@@ -29,6 +32,8 @@ export type HostRelayClientOptions = {
   reconnect?: boolean;
   /** 覆盖重连退避上限，测试里用来缩短等待。 */
   maxReconnectDelayMs?: number;
+  /** 建立连接的总时限，包含 DNS、TCP、TLS 和 WebSocket 升级。 */
+  openTimeoutMs?: number;
   /** 空闲心跳间隔（协议层 ping）。默认 30s；设 0 关闭。 */
   heartbeatIntervalMs?: number;
 };
@@ -58,22 +63,28 @@ function closeWebSocket(socket: WebSocket): Promise<void> {
   });
 }
 
-function openWebSocket(relayUrl: string, signal: AbortSignal): Promise<WebSocket> {
+function openWebSocket(relayUrl: string, signal: AbortSignal, timeoutMs = 10_000): Promise<WebSocket> {
   signal.throwIfAborted();
   const base = relayUrl.replace(/\/$/, "");
   const socket = new WebSocket(`${base}/v1/runtime`);
   return new Promise<WebSocket>((resolve, reject) => {
     let settled = false;
+    // The authentication deadline only starts after the HTTP upgrade. Bound the
+    // entire dial, not just socket inactivity, so a half-open peer cannot pin #preparation.
+    const timer = setTimeout(() => finish(new Error("Relay connection timed out")), timeoutMs);
     const finish = (error?: unknown): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
       socket.off("open", onOpen);
-      socket.off("error", onError);
       socket.off("close", onClose);
       if (error === undefined) {
+        socket.off("error", onError);
         resolve(socket);
       } else {
+        // ws reports termination during CONNECTING as an asynchronous error.
+        // Keep the once listener until then; finish is already settled.
         socket.terminate();
         reject(error);
       }
@@ -178,7 +189,7 @@ export class HostRelayClient {
     if (this.#socket === undefined) this.#setState(this.#attempt === 0 ? "connecting" : "reconnecting");
     const current = (): boolean => !this.#stopped && generation === this.#generation;
     const operation = (async () => {
-      const socket = await openWebSocket(this.#options.relayUrl, controller.signal);
+      const socket = await openWebSocket(this.#options.relayUrl, controller.signal, this.#options.openTimeoutMs);
       let owned = false;
       try {
         const handoff = this.#handoff.catch(() => undefined).then(async () => {
@@ -237,20 +248,24 @@ export class HostRelayClient {
       socket.on("message", (raw: WebSocket.RawData, isBinary: boolean) => {
         if (this.#socket === socket && !isBinary) this.#handleMessage(raw);
       });
+      let cause: RelayDisconnect["cause"] = "socket_close";
       socket.on("error", (error: unknown) => {
-        if (this.#socket === socket) { pending.reject(error); socket.terminate(); }
+        if (this.#socket !== socket) return;
+        if (cause === "socket_close") cause = "socket_error";
+        pending.reject(error);
+        socket.terminate();
       });
       socket.on("pong", () => { if (this.#socket === socket) this.#awaitingPong = false; });
-      socket.on("close", () => {
+      socket.on("close", code => {
         pending.reject(new Error("Relay 连接在就绪前关闭"));
         if (this.#socket !== socket) return;
         this.#socket = undefined;
         this.#stopHeartbeat();
-        this.#setState(this.#stopped ? "closed" : "reconnecting");
+        this.#setState(this.#stopped ? "closed" : "reconnecting", { cause, closeCode: code });
         if (!this.#stopped && this.#preparation === undefined) this.#scheduleReconnect();
       });
       if (signal.aborted) { abort(); return; }
-      this.#startHeartbeat(socket);
+      this.#startHeartbeat(socket, () => { cause = "heartbeat_timeout"; });
       try {
         socket.send(JSON.stringify({
           type: "runtime.authenticate", protocolVersion: PROTOCOL_VERSION,
@@ -326,13 +341,14 @@ export class HostRelayClient {
    * 连续一拍没等到 pong 就主动 terminate——让 close → 重连的既有路径去收拾，
    * 而不是留一条半死的连接让设备帧发出去石沉大海。
    */
-  #startHeartbeat(socket: WebSocket): void {
+  #startHeartbeat(socket: WebSocket, onTimeout: () => void): void {
     const intervalMs = this.#options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
     if (intervalMs <= 0) return;
     this.#stopHeartbeat();
     this.#heartbeatTimer = setInterval(() => {
       if (this.#socket !== socket || socket.readyState !== WebSocket.OPEN) return;
       if (this.#awaitingPong) {
+        onTimeout();
         socket.terminate();
         return;
       }
@@ -349,9 +365,9 @@ export class HostRelayClient {
     this.#awaitingPong = false;
   }
 
-  #setState(state: HostRelayState): void {
+  #setState(state: HostRelayState, disconnect?: RelayDisconnect): void {
     if (this.#state === state) return;
     this.#state = state;
-    this.#options.onStateChange?.(state);
+    this.#options.onStateChange?.(state, disconnect);
   }
 }

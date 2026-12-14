@@ -71,9 +71,14 @@ const clippedToolName = (title: unknown): string => {
   return trimmed.slice(0, end).trim();
 };
 const epochTime = (value: unknown) => typeof value === "string" ? Math.max(0, Date.parse(value) || 0) : 0;
-/** Model selection and Host tool approvals are configured in an opened session. Apps always send the permission container. */
-const chosenConfiguration = (values: AgentActivateContext["configuration"]): boolean => values !== undefined
-  && (values.model !== undefined || values.thinking !== undefined || Object.keys(values.permissions ?? {}).length > 0);
+function chosenConfiguration(values: AgentActivateContext["configuration"]): AgyApprovalMode {
+  const mode = values?.permissions?.[AGY_APPROVAL_SETTING] ?? "ask";
+  if (values?.model !== undefined || values?.thinking !== undefined || !isAgyApprovalMode(mode) ||
+      Object.keys(values?.permissions ?? {}).some(id => id !== AGY_APPROVAL_SETTING)) {
+    throw new ActivationError("agent_unsupported", "Antigravity ACP 建会前仅支持工具审批设置");
+  }
+  return mode;
+}
 type Prompt = Extract<RuntimeCommand, { type: "user_message" }>;
 type Delivery = NonNullable<Prompt["delivery"]>;
 type Queued = { id: string; command: Prompt; delivery: Delivery };
@@ -445,7 +450,7 @@ export class AgyRuntime implements AgentBackend {
   async setArchived(): Promise<void> { throw new Error("Antigravity CLI ACP 不支持归档"); }
   async sessionConfiguration(cwd: string) {
     await this.#checkDirectory(cwd);
-    return { binding: "agy-acp-v1:isolated", defaults: {}, models: [], permissions: [] };
+    return { binding: "agy-acp-v1:isolated", defaults: {}, models: [], permissions: agyPermissionMetadata("ask").permissionManagement!.settings };
   }
   syncNotifications(runtimeId: string): void {
     const session = this.#active.get(runtimeId);
@@ -494,7 +499,7 @@ export class AgyRuntime implements AgentBackend {
   async #activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
     const client = this.#client;
     if (!client || this.#stopping) throw new ActivationError("agent_unsupported", this.#reason);
-    if (chosenConfiguration(context?.configuration)) throw new ActivationError("agent_unsupported", "Antigravity ACP 未提供新建前的模型或权限目录");
+    const approvalMode = chosenConfiguration(context?.configuration);
     const requireCurrent = () => {
       context?.requireCurrent?.();
       if (client !== this.#client || this.#stopping) throw new ActivationError("spawn_failed", "Antigravity CLI 连接已变化");
@@ -578,7 +583,7 @@ export class AgyRuntime implements AgentBackend {
       if (inactive) this.#recentReceipts.delete(inactive);
     }
     const session: Active = { nativeId, row: { ...row, ...(replay.title === undefined ? {} : { name: replay.title }), messageCount: entries.length }, entries, source, preparer: new SessionSyncPreparer(), receipts, turn: undefined, queue: [], deliveries: new Map(),
-      approvals, approvalMode: "ask", tasks, generation: randomUUID(), closing: false, bytes: replay.bytes, hasLiveTitle: replay.title !== undefined, options: replay.options ?? {},
+      approvals, approvalMode, tasks, generation: randomUUID(), closing: false, bytes: replay.bytes, hasLiveTitle: replay.title !== undefined, options: replay.options ?? {},
       configuring: false, configRevision: 0, context: replay.context };
     this.#active.set(id, session);
     source.transaction(() => { source.reconcile(entries, entries.at(-1)?.entryId ?? null); source.setAvailability(true, true); });

@@ -108,6 +108,7 @@ interface CodexProcessHandle {
   readonly env: NodeJS.ProcessEnv;
   readonly cliCommand: string;
   readonly pendingRequests: Map<string | number, PendingRpcRequest>;
+  modelListRequest?: Promise<void>;
   nextRequestId: number;
   closed: boolean;
   exited: boolean;
@@ -566,6 +567,9 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
   private effectiveModel: string | null = null;
   private effectiveModelProvider: string | null = null;
   private effectiveThinking: string | null = null;
+  private catalogProbe: Promise<void> | undefined;
+  private catalogProc: CodexProcessHandle | null = null;
+  private catalogGeneration = 0;
   private modelListCache: CodexModelListCache | undefined;
   private cliUnavailableReason: string | undefined;
   private lastSystemPromptDigest: string | null = null;
@@ -606,21 +610,60 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
   }
 
   async getCapabilities(): Promise<BotEngineCapabilities> {
-    if (this.proc && !this.proc.closed) {
-      if (this.modelListCache === undefined) {
-        await this.loadModelList(this.proc);
+    if (!this.closed && (!this.modelListCache || this.cliUnavailableReason !== undefined)) {
+      if (this.startPromise) {
+        await this.startPromise.catch(() => undefined);
+      } else {
+        if (!this.catalogProbe) {
+          const generation = this.catalogGeneration;
+          this.catalogProbe = this.probeCatalog(generation).finally(() => {
+            if (generation === this.catalogGeneration) this.catalogProbe = undefined;
+          });
+        }
+        await this.catalogProbe;
       }
-      this.cliUnavailableReason = undefined;
-      return this.getCachedCapabilities();
-    }
-
-    try {
-      await this.resolveCodexCli();
-      this.cliUnavailableReason = undefined;
-    } catch (error) {
-      this.cliUnavailableReason = describeError(error);
     }
     return this.getCachedCapabilities();
+  }
+
+  // Ask for model/list only. No MCP bridge, thread/start, resume or turn is
+  // appropriate just because a phone opened the composer.
+  private async probeCatalog(generation: number): Promise<void> {
+    if (this.proc && !this.proc.closed) {
+      await this.loadModelList(this.proc);
+      return;
+    }
+    let cli: AgentCommand;
+    try {
+      cli = await this.resolveCodexCli();
+    } catch (error) {
+      if (generation === this.catalogGeneration) this.cliUnavailableReason = describeError(error);
+      return;
+    }
+    if (this.closed || generation !== this.catalogGeneration) return;
+    // CLI discovery is authoritative for readiness. An optional probe can fail
+    // during spawn or initialize even when the actual Bot launch will work.
+    this.cliUnavailableReason = undefined;
+    if (this.modelListCache) return;
+    let proc: CodexProcessHandle;
+    try {
+      proc = await this.openServer(cli, this.options.resolveCwd());
+    } catch {
+      return; // No cached catalog: the next menu read may retry.
+    }
+    if (!proc.closed) await this.loadModelList(proc);
+    if (this.catalogProc === proc) {
+      this.catalogProc = null;
+      await this.terminateProcessHandle(proc);
+    }
+  }
+
+  private async cancelCatalogProbe(): Promise<void> {
+    this.catalogGeneration++;
+    this.catalogProbe = undefined;
+    const proc = this.catalogProc;
+    this.catalogProc = null;
+    if (proc) await this.terminateProcessHandle(proc);
   }
 
   getCachedCapabilities(): BotEngineCapabilities {
@@ -931,38 +974,13 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
     return starting;
   }
 
-  private async startInternal(): Promise<{ startedNewThread: boolean }> {
-    if (this.closed) {
-      throw new Error("codex_bot_adapter_closed");
-    }
-
-    const binDir = join(this.options.botHome, "bin");
-    await mkdir(binDir, { recursive: true, mode: 0o700 });
-    const mcpBridgePath = join(binDir, "orbis-bot-mcp.cjs");
-    const bridgeScript = renderBotMcpBridgeScript({
-      botId: this.options.botId,
-      mcpToken: this.options.mcpToken,
-      stateDir: this.options.stateDir,
-    });
-    await writeFile(mcpBridgePath, bridgeScript, { encoding: "utf8", mode: 0o700 });
-    await chmod(mcpBridgePath, 0o700).catch(() => undefined);
-
-    let cli: AgentCommand;
-    try {
-      cli = await this.resolveCodexCli();
-      this.cliUnavailableReason = undefined;
-    } catch (error) {
-      this.cliUnavailableReason = describeError(error);
-      this.emit({ type: "capabilities_changed", capabilities: this.getCachedCapabilities() });
-      throw error;
-    }
-
-    const cwd = this.options.resolveCwd();
+  private async openServer(cli: AgentCommand, cwd: string, mcpBridgePath?: string): Promise<CodexProcessHandle> {
+    if (this.closed) throw new Error("codex_bot_adapter_closed");
     const loopbackFile = join(this.options.stateDir, "loopback.json");
     const nodeExec = this.options.nodeExecutable ?? process.execPath;
     const env: NodeJS.ProcessEnv = {
       ...codexTerminalEnvironment(this.options.env ?? process.env),
-      ORBIS_LOOPBACK_FILE: loopbackFile,
+      ...(mcpBridgePath ? { ORBIS_LOOPBACK_FILE: loopbackFile } : {}),
     };
 
     let workspaceApprovalArgs: string[] = [];
@@ -977,13 +995,15 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
       ...CODEX_STARTUP_ARGS,
       "-c",
       "thread_unload_delay_secs=0",
-      ...workspaceApprovalArgs,
-      "-c",
-      `mcp_servers.orbis_bot.command=${JSON.stringify(nodeExec)}`,
-      "-c",
-      `mcp_servers.orbis_bot.args=${JSON.stringify([mcpBridgePath])}`,
-      "-c",
-      `mcp_servers.orbis_bot.env.ORBIS_LOOPBACK_FILE=${JSON.stringify(loopbackFile)}`,
+      ...(mcpBridgePath ? [
+        ...workspaceApprovalArgs,
+        "-c",
+        `mcp_servers.orbis_bot.command=${JSON.stringify(nodeExec)}`,
+        "-c",
+        `mcp_servers.orbis_bot.args=${JSON.stringify([mcpBridgePath])}`,
+        "-c",
+        `mcp_servers.orbis_bot.env.ORBIS_LOOPBACK_FILE=${JSON.stringify(loopbackFile)}`,
+      ] : []),
     ];
 
     const invocation = agentInvocation(cli, subArgs, env);
@@ -1015,7 +1035,8 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
       throw new Error("codex app-server stdio pipes unavailable");
     }
 
-    this.bootingProc = proc;
+    if (mcpBridgePath) this.bootingProc = proc;
+    else this.catalogProc = proc;
     this.attachProcessIO(proc);
 
     try {
@@ -1025,8 +1046,49 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
       });
       this.notifyOnProcess(proc, "initialized");
 
-      await this.loadModelList(proc);
+      return proc;
+    } catch (error) {
+      if (this.bootingProc === proc) this.bootingProc = null;
+      if (this.catalogProc === proc) this.catalogProc = null;
+      if (!proc.closed) await this.terminateProcessHandle(proc);
+      throw error;
+    }
+  }
 
+  private async startInternal(): Promise<{ startedNewThread: boolean }> {
+    // Foreground sends never wait for a speculative RPC or its process exit.
+    void this.cancelCatalogProbe().catch(() => undefined);
+    if (this.closed) {
+      throw new Error("codex_bot_adapter_closed");
+    }
+
+    const binDir = join(this.options.botHome, "bin");
+    await mkdir(binDir, { recursive: true, mode: 0o700 });
+    const mcpBridgePath = join(binDir, "orbis-bot-mcp.cjs");
+    const bridgeScript = renderBotMcpBridgeScript({
+      botId: this.options.botId,
+      mcpToken: this.options.mcpToken,
+      stateDir: this.options.stateDir,
+    });
+    await writeFile(mcpBridgePath, bridgeScript, { encoding: "utf8", mode: 0o700 });
+    await chmod(mcpBridgePath, 0o700).catch(() => undefined);
+
+    let cli: AgentCommand;
+    try {
+      cli = await this.resolveCodexCli();
+      this.cliUnavailableReason = undefined;
+    } catch (error) {
+      this.cliUnavailableReason = describeError(error);
+      this.emit({ type: "capabilities_changed", capabilities: this.getCachedCapabilities() });
+      throw error;
+    }
+
+    const cwd = this.options.resolveCwd();
+    const proc = await this.openServer(cli, cwd, mcpBridgePath);
+    // The catalog is optional even on the real server. Start/resume the thread
+    // in parallel, then publish a late list to the already attached composer.
+    void this.loadModelList(proc);
+    try {
       let threadResult: Record<string, unknown> | undefined;
       let startedNewThread = false;
 
@@ -1114,13 +1176,14 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
     }
   }
 
-  private async loadModelList(proc: CodexProcessHandle): Promise<void> {
-    try {
-      const response = await this.requestOnProcess(proc, "model/list", {});
+  private loadModelList(proc: CodexProcessHandle): Promise<void> {
+    return proc.modelListRequest ??= this.requestOnProcess(proc, "model/list", {}).then((response) => {
+      if (proc.closed || this.closed) return;
       this.modelListCache = parseModelListResponse(response);
-    } catch {
-      // Gracefully handle empty/error model/list responses.
-    }
+      if (this.proc === proc) this.emit({ type: "capabilities_changed", capabilities: this.getCachedCapabilities() });
+    }).catch(() => {
+      // A missing catalog must not prevent starting a turn.
+    }).finally(() => { delete proc.modelListRequest; });
   }
 
   private attachProcessIO(proc: CodexProcessHandle): void {
@@ -1302,6 +1365,7 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
   }
 
   private handleIncomingFrame(proc: CodexProcessHandle, message: Record<string, unknown>): void {
+    if (proc.closed || (this.catalogProc === proc && typeof message.method === "string")) return;
     const id = message.id;
 
     if (typeof id === "string" || typeof id === "number") {
@@ -2170,6 +2234,7 @@ export class CodexBotEngineAdapter implements BotEngineAdapter {
   }
 
   private async stopProcess(): Promise<void> {
+    await this.cancelCatalogProbe();
     const proc = this.proc;
     const booting = this.bootingProc;
     this.proc = null;
