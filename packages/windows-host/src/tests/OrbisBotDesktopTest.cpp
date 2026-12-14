@@ -160,47 +160,21 @@ private slots:
         QVERIFY2(findVisualItem(window->contentItem(), "toggleBotLookAroundBtn") == nullptr,
                  "Per-bot look-around switch must not appear on Host Settings page");
 
-        // Verify single Gemini MCP toggle switch, live bridge round-trip, URL display & copy feedback
-        auto *geminiToggleBtn = findVisualItem(window->contentItem(), "toggleGeminiMcpBtn");
-        auto *geminiUrlField = findVisualItem(window->contentItem(), "geminiMcpUrlField");
-        auto *geminiCopyBtn = findVisualItem(window->contentItem(), "copyGeminiMcpUrlBtn");
-        QVERIFY2(geminiToggleBtn && geminiToggleBtn->isVisible(), "Gemini MCP toggle switch must be visible");
-        QVERIFY(geminiUrlField && !geminiUrlField->isVisible());
-        QCOMPARE(controller.geminiMcpEnabled(), false);
-        QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
-        QTRY_COMPARE(controller.geminiMcpEnabled(), true);
-        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("error"), 10000);
-        QVERIFY(controller.geminiMcpError().contains("Relay"));
-        const QString sampleEndpoint = QStringLiteral("https://u-8f3k2a9b10.mcp.orbis.test/mcp");
-        controller.receiveLine(QJsonObject{
-            {"event", "geminiMcp"},
-            {"status", QJsonObject{
-                {"enabled", true},
-                {"state", "ready"},
-                {"hostname", "u-8f3k2a9b10.mcp.orbis.test"},
-                {"endpointUrl", sampleEndpoint},
-                {"error", ""}
-            }}
-        });
-        QTRY_VERIFY(geminiUrlField->isVisible() && geminiCopyBtn && geminiCopyBtn->isVisible());
-        QCOMPARE(geminiUrlField->property("text").toString(), sampleEndpoint);
-        QVERIFY(QMetaObject::invokeMethod(geminiCopyBtn, "clicked"));
-        QCOMPARE(controller.message(), QString("Gemini MCP 地址已复制"));
-        if (!shotDir.isEmpty()) {
-            QDir().mkpath(shotDir);
-            QTest::qWait(120);
-            QVERIFY(window->grabWindow().save(shotDir + "/desktop-settings-gemini-mcp.png"));
-        }
-        QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
-        QTRY_COMPARE(controller.geminiMcpEnabled(), false);
-        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("off"), 10000);
-        QTRY_VERIFY(!geminiUrlField->isVisible());
+        // Verify Gemini MCP is a first-level sidebar entry (page 9) and not duplicated in Settings (page 3)
+        auto *geminiNavBtn = findVisualItem(window->contentItem(), "page-button-9");
+        QVERIFY2(geminiNavBtn && geminiNavBtn->isVisible(), "Sidebar button page-button-9 ('Gemini MCP') must be visible");
+        auto *geminiToggleOnSettings = findVisualItem(window->contentItem(), "toggleGeminiMcpBtn");
+        QVERIFY2(!geminiToggleOnSettings || !geminiToggleOnSettings->isVisible(),
+                 "Gemini MCP toggle must not be visible on Settings page");
 
         // 1c. Verify Settings (3) and Diagnostics (4) are not flattened into the main sidebar list,
+        // while Gemini MCP (9) is in sidebarPageOrder alongside Overview/Devices/Agent,
         // and Diagnostics is reachable one level deeper from Settings with a back button returning to Settings.
         const QVariantList sidebarOrder = window->property("sidebarPageOrder").toList();
         QVERIFY2(!sidebarOrder.contains(QVariant(3)) && !sidebarOrder.contains(QVariant(4)),
                  "Settings (3) and Diagnostics (4) must not be flattened in sidebarPageOrder");
+        QVERIFY2(sidebarOrder.contains(QVariant(9)),
+                 "Gemini MCP (9) must be in first-level sidebarPageOrder");
         auto *diagEntryBtn = findVisualItem(window->contentItem(), "page-button-4");
         QVERIFY2(diagEntryBtn && diagEntryBtn->isVisible(), "Diagnostics entry button inside Settings must be visible");
         QVERIFY(QMetaObject::invokeMethod(diagEntryBtn, "clicked"));
@@ -210,6 +184,69 @@ private slots:
         QVERIFY2(diagBackBtn && diagBackBtn->isVisible(), "Back button to Settings must be visible on Diagnostics page");
         QVERIFY(QMetaObject::invokeMethod(diagBackBtn, "clicked"));
         QTRY_COMPARE(window->property("page").toInt(), 3);
+
+        // Navigate to top-level Gemini MCP page (page 9) and verify toggle switch, live bridge round-trip, URL display & copy feedback
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          geminiNavBtn->mapToScene(geminiNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 9);
+        QVERIFY2(geminiNavBtn->property("navSelected").toBool(), "Gemini MCP sidebar button should be selected on page 9");
+        auto *geminiToggleBtn = findVisualItem(window->contentItem(), "toggleGeminiMcpBtn");
+        auto *geminiUrlField = findVisualItem(window->contentItem(), "geminiMcpUrlField");
+        auto *geminiCopyBtn = findVisualItem(window->contentItem(), "copyGeminiMcpUrlBtn");
+        QVERIFY2(geminiToggleBtn && geminiToggleBtn->isVisible(), "Gemini MCP toggle switch must be visible on page 9");
+        QVERIFY(geminiUrlField && !geminiUrlField->isVisible());
+        QCOMPARE(controller.geminiMcpEnabled(), false);
+        QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
+        QTRY_COMPARE(controller.geminiMcpEnabled(), true);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("error"), 10000);
+        QVERIFY(controller.geminiMcpError().contains("Relay"));
+        const QString sampleEndpoint = QStringLiteral("https://u-8f3k2a9b10.mcp.orbis.test/mcp");
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        controller.receiveLine(QJsonObject{
+            {"event", "geminiMcp"},
+            {"status", QJsonObject{
+                {"enabled", true},
+                {"state", "ready"},
+                {"hostname", "u-8f3k2a9b10.mcp.orbis.test"},
+                {"endpointUrl", sampleEndpoint},
+                {"error", ""},
+                {"authorizedClients", 2},
+                {"clients", QJsonArray{
+                    QJsonObject{
+                        {"id", "client-gemini-web"},
+                        {"name", "Gemini Web"},
+                        {"redirectHost", "oauth-redirect.googleusercontent.com"},
+                        {"authorizedAt", nowMs - 3600000},
+                        {"lastUsedAt", nowMs - 120000}
+                    },
+                    QJsonObject{
+                        {"id", "client-gemini-mobile"},
+                        {"name", "Gemini Mobile"},
+                        {"redirectHost", "oauth-redirect.googleusercontent.com"},
+                        {"authorizedAt", nowMs - 86400000}
+                    }
+                }}
+            }}
+        });
+        QTRY_VERIFY(geminiUrlField->isVisible() && geminiCopyBtn && geminiCopyBtn->isVisible());
+        QCOMPARE(geminiUrlField->property("text").toString(), sampleEndpoint);
+        auto *clientRow1 = findVisualItem(window->contentItem(), "geminiMcpClientRow-client-gemini-web");
+        auto *clientRow2 = findVisualItem(window->contentItem(), "geminiMcpClientRow-client-gemini-mobile");
+        auto *revokeClient1Btn = findVisualItem(window->contentItem(), "revokeGeminiMcpClientBtn-client-gemini-web");
+        QTRY_VERIFY2(clientRow1 && clientRow1->isVisible(), "First authorized Gemini MCP client row must be visible");
+        QTRY_VERIFY2(clientRow2 && clientRow2->isVisible(), "Second authorized Gemini MCP client row must be visible");
+        QVERIFY2(revokeClient1Btn && revokeClient1Btn->isVisible(), "Per-client revoke button must be visible");
+        QVERIFY(QMetaObject::invokeMethod(geminiCopyBtn, "clicked"));
+        QCOMPARE(controller.message(), QString("Gemini MCP 地址已复制"));
+        if (!shotDir.isEmpty()) {
+            QDir().mkpath(shotDir);
+            QTest::qWait(120);
+            QVERIFY(window->grabWindow().save(shotDir + "/desktop-gemini-mcp.png"));
+        }
+        QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
+        QTRY_COMPARE(controller.geminiMcpEnabled(), false);
+        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("off"), 10000);
+        QTRY_VERIFY(!geminiUrlField->isVisible());
 
         // Return to Bot page (page 7) to test per-bot Settings & per-bot SOUL.md / MEMORY.md across multiple bots
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,

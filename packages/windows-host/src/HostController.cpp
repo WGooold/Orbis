@@ -3073,6 +3073,7 @@ void HostController::applyGeminiMcpStatus(const QJsonObject &status) {
     m_geminiMcpError = status.value("error").toString();
     m_geminiMcpPairingCode = status.value("pairingCode").toString();
     m_geminiMcpAuthorizedClients = status.value("authorizedClients").toInt(0);
+    m_geminiMcpClients = status.value("clients").toArray().toVariantList();
     emit changed();
 }
 void HostController::setGeminiMcpEnabled(bool enabled) {
@@ -3107,6 +3108,13 @@ void HostController::revokeGeminiMcpGrants() {
     command("geminiMcp.revokeGrants", {}, [this](const QJsonValue &result) {
         if (result.isObject()) applyGeminiMcpStatus(result.toObject());
         setMessage("已撤销全部 Gemini 客户端授权");
+    });
+}
+void HostController::revokeGeminiMcpClient(const QString &clientId) {
+    if (m_qaMode || !m_bridgeReady || clientId.trimmed().isEmpty()) return;
+    command("geminiMcp.revokeClient", {{"clientId", clientId.trimmed()}}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyGeminiMcpStatus(result.toObject());
+        setMessage("已撤销该客户端授权");
     });
 }
 void HostController::exportDiagnostics() {

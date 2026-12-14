@@ -1351,6 +1351,11 @@ export class DesktopRuntime {
     return await this.#geminiMcp.revokeAllGrants();
   }
 
+  async revokeGeminiMcpClient(clientId: string): Promise<GeminiMcpStatus> {
+    if (this.#qa) return this.#geminiMcp.getStatus();
+    return await this.#geminiMcp.revokeClient(clientId);
+  }
+
   async #checkExistingHost(): Promise<void> {
     let descriptor: { pid?: number; url?: string };
     try { descriptor = JSON.parse(await readFile(join(this.#stateDir, "loopback.json"), "utf8")) as { pid?: number }; }
