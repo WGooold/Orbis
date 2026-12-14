@@ -2,25 +2,31 @@ import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { access, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, posix, resolve, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   SHARED_WORKSPACE_DEFAULT_BINARY_MAX_BYTES,
   SHARED_WORKSPACE_DEFAULT_LIST_LIMIT,
   SHARED_WORKSPACE_DEFAULT_TEXT_MAX_BYTES,
   SHARED_WORKSPACE_DRIVES_PATH,
+  SHARED_WORKSPACE_MAX_LIST_ENTRIES,
   SHARED_WORKSPACE_MAX_WRITE_BYTES,
   SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
   type SharedWorkspaceContentEncoding,
+  type SharedWorkspaceDependenciesResultMessage,
   type SharedWorkspaceEntry,
   type SharedWorkspaceListResultMessage,
+  type SharedWorkspaceLocateResultMessage,
   type SharedWorkspacePreviewKind,
   type SharedWorkspaceReadFileResultMessage,
   type SharedWorkspaceRenameResultMessage,
   type SharedWorkspaceRoot,
   type SharedWorkspaceRootsResultMessage,
+  type SharedWorkspaceSort,
   type SharedWorkspaceWriteFileResultMessage,
 } from "@orbis/protocol";
+import { scanWorkspaceFileDependencies } from "./workspace-dependencies.js";
 
 const execFileAsync = promisify(execFile);
 const NATURAL_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
@@ -29,6 +35,8 @@ const NATURAL_NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sens
 const MAX_SYMLINK_PROBES_PER_LIST = 256;
 /** Batch concurrency when stat-ing visible page entries. */
 const STAT_BATCH_CONCURRENCY = 32;
+/** Max candidates stat-ed up-front when sorting by modified time so massive directories stay fast. */
+const MAX_MODIFIED_SORT_STATS = 2_000;
 /** Max source file size eligible for Host-side thumbnail downsampling (16 MB). */
 const MAX_THUMBNAIL_SOURCE_BYTES = 16 * 1024 * 1024;
 /** Small raster images below 96 KB are already tiny enough to send without spawning a resizer. */
@@ -63,6 +71,29 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
   ".bmp": "image/bmp",
   ".svg": "image/svg+xml",
   ".heic": "image/heic",
+  ".ico": "image/x-icon",
+  ".avif": "image/avif",
+};
+
+const TEXT_MIME_BY_EXT: Record<string, string> = {
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".cjs": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+};
+
+const BINARY_MIME_BY_EXT: Record<string, string> = {
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".wasm": "application/wasm",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
 };
 
 const TEXT_EXTENSIONS = new Set([
@@ -72,7 +103,7 @@ const TEXT_EXTENSIONS = new Set([
   ".qml", ".gradle", ".properties", ".env", ".gitignore", ".dockerfile",
 ]);
 
-function classifyFile(fileName: string): { mimeType?: string; previewKind: SharedWorkspacePreviewKind } {
+export function classifyFile(fileName: string): { mimeType?: string; previewKind: SharedWorkspacePreviewKind } {
   const ext = extname(fileName).toLowerCase();
   const imageMime = IMAGE_MIME_BY_EXT[ext];
   if (imageMime !== undefined) {
@@ -85,9 +116,127 @@ function classifyFile(fileName: string): { mimeType?: string; previewKind: Share
     return { mimeType: "text/html; charset=utf-8", previewKind: "html" };
   }
   if (TEXT_EXTENSIONS.has(ext) || fileName.toLowerCase() === "dockerfile" || fileName.toLowerCase() === "makefile") {
-    return { mimeType: "text/plain; charset=utf-8", previewKind: "text" };
+    return { mimeType: TEXT_MIME_BY_EXT[ext] ?? "text/plain; charset=utf-8", previewKind: "text" };
+  }
+  const binaryMime = BINARY_MIME_BY_EXT[ext];
+  if (binaryMime !== undefined) {
+    return { mimeType: binaryMime, previewKind: "none" };
   }
   return { previewKind: "none" };
+}
+
+function hasControlChars(value: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u001f\u007f]/u.test(value);
+}
+
+function isPlatformAbsolutePath(candidate: string, isWindows: boolean): boolean {
+  if (isWindows) {
+    return /^[a-zA-Z]:[\\/]/u.test(candidate) || /^\\\\[^\\]+\\[^\\]+/u.test(candidate);
+  }
+  return candidate.startsWith("/");
+}
+
+function parseFileUrlPath(raw: string, isWindows: boolean): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "file:") return null;
+  url.search = "";
+  url.hash = "";
+  try {
+    if (isWindows) {
+      if (process.platform === "win32") {
+        return fileURLToPath(url);
+      }
+      const decodedPathname = decodeURIComponent(url.pathname);
+      if (url.hostname && url.hostname.toLowerCase() !== "localhost") {
+        return `\\\\${url.hostname}${decodedPathname.replace(/\//gu, "\\")}`;
+      }
+      if (/^\/[a-zA-Z]:(?:\/|$)/u.test(decodedPathname)) {
+        return decodedPathname.slice(1).replace(/\//gu, "\\");
+      }
+      return null;
+    }
+    if (process.platform !== "win32") {
+      return fileURLToPath(url);
+    }
+    return decodeURIComponent(url.pathname) || "/";
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeLocatePath(
+  rawPath: string,
+  options: { cwd?: string; homeDir: string; platform: NodeJS.Platform },
+): string | null {
+  if (!rawPath || hasControlChars(rawPath)) return null;
+  let candidate = rawPath.trim();
+  if (!candidate) return null;
+
+  const isWindows = options.platform === "win32";
+  const pathApi = isWindows ? win32 : posix;
+
+  // Reject non-file URI schemes and protocol-relative URLs.
+  if (candidate.startsWith("//")) return null;
+  if (/^(?:https?|data|blob|javascript|mailto|tel|about|ftp|wss?|orbis-message-file):/iu.test(candidate)) {
+    return null;
+  }
+
+  if (/^file:\/\//iu.test(candidate)) {
+    const parsed = parseFileUrlPath(candidate, isWindows);
+    if (!parsed || hasControlChars(parsed)) return null;
+    candidate = parsed;
+  } else {
+    const hashIdx = candidate.indexOf("#");
+    if (hashIdx >= 0) candidate = candidate.slice(0, hashIdx);
+    const queryIdx = candidate.indexOf("?");
+    if (queryIdx >= 0) candidate = candidate.slice(0, queryIdx);
+    if (!candidate) return null;
+  }
+
+  // Strip trailing `:line`, `:line:col`, `:line-end`, or `:line:col-end:col` while preserving Windows drive letters.
+  const lineMatch = /:(\d+)(?::\d+)?(?:-\d+(?::\d+)?)?$/u.exec(candidate);
+  if (lineMatch && !(lineMatch.index === 1 && /^[a-zA-Z]:/u.test(candidate))) {
+    candidate = candidate.slice(0, lineMatch.index);
+  }
+  if (!candidate || hasControlChars(candidate)) return null;
+
+  // Reject foreign/unknown URI schemes after suffix cleanup.
+  if (isWindows) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/u.test(candidate) && !/^[a-zA-Z]:[\\/]/u.test(candidate)) {
+      return null;
+    }
+  } else {
+    if (/^[a-zA-Z]:[\\/]/u.test(candidate) || /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//u.test(candidate)) {
+      return null;
+    }
+  }
+
+  if (candidate === "~") {
+    const normalizedHome = pathApi.resolve(options.homeDir);
+    return normalizedHome.length <= 4096 ? normalizedHome : null;
+  }
+  if (candidate.startsWith("~/") || candidate.startsWith("~\\")) {
+    const expanded = pathApi.resolve(options.homeDir, candidate.slice(2));
+    return expanded.length <= 4096 ? expanded : null;
+  }
+
+  if (isPlatformAbsolutePath(candidate, isWindows)) {
+    const normalized = pathApi.resolve(candidate);
+    return normalized.length <= 4096 ? normalized : null;
+  }
+
+  const trimmedCwd = options.cwd?.trim();
+  if (!trimmedCwd || hasControlChars(trimmedCwd) || !isPlatformAbsolutePath(trimmedCwd, isWindows)) {
+    return null;
+  }
+  const resolved = pathApi.resolve(trimmedCwd, candidate);
+  return resolved.length <= 4096 ? resolved : null;
 }
 
 function isValidSingleSegmentName(name: string): boolean {
@@ -272,6 +421,7 @@ export class SharedWorkspaceManager {
     rawPath: string,
     query?: string,
     rawOffset?: number,
+    sort?: SharedWorkspaceSort,
   ): Promise<SharedWorkspaceListResultMessage> {
     const trimmedQuery = query?.trim().slice(0, 256) ?? "";
     const lowerQuery = trimmedQuery.toLowerCase();
@@ -280,6 +430,8 @@ export class SharedWorkspaceManager {
       ? Math.max(0, Math.min(10_000_000, Math.floor(rawOffset)))
       : 0;
     const offsetEcho = requestedOffset > 0 ? { offset: requestedOffset } : {};
+    const effectiveSort: SharedWorkspaceSort = sort === "modified" ? "modified" : "name";
+    const sortEcho = sort !== undefined ? { sort: effectiveSort } : {};
 
     const resolvedPath = this.#resolveInputPath(rawPath, true);
     if (resolvedPath === null) {
@@ -290,6 +442,7 @@ export class SharedWorkspaceManager {
         path: rawPath,
         ...queryEcho,
         ...offsetEcho,
+        ...sortEcho,
         entries: [],
         error: "路径不合法",
       };
@@ -315,6 +468,7 @@ export class SharedWorkspaceManager {
         path: SHARED_WORKSPACE_DRIVES_PATH,
         ...queryEcho,
         ...offsetEcho,
+        ...sortEcho,
         entries,
         totalEntries,
         ...(truncated ? { truncated: true } : {}),
@@ -334,6 +488,7 @@ export class SharedWorkspaceManager {
           ...(parentPath ? { parentPath } : {}),
           ...queryEcho,
           ...offsetEcho,
+          ...sortEcho,
           entries: [],
           error: "目标不是文件夹",
         };
@@ -347,6 +502,7 @@ export class SharedWorkspaceManager {
         kind: "directory" | "file";
         statTarget: string;
         preStat?: import("node:fs").Stats;
+        mtimeMs?: number;
       };
 
       const candidates: Candidate[] = [];
@@ -376,10 +532,50 @@ export class SharedWorkspaceManager {
         }
       }
 
-      candidates.sort((a, b) => {
-        if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
-        return NATURAL_NAME_COLLATOR.compare(a.name, b.name);
-      });
+      if (effectiveSort === "modified") {
+        const toStat = candidates.slice(0, MAX_MODIFIED_SORT_STATS);
+        const overflow = candidates.slice(MAX_MODIFIED_SORT_STATS);
+
+        for (let offset = 0; offset < toStat.length; offset += STAT_BATCH_CONCURRENCY) {
+          const chunk = toStat.slice(offset, offset + STAT_BATCH_CONCURRENCY);
+          await Promise.all(
+            chunk.map(async candidate => {
+              try {
+                const entryStat = candidate.preStat ?? await stat(candidate.statTarget);
+                candidate.preStat = entryStat;
+                candidate.mtimeMs = Math.max(0, Math.round(entryStat.mtimeMs));
+              } catch {
+                candidate.mtimeMs = -1;
+              }
+            }),
+          );
+        }
+
+        toStat.sort((a, b) => {
+          const aMtime = a.mtimeMs ?? -1;
+          const bMtime = b.mtimeMs ?? -1;
+          if (bMtime !== aMtime) return bMtime - aMtime;
+          if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
+          return NATURAL_NAME_COLLATOR.compare(a.name, b.name);
+        });
+
+        if (overflow.length > 0) {
+          overflow.sort((a, b) => {
+            if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
+            return NATURAL_NAME_COLLATOR.compare(a.name, b.name);
+          });
+          candidates.length = 0;
+          candidates.push(...toStat, ...overflow);
+        } else {
+          candidates.length = 0;
+          candidates.push(...toStat);
+        }
+      } else {
+        candidates.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === "directory" ? -1 : 1;
+          return NATURAL_NAME_COLLATOR.compare(a.name, b.name);
+        });
+      }
 
       const totalEntries = candidates.length;
       const pageCandidates = candidates.slice(requestedOffset, requestedOffset + SHARED_WORKSPACE_DEFAULT_LIST_LIMIT);
@@ -431,6 +627,7 @@ export class SharedWorkspaceManager {
         ...(parentPath ? { parentPath } : {}),
         ...queryEcho,
         ...offsetEcho,
+        ...sortEcho,
         entries,
         totalEntries,
         ...(truncated ? { truncated: true } : {}),
@@ -444,6 +641,7 @@ export class SharedWorkspaceManager {
         ...(parentPath ? { parentPath } : {}),
         ...queryEcho,
         ...offsetEcho,
+        ...sortEcho,
         entries: [],
         error: "目录不存在或无访问权限",
       };
@@ -946,6 +1144,191 @@ export class SharedWorkspaceManager {
         ok: false,
         path: sourcePath,
         error: "重命名失败，请检查文件状态与系统权限",
+      };
+    }
+  }
+
+  async handleLocate(
+    requestId: string,
+    rawPath: string,
+    cwd?: string,
+    sort?: SharedWorkspaceSort,
+  ): Promise<SharedWorkspaceLocateResultMessage> {
+    const resolved = normalizeLocatePath(rawPath, {
+      ...(cwd === undefined ? {} : { cwd }),
+      homeDir: this.#homeDir,
+      platform: this.#platform,
+    });
+    if (resolved === null) {
+      return {
+        type: "host.shared_workspace.locate.result",
+        requestId,
+        ok: false,
+        entries: [],
+        error: "路径不合法",
+      };
+    }
+
+    const pathApi = this.#platform === "win32" ? win32 : posix;
+
+    try {
+      const targetStat = await stat(resolved);
+
+      if (targetStat.isDirectory()) {
+        const list = await this.handleList(requestId, resolved, undefined, 0, sort);
+        if (!list.ok) {
+          return {
+            type: "host.shared_workspace.locate.result",
+            requestId,
+            ok: false,
+            resolvedPath: resolved,
+            entries: [],
+            ...(list.sort ? { sort: list.sort } : {}),
+            error: list.error ?? "目录不存在或无访问权限",
+          };
+        }
+        return {
+          type: "host.shared_workspace.locate.result",
+          requestId,
+          ok: true,
+          kind: "directory",
+          resolvedPath: resolved,
+          directoryPath: resolved,
+          ...(list.parentPath ? { parentPath: list.parentPath } : {}),
+          entries: list.entries,
+          ...(list.totalEntries !== undefined ? { totalEntries: list.totalEntries } : {}),
+          ...(list.truncated ? { truncated: true } : {}),
+          ...(list.sort ? { sort: list.sort } : {}),
+        };
+      }
+
+      if (targetStat.isFile()) {
+        const directoryPath = pathApi.dirname(resolved);
+        const name = (pathApi.basename(resolved) || resolved).slice(0, 512);
+        const { mimeType, previewKind } = classifyFile(name);
+        const entry: SharedWorkspaceEntry = {
+          name,
+          path: resolved,
+          kind: "file",
+          sizeBytes: Math.max(0, targetStat.size),
+          modifiedAtMs: Math.max(0, Math.round(targetStat.mtimeMs)),
+          ...(mimeType ? { mimeType } : {}),
+          previewKind,
+        };
+
+        const list = await this.handleList(requestId, directoryPath, undefined, 0, sort);
+        const entryKey = this.#platform === "win32" ? entry.path.toLowerCase() : entry.path;
+        const alreadyPresent = list.entries.some(
+          item => (this.#platform === "win32" ? item.path.toLowerCase() : item.path) === entryKey,
+        );
+        const entries = alreadyPresent
+          ? list.entries
+          : [entry, ...list.entries.slice(0, SHARED_WORKSPACE_MAX_LIST_ENTRIES - 1)];
+        const parentPath = list.parentPath ?? this.#computeParentPath(directoryPath);
+
+        return {
+          type: "host.shared_workspace.locate.result",
+          requestId,
+          ok: true,
+          kind: "file",
+          resolvedPath: resolved,
+          directoryPath,
+          ...(parentPath ? { parentPath } : {}),
+          entry,
+          entries,
+          ...(list.totalEntries !== undefined ? { totalEntries: list.totalEntries } : {}),
+          ...(list.truncated ? { truncated: true } : {}),
+          ...(list.sort ? { sort: list.sort } : {}),
+        };
+      }
+
+      return {
+        type: "host.shared_workspace.locate.result",
+        requestId,
+        ok: false,
+        resolvedPath: resolved,
+        entries: [],
+        error: "目标路径不是文件或文件夹",
+      };
+    } catch {
+      const parentDir = pathApi.dirname(resolved);
+      if (parentDir !== resolved) {
+        const parentStat = await stat(parentDir).catch(() => undefined);
+        if (parentStat?.isDirectory()) {
+          return {
+            type: "host.shared_workspace.locate.result",
+            requestId,
+            ok: false,
+            resolvedPath: resolved,
+            directoryPath: parentDir,
+            entries: [],
+            error: "目标文件不存在",
+          };
+        }
+      }
+      return {
+        type: "host.shared_workspace.locate.result",
+        requestId,
+        ok: false,
+        entries: [],
+        error: "目标路径不存在或无访问权限",
+      };
+    }
+  }
+
+  async handleDependencies(
+    requestId: string,
+    rawPath: string,
+  ): Promise<SharedWorkspaceDependenciesResultMessage> {
+    const targetPath = normalizeLocatePath(rawPath, {
+      homeDir: this.#homeDir,
+      platform: this.#platform,
+    });
+    if (targetPath === null || targetPath === SHARED_WORKSPACE_DRIVES_PATH) {
+      return {
+        type: "host.shared_workspace.dependencies.result",
+        requestId,
+        ok: false,
+        path: rawPath.slice(0, 4096) || "/",
+        dependencies: [],
+        totalBytes: 0,
+        error: "文件路径不合法",
+      };
+    }
+
+    try {
+      const info = await stat(targetPath);
+      if (!info.isFile()) {
+        return {
+          type: "host.shared_workspace.dependencies.result",
+          requestId,
+          ok: false,
+          path: targetPath,
+          dependencies: [],
+          totalBytes: 0,
+          error: "目标不是文件",
+        };
+      }
+
+      const { dependencies, totalBytes, truncated } = await scanWorkspaceFileDependencies(targetPath);
+      return {
+        type: "host.shared_workspace.dependencies.result",
+        requestId,
+        ok: true,
+        path: targetPath,
+        dependencies,
+        totalBytes,
+        ...(truncated ? { truncated: true } : {}),
+      };
+    } catch {
+      return {
+        type: "host.shared_workspace.dependencies.result",
+        requestId,
+        ok: false,
+        path: targetPath,
+        dependencies: [],
+        totalBytes: 0,
+        error: "文件不可读或已移除",
       };
     }
   }

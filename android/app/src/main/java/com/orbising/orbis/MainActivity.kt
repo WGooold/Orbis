@@ -862,233 +862,349 @@ internal fun RemoteApp(
             // 首页始终留在同一个组合位置，返回后立即可点。
             Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
                 if (permanentDirectory) {
-                    if (effectiveBotMode) {
-                        Box(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
-                            OrbisBotDrawer(
-                                state = state,
-                                model = model,
-                                hosts = hosts,
-                                onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
-                                onUnpairHost = model::unpair,
-                                onAddHost = { addingHost = true },
-                                onSelectBot = { botId -> if (botId != state.botSnapshot?.botId) model.selectHostBot(botId) },
-                                onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
-                                onOpenRuntime = ::openDirectRuntime,
-                                onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
-                                onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
-                                onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
-                                onReconnect = model::retryFeedbackConnection,
-                                permanent = true,
-                            )
-                        }
-                    } else {
-                        Column(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                SessionDrawer(homeState, hosts,
-                                    onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
-                                    onUnpairHost = model::unpair, onAddHost = { addingHost = true },
-                                    onOpenSession = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session) },
-                                    onResumeCodex = { host, session, mode -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session, mode) },
-                                    onOpenHistory = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openOfflineSession(host, session) },
-                                    onNewSession = { host, cwd ->
-                                        cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
-                                        homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
-                                        newSessionCwd = cwd; newSessionOpen = true
-                                    },
-                                    onSetArchived = model::setSessionArchivedOn, preparedCatalog = homeUi?.catalog,
-                                    onRequestProviders = model::refreshProviderFacts, permanent = true,
-                                    onCatalogVisibility = model::setCatalogVisible,
-                                    onNextCatalogPage = model::loadNextCatalogPage,
-                                    onCatalogQuery = model::setCatalogQuery)
-                            }
-                            HomeTabBar(homeTab, onSelect = { tab ->
-                                model.selectOfflineSession(null)
-                                allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
-                                if (tab != HomeTab.Bot) model.selectRuntime(null)
-                                switchRootTab(tab)
-                            }, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null,
-                                showBotTab = botTabAvailable, botMode = effectiveBotMode, botBadgeTone = botBadgeTone)
-                        }
-                    }
+                    RemotePermanentDirectoryPane(
+                        effectiveBotMode = effectiveBotMode,
+                        state = state,
+                        homeState = homeState,
+                        homeUi = homeUi,
+                        model = model,
+                        hosts = hosts,
+                        homeTab = homeTab,
+                        botTabAvailable = botTabAvailable,
+                        botBadgeTone = botBadgeTone,
+                        onCancelLaunchIntro = ::cancelLaunchIntro,
+                        onAddingHost = { addingHost = true },
+                        onOpenDirectRuntime = ::openDirectRuntime,
+                        onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
+                        onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
+                        onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
+                        onClearAllDownloads = { allDownloadsOpen = false },
+                        onNewSession = { host, cwd ->
+                            cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
+                            homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
+                            newSessionCwd = cwd; newSessionOpen = true
+                        },
+                        onSelectTab = { tab ->
+                            model.selectOfflineSession(null)
+                            allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
+                            if (tab != HomeTab.Bot) model.selectRuntime(null)
+                            switchRootTab(tab)
+                        },
+                    )
                 }
-                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
-                val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
-                val bannerTransition = remember { MutableTransitionState(visibleBanner != null) }
-                bannerTransition.targetState = visibleBanner != null
-                val bannerOccupiesTop = bannerTransition.currentState || bannerTransition.targetState
-                val feedbackGeometry = LocalFeedbackGeometry.current
-                val toastAnchor = when (page) {
-                    HomeOverlay.Chat -> when (feedbackGeometry.chatNestedPage) {
-                        "history" -> feedbackGeometry.historyPreviewTop
-                        "downloads" -> null
-                        else -> listOfNotNull(feedbackGeometry.composerTop, feedbackGeometry.chatOverlayTop).minOrNull()
-                    }
-                    null -> if (permanentDirectory) null else feedbackGeometry.tabsTop
-                    else -> null
-                }
-                // A covered surface may hide the toast, but must not reset its lifetime.
-                val toast = state.feedback.toast
-                LaunchedEffect(toast?.id) {
-                    if (toast != null && toast.action == null) {
-                        delay(InteractionMotion.ToastHold)
-                        model.dismissToast(toast.id)
-                    }
-                }
-                val visibleToast = toast?.takeIf {
-                    !(page == null && !permanentDirectory && compactDrawerState.isOpen)
-                }
-                val maxMainWidth = if (page == HomeOverlay.Chat && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 1140.dp else 720.dp
-                Column(Modifier.widthIn(max = maxMainWidth).fillMaxSize()) {
-                    FeedbackBannerSlot(
-                        notice = visibleBanner,
-                        visibleState = bannerTransition,
-                        onDismiss = model::clearError,
-                    ) { action ->
-                        when (action) {
-                            FeedbackAction.REPAIR -> addingHost = true
-                            FeedbackAction.RECHECK -> model.retryFeedbackConnection()
-                            FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
-                                AppUpdateController.triggerOneClickOrFallback(context)
-                                else if (effectiveBotMode) { allDownloadsOpen = false; resourcesOpen = false; sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true }
-                                else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; homeTab = HomeTab.Settings }
-                            FeedbackAction.UNDO -> Unit
-                        }
-                    }
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
-                    ) {
-                        // Two fixed page layers keep primary overlays (Sessions / Providers / Settings) mounted
-                        // under pushed detail pages (Chat / Downloads / Resources / Pairing / OfflineHistory), so
-                        // returning from a session opened inside Sessions reveals Sessions directly instead of
-                        // exposing rootHome (Bot) and replaying Sessions' entrance animation.
-                        OrbisPageHost(
-                            onBack = {
-                                when (topPage) {
-                                    HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
-                                    HomeOverlay.OfflineHistory -> {
-                                        model.selectOfflineSession(null)
-                                        if (homeTab == HomeTab.Bot && activeBotRuntime != null && basePage == null) {
-                                            model.selectRuntime(activeBotRuntime.runtimeId)
-                                        }
-                                    }
-                                    HomeOverlay.Chat -> returnFromChatOverlay()
-                                    HomeOverlay.Downloads -> allDownloadsOpen = false
-                                    HomeOverlay.Resources -> resourcesOpen = false
-                                    else -> Unit
-                                }
-                            },
-                            underlay = {
-                                OrbisPageHost(
-                                    onBack = {
-                                        when (basePage) {
-                                            HomeOverlay.Sessions -> if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false
-                                            HomeOverlay.Providers -> providersOverlayOpen = false
-                                            HomeOverlay.Settings -> settingsOverlayOpen = false
-                                            else -> Unit
-                                        }
-                                    },
-                                    underlay = rootHome,
-                                    open = basePage != null,
-                                    contentKey = basePage,
-                                ) {
-                                    when (basePage) {
-                                        HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false }
-                                        HomeOverlay.Providers -> ProviderDialScreen(
-                                            state = state, hosts = hosts,
-                                            onSelectHost = model::selectHost,
-                                            onLoad = model::loadAgentProviders,
-                                            onEnable = model::switchAgentProvider,
-                                            onQuerySubscription = model::querySubscription,
-                                            showBack = true,
-                                            onAgentEnabled = model::setAgentEnabled,
-                                            onAgentRefresh = model::refreshAgentEnablement,
-                                            onDismissAgentReview = model::dismissAgentDialReview,
-                                            onOpenExtensions = if (mobileAgentExtensionsEnabled) ({ extensionsSheetOpen = true }) else null,
-                                        )
-                                        HomeOverlay.Settings -> StatusScreen(
-                                            state, model, model.pairingStatus(),
-                                            onBack = { settingsOverlayOpen = false },
-                                            root = false,
-                                            onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
-                                            onOpenResources = { resourcesOpen = true },
-                                        )
-                                        else -> Unit
-                                    }
-                                }
-                            },
-                            open = topPage != null,
-                            contentKey = topPage,
-                            canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
-                            expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
-                        ) {
-                            when (topPage) {
-                                HomeOverlay.Pairing -> PairingScreen(
-                                    error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
-                                    pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { addingHost = false } },
-                                    clearError = { model.clearPairingError(); model.clearError() },
-                                    onCancel = { addingHost = false; model.clearPairingError() },
-                                )
-                                HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
-                                    OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
-                                }
-                                HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
-                                    state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
-                                    ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
-                                        onAbandonLaunch = { openNewSessionDraft(it) },
-                                        onBackOverride = ::returnFromChatOverlay)
-                                }
-                                HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
-                                HomeOverlay.Resources -> ResourceManagerScreen(
-                                    snapshot = state.hostResourceSnapshot,
-                                    loading = state.hostResourcesLoading,
-                                    actionBusy = state.hostResourceActionBusy,
-                                    errorMessage = state.hostResourceError,
-                                    connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
-                                    supported = state.supportsHostResources,
-                                    onBack = { resourcesOpen = false },
-                                    onRefresh = model::refreshHostResources,
-                                    onRunAction = model::runHostResourceAction,
-                                    onDismissError = model::clearHostResourceError,
-                                    onOpenSession = { rid ->
-                                        resourcesOpen = false
-                                        val isBotMain = isSelectedAnyBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)
-                                        if (effectiveBotMode) {
-                                            viewingBotWorkerOverlay = !isBotMain
-                                            homeTab = HomeTab.Bot
-                                        } else {
-                                            viewingBotWorkerOverlay = false
-                                            homeTab = if (isBotMain) HomeTab.Bot else HomeTab.Chat
-                                        }
-                                        model.selectRuntime(rid)
-                                    },
-                                )
-                                else -> Unit
-                            }
-                        }
-                        FeedbackOverlay(
-                            notice = visibleToast,
-                            bottom = true,
-                            anchor = toastAnchor,
-                            onDismiss = model::dismissToast,
-                        ) { action ->
-                            when (action) {
-                                FeedbackAction.UNDO -> { homeTab = HomeTab.Chat; openNewSessionDraft() }
-                                FeedbackAction.REPAIR -> addingHost = true
-                                FeedbackAction.RECHECK -> model.retryFeedbackConnection()
-                                FeedbackAction.SETTINGS -> if (effectiveBotMode) { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true } else { homeTab = HomeTab.Settings }
-                            }
-                        }
-                    }
-                }
-                }
+                RemoteMainStage(
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                    state = state,
+                    hosts = hosts,
+                    pairingError = pairingError,
+                    pairingInProgress = pairingInProgress,
+                    model = model,
+                    context = context,
+                    effectiveBotMode = effectiveBotMode,
+                    permanentDirectory = permanentDirectory,
+                    compactDrawerOpen = compactDrawerState.isOpen,
+                    basePage = basePage,
+                    topPage = topPage,
+                    page = page,
+                    homeTab = homeTab,
+                    activeBotRuntime = activeBotRuntime,
+                    draftOrigin = draftOrigin,
+                    firstDraftSend = firstDraftSend,
+                    newSessionOpen = newSessionOpen,
+                    rootHome = rootHome,
+                    renderRuntimeList = renderRuntimeList,
+                    onCloseSessionDraft = ::closeSessionDraft,
+                    onOpenNewSessionDraft = ::openNewSessionDraft,
+                    onReturnFromChatOverlay = ::returnFromChatOverlay,
+                    onClearFirstDraftSend = { firstDraftSend = null },
+                    onSetAddingHost = { addingHost = it },
+                    onSetAllDownloadsOpen = { allDownloadsOpen = it },
+                    onSetResourcesOpen = { resourcesOpen = it },
+                    onSetSessionsOverlayOpen = { sessionsOverlayOpen = it },
+                    onSetProvidersOverlayOpen = { providersOverlayOpen = it },
+                    onSetSettingsOverlayOpen = { settingsOverlayOpen = it },
+                    onSetViewingBotWorkerOverlay = { viewingBotWorkerOverlay = it },
+                    onSetHomeTab = { homeTab = it },
+                    onOpenExtensions = { extensionsSheetOpen = true },
+                )
             }
         }
     }
     if (mobileAgentExtensionsEnabled && extensionsSheetOpen) AgentExtensionsSheet(state, model) { extensionsSheetOpen = false }
     if (botSettingsOpen) OrbisBotSettingsSheet(state, model) { botSettingsOpen = false }
+}
+
+@Composable
+private fun RemotePermanentDirectoryPane(
+    effectiveBotMode: Boolean,
+    state: RemoteState,
+    homeState: RemoteState,
+    homeUi: HomeUiSnapshot?,
+    model: RemoteViewModel,
+    hosts: List<HostSnapshot>,
+    homeTab: HomeTab,
+    botTabAvailable: Boolean,
+    botBadgeTone: String?,
+    onCancelLaunchIntro: () -> Unit,
+    onAddingHost: () -> Unit,
+    onOpenDirectRuntime: (RuntimeSummary) -> Unit,
+    onOpenSessions: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onClearAllDownloads: () -> Unit,
+    onNewSession: (String, String?) -> Unit,
+    onSelectTab: (HomeTab) -> Unit,
+) {
+    if (effectiveBotMode) {
+        Box(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
+            OrbisBotDrawer(
+                state = state,
+                model = model,
+                hosts = hosts,
+                onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
+                onUnpairHost = model::unpair,
+                onAddHost = onAddingHost,
+                onSelectBot = { botId -> if (botId != state.botSnapshot?.botId) model.selectHostBot(botId) },
+                onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
+                onOpenRuntime = onOpenDirectRuntime,
+                onOpenSessions = onOpenSessions,
+                onOpenProviders = onOpenProviders,
+                onOpenSettings = onOpenSettings,
+                onReconnect = model::retryFeedbackConnection,
+                permanent = true,
+            )
+        }
+    } else {
+        Column(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                SessionDrawer(homeState, hosts,
+                    onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
+                    onUnpairHost = model::unpair, onAddHost = onAddingHost,
+                    onOpenSession = { host, session -> onCancelLaunchIntro(); onClearAllDownloads(); model.openSession(host, session) },
+                    onResumeCodex = { host, session, mode -> onCancelLaunchIntro(); onClearAllDownloads(); model.openSession(host, session, mode) },
+                    onOpenHistory = { host, session -> onCancelLaunchIntro(); onClearAllDownloads(); model.openOfflineSession(host, session) },
+                    onNewSession = onNewSession,
+                    onSetArchived = model::setSessionArchivedOn, preparedCatalog = homeUi?.catalog,
+                    onRequestProviders = model::refreshProviderFacts, permanent = true,
+                    onCatalogVisibility = model::setCatalogVisible,
+                    onNextCatalogPage = model::loadNextCatalogPage,
+                    onCatalogQuery = model::setCatalogQuery)
+            }
+            HomeTabBar(homeTab, onSelect = onSelectTab, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null,
+                showBotTab = botTabAvailable, botMode = effectiveBotMode, botBadgeTone = botBadgeTone)
+        }
+    }
+}
+
+@Composable
+private fun RemoteMainStage(
+    modifier: Modifier,
+    state: RemoteState,
+    hosts: List<HostSnapshot>,
+    pairingError: String?,
+    pairingInProgress: Boolean,
+    model: RemoteViewModel,
+    context: android.content.Context,
+    effectiveBotMode: Boolean,
+    permanentDirectory: Boolean,
+    compactDrawerOpen: Boolean,
+    basePage: HomeOverlay?,
+    topPage: HomeOverlay?,
+    page: HomeOverlay?,
+    homeTab: HomeTab,
+    activeBotRuntime: RuntimeSummary?,
+    draftOrigin: androidx.compose.ui.geometry.Rect?,
+    firstDraftSend: FirstDraftSend?,
+    newSessionOpen: Boolean,
+    rootHome: @Composable () -> Unit,
+    renderRuntimeList: @Composable ((() -> Unit)?) -> Unit,
+    onCloseSessionDraft: () -> Unit,
+    onOpenNewSessionDraft: (String?) -> Unit,
+    onReturnFromChatOverlay: () -> Unit,
+    onClearFirstDraftSend: () -> Unit,
+    onSetAddingHost: (Boolean) -> Unit,
+    onSetAllDownloadsOpen: (Boolean) -> Unit,
+    onSetResourcesOpen: (Boolean) -> Unit,
+    onSetSessionsOverlayOpen: (Boolean) -> Unit,
+    onSetProvidersOverlayOpen: (Boolean) -> Unit,
+    onSetSettingsOverlayOpen: (Boolean) -> Unit,
+    onSetViewingBotWorkerOverlay: (Boolean) -> Unit,
+    onSetHomeTab: (HomeTab) -> Unit,
+    onOpenExtensions: () -> Unit,
+) {
+    Box(modifier, contentAlignment = Alignment.TopCenter) {
+        val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
+        val bannerTransition = remember { MutableTransitionState(visibleBanner != null) }
+        bannerTransition.targetState = visibleBanner != null
+        val bannerOccupiesTop = bannerTransition.currentState || bannerTransition.targetState
+        val feedbackGeometry = LocalFeedbackGeometry.current
+        val toastAnchor = when (page) {
+            HomeOverlay.Chat -> when (feedbackGeometry.chatNestedPage) {
+                "history" -> feedbackGeometry.historyPreviewTop
+                "downloads" -> null
+                else -> listOfNotNull(feedbackGeometry.composerTop, feedbackGeometry.chatOverlayTop).minOrNull()
+            }
+            null -> if (permanentDirectory) null else feedbackGeometry.tabsTop
+            else -> null
+        }
+        // A covered surface may hide the toast, but must not reset its lifetime.
+        val toast = state.feedback.toast
+        LaunchedEffect(toast?.id) {
+            if (toast != null && toast.action == null) {
+                delay(InteractionMotion.ToastHold)
+                model.dismissToast(toast.id)
+            }
+        }
+        val visibleToast = toast?.takeIf {
+            !(page == null && !permanentDirectory && compactDrawerOpen)
+        }
+        val maxMainWidth = if (page == HomeOverlay.Chat && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 1140.dp else 720.dp
+        Column(Modifier.widthIn(max = maxMainWidth).fillMaxSize()) {
+            FeedbackBannerSlot(
+                notice = visibleBanner,
+                visibleState = bannerTransition,
+                onDismiss = model::clearError,
+            ) { action ->
+                when (action) {
+                    FeedbackAction.REPAIR -> onSetAddingHost(true)
+                    FeedbackAction.RECHECK -> model.retryFeedbackConnection()
+                    FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
+                        AppUpdateController.triggerOneClickOrFallback(context)
+                        else if (effectiveBotMode) { onSetAllDownloadsOpen(false); onSetResourcesOpen(false); onSetSessionsOverlayOpen(false); onSetProvidersOverlayOpen(false); onSetSettingsOverlayOpen(true) }
+                        else { model.selectRuntime(null); model.selectOfflineSession(null); onSetAllDownloadsOpen(false); onSetResourcesOpen(false); onSetHomeTab(HomeTab.Settings) }
+                    FeedbackAction.UNDO -> Unit
+                }
+            }
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
+            ) {
+                // Two fixed page layers keep primary overlays (Sessions / Providers / Settings) mounted
+                // under pushed detail pages (Chat / Downloads / Resources / Pairing / OfflineHistory), so
+                // returning from a session opened inside Sessions reveals Sessions directly instead of
+                // exposing rootHome (Bot) and replaying Sessions' entrance animation.
+                OrbisPageHost(
+                    onBack = {
+                        when (topPage) {
+                            HomeOverlay.Pairing -> { onSetAddingHost(false); model.clearPairingError() }
+                            HomeOverlay.OfflineHistory -> {
+                                model.selectOfflineSession(null)
+                                if (homeTab == HomeTab.Bot && activeBotRuntime != null && basePage == null) {
+                                    model.selectRuntime(activeBotRuntime.runtimeId)
+                                }
+                            }
+                            HomeOverlay.Chat -> onReturnFromChatOverlay()
+                            HomeOverlay.Downloads -> onSetAllDownloadsOpen(false)
+                            HomeOverlay.Resources -> onSetResourcesOpen(false)
+                            else -> Unit
+                        }
+                    },
+                    underlay = {
+                        OrbisPageHost(
+                            onBack = {
+                                when (basePage) {
+                                    HomeOverlay.Sessions -> if (newSessionOpen) onCloseSessionDraft() else onSetSessionsOverlayOpen(false)
+                                    HomeOverlay.Providers -> onSetProvidersOverlayOpen(false)
+                                    HomeOverlay.Settings -> onSetSettingsOverlayOpen(false)
+                                    else -> Unit
+                                }
+                            },
+                            underlay = rootHome,
+                            open = basePage != null,
+                            contentKey = basePage,
+                        ) {
+                            when (basePage) {
+                                HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) onCloseSessionDraft() else onSetSessionsOverlayOpen(false) }
+                                HomeOverlay.Providers -> ProviderDialScreen(
+                                    state = state, hosts = hosts,
+                                    onSelectHost = model::selectHost,
+                                    onLoad = model::loadAgentProviders,
+                                    onEnable = model::switchAgentProvider,
+                                    onQuerySubscription = model::querySubscription,
+                                    showBack = true,
+                                    onAgentEnabled = model::setAgentEnabled,
+                                    onAgentRefresh = model::refreshAgentEnablement,
+                                    onDismissAgentReview = model::dismissAgentDialReview,
+                                    onOpenExtensions = if (mobileAgentExtensionsEnabled) onOpenExtensions else null,
+                                )
+                                HomeOverlay.Settings -> StatusScreen(
+                                    state, model, model.pairingStatus(),
+                                    onBack = { onSetSettingsOverlayOpen(false) },
+                                    root = false,
+                                    onOpenAgent = { onSetSettingsOverlayOpen(false); onSetProvidersOverlayOpen(true) },
+                                    onOpenResources = { onSetResourcesOpen(true) },
+                                )
+                                else -> Unit
+                            }
+                        }
+                    },
+                    open = topPage != null,
+                    contentKey = topPage,
+                    canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
+                    expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
+                ) {
+                    when (topPage) {
+                        HomeOverlay.Pairing -> PairingScreen(
+                            error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
+                            pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { onSetAddingHost(false) } },
+                            clearError = { model.clearPairingError(); model.clearError() },
+                            onCancel = { onSetAddingHost(false); model.clearPairingError() },
+                        )
+                        HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
+                            OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
+                        }
+                        HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
+                            state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
+                            ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = onClearFirstDraftSend,
+                                onAbandonLaunch = onOpenNewSessionDraft,
+                                onBackOverride = onReturnFromChatOverlay)
+                        }
+                        HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { onSetAllDownloadsOpen(false) })
+                        HomeOverlay.Resources -> ResourceManagerScreen(
+                            snapshot = state.hostResourceSnapshot,
+                            loading = state.hostResourcesLoading,
+                            actionBusy = state.hostResourceActionBusy,
+                            errorMessage = state.hostResourceError,
+                            connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
+                            supported = state.supportsHostResources,
+                            onBack = { onSetResourcesOpen(false) },
+                            onRefresh = model::refreshHostResources,
+                            onRunAction = model::runHostResourceAction,
+                            onDismissError = model::clearHostResourceError,
+                            onOpenSession = { rid ->
+                                onSetResourcesOpen(false)
+                                val isBotMain = isSelectedAnyBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)
+                                if (effectiveBotMode) {
+                                    onSetViewingBotWorkerOverlay(!isBotMain)
+                                    onSetHomeTab(HomeTab.Bot)
+                                } else {
+                                    onSetViewingBotWorkerOverlay(false)
+                                    onSetHomeTab(if (isBotMain) HomeTab.Bot else HomeTab.Chat)
+                                }
+                                model.selectRuntime(rid)
+                            },
+                        )
+                        else -> Unit
+                    }
+                }
+                FeedbackOverlay(
+                    notice = visibleToast,
+                    bottom = true,
+                    anchor = toastAnchor,
+                    onDismiss = model::dismissToast,
+                ) { action ->
+                    when (action) {
+                        FeedbackAction.UNDO -> { onSetHomeTab(HomeTab.Chat); onOpenNewSessionDraft(null) }
+                        FeedbackAction.REPAIR -> onSetAddingHost(true)
+                        FeedbackAction.RECHECK -> model.retryFeedbackConnection()
+                        FeedbackAction.SETTINGS -> if (effectiveBotMode) { onSetSessionsOverlayOpen(false); onSetProvidersOverlayOpen(false); onSetSettingsOverlayOpen(true) } else { onSetHomeTab(HomeTab.Settings) }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** Pages that slide in over the home list. */
@@ -2277,6 +2393,24 @@ internal fun ChatScreen(
         val next = "$current$leading$mention "
         setComposerInput(next, next.length)
         model.saveDraft(runtimeId, next)
+    }
+    val currentSessionCwd = if (isBotMainChat) state.botSnapshot?.projectDirs?.firstOrNull().orEmpty() else runtime?.cwd.orEmpty()
+    fun openInWorkspace(rawPath: String, openPreviewIfFile: Boolean) {
+        if (!state.supportsSharedWorkspace) return
+        if (model.locateSharedWorkspace(
+                path = rawPath,
+                cwd = currentSessionCwd.ifBlank { null },
+                openPreviewIfFile = openPreviewIfFile,
+            )
+        ) {
+            sharedWorkspaceUnreadBadge = false
+            if (openPreviewIfFile) {
+                sharedWorkspaceFullScreen = true
+            } else if (!sharedWorkspaceOpen) {
+                sharedWorkspaceFullScreen = false
+            }
+            sharedWorkspaceOpen = true
+        }
     }
     val chatScreenWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
     val isTabletWorkspaceSplit = chatScreenWidthDp >= 840 && sharedWorkspaceOpen && state.supportsSharedWorkspace
@@ -3608,6 +3742,7 @@ internal fun ChatScreen(
                                 { runHistoryAction(HistoryTreeAction.EditAndRestart(option.value, item.message.content.mapNotNull { it.text }.joinToString("\n"))) }
                             },
                             rewindEnabled = state.e2eReady && runtime?.status == "idle" && historyActionCommandId == null,
+                            openInWorkspace = if (state.supportsSharedWorkspace) ::openInWorkspace else null,
                         )
 
                         is ChatListItem.AssistantTurn -> AssistantTurnCard(
@@ -3624,6 +3759,8 @@ internal fun ChatScreen(
                             downloads = rowResources?.rows?.get(item.key)?.downloads.orEmpty(),
                             downloadArtifact = { artifact -> if (model.downloadArtifact(artifact)) chatFlight.launch() },
                             downloadFile = { path -> if (model.downloadFile(path)) chatFlight.launch() },
+                            openInWorkspace = if (state.supportsSharedWorkspace) ::openInWorkspace else null,
+                            workspaceCwd = currentSessionCwd,
                             fileChanges = {
                                 if (!kimiCode) {
                                     val changes = state.turnChanges[runtimeId]
@@ -3783,70 +3920,21 @@ internal fun ChatScreen(
         }
     }
     if (isTabletWorkspaceSplit) {
-        Box(
-            Modifier
-                .width(1.dp)
-                .fillMaxHeight()
-                .background(MaterialTheme.colorScheme.outlineVariant),
+        ChatSharedWorkspaceSplitPane(
+            state = state,
+            model = model,
+            runtimeId = runtimeId,
+            runtime = runtime,
+            isBotMainChat = isBotMainChat,
+            messageCount = conversation.messages.size,
+            onLocatePath = ::openInWorkspace,
+            onQuickAsk = { text -> if (ownsCurrentComposer()) model.sendMessage(text) },
+            onInsertReference = ::insertWorkspaceReference,
+            onClose = {
+                model.clearSharedWorkspacePreview()
+                sharedWorkspaceOpen = false
+            },
         )
-        Box(
-            Modifier
-                .fillMaxHeight()
-                .background(MaterialTheme.colorScheme.surface)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .width(360.dp),
-        ) {
-            SharedWorkspaceSheetContent(
-                roots = state.sharedWorkspaceRoots,
-                entries = state.sharedWorkspaceEntries,
-                truncated = state.sharedWorkspaceTruncated,
-                totalEntries = state.sharedWorkspaceTotalEntries,
-                currentPath = state.sharedWorkspaceCurrentPath,
-                parentPath = state.sharedWorkspaceParentPath,
-                sessionCwd = if (isBotMainChat) state.botSnapshot?.projectDirs?.firstOrNull().orEmpty() else runtime?.cwd.orEmpty(),
-                sessionCwds = if (isBotMainChat) state.botSnapshot?.projectDirs.orEmpty() else emptyList(),
-                botRuntimeId = runtimeId.takeIf { isBotMainChat },
-                botFolderTarget = if (isBotMainChat) state.botFolderTarget(runtimeId) else null,
-                botFolderSave = if (isBotMainChat) state.botFolderSave else null,
-                onAddBotFolder = model::addBotFolder,
-                loading = state.sharedWorkspaceLoading,
-                loadingMore = state.sharedWorkspaceLoadingMore,
-                appliedSearchQuery = state.sharedWorkspaceSearchQuery,
-                mutating = state.sharedWorkspaceMutating,
-                highlightedPath = state.sharedWorkspaceHighlightedPath,
-                thumbnails = state.sharedWorkspaceThumbnails,
-                error = state.sharedWorkspaceError,
-                previewFile = state.sharedWorkspacePreviewFile,
-                previewLoading = state.sharedWorkspacePreviewLoading,
-                hostId = state.hostId,
-                downloads = state.downloads,
-                agentDisplayTitle = if (isBotMainChat) (state.botSnapshot?.name ?: "Orbis Bot") else LocalAgentBrand.current.title,
-                runtimeStatus = runtime?.status,
-                messageCount = conversation.messages.size,
-                fullScreen = true,
-                isDockedSplit = true,
-                onToggleFullScreen = {},
-                onRefreshRoots = model::refreshSharedWorkspaceRoots,
-                onListDirectory = { path -> model.listSharedWorkspace(path) },
-                onSearchDirectory = { path, query -> model.listSharedWorkspace(path, query) },
-                onLoadMore = model::loadMoreSharedWorkspace,
-                onOpenFile = model::readSharedWorkspaceFile,
-                onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
-                onCancelDownload = model::cancelDownload,
-                onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
-                onWriteFile = model::writeSharedWorkspaceFile,
-                onRenameEntry = model::renameSharedWorkspaceEntry,
-                onClearHighlight = model::clearSharedWorkspaceHighlight,
-                onClosePreview = model::clearSharedWorkspacePreview,
-                onQuickAsk = { text -> if (ownsCurrentComposer()) model.sendMessage(text) },
-                onInsertReference = ::insertWorkspaceReference,
-                onClose = {
-                    model.clearSharedWorkspacePreview()
-                    sharedWorkspaceOpen = false
-                },
-            )
-        }
     }
     }
         } } } } },
@@ -3866,48 +3954,17 @@ internal fun ChatScreen(
             expanded = sharedWorkspaceFullScreen,
             onExpandedChange = { sharedWorkspaceFullScreen = it },
         ) {
-            SharedWorkspaceSheetContent(
-                roots = state.sharedWorkspaceRoots,
-                entries = state.sharedWorkspaceEntries,
-                truncated = state.sharedWorkspaceTruncated,
-                totalEntries = state.sharedWorkspaceTotalEntries,
-                currentPath = state.sharedWorkspaceCurrentPath,
-                parentPath = state.sharedWorkspaceParentPath,
-                sessionCwd = if (isBotMainChat) state.botSnapshot?.projectDirs?.firstOrNull().orEmpty() else runtime?.cwd.orEmpty(),
-                sessionCwds = if (isBotMainChat) state.botSnapshot?.projectDirs.orEmpty() else emptyList(),
-                botRuntimeId = runtimeId.takeIf { isBotMainChat },
-                botFolderTarget = if (isBotMainChat) state.botFolderTarget(runtimeId) else null,
-                botFolderSave = if (isBotMainChat) state.botFolderSave else null,
-                onAddBotFolder = model::addBotFolder,
-                loading = state.sharedWorkspaceLoading,
-                loadingMore = state.sharedWorkspaceLoadingMore,
-                appliedSearchQuery = state.sharedWorkspaceSearchQuery,
-                mutating = state.sharedWorkspaceMutating,
-                highlightedPath = state.sharedWorkspaceHighlightedPath,
-                thumbnails = state.sharedWorkspaceThumbnails,
-                error = state.sharedWorkspaceError,
-                previewFile = state.sharedWorkspacePreviewFile,
-                previewLoading = state.sharedWorkspacePreviewLoading,
-                hostId = state.hostId,
-                downloads = state.downloads,
-                agentDisplayTitle = if (isBotMainChat) (state.botSnapshot?.name ?: "Orbis Bot") else LocalAgentBrand.current.title,
-                runtimeStatus = runtime?.status,
+            ChatSharedWorkspacePanel(
+                state = state,
+                model = model,
+                runtimeId = runtimeId,
+                runtime = runtime,
+                isBotMainChat = isBotMainChat,
                 messageCount = conversation.messages.size,
                 fullScreen = sharedWorkspaceFullScreen,
                 isDockedSplit = false,
                 onToggleFullScreen = { sharedWorkspaceFullScreen = it },
-                onRefreshRoots = model::refreshSharedWorkspaceRoots,
-                onListDirectory = { path -> model.listSharedWorkspace(path) },
-                onSearchDirectory = { path, query -> model.listSharedWorkspace(path, query) },
-                onLoadMore = model::loadMoreSharedWorkspace,
-                onOpenFile = model::readSharedWorkspaceFile,
-                onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
-                onCancelDownload = model::cancelDownload,
-                onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
-                onWriteFile = model::writeSharedWorkspaceFile,
-                onRenameEntry = model::renameSharedWorkspaceEntry,
-                onClearHighlight = model::clearSharedWorkspaceHighlight,
-                onClosePreview = model::clearSharedWorkspacePreview,
+                onLocatePath = ::openInWorkspace,
                 onQuickAsk = { text -> if (ownsCurrentComposer()) model.sendMessage(text) },
                 onInsertReference = ::insertWorkspaceReference,
                 onClose = {
@@ -3961,6 +4018,127 @@ internal fun ChatScreen(
     }
     }
 
+}
+
+@Composable
+private fun ChatSharedWorkspaceSplitPane(
+    state: RemoteState,
+    model: RemoteViewModel,
+    runtimeId: String,
+    runtime: RuntimeSummary?,
+    isBotMainChat: Boolean,
+    messageCount: Int,
+    onLocatePath: (String, Boolean) -> Unit,
+    onQuickAsk: (String) -> Unit,
+    onInsertReference: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    Box(
+        Modifier
+            .width(1.dp)
+            .fillMaxHeight()
+            .background(MaterialTheme.colorScheme.outlineVariant),
+    )
+    Box(
+        Modifier
+            .fillMaxHeight()
+            .background(MaterialTheme.colorScheme.surface)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .width(360.dp),
+    ) {
+        ChatSharedWorkspacePanel(
+            state = state,
+            model = model,
+            runtimeId = runtimeId,
+            runtime = runtime,
+            isBotMainChat = isBotMainChat,
+            messageCount = messageCount,
+            fullScreen = true,
+            isDockedSplit = true,
+            onToggleFullScreen = {},
+            onLocatePath = onLocatePath,
+            onQuickAsk = onQuickAsk,
+            onInsertReference = onInsertReference,
+            onClose = onClose,
+        )
+    }
+}
+
+@Composable
+private fun ChatSharedWorkspacePanel(
+    state: RemoteState,
+    model: RemoteViewModel,
+    runtimeId: String,
+    runtime: RuntimeSummary?,
+    isBotMainChat: Boolean,
+    messageCount: Int,
+    fullScreen: Boolean,
+    isDockedSplit: Boolean,
+    onToggleFullScreen: (Boolean) -> Unit,
+    onLocatePath: (String, Boolean) -> Unit,
+    onQuickAsk: (String) -> Unit,
+    onInsertReference: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    SharedWorkspaceSheetContent(
+        roots = state.sharedWorkspaceRoots,
+        entries = state.sharedWorkspaceEntries,
+        truncated = state.sharedWorkspaceTruncated,
+        totalEntries = state.sharedWorkspaceTotalEntries,
+        currentPath = state.sharedWorkspaceCurrentPath,
+        parentPath = state.sharedWorkspaceParentPath,
+        sessionCwd = if (isBotMainChat) state.botSnapshot?.projectDirs?.firstOrNull().orEmpty() else runtime?.cwd.orEmpty(),
+        sessionCwds = if (isBotMainChat) state.botSnapshot?.projectDirs.orEmpty() else emptyList(),
+        botRuntimeId = runtimeId.takeIf { isBotMainChat },
+        botFolderTarget = if (isBotMainChat) state.botFolderTarget(runtimeId) else null,
+        botFolderSave = if (isBotMainChat) state.botFolderSave else null,
+        onAddBotFolder = model::addBotFolder,
+        loading = state.sharedWorkspaceLoading,
+        loadingMore = state.sharedWorkspaceLoadingMore,
+        appliedSearchQuery = state.sharedWorkspaceSearchQuery,
+        mutating = state.sharedWorkspaceMutating,
+        highlightedPath = state.sharedWorkspaceHighlightedPath,
+        thumbnails = state.sharedWorkspaceThumbnails,
+        error = state.sharedWorkspaceError,
+        previewFile = state.sharedWorkspacePreviewFile,
+        previewLoading = state.sharedWorkspacePreviewLoading,
+        hostId = state.hostId,
+        downloads = state.downloads,
+        agentDisplayTitle = if (isBotMainChat) (state.botSnapshot?.name ?: "Orbis Bot") else LocalAgentBrand.current.title,
+        runtimeStatus = runtime?.status,
+        messageCount = messageCount,
+        fullScreen = fullScreen,
+        isDockedSplit = isDockedSplit,
+        sort = state.sharedWorkspaceSort,
+        locateNotice = state.sharedWorkspaceLocateNotice,
+        dependencies = state.sharedWorkspaceDependencies,
+        dependenciesPath = state.sharedWorkspaceDependenciesPath,
+        dependenciesLoading = state.sharedWorkspaceDependenciesLoading,
+        dependenciesTotalBytes = state.sharedWorkspaceDependenciesTotalBytes,
+        cachedResourcePaths = state.sharedWorkspaceCachedPaths,
+        onToggleFullScreen = onToggleFullScreen,
+        onRefreshRoots = model::refreshSharedWorkspaceRoots,
+        onListDirectory = { path -> model.listSharedWorkspace(path) },
+        onSearchDirectory = { path, query -> model.listSharedWorkspace(path, query) },
+        onLoadMore = model::loadMoreSharedWorkspace,
+        onToggleSort = model::toggleSharedWorkspaceSort,
+        onClearLocateNotice = model::clearSharedWorkspaceLocateNotice,
+        onScanDependencies = model::scanSharedWorkspaceDependencies,
+        onFetchResource = { path, onResult -> model.fetchSharedWorkspaceResource(path, onResult = onResult) },
+        onLocatePath = onLocatePath,
+        onOpenFile = model::readSharedWorkspaceFile,
+        onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
+        onCancelDownload = model::cancelDownload,
+        onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
+        onWriteFile = model::writeSharedWorkspaceFile,
+        onRenameEntry = model::renameSharedWorkspaceEntry,
+        onClearHighlight = model::clearSharedWorkspaceHighlight,
+        onClosePreview = model::clearSharedWorkspacePreview,
+        onQuickAsk = onQuickAsk,
+        onInsertReference = onInsertReference,
+        onClose = onClose,
+    )
 }
 
 /** 会话元信息行共用的左侧槽宽：顶部信息块的图标与状态点都从这里起笔，文字才会落在同一条左基准线上。 */
@@ -5103,6 +5281,7 @@ internal fun UserMessageCard(
     uploads: List<UploadTask> = emptyList(),
     canResend: Boolean = false,
     onPendingAction: (PendingSendAction) -> Unit = {},
+    openInWorkspace: ((String, Boolean) -> Unit)? = null,
 ) {
     // 右对齐、按内容收窄的气泡，最宽 85%：位置已说明是谁发的，不再加「你」（与 iOS 一致）。
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -5122,6 +5301,7 @@ internal fun UserMessageCard(
                         downloads = downloads,
                         downloadArtifact = downloadArtifact,
                         downloadFile = downloadFile,
+                        openInWorkspace = openInWorkspace,
                     )
                     if (uploads.isNotEmpty()) PendingAttachments(uploads)
                 }
@@ -5199,6 +5379,8 @@ internal fun AssistantTurnCard(
     replyArrivals: ReplyCardArrivals? = null,
     copyMessages: List<ChatMessage> = messages,
     cardId: String = messages.first().messageId,
+    openInWorkspace: ((String, Boolean) -> Unit)? = null,
+    workspaceCwd: String = "",
     fileChanges: @Composable () -> Unit = {},
 ) {
     val motionParts = remember(messages) { messages.flatMap { message -> message.content.mapIndexed { index, block ->
@@ -5229,12 +5411,14 @@ internal fun AssistantTurnCard(
                         downloads = downloads,
                         downloadArtifact = downloadArtifact,
                         downloadFile = downloadFile,
+                        openInWorkspace = openInWorkspace,
+                        workspaceCwd = workspaceCwd,
                     )
                     }
                 }
             }
             if (content.tools.isNotEmpty()) ChatToolGroup(runtimeId, content.tools, toolActivities, toolResults,
-                downloads, downloadArtifact, downloadFile)
+                downloads, downloadArtifact, downloadFile, openInWorkspace)
             turnTiming?.let { TurnDurationLabel(it, nowMs) }
             fileChanges()
         }
@@ -5251,6 +5435,7 @@ private fun ChatToolGroup(
     downloads: Map<String, ArtifactDownload>,
     downloadArtifact: (RemoteArtifact) -> Unit,
     downloadFile: (String) -> Unit,
+    openInWorkspace: ((String, Boolean) -> Unit)? = null,
 ) {
     val id = calls.first().key
     var expanded by rememberSaveable(id) { mutableStateOf(false) }
@@ -5264,7 +5449,7 @@ private fun ChatToolGroup(
     @Composable fun callView(call: ChatCardTool) {
         androidx.compose.runtime.key(call.key) {
             MessageBlocks(runtimeId, call.message.copy(content = listOf(call.block)), activities, results,
-                downloads, downloadArtifact, downloadFile)
+                downloads, downloadArtifact, downloadFile, openInWorkspace = openInWorkspace)
         }
     }
     if (calls.size == 1) { callView(calls.first()); return }
@@ -5292,6 +5477,8 @@ private fun AssistantTurnMessage(
     downloads: Map<String, ArtifactDownload>,
     downloadArtifact: (RemoteArtifact) -> Unit,
     downloadFile: (String) -> Unit,
+    openInWorkspace: ((String, Boolean) -> Unit)? = null,
+    workspaceCwd: String = "",
 ) {
     if (message.isError == true) {
         NeumorphSurface(
@@ -5304,11 +5491,11 @@ private fun AssistantTurnMessage(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(L10n.tr("回复异常"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
-                MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile)
+                MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile, openInWorkspace, workspaceCwd)
             }
         }
     } else {
-        MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile)
+        MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile, openInWorkspace, workspaceCwd)
     }
 }
 
@@ -5322,6 +5509,8 @@ private fun MessageBlocks(
     downloads: Map<String, ArtifactDownload>,
     downloadArtifact: (RemoteArtifact) -> Unit,
     downloadFile: (String) -> Unit,
+    openInWorkspace: ((String, Boolean) -> Unit)? = null,
+    workspaceCwd: String = "",
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         message.content.forEachIndexed { index, block ->
@@ -5330,10 +5519,12 @@ private fun MessageBlocks(
                 val action = block.messageFileAction()
                 if (action != null) {
                     val download = downloads.values.firstOrNull { it.sourcePath == action }
+                    val openFolder = openInWorkspace?.let { open -> { open(action, false) } }
                     ChatFilePreviewCard("${message.messageId}:$index", ChatFilePreview.Source(reference = action),
                         block.file?.fileName ?: block.messageRenderLabel(), allowsPreview = message.role == "assistant" && block.purpose == "output",
-                        downloading = download?.status == "downloading" || download?.status == "queued", onDownload = { downloadFile(action) }) {
-                        MessageReferenceCard(block, download, onDownload = { downloadFile(action) })
+                        downloading = download?.status == "downloading" || download?.status == "queued", onDownload = { downloadFile(action) },
+                        onOpenInWorkspace = openFolder) {
+                        MessageReferenceCard(block, download, onDownload = { downloadFile(action) }, onOpenInWorkspace = openFolder)
                     }
                 } else {
                     Text(block.messageRenderLabel(), color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -5341,17 +5532,26 @@ private fun MessageBlocks(
                 }
             } else if (block.type == "artifact" && block.artifact != null) {
                 val download = downloads[artifactDownloadKey(block.artifact)]
+                val artifactPath = block.artifact.path?.takeIf { it.isNotBlank() }
+                val openFolder = if (openInWorkspace != null && artifactPath != null) {
+                    { openInWorkspace(artifactPath, false) }
+                } else null
                 ChatFilePreviewCard("${message.messageId}:$index", ChatFilePreview.Source(artifactId = block.artifact.artifactId), block.artifact.fileName,
                     downloading = download?.status == "downloading" || download?.status == "queued", downloadTag = "message-artifact",
-                    onDownload = { downloadArtifact(block.artifact) }) {
+                    onDownload = { downloadArtifact(block.artifact) }, onOpenInWorkspace = openFolder) {
                     ArtifactCard(
                         artifact = block.artifact,
                         download = download,
                         onDownload = { downloadArtifact(block.artifact) },
+                        onOpenInWorkspace = openFolder,
                     )
                 }
             } else when (contentPresentation(message.role, block.type)) {
-                ContentPresentation.MESSAGE -> MarkdownText(block.text.orEmpty(), downloadFile)
+                ContentPresentation.MESSAGE -> MarkdownText(
+                    markdown = block.text.orEmpty(),
+                    downloadFile = downloadFile,
+                    openWorkspacePath = openInWorkspace?.let { open -> { path -> open(path, true) } },
+                )
                 ContentPresentation.THINKING -> CollapsedThinking(block.text.orEmpty())
                 ContentPresentation.TOOL -> {
                     val toolId = block.toolCallId
@@ -5377,19 +5577,88 @@ private fun MessageBlocks(
             }
             }
         }
+        if (message.role == "assistant" && !LocalStreamingText.current && openInWorkspace != null) {
+            val textBlocks = remember(message.messageId, message.content) {
+                message.content
+                    .filter { contentPresentation(message.role, it.type) == ContentPresentation.MESSAGE && !it.text.isNullOrBlank() }
+                    .mapNotNull { it.text }
+            }
+            val directoryGroups = remember(message.messageId, textBlocks, workspaceCwd) {
+                extractMessageWorkspaceDirectoryGroups(textBlocks, workspaceCwd)
+            }
+            if (directoryGroups.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    directoryGroups.forEach { group ->
+                        NeumorphSurface(
+                            shape = RemoteUi.ControlShape,
+                            shadowScale = 0.45f,
+                            onClick = { openInWorkspace(group.directoryPath, false) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    OrbisSymbols.FolderFill,
+                                    contentDescription = L10n.tr("在工作区查看"),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    text = group.displayName,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Text(
+                                    text = L10n.tr("{0} 个文件", group.fileCount),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                                Icon(
+                                    OrbisSymbols.ChevronRight,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun MessageReferenceCard(block: RemoteContent, download: ArtifactDownload?, onDownload: () -> Unit) {
+private fun MessageReferenceCard(
+    block: RemoteContent,
+    download: ArtifactDownload?,
+    onDownload: () -> Unit,
+    onOpenInWorkspace: (() -> Unit)? = null,
+) {
     val busy = download?.status == "downloading" || download?.status == "queued"
-    NeumorphSurface(onClick = onDownload, enabled = !busy, shape = RemoteUi.ControlShape,
-        modifier = Modifier.fillMaxWidth().testTag("message-file-reference")) {
-        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Icon(OrbisSymbols.Download, contentDescription = L10n.tr("下载文件"), tint = MaterialTheme.colorScheme.primary)
-            FileNameText(block.messageRenderLabel(), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-            if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        NeumorphSurface(onClick = onDownload, enabled = !busy, shape = RemoteUi.ControlShape,
+            modifier = Modifier.weight(1f).testTag("message-file-reference")) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(OrbisSymbols.Download, contentDescription = L10n.tr("下载文件"), tint = MaterialTheme.colorScheme.primary)
+                FileNameText(block.messageRenderLabel(), Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+                if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+            }
+        }
+        if (onOpenInWorkspace != null) {
+            NeumorphIconButton(
+                onClick = onOpenInWorkspace,
+                icon = OrbisSymbols.Folder,
+                contentDescription = L10n.tr("在工作区查看所在目录"),
+                compact = true,
+            )
         }
     }
 }
@@ -5399,6 +5668,7 @@ private fun ArtifactCard(
     artifact: RemoteArtifact,
     download: ArtifactDownload?,
     onDownload: () -> Unit,
+    onOpenInWorkspace: (() -> Unit)? = null,
 ) {
     val isDownloading = download?.status == "downloading" || download?.status == "queued"
     val status = when (download?.status) {
@@ -5409,28 +5679,38 @@ private fun ArtifactCard(
         "paused" -> L10n.tr("已暂停，可在下载页面继续")
         else -> L10n.tr("点击下载")
     }
-    NeumorphSurface(
-        onClick = onDownload,
-        enabled = !isDownloading,
-        shape = RemoteUi.ControlShape,
-        modifier = Modifier.fillMaxWidth(),
-        contentInset = 16.dp,
-    ) {
-        Row(
-            Modifier.padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        NeumorphSurface(
+            onClick = onDownload,
+            enabled = !isDownloading,
+            shape = RemoteUi.ControlShape,
+            modifier = Modifier.weight(1f),
+            contentInset = 16.dp,
         ) {
-            Icon(OrbisSymbols.Download, contentDescription = L10n.tr("下载文件"), tint = MaterialTheme.colorScheme.primary)
-            Column(Modifier.weight(1f)) {
-                FileNameText(artifact.fileName, fontWeight = FontWeight.SemiBold)
-                Text(
-                    L10n.tr("{0}，{1}", formatByteCount(artifact.size), status),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (download?.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Row(
+                Modifier.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(OrbisSymbols.Download, contentDescription = L10n.tr("下载文件"), tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f)) {
+                    FileNameText(artifact.fileName, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        L10n.tr("{0}，{1}", formatByteCount(artifact.size), status),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (download?.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (isDownloading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
             }
-            if (isDownloading) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+        }
+        if (onOpenInWorkspace != null) {
+            NeumorphIconButton(
+                onClick = onOpenInWorkspace,
+                icon = OrbisSymbols.Folder,
+                contentDescription = L10n.tr("在工作区查看所在目录"),
+                compact = true,
+            )
         }
     }
 }

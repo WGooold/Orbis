@@ -32,6 +32,34 @@ export type SharedWorkspaceContentEncoding = z.infer<typeof SharedWorkspaceConte
 export const SharedWorkspaceAnchorKindSchema = z.enum(["home", "desktop", "downloads", "documents", "root", "drive"]);
 export type SharedWorkspaceAnchorKind = z.infer<typeof SharedWorkspaceAnchorKindSchema>;
 
+export const SharedWorkspaceSortSchema = z.enum(["name", "modified"]);
+export type SharedWorkspaceSort = z.infer<typeof SharedWorkspaceSortSchema>;
+
+export const SharedWorkspaceDependencyKindSchema = z.enum([
+  "image",
+  "style",
+  "script",
+  "font",
+  "data",
+  "document",
+  "media",
+  "other",
+]);
+export type SharedWorkspaceDependencyKind = z.infer<typeof SharedWorkspaceDependencyKindSchema>;
+
+export const SharedWorkspaceDependencySchema = z.strictObject({
+  reference: z.string().min(1).max(2048),
+  path: z.string().min(1).max(4096),
+  name: z.string().min(1).max(512),
+  kind: SharedWorkspaceDependencyKindSchema,
+  mimeType: z.string().min(1).max(128).optional(),
+  sizeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  modifiedAtMs: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  exists: z.boolean(),
+  tooLargeForInline: z.boolean().optional(),
+});
+export type SharedWorkspaceDependency = z.infer<typeof SharedWorkspaceDependencySchema>;
+
 export const SharedWorkspaceRootSchema = z.strictObject({
   kind: SharedWorkspaceAnchorKindSchema,
   name: z.string().min(1).max(256),
@@ -63,6 +91,7 @@ export const SharedWorkspaceListRequestSchema = z.strictObject({
   path: z.string().max(4096),
   query: z.string().max(256).optional(),
   offset: z.number().int().nonnegative().max(10_000_000).optional(),
+  sort: SharedWorkspaceSortSchema.optional(),
 });
 export type SharedWorkspaceListRequest = z.infer<typeof SharedWorkspaceListRequestSchema>;
 
@@ -94,6 +123,22 @@ export const SharedWorkspaceRenameRequestSchema = z.strictObject({
 });
 export type SharedWorkspaceRenameRequest = z.infer<typeof SharedWorkspaceRenameRequestSchema>;
 
+export const SharedWorkspaceLocateRequestSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.locate"),
+  requestId: z.string().min(1).max(128),
+  path: z.string().min(1).max(4096),
+  cwd: z.string().max(4096).optional(),
+  sort: SharedWorkspaceSortSchema.optional(),
+});
+export type SharedWorkspaceLocateRequest = z.infer<typeof SharedWorkspaceLocateRequestSchema>;
+
+export const SharedWorkspaceDependenciesRequestSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.dependencies"),
+  requestId: z.string().min(1).max(128),
+  path: z.string().min(1).max(4096),
+});
+export type SharedWorkspaceDependenciesRequest = z.infer<typeof SharedWorkspaceDependenciesRequestSchema>;
+
 export const SharedWorkspaceRootsResultMessageSchema = z.strictObject({
   type: z.literal("host.shared_workspace.roots.result"),
   requestId: z.string().min(1).max(128),
@@ -114,6 +159,7 @@ export const SharedWorkspaceListResultMessageSchema = z.strictObject({
   entries: z.array(SharedWorkspaceEntrySchema).max(SHARED_WORKSPACE_MAX_LIST_ENTRIES),
   totalEntries: z.number().int().nonnegative().max(10_000_000).optional(),
   truncated: z.boolean().optional(),
+  sort: SharedWorkspaceSortSchema.optional(),
   error: z.string().max(512).optional(),
 });
 export type SharedWorkspaceListResultMessage = z.infer<typeof SharedWorkspaceListResultMessageSchema>;
@@ -158,3 +204,32 @@ export const SharedWorkspaceRenameResultMessageSchema = z.strictObject({
   error: z.string().max(512).optional(),
 });
 export type SharedWorkspaceRenameResultMessage = z.infer<typeof SharedWorkspaceRenameResultMessageSchema>;
+
+export const SharedWorkspaceLocateResultMessageSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.locate.result"),
+  requestId: z.string().min(1).max(128),
+  ok: z.boolean(),
+  kind: SharedWorkspaceEntryKindSchema.optional(),
+  resolvedPath: z.string().min(1).max(4096).optional(),
+  directoryPath: z.string().min(1).max(4096).optional(),
+  parentPath: z.string().min(1).max(4096).optional(),
+  entry: SharedWorkspaceEntrySchema.optional(),
+  entries: z.array(SharedWorkspaceEntrySchema).max(SHARED_WORKSPACE_MAX_LIST_ENTRIES),
+  totalEntries: z.number().int().nonnegative().max(10_000_000).optional(),
+  truncated: z.boolean().optional(),
+  sort: SharedWorkspaceSortSchema.optional(),
+  error: z.string().max(512).optional(),
+});
+export type SharedWorkspaceLocateResultMessage = z.infer<typeof SharedWorkspaceLocateResultMessageSchema>;
+
+export const SharedWorkspaceDependenciesResultMessageSchema = z.strictObject({
+  type: z.literal("host.shared_workspace.dependencies.result"),
+  requestId: z.string().min(1).max(128),
+  ok: z.boolean(),
+  path: z.string().min(1).max(4096),
+  dependencies: z.array(SharedWorkspaceDependencySchema).max(128),
+  totalBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  truncated: z.boolean().optional(),
+  error: z.string().max(512).optional(),
+});
+export type SharedWorkspaceDependenciesResultMessage = z.infer<typeof SharedWorkspaceDependenciesResultMessageSchema>;

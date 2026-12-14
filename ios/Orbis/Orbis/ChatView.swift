@@ -181,6 +181,16 @@ struct ChatView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { outerWidth = $0 }
         .environment(\.sharedWorkspacePresentation, sharedWorkspaceState)
+        .modifier(ChatWorkspaceLinkEnvironment(
+            connection: actions.connection,
+            currentCwd: {
+                (isBotMainChat || resolvedBotIdentity != nil)
+                    ? (actions.connection.botSnapshot?.projectDirs.first ?? "")
+                    : (actions.runtime?.cwd ?? fallbackRuntime.cwd)
+            },
+            state: sharedWorkspaceState,
+            isPadLayout: { outerWidth >= 780 }
+        ))
         .modifier(SharedWorkspaceTurnBadgeObserver(connection: actions.connection, runtimeId: actions.runtimeId, state: sharedWorkspaceState))
         .orbisBottomSheet(isPresented: phoneSheetPresented) {
             SharedWorkspaceSheetView(
@@ -486,6 +496,48 @@ private struct ChatTurnReviewRegion: ViewModifier {
     func body(content: Content) -> some View {
         content.modifier(TurnFileReviewPresenter(changes: actions.connection.turnFileChanges,
             context: actions.reading(model.canReadTranscript)))
+    }
+}
+
+private struct ChatWorkspaceLinkEnvironment: ViewModifier {
+    let connection: HostConnection
+    let currentCwd: () -> String
+    let state: SharedWorkspacePresentationState
+    let isPadLayout: () -> Bool
+    @State private var supported: Bool
+
+    init(
+        connection: HostConnection,
+        currentCwd: @escaping () -> String,
+        state: SharedWorkspacePresentationState,
+        isPadLayout: @escaping () -> Bool
+    ) {
+        self.connection = connection
+        self.currentCwd = currentCwd
+        self.state = state
+        self.isPadLayout = isPadLayout
+        _supported = State(initialValue: connection.supportsSharedWorkspace)
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openWorkspacePath, supported ? { rawPath, openPreviewIfFile in
+                let cwd = currentCwd().trimmingCharacters(in: .whitespacesAndNewlines)
+                if connection.locateInSharedWorkspace(
+                    path: rawPath,
+                    cwd: cwd.isEmpty ? nil : cwd,
+                    openPreviewIfFile: openPreviewIfFile
+                ) {
+                    if isPadLayout() || openPreviewIfFile {
+                        state.openFull()
+                    } else {
+                        state.openHalf()
+                    }
+                }
+            } : nil)
+            .onReceive(connection.$supportsSharedWorkspace.removeDuplicates()) { value in
+                if supported != value { supported = value }
+            }
     }
 }
 

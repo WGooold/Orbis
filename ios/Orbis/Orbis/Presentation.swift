@@ -979,7 +979,7 @@ func markdownTextSections(_ text: String) -> [MarkdownTextSection] {
         if trimmed.isEmpty { flush() }
         else if index + 1 < lines.count, lines[index + 1].trimmingCharacters(in: .whitespaces).range(of: "^(={3,}|-{3,})$", options: .regularExpression) != nil {
             flush(); sections.append(MarkdownTextSection(id: sections.count, kind: .line, text: (lines[index + 1].contains("=") ? "# " : "## ") + line)); index += 1
-        } else if trimmed.hasPrefix("#") || trimmed.hasPrefix("> ") || trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("![") || ["---", "***", "___"].contains(trimmed) || trimmed.range(of: "^\\d+[.)] ", options: .regularExpression) != nil {
+        } else if trimmed.hasPrefix("#") || trimmed.hasPrefix("> ") || trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("![") || trimmed.lowercased().hasPrefix("<img ") || ["---", "***", "___"].contains(trimmed) || trimmed.range(of: "^\\d+[.)] ", options: .regularExpression) != nil {
             flush(); sections.append(MarkdownTextSection(id: sections.count, kind: .line, text: line))
         } else { paragraph.append(line) }
         index += 1
@@ -1142,6 +1142,7 @@ struct MarkdownRow: Identifiable {
         case task(Bool, AttributedString)
         case bullet(Int, AttributedString)
         case image(String, URL)
+        case localImage(String, String)
         case table(MarkdownTextSection)
         case code(String, String)
     }
@@ -1178,7 +1179,8 @@ final class PreparedMarkdownDocument: @unchecked Sendable {
         var tableCost = 0
         var mathFragments = 0
         func inline(_ text: String) -> AttributedString {
-            let value = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+            let normalized = normalizeMarkdownLocalLinksForAttributedString(text)
+            let value = (try? AttributedString(markdown: normalized, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
             // MATH-01: the scanner caps renderable formulas at 128; match that bound so later Markdown rows are not left as source.
             lastHTML = mathFragments < 128 ? math.flatMap { MathMarkupEngine.shared.html(value, prepared: $0) } : nil
             if lastHTML != nil { mathFragments += 1 }
@@ -1222,6 +1224,9 @@ final class PreparedMarkdownDocument: @unchecked Sendable {
                 if line.isEmpty { add(id, .spacer, 0) }
                 else if ["---", "***", "___"].contains(line) { add(id, .divider, 0) }
                 else if line.hasPrefix("!["), let image = preparedMarkdownImage(line) { add(id, .image(math?.restore(image.0) ?? image.0, image.1), 0) }
+                else if (line.hasPrefix("![") || line.lowercased().hasPrefix("<img ")), let local = preparedMarkdownLocalImageTarget(line) {
+                    add(id, .localImage(math?.restore(local.alt) ?? local.alt, local.reference), 0)
+                }
                 else if line.hasPrefix("> ") {
                     let value = inline(String(line.dropFirst(2))); add(id, .quote(value), count(value))
                 } else if (1...6).contains(hashes), line.dropFirst(hashes).hasPrefix(" ") {

@@ -98,11 +98,12 @@ internal fun NeumorphMenu(
 internal fun NeumorphMenuItem(
     text: @Composable () -> Unit,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     leadingIcon: (@Composable () -> Unit)? = null,
     trailingIcon: (@Composable () -> Unit)? = null,
     enabled: Boolean = true,
 ) {
-    NeumorphSurface(onClick = onClick, enabled = enabled, shape = RemoteUi.ControlShape, shadowScale = 0.4f) {
+    NeumorphSurface(modifier = modifier, onClick = onClick, enabled = enabled, shape = RemoteUi.ControlShape, shadowScale = 0.4f) {
         Row(
             Modifier.widthIn(min = 200.dp, max = 300.dp).heightIn(min = RemoteUi.TouchTarget).padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,

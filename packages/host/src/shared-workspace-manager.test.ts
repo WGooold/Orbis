@@ -1,16 +1,17 @@
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
   HOST_FEATURE_SHARED_WORKSPACE,
-   PROTOCOL_VERSION,
+  PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
   SHARED_WORKSPACE_DEFAULT_LIST_LIMIT,
   SHARED_WORKSPACE_SAFE_INLINE_MAX_BYTES,
 } from "@orbis/protocol";
-import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
+import { SharedWorkspaceManager, classifyFile, normalizeLocatePath } from "./shared-workspace-manager.js";
 
 const tempDirs: string[] = [];
 
@@ -38,9 +39,29 @@ describe("SharedWorkspaceManager & host.workspace.v1 full-disk protocol", () => 
       requestId: "r-list",
       path: "/Users/demo/project",
       query: "spec",
+      sort: "modified",
     });
     if (listReq.type !== "host.shared_workspace.list") throw new Error("unexpected");
     expect(listReq.path).toBe("/Users/demo/project");
+    expect(listReq.sort).toBe("modified");
+
+    const locateReq = DeviceE2ePayloadSchema.parse({
+      type: "host.shared_workspace.locate",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r-locate",
+      path: "docs/README.md#L10-L20",
+      cwd: "/Users/demo/project",
+      sort: "modified",
+    });
+    expect(locateReq.type).toBe("host.shared_workspace.locate");
+
+    const depsReq = DeviceE2ePayloadSchema.parse({
+      type: "host.shared_workspace.dependencies",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r-deps",
+      path: "/Users/demo/project/index.html",
+    });
+    expect(depsReq.type).toBe("host.shared_workspace.dependencies");
 
     const readReq = DeviceE2ePayloadSchema.parse({
       type: "host.shared_workspace.read_file",
@@ -140,6 +161,52 @@ describe("SharedWorkspaceManager & host.workspace.v1 full-disk protocol", () => 
       newPath: "/Users/demo/project/notes-v2.md",
     });
     expect(renameRes.type).toBe("host.shared_workspace.rename.result");
+
+    const locateRes = RelayToDeviceMessageSchema.parse({
+      type: "host.shared_workspace.locate.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r-locate",
+      ok: true,
+      kind: "file",
+      resolvedPath: "/Users/demo/project/README.md",
+      directoryPath: "/Users/demo/project",
+      parentPath: "/Users/demo",
+      entry: {
+        name: "README.md",
+        path: "/Users/demo/project/README.md",
+        kind: "file",
+        sizeBytes: 128,
+        modifiedAtMs: 1700000000000,
+        mimeType: "text/plain; charset=utf-8",
+        previewKind: "text",
+      },
+      entries: [],
+      totalEntries: 1,
+      sort: "modified",
+    });
+    expect(locateRes.type).toBe("host.shared_workspace.locate.result");
+
+    const depsRes = RelayToDeviceMessageSchema.parse({
+      type: "host.shared_workspace.dependencies.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "r-deps",
+      ok: true,
+      path: "/Users/demo/project/index.html",
+      dependencies: [
+        {
+          reference: "./styles.css",
+          path: "/Users/demo/project/styles.css",
+          name: "styles.css",
+          kind: "style",
+          mimeType: "text/css; charset=utf-8",
+          sizeBytes: 512,
+          modifiedAtMs: 1700000000000,
+          exists: true,
+        },
+      ],
+      totalBytes: 512,
+    });
+    expect(depsRes.type).toBe("host.shared_workspace.dependencies.result");
   });
 
   it("discovers system quick-access anchors and lists any directory on disk without whitelist setup", async () => {
@@ -318,4 +385,187 @@ describe("SharedWorkspaceManager & host.workspace.v1 full-disk protocol", () => 
     expect(deepHit.entries).toHaveLength(1);
     expect(deepHit.entries[0]?.name).toBe("item-19988.log");
   }, 30_000);
+
+  it("sorts directories by modified time descending with directory-first + natural-name tie-breaks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-ws-sort-"));
+    tempDirs.push(dir);
+    const manager = new SharedWorkspaceManager({ homeDir: dir });
+
+    await writeFile(join(dir, "old.txt"), "old", "utf8");
+    await writeFile(join(dir, "newest.txt"), "new", "utf8");
+    await mkdir(join(dir, "mid-dir"));
+    await writeFile(join(dir, "mid-file-10.txt"), "mid10", "utf8");
+    await writeFile(join(dir, "mid-file-2.txt"), "mid2", "utf8");
+
+    const tOld = new Date(1_700_000_010_000);
+    const tMid = new Date(1_700_000_020_000);
+    const tNew = new Date(1_700_000_030_000);
+
+    await utimes(join(dir, "old.txt"), tOld, tOld);
+    await utimes(join(dir, "mid-file-10.txt"), tMid, tMid);
+    await utimes(join(dir, "mid-file-2.txt"), tMid, tMid);
+    await utimes(join(dir, "mid-dir"), tMid, tMid);
+    await utimes(join(dir, "newest.txt"), tNew, tNew);
+
+    const sorted = await manager.handleList("sort-mod", dir, undefined, 0, "modified");
+    expect(sorted.ok).toBe(true);
+    expect(sorted.sort).toBe("modified");
+    expect(sorted.entries.map(e => e.name)).toEqual([
+      "newest.txt",
+      "mid-dir",
+      "mid-file-2.txt",
+      "mid-file-10.txt",
+      "old.txt",
+    ]);
+    expect(RelayToDeviceMessageSchema.parse({ ...sorted, protocolVersion: PROTOCOL_VERSION }).type).toBe("host.shared_workspace.list.result");
+  });
+
+  it("locates files, directories, truncated-dir files, file:// URLs, relative+cwd paths, and missing files", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-ws-locate-"));
+    tempDirs.push(dir);
+    const manager = new SharedWorkspaceManager({ homeDir: dir });
+
+    await mkdir(join(dir, "docs", "sub"), { recursive: true });
+    const spaceFile = join(dir, "docs", "my notes.md");
+    await writeFile(spaceFile, "# Notes\n", "utf8");
+
+    // 1. Locate directory
+    const locDir = await manager.handleLocate("loc-dir", join(dir, "docs"), undefined, "modified");
+    expect(locDir.ok).toBe(true);
+    expect(locDir.kind).toBe("directory");
+    expect(locDir.resolvedPath).toBe(join(dir, "docs"));
+    expect(locDir.directoryPath).toBe(join(dir, "docs"));
+    expect(locDir.parentPath).toBe(dir);
+    expect(locDir.sort).toBe("modified");
+    expect(locDir.entries.map(e => e.name)).toContain("my notes.md");
+    expect(RelayToDeviceMessageSchema.parse({ ...locDir, protocolVersion: PROTOCOL_VERSION }).type).toBe("host.shared_workspace.locate.result");
+
+    // 2. Locate file via file:// URL with percent-encoding and #L10-L20 fragment
+    const fileUrl = `${pathToFileURL(spaceFile).href}#L10-L20`;
+    const locUrl = await manager.handleLocate("loc-url", fileUrl);
+    expect(locUrl.ok).toBe(true);
+    expect(locUrl.kind).toBe("file");
+    expect(locUrl.resolvedPath).toBe(spaceFile);
+    expect(locUrl.directoryPath).toBe(join(dir, "docs"));
+    expect(locUrl.entry?.name).toBe("my notes.md");
+    expect(locUrl.entries.some(e => e.path === spaceFile)).toBe(true);
+
+    // 3. Locate relative path + cwd with trailing :line:col
+    const locRel = await manager.handleLocate("loc-rel", "docs/my notes.md:12:4", dir);
+    expect(locRel.ok).toBe(true);
+    expect(locRel.resolvedPath).toBe(spaceFile);
+    expect(locRel.entry?.path).toBe(spaceFile);
+
+    // 4. Reject relative path without valid absolute cwd & reject control chars
+    const badRel = await manager.handleLocate("loc-bad-rel", "docs/my notes.md");
+    expect(badRel.ok).toBe(false);
+    expect(badRel.error).toBe("路径不合法");
+    const badCtrl = await manager.handleLocate("loc-bad-ctrl", `${spaceFile}\u0000`);
+    expect(badCtrl.ok).toBe(false);
+    expect(badCtrl.error).toBe("路径不合法");
+
+    // 5. Missing file inside existing parent directory reports parent directoryPath
+    const missingInParent = await manager.handleLocate("loc-missing-child", join(dir, "docs", "gone.md:5-10"));
+    expect(missingInParent.ok).toBe(false);
+    expect(missingInParent.resolvedPath).toBe(join(dir, "docs", "gone.md"));
+    expect(missingInParent.directoryPath).toBe(join(dir, "docs"));
+    expect(missingInParent.error).toBe("目标文件不存在");
+
+    // 6. Missing deeply nested path reports not found without directoryPath
+    const missingDeep = await manager.handleLocate("loc-missing-deep", join(dir, "no-such-dir", "gone.md"));
+    expect(missingDeep.ok).toBe(false);
+    expect(missingDeep.directoryPath).toBeUndefined();
+    expect(missingDeep.error).toBe("目标路径不存在或无访问权限");
+
+    // 7. File in truncated large directory (>200 entries) is prepended so it is ALWAYS visible
+    const bigDir = join(dir, "big");
+    await mkdir(bigDir, { recursive: true });
+    await Promise.all(
+      Array.from({ length: 240 }, (_, idx) =>
+        writeFile(join(bigDir, `f-${String(idx).padStart(3, "0")}.txt`), `n=${idx}`, "utf8"),
+      ),
+    );
+    const tailTarget = join(bigDir, "z-last-file.txt");
+    await writeFile(tailTarget, "tail", "utf8");
+
+    const locTail = await manager.handleLocate("loc-tail", tailTarget);
+    expect(locTail.ok).toBe(true);
+    expect(locTail.kind).toBe("file");
+    expect(locTail.truncated).toBe(true);
+    expect(locTail.totalEntries).toBe(241);
+    expect(locTail.entry?.path).toBe(tailTarget);
+    expect(locTail.entries[0]?.path).toBe(tailTarget);
+    expect(locTail.entries.length).toBe(SHARED_WORKSPACE_DEFAULT_LIST_LIMIT + 1);
+    expect(RelayToDeviceMessageSchema.parse({ ...locTail, protocolVersion: PROTOCOL_VERSION }).type).toBe("host.shared_workspace.locate.result");
+  });
+
+  it("normalizes Windows and POSIX locate paths while preserving drive letters and rejecting invalid inputs", () => {
+    // Windows edge cases
+    expect(normalizeLocatePath("C:\\Users\\demo\\app.ts:42:10", { homeDir: "C:\\Users\\demo", platform: "win32" }))
+      .toBe("C:\\Users\\demo\\app.ts");
+    expect(normalizeLocatePath("C:\\Users\\demo\\app.ts:42-55", { homeDir: "C:\\Users\\demo", platform: "win32" }))
+      .toBe("C:\\Users\\demo\\app.ts");
+    expect(normalizeLocatePath("C:\\Users\\demo\\app.ts#L10-L20", { homeDir: "C:\\Users\\demo", platform: "win32" }))
+      .toBe("C:\\Users\\demo\\app.ts");
+    expect(normalizeLocatePath("file:///C:/Users/demo/my%20file.txt?raw=1#L5", { homeDir: "C:\\Users\\demo", platform: "win32" }))
+      .toBe("C:\\Users\\demo\\my file.txt");
+    expect(normalizeLocatePath("src\\index.ts:12", { cwd: "C:\\work\\repo", homeDir: "C:\\Users\\demo", platform: "win32" }))
+      .toBe("C:\\work\\repo\\src\\index.ts");
+    expect(normalizeLocatePath("C:\\", { homeDir: "C:\\Users\\demo", platform: "win32" }))
+      .toBe("C:\\");
+
+    // POSIX edge cases
+    expect(normalizeLocatePath("/Users/demo/app.ts?v=1#L10-L20", { homeDir: "/Users/demo", platform: "darwin" }))
+      .toBe("/Users/demo/app.ts");
+    expect(normalizeLocatePath("~/Desktop/spec.md:10:2", { homeDir: "/Users/demo", platform: "darwin" }))
+      .toBe("/Users/demo/Desktop/spec.md");
+    expect(normalizeLocatePath("https://example.com/a.md", { homeDir: "/Users/demo", platform: "darwin" }))
+      .toBeNull();
+    expect(normalizeLocatePath("C:\\Users\\demo\\a.ts", { cwd: "/Users/demo", homeDir: "/Users/demo", platform: "darwin" }))
+      .toBeNull();
+  });
+
+  it("scans dependencies via handleDependencies and returns accurate web/font/media MIME types", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-ws-deps-mgr-"));
+    tempDirs.push(dir);
+    const manager = new SharedWorkspaceManager({ homeDir: dir });
+
+    await writeFile(join(dir, "app.css"), "body { color: red; }", "utf8");
+    await writeFile(join(dir, "app.js"), "console.log(1);", "utf8");
+    const htmlPath = join(dir, "page.html");
+    await writeFile(htmlPath, `<link rel="stylesheet" href="./app.css"><script src="./app.js"></script>`, "utf8");
+
+    const depsRes = await manager.handleDependencies("dep-1", pathToFileURL(htmlPath).href);
+    expect(depsRes.ok).toBe(true);
+    expect(depsRes.path).toBe(htmlPath);
+    expect(depsRes.dependencies.map(d => d.name)).toEqual(["app.css", "app.js"]);
+    expect(depsRes.totalBytes).toBeGreaterThan(0);
+    expect(RelayToDeviceMessageSchema.parse({ ...depsRes, protocolVersion: PROTOCOL_VERSION }).type).toBe("host.shared_workspace.dependencies.result");
+
+    // Directory is rejected
+    const dirDeps = await manager.handleDependencies("dep-dir", dir);
+    expect(dirDeps.ok).toBe(false);
+    expect(dirDeps.error).toBe("目标不是文件");
+
+    // Accurate MIME types while preserving previewKind
+    expect(classifyFile("style.css")).toEqual({ mimeType: "text/css; charset=utf-8", previewKind: "text" });
+    expect(classifyFile("bundle.js")).toEqual({ mimeType: "text/javascript; charset=utf-8", previewKind: "text" });
+    expect(classifyFile("mod.mjs")).toEqual({ mimeType: "text/javascript; charset=utf-8", previewKind: "text" });
+    expect(classifyFile("legacy.cjs")).toEqual({ mimeType: "text/javascript; charset=utf-8", previewKind: "text" });
+    expect(classifyFile("data.json")).toEqual({ mimeType: "application/json; charset=utf-8", previewKind: "text" });
+    expect(classifyFile("feed.xml")).toEqual({ mimeType: "application/xml; charset=utf-8", previewKind: "text" });
+    expect(classifyFile("font.woff")).toEqual({ mimeType: "font/woff", previewKind: "none" });
+    expect(classifyFile("font.woff2")).toEqual({ mimeType: "font/woff2", previewKind: "none" });
+    expect(classifyFile("font.ttf")).toEqual({ mimeType: "font/ttf", previewKind: "none" });
+    expect(classifyFile("font.otf")).toEqual({ mimeType: "font/otf", previewKind: "none" });
+    expect(classifyFile("favicon.ico")).toEqual({ mimeType: "image/x-icon", previewKind: "image" });
+    expect(classifyFile("core.wasm")).toEqual({ mimeType: "application/wasm", previewKind: "none" });
+    expect(classifyFile("photo.avif")).toEqual({ mimeType: "image/avif", previewKind: "image" });
+    expect(classifyFile("vector.svg")).toEqual({ mimeType: "image/svg+xml", previewKind: "image" });
+    expect(classifyFile("clip.mp4")).toEqual({ mimeType: "video/mp4", previewKind: "none" });
+    expect(classifyFile("clip.webm")).toEqual({ mimeType: "video/webm", previewKind: "none" });
+    expect(classifyFile("track.mp3")).toEqual({ mimeType: "audio/mpeg", previewKind: "none" });
+    expect(classifyFile("sound.wav")).toEqual({ mimeType: "audio/wav", previewKind: "none" });
+    expect(classifyFile("README.md")).toEqual({ mimeType: "text/plain; charset=utf-8", previewKind: "text" });
+  });
 });

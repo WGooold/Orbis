@@ -100,6 +100,7 @@
 		A00100010000000000000024 /* StatusViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000024 /* StatusViews.swift */; };
 		A00100010000000000000901 /* HostResources.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000901 /* HostResources.swift */; };
 		A00100010000000000000905 /* SharedWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000905 /* SharedWorkspace.swift */; };
+		A00100010000000000000906 /* WorkspaceOfflineBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000906 /* WorkspaceOfflineBundle.swift */; };
 		A00100010000000000000902 /* ResourceManagerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000902 /* ResourceManagerView.swift */; };
 		A00100010000000000000903 /* HostBot.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000903 /* HostBot.swift */; };
 		A00100010000000000000904 /* OrbisBotViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000904 /* OrbisBotViews.swift */; };
@@ -225,6 +226,7 @@
 		A00110010000000000000024 /* StatusViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusViews.swift; sourceTree = "<group>"; };
 		A00110010000000000000901 /* HostResources.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostResources.swift; sourceTree = "<group>"; };
 		A00110010000000000000905 /* SharedWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedWorkspace.swift; sourceTree = "<group>"; };
+		A00110010000000000000906 /* WorkspaceOfflineBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceOfflineBundle.swift; sourceTree = "<group>"; };
 		A00110010000000000000902 /* ResourceManagerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResourceManagerView.swift; sourceTree = "<group>"; };
 		A00110010000000000000903 /* HostBot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostBot.swift; sourceTree = "<group>"; };
 		A00110010000000000000904 /* OrbisBotViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbisBotViews.swift; sourceTree = "<group>"; };
@@ -366,6 +368,7 @@
 				A00110010000000000000024 /* StatusViews.swift */,
 				A00110010000000000000901 /* HostResources.swift */,
 				A00110010000000000000905 /* SharedWorkspace.swift */,
+				A00110010000000000000906 /* WorkspaceOfflineBundle.swift */,
 				A00110010000000000000902 /* ResourceManagerView.swift */,
 				A00110010000000000000903 /* HostBot.swift */,
 				A00110010000000000000904 /* OrbisBotViews.swift */,
@@ -626,6 +629,7 @@
 				A00100010000000000000024 /* StatusViews.swift in Sources */,
 				A00100010000000000000901 /* HostResources.swift in Sources */,
 				A00100010000000000000905 /* SharedWorkspace.swift in Sources */,
+				A00100010000000000000906 /* WorkspaceOfflineBundle.swift in Sources */,
 				A00100010000000000000902 /* ResourceManagerView.swift in Sources */,
 				A00100010000000000000903 /* HostBot.swift in Sources */,
 				A00100010000000000000904 /* OrbisBotViews.swift in Sources */,
