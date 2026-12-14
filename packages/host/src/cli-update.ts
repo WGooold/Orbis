@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export const DEFAULT_SITE_URL = "https://orbising.com/v1/site";
-const FALLBACK_HOST_VERSION = "0.1.30";
+const FALLBACK_HOST_VERSION = "0.1.31";
 
 export interface SiteReleaseArtifact {
   name: string;
