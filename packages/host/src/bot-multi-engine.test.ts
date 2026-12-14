@@ -4,16 +4,19 @@ import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai";
 import {
   BOT_ENGINE_KINDS,
+  ChatMessageSchema,
   DEVICE_FEATURE_AGY,
   HostBotSnapshotSchema,
   RuntimeEventSchema,
   RuntimeMetadataSchema,
+  WIRE_LIVE_LIMIT_BYTES,
   botRuntimeId,
   type AgentKind,
   type AgentPermissionsState,
   type BotDispatchItem,
   type BotEngineKind,
   type BotEngineOption,
+  type ChatMessage,
   type RuntimeEvent,
   type RuntimeMetadata,
 } from "@orbis/protocol";
@@ -159,6 +162,10 @@ class MockExternalEngineAdapter implements BotEngineAdapter {
 
   async readPersistedTranscript(): Promise<BotCoreTranscriptMessage[]> {
     return [...this.#transcript];
+  }
+
+  setPersistedTranscript(entries: readonly BotCoreTranscriptMessage[]): void {
+    this.#transcript = [...entries];
   }
 
   async prompt(text: string, options?: BotEnginePromptOptions): Promise<string> {
@@ -1596,5 +1603,139 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
 
     expect(statesOf("msg-q-2")).toEqual(["accepted", "rejected"]);
     expect(statesOf("msg-q-3")).toEqual(["accepted", "delivered"]);
+  });
+
+  // AGY/external Bot engines without turn_boundary must segment long turns live and restore oversized transcripts without wireTruncation.
+  it("segments long AGY Bot turns live without truncation and restores oversized transcripts cleanly on restart", async () => {
+    const { fleet, backend, collector, adapters } = await createMultiEngineHarness();
+
+    const created = await fleet.create({ name: "LongAgyBot", engineKind: "agy" });
+    expect(created.status).toBe("applied");
+    const botId = created.snapshot.botId!;
+    const botRt = botRuntimeId(botId);
+    const agyAdapter = adapters.find((a) => a.init.botId === botId && a.kind === "agy")!;
+    expect(agyAdapter).toBeDefined();
+
+    await backend.ensureBotOnline(botId);
+
+    let releaseTurn!: () => void;
+    const waitRelease = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    let streamedReached!: () => void;
+    const waitStreamed = new Promise<void>((resolve) => {
+      streamedReached = resolve;
+    });
+
+    const longThinking = "深度分析🧭".repeat(960); // ~15 KiB (> 8 KiB live limit)
+    const longText = "分段输出🎉".repeat(960); // ~15 KiB (> 8 KiB live limit)
+
+    agyAdapter.promptHandler = async (self) => {
+      self.emit({ type: "thinking_delta", delta: longThinking });
+      self.emit({ type: "thinking_delta", delta: "思考尾" });
+      self.emit({ type: "tool_start", toolCallId: "agy-tc-1", toolName: "read", args: { path: "README.md" } });
+      self.emit({ type: "tool_end", toolCallId: "agy-tc-1", toolName: "read", isError: false, resultText: "ok" });
+      self.emit({ type: "text_delta", delta: longText });
+      self.emit({ type: "text_delta", delta: "正文尾" });
+      streamedReached();
+      await waitRelease;
+      return `${longText}正文尾`;
+    };
+
+    expect(
+      backend.dispatchCommand(botRt, "cmd-agy-long", {
+        type: "user_message",
+        text: "run long agy turn",
+        messageId: "msg-agy-long",
+      }),
+    ).toBe("handled");
+
+    await waitStreamed;
+
+    // Mid-turn preview must show the untruncated tail in live and already hold committed segments + finished tool in history.
+    backend.dispatchCommand(botRt, "cmd-agy-mid-sync", {
+      type: "session.sync",
+      sessionId: botRt,
+      syncId: "sync-agy-mid",
+      range: "preview",
+    });
+    const midSnap = await collector.waitForEvent<Extract<RuntimeEvent, { type: "session.snapshot" }>>(
+      ({ runtimeId, event }) =>
+        runtimeId === botRt && event.type === "session.snapshot" && event.syncId === "sync-agy-mid",
+    );
+    expect(midSnap.live?.messages).toHaveLength(1);
+    expect(midSnap.live?.messages[0]?.message.content[0]).toMatchObject({
+      type: "text",
+      text: expect.stringMatching(/正文尾$/u),
+    });
+    expect("truncated" in (midSnap.live?.messages[0]?.message.content[0] ?? {})).toBe(false);
+    expect(midSnap.entries.every((e) => e.data.wireTruncation === undefined)).toBe(true);
+    expect(
+      collector.events.some(({ runtimeId, event }) => runtimeId === botRt && event.type === "turn.finished"),
+    ).toBe(false);
+
+    releaseTurn();
+    const finished = await collector.waitForEvent<Extract<RuntimeEvent, { type: "turn.finished" }>>(
+      ({ runtimeId, event }) => runtimeId === botRt && event.type === "turn.finished",
+    );
+    expect(finished.outcome).toBe("completed");
+    const liveMessages = await Promise.all(
+      (finished.persistedMessages ?? []).map(async ({ entryId }) =>
+        ChatMessageSchema.parse((await backend.readSessionEntry(botRt, botRt, entryId))?.data.message) as ChatMessage,
+      ),
+    );
+    expect(liveMessages.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(liveMessages.filter((m) => m.role === "tool")).toHaveLength(1);
+    expect(
+      liveMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "text").map((b) => b.text).join(""),
+    ).toBe(`${longText}正文尾`);
+
+    // Simulate Host restart with an oversized (> 24 KiB each) persisted transcript in the AGY adapter.
+    const hugeThinking = "重启恢复思考🧠".repeat(1_800);
+    const hugeText = "重启恢复正文🚀".repeat(1_800);
+    agyAdapter.setPersistedTranscript([
+      { role: "user", text: "after restart prompt", timestamp: 10_000 },
+      { role: "assistant", thinking: hugeThinking, text: hugeText, timestamp: 11_000 },
+    ]);
+
+    await backend.takeBotOffline(botId, "restart_test");
+    await backend.ensureBotOnline(botId);
+
+    const restoredEntries: Extract<RuntimeEvent, { type: "session.snapshot" }>["entries"] = [];
+    let beforeEntryId: string | undefined;
+    for (let page = 0; page < 12; page++) {
+      const syncId = `sync-agy-restore-${page}`;
+      backend.dispatchCommand(botRt, `cmd-${syncId}`, {
+        type: "session.sync",
+        sessionId: botRt,
+        syncId,
+        range: beforeEntryId ? "history" : "preview",
+        ...(beforeEntryId ? { beforeEntryId } : {}),
+      });
+      const snap = await collector.waitForEvent<Extract<RuntimeEvent, { type: "session.snapshot" }>>(
+        ({ runtimeId, event }) => runtimeId === botRt && event.type === "session.snapshot" && event.syncId === syncId,
+      );
+      restoredEntries.unshift(...snap.entries);
+      if (!snap.hasOlder || snap.entries.length === 0) break;
+      beforeEntryId = snap.entries[0]!.entryId;
+    }
+
+    expect(restoredEntries.every((e) => e.data.wireTruncation === undefined)).toBe(true);
+    const segmentLimit = WIRE_LIVE_LIMIT_BYTES / 2;
+    const restoredMessages = restoredEntries.map((e) => ChatMessageSchema.parse(e.data.message) as ChatMessage);
+    for (const msg of restoredMessages.filter((m) => m.role === "assistant")) {
+      expect(msg.content).toHaveLength(1);
+      const block = msg.content[0]!;
+      if ("text" in block) {
+        expect(Buffer.byteLength(block.text, "utf8")).toBeLessThanOrEqual(segmentLimit);
+        expect(Buffer.from(block.text, "utf8").toString("utf8")).toBe(block.text);
+      }
+    }
+    expect(
+      restoredMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "thinking").map((b) => b.text).join(""),
+    ).toBe(hugeThinking);
+    expect(
+      restoredMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "text").map((b) => b.text).join(""),
+    ).toBe(hugeText);
   });
 });

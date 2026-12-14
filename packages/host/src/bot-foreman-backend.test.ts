@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createModels } from "@earendil-works/pi-ai";
-import { ChatMessageSchema, type RuntimeEvent } from "@orbis/protocol";
+import { ChatMessageSchema, WIRE_LIVE_LIMIT_BYTES, type ChatMessage, type RuntimeEvent } from "@orbis/protocol";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { BotManager } from "./bot-manager.js";
@@ -39,15 +39,23 @@ async function setup() {
   const send = (messageId: string, commandId = messageId) => backend.dispatchCommand(runtimeId, commandId, {
     type: "user_message", messageId, text: "同一条文字", delivery: "followUp",
   });
-  const sync = () => {
+  const snapshot = (range: "preview" | "history" = "preview", beforeEntryId?: string) => {
     const offset = events.length;
     backend.dispatchCommand(runtimeId, `read-${offset}`, {
-      type: "session.sync", sessionId: runtimeId, syncId: `sync-${offset}`, range: "preview",
+      type: "session.sync",
+      sessionId: runtimeId,
+      syncId: `sync-${offset}`,
+      range,
+      ...(beforeEntryId ? { beforeEntryId } : {}),
     });
     const results = events.slice(offset);
     const chat = results.find(e => e.type === "session.snapshot");
     const delivery = results.find(e => e.type === "delivery.snapshot");
     if (!chat || !delivery) throw new Error("missing Bot snapshots");
+    return { chat, delivery };
+  };
+  const sync = () => {
+    const { chat, delivery } = snapshot();
     const waiting = delivery.items.filter(item => item.state === "accepted").map(item => item.queueId);
     const live = chat.live?.messages.filter(row => row.message.role === "user").map(row => row.message.clientMessageId);
     const users = chat.entries.map(entry => ChatMessageSchema.parse(entry.data.message))
@@ -60,7 +68,7 @@ async function setup() {
   send("A");
   send("B");
   const emit = subscribe.mock.calls[0]![0];
-  return { backend, runtimeId, botId: manager.botId, emit, prompt, finishBusy, nextReply, events, send, sync, states };
+  return { backend, manager, runtimeId, botId: manager.botId, emit, prompt, finishBusy, nextReply, events, send, snapshot, sync, states };
 }
 
 it("retires only the consumed Bot message while its reply is still blocked, including on resync and replay", async () => {
@@ -120,7 +128,7 @@ it("rejects still-waiting messages without marking them delivered when the Bot g
 });
 
 it("commits each tool turn before the next reply without completing the prompt or draining its queue", async () => {
-  const { backend, runtimeId, emit, events, prompt, finishBusy, nextReply, send, sync } = await setup();
+  const { backend, runtimeId, emit, events, prompt, finishBusy, nextReply, send, snapshot, sync } = await setup();
   const starts = () => events.filter(e => e.type === "turn.started");
   const ends = () => events.filter(e => e.type === "turn.finished");
   const live = () => events.filter(e => e.type === "session.patch").at(-1)?.live;
@@ -129,30 +137,40 @@ it("commits each tool turn before the next reply without completing the prompt o
     const turnId = starts()[i]!.turnId;
     emit({ type: "thinking_delta", delta: thinking });
     emit({ type: "text_delta", delta: `第 ${i + 1} 步。` });
-    emit({ type: "tool_start", toolName: "look_around", toolCallId: "same-id" });
-    emit({ type: "tool_end", toolName: "look_around", toolCallId: "same-id", isError: false, resultText: "ok" });
-    sync();
-    expect(live()?.messages.find(m => m.message.role === "assistant")?.message.content).toEqual([
-      { type: "thinking", text: thinking }, { type: "text", text: `第 ${i + 1} 步。` },
+    expect(snapshot().chat.live?.messages).toMatchObject([
+      { message: { role: "assistant", content: [{ type: "text", text: `第 ${i + 1} 步。` }] } },
     ]);
-    expect(live()?.messages.find(m => m.message.role === "tool")?.message.toolSummary?.turnId).toBe(turnId);
+    emit({ type: "tool_start", toolName: "look_around", toolCallId: "same-id" });
+    expect(snapshot().chat.live?.messages).toMatchObject([
+      { message: { role: "tool", toolSummary: { phase: "running", turnId } } },
+    ]);
+    emit({ type: "tool_end", toolName: "look_around", toolCallId: "same-id", isError: false, resultText: "ok" });
+    const afterTool = snapshot().chat;
+    expect(afterTool.live?.messages).toEqual([]);
+    expect(afterTool.entries.at(-1)?.data.message).toMatchObject({
+      role: "tool", toolSummary: { phase: "finished", turnId },
+    });
     emit({ type: "turn_boundary", endedAt: Date.now() });
     expect(ends()[i]).toMatchObject({ turnId, outcome: "unknown" });
-    expect(ends()[i]?.persistedMessages).toHaveLength(i === 0 ? 3 : 2);
+    expect(ends()[i]?.persistedMessages).toHaveLength(i === 0 ? 4 : 3);
     expect(live()?.turn?.turnId).toBe(starts()[i + 1]?.turnId);
     expect(live()?.messages).toEqual([]);
     expect(backend.runtimeStatus(runtimeId)).toBe("running");
   }
   expect(new Set(starts().map(t => t.turnId)).size).toBe(5);
   const mappings = ends().flatMap(e => e.persistedMessages ?? []);
-  expect(new Set(mappings.map(m => m.messageId)).size).toBe(9);
+  expect(new Set(mappings.map(m => m.messageId)).size).toBe(13);
   // The preview may page out the first message. Check the canonical entries by mapping.
   const messages = await Promise.all(mappings.map(async ({ entryId }) =>
     ChatMessageSchema.parse((await backend.readSessionEntry(runtimeId, runtimeId, entryId))?.data.message)));
   expect(messages.map(m => m.messageId)).toEqual(mappings.map(m => m.messageId));
   expect(messages.filter(m => m.role === "user").map(m => m.clientMessageId)).toEqual(["busy"]);
-  expect(messages.filter(m => m.role === "assistant").map(m => m.content[0])).toEqual(
+  const thinkingMessages = messages.filter(m => m.role === "assistant" && m.content[0]?.type === "thinking");
+  const textMessages = messages.filter(m => m.role === "assistant" && m.content[0]?.type === "text");
+  expect(thinkingMessages.map(m => m.content[0])).toEqual(
     Array.from({ length: 4 }, () => ({ type: "thinking", text: thinking })));
+  expect(textMessages.map(m => m.content[0])).toEqual(
+    Array.from({ length: 4 }, (_, i) => ({ type: "text", text: `第 ${i + 1} 步。` })));
   expect(sync()).toMatchObject({ waiting: ["A", "B"], live: [] });
   send("busy", "replay");
   expect(events).toContainEqual(expect.objectContaining({ commandId: "replay", status: "pending" }));
@@ -188,4 +206,214 @@ it("keeps a queued prompt delivered when stopped after its first committed tool 
   expect(sync()).toEqual({ waiting: [], live: ["B"], users: ["busy", "A"] });
   finishB(completed);
   await vi.waitFor(() => expect(backend.runtimeStatus(runtimeId)).toBe("idle"));
+});
+
+// Long multibyte thinking/text and tool calls must segment into history mid-turn so live preview never truncates or drains queued turns early.
+it("segments long multibyte thinking/text and tool calls into history mid-turn without truncating live preview or releasing queued messages", async () => {
+  const { backend, runtimeId, emit, events, prompt, finishBusy, nextReply, snapshot, states } = await setup();
+  const segmentLimit = WIRE_LIVE_LIMIT_BYTES / 2;
+  const thought = "推理🧭".repeat(960);
+  emit({ type: "thinking_delta", delta: thought });
+  emit({ type: "thinking_delta", delta: "末尾" });
+
+  const duringThought = snapshot().chat;
+  expect(duringThought.live?.messages).toHaveLength(1);
+  const liveThoughtBlock = duringThought.live?.messages[0]?.message.content[0];
+  expect(liveThoughtBlock).toMatchObject({ type: "thinking", text: expect.stringMatching(/末尾$/u) });
+  expect("truncated" in (liveThoughtBlock ?? {})).toBe(false);
+  expect(duringThought.entries.every(entry => entry.data.wireTruncation === undefined)).toBe(true);
+  expect(events.some(e => e.type === "turn.finished")).toBe(false);
+  expect(states("A")).toEqual(["accepted"]);
+  expect(states("B")).toEqual(["accepted"]);
+  expect(prompt).toHaveBeenCalledTimes(1);
+
+  const longBody = "正文🚀".repeat(600);
+  emit({ type: "text_delta", delta: longBody });
+  emit({ type: "text_delta", delta: "接续" });
+  const duringBody = snapshot().chat;
+  expect(duringBody.live?.messages).toHaveLength(1);
+  expect(duringBody.live?.messages[0]?.message.content[0]).toMatchObject({
+    type: "text",
+    text: expect.stringMatching(/接续$/u),
+  });
+
+  emit({ type: "tool_start", toolName: "look_around", toolCallId: "tc-seg" });
+  expect(snapshot().chat.live?.messages).toMatchObject([
+    { message: { role: "tool", toolSummary: { toolName: "look_around", phase: "running" } } },
+  ]);
+  emit({ type: "tool_end", toolName: "look_around", toolCallId: "tc-seg", isError: false, resultText: "done" });
+  const afterTool = snapshot().chat;
+  expect(afterTool.live?.messages).toEqual([]);
+  expect(afterTool.entries.at(-1)?.data.message).toMatchObject({
+    role: "tool",
+    toolSummary: { toolName: "look_around", phase: "finished" },
+  });
+  expect(events.some(e => e.type === "turn.finished")).toBe(false);
+  expect(states("A")).toEqual(["accepted"]);
+
+  emit({ type: "text_delta", delta: "最终结论" });
+  expect(snapshot().chat.live?.messages).toMatchObject([
+    { message: { role: "assistant", content: [{ type: "text", text: "最终结论" }] } },
+  ]);
+
+  const fullText = `${longBody}接续最终结论`;
+  finishBusy({ ok: true, text: fullText, outcome: "completed" });
+  const finishA = await nextReply();
+  expect(states("A")).toEqual(["accepted", "delivered"]);
+
+  const finished = events.find((e): e is Extract<RuntimeEvent, { type: "turn.finished" }> => e.type === "turn.finished")!;
+  expect(finished.outcome).toBe("completed");
+  const mappings = finished.persistedMessages ?? [];
+  const messages = await Promise.all(mappings.map(async ({ entryId }) =>
+    ChatMessageSchema.parse((await backend.readSessionEntry(runtimeId, runtimeId, entryId))?.data.message)));
+  expect(messages.filter(m => m.role === "user")).toHaveLength(1);
+  expect(messages.filter(m => m.role === "tool")).toHaveLength(1);
+  const assistantBlocks = messages.filter(m => m.role === "assistant").flatMap(m => m.content);
+  for (const block of assistantBlocks) {
+    if (!("text" in block)) continue;
+    expect(Buffer.byteLength(block.text, "utf8")).toBeLessThanOrEqual(segmentLimit);
+    expect(Buffer.from(block.text, "utf8").toString("utf8")).toBe(block.text);
+  }
+  expect(assistantBlocks.filter(b => b.type === "thinking").map(b => b.text).join("")).toBe(`${thought}末尾`);
+  expect(assistantBlocks.filter(b => b.type === "text").map(b => b.text).join("")).toBe(fullText);
+
+  finishA(completed);
+  const finishB = await nextReply();
+  finishB(completed);
+  await vi.waitFor(() => expect(backend.runtimeStatus(runtimeId)).toBe("idle"));
+});
+
+// Once segments or tools have been committed mid-turn, completion/stop/failure must not duplicate res.text or turn.user or misclassify delivery.
+it("avoids duplicating res.text or turn.user when a turn ends after mid-turn segmentation across completion, stop, and failure", async () => {
+  const { backend, runtimeId, emit, events, finishBusy, nextReply, snapshot, states } = await setup();
+
+  // 1) Normal completion right after tool_end (turn.assistant cleared): must not re-append res.text or duplicate user.
+  emit({ type: "text_delta", delta: "已输出的正文" });
+  emit({ type: "tool_start", toolName: "look_around", toolCallId: "t1" });
+  emit({ type: "tool_end", toolName: "look_around", toolCallId: "t1", isError: false, resultText: "ok" });
+  finishBusy({ ok: true, text: "已输出的正文", outcome: "completed" });
+  const finishA = await nextReply();
+
+  const firstFinish = events.filter((e): e is Extract<RuntimeEvent, { type: "turn.finished" }> => e.type === "turn.finished")[0]!;
+  const firstMsgs = await Promise.all((firstFinish.persistedMessages ?? []).map(async ({ entryId }) =>
+    ChatMessageSchema.parse((await backend.readSessionEntry(runtimeId, runtimeId, entryId))?.data.message)));
+  expect(firstMsgs.filter(m => m.role === "user")).toHaveLength(1);
+  expect(firstMsgs.filter(m => m.role === "assistant").map(m => m.content)).toEqual([
+    [{ type: "text", text: "已输出的正文" }],
+  ]);
+  expect(firstMsgs.filter(m => m.role === "tool")).toHaveLength(1);
+
+  // 2) Queued prompt A stopped after mid-turn segmentation + tool_start (turn.assistant cleared): stays delivered, keeps segments, drops unfinished tool.
+  const thoughtA = "分段推理🧭".repeat(600);
+  emit({ type: "thinking_delta", delta: thoughtA });
+  emit({ type: "tool_start", toolName: "look_around", toolCallId: "t2-running" });
+  backend.dispatchCommand(runtimeId, "stop-A", { type: "stop" });
+  finishA({ ok: false, text: "", outcome: "aborted" });
+  const finishB = await nextReply();
+
+  expect(states("A")).toEqual(["accepted", "delivered"]);
+  expect(events).toContainEqual(expect.objectContaining({ commandId: "stop-A", status: "success" }));
+  const secondFinish = events.filter((e): e is Extract<RuntimeEvent, { type: "turn.finished" }> => e.type === "turn.finished")[1]!;
+  expect(secondFinish.outcome).toBe("cancelled");
+  const secondMsgs = await Promise.all((secondFinish.persistedMessages ?? []).map(async ({ entryId }) =>
+    ChatMessageSchema.parse((await backend.readSessionEntry(runtimeId, runtimeId, entryId))?.data.message)));
+  expect(secondMsgs.filter(m => m.role === "user").map(m => m.clientMessageId)).toEqual(["A"]);
+  expect(secondMsgs.filter(m => m.role === "tool")).toHaveLength(0);
+  expect(secondMsgs.filter(m => m.role === "assistant").flatMap(m => m.content).map(b => "text" in b ? b.text : "").join("")).toBe(thoughtA);
+
+  // 3) Queued prompt B fails after mid-turn segmentation + tool_end: stays delivered, no duplicate user or synthetic error reply.
+  emit({ type: "text_delta", delta: "部分回答" });
+  emit({ type: "tool_start", toolName: "look_around", toolCallId: "t3" });
+  emit({ type: "tool_end", toolName: "look_around", toolCallId: "t3", isError: false });
+  finishB({ ok: false, text: "", outcome: "error", errorMessage: "upstream_500" });
+  await vi.waitFor(() => expect(backend.runtimeStatus(runtimeId)).toBe("idle"));
+
+  expect(states("B")).toEqual(["accepted", "delivered"]);
+  const thirdFinish = events.filter((e): e is Extract<RuntimeEvent, { type: "turn.finished" }> => e.type === "turn.finished")[2]!;
+  expect(thirdFinish.outcome).toBe("failed");
+  const thirdMsgs = await Promise.all((thirdFinish.persistedMessages ?? []).map(async ({ entryId }) =>
+    ChatMessageSchema.parse((await backend.readSessionEntry(runtimeId, runtimeId, entryId))?.data.message)));
+  expect(thirdMsgs.filter(m => m.role === "user").map(m => m.clientMessageId)).toEqual(["B"]);
+  expect(thirdMsgs.filter(m => m.role === "assistant").map(m => m.content)).toEqual([
+    [{ type: "text", text: "部分回答" }],
+  ]);
+  expect(thirdMsgs.filter(m => m.role === "tool")).toHaveLength(1);
+  expect(snapshot().chat.live?.messages).toEqual([]);
+});
+
+// Restoring oversized persisted transcripts must segment thinking/text into <= 4 KiB entries so session.sync never triggers wireTruncation.
+it("segments oversized persisted transcripts on restore so session.sync never triggers wireTruncation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "orbis-bot-restore-seg-"));
+  const manager = new BotManager(root, { modelResolver: new BotModelResolver({ modelsFactory: () => createModels() }) });
+  const backend = new BotForemanBackend({
+    hostId: "host",
+    resolveBotManager: async () => manager,
+    listBotManagers: async () => [manager],
+  });
+  onTestFinished(async () => {
+    await backend.stop();
+    manager.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const hugeThinking = "深度思考🧠".repeat(2_000); // ~32 KiB (> 24 KiB WIRE_ENTRY_LIMIT_BYTES)
+  const hugeText = "长篇回答🚀".repeat(2_000); // ~32 KiB (> 24 KiB WIRE_ENTRY_LIMIT_BYTES)
+  vi.spyOn(manager.coreEngine, "readPersistedTranscript").mockResolvedValue([
+    { role: "user", text: "请详细分析", timestamp: 1_000 },
+    { role: "assistant", thinking: hugeThinking, text: hugeText, timestamp: 2_000 },
+  ]);
+
+  const events: RuntimeEvent[] = [];
+  backend.setEventSink(event => events.push(event));
+  const runtimeId = "orbis-bot";
+  await backend.ensureBotOnline();
+
+  // Page through all restored entries via session.sync to simulate client recovery after Host restart.
+  const allEntries: Extract<RuntimeEvent, { type: "session.snapshot" }>["entries"] = [];
+  let beforeEntryId: string | undefined;
+  for (let page = 0; page < 10; page++) {
+    const offset = events.length;
+    backend.dispatchCommand(runtimeId, `sync-${page}`, {
+      type: "session.sync",
+      sessionId: runtimeId,
+      syncId: `sync-${page}`,
+      range: beforeEntryId ? "history" : "preview",
+      ...(beforeEntryId ? { beforeEntryId } : {}),
+    });
+    const snap = events.slice(offset).find(
+      (e): e is Extract<RuntimeEvent, { type: "session.snapshot" }> => e.type === "session.snapshot",
+    )!;
+    allEntries.unshift(...snap.entries);
+    if (!snap.hasOlder || snap.entries.length === 0) break;
+    beforeEntryId = snap.entries[0]!.entryId;
+  }
+
+  expect(allEntries.length).toBeGreaterThan(10);
+  expect(allEntries.every(entry => entry.data.wireTruncation === undefined)).toBe(true);
+
+  const segmentLimit = WIRE_LIVE_LIMIT_BYTES / 2;
+  const messages = allEntries.map(entry => ChatMessageSchema.parse(entry.data.message) as ChatMessage);
+  expect(messages.filter(m => m.role === "user")).toHaveLength(1);
+  const assistantMessages = messages.filter(m => m.role === "assistant");
+  for (const msg of assistantMessages) {
+    expect(msg.content).toHaveLength(1);
+    const block = msg.content[0]!;
+    expect(block.type === "thinking" || block.type === "text").toBe(true);
+    if ("text" in block) {
+      expect(Buffer.byteLength(block.text, "utf8")).toBeLessThanOrEqual(segmentLimit);
+      expect(Buffer.from(block.text, "utf8").toString("utf8")).toBe(block.text);
+    }
+  }
+  const restoredThinking = assistantMessages
+    .flatMap(m => m.content)
+    .filter(b => b.type === "thinking")
+    .map(b => b.text)
+    .join("");
+  const restoredText = assistantMessages
+    .flatMap(m => m.content)
+    .filter(b => b.type === "text")
+    .map(b => b.text)
+    .join("");
+  expect(restoredThinking).toBe(hugeThinking);
+  expect(restoredText).toBe(hugeText);
 });
