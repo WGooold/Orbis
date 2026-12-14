@@ -1384,8 +1384,13 @@ export class HostService {
       if (!current()) return;
       this.#invalidateCatalog();
       this.#broadcastDeviceReady(AGY_KIND);
-      void this.#botBackend?.refreshAllBots();
-      if (runtime.isReady()) { connected = true; return; }
+      // An AGY Bot's capability probe can start AGY itself. Don't let a failed
+      // start or disconnect trigger another start through the Bot refresh.
+      if (runtime.isReady()) {
+        connected = true;
+        void this.#botBackend?.refreshAllBots();
+        return;
+      }
       // One transport-only reconnect after losing a previously verified backend.
       // Never reload a turn or repeat a create/send; explicit actions can retry readiness.
       if (connected) {
