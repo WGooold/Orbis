@@ -195,6 +195,16 @@ export type CodexRuntimeOptions = {
 
 /** 只读 rollout 文件头部找 meta 和第一条用户消息；指令前导很长，128KB 足够覆盖。 */
 const ROLLOUT_HEAD_BYTES = 128 * 1_024;
+const ROLLOUT_SCAN_CONCURRENCY = 16;
+const CODEX_CATALOG_PAGE_SIZE = 200;
+
+type NativeCatalogPages = { pages: AgentSessionSummary[][]; complete: boolean; reusable: boolean };
+
+/** One Host catalog collection only. No connection-local titles, ownership or draft decisions are cached. */
+export class CodexCatalogBatch {
+  readonly native = new Map<string, { current: () => boolean; read: Promise<NativeCatalogPages> }>();
+  readonly disk = new Map<string, Promise<RolloutSummaryResult[]>>();
+}
 
 type PendingApproval = {
   serverRequest: CodexServerRequest;
@@ -1560,16 +1570,11 @@ export class CodexRuntime implements AgentBackend {
 
   get sharedHistoryVerified(): boolean { return this.#server.historyHome !== undefined; }
 
-  /** Same first native page for both clients; only legacy applies the ownership ledger. */
-  async catalogViews(archived: boolean, includeUnified: boolean): Promise<{
-    legacy: AgentSessionSummary[]; unified: { sessions: AgentSessionSummary[]; complete: boolean };
-  }> {
-    const server = this.#server;
-    const store = this.historyStore;
-    const limit = 200, maxPages = includeUnified ? 8 : 1;
+  async #readNativeCatalog(server: CodexAppServer, archived: boolean, includeUnified: boolean): Promise<NativeCatalogPages> {
+    const limit = CODEX_CATALOG_PAGE_SIZE, maxPages = includeUnified ? 8 : 1;
     const seen = new Set<string>();
     const pages: AgentSessionSummary[][] = [];
-    let complete = false, malformed = false;
+    let complete = false, malformed = false, reachedLimit = false;
     let cursor: string | undefined;
     try {
       for (let page = 0; page < maxPages; page++) {
@@ -1584,18 +1589,13 @@ export class CodexRuntime implements AgentBackend {
           const cwd = thread.cwd;
           const createdAt = toMillis(thread.createdAt);
           const modifiedAt = toMillis(thread.updatedAt);
-          let name = codexObservedThreadName(thread);
-          const attached = typeof id === "string" ? this.#threads.get(id) : undefined;
+          const name = codexObservedThreadName(thread);
           const modelProvider = codexProviderId(thread.modelProvider);
           if (typeof id !== "string" || id.length === 0 || id.length > 128 || id.includes(":") ||
             typeof cwd !== "string" || cwd.length > 4096 || createdAt === undefined || modifiedAt === undefined) {
             malformed = true;
             return [];
           }
-          if (attached && name !== undefined && attached.name !== name) {
-            attached.name = name;
-            this.#publishMetadataEvent(attached);
-          } else if (name === undefined) name = attached?.name;
           return [{
             sessionId: id,
             cwd,
@@ -1618,23 +1618,61 @@ export class CodexRuntime implements AgentBackend {
         }
         if (seen.has(result.nextCursor)) break;
         seen.add(result.nextCursor); cursor = result.nextCursor;
+        reachedLimit = page + 1 === maxPages;
       }
     } catch (error) {
       // app-server 暂时没就绪（启动中/已退出）不拖垮整个目录：磁盘 rollout 还在。
       this.#options.log?.(`thread/list 失败，目录只含磁盘 rollout：${describeError(error)}`);
     }
+    // A valid cursor at the page budget means we read the entire requested
+    // window, not the entire store. Never count that as complete coverage.
+    return { pages, complete, reusable: complete || (reachedLimit && !malformed) };
+  }
+
+  /** Same first native page for both clients; only legacy applies the ownership ledger. */
+  async catalogViews(archived: boolean, includeUnified: boolean, batch?: CodexCatalogBatch): Promise<{
+    legacy: AgentSessionSummary[]; unified: { sessions: AgentSessionSummary[]; complete: boolean };
+  }> {
+    const server = this.#server;
+    const store = this.historyStore;
+    const started = this.#started;
+    const current = () => this.#server === server && this.historyStore === store && (!started || this.#started);
+    // Only realpath-verified local histories share a native read. A cursor belongs
+    // to its original server: a partial read must start over on the other path.
+    const shared = this.sharedHistoryVerified ? batch : undefined;
+    const key = JSON.stringify([store, archived, includeUnified]);
+    const prior = shared?.native.get(key);
+    let native = prior && await prior.read.catch(() => undefined);
+    if (!native?.reusable || !prior?.current()) {
+      if (!current()) throw new Error("Codex 历史连接已变化");
+      const read = this.#readNativeCatalog(server, archived, includeUnified);
+      shared?.native.set(key, { current, read });
+      native = await read;
+    }
+    if (!current()) throw new Error("Codex 历史连接已变化");
+    const { complete } = native;
+    // Titles from attached threads are private to the runtime, never the batch.
+    const pages = native.pages.map(page => page.map(entry => {
+      const attached = this.#threads.get(entry.sessionId);
+      if (attached && entry.name !== undefined && attached.name !== entry.name) {
+        attached.name = entry.name;
+        this.#publishMetadataEvent(attached);
+      }
+      return entry.name === undefined && attached?.name !== undefined ? { ...entry, name: attached.name } : entry;
+    }));
     const firstPage = pages[0] ?? [];
-    const disk = await this.#diskCatalog(archived, new Set(firstPage.map(entry => entry.sessionId)));
-    if (this.#server !== server || this.historyStore !== store) throw new Error("Codex 历史连接已变化");
-    const diskById = new Map(disk.map((entry) => [entry.sessionId, entry]));
+    const disk = await this.#diskCatalog(archived, new Set(firstPage.map(entry => entry.sessionId)), shared);
+    if (!current()) throw new Error("Codex 历史连接已变化");
+    const diskById = new Map(disk.map(entry => [entry.sessionId, entry]));
     const merge = (live: AgentSessionSummary[], useDisk: boolean) => {
+      if (!useDisk || !disk.length) return live;
       const liveIds = new Set(live.map(row => row.sessionId));
       return [
-      ...live.map((entry) => {
-        const modelProvider = entry.modelProvider ?? (useDisk ? diskById.get(entry.sessionId)?.modelProvider : undefined);
-        return modelProvider === undefined ? entry : { ...entry, modelProvider };
-      }),
-        ...(useDisk ? disk.filter(entry => !liveIds.has(entry.sessionId)) : []),
+        ...live.map(entry => {
+          const modelProvider = entry.modelProvider === undefined ? diskById.get(entry.sessionId)?.modelProvider : undefined;
+          return modelProvider === undefined ? entry : { ...entry, modelProvider };
+        }),
+        ...disk.filter(entry => !liveIds.has(entry.sessionId)),
       ];
     };
     const legacy = merge(firstPage, true).flatMap(entry => isDesktopAppServer(server)
@@ -1654,10 +1692,7 @@ export class CodexRuntime implements AgentBackend {
     return this.#options.rolloutRoot ?? join(this.#server.historyHome ?? join(homedir(), ".codex"), "sessions");
   }
 
-  /** 扫磁盘 rollout 目录。同名会话（fork/重复）取 modifiedAt 最新的那份。 */
-  async #diskCatalog(archived: boolean, liveIds: ReadonlySet<string>): Promise<AgentSessionSummary[]> {
-    const sessionsRoot = this.#rolloutRoot();
-    const root = archived ? join(dirname(sessionsRoot), "archived_sessions") : sessionsRoot;
+  async #readRollouts(root: string): Promise<RolloutSummaryResult[]> {
     let names: string[];
     try {
       // recursive readdir 返回相对路径（分隔符随平台），按文件名匹配、不看目录层级。
@@ -1666,25 +1701,54 @@ export class CodexRuntime implements AgentBackend {
     } catch {
       return []; // 没装 codex / 目录不存在：磁盘目录为空，不是错误。
     }
-    const byId = new Map<string, AgentSessionSummary>();
+    // Stat every candidate, but don't open and parse every historical file to
+    // return just the most recent page. Keep only the fields the cache uses.
+    const files: RolloutFile[] = [];
     let index = 0;
-    await Promise.all(Array.from({ length: Math.min(names.length, 16) }, async () => {
-      const scratch = Buffer.allocUnsafe(ROLLOUT_HEAD_BYTES);
+    await Promise.all(Array.from({ length: Math.min(names.length, ROLLOUT_SCAN_CONCURRENCY) }, async () => {
       for (let name = names[index++]; name !== undefined; name = names[index++]) {
-        const rollout = await readRolloutSummary(join(root, name), scratch);
-        if (rollout === undefined) continue;
-        const { entry, desktopMetadataOnly } = rollout;
-        // The terminal and desktop share rollouts. Do not reintroduce a desktop
-        // draft (including one in an old ownership ledger) via disk-only history.
-        if (desktopMetadataOnly && !liveIds.has(entry.sessionId) && !this.#threads.has(entry.sessionId)) continue;
-        const existing = byId.get(entry.sessionId);
-        if (existing === undefined || existing.modifiedAt < entry.modifiedAt) byId.set(entry.sessionId, entry);
+        const path = join(root, name);
+        try {
+          const { mtimeMs, ctimeMs, size } = await stat(path);
+          files.push({ path, mtimeMs, ctimeMs, size });
+        } catch { /* The rollout was removed or is inaccessible. */ }
       }
     }));
-    // 目录是发给手机的单条 E2E 消息：历史太久会把它撑到兆级（中继可能拒收大帧），
-    // 只保留最近的 200 条（与 thread/list 的 limit 语义一致）。
-    return [...byId.values()].sort((a, b) => b.modifiedAt - a.modifiedAt).slice(0, 200)
-      .map((entry) => ({ ...entry, archived }));
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const scratch = Array.from({ length: Math.min(files.length, ROLLOUT_SCAN_CONCURRENCY) }, () => Buffer.allocUnsafe(ROLLOUT_HEAD_BYTES));
+    const rows: RolloutSummaryResult[] = [];
+    const confirmed = new Set<string>();
+    for (let i = 0; i < files.length; i += ROLLOUT_SCAN_CONCURRENCY) {
+      const chunk = files.slice(i, i + ROLLOUT_SCAN_CONCURRENCY);
+      const summaries = await Promise.all(chunk.map((file, j) => readRolloutSummary(file, scratch[j]!)));
+      for (const summary of summaries) {
+        if (!summary || confirmed.has(summary.entry.sessionId)) continue;
+        rows.push(summary);
+        // A Desktop draft may be excluded on either path. Only distinct,
+        // unconditional rows guarantee that both paths can fill their page.
+        if (!summary.desktopMetadataOnly) confirmed.add(summary.entry.sessionId);
+        if (confirmed.size === CODEX_CATALOG_PAGE_SIZE) return rows;
+      }
+    }
+    return rows;
+  }
+
+  /** 扫磁盘 rollout 目录。同名会话（fork/重复）取 modifiedAt 最新的那份。 */
+  async #diskCatalog(archived: boolean, liveIds: ReadonlySet<string>, batch?: CodexCatalogBatch): Promise<AgentSessionSummary[]> {
+    const sessionsRoot = this.#rolloutRoot();
+    const root = archived ? join(dirname(sessionsRoot), "archived_sessions") : sessionsRoot;
+    const key = JSON.stringify([this.historyStore, root]);
+    const read = batch?.disk.get(key) ?? this.#readRollouts(root);
+    batch?.disk.set(key, read);
+    const byId = new Map<string, AgentSessionSummary>();
+    for (const { entry, desktopMetadataOnly } of await read) {
+      // A draft may be live on only one connection, even when the files are shared.
+      if (desktopMetadataOnly && !liveIds.has(entry.sessionId) && !this.#threads.has(entry.sessionId)) continue;
+      // Newest first: stop at the same 200 distinct visible sessions as thread/list.
+      if (!byId.has(entry.sessionId)) byId.set(entry.sessionId, { ...entry, archived });
+      if (byId.size === CODEX_CATALOG_PAGE_SIZE) break;
+    }
+    return [...byId.values()];
   }
 
   /** Read one saved turn only. No activation, fallback to loading, or full history scan. */
@@ -5621,36 +5685,26 @@ function toMillis(value: unknown): number | undefined {
  * `{"type":"event_msg","payload":{"type":"user_message","message":"…"}}`。
  * 只读头部 128KB：前面是长篇 developer/permissions 指令，用户消息紧随其后。
  */
+type RolloutFile = { path: string; mtimeMs: number; ctimeMs: number; size: number };
 type RolloutSummaryResult = { entry: AgentSessionSummary; desktopMetadataOnly: boolean };
 const MAX_ROLLOUT_SUMMARY_CACHE = 2_048;
 const rolloutSummaryCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; summary: RolloutSummaryResult | undefined }>();
 
-function cloneRolloutSummary(summary: RolloutSummaryResult | undefined): RolloutSummaryResult | undefined {
-  return summary === undefined ? undefined : { desktopMetadataOnly: summary.desktopMetadataOnly, entry: { ...summary.entry } };
-}
-
-async function readRolloutSummary(file: string, scratch?: Buffer): Promise<RolloutSummaryResult | undefined> {
+async function readRolloutSummary(info: RolloutFile, scratch: Buffer): Promise<RolloutSummaryResult | undefined> {
+  const { path: file, mtimeMs: statMtimeMs, ctimeMs: statCtimeMs, size: statSize } = info;
   let head: string;
   let complete: boolean;
   let modifiedAt: number;
-  let statMtimeMs: number;
-  let statCtimeMs: number;
-  let statSize: number;
   try {
-    const statInfo = await stat(file);
-    statMtimeMs = statInfo.mtimeMs;
-    statCtimeMs = statInfo.ctimeMs;
-    statSize = statInfo.size;
     const cached = rolloutSummaryCache.get(file);
     if (cached !== undefined && cached.mtimeMs === statMtimeMs && cached.ctimeMs === statCtimeMs && cached.size === statSize) {
-      return cloneRolloutSummary(cached.summary);
+      return cached.summary;
     }
     const handle = await open(file, "r");
     try {
       const readLen = Math.min(ROLLOUT_HEAD_BYTES, Math.max(1, statSize));
-      const target = scratch !== undefined && scratch.length >= readLen ? scratch : Buffer.allocUnsafe(readLen);
-      const { bytesRead } = await handle.read(target, 0, readLen, 0);
-      head = target.toString("utf8", 0, bytesRead);
+      const { bytesRead } = await handle.read(scratch, 0, readLen, 0);
+      head = scratch.toString("utf8", 0, bytesRead);
       complete = statSize === bytesRead;
       modifiedAt = Math.round(statMtimeMs); // 协议要求 int；mtimeMs 在 Windows 上常带小数。
     } finally {
@@ -5703,7 +5757,7 @@ async function readRolloutSummary(file: string, scratch?: Buffer): Promise<Rollo
       const oldest = rolloutSummaryCache.keys().next().value;
       if (oldest !== undefined) rolloutSummaryCache.delete(oldest);
     }
-    return cloneRolloutSummary(summary);
+    return summary;
   };
   if (isCodexSubagentSource(meta?.source)) return remember(undefined);
   const id = meta?.id;

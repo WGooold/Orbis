@@ -1,5 +1,5 @@
 import { testDirectorySync } from "../../../scripts/test-fixtures/temp-directory.js";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { EventEmitter } from "node:events";
 import { join } from "node:path";
@@ -9,7 +9,7 @@ import type { ChildProcess } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CodexAppServer, type CodexTransport } from "./codex-daemon.js";
-import { CodexRuntime } from "./codex-runtime.js";
+import { CodexCatalogBatch, CodexRuntime } from "./codex-runtime.js";
 import type { RuntimeEvent } from "@orbis/protocol";
 
 function transport(reply: (frame: Record<string, unknown>) => Record<string, unknown> | undefined) {
@@ -89,6 +89,125 @@ function desktopHarness(mode: "desktop" | "external" = "desktop", endpoint?: str
     release: () => { releaseResume?.(); },
   };
 }
+
+describe("Codex sidebar catalog batch", () => {
+  const home = () => testDirectorySync(join(tmpdir(), "orbis-catalog-batch-"));
+  const row = (id: string) => ({ id, cwd: "D:/repo", createdAt: 1_780_000_000, updatedAt: 1_780_000_001 });
+  function source(mode: "owned" | "desktop", historyHome: string) {
+    const request = vi.fn<(method: string, params: { archived?: boolean; cursor?: string }) => Promise<unknown>>()
+      .mockResolvedValue({ data: [], nextCursor: null });
+    const server = { mode, historyHome, request, notify: vi.fn(), stop: vi.fn() };
+    const runtime = new CodexRuntime({ server: server as unknown as CodexAppServer, onEvent: () => {} });
+    runtimes.push(runtime);
+    return { server, runtime, request };
+  }
+
+  // Only the raw pages are common. A connection's attached title must not leak to its sibling.
+  it("shares pagination per category, not titles, ownership or results of the previous refresh", async () => {
+    const desktop = desktopHarness();
+    Object.assign(desktop.server, { historyHome: desktop.rolloutRoot });
+    desktop.native.add("desktop"); desktop.loaded.add("desktop");
+    desktop.runtime.markStarted();
+    await vi.waitFor(() => expect(desktop.runtime.directoryEntries()).toHaveLength(1));
+    const terminal = source("owned", desktop.rolloutRoot);
+    terminal.runtime.seedDesktopThreads(["desktop"]);
+    terminal.request.mockImplementation(async (_, params) => {
+      if (params.archived) return { data: [row("archived")], nextCursor: null };
+      if (params.cursor === "next") return { data: [row("older")], nextCursor: null };
+      return { data: [row("terminal"), row("desktop")], nextCursor: "next" };
+    });
+    const batch = new CodexCatalogBatch();
+    const [a, b, c, d] = await Promise.all([
+      terminal.runtime.catalogViews(false, true, batch), desktop.runtime.catalogViews(false, true, batch),
+      terminal.runtime.catalogViews(true, true, batch), desktop.runtime.catalogViews(true, true, batch),
+    ]);
+    expect(terminal.request.mock.calls.map(([, params]) => params.cursor ?? (params.archived ? "archive" : "active")))
+      .toEqual(["active", "archive", "next"]);
+    expect(a.legacy.map(item => item.sessionId)).toEqual(["terminal"]);
+    expect(b.legacy.map(item => item.sessionId)).toEqual(["codex-desktop:desktop"]);
+    expect(a.unified.sessions.map(item => item.sessionId)).toEqual(["terminal", "desktop", "older"]);
+    expect(a.unified.sessions[1]?.name).toBeUndefined();
+    expect(b.unified.sessions[1]?.name).toBe("desktop");
+    expect(c.unified).toMatchObject({ complete: true, sessions: [{ sessionId: "archived", archived: true }] });
+    expect(d.unified).toEqual(c.unified);
+    terminal.request.mockResolvedValueOnce({ data: [row("new")], nextCursor: null });
+    expect((await terminal.runtime.catalogViews(false, true, new CodexCatalogBatch())).unified.sessions[0]?.sessionId).toBe("new");
+  });
+
+  // A large history still needs only one bounded pass. The page limit must not imply full coverage.
+  it.each([false, true])("shares a valid bounded window without claiming completion (unified=%s)", async unified => {
+    const root = home(), batch = new CodexCatalogBatch();
+    const a = source("owned", root), b = source("desktop", root);
+    let index = 0;
+    a.request.mockImplementation(async () => ({ data: [row(`page-${index}`)], nextCursor: String(++index) }));
+    const views = await Promise.all([a, b].map(s => s.runtime.catalogViews(false, unified, batch)));
+    expect(a.request).toHaveBeenCalledTimes(unified ? 8 : 1);
+    expect(b.request).not.toHaveBeenCalled();
+    for (const view of views) {
+      expect(view.unified.complete).toBe(false);
+      expect(view.unified.sessions).toHaveLength(unified ? 8 : 0);
+    }
+  });
+
+  // A connection's cursor cannot be passed to another app-server after a failed page.
+  it("restarts a partial native read independently and shares only the disk scan", async () => {
+    const root = home(), batch = new CodexCatalogBatch();
+    const a = source("owned", root), b = source("desktop", root);
+    mkdirSync(join(root, "sessions"));
+    const write = (id: string, originator: string) => writeFileSync(join(root, "sessions", `rollout-${id}.jsonl`),
+      JSON.stringify({ type: "session_meta", payload: { id, cwd: "D:/repo", originator } }) + "\n");
+    write("disk", "codex_cli_rs"); write("draft", "Codex Desktop");
+    a.request.mockResolvedValueOnce({ data: [row("first")], nextCursor: "terminal-only" }).mockRejectedValueOnce(new Error("lost page"));
+    const first = await a.runtime.catalogViews(false, true, batch);
+    expect(first.unified).toMatchObject({ complete: false, sessions: [{ sessionId: "first" }, { sessionId: "disk" }] });
+    write("later", "codex_cli_rs");
+    b.runtime.seedDesktopThreads(["disk", "draft", "later"]);
+    b.request.mockResolvedValueOnce({ data: [row("other")], nextCursor: null });
+    const second = await b.runtime.catalogViews(false, true, batch);
+    expect(b.request.mock.calls).toEqual([["thread/list", { limit: 200, modelProviders: [] }]]);
+    expect(second.unified).toMatchObject({ complete: true, sessions: [{ sessionId: "other" }] });
+    expect(second.legacy.map(item => item.sessionId)).toEqual(["codex-desktop:disk"]);
+    expect((await b.runtime.catalog()).map(item => item.sessionId).sort()).toEqual(["codex-desktop:disk", "codex-desktop:later"]);
+  });
+
+  // Stopping after 200 files instead of 200 visible IDs would drop real sessions.
+  it("fills the disk page past children, drafts and duplicate IDs, keeping the newest eligible copy", async () => {
+    const root = home();
+    const terminal = source("owned", root);
+    mkdirSync(join(root, "sessions"));
+    const write = (position: number, id: string, extra: object = {}) => {
+      const file = join(root, "sessions", `rollout-${position}.jsonl`);
+      writeFileSync(file, JSON.stringify({ type: "session_meta", payload: { id, cwd: `repo-${position}`, ...extra } }) + "\n");
+      utimesSync(file, 1_780_000_000, 1_780_000_000 + position);
+    };
+    for (let i = 0; i <= 200; i++) write(i, `thread-${i}`);
+    write(201, "thread-200");
+    write(202, "child", { source: { subagent: "review" } });
+    write(203, "draft", { originator: "Codex Desktop" });
+    write(204, "thread-199", { originator: "Codex Desktop" });
+    const rows = await terminal.runtime.catalog();
+    expect(rows).toHaveLength(200);
+    expect(rows.slice(0, 2)).toMatchObject([{ sessionId: "thread-200", cwd: "repo-201" }, { sessionId: "thread-199", cwd: "repo-199" }]);
+    expect(rows.at(-1)?.sessionId).toBe("thread-1");
+  });
+
+  // Store identity is checked both before dispatch and after an asynchronous response.
+  it.each([false, true])("isolates different stores and discarded connections (changed=%s)", async changed => {
+    const root = home(), batch = new CodexCatalogBatch();
+    const a = source("owned", root), b = source("desktop", changed ? root : home());
+    a.request.mockImplementationOnce(async () => {
+      if (changed) a.server.historyHome = home();
+      return { data: [row("original")], nextCursor: null };
+    });
+    b.request.mockResolvedValueOnce({ data: [row("own")], nextCursor: null });
+    const first = a.runtime.catalogViews(false, true, batch);
+    const second = b.runtime.catalogViews(false, true, batch);
+    if (changed) await expect(first).rejects.toThrow("Codex 历史连接已变化");
+    else expect((await first).unified.sessions[0]?.sessionId).toBe("original");
+    expect((await second).unified.sessions[0]?.sessionId).toBe("own");
+    expect(b.request).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("Codex desktop attachment", () => {
   // CODEX-UNIFIED-01: reading an unloaded session is not a reason to adopt it or start Terminal.
