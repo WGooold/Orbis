@@ -1763,12 +1763,12 @@ internal class HostConnection(
         }
         refreshHostBot(target)
     }
-    fun createHostBot(name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null) {
+    fun createHostBot(name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, engineKind: String? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         updateState { botRequests.begin(it, reqId) }
-        if (!relay.sendDeviceMessage(buildHostBotCreatePayload(PROTOCOL_VERSION, reqId, name, templateId, soul, avatarColor, avatarId, projectDirs))) {
+        if (!relay.sendDeviceMessage(buildHostBotCreatePayload(PROTOCOL_VERSION, reqId, name, templateId, soul, avatarColor, avatarId, projectDirs, engineKind))) {
             updateState { botRequests.finish(it, reqId) }
         }
     }
@@ -1815,13 +1815,13 @@ internal class HostConnection(
             if (owner == generation) updateState { botRequests.finish(it, reqId, L10n.tr("唤醒 Bot 超时，请重试")) }
         }
     }
-    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null, decisionMode: String? = null, memoryTopics: List<HostBotMemoryTopicPatch>? = null) {
+    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null, decisionMode: String? = null, memoryTopics: List<HostBotMemoryTopicPatch>? = null, engineKind: String? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
         updateState { botRequests.begin(it, reqId) }
-        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions, decisionMode, memoryTopics))) {
+        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions, decisionMode, memoryTopics, engineKind))) {
             updateState { botRequests.finish(it, reqId) }
             return
         }

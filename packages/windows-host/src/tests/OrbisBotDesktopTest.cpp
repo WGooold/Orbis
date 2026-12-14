@@ -1069,6 +1069,446 @@ private slots:
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }
+
+    void botMultiEngineControllerAndUi() {
+        const QString nodeBin = QStandardPaths::findExecutable("node");
+        QVERIFY2(!nodeBin.isEmpty(), "node executable must be on PATH");
+
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString runtimeRoot = temp.path();
+        const QString dataDir = temp.filePath("desktop");
+        const QString stateDir = temp.filePath("host-state");
+        const QString projAlpha = temp.filePath("proj-alpha");
+        const QString projBeta = temp.filePath("proj-beta");
+        QDir().mkpath(runtimeRoot + "/packages/host/dist");
+        QDir().mkpath(dataDir);
+        QDir().mkpath(stateDir);
+        QDir().mkpath(projAlpha);
+        QDir().mkpath(projBeta);
+
+        {
+            QSettings appearance(dataDir + "/appearance.ini", QSettings::IniFormat);
+            appearance.beginGroup("Appearance");
+            appearance.setValue("material", "mist");
+            appearance.setValue("mode", "light");
+            appearance.endGroup();
+        }
+
+        // Deterministic fixture bridge that records bot.create / bot.save params and serves 5 engine options.
+        {
+            QFile bridgeFile(runtimeRoot + "/packages/host/dist/desktop-bridge.js");
+            QVERIFY(bridgeFile.open(QIODevice::WriteOnly));
+            bridgeFile.write(R"JS(
+const fs = require("node:fs"), path = require("node:path");
+const out = value => process.stdout.write(JSON.stringify(value) + "\n");
+const callsPath = path.join(__dirname, "bot-calls.jsonl");
+const availableEngines = [
+  { kind: "orbis", label: "Orbis Bot", ready: true },
+  { kind: "claude", label: "Claude Code", ready: true },
+  { kind: "codex", label: "Codex", ready: true },
+  { kind: "agy", label: "Antigravity", ready: false, reason: "未配置认证" },
+  { kind: "pi", label: "Pi", ready: false, reason: "未安装 CLI" }
+];
+const bots = {
+  default: {
+    id: "default", name: "Orbis Bot", avatarId: "mochi", enabled: true, status: "idle",
+    runtimeId: "orbis-bot", sessionId: "s-default", homeDir: path.join(__dirname, "home-default"),
+    engineKind: "orbis", modelReady: false, modelLabel: null, modelId: null,
+    supportedThinkingLevels: ["low", "medium", "high"], thinkingLevel: "medium",
+    projectDirs: [], isDefault: true, revision: 1, soul: "", memory: ""
+  }
+};
+let nextBotSeq = 1;
+const summaries = () => Object.values(bots).map(b => ({
+  id: b.id, name: b.name, avatarId: b.avatarId, enabled: b.enabled, status: b.status,
+  runtimeId: b.runtimeId, sessionId: b.sessionId, homeDir: b.homeDir,
+  engineKind: b.engineKind, modelReady: b.modelReady, modelLabel: b.modelLabel,
+  thinkingLevel: b.thinkingLevel, runningCount: 0, needsYouCount: 0,
+  updatedAt: 1764547200000, isDefault: b.isDefault, projectDirs: b.projectDirs
+}));
+const snapshotFor = id => {
+  const b = bots[id] || bots.default;
+  return {
+    botId: b.id, isDefault: b.isDefault, revision: b.revision, enabled: b.enabled,
+    name: b.name, avatarId: b.avatarId, availableAgents: ["claude", "codex"],
+    homeDir: b.homeDir, worktreeRoot: null, sessionId: b.sessionId, runtimeId: b.runtimeId,
+    status: b.status, soul: b.soul, memory: b.memory, runningCount: 0, needsYouCount: 0,
+    items: [], collabGroups: [], settledRecords: [], modelId: b.modelId,
+    modelLabel: b.modelLabel, modelReady: b.modelReady, engineKind: b.engineKind,
+    availableEngines, availableModels: [], supportedThinkingLevels: b.supportedThinkingLevels,
+    thinkingLevel: b.thinkingLevel, projectDirs: b.projectDirs, knownDirectories: [],
+    bots: summaries()
+  };
+};
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === "bot.create" || method === "bot.save") {
+    fs.appendFileSync(callsPath, JSON.stringify({ method, params }) + "\n");
+  }
+  if (method === "initialize") {
+    return out({
+      id,
+      result: {
+        hostId: "fixture-host", hostName: "fixture-host", nodeVersion: process.version,
+        devices: [], agentVersionRequirements: {}, agentEnablement: { revision: 1, agents: [] },
+        hostBot: snapshotFor("default")
+      }
+    });
+  }
+  if (method === "detect") return out({ id, result: [] });
+  if (method === "bot.read") return out({ id, result: { snapshot: snapshotFor(params.botId || "default") } });
+  if (method === "bot.create") {
+    const botId = "bot-" + (nextBotSeq++);
+    bots[botId] = {
+      id: botId, name: params.name || botId, avatarId: params.avatarId || "rocket",
+      enabled: true, status: "idle", runtimeId: "orbis-bot:" + botId, sessionId: "s-" + botId,
+      homeDir: path.join(__dirname, "home-" + botId), engineKind: params.engineKind || "orbis",
+      modelReady: false, modelLabel: null, modelId: null,
+      supportedThinkingLevels: ["low", "medium", "high"], thinkingLevel: "medium",
+      projectDirs: Array.isArray(params.projectDirs) ? params.projectDirs : [],
+      isDefault: false, revision: 1, soul: "", memory: ""
+    };
+    return out({ id, result: { status: "applied", snapshot: snapshotFor(botId) } });
+  }
+  if (method === "bot.save") {
+    const b = bots[params.botId || "default"] || bots.default;
+    if (typeof params.engineKind === "string" && params.engineKind) b.engineKind = params.engineKind;
+    b.revision += 1;
+    return out({ id, result: { status: "applied", snapshot: snapshotFor(b.id) } });
+  }
+  if (method === "shutdown") { out({ id, result: {} }); return process.exit(0); }
+  out({ id, result: {} });
+});
+)JS");
+        }
+
+        const auto readBotCalls = [&]() {
+            QList<QJsonObject> calls;
+            QFile f(runtimeRoot + "/packages/host/dist/bot-calls.jsonl");
+            if (f.open(QIODevice::ReadOnly)) {
+                for (const auto &line : f.readAll().split('\n')) {
+                    const auto trimmed = line.trimmed();
+                    if (!trimmed.isEmpty()) calls.append(QJsonDocument::fromJson(trimmed).object());
+                }
+            }
+            return calls;
+        };
+
+        HostController controller(runtimeRoot, dataDir, stateDir, dataDir, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_settings.setValue("runHost", false);
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_qa_bot";
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&qmlWarnings](const QList<QQmlError> &w) {
+            qmlWarnings.append(w);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1180, 860);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 15000);
+        QVERIFY2(!controller.hostBot().contains("spawnMode") && !controller.hostBot().contains("agentKind"),
+                 "v1 spawnMode and agentKind must remain absent from hostBot snapshot");
+        QCOMPARE(controller.hostBot().value("engineKind").toString(), QString("orbis"));
+        QCOMPARE(controller.hostBot().value("availableEngines").toList().size(), 5);
+
+        // 1. HostController::createBot forwards engineKind in "bot.create" params
+        controller.createBot(QStringLiteral("Claude 架构师"), {}, {}, {}, QStringLiteral("rocket"),
+                             QVariantList{projAlpha}, QStringLiteral("claude"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.selectedBotId() == QStringLiteral("bot-1") && !controller.busy(), 10000);
+        {
+            const auto calls = readBotCalls();
+            QVERIFY(!calls.isEmpty());
+            const auto last = calls.last();
+            QCOMPARE(last.value("method").toString(), QString("bot.create"));
+            QCOMPARE(last.value("params").toObject().value("engineKind").toString(), QString("claude"));
+            QCOMPARE(last.value("params").toObject().value("name").toString(), QString("Claude 架构师"));
+        }
+        QCOMPARE(controller.hostBot().value("engineKind").toString(), QString("claude"));
+
+        // 2. HostController::applyHostBot merges availableEngines from non-selected bot snapshot
+        {
+            QJsonArray updatedEngines{
+                QJsonObject{{"kind", "orbis"}, {"label", "Orbis Bot"}, {"ready", true}},
+                QJsonObject{{"kind", "claude"}, {"label", "Claude Code"}, {"ready", true}},
+                QJsonObject{{"kind", "codex"}, {"label", "Codex"}, {"ready", true}},
+                QJsonObject{{"kind", "agy"}, {"label", "Antigravity"}, {"ready", false}, {"reason", "未配置认证"}},
+                QJsonObject{{"kind", "pi"}, {"label", "Pi"}, {"ready", true}}
+            };
+            controller.applyHostBot(QJsonObject{
+                {"botId", "bot-other"},
+                {"revision", 1},
+                {"availableEngines", updatedEngines}
+            }, false);
+            QCOMPARE(controller.selectedBotId(), QString("bot-1"));
+            const auto mergedEngines = controller.hostBot().value("availableEngines").toList();
+            QCOMPARE(mergedEngines.size(), 5);
+            QCOMPARE(mergedEngines.at(4).toMap().value("kind").toString(), QString("pi"));
+            QCOMPARE(mergedEngines.at(4).toMap().value("ready").toBool(), true);
+
+            // Restore pi to unready for UI verification below
+            QJsonArray restoredEngines = updatedEngines;
+            restoredEngines.replace(4, QJsonObject{{"kind", "pi"}, {"label", "Pi"}, {"ready", false}, {"reason", "未安装 CLI"}});
+            controller.applyHostBot(QJsonObject{
+                {"botId", "bot-other"},
+                {"revision", 2},
+                {"availableEngines", restoredEngines}
+            }, false);
+        }
+
+        // 3. HostController::selectBot preserves engineKind (default "orbis") & availableEngines optimistically
+        controller.selectBot(QStringLiteral("default"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.selectedBotId() == QStringLiteral("default")
+                                 && controller.hostBot().value("botId").toString() == QStringLiteral("default")
+                                 && !controller.activityKinds().contains("botRead"), 10000);
+        controller.m_botSnapshots.remove(QStringLiteral("bot-1"));
+        controller.selectBot(QStringLiteral("bot-1"));
+        QCOMPARE(controller.hostBot().value("botId").toString(), QString("bot-1"));
+        QCOMPARE(controller.hostBot().value("engineKind").toString(), QString("claude"));
+        QCOMPARE(controller.hostBot().value("availableEngines").toList().size(), 5);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.activityKinds().contains("botRead"), 10000);
+
+        {
+            auto botsList = controller.hostBot().value("bots").toList();
+            botsList.append(QVariantMap{
+                {"id", QString("bot-no-engine")},
+                {"name", QString("默认底座 Bot")},
+                {"enabled", true},
+                {"status", QString("idle")},
+                {"runtimeId", QString("orbis-bot:bot-no-engine")},
+                {"runningCount", 0},
+                {"needsYouCount", 0}
+            });
+            controller.m_hostBot.insert(QStringLiteral("bots"), botsList);
+            controller.m_hostBot.insert(QStringLiteral("memoryTopics"), QVariantList{
+                QVariantMap{{"topic", QString("leaked")}, {"content", QString("previous bot topic")}}
+            });
+            controller.m_hostBot.insert(QStringLiteral("modelReady"), false);
+            controller.m_hostBot.insert(QStringLiteral("modelLabel"), QString("Leaked Model"));
+            controller.m_hostBot.insert(QStringLiteral("thinkingLevel"), QString("high"));
+            controller.m_botSnapshots.remove(QStringLiteral("bot-no-engine"));
+            controller.selectBot(QStringLiteral("bot-no-engine"));
+            QCOMPARE(controller.hostBot().value("botId").toString(), QString("bot-no-engine"));
+            QCOMPARE(controller.hostBot().value("engineKind").toString(), QString("orbis"));
+            QCOMPARE(controller.hostBot().value("availableEngines").toList().size(), 5);
+            QVERIFY(!controller.hostBot().contains("memoryTopics"));
+            QCOMPARE(controller.hostBot().value("modelReady").toBool(), true);
+            QVERIFY(!controller.hostBot().contains("modelLabel"));
+            QVERIFY(!controller.hostBot().contains("thinkingLevel"));
+            QTRY_VERIFY_WITH_TIMEOUT(!controller.activityKinds().contains("botRead"), 10000);
+        }
+
+        controller.selectBot(QStringLiteral("default"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.selectedBotId() == QStringLiteral("default")
+                                 && controller.hostBot().value("botId").toString() == QStringLiteral("default")
+                                 && !controller.activityKinds().contains("botRead"), 10000);
+
+        // 4. Navigate to OrbisBotPane (page 7)
+        auto *botNavBtn = findVisualItem(window->contentItem(), "page-button-7");
+        QVERIFY(botNavBtn && botNavBtn->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 7);
+
+        auto *botPane = findVisualItem(window->contentItem(), "orbisBotPane");
+        QTRY_VERIFY_WITH_TIMEOUT(botPane && botPane->isVisible() && botPane->property("loadedRevision").toInt() >= 0, 5000);
+
+        const QString shotDir = qEnvironmentVariable("ORBIS_BOT_SCREENSHOT_DIR");
+        auto saveMultiShot = [&](const QString &fileName) {
+            if (shotDir.isEmpty()) return;
+            QDir().mkpath(shotDir);
+            QTest::qWait(180);
+            QVERIFY2(window->grabWindow().save(shotDir + "/" + fileName),
+                     qPrintable("Failed to save screenshot: " + fileName));
+        };
+
+        auto *modelSelectBtn = findVisualItem(botPane, "botModelSelectBtn");
+        auto *engineBadgeBtn = findVisualItem(botPane, "botEngineBadgeBtn");
+        auto *statusLabel = findVisualItem(botPane, "botStatusLabel");
+        QVERIFY(modelSelectBtn && engineBadgeBtn && statusLabel);
+        QTRY_VERIFY(modelSelectBtn->isVisible());
+        QVERIFY(!engineBadgeBtn->isVisible());
+        QCOMPARE(statusLabel->property("text").toString(), QString("等待配置模型"));
+
+        // Roster shows engine badge for non-orbis bot-1 ("claude") and hides it for default ("orbis")
+        QTRY_VERIFY(findVisualItem(botPane, "botRosterEngineBadge_default") != nullptr
+                    && findVisualItem(botPane, "botRosterEngineBadge_bot-1") != nullptr);
+        QVERIFY(!findVisualItem(botPane, "botRosterEngineBadge_default")->isVisible());
+        QVERIFY(findVisualItem(botPane, "botRosterEngineBadge_bot-1")->isVisible());
+        saveMultiShot(QStringLiteral("desktop-01-orbis-hero-and-roster.png"));
+
+        // 5. createBotPopup: shows 5 engine options, disables unready options, submits selected engineKind
+        auto *createBotBtn = findVisualItem(botPane, "createBotBtn");
+        QVERIFY(createBotBtn && createBotBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(createBotBtn, "clicked"));
+        auto *createPopup = botPane->findChild<QObject *>("createBotPopup");
+        QVERIFY(createPopup);
+        QTRY_VERIFY(createPopup->property("visible").toBool());
+        auto *createPopupContent = createPopup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(createPopupContent);
+
+        auto *createEnginePicker = findVisualItem(createPopupContent, "createBotEnginePicker");
+        QVERIFY(createEnginePicker && createEnginePicker->isVisible());
+        auto *createOptOrbis = findVisualItem(createPopupContent, "createBotEngineOpt_orbis");
+        auto *createOptClaude = findVisualItem(createPopupContent, "createBotEngineOpt_claude");
+        auto *createOptCodex = findVisualItem(createPopupContent, "createBotEngineOpt_codex");
+        auto *createOptAgy = findVisualItem(createPopupContent, "createBotEngineOpt_agy");
+        auto *createOptPi = findVisualItem(createPopupContent, "createBotEngineOpt_pi");
+        QVERIFY(createOptOrbis && createOptClaude && createOptCodex && createOptAgy && createOptPi);
+        QVERIFY(createOptOrbis->isEnabled() && createOptClaude->isEnabled() && createOptCodex->isEnabled());
+        QVERIFY(!createOptAgy->isEnabled() && !createOptPi->isEnabled());
+
+        QVERIFY(QMetaObject::invokeMethod(createOptAgy, "clicked"));
+        QCOMPARE(createPopup->property("selectedEngineKind").toString(), QString("orbis"));
+
+        QVERIFY(QMetaObject::invokeMethod(createOptCodex, "clicked"));
+        QCOMPARE(createPopup->property("selectedEngineKind").toString(), QString("codex"));
+
+        QVERIFY(QMetaObject::invokeMethod(createPopup, "addDirs",
+                                          Q_ARG(QVariant, QVariant::fromValue(QStringList{projBeta}))));
+        auto *newBotNameField = findVisualItem(createPopupContent, "newBotNameField");
+        auto *confirmCreateBotBtn = findVisualItem(createPopupContent, "confirmCreateBotBtn");
+        QVERIFY(newBotNameField && confirmCreateBotBtn);
+        newBotNameField->setProperty("text", QStringLiteral("Codex 专员"));
+        QVERIFY(confirmCreateBotBtn->isEnabled());
+        saveMultiShot(QStringLiteral("desktop-02-create-bot-5-engines.png"));
+        QVERIFY(QMetaObject::invokeMethod(confirmCreateBotBtn, "clicked"));
+        QTRY_VERIFY(!createPopup->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(controller.selectedBotId() == QStringLiteral("bot-2") && !controller.busy(), 10000);
+        {
+            const auto calls = readBotCalls();
+            QVERIFY(!calls.isEmpty());
+            const auto last = calls.last();
+            QCOMPARE(last.value("method").toString(), QString("bot.create"));
+            QCOMPARE(last.value("params").toObject().value("engineKind").toString(), QString("codex"));
+        }
+        QTRY_VERIFY(!modelSelectBtn->isVisible() && engineBadgeBtn->isVisible());
+        QTRY_COMPARE(statusLabel->property("text").toString(), QString("空闲"));
+        QTRY_VERIFY(findVisualItem(botPane, "botRosterEngineBadge_bot-2") != nullptr
+                    && findVisualItem(botPane, "botRosterEngineBadge_bot-2")->isVisible());
+        saveMultiShot(QStringLiteral("desktop-03-codex-hero-and-roster.png"));
+
+        // 6. botSettingsPopup: switch default Bot from "orbis" -> "claude" via confirmation dialog,
+        // verify botSettingsModelBtn & botModelSelectBtn & thinking chips hide while botEngineBadgeBtn stays visible
+        controller.selectBot(QStringLiteral("default"));
+        QTRY_VERIFY_WITH_TIMEOUT(controller.selectedBotId() == QStringLiteral("default")
+                                 && controller.hostBot().value("botId").toString() == QStringLiteral("default")
+                                 && !controller.activityKinds().contains("botRead"), 10000);
+        QTRY_VERIFY(modelSelectBtn->isVisible() && !engineBadgeBtn->isVisible());
+
+        auto *openSettingsBtn = findVisualItem(botPane, "openBotSettingsBtn");
+        QVERIFY(openSettingsBtn && openSettingsBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(openSettingsBtn, "clicked"));
+        auto *botSettingsPopup = botPane->findChild<QObject *>("botSettingsPopup");
+        QVERIFY(botSettingsPopup);
+        QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
+        auto *settingsPopupContent = botSettingsPopup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsPopupContent);
+
+        auto *settingsEnginePicker = findVisualItem(settingsPopupContent, "botSettingsEnginePicker");
+        auto *settingsModelBtn = findVisualItem(settingsPopupContent, "botSettingsModelBtn");
+        auto *settingsOptClaude = findVisualItem(settingsPopupContent, "botSettingsEngineOpt_claude");
+        auto *settingsOptAgy = findVisualItem(settingsPopupContent, "botSettingsEngineOpt_agy");
+        auto *settingsOptPi = findVisualItem(settingsPopupContent, "botSettingsEngineOpt_pi");
+        QVERIFY(settingsEnginePicker && settingsEnginePicker->isVisible());
+        QVERIFY(settingsModelBtn && settingsModelBtn->isVisible());
+        QVERIFY(settingsOptClaude && settingsOptClaude->isEnabled());
+        QVERIFY(settingsOptAgy && !settingsOptAgy->isEnabled());
+        QVERIFY(settingsOptPi && !settingsOptPi->isEnabled());
+        saveMultiShot(QStringLiteral("desktop-04-settings-orbis-engines.png"));
+
+        QVERIFY(QMetaObject::invokeMethod(settingsOptClaude, "clicked"));
+        auto *confirmSwitchDialog = botPane->findChild<QObject *>("confirmEngineSwitchDialog");
+        QVERIFY(confirmSwitchDialog);
+        QTRY_VERIFY(confirmSwitchDialog->property("visible").toBool());
+        saveMultiShot(QStringLiteral("desktop-05-confirm-engine-switch.png"));
+        auto *confirmSwitchBtn = confirmSwitchDialog->findChild<QObject *>("confirmEngineSwitchBtn");
+        QVERIFY(confirmSwitchBtn);
+        QCOMPARE(confirmSwitchBtn->property("text").toString(), QString("确认切换"));
+        QVERIFY(QMetaObject::invokeMethod(confirmSwitchBtn, "clicked"));
+        QTRY_VERIFY(!confirmSwitchDialog->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(controller.hostBot().value("engineKind").toString() == QStringLiteral("claude")
+                                 && !controller.busy(), 10000);
+        {
+            const auto calls = readBotCalls();
+            QVERIFY(!calls.isEmpty());
+            const auto last = calls.last();
+            QCOMPARE(last.value("method").toString(), QString("bot.save"));
+            QCOMPARE(last.value("params").toObject().value("engineKind").toString(), QString("claude"));
+        }
+
+        // On claude engine: model button and thinking chips are hidden; engine picker & header engine pill stay visible
+        QTRY_VERIFY(!settingsModelBtn->isVisible());
+        QVERIFY(settingsEnginePicker->isVisible());
+        saveMultiShot(QStringLiteral("desktop-06-settings-claude-no-orbis-model.png"));
+        {
+            QJsonObject claudeWithThinking = QJsonObject::fromVariantMap(controller.hostBot());
+            claudeWithThinking.insert("revision", claudeWithThinking.value("revision").toInt() + 1);
+            claudeWithThinking.insert("modelReady", true);
+            claudeWithThinking.insert("supportedThinkingLevels", QJsonArray{"low", "medium", "high"});
+            claudeWithThinking.insert("thinkingLevel", "high");
+            controller.applyHostBot(claudeWithThinking);
+            QTRY_VERIFY(!settingsModelBtn->isVisible());
+            auto *thinkHighBtn = findVisualItem(settingsPopupContent, "botThinkingBtn_high");
+            QVERIFY(!thinkHighBtn || !thinkHighBtn->isVisible());
+        }
+
+        auto *closeBotSettingsBtn = findVisualItem(settingsPopupContent, "closeBotSettingsBtn");
+        QVERIFY(closeBotSettingsBtn);
+        QVERIFY(QMetaObject::invokeMethod(closeBotSettingsBtn, "clicked"));
+        QTRY_VERIFY(!botSettingsPopup->property("visible").toBool());
+
+        QTRY_VERIFY(!modelSelectBtn->isVisible());
+        QVERIFY(engineBadgeBtn->isVisible());
+        QCOMPARE(statusLabel->property("text").toString(), QString("空闲"));
+
+        // Clicking header engine badge opens botSettingsPopup
+        QVERIFY(QMetaObject::invokeMethod(engineBadgeBtn, "clicked"));
+        QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(closeBotSettingsBtn, "clicked"));
+        QTRY_VERIFY(!botSettingsPopup->property("visible").toBool());
+
+        // Switching to an unready external engine ("pi" with ready: false, reason: "未安装 CLI")
+        // shows the unavailability reason on botStatusLabel instead of falsely showing "空闲",
+        // and QML memoryTopics handles QVariantList without Array.isArray rejecting it.
+        {
+            QJsonObject unreadyPi = QJsonObject::fromVariantMap(controller.hostBot());
+            unreadyPi.insert("revision", unreadyPi.value("revision").toInt() + 1);
+            unreadyPi.insert("engineKind", QStringLiteral("pi"));
+            unreadyPi.insert("memoryTopics", QJsonArray{
+                QJsonObject{{"topic", "ops"}, {"content", "- keep worktree\n"}}
+            });
+            controller.applyHostBot(unreadyPi);
+            QTRY_VERIFY(!modelSelectBtn->isVisible() && engineBadgeBtn->isVisible());
+            QTRY_COMPARE(statusLabel->property("text").toString(), QString("未安装 CLI"));
+            QCOMPARE(engineBadgeBtn->property("engineUnavailable").toBool(), true);
+            saveMultiShot(QStringLiteral("desktop-07-unready-pi-warning.png"));
+
+            auto *docsPopup = botPane->findChild<QObject *>("botDocsPopup");
+            QVERIFY(docsPopup);
+            QVERIFY(QMetaObject::invokeMethod(docsPopup, "syncFromSnapshot", Q_ARG(QVariant, true)));
+            docsPopup->setProperty("activeDocKey", QStringLiteral("topic:ops"));
+            QCOMPARE(docsPopup->property("activeTopicDraft").toString(), QStringLiteral("- keep worktree\n"));
+            docsPopup->setProperty("activeDocKey", QStringLiteral("soul"));
+        }
+
+        QVERIFY2(!controller.hostBot().contains("spawnMode") && !controller.hostBot().contains("agentKind"),
+                 "v1 spawnMode and agentKind must remain absent after engine switching");
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
 };
 
 QTEST_MAIN(OrbisBotDesktopTest)

@@ -21,6 +21,10 @@ Item {
         expandedGroupIds = []
         expandedSettlementIds = []
         activeCollabGroupId = ""
+        if (confirmEngineSwitchDialog && confirmEngineSwitchDialog.visible) confirmEngineSwitchDialog.close()
+    }
+    onIsOrbisEngineChanged: {
+        if (!isOrbisEngine && modelPickerPopup && modelPickerPopup.visible) modelPickerPopup.close()
     }
     readonly property var activeCollabCard: {
         for (const card of workbench.groups) {
@@ -66,6 +70,17 @@ Item {
     readonly property string liveModelId: snapshot.modelId ? String(snapshot.modelId) : ""
     readonly property string liveModelLabel: snapshot.modelLabel ? String(snapshot.modelLabel) : ""
     readonly property bool liveModelReady: snapshot.modelReady !== false
+    readonly property string liveEngineKind: snapshot.engineKind ? String(snapshot.engineKind) : "orbis"
+    readonly property bool isOrbisEngine: liveEngineKind === "orbis"
+    readonly property var availableEngines: snapshot.availableEngines && snapshot.availableEngines.length > 0
+        ? snapshot.availableEngines
+        : [{ kind: "orbis", label: "Orbis Bot", ready: true }]
+    readonly property string externalEngineUnavailableReason: {
+        if (root.isOrbisEngine) return ""
+        const opt = root.activeEngineOption()
+        if (opt && opt.ready === false) return opt.reason ? String(opt.reason) : "未就绪"
+        return ""
+    }
     readonly property string liveThinkingLevel: snapshot.thinkingLevel || ""
     readonly property var supportedThinkingLevels: liveModelReady ? (snapshot.supportedThinkingLevels || []) : []
     readonly property var availableModels: snapshot.availableModels || []
@@ -107,6 +122,40 @@ Item {
 
     function agentDisplayName(kind) {
         return AgentCatalog.botDisplayName(kind)
+    }
+
+    function engineDisplayLabel(kind) {
+        switch (String(kind || "orbis")) {
+        case "claude": return "Claude Code"
+        case "codex": return "Codex"
+        case "agy": return "Antigravity"
+        case "pi": return "Pi"
+        default: return "Orbis Bot"
+        }
+    }
+
+    function engineShortLabel(kind) {
+        switch (String(kind || "orbis")) {
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "agy": return "AGY"
+        case "pi": return "Pi"
+        default: return "Orbis"
+        }
+    }
+
+    function engineMarkKind(kind) {
+        const normalized = String(kind || "orbis")
+        return normalized === "orbis" ? "orbisBot" : normalized
+    }
+
+    function activeEngineOption() {
+        const list = root.availableEngines || []
+        for (let i = 0; i < list.length; i += 1) {
+            const item = list[i]
+            if (item && String(item.kind || "") === root.liveEngineKind) return item
+        }
+        return null
     }
 
     function shortPath(path) {
@@ -197,7 +246,8 @@ Item {
         if (needsYouCount > 0) return needsYouCount + (localClaudeWait || deliveryPending ? " 个等待处理" : " 个等待审批")
         if (runningCount > 0) return runningCount + " 项进行中"
         if (snapshot.status === "running") return "思考中"
-        if (!liveModelReady) return "等待配置模型"
+        if (isOrbisEngine && !liveModelReady) return "等待配置模型"
+        if (!isOrbisEngine && externalEngineUnavailableReason.length > 0) return externalEngineUnavailableReason
         return "空闲"
     }
 
@@ -205,13 +255,14 @@ Item {
         if (!liveEnabled) return Theme.inkFaint
         if (needsYouCount > 0) return Theme.warning
         if (runningCount > 0 || snapshot.status === "running") return Theme.success
-        if (!liveModelReady) return Theme.warning
+        if (isOrbisEngine && !liveModelReady) return Theme.warning
+        if (!isOrbisEngine && externalEngineUnavailableReason.length > 0) return Theme.warning
         return Theme.inkMuted
     }
 
     function headerScopeCaption() {
         if (!liveEnabled) return "已暂停，不再接管新任务"
-        if (!liveModelReady) return "未配置模型，工作台与审批仍可正常使用"
+        if (isOrbisEngine && !liveModelReady) return "未配置模型，工作台与审批仍可正常使用"
         if (liveProjectDirs.length > 0) return "负责 " + liveProjectDirs.length + " 个项目目录"
         return "全部工作区"
     }
@@ -267,6 +318,7 @@ Item {
         newBotNameField.text = ""
         createBotPopup.selectedDirs = []
         createBotPopup.selectedAvatarId = "rocket"
+        createBotPopup.selectedEngineKind = "orbis"
         createBotPopup.open()
     }
 
@@ -380,6 +432,7 @@ Item {
                             required property var modelData
                             readonly property string itemBotId: modelData.id || "default"
                             readonly property bool selected: itemBotId === root.liveBotId
+                            readonly property string itemEngineKind: itemBotId === root.liveBotId ? root.liveEngineKind : (modelData.engineKind ? String(modelData.engineKind) : "orbis")
                             readonly property int pendingCount: itemBotId === root.liveBotId ? root.needsYouCount : Number(modelData.needsYouCount || 0)
                             readonly property int activeCount: itemBotId === root.liveBotId ? root.runningCount : Number(modelData.runningCount || 0)
                             readonly property string itemStatus: root.effectiveBotStatus(modelData.enabled, modelData.status, activeCount, pendingCount)
@@ -392,7 +445,7 @@ Item {
                             bottomPadding: 0
                             hoverEnabled: true
                             Accessible.role: Accessible.Button
-                            Accessible.name: (modelData.name || itemBotId) + " " + root.rosterSubtitle(modelData)
+                            Accessible.name: (modelData.name || itemBotId) + (itemEngineKind !== "orbis" ? (" " + root.engineDisplayLabel(itemEngineKind)) : "") + " " + root.rosterSubtitle(modelData)
                             Accessible.selected: selected
                             HoverHandler { cursorShape: Qt.PointingHandCursor }
                             onClicked: if (root.controller) root.controller.selectBot(itemBotId)
@@ -438,17 +491,42 @@ Item {
                                         Layout.minimumWidth: 0
                                         spacing: 2
 
-                                        Label {
+                                        RowLayout {
                                             Layout.fillWidth: true
-                                            text: modelData.name || rosterItem.itemBotId
-                                            color: rosterItem.selected ? Theme.accent : Theme.ink
-                                            font.pixelSize: Theme.label
-                                            font.weight: Font.DemiBold
-                                            elide: Text.ElideRight
+                                            Layout.minimumWidth: 0
+                                            spacing: 6
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                Layout.minimumWidth: 0
+                                                text: modelData.name || rosterItem.itemBotId
+                                                color: rosterItem.selected ? Theme.accent : Theme.ink
+                                                font.pixelSize: Theme.label
+                                                font.weight: Font.DemiBold
+                                                elide: Text.ElideRight
+                                            }
+
+                                            Rectangle {
+                                                objectName: "botRosterEngineBadge_" + rosterItem.itemBotId
+                                                visible: rosterItem.itemEngineKind !== "orbis"
+                                                Layout.preferredWidth: 18
+                                                Layout.preferredHeight: 18
+                                                Layout.alignment: Qt.AlignVCenter
+                                                radius: 6
+                                                color: Qt.alpha(Theme.agent(root.engineMarkKind(rosterItem.itemEngineKind)), Theme.dark ? 0.18 : 0.11)
+
+                                                AgentMark {
+                                                    anchors.centerIn: parent
+                                                    width: 12
+                                                    height: 12
+                                                    kind: root.engineMarkKind(rosterItem.itemEngineKind)
+                                                }
+                                            }
                                         }
 
                                         Label {
                                             Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
                                             text: root.rosterSubtitle(modelData)
                                             color: rosterItem.pendingCount > 0 ? Theme.warning
                                                 : (rosterItem.activeCount > 0 ? Theme.success : Theme.inkMuted)
@@ -563,7 +641,8 @@ Item {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
                                 text: root.headerScopeCaption()
-                                color: !root.liveModelReady ? Theme.warning : Theme.inkMuted
+                                color: root.liveEnabled && root.isOrbisEngine && !root.liveModelReady
+                                    ? Theme.warning : Theme.inkMuted
                                 font.pixelSize: Theme.caption
                                 elide: Text.ElideRight
                                 maximumLineCount: 1
@@ -683,6 +762,7 @@ Item {
                         AbstractButton {
                             id: botModelSelectBtn
                             objectName: "botModelSelectBtn"
+                            visible: root.isOrbisEngine
                             implicitHeight: 30
                             width: Math.min(implicitWidth, Math.max(140, heroMetaFlow.width))
                             leftPadding: Theme.capsuleIconPadding(30, 14)
@@ -720,6 +800,58 @@ Item {
                                     Layout.preferredHeight: 14
                                     name: "keyboard_arrow_down"
                                     color: !root.liveModelReady ? Theme.warning : Theme.inkMuted
+                                }
+                            }
+                        }
+
+                        AbstractButton {
+                            id: botEngineBadgeBtn
+                            objectName: "botEngineBadgeBtn"
+                            readonly property bool engineUnavailable: !root.isOrbisEngine && root.externalEngineUnavailableReason.length > 0
+                            visible: !root.isOrbisEngine
+                            implicitHeight: 30
+                            implicitWidth: engineUnavailable ? (botEngineBadgeRow.implicitWidth + 20) : 30
+                            leftPadding: engineUnavailable ? 10 : 0
+                            rightPadding: engineUnavailable ? 10 : 0
+                            hoverEnabled: true
+                            enabled: root.loadedRevision >= 0
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "驱动底座 " + root.engineDisplayLabel(root.liveEngineKind)
+                                + (engineUnavailable ? (" " + root.externalEngineUnavailableReason) : "")
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 300
+                            ToolTip.text: engineUnavailable
+                                ? (root.engineDisplayLabel(root.liveEngineKind) + " · " + root.externalEngineUnavailableReason)
+                                : ("驱动底座：" + root.engineDisplayLabel(root.liveEngineKind))
+                            HoverHandler { cursorShape: botEngineBadgeBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            onClicked: botSettingsPopup.open()
+                            background: Rectangle {
+                                radius: 15
+                                color: botEngineBadgeBtn.engineUnavailable
+                                    ? Qt.alpha(Theme.warning, Theme.dark ? 0.18 : 0.11)
+                                    : (botEngineBadgeBtn.down ? Theme.surfaceBase : (botEngineBadgeBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift))
+                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                            }
+                            contentItem: Item {
+                                Row {
+                                    id: botEngineBadgeRow
+                                    anchors.centerIn: parent
+                                    spacing: 5
+                                    AgentMark {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        kind: root.engineMarkKind(root.liveEngineKind)
+                                        width: 15
+                                        height: 15
+                                        opacity: botEngineBadgeBtn.engineUnavailable ? 0.65 : 1.0
+                                    }
+                                    Label {
+                                        visible: botEngineBadgeBtn.engineUnavailable
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: root.externalEngineUnavailableReason
+                                        color: Theme.warning
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.Medium
+                                    }
                                 }
                             }
                         }
@@ -3078,12 +3210,154 @@ Item {
         }
     }
 
+    // ─── Multi-Engine Selector (Create & Per-Bot Settings, aligned with SessionDraft icon row) ───
+    component BotEnginePicker: ColumnLayout {
+        id: enginePicker
+        property string idPrefix: "createBot"
+        property string selectedEngineKind: "orbis"
+        property bool controlsEnabled: true
+        property color titleColor: Theme.inkMuted
+        property int titleWeight: Font.DemiBold
+        signal engineSelected(string kind)
+
+        readonly property var selectedOption: {
+            const list = root.availableEngines || []
+            for (let i = 0; i < list.length; i++) {
+                if (list[i] && String(list[i].kind || "") === enginePicker.selectedEngineKind) return list[i]
+            }
+            return null
+        }
+        readonly property bool selectedUnavailable: !!selectedOption && selectedOption.ready === false
+        readonly property string selectedLabel: selectedOption && selectedOption.label
+            ? String(selectedOption.label)
+            : root.engineDisplayLabel(enginePicker.selectedEngineKind)
+        readonly property string selectedReason: selectedOption && selectedOption.reason
+            ? String(selectedOption.reason)
+            : ""
+        readonly property color selectedTint: selectedUnavailable
+            ? Theme.inkMuted
+            : (enginePicker.selectedEngineKind === "orbis"
+                ? Theme.accent
+                : Theme.agent(root.engineMarkKind(enginePicker.selectedEngineKind)))
+
+        objectName: enginePicker.idPrefix + "EnginePicker"
+        Layout.fillWidth: true
+        spacing: 6
+
+        Label {
+            text: "驱动底座"
+            color: enginePicker.titleColor
+            font.pixelSize: Theme.label
+            font.weight: enginePicker.titleWeight
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 8
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 4
+
+                Repeater {
+                    model: root.availableEngines
+                    delegate: AbstractButton {
+                        id: engineOptBtn
+                        required property var modelData
+                        readonly property string optKind: modelData && modelData.kind ? String(modelData.kind) : "orbis"
+                        readonly property bool optReady: !modelData || modelData.ready !== false
+                        readonly property string optLabel: modelData && modelData.label ? String(modelData.label) : root.engineDisplayLabel(optKind)
+                        readonly property string optReason: modelData && modelData.reason ? String(modelData.reason) : ""
+                        readonly property bool chosen: enginePicker.selectedEngineKind === optKind
+                        objectName: enginePicker.idPrefix + "EngineOpt_" + optKind
+                        width: 44
+                        height: 44
+                        implicitWidth: 44
+                        implicitHeight: 44
+                        padding: 0
+                        hoverEnabled: true
+                        enabled: enginePicker.controlsEnabled && optReady
+                        Accessible.role: Accessible.Button
+                        Accessible.name: optLabel + (!optReady && optReason.length > 0 ? (" " + optReason) : "")
+                        Accessible.checked: chosen
+                        ToolTip.visible: hovered
+                        ToolTip.delay: 250
+                        ToolTip.text: !optReady && optReason.length > 0 ? (optLabel + " · " + optReason) : optLabel
+                        HoverHandler { cursorShape: engineOptBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                        onClicked: {
+                            if (engineOptBtn.enabled && engineOptBtn.optReady && !engineOptBtn.chosen) {
+                                enginePicker.engineSelected(engineOptBtn.optKind)
+                            }
+                        }
+
+                        background: Item {
+                            Surface {
+                                visible: engineOptBtn.chosen || engineOptBtn.down
+                                anchors.centerIn: parent
+                                width: 36 + 12
+                                height: 36 + 12
+                                margin: 6
+                                cornerRadius: 18
+                                inset: true
+                                focused: engineOptBtn.activeFocus
+                                shadowScale: 0.4
+                            }
+                            Rectangle {
+                                visible: !engineOptBtn.chosen && engineOptBtn.hovered && engineOptBtn.enabled
+                                anchors.centerIn: parent
+                                width: 36
+                                height: 36
+                                radius: 18
+                                color: Qt.alpha(Theme.ink, Theme.dark ? 0.08 : 0.05)
+                            }
+                        }
+
+                        contentItem: Item {
+                            AgentMark {
+                                anchors.centerIn: parent
+                                kind: root.engineMarkKind(engineOptBtn.optKind)
+                                tint: engineOptBtn.chosen && engineOptBtn.optReady
+                                    ? (engineOptBtn.optKind === "orbis" ? Theme.accent : Theme.agent(root.engineMarkKind(engineOptBtn.optKind)))
+                                    : Theme.inkFaint
+                                width: 20
+                                height: 20
+                                opacity: engineOptBtn.chosen
+                                    ? (engineOptBtn.optReady ? 1.0 : 0.6)
+                                    : (engineOptBtn.optReady ? (engineOptBtn.hovered ? 0.72 : 0.42) : 0.25)
+                            }
+                        }
+                    }
+                }
+            }
+
+            Label {
+                text: enginePicker.selectedLabel
+                color: enginePicker.selectedTint
+                font.pixelSize: Theme.label
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+                horizontalAlignment: Text.AlignRight
+                Layout.alignment: Qt.AlignVCenter
+            }
+        }
+
+        Label {
+            visible: enginePicker.selectedUnavailable && enginePicker.selectedReason.length > 0
+            Layout.fillWidth: true
+            text: enginePicker.selectedReason
+            color: Theme.inkMuted
+            font.pixelSize: Theme.caption
+            wrapMode: Text.WordWrap
+        }
+    }
+
     // ─── Studio Create Project Bot Popup ─────────────────────────────────────
     Popup {
         id: createBotPopup
         objectName: "createBotPopup"
         property var selectedDirs: []
         property string selectedAvatarId: "rocket"
+        property string selectedEngineKind: "orbis"
         parent: Overlay.overlay
         x: parent ? Math.round((parent.width - width) / 2) : 0
         y: parent ? Math.round((parent.height - height) / 2) : 0
@@ -3136,86 +3410,118 @@ Item {
                 }
             }
 
-            BotProjectDirsEditor {
-                id: createDirsEditor
-                idPrefix: "create"
-                selectedDirs: createBotPopup.selectedDirs
-                allowUnrestricted: false
-                showSuggestions: true
-                controlsEnabled: !root.busyWrite
-                onDirsEdited: function(nextDirs) { createBotPopup.selectedDirs = nextDirs }
-                onFirstDirPicked: function(folderName) {
-                    if (!newBotNameField.text.trim()) {
-                        newBotNameField.text = folderName
-                    }
-                }
-            }
-
-            ColumnLayout {
+            Flickable {
+                id: createScrollFlick
                 Layout.fillWidth: true
-                spacing: 6
-                Label {
-                    text: "项目名称"
-                    font.pixelSize: Theme.label
-                    font.weight: Font.DemiBold
-                    color: Theme.inkMuted
-                }
-                TextField {
-                    id: newBotNameField
-                    objectName: "newBotNameField"
-                    Layout.fillWidth: true
-                    implicitHeight: 46
-                    placeholderText: "留空则按首个负责目录自动命名"
-                    color: Theme.ink
-                    placeholderTextColor: Theme.inkMuted
-                    font.pixelSize: Theme.body
-                    leftPadding: 14
-                    rightPadding: 14
-                    background: Surface {
-                        anchors.fill: parent; anchors.margins: -6; margin: 6
-                        cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4
-                        focused: newBotNameField.activeFocus
-                    }
-                }
-            }
+                Layout.preferredHeight: Math.min(
+                    createScrollCol.implicitHeight + 12,
+                    createBotPopup.parent ? Math.max(280, createBotPopup.parent.height - 220) : 540
+                )
+                contentWidth: width
+                contentHeight: createScrollCol.implicitHeight + 12
+                clip: true
+                boundsBehavior: Flickable.StopAtBounds
+                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
 
-            ColumnLayout {
-                Layout.fillWidth: true
-                spacing: 8
-                Label {
-                    text: "头像"
-                    font.pixelSize: Theme.label
-                    font.weight: Font.DemiBold
-                    color: Theme.inkMuted
-                }
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 8
-                    Repeater {
-                        model: root.avatarCatalog
-                        delegate: AbstractButton {
-                            id: createAvBtn
-                            required property var modelData
-                            readonly property bool chosen: createBotPopup.selectedAvatarId === modelData.id
+                ColumnLayout {
+                    id: createScrollCol
+                    readonly property int orbisSurfaceLevel: 0
+                    x: 6
+                    y: 6
+                    width: Math.max(0, createScrollFlick.width - 12)
+                    spacing: 16
+
+                    BotProjectDirsEditor {
+                        id: createDirsEditor
+                        idPrefix: "create"
+                        selectedDirs: createBotPopup.selectedDirs
+                        allowUnrestricted: false
+                        showSuggestions: true
+                        controlsEnabled: !root.busyWrite
+                        onDirsEdited: function(nextDirs) { createBotPopup.selectedDirs = nextDirs }
+                        onFirstDirPicked: function(folderName) {
+                            if (!newBotNameField.text.trim()) {
+                                newBotNameField.text = folderName
+                            }
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        Label {
+                            text: "项目名称"
+                            font.pixelSize: Theme.label
+                            font.weight: Font.DemiBold
+                            color: Theme.inkMuted
+                        }
+                        TextField {
+                            id: newBotNameField
+                            objectName: "newBotNameField"
                             Layout.fillWidth: true
-                            implicitHeight: 54
-                            padding: 0
-                            hoverEnabled: true
-                            HoverHandler { cursorShape: Qt.PointingHandCursor }
-                            onClicked: createBotPopup.selectedAvatarId = modelData.id
+                            implicitHeight: 46
+                            placeholderText: "留空则按首个负责目录自动命名"
+                            color: Theme.ink
+                            placeholderTextColor: Theme.inkMuted
+                            font.pixelSize: Theme.body
+                            leftPadding: 14
+                            rightPadding: 14
                             background: Surface {
                                 anchors.fill: parent; anchors.margins: -6; margin: 6
-                                cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.4
-                                opacity: createAvBtn.chosen ? 1 : 0
-                                focused: createAvBtn.activeFocus
+                                cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.4
+                                focused: newBotNameField.activeFocus
                             }
-                            contentItem: OrbisBotAvatar {
-                                anchors.centerIn: parent
-                                width: 42
-                                height: 42
-                                avatarId: modelData.id
-                                animated: createAvBtn.chosen || createAvBtn.hovered
-                                interactive: false
+                        }
+                    }
+
+                    BotEnginePicker {
+                        idPrefix: "createBot"
+                        selectedEngineKind: createBotPopup.selectedEngineKind
+                        controlsEnabled: !root.busyWrite
+                        onEngineSelected: function(kind) {
+                            if (kind) createBotPopup.selectedEngineKind = kind
+                        }
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Label {
+                            text: "头像"
+                            font.pixelSize: Theme.label
+                            font.weight: Font.DemiBold
+                            color: Theme.inkMuted
+                        }
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+                            Repeater {
+                                model: root.avatarCatalog
+                                delegate: AbstractButton {
+                                    id: createAvBtn
+                                    required property var modelData
+                                    readonly property bool chosen: createBotPopup.selectedAvatarId === modelData.id
+                                    Layout.fillWidth: true
+                                    implicitHeight: 54
+                                    padding: 0
+                                    hoverEnabled: true
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    onClicked: createBotPopup.selectedAvatarId = modelData.id
+                                    background: Surface {
+                                        anchors.fill: parent; anchors.margins: -6; margin: 6
+                                        cornerRadius: Theme.radiusSm; inset: true; shadowScale: 0.4
+                                        opacity: createAvBtn.chosen ? 1 : 0
+                                        focused: createAvBtn.activeFocus
+                                    }
+                                    contentItem: OrbisBotAvatar {
+                                        anchors.centerIn: parent
+                                        width: 42
+                                        height: 42
+                                        avatarId: modelData.id
+                                        animated: createAvBtn.chosen || createAvBtn.hovered
+                                        interactive: false
+                                    }
+                                }
                             }
                         }
                     }
@@ -3239,7 +3545,7 @@ Item {
                     implicitHeight: 40
                     onClicked: {
                         if (root.controller) {
-                            root.controller.createBot(newBotNameField.text, "", "", "", createBotPopup.selectedAvatarId, createBotPopup.selectedDirs)
+                            root.controller.createBot(newBotNameField.text, "", "", "", createBotPopup.selectedAvatarId, createBotPopup.selectedDirs, createBotPopup.selectedEngineKind)
                         }
                         createBotPopup.close()
                     }
@@ -3389,7 +3695,7 @@ Item {
             const botSwitched = loadedBotId.length > 0 && loadedBotId !== bid
             const nextSoul = root.snapshot.soul || ""
             const nextMemory = root.snapshot.memory || ""
-            const rawTopics = Array.isArray(root.snapshot.memoryTopics) ? root.snapshot.memoryTopics : []
+            const rawTopics = root.snapshot.memoryTopics || []
             const nextTopicNames = []
             const nextSavedTopics = {}
             for (let i = 0; i < rawTopics.length; i++) {
@@ -3820,6 +4126,8 @@ Item {
 
         property bool showCodexPermissionInfo: false
 
+        onClosed: if (confirmEngineSwitchDialog.visible) confirmEngineSwitchDialog.close()
+
         function addDirs(list) {
             settingsDirsEditor.addDirs(list)
         }
@@ -3951,7 +4259,21 @@ Item {
                                 font.weight: Font.DemiBold
                             }
 
+                            BotEnginePicker {
+                                idPrefix: "botSettings"
+                                selectedEngineKind: root.liveEngineKind
+                                controlsEnabled: !root.busyWrite && root.loadedRevision >= 0
+                                titleColor: Theme.ink
+                                titleWeight: Font.Medium
+                                onEngineSelected: function(kind) {
+                                    if (!kind || kind === root.liveEngineKind) return
+                                    confirmEngineSwitchDialog.pendingEngineKind = kind
+                                    confirmEngineSwitchDialog.open()
+                                }
+                            }
+
                             RowLayout {
+                                visible: root.isOrbisEngine
                                 Layout.fillWidth: true
                                 spacing: 12
 
@@ -4004,7 +4326,7 @@ Item {
 
                             ColumnLayout {
                                 Layout.fillWidth: true
-                                visible: root.supportedThinkingLevels.length > 0
+                                visible: root.isOrbisEngine && root.supportedThinkingLevels.length > 0
                                 spacing: 8
 
                                 Label {
@@ -4366,6 +4688,69 @@ Item {
                     implicitHeight: 38
                     font.pixelSize: Theme.label
                     onClicked: botSettingsPopup.close()
+                }
+            }
+        }
+    }
+
+    // ─── Confirmation Popup for Switching Bot Engine ─────────────────────────
+    Popup {
+        id: confirmEngineSwitchDialog
+        objectName: "confirmEngineSwitchDialog"
+        property string pendingEngineKind: ""
+        parent: Overlay.overlay
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+        width: 400
+        padding: 24
+        modal: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
+        onClosed: pendingEngineKind = ""
+        background: Surface {
+            anchors.fill: parent; anchors.margins: -16; margin: 16
+            cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
+        }
+        contentItem: ColumnLayout {
+            readonly property int orbisSurfaceLevel: 0
+            spacing: 16
+            Label {
+                text: "切换底座"
+                font.pixelSize: Theme.title
+                font.weight: Font.DemiBold
+                color: Theme.ink
+                Layout.fillWidth: true
+            }
+            Label {
+                text: "切换底座将开启新对话，记忆与工作台任务会保留。"
+                font.pixelSize: Theme.body
+                color: Theme.inkMuted
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 10
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "cancelEngineSwitchBtn"
+                    text: "取消"
+                    implicitHeight: 40
+                    onClicked: confirmEngineSwitchDialog.close()
+                }
+                ActionButton {
+                    objectName: "confirmEngineSwitchBtn"
+                    text: "确认切换"
+                    primary: true
+                    implicitHeight: 40
+                    enabled: !root.busyWrite && root.loadedRevision >= 0 && confirmEngineSwitchDialog.pendingEngineKind.length > 0
+                    onClicked: {
+                        const nextKind = confirmEngineSwitchDialog.pendingEngineKind
+                        confirmEngineSwitchDialog.close()
+                        if (nextKind.length > 0 && nextKind !== root.liveEngineKind) {
+                            root.savePatch({ engineKind: nextKind })
+                        }
+                    }
                 }
             }
         }

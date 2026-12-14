@@ -496,7 +496,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       "将 MEMORY.md 中的过细项目条目原词下沉到 memory/<topic>.md。优先传 refs 或 range。",
       Type.Object({
         refs: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
-        range: Type.Optional(Type.Tuple([Type.String({ minLength: 1 }), Type.String({ minLength: 1 })])),
+        range: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 2, maxItems: 2 })),
         entry: Type.Optional(Type.String({ minLength: 1 })),
         topic: Type.String({ minLength: 1 }),
       }),

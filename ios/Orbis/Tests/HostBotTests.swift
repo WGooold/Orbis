@@ -1675,3 +1675,329 @@ extension HostBotTests {
         #expect(transfers.stagedAttachment(id, runtimeId: "orbis-bot:dev", sessionId: "s") == nil)
     }
 }
+
+extension HostBotTests {
+    @Test("Parses bot engineKind & availableEngines with safe orbis defaults and display names")
+    func botEngineParsingAndDefaults() throws {
+        #expect(orbisBotEngineDisplayName("orbis") == "Orbis Bot")
+        #expect(orbisBotEngineDisplayName("claude") == "Claude Code")
+        #expect(orbisBotEngineDisplayName("codex") == "Codex")
+        #expect(orbisBotEngineDisplayName("agy") == "Antigravity")
+        #expect(orbisBotEngineDisplayName("pi") == "Pi")
+
+        let legacySnap = try #require(parseHostBotSnapshot([
+            "revision": 1,
+            "enabled": true,
+            "name": "Legacy Bot",
+            "homeDir": "/tmp/bot",
+            "status": "idle",
+            "items": [],
+        ]))
+        #expect(legacySnap.engineKind == "orbis")
+        #expect(legacySnap.availableEngines == [
+            BotEngineOptionUi(kind: "orbis", label: "Orbis Bot", ready: true, reason: nil),
+        ])
+        #expect(orbisBotEngineUnavailableReason(legacySnap) == nil)
+
+        let multiSnap = try #require(parseHostBotSnapshot([
+            "revision": 2,
+            "enabled": true,
+            "botId": "coder",
+            "name": "Coder Bot",
+            "homeDir": "/tmp/bots/coder",
+            "status": "idle",
+            "items": [],
+            "engineKind": "claude",
+            "availableEngines": [
+                ["kind": "orbis", "label": "Orbis Bot", "ready": true],
+                ["kind": "claude", "label": "Claude Code", "ready": true],
+                ["kind": "codex", "label": "Codex", "ready": false, "reason": "未安装"],
+                ["kind": "agy", "label": "Antigravity", "ready": false, "reason": "待登录"],
+                ["kind": "pi", "label": "Pi", "ready": false, "reason": "未启用"],
+            ],
+        ]))
+        #expect(multiSnap.engineKind == "claude")
+        #expect(multiSnap.availableEngines.count == 5)
+        #expect(multiSnap.availableEngines[0] == BotEngineOptionUi(kind: "orbis", label: "Orbis Bot", ready: true, reason: nil))
+        #expect(multiSnap.availableEngines[2] == BotEngineOptionUi(kind: "codex", label: "Codex", ready: false, reason: "未安装"))
+        #expect(multiSnap.availableEngines[3].reason == "待登录")
+        #expect(orbisBotEngineUnavailableReason(multiSnap) == nil)
+
+        var unreadyCodex = multiSnap
+        unreadyCodex.engineKind = "codex"
+        #expect(orbisBotEngineUnavailableReason(unreadyCodex) == L10n.tr("未安装"))
+
+        let summaries = parseBotSummaries([
+            ["id": "default", "name": "Main", "enabled": true, "status": "idle", "runtimeId": "orbis-bot"],
+            ["id": "coder", "name": "Coder", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:coder", "engineKind": "codex"],
+        ])
+        #expect(summaries.count == 2)
+        #expect(summaries[0].engineKind == "orbis")
+        #expect(summaries[1].engineKind == "codex")
+    }
+
+    @Test("projectOptimisticBotSnapshot carries engineKind from cached ?? summary and preserves availableEngines from current")
+    func optimisticBotSwitchPreservesEngineKindAndAvailableEngines() throws {
+        let engines: [[String: Any]] = [
+            ["kind": "orbis", "label": "Orbis Bot", "ready": true],
+            ["kind": "claude", "label": "Claude Code", "ready": true],
+            ["kind": "codex", "label": "Codex", "ready": true],
+        ]
+        let current = try #require(parseHostBotSnapshot([
+            "revision": 4,
+            "enabled": true,
+            "botId": "default",
+            "name": "Main",
+            "homeDir": "/tmp/bot",
+            "status": "idle",
+            "items": [],
+            "engineKind": "orbis",
+            "availableEngines": engines,
+            "bots": [
+                ["id": "default", "name": "Main", "enabled": true, "status": "idle", "runtimeId": "orbis-bot", "engineKind": "orbis"],
+                ["id": "coder", "name": "Coder", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:coder", "engineKind": "claude"],
+            ],
+        ]))
+
+        let fromSummary = try #require(projectOptimisticBotSnapshot(current: current, cachedById: [:], targetBotId: "coder"))
+        #expect(fromSummary.engineKind == "claude")
+        #expect(fromSummary.availableEngines == current.availableEngines)
+
+        let cachedCoder = try #require(parseHostBotSnapshot([
+            "revision": 6,
+            "enabled": true,
+            "botId": "coder",
+            "name": "Coder",
+            "homeDir": "/tmp/bots/coder",
+            "status": "idle",
+            "items": [],
+            "engineKind": "codex",
+        ]))
+        let fromCache = try #require(projectOptimisticBotSnapshot(current: current, cachedById: ["coder": cachedCoder], targetBotId: "coder"))
+        #expect(fromCache.engineKind == "codex")
+        #expect(fromCache.availableEngines == current.availableEngines)
+    }
+
+    @Test("host.bot.create and host.bot.configure serialize engineKind only when provided")
+    func botCreateAndConfigureEngineKindEncoding() {
+        let createDefault = buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: "cr-default", name: "Default")
+        #expect(createDefault["engineKind"] == nil)
+
+        let createBlank = buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: "cr-blank", name: "Blank", engineKind: "  ")
+        #expect(createBlank["engineKind"] == nil)
+
+        let createClaude = buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: "cr-claude", name: "Claude Bot", engineKind: "claude")
+        #expect(createClaude["engineKind"] as? String == "claude")
+
+        let cfgOmitted = buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: "cfg-omit", expectedRevision: 3, soul: "Rule")
+        #expect(cfgOmitted["engineKind"] == nil)
+
+        let cfgBlank = buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: "cfg-blank", expectedRevision: 3, engineKind: "")
+        #expect(cfgBlank["engineKind"] == nil)
+
+        let cfgCodex = buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: "cfg-codex", expectedRevision: 3, engineKind: "codex")
+        #expect(cfgCodex["engineKind"] as? String == "codex")
+    }
+
+    @Test("OrbisStore merges fleet availableEngines from non-selected bot snapshots and forwards engineKind on create/configure")
+    @MainActor
+    func storeMergesAvailableEnginesAndForwardsEngineKind() async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        let botsRaw: [[String: Any]] = [
+            ["id": "dev", "name": "Dev", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:dev", "engineKind": "orbis"],
+            ["id": "other", "name": "Other", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:other", "engineKind": "claude"],
+        ]
+        var active = raw
+        active["revision"] = 4
+        active["bots"] = botsRaw
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": active])
+        #expect(store.botSnapshot?.botId == "dev")
+        #expect(store.botSnapshot?.availableEngines.count == 1)
+
+        let otherSnap: [String: Any] = [
+            "revision": 2,
+            "enabled": true,
+            "botId": "other",
+            "name": "Other",
+            "homeDir": "/tmp/bots/other",
+            "status": "idle",
+            "items": [],
+            "engineKind": "claude",
+            "availableEngines": [
+                ["kind": "orbis", "label": "Orbis Bot", "ready": true],
+                ["kind": "claude", "label": "Claude Code", "ready": true],
+                ["kind": "codex", "label": "Codex", "ready": false, "reason": "未安装"],
+            ],
+            "bots": botsRaw,
+        ]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": otherSnap])
+        #expect(store.botSnapshot?.botId == "dev")
+        #expect(store.botSnapshot?.availableEngines.map(\.kind) == ["orbis", "claude", "codex"])
+
+        let minimalOther: [String: Any] = [
+            "revision": 3,
+            "enabled": true,
+            "botId": "other",
+            "name": "Other",
+            "homeDir": "/tmp/bots/other",
+            "status": "idle",
+            "items": [],
+            "bots": botsRaw,
+        ]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": minimalOther])
+        #expect(store.botSnapshot?.availableEngines.map(\.kind) == ["orbis", "claude", "codex"])
+
+        store.createHostBot(name: "Pi Bot", avatarId: "rocket", projectDirs: ["/repo"], engineKind: "pi")
+        let createSent = try #require(transport.sent.last { $0["type"] as? String == "host.bot.create" })
+        #expect(createSent["engineKind"] as? String == "pi")
+
+        store.configureHostBot(expectedRevision: 4, engineKind: "agy")
+        let cfgSent = try #require(transport.sent.last { $0["type"] as? String == "host.bot.configure" })
+        #expect(cfgSent["engineKind"] as? String == "agy")
+    }
+
+    @Test("host.bot.result preserves availableEngines when omitted, guards stale/error results for other Bots, and maps config protocol.error fallback")
+    @MainActor
+    func botResultPreservesEnginesGuardsStaleAndMapsConfigErrorFallback() async throws {
+        let (store, transport, raw) = await workspaceFixture()
+        let host = store.activeConnection
+        let botsRaw: [[String: Any]] = [
+            ["id": "dev", "name": "Dev", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:dev", "engineKind": "orbis"],
+            ["id": "other", "name": "Other", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:other", "engineKind": "claude"],
+        ]
+        let fullEngines: [[String: Any]] = [
+            ["kind": "orbis", "label": "Orbis Bot", "ready": true],
+            ["kind": "claude", "label": "Claude Code", "ready": true],
+            ["kind": "codex", "label": "Codex", "ready": true],
+            ["kind": "agy", "label": "Antigravity", "ready": false, "reason": "待登录"],
+            ["kind": "pi", "label": "Pi", "ready": false, "reason": "未安装"],
+        ]
+        var active = raw
+        active["revision"] = 4
+        active["bots"] = botsRaw
+        active["availableEngines"] = fullEngines
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": active])
+        #expect(store.botSnapshot?.botId == "dev")
+        #expect(store.botSnapshot?.availableEngines.map(\.kind) == ["orbis", "claude", "codex", "agy", "pi"])
+
+        // (a) host.bot.result omitting availableEngines preserves existing fleet availableEngines
+        var resultWithoutEngines = raw
+        resultWithoutEngines["revision"] = 5
+        resultWithoutEngines["bots"] = botsRaw
+        resultWithoutEngines.removeValue(forKey: "availableEngines")
+        await transport.emit([
+            "type": "host.bot.result",
+            "requestId": "host-bot-cfg:preserve",
+            "status": "applied",
+            "snapshot": resultWithoutEngines,
+        ])
+        #expect(store.botSnapshot?.botId == "dev")
+        #expect(store.botSnapshot?.revision == 5)
+        #expect(store.botSnapshot?.availableEngines.map(\.kind) == ["orbis", "claude", "codex", "agy", "pi"])
+
+        // (b1) Stale non-pending host.bot.result for another Bot caches & merges fleet fields without overwriting selection
+        var updatedEngines = fullEngines
+        updatedEngines[4] = ["kind": "pi", "label": "Pi", "ready": true]
+        let otherResultSnap: [String: Any] = [
+            "revision": 9,
+            "enabled": true,
+            "botId": "other",
+            "name": "Other",
+            "homeDir": "/tmp/bots/other",
+            "status": "idle",
+            "soul": "Other Soul",
+            "items": [],
+            "engineKind": "claude",
+            "knownDirectories": ["/Users/dev/merged-repo"],
+            "availableEngines": updatedEngines,
+            "bots": botsRaw,
+        ]
+        await transport.emit([
+            "type": "host.bot.result",
+            "requestId": "host-bot-cfg:stale-other",
+            "status": "applied",
+            "snapshot": otherResultSnap,
+        ])
+        #expect(host.selectedBotId == "dev")
+        #expect(store.botSnapshot?.botId == "dev")
+        #expect(store.botSnapshot?.knownDirectories == ["/Users/dev/merged-repo"])
+        #expect(store.botSnapshot?.availableEngines.first(where: { $0.kind == "pi" })?.ready == true)
+
+        // (b2) status == "error" for another Bot (even matching a pending request) never clobbers botSnapshot
+        store.deleteHostBot("other")
+        let delReqId = try #require(transport.sent.last { $0["type"] as? String == "host.bot.delete" }?["requestId"] as? String)
+        await transport.emit([
+            "type": "host.bot.result",
+            "requestId": delReqId,
+            "status": "error",
+            "message": "删除失败",
+            "snapshot": otherResultSnap,
+        ])
+        #expect(!store.botBusy)
+        #expect(store.botError == "删除失败")
+        #expect(host.selectedBotId == "dev")
+        #expect(store.botSnapshot?.botId == "dev")
+
+        // (b3) protocol.error without detail on cfg/create/del/rst uses "保存 Bot 设置失败" fallback
+        store.configureHostBot(expectedRevision: 5, engineKind: "claude")
+        let cfgReqId = try #require(transport.sent.last { $0["type"] as? String == "host.bot.configure" }?["requestId"] as? String)
+        await transport.emit(["type": "protocol.error", "requestId": cfgReqId, "code": "bot_operation_failed"])
+        #expect(!store.botBusy)
+        #expect(store.botError == L10n.tr("保存 Bot 设置失败"))
+
+        store.createHostBot(name: "Retry Bot", projectDirs: ["/repo"], engineKind: "claude")
+        let createReqId = try #require(transport.sent.last { $0["type"] as? String == "host.bot.create" }?["requestId"] as? String)
+        await transport.emit(["type": "protocol.error", "requestId": createReqId, "code": "bot_operation_failed"])
+        #expect(store.botError == L10n.tr("保存 Bot 设置失败"))
+
+        store.resetHostBotSession()
+        let rstReqId = try #require(transport.sent.last { $0["type"] as? String == "host.bot.reset" }?["requestId"] as? String)
+        await transport.emit(["type": "protocol.error", "requestId": rstReqId, "code": "bot_operation_failed"])
+        #expect(store.botError == L10n.tr("保存 Bot 设置失败"))
+    }
+
+    @Test("projectOptimisticBotSnapshot resets uncached per-Bot fields instead of leaking previous Bot state")
+    func optimisticBotSwitchResetsUncachedPerBotFields() throws {
+        let current = try #require(parseHostBotSnapshot([
+            "revision": 8,
+            "enabled": true,
+            "botId": "default",
+            "name": "Main",
+            "homeDir": "/tmp/bot",
+            "status": "idle",
+            "soul": "Previous Soul",
+            "memory": "Previous Memory",
+            "memoryTopics": [["topic": "arch", "content": "Previous Topic"]],
+            "modelId": "openai/gpt-5",
+            "modelLabel": "GPT-5",
+            "modelReady": false,
+            "thinkingLevel": "high",
+            "items": [],
+            "engineKind": "orbis",
+            "bots": [
+                ["id": "default", "name": "Main", "enabled": true, "status": "idle", "runtimeId": "orbis-bot", "engineKind": "orbis"],
+                ["id": "coder", "name": "Coder", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:coder", "engineKind": "claude"],
+                ["id": "writer", "name": "Writer", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:writer", "engineKind": "orbis", "modelLabel": "Claude Sonnet"],
+            ],
+        ]))
+
+        let uncachedCoder = try #require(projectOptimisticBotSnapshot(current: current, cachedById: [:], targetBotId: "coder"))
+        #expect(uncachedCoder.soul == "")
+        #expect(uncachedCoder.memory == "")
+        #expect(uncachedCoder.memoryTopics.isEmpty)
+        #expect(uncachedCoder.modelId == nil)
+        #expect(uncachedCoder.modelLabel == nil)
+        #expect(uncachedCoder.modelReady == true)
+        #expect(uncachedCoder.thinkingLevel == "medium")
+        #expect(uncachedCoder.engineKind == "claude")
+
+        let uncachedWriter = try #require(projectOptimisticBotSnapshot(current: current, cachedById: [:], targetBotId: "writer"))
+        #expect(uncachedWriter.soul == "")
+        #expect(uncachedWriter.memory == "")
+        #expect(uncachedWriter.memoryTopics.isEmpty)
+        #expect(uncachedWriter.modelId == nil)
+        #expect(uncachedWriter.modelLabel == "Claude Sonnet")
+        #expect(uncachedWriter.modelReady == true)
+        #expect(uncachedWriter.thinkingLevel == "medium")
+    }
+}

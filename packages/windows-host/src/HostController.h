@@ -373,7 +373,7 @@ public:
     Q_INVOKABLE QString pickSkillDirectory();
     Q_INVOKABLE void loadBot(const QString &botId = {});
     Q_INVOKABLE void selectBot(const QString &botId);
-    Q_INVOKABLE void createBot(const QString &name = {}, const QString &templateId = {}, const QString &soul = {}, const QString &avatarColor = {}, const QString &avatarId = {}, const QVariantList &projectDirs = {});
+    Q_INVOKABLE void createBot(const QString &name = {}, const QString &templateId = {}, const QString &soul = {}, const QString &avatarColor = {}, const QString &avatarId = {}, const QVariantList &projectDirs = {}, const QString &engineKind = {});
     Q_INVOKABLE void deleteBot(const QString &botId);
     Q_INVOKABLE void saveBot(const QVariantMap &draft);
     Q_INVOKABLE void resetBotSession();

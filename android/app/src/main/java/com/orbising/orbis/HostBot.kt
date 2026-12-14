@@ -221,6 +221,29 @@ data class BotTemplateUi(
 private fun decisionModeOf(obj: JsonObject): String? =
     (obj["decisionMode"] as? JsonPrimitive)?.contentOrNull?.takeIf { it in setOf("manual", "smart", "full") }
 
+data class BotEngineOptionUi(
+    val kind: String,
+    val label: String,
+    val ready: Boolean,
+    val reason: String? = null,
+)
+
+internal val DEFAULT_BOT_ENGINE_OPTIONS: List<BotEngineOptionUi> = listOf(
+    BotEngineOptionUi(kind = "orbis", label = "Orbis Bot", ready = true, reason = null),
+)
+
+fun botEngineDisplayName(kind: String): String = when (kind) {
+    "orbis" -> "Orbis Bot"
+    "claude" -> "Claude Code"
+    "codex" -> "Codex"
+    "agy" -> "Antigravity"
+    "pi" -> "Pi"
+    else -> kind.ifBlank { "Orbis Bot" }
+}
+
+private fun normalizeBotEngineKind(raw: String?): String =
+    raw?.trim()?.takeIf { it.isNotEmpty() } ?: "orbis"
+
 data class BotSummaryUi(
     val id: String,
     val name: String,
@@ -237,6 +260,7 @@ data class BotSummaryUi(
     val isDefault: Boolean = false,
     val decisionMode: String? = null,
     val projectDirs: List<String> = emptyList(),
+    val engineKind: String = "orbis",
 )
 
 data class HostBotMemoryTopicUi(
@@ -291,9 +315,24 @@ data class HostBotSnapshotUi(
     val modelId: String? = null,
     val availableModels: List<BotModelOptionUi> = emptyList(),
     val codexWorkerPermissionSettings: List<RuntimePermissionSetting> = emptyList(),
+    val engineKind: String = "orbis",
+    val availableEngines: List<BotEngineOptionUi> = emptyList(),
 ) {
     val codexWorkerPermissions: Map<String, String> get() = codexWorkerPermissionSettings
         .associate { it.id to it.currentValue.orEmpty() }
+}
+
+internal fun HostBotSnapshotUi?.resolvedAvailableEngines(): List<BotEngineOptionUi> =
+    this?.availableEngines?.takeIf { it.isNotEmpty() } ?: DEFAULT_BOT_ENGINE_OPTIONS
+
+internal fun HostBotSnapshotUi.activeEngineOption(): BotEngineOptionUi? =
+    availableEngines.firstOrNull { it.kind == engineKind }
+
+internal fun HostBotSnapshotUi.externalEngineUnavailableReason(): String? {
+    if (engineKind == "orbis") return null
+    val option = activeEngineOption() ?: return null
+    if (option.ready) return null
+    return option.reason?.takeIf(String::isNotBlank)
 }
 
 internal const val BOT_MODEL_AUTO_SENTINEL = "__auto__"
@@ -495,7 +534,28 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         codexWorkerPermissionSettings = (obj["codexWorkerPermissionSettings"] as? JsonArray)?.let {
             runCatching { Json.decodeFromJsonElement<List<RuntimePermissionSetting>>(it) }.getOrNull()
         }.orEmpty(),
+        engineKind = normalizeBotEngineKind((obj["engineKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull),
+        availableEngines = parseBotEngineOptions(obj["availableEngines"] as? JsonArray),
     )
+}
+
+internal fun parseBotEngineOptions(arr: JsonArray?): List<BotEngineOptionUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val kind = (o["kind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val label = (o["label"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: botEngineDisplayName(kind)
+        val ready = (o["ready"] as? JsonPrimitive)?.booleanOrNull ?: false
+        val reason = (o["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        BotEngineOptionUi(
+            kind = kind,
+            label = label,
+            ready = ready,
+            reason = reason,
+        )
+    }
 }
 
 private fun parseBotModelOptions(arr: JsonArray?): List<BotModelOptionUi> {
@@ -534,7 +594,7 @@ private fun parseBotTemplates(arr: JsonArray?): List<BotTemplateUi> {
     }
 }
 
-private fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
+internal fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
     if (arr == null) return emptyList()
     return arr.mapNotNull { el ->
         val o = el as? JsonObject ?: return@mapNotNull null
@@ -556,6 +616,7 @@ private fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
             isDefault = o["isDefault"]?.jsonPrimitive?.booleanOrNull ?: (id == "default"),
             decisionMode = decisionModeOf(o),
             projectDirs = (o["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
+            engineKind = normalizeBotEngineKind((o["engineKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull),
         )
     }
 }
@@ -602,6 +663,8 @@ internal fun resolveEffectiveBotRuntime(
         botRole = "foreman",
         sessionId = resolvedSid,
         agentKind = "pi",
+        steerSupported = true,
+        currentTurnConfigurationSupported = false,
         sessionGraphSync = true,
     )
 }
@@ -752,7 +815,17 @@ internal fun botTabBadgeTone(snap: HostBotSnapshotUi?): String? {
 
 internal fun buildHostBotReadPayload(v: Int, reqId: String = "bot-${UUID.randomUUID()}", botId: String? = null): JsonObject =
     buildJsonObject { put("type", "host.bot.read"); put("protocolVersion", v); put("requestId", reqId); if (!botId.isNullOrBlank()) put("botId", botId) }
-internal fun buildHostBotCreatePayload(v: Int, reqId: String = "bot-create-${UUID.randomUUID()}", name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null): JsonObject =
+internal fun buildHostBotCreatePayload(
+    v: Int,
+    reqId: String = "bot-create-${UUID.randomUUID()}",
+    name: String? = null,
+    templateId: String? = null,
+    soul: String? = null,
+    avatarColor: String? = null,
+    avatarId: String? = null,
+    projectDirs: List<String>? = null,
+    engineKind: String? = null,
+): JsonObject =
     buildJsonObject {
         put("type", "host.bot.create"); put("protocolVersion", v); put("requestId", reqId)
         if (!name.isNullOrBlank()) put("name", name.trim())
@@ -760,6 +833,7 @@ internal fun buildHostBotCreatePayload(v: Int, reqId: String = "bot-create-${UUI
         if (!soul.isNullOrBlank()) put("soul", soul)
         if (!avatarColor.isNullOrBlank()) put("avatarColor", avatarColor.trim())
         if (!avatarId.isNullOrBlank()) put("avatarId", avatarId.trim())
+        if (!engineKind.isNullOrBlank()) put("engineKind", engineKind.trim())
         if (projectDirs != null) {
             val cleaned = projectDirs.map { it.trim() }.filter { it.isNotEmpty() }
             if (cleaned.isNotEmpty()) put("projectDirs", JsonArray(cleaned.map(::JsonPrimitive)))
@@ -779,6 +853,7 @@ internal fun buildHostBotConfigurePayload(
     codexWorkerPermissions: Map<String, String>? = null,
     decisionMode: String? = null,
     memoryTopics: List<HostBotMemoryTopicPatch>? = null,
+    engineKind: String? = null,
 ): JsonObject = buildJsonObject {
     if (!botId.isNullOrBlank()) put("botId", botId)
     if (codexWorkerPermissions != null) put("codexWorkerPermissions", buildJsonObject {
@@ -802,6 +877,7 @@ internal fun buildHostBotConfigurePayload(
     if (lookAroundIntervalMinutes != null) put("lookAroundIntervalMinutes", lookAroundIntervalMinutes)
     if (modelId == BOT_MODEL_AUTO_SENTINEL) put("modelId", JsonNull)
     else if (!modelId.isNullOrBlank()) put("modelId", modelId)
+    if (!engineKind.isNullOrBlank()) put("engineKind", engineKind.trim())
     if (thinkingLevel != null) put("thinkingLevel", thinkingLevel)
     if (!avatarId.isNullOrBlank()) put("avatarId", avatarId)
     if (projectDirs != null) {
@@ -1031,6 +1107,13 @@ internal fun projectOptimisticBotSelection(
         ?: resolvedRid
     val base = cached ?: curSnap.copy(
         revision = 0,
+        soul = "",
+        memory = "",
+        memoryTopics = emptyList(),
+        modelId = null,
+        modelLabel = null,
+        modelReady = true,
+        thinkingLevel = "medium",
         codexWorkerPermissionSettings = emptyList(),
         items = emptyList(),
         settledRecords = emptyList(),
@@ -1058,6 +1141,8 @@ internal fun projectOptimisticBotSelection(
         projectDirs = targetSummary?.projectDirs ?: cached?.projectDirs.orEmpty(),
         knownDirectories = if (curSnap.knownDirectories.isNotEmpty()) curSnap.knownDirectories else base.knownDirectories,
         availableModels = if (curSnap.availableModels.isNotEmpty()) curSnap.availableModels else base.availableModels,
+        engineKind = targetSummary?.engineKind ?: cached?.engineKind ?: "orbis",
+        availableEngines = if (curSnap.availableEngines.isNotEmpty()) curSnap.availableEngines else base.availableEngines,
         managedRuntimeIds = curSnap.managedRuntimeIds + resolvedRid,
         managedSessionIds = curSnap.managedSessionIds + resolvedSid,
     )
@@ -1072,6 +1157,8 @@ internal fun projectOptimisticBotSelection(
             botRole = "foreman",
             sessionId = resolvedSid,
             agentKind = "pi",
+            steerSupported = true,
+            currentTurnConfigurationSupported = false,
             sessionGraphSync = true,
         ))
     } else current.runtimes
@@ -1111,25 +1198,33 @@ internal fun reduceHostBotWireMessage(
                 ?: return HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
             val curSnap = current.botSnapshot
             val prevCached = current.botSnapshotsById[parsed.botId]
-            val cachedEntry = if (prevCached != null && parsed.revision < prevCached.revision && prevCached.revision > 0) prevCached else parsed
-            if (parsed.botId == selectedBotId && cachedEntry !== parsed) {
+            val fleetEngines = parsed.availableEngines.ifEmpty {
+                curSnap?.availableEngines?.takeIf { it.isNotEmpty() }
+                    ?: prevCached?.availableEngines.orEmpty()
+            }
+            val parsedWithFleet = if (parsed.availableEngines.isEmpty() && fleetEngines.isNotEmpty()) {
+                parsed.copy(availableEngines = fleetEngines)
+            } else parsed
+            val cachedEntry = if (prevCached != null && parsedWithFleet.revision < prevCached.revision && prevCached.revision > 0) prevCached else parsedWithFleet
+            if (parsedWithFleet.botId == selectedBotId && cachedEntry !== parsedWithFleet) {
                 return HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
             }
-            val updatedCache = current.botSnapshotsById + (parsed.botId to cachedEntry)
+            val updatedCache = current.botSnapshotsById + (parsedWithFleet.botId to cachedEntry)
 
             // Push broadcast, background fleet prefetch, or out-of-order read response for a non-selected bot:
             // cache its snapshot and merge fleet metadata without snapping UI back to the old bot.
-            val fleetKnowsSelection = parsed.bots.any { it.id == selectedBotId } || (curSnap?.bots?.any { it.id == selectedBotId } == true)
-            if (curSnap != null && parsed.botId != selectedBotId && fleetKnowsSelection) {
+            val fleetKnowsSelection = parsedWithFleet.bots.any { it.id == selectedBotId } || (curSnap?.bots?.any { it.id == selectedBotId } == true)
+            if (curSnap != null && parsedWithFleet.botId != selectedBotId && fleetKnowsSelection) {
                 val mergedSnap = curSnap.copy(
-                    bots = if (parsed.bots.isNotEmpty()) parsed.bots else curSnap.bots,
-                    templates = if (parsed.templates.isNotEmpty()) parsed.templates else curSnap.templates,
-                    knownDirectories = if (parsed.knownDirectories.isNotEmpty()) parsed.knownDirectories else curSnap.knownDirectories,
-                    availableModels = if (parsed.availableModels.isNotEmpty()) parsed.availableModels else curSnap.availableModels,
-                    modelReady = if (curSnap.modelId == null) parsed.modelReady else curSnap.modelReady,
-                    modelLabel = if (curSnap.modelId == null && parsed.modelId == null) parsed.modelLabel else curSnap.modelLabel,
-                    managedRuntimeIds = curSnap.managedRuntimeIds + parsed.managedRuntimeIds,
-                    managedSessionIds = curSnap.managedSessionIds + parsed.managedSessionIds,
+                    bots = if (parsedWithFleet.bots.isNotEmpty()) parsedWithFleet.bots else curSnap.bots,
+                    templates = if (parsedWithFleet.templates.isNotEmpty()) parsedWithFleet.templates else curSnap.templates,
+                    knownDirectories = if (parsedWithFleet.knownDirectories.isNotEmpty()) parsedWithFleet.knownDirectories else curSnap.knownDirectories,
+                    availableModels = if (parsedWithFleet.availableModels.isNotEmpty()) parsedWithFleet.availableModels else curSnap.availableModels,
+                    availableEngines = if (parsedWithFleet.availableEngines.isNotEmpty()) parsedWithFleet.availableEngines else curSnap.availableEngines,
+                    modelReady = if (curSnap.engineKind == "orbis" && parsedWithFleet.engineKind == "orbis" && curSnap.modelId == null) parsedWithFleet.modelReady else curSnap.modelReady,
+                    modelLabel = if (curSnap.engineKind == "orbis" && parsedWithFleet.engineKind == "orbis" && curSnap.modelId == null && parsedWithFleet.modelId == null) parsedWithFleet.modelLabel else curSnap.modelLabel,
+                    managedRuntimeIds = curSnap.managedRuntimeIds + parsedWithFleet.managedRuntimeIds,
+                    managedSessionIds = curSnap.managedSessionIds + parsedWithFleet.managedSessionIds,
                 )
                 return HostBotWireReduction(
                     nextState = current.copy(
@@ -1142,37 +1237,39 @@ internal fun reduceHostBotWireMessage(
                     nextSelectedBotId = selectedBotId,
                 )
             }
-            val matchedRt = current.runtimes.values.firstOrNull { isBotMainRuntime(it, parsed) }
-            val fallbackRid = parsed.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(parsed.botId)
-            val nextRuntimes = if (matchedRt == null && parsed.enabled && fallbackRid.isNotBlank()) {
+            val matchedRt = current.runtimes.values.firstOrNull { isBotMainRuntime(it, parsedWithFleet) }
+            val fallbackRid = parsedWithFleet.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(parsedWithFleet.botId)
+            val nextRuntimes = if (matchedRt == null && parsedWithFleet.enabled && fallbackRid.isNotBlank()) {
                 current.runtimes + (fallbackRid to RuntimeSummary(
                     runtimeId = fallbackRid,
-                    name = parsed.name,
-                    cwd = parsed.homeDir,
-                    status = parsed.status,
+                    name = parsedWithFleet.name,
+                    cwd = parsedWithFleet.homeDir,
+                    status = parsedWithFleet.status,
                     botRole = "foreman",
-                    sessionId = parsed.sessionId ?: fallbackRid,
+                    sessionId = parsedWithFleet.sessionId ?: fallbackRid,
                     agentKind = "pi",
+                    steerSupported = true,
+                    currentTurnConfigurationSupported = false,
                     sessionGraphSync = true,
                 ))
             } else current.runtimes
-            val newActiveRt = nextRuntimes.values.firstOrNull { isBotMainRuntime(it, parsed) }
-            val wasViewingAnyBot = isSelectedAnyBotMainRuntime(current.selectedRuntimeId, curSnap?.runtimeId, nextRuntimes, parsed) ||
+            val newActiveRt = nextRuntimes.values.firstOrNull { isBotMainRuntime(it, parsedWithFleet) }
+            val wasViewingAnyBot = isSelectedAnyBotMainRuntime(current.selectedRuntimeId, curSnap?.runtimeId, nextRuntimes, parsedWithFleet) ||
                 isSelectedAnyBotMainRuntime(current.selectedRuntimeId, curSnap?.runtimeId, nextRuntimes, curSnap)
             val nextSelectRt = if (newActiveRt != null && wasViewingAnyBot && current.selectedRuntimeId != newActiveRt.runtimeId) {
                 newActiveRt.runtimeId
             } else null
-            val shouldDeselect = newActiveRt == null && !parsed.enabled && current.selectedRuntimeId != null && wasViewingAnyBot
+            val shouldDeselect = newActiveRt == null && !parsedWithFleet.enabled && current.selectedRuntimeId != null && wasViewingAnyBot
             HostBotWireReduction(
                 nextState = current.copy(
-                    botSnapshot = parsed,
+                    botSnapshot = parsedWithFleet,
                     botSnapshotsById = updatedCache,
                     runtimes = nextRuntimes,
                 ),
                 nextPendingReqId = pendingReqId,
                 selectRuntimeId = nextSelectRt,
                 deselectOldBot = shouldDeselect,
-                nextSelectedBotId = parsed.botId,
+                nextSelectedBotId = parsedWithFleet.botId,
             )
         }
         "protocol.error" -> {
@@ -1213,23 +1310,30 @@ internal fun reduceHostBotWireMessage(
                 else -> null
             }
             val prevSnap = current.botSnapshot
-            val effectiveRtId = rt ?: b?.let { snap ->
+            val mergedResultSnap = b?.let { snap ->
+                if (snap.availableEngines.isEmpty() && prevSnap != null && prevSnap.availableEngines.isNotEmpty()) {
+                    snap.copy(availableEngines = prevSnap.availableEngines)
+                } else snap
+            }
+            val effectiveRtId = rt ?: mergedResultSnap?.let { snap ->
                 if (snap.enabled) (snap.runtimeId?.takeIf(String::isNotBlank) ?: canonicalBotRuntimeId(snap.botId)) else null
             }
             val nextRuntimes = if (effectiveRtId != null && effectiveRtId !in current.runtimes) {
                 current.runtimes + (effectiveRtId to RuntimeSummary(
                     runtimeId = effectiveRtId,
-                    name = b?.name ?: "Orbis Bot",
-                    cwd = actObj?.get("cwd")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.homeDir.orEmpty(),
-                    status = b?.status ?: "idle",
+                    name = mergedResultSnap?.name ?: "Orbis Bot",
+                    cwd = actObj?.get("cwd")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: mergedResultSnap?.homeDir.orEmpty(),
+                    status = mergedResultSnap?.status ?: "idle",
                     botRole = "foreman",
-                    sessionId = actObj?.get("sessionId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: b?.sessionId ?: effectiveRtId,
+                    sessionId = actObj?.get("sessionId")?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull ?: mergedResultSnap?.sessionId ?: effectiveRtId,
                     agentKind = "pi",
+                    steerSupported = true,
+                    currentTurnConfigurationSupported = false,
                     sessionGraphSync = true,
                 ))
             } else current.runtimes
-            val effectiveSnap = b ?: prevSnap
-            val updatedCache = if (b != null) current.botSnapshotsById + (b.botId to b) else current.botSnapshotsById
+            val effectiveSnap = mergedResultSnap ?: prevSnap
+            val updatedCache = if (mergedResultSnap != null) current.botSnapshotsById + (mergedResultSnap.botId to mergedResultSnap) else current.botSnapshotsById
             val newActiveRt = rt ?: effectiveSnap?.let { s -> nextRuntimes.values.firstOrNull { isBotMainRuntime(it, s) }?.runtimeId }
             val wasViewingAnyBot = isSelectedAnyBotMainRuntime(current.selectedRuntimeId, prevSnap?.runtimeId, nextRuntimes, effectiveSnap) ||
                 isSelectedAnyBotMainRuntime(current.selectedRuntimeId, prevSnap?.runtimeId, nextRuntimes, prevSnap)
@@ -1400,12 +1504,18 @@ internal fun RemoteState.finishBotFolderSave(
         else error?.takeIf { it.isNotBlank() } ?: L10n.tr("负责目录保存失败，请重试")
     val next = copy(botFolderSave = save.copy(feedback = feedback))
     if (result == null) return next
+    val mergedResult = if (result.availableEngines.isEmpty() && botSnapshot?.availableEngines?.isNotEmpty() == true) {
+        result.copy(availableEngines = botSnapshot.availableEngines)
+    } else result
     val active = when {
-        selectedBotId == target.botId -> result
-        result.bots.isNotEmpty() -> botSnapshot?.copy(bots = result.bots)
+        selectedBotId == target.botId -> mergedResult
+        mergedResult.bots.isNotEmpty() -> botSnapshot?.copy(
+            bots = mergedResult.bots,
+            availableEngines = if (mergedResult.availableEngines.isNotEmpty()) mergedResult.availableEngines else botSnapshot.availableEngines,
+        )
         else -> botSnapshot
     }
-    return next.copy(botSnapshot = active, botSnapshotsById = botSnapshotsById + (target.botId to result))
+    return next.copy(botSnapshot = active, botSnapshotsById = botSnapshotsById + (target.botId to mergedResult))
 }
 
 internal fun parseBotActivity(row: JsonObject): List<String> =

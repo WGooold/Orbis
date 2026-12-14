@@ -694,77 +694,28 @@ internal fun RemoteApp(
             drawerState = compactDrawerState,
             gesturesEnabled = !runtimeSelecting && (if (effectiveBotMode) compactDrawerState.isOpen else homeTab == HomeTab.Chat),
             drawerContent = {
-                if (effectiveBotMode) {
-                    OrbisBotDrawer(
-                        state = state,
-                        model = model,
-                        hosts = hosts,
-                        onSelectHost = { id ->
-                            rootScope.launch { compactDrawerState.close() }
-                            cancelLaunchIntro(); model.selectHost(id)
-                        },
-                        onUnpairHost = model::unpair,
-                        onAddHost = {
-                            rootScope.launch { compactDrawerState.close() }
-                            cancelLaunchIntro(); addingHost = true
-                        },
-                        onSelectBot = { botId ->
-                            rootScope.launch { compactDrawerState.close() }
-                            if (botId != state.botSnapshot?.botId) model.selectHostBot(botId)
-                        },
-                        onCreateBot = { n, a, dirs ->
-                            rootScope.launch { compactDrawerState.close() }
-                            model.createHostBot(name = n, avatarId = a, projectDirs = dirs)
-                        },
-                        onOpenRuntime = { rt ->
-                            rootScope.launch { compactDrawerState.close() }
-                            openDirectRuntime(rt)
-                        },
-                        onOpenSessions = {
-                            rootScope.launch { compactDrawerState.close() }
-                            sessionsOverlayOpen = true
-                        },
-                        onOpenProviders = {
-                            rootScope.launch { compactDrawerState.close() }
-                            providersOverlayOpen = true
-                        },
-                        onOpenSettings = {
-                            rootScope.launch { compactDrawerState.close() }
-                            settingsOverlayOpen = true
-                        },
-                        onReconnect = model::retryFeedbackConnection,
-                    )
-                } else {
-                    SessionDrawer(
-                        state = homeState, hosts = hosts, isOpen = compactDrawerState.isOpen,
-                        preparedCatalog = homeUi?.catalog,
-                        onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
-                        onUnpairHost = model::unpair,
-                        onAddHost = { rootScope.launch { compactDrawerState.close() }; cancelLaunchIntro(); addingHost = true },
-                        onOpenSession = { host, session ->
-                            rootScope.launch { compactDrawerState.close() }
-                            cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session)
-                        },
-                        onResumeCodex = { host, session, mode ->
-                            rootScope.launch { compactDrawerState.close() }
-                            cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session, mode)
-                        },
-                        onOpenHistory = { host, session ->
-                            cancelLaunchIntro(); allDownloadsOpen = false; model.openOfflineSession(host, session)
-                        },
-                        onNewSession = { host, cwd ->
-                            rootScope.launch { compactDrawerState.close() }
-                            cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
-                            homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
-                            newSessionCwd = cwd; newSessionOpen = true
-                        },
-                        onSetArchived = model::setSessionArchivedOn,
-                        onRequestProviders = model::refreshProviderFacts,
-                        onCatalogVisibility = model::setCatalogVisible,
-                        onNextCatalogPage = model::loadNextCatalogPage,
-                        onCatalogQuery = model::setCatalogQuery,
-                    )
-                }
+                RemoteAppCompactDrawerContent(
+                    effectiveBotMode = effectiveBotMode,
+                    state = state,
+                    homeState = homeState,
+                    homeUi = homeUi,
+                    hosts = hosts,
+                    model = model,
+                    isOpen = compactDrawerState.isOpen,
+                    onCloseDrawer = { rootScope.launch { compactDrawerState.close() } },
+                    onCancelLaunchIntro = ::cancelLaunchIntro,
+                    onAddHost = { addingHost = true },
+                    onOpenDirectRuntime = ::openDirectRuntime,
+                    onOpenSessions = { sessionsOverlayOpen = true },
+                    onOpenProviders = { providersOverlayOpen = true },
+                    onOpenSettings = { settingsOverlayOpen = true },
+                    onCloseDownloads = { allDownloadsOpen = false },
+                    onNewSession = { host, cwd ->
+                        model.selectRuntime(null); model.selectOfflineSession(null)
+                        homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
+                        newSessionCwd = cwd; newSessionOpen = true
+                    },
+                )
             },
         ) {
             if (effectiveBotMode) {
@@ -832,54 +783,35 @@ internal fun RemoteApp(
         else -> RemoteAppShellFrame(
             permanentDirectory = permanentDirectory,
             sidebar = {
-                if (effectiveBotMode) {
-                    Box(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
-                        OrbisBotDrawer(
-                            state = state,
-                            model = model,
-                            hosts = hosts,
-                            onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
-                            onUnpairHost = model::unpair,
-                            onAddHost = { addingHost = true },
-                            onSelectBot = { botId -> if (botId != state.botSnapshot?.botId) model.selectHostBot(botId) },
-                            onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
-                            onOpenRuntime = ::openDirectRuntime,
-                            onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
-                            onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
-                            onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
-                            onReconnect = model::retryFeedbackConnection,
-                            permanent = true,
-                        )
-                    }
-                } else {
-                    Column(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            SessionDrawer(homeState, hosts,
-                                onSelectHost = { id -> cancelLaunchIntro(); model.selectHost(id) },
-                                onUnpairHost = model::unpair, onAddHost = { addingHost = true },
-                                onOpenSession = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session) },
-                                onResumeCodex = { host, session, mode -> cancelLaunchIntro(); allDownloadsOpen = false; model.openSession(host, session, mode) },
-                                onOpenHistory = { host, session -> cancelLaunchIntro(); allDownloadsOpen = false; model.openOfflineSession(host, session) },
-                                onNewSession = { host, cwd ->
-                                    cancelLaunchIntro(); model.selectRuntime(null); model.selectOfflineSession(null)
-                                    homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
-                                    newSessionCwd = cwd; newSessionOpen = true
-                                },
-                                onSetArchived = model::setSessionArchivedOn, preparedCatalog = homeUi?.catalog,
-                                onRequestProviders = model::refreshProviderFacts, permanent = true,
-                                onCatalogVisibility = model::setCatalogVisible,
-                                onNextCatalogPage = model::loadNextCatalogPage,
-                                onCatalogQuery = model::setCatalogQuery)
-                        }
-                        HomeTabBar(homeTab, onSelect = { tab ->
-                            model.selectOfflineSession(null)
-                            allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
-                            if (tab != HomeTab.Bot) model.selectRuntime(null)
-                            switchRootTab(tab)
-                        }, reportFeedbackAnchor = false, settingsHasBadge = AppUpdateController.availableUpdate != null,
-                            showBotTab = botTabAvailable, botMode = effectiveBotMode, botBadgeTone = botBadgeTone)
-                    }
-                }
+                RemoteAppPermanentDirectory(
+                    effectiveBotMode = effectiveBotMode,
+                    state = state,
+                    homeState = homeState,
+                    homeUi = homeUi,
+                    hosts = hosts,
+                    model = model,
+                    homeTab = homeTab,
+                    botTabAvailable = botTabAvailable,
+                    botBadgeTone = botBadgeTone,
+                    onCancelLaunchIntro = ::cancelLaunchIntro,
+                    onAddHost = { addingHost = true },
+                    onOpenDirectRuntime = ::openDirectRuntime,
+                    onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
+                    onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
+                    onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
+                    onCloseDownloads = { allDownloadsOpen = false },
+                    onNewSession = { host, cwd ->
+                        model.selectRuntime(null); model.selectOfflineSession(null)
+                        homeTab = HomeTab.Chat; model.selectHost(host); newSessionHostId = host
+                        newSessionCwd = cwd; newSessionOpen = true
+                    },
+                    onSelectPermanentTab = { tab ->
+                        model.selectOfflineSession(null)
+                        allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
+                        if (tab != HomeTab.Bot) model.selectRuntime(null)
+                        switchRootTab(tab)
+                    },
+                )
             },
             main = {
                 val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
@@ -1118,6 +1050,168 @@ internal fun resolveHomeOverlayLayers(
 }
 
 internal data class FirstDraftSend(val hostId: String?, val send: PendingSend, val source: androidx.compose.ui.geometry.Rect)
+
+@Composable
+private fun RemoteAppCompactDrawerContent(
+    effectiveBotMode: Boolean,
+    state: RemoteState,
+    homeState: RemoteState,
+    homeUi: HomeUiSnapshot?,
+    hosts: List<HostSnapshot>,
+    model: RemoteViewModel,
+    isOpen: Boolean,
+    onCloseDrawer: () -> Unit,
+    onCancelLaunchIntro: () -> Unit,
+    onAddHost: () -> Unit,
+    onOpenDirectRuntime: (RuntimeSummary) -> Unit,
+    onOpenSessions: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onCloseDownloads: () -> Unit,
+    onNewSession: (String, String?) -> Unit,
+) {
+    if (effectiveBotMode) {
+        OrbisBotDrawer(
+            state = state,
+            model = model,
+            hosts = hosts,
+            onSelectHost = { id ->
+                onCloseDrawer()
+                onCancelLaunchIntro(); model.selectHost(id)
+            },
+            onUnpairHost = model::unpair,
+            onAddHost = {
+                onCloseDrawer()
+                onCancelLaunchIntro(); onAddHost()
+            },
+            onSelectBot = { botId ->
+                onCloseDrawer()
+                if (botId != state.botSnapshot?.botId) model.selectHostBot(botId)
+            },
+            onCreateBot = { n, a, dirs, engine ->
+                onCloseDrawer()
+                model.createHostBot(name = n, avatarId = a, projectDirs = dirs, engineKind = engine)
+            },
+            onOpenRuntime = { rt ->
+                onCloseDrawer()
+                onOpenDirectRuntime(rt)
+            },
+            onOpenSessions = {
+                onCloseDrawer()
+                onOpenSessions()
+            },
+            onOpenProviders = {
+                onCloseDrawer()
+                onOpenProviders()
+            },
+            onOpenSettings = {
+                onCloseDrawer()
+                onOpenSettings()
+            },
+            onReconnect = model::retryFeedbackConnection,
+        )
+    } else {
+        SessionDrawer(
+            state = homeState, hosts = hosts, isOpen = isOpen,
+            preparedCatalog = homeUi?.catalog,
+            onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
+            onUnpairHost = model::unpair,
+            onAddHost = { onCloseDrawer(); onCancelLaunchIntro(); onAddHost() },
+            onOpenSession = { host, session ->
+                onCloseDrawer()
+                onCancelLaunchIntro(); onCloseDownloads(); model.openSession(host, session)
+            },
+            onResumeCodex = { host, session, mode ->
+                onCloseDrawer()
+                onCancelLaunchIntro(); onCloseDownloads(); model.openSession(host, session, mode)
+            },
+            onOpenHistory = { host, session ->
+                onCancelLaunchIntro(); onCloseDownloads(); model.openOfflineSession(host, session)
+            },
+            onNewSession = { host, cwd ->
+                onCloseDrawer()
+                onCancelLaunchIntro()
+                onNewSession(host, cwd)
+            },
+            onSetArchived = model::setSessionArchivedOn,
+            onRequestProviders = model::refreshProviderFacts,
+            onCatalogVisibility = model::setCatalogVisible,
+            onNextCatalogPage = model::loadNextCatalogPage,
+            onCatalogQuery = model::setCatalogQuery,
+        )
+    }
+}
+
+@Composable
+private fun RemoteAppPermanentDirectory(
+    effectiveBotMode: Boolean,
+    state: RemoteState,
+    homeState: RemoteState,
+    homeUi: HomeUiSnapshot?,
+    hosts: List<HostSnapshot>,
+    model: RemoteViewModel,
+    homeTab: HomeTab,
+    botTabAvailable: Boolean,
+    botBadgeTone: String?,
+    onCancelLaunchIntro: () -> Unit,
+    onAddHost: () -> Unit,
+    onOpenDirectRuntime: (RuntimeSummary) -> Unit,
+    onOpenSessions: () -> Unit,
+    onOpenProviders: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onCloseDownloads: () -> Unit,
+    onNewSession: (String, String?) -> Unit,
+    onSelectPermanentTab: (HomeTab) -> Unit,
+) {
+    if (effectiveBotMode) {
+        Box(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
+            OrbisBotDrawer(
+                state = state,
+                model = model,
+                hosts = hosts,
+                onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
+                onUnpairHost = model::unpair,
+                onAddHost = onAddHost,
+                onSelectBot = { botId -> if (botId != state.botSnapshot?.botId) model.selectHostBot(botId) },
+                onCreateBot = { n, a, dirs, engine -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs, engineKind = engine) },
+                onOpenRuntime = onOpenDirectRuntime,
+                onOpenSessions = onOpenSessions,
+                onOpenProviders = onOpenProviders,
+                onOpenSettings = onOpenSettings,
+                onReconnect = model::retryFeedbackConnection,
+                permanent = true,
+            )
+        }
+    } else {
+        Column(Modifier.width(320.dp).fillMaxHeight().testTag("permanent-directory")) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                SessionDrawer(
+                    homeState, hosts,
+                    onSelectHost = { id -> onCancelLaunchIntro(); model.selectHost(id) },
+                    onUnpairHost = model::unpair, onAddHost = onAddHost,
+                    onOpenSession = { host, session -> onCancelLaunchIntro(); onCloseDownloads(); model.openSession(host, session) },
+                    onResumeCodex = { host, session, mode -> onCancelLaunchIntro(); onCloseDownloads(); model.openSession(host, session, mode) },
+                    onOpenHistory = { host, session -> onCancelLaunchIntro(); onCloseDownloads(); model.openOfflineSession(host, session) },
+                    onNewSession = { host, cwd -> onCancelLaunchIntro(); onNewSession(host, cwd) },
+                    onSetArchived = model::setSessionArchivedOn, preparedCatalog = homeUi?.catalog,
+                    onRequestProviders = model::refreshProviderFacts, permanent = true,
+                    onCatalogVisibility = model::setCatalogVisible,
+                    onNextCatalogPage = model::loadNextCatalogPage,
+                    onCatalogQuery = model::setCatalogQuery,
+                )
+            }
+            HomeTabBar(
+                homeTab,
+                onSelect = onSelectPermanentTab,
+                reportFeedbackAnchor = false,
+                settingsHasBadge = AppUpdateController.availableUpdate != null,
+                showBotTab = botTabAvailable,
+                botMode = effectiveBotMode,
+                botBadgeTone = botBadgeTone,
+            )
+        }
+    }
+}
 
 /** The computer's downloads page; the home, chat and history entries all open this same page. */
 @Composable
@@ -2921,7 +3015,7 @@ internal fun ChatScreen(
                         )
                     },
                     chipScrollState = botChipScrollState,
-                    onOpenModelConfig = if (ownsComposer && rewindCommands.any { it.name == "model" || it.name == "thinking" }) { { modelConfigurationOpen = true } } else null,
+                    onOpenModelConfig = if (ownsComposer && state.runtimes[runtimeId] != null) { { modelConfigurationOpen = true } } else null,
                     onOpenBotSettings = onOpenBotSettings,
                     onOpenWorkbench = onOpenWorkbench,
                     onToggleSharedWorkspace = if (state.supportsSharedWorkspace) {
@@ -2934,7 +3028,7 @@ internal fun ChatScreen(
                     sharedWorkspaceOpen = sharedWorkspaceOpen,
                     sharedWorkspaceUnread = sharedWorkspaceUnreadBadge,
                     onSelectBot = { model.selectHostBot(it) },
-                    onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
+                    onCreateBot = { n, a, dirs, engine -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs, engineKind = engine) },
                     onOpenDrawer = onOpenBotDrawer,
                     showDrawerButton = showBotDrawerButton,
                 )

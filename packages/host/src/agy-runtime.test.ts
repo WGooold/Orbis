@@ -6,7 +6,7 @@ import { RuntimeEventSchema, type ChatMessage, type RuntimeEvent } from "@orbis/
 import { AcpUnconfirmedError, record, type AcpConnection, type JsonObject } from "./acp-client.js";
 import type { AgyConnection } from "./agy-client.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
-import { AgyRuntime } from "./agy-runtime.js";
+import { AgyRuntime, type AgyMcpServerSpec } from "./agy-runtime.js";
 
 const configuration = (currentValue = "mdl-a") => [{ type: "select", id: "nativeModel", category: "model", currentValue,
   options: [{ group: "Gemini", name: "Gemini", options: [{ value: "mdl-a", name: "A" }, { value: "mdl-b", name: "B" }] }] }];
@@ -606,6 +606,187 @@ describe("AGY worker native configuration barrier (fake ACP)", () => {
       expect(f.calls("session/new")).toHaveLength(1);
       expect(f.calls("session/close")).toHaveLength(0);
     } finally { await f.runtime.stop(); }
+  });
+});
+
+describe("AGY external headless session channel", () => {
+  // Bot foreman AGY sessions share the single ACP connection while staying invisible to classic mode.
+  it("passes mcpServers to session/new and session/load, suppresses load replay by default, and stays out of classic directory and catalog", async () => {
+    const { client, runtime, events, update } = setup();
+    const onMetadataChange = vi.fn();
+    runtime.onMetadataChange = onMetadataChange;
+    vi.mocked(client.request).mockImplementation(async (method, params) => {
+      if (method === "session/list") {
+        return {
+          sessions: [
+            { sessionId: "existing", cwd: process.cwd(), title: "Existing" },
+            { sessionId: "fresh", cwd: process.cwd(), title: "Bot New" },
+            { sessionId: "foreman-saved", cwd: process.cwd(), title: "Bot Saved" },
+          ],
+        };
+      }
+      if (method === "session/new") return { sessionId: "fresh", configOptions: configuration("mdl-a") };
+      if (method === "session/load") {
+        update(String(params.sessionId), "agent_message_chunk", "historical replay");
+        return { configOptions: configuration("mdl-b") };
+      }
+      if (method === "session/set_config_option") return { configOptions: configuration(String(params.value)) };
+      if (method === "session/prompt") return { stopReason: "end_turn" };
+      if (method === "session/close") return {};
+      throw new Error(method);
+    });
+    await runtime.start();
+    try {
+      const httpMcp: AgyMcpServerSpec[] = [
+        { type: "http", name: "orbis-bot", url: "http://127.0.0.1:4321/v1/bot/mcp", headers: [{ name: "authorization", value: "Bearer tok" }] },
+      ];
+      const onUpdateNew = vi.fn();
+      const created = await runtime.openExternalSession({
+        cwd: process.cwd(),
+        mcpServers: httpMcp,
+        callbacks: { onUpdate: onUpdateNew },
+      });
+      expect(client.request).toHaveBeenCalledWith("session/new", { cwd: process.cwd(), mcpServers: httpMcp });
+      expect(created.nativeId).toBe("fresh");
+      expect(created.sessionId).toBe("agy:fresh");
+      expect(created.configOptions.model?.current).toBe("mdl-a");
+      expect(runtime.directoryEntries()).toEqual([]);
+      expect(runtime.ownsRuntime("agy:fresh")).toBe(false);
+      expect(onMetadataChange).not.toHaveBeenCalled();
+      expect((await runtime.catalog()).map(item => item.sessionId)).toEqual(["agy:existing", "agy:foreman-saved"]);
+
+      const updatedOptions = await created.setConfigOption("nativeModel", "mdl-b");
+      expect(client.request).toHaveBeenCalledWith("session/set_config_option", { sessionId: "fresh", configId: "nativeModel", value: "mdl-b" }, 30_000);
+      expect(updatedOptions?.model?.current).toBe("mdl-b");
+      expect(created.configOptions.model?.current).toBe("mdl-b");
+
+      await expect(created.prompt([{ type: "text", text: "hello" }])).resolves.toEqual({ stopReason: "end_turn" });
+      expect(client.request).toHaveBeenCalledWith("session/prompt", { sessionId: "fresh", prompt: [{ type: "text", text: "hello" }] }, 0);
+      created.cancel();
+      expect(client.notify).toHaveBeenCalledWith("session/cancel", { sessionId: "fresh" });
+      await created.close();
+      expect(client.request).toHaveBeenCalledWith("session/close", { sessionId: "fresh" });
+
+      const stdioMcp: AgyMcpServerSpec[] = [
+        { name: "orbis-cli", command: "node", args: ["mcp.mjs"], env: [{ name: "ORBIS_BOT_ID", value: "default" }] },
+      ];
+      const onUpdateLoaded = vi.fn();
+      const loaded = await runtime.openExternalSession({
+        cwd: process.cwd(),
+        sessionId: "agy:foreman-saved",
+        mcpServers: stdioMcp,
+        callbacks: { onUpdate: onUpdateLoaded },
+      });
+      expect(client.request).toHaveBeenCalledWith("session/load", { sessionId: "foreman-saved", cwd: process.cwd(), mcpServers: stdioMcp }, 120_000);
+      expect(loaded.nativeId).toBe("foreman-saved");
+      expect(loaded.sessionId).toBe("agy:foreman-saved");
+      expect(loaded.configOptions.model?.current).toBe("mdl-b");
+      expect(onUpdateLoaded).not.toHaveBeenCalled();
+
+      update("foreman-saved", "agent_message_chunk", "live chunk");
+      expect(onUpdateLoaded).toHaveBeenCalledExactlyOnceWith({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "live chunk" } });
+      expect((await runtime.catalog()).map(item => item.sessionId)).toEqual(["agy:existing"]);
+      expect(runtime.directoryEntries()).toEqual([]);
+      expect(events).toEqual([]);
+    } finally { await runtime.stop(); }
+  });
+
+  // External updates and permission RPCs stay isolated from the classic event sink.
+  it("routes session/update and session/request_permission to external callbacks without leaking to classic sink", async () => {
+    const { client, runtime, events, update } = setup();
+    await runtime.start();
+    try {
+      const onUpdate = vi.fn();
+      const onRequest = vi.fn(async () => ({ outcome: { outcome: "selected", optionId: "native-once" } }));
+      const handle = await runtime.openExternalSession({
+        cwd: process.cwd(),
+        callbacks: { onUpdate, onRequest },
+      });
+
+      update("fresh", "agent_message_chunk", "bot reply");
+      client.onNotification?.("session/update", {
+        sessionId: "fresh",
+        update: { sessionUpdate: "config_option_update", configOptions: configuration("mdl-b") },
+      });
+      expect(onUpdate).toHaveBeenNthCalledWith(1, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "bot reply" } });
+      expect(onUpdate).toHaveBeenNthCalledWith(2, { sessionUpdate: "config_option_update", configOptions: configuration("mdl-b") });
+      expect(handle.configOptions.model?.current).toBe("mdl-b");
+      expect(events).toEqual([]);
+
+      const respond = vi.fn();
+      const reject = vi.fn();
+      const permissionParams = {
+        sessionId: "fresh",
+        toolCall: { toolCallId: "tc-1", title: "Run tool" },
+        options: [oneTimeApproval],
+      };
+      client.onRequest?.({ method: "session/request_permission", params: permissionParams, respond, reject });
+      expect(onRequest).toHaveBeenCalledExactlyOnceWith("session/request_permission", permissionParams);
+      await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "selected", optionId: "native-once" } }));
+      expect(reject).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
+
+      await handle.close();
+
+      // Without an onRequest callback, permission requests cancel safely without leaking to classic sink.
+      await runtime.openExternalSession({
+        cwd: process.cwd(),
+        callbacks: { onUpdate: vi.fn() },
+      });
+      const fallbackRespond = vi.fn();
+      client.onRequest?.({ method: "session/request_permission", params: permissionParams, respond: fallbackRespond, reject: vi.fn() });
+      expect(fallbackRespond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "cancelled" } });
+      expect(events).toEqual([]);
+    } finally { await runtime.stop(); }
+  });
+
+  // Persisted Bot foreman sessions registered before reopen must never leak into classic catalog.
+  it("hides persisted foreman sessions registered via registerHiddenSessionId from catalog", async () => {
+    const { client, runtime } = setup();
+    let failList = false;
+    vi.mocked(client.request).mockImplementation(async (method) => {
+      if (method === "session/list") {
+        if (failList) throw new Error("transient list error");
+        return {
+          sessions: [
+            { sessionId: "existing", cwd: process.cwd(), title: "Existing" },
+            { sessionId: "persisted-a", cwd: process.cwd(), title: "Foreman A" },
+            { sessionId: "persisted-b", cwd: process.cwd(), title: "Foreman B" },
+          ],
+        };
+      }
+      return {};
+    });
+    runtime.registerHiddenSessionId("agy:persisted-a");
+    runtime.registerHiddenSessionId("persisted-b");
+    await runtime.start();
+    try {
+      expect((await runtime.catalog()).map(item => item.sessionId)).toEqual(["agy:existing"]);
+      runtime.registerHiddenSessionId("agy:existing");
+      failList = true;
+      expect(await runtime.catalog()).toEqual([]);
+    } finally { await runtime.stop(); }
+  });
+
+  // Shared ACP disconnect must notify external sessions once and clear active external handles.
+  it("notifies external callbacks on disconnect and clears active external sessions", async () => {
+    const { client, runtime, update } = setup();
+    await runtime.start();
+    try {
+      const onUpdate = vi.fn();
+      const onDisconnect = vi.fn();
+      const handle = await runtime.openExternalSession({
+        cwd: process.cwd(),
+        callbacks: { onUpdate, onDisconnect },
+      });
+      client.onExit?.("fixture disconnected");
+      expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("fixture disconnected");
+      update("fresh", "agent_message_chunk", "stale");
+      expect(onUpdate).not.toHaveBeenCalled();
+      await expect(handle.prompt([{ type: "text", text: "after disconnect" }])).rejects.toThrow();
+      await runtime.stop();
+      expect(onDisconnect).toHaveBeenCalledTimes(1);
+    } finally { await runtime.stop(); }
   });
 });
 

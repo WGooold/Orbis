@@ -6864,4 +6864,134 @@ final class OrbisUITests: XCTestCase {
         piDisabledApp.terminate()
     }
 
+    func testBotMultiEngineUiAndUxAcceptance() {
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_BOT_MULTI_ENGINE_SHOTS_DIR"]
+            ?? "/Volumes/WD1TB/Orbis/worktrees/feat-bot-multi-engine-backends/.artifacts/ui-acceptance/ios"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.35)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            let app = launch("home", dark: dark, arguments: [
+                "--preview-reset-design",
+                "--preview-host-bot",
+                "--preview-bot-multi-engine",
+                "--preview-reduce-motion",
+            ])
+            defer { app.terminate() }
+
+            // 1. Bot Chat TopBar with Claude Code badge + Composer Permission Pill
+            let topBarTitle = app.buttons["orbis-bot-topbar-title"]
+            XCTAssertTrue(topBarTitle.waitForExistence(timeout: 10), "Bot 顶栏标题应展示")
+            let badge = app.descendants(matching: .any)["orbis-bot-engine-badge"].firstMatch
+            XCTAssertTrue(badge.waitForExistence(timeout: 6), "外部底座 Bot 顶栏应显示底座徽标")
+            let permButton = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "会话权限：")).firstMatch
+            XCTAssertTrue(permButton.waitForExistence(timeout: 6), "外部底座支持权限模式时，Bot 对话输入框上方应显示会话权限入口")
+            saveShot("ios-01-chat-claude-badge-and-permissions-\(suffix)", app: app)
+
+            // 2. Tap permission pill -> SessionPermissionsSheet
+            permButton.tap()
+            XCTAssertTrue(app.buttons["permissions-apply"].waitForExistence(timeout: 6), "点击会话权限入口应弹出原生权限配置表")
+            saveShot("ios-02-chat-permissions-sheet-\(suffix)", app: app)
+            let closePerm = app.buttons["关闭"].firstMatch
+            if closePerm.waitForExistence(timeout: 3) && closePerm.isHittable {
+                closePerm.tap()
+            } else {
+                app.swipeDown()
+            }
+            _ = app.buttons["permissions-apply"].waitForNonExistence(timeout: 4)
+            settle()
+
+            // 3. Tap TopBar title -> SessionModelConfigurationView (Claude models & thinking levels)
+            XCTAssertTrue(topBarTitle.waitForExistence(timeout: 6))
+            topBarTitle.tap()
+            XCTAssertTrue(app.staticTexts["模型与深度"].waitForExistence(timeout: 6) || app.staticTexts["Claude Sonnet 4.5"].waitForExistence(timeout: 3), "点击顶栏应打开外部底座原生模型与深度配置")
+            saveShot("ios-03-chat-model-thinking-sheet-\(suffix)", app: app)
+            let closeModel = app.buttons["关闭"].firstMatch
+            if closeModel.waitForExistence(timeout: 3) && closeModel.isHittable {
+                closeModel.tap()
+            } else {
+                app.swipeDown()
+            }
+            settle()
+
+            // 4. Open Bot Drawer -> multi-engine badges across Bots
+            let drawerBtn = app.buttons["orbis-bot-drawer-btn"]
+            XCTAssertTrue(drawerBtn.waitForExistence(timeout: 6))
+            drawerBtn.tap()
+            let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
+            XCTAssertTrue(drawer.waitForExistence(timeout: 6))
+            saveShot("ios-04-drawer-multi-engine-badges-\(suffix)", app: app)
+
+            // 5. Open Create Project Bot sheet from Drawer -> 5-way engine picker (ready + disabled reasons)
+            let drawerCreate = app.buttons["orbis-bot-drawer-create"]
+            XCTAssertTrue(drawerCreate.waitForExistence(timeout: 6))
+            drawerCreate.tap()
+            let createSheet = app.descendants(matching: .any)["orbis-bot-create-sheet"].firstMatch
+            XCTAssertTrue(createSheet.waitForExistence(timeout: 8))
+            let createOrbis = app.buttons["orbis-bot-engine-orbis"]
+            let createClaude = app.buttons["orbis-bot-engine-claude"]
+            let createCodex = app.buttons["orbis-bot-engine-codex"]
+            let createAgy = app.buttons["orbis-bot-engine-agy"]
+            let createPi = app.buttons["orbis-bot-engine-pi"]
+            XCTAssertTrue(createOrbis.waitForExistence(timeout: 6))
+            XCTAssertTrue(createClaude.exists && createCodex.exists && createAgy.exists && createPi.exists)
+            XCTAssertTrue(createOrbis.isEnabled && createClaude.isEnabled && createCodex.isEnabled)
+            XCTAssertFalse(createAgy.isEnabled, "未就绪 Antigravity 卡片应禁用")
+            XCTAssertFalse(createPi.isEnabled, "未就绪 Pi 卡片应禁用")
+            if !createCodex.isHittable {
+                createSheet.swipeUp()
+                settle()
+            }
+            createCodex.tap()
+            saveShot("ios-05-create-sheet-5-engines-\(suffix)", app: app)
+            let closeCreate = app.buttons["关闭"].firstMatch
+            if closeCreate.waitForExistence(timeout: 3) && closeCreate.isHittable {
+                closeCreate.tap()
+            } else {
+                app.swipeDown()
+            }
+            _ = createSheet.waitForNonExistence(timeout: 4)
+            settle()
+            if drawer.exists {
+                drawer.swipeLeft()
+                _ = drawer.waitForNonExistence(timeout: 4)
+            }
+
+            // 6. Open Bot Settings -> 5-way engine picker + switch confirmation dialog
+            let moreMenuBtn = app.buttons["bot-chat-menu"]
+            XCTAssertTrue(moreMenuBtn.waitForExistence(timeout: 6))
+            moreMenuBtn.tap()
+            let settingsBtn = app.buttons["orbis-bot-settings"]
+            XCTAssertTrue(settingsBtn.waitForExistence(timeout: 6))
+            settingsBtn.tap()
+            let settingsSheet = app.descendants(matching: .any)["orbis-bot-settings-sheet"].firstMatch
+            XCTAssertTrue(settingsSheet.waitForExistence(timeout: 8))
+            let settingsCodex = app.buttons["orbis-bot-engine-codex"]
+            XCTAssertTrue(settingsCodex.waitForExistence(timeout: 6))
+            if !settingsCodex.isHittable {
+                settingsSheet.swipeUp()
+                settle()
+            }
+            settingsCodex.tap()
+            saveShot("ios-06-settings-engine-picker-\(suffix)", app: app)
+
+            let saveBtn = app.buttons["orbis-bot-save"]
+            XCTAssertTrue(saveBtn.waitForExistence(timeout: 5))
+            saveBtn.tap()
+            let confirmSwitch = app.buttons["确认切换"]
+            XCTAssertTrue(confirmSwitch.waitForExistence(timeout: 6), "更改驱动底座后保存应弹出二次确认对话框")
+            saveShot("ios-07-confirm-engine-switch-\(suffix)", app: app)
+            confirmSwitch.tap()
+            XCTAssertTrue(settingsSheet.waitForNonExistence(timeout: 8), "确认切换底座后设置表应自动关闭")
+        }
+    }
+
 }

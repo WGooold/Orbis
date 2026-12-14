@@ -178,8 +178,21 @@ function projectBotSnapshot(view: AgentView, snap: Obj): Obj {
   const availableAgents = Array.isArray(snap.availableAgents)
     ? snap.availableAgents.filter((k) => allowsAgent(view, k))
     : snap.availableAgents;
+  const availableEngines = Array.isArray(snap.availableEngines)
+    ? snap.availableEngines.filter((entry) => {
+        const opt = object(entry);
+        return opt !== undefined && (opt.kind === "orbis" || allowsAgent(view, opt.kind));
+      })
+    : snap.availableEngines;
   const items = Array.isArray(snap.items) ? snap.items.filter((row) => safeIdentity(view, row)) : [];
   const runningCount = items.filter((row) => object(row)?.status === "running").length;
   const needsYouCount = items.filter((row) => object(row)?.status === "needs_you").length;
-  return { ...snap, availableAgents, items, runningCount, needsYouCount };
+  return {
+    ...snap,
+    availableAgents,
+    ...(snap.availableEngines !== undefined ? { availableEngines } : {}),
+    items,
+    runningCount,
+    needsYouCount,
+  };
 }

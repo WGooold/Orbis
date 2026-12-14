@@ -1663,4 +1663,446 @@ class HostBotTest {
         assertEquals("conflict", reduced.nextState.botLastResultStatus)
         assertEquals("Bot 配置已在其他端更新", reduced.nextState.botError)
     }
+
+    // Multi-engine Bot backends: parse engineKind & availableEngines with legacy fallback to "orbis".
+    @Test
+    fun parsesBotEngineKindAndAvailableEnginesWithOrbisDefaultFallback() {
+        assertEquals("Orbis Bot", botEngineDisplayName("orbis"))
+        assertEquals("Claude Code", botEngineDisplayName("claude"))
+        assertEquals("Codex", botEngineDisplayName("codex"))
+        assertEquals("Antigravity", botEngineDisplayName("agy"))
+        assertEquals("Pi", botEngineDisplayName("pi"))
+
+        val legacySnap = requireNotNull(
+            parseHostBotSnapshot(
+                Json.parseToJsonElement(
+                    """
+                    {
+                      "revision": 1,
+                      "enabled": true,
+                      "name": "Orbis Bot",
+                      "homeDir": "/tmp/bot",
+                      "status": "idle",
+                      "items": []
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            ),
+        )
+        assertEquals("orbis", legacySnap.engineKind)
+        assertTrue(legacySnap.availableEngines.isEmpty())
+        assertEquals(
+            listOf(BotEngineOptionUi(kind = "orbis", label = "Orbis Bot", ready = true, reason = null)),
+            legacySnap.resolvedAvailableEngines(),
+        )
+
+        val multiEngineSnap = requireNotNull(
+            parseHostBotSnapshot(
+                Json.parseToJsonElement(
+                    """
+                    {
+                      "revision": 3,
+                      "enabled": true,
+                      "botId": "reviewer",
+                      "name": "审校专员",
+                      "homeDir": "/tmp/bots/reviewer",
+                      "status": "idle",
+                      "modelReady": false,
+                      "engineKind": "claude",
+                      "availableEngines": [
+                        { "kind": "orbis", "label": "Orbis Bot", "ready": true },
+                        { "kind": "claude", "label": "Claude Code", "ready": true },
+                        { "kind": "codex", "label": "Codex", "ready": false, "reason": "待登录" },
+                        { "kind": "agy", "label": "Antigravity", "ready": false, "reason": "未安装" },
+                        { "kind": "pi", "label": "Pi", "ready": false, "reason": "未启用" }
+                      ],
+                      "items": []
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            ),
+        )
+        assertEquals("claude", multiEngineSnap.engineKind)
+        assertEquals(5, multiEngineSnap.availableEngines.size)
+        assertEquals(
+            BotEngineOptionUi(kind = "codex", label = "Codex", ready = false, reason = "待登录"),
+            multiEngineSnap.availableEngines[2],
+        )
+        assertEquals(
+            BotEngineOptionUi(kind = "agy", label = "Antigravity", ready = false, reason = "未安装"),
+            multiEngineSnap.availableEngines[3],
+        )
+        assertEquals(
+            BotEngineOptionUi(kind = "pi", label = "Pi", ready = false, reason = "未启用"),
+            multiEngineSnap.availableEngines[4],
+        )
+
+        // Readiness summary: only Orbis engine checks modelReady; external engines show unavailable reason only if !ready.
+        assertEquals(L10n.tr("等待配置模型"), legacySnap.copy(modelReady = false).let(::botStatusSummary))
+        assertEquals(L10n.tr("空闲"), botStatusSummary(multiEngineSnap))
+        assertEquals(L10n.tr("待登录"), botStatusSummary(multiEngineSnap.copy(engineKind = "codex")))
+        assertEquals(L10n.tr("未安装"), botStatusSummary(multiEngineSnap.copy(engineKind = "agy")))
+        assertEquals(L10n.tr("未启用"), botStatusSummary(multiEngineSnap.copy(engineKind = "pi")))
+    }
+
+    // Multi-engine Bot summaries parse engineKind and default to "orbis" when omitted.
+    @Test
+    fun parseBotSummariesParsesEngineKindAndDefaultsToOrbis() {
+        val raw = Json.parseToJsonElement(
+            """
+            [
+              { "id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot" },
+              { "id": "claude-bot", "name": "Claude 助手", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:claude-bot", "engineKind": "claude" },
+              { "id": "codex-bot", "name": "Codex 助手", "enabled": true, "status": "running", "runtimeId": "orbis-bot:codex-bot", "engineKind": "codex" }
+            ]
+            """.trimIndent(),
+        ).jsonArray
+
+        val summaries = parseBotSummaries(raw)
+        assertEquals(3, summaries.size)
+        assertEquals("orbis", summaries[0].engineKind)
+        assertEquals("claude", summaries[1].engineKind)
+        assertEquals("codex", summaries[2].engineKind)
+    }
+
+    // Optimistic bot switching and wire message reduction must preserve per-bot engineKind and fleet availableEngines.
+    @Test
+    fun optimisticSelectionAndWireReductionPreserveEngineKindAndFleetAvailableEngines() {
+        val initialWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "requestId": "read-default",
+              "snapshot": {
+                "revision": 4,
+                "enabled": true,
+                "botId": "default",
+                "name": "Orbis Bot",
+                "homeDir": "/tmp/bot",
+                "runtimeId": "orbis-bot",
+                "sessionId": "orbis-bot",
+                "status": "idle",
+                "engineKind": "orbis",
+                "availableEngines": [
+                  { "kind": "orbis", "label": "Orbis Bot", "ready": true },
+                  { "kind": "claude", "label": "Claude Code", "ready": true },
+                  { "kind": "codex", "label": "Codex", "ready": false, "reason": "待登录" }
+                ],
+                "items": [],
+                "bots": [
+                  { "id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot", "engineKind": "orbis" },
+                  { "id": "claude-bot", "name": "Claude 助手", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:claude-bot", "engineKind": "claude" }
+                ]
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val step1 = reduceHostBotWireMessage(RemoteState(selectedRuntimeId = "orbis-bot"), initialWire, null, "err", "default")!!
+        assertEquals("orbis", step1.nextState.botSnapshot?.engineKind)
+        assertEquals(3, step1.nextState.botSnapshot?.availableEngines?.size)
+
+        val projected = projectOptimisticBotSelection(step1.nextState, "claude-bot")
+        assertEquals("claude-bot", projected.nextState.botSnapshot?.botId)
+        assertEquals("claude", projected.nextState.botSnapshot?.engineKind)
+        assertEquals(3, projected.nextState.botSnapshot?.availableEngines?.size)
+        val provisionalClaude = projected.nextState.runtimes["orbis-bot:claude-bot"]
+        assertEquals("pi", provisionalClaude?.agentKind)
+        assertEquals(true, provisionalClaude?.steerSupported)
+        assertEquals(false, provisionalClaude?.currentTurnConfigurationSupported)
+
+        // Non-selected default bot push updates fleet availableEngines without clobbering selected claude-bot engineKind.
+        val defaultPushWithUpdatedEngines = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "snapshot": {
+                "revision": 5,
+                "enabled": true,
+                "botId": "default",
+                "name": "Orbis Bot",
+                "homeDir": "/tmp/bot",
+                "runtimeId": "orbis-bot",
+                "sessionId": "orbis-bot",
+                "status": "idle",
+                "engineKind": "orbis",
+                "availableEngines": [
+                  { "kind": "orbis", "label": "Orbis Bot", "ready": true },
+                  { "kind": "claude", "label": "Claude Code", "ready": true },
+                  { "kind": "codex", "label": "Codex", "ready": true }
+                ],
+                "items": [],
+                "bots": [
+                  { "id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot", "engineKind": "orbis" },
+                  { "id": "claude-bot", "name": "Claude 助手", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:claude-bot", "engineKind": "claude" }
+                ]
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val afterFleetPush = reduceHostBotWireMessage(projected.nextState, defaultPushWithUpdatedEngines, null, "err", "claude-bot")!!
+        assertEquals("claude-bot", afterFleetPush.nextState.botSnapshot?.botId)
+        assertEquals("claude", afterFleetPush.nextState.botSnapshot?.engineKind)
+        assertTrue(afterFleetPush.nextState.botSnapshot?.availableEngines?.first { it.kind == "codex" }?.ready == true)
+
+        // Selected bot snapshot omitting availableEngines retains the fleet-level availableEngines.
+        val selectedPartialWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "requestId": "read-claude",
+              "snapshot": {
+                "revision": 2,
+                "enabled": true,
+                "botId": "claude-bot",
+                "name": "Claude 助手",
+                "homeDir": "/tmp/bots/claude-bot",
+                "runtimeId": "orbis-bot:claude-bot",
+                "sessionId": "orbis-bot:claude-bot",
+                "status": "idle",
+                "engineKind": "claude",
+                "items": []
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val afterSelectedRead = reduceHostBotWireMessage(afterFleetPush.nextState, selectedPartialWire, null, "err", "claude-bot")!!
+        assertEquals("claude", afterSelectedRead.nextState.botSnapshot?.engineKind)
+        assertEquals(3, afterSelectedRead.nextState.botSnapshot?.availableEngines?.size)
+
+        // host.bot.result switching engineKind updates engineKind and retains fleet availableEngines when omitted.
+        val switchResultWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.result",
+              "requestId": "host-bot:switch-engine",
+              "status": "applied",
+              "snapshot": {
+                "revision": 3,
+                "enabled": true,
+                "botId": "claude-bot",
+                "name": "Claude 助手",
+                "homeDir": "/tmp/bots/claude-bot",
+                "runtimeId": "orbis-bot:claude-bot",
+                "sessionId": "orbis-bot:claude-bot",
+                "status": "idle",
+                "engineKind": "codex",
+                "items": []
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val afterSwitch = reduceHostBotWireMessage(afterSelectedRead.nextState, switchResultWire, "host-bot:switch-engine", "err", "claude-bot")!!
+        assertEquals("codex", afterSwitch.nextState.botSnapshot?.engineKind)
+        assertEquals(3, afterSwitch.nextState.botSnapshot?.availableEngines?.size)
+    }
+
+    // Create and configure payloads serialize engineKind only when a non-blank value is provided.
+    @Test
+    fun createAndConfigurePayloadsSerializeEngineKindOnlyWhenProvided() {
+        val createDefault = buildHostBotCreatePayload(v = PROTOCOL_VERSION, reqId = "cr-default", name = "Default")
+        assertFalse("engineKind" in createDefault)
+
+        val createBlank = buildHostBotCreatePayload(v = PROTOCOL_VERSION, reqId = "cr-blank", name = "Blank", engineKind = "   ")
+        assertFalse("engineKind" in createBlank)
+
+        val createClaude = buildHostBotCreatePayload(
+            v = PROTOCOL_VERSION,
+            reqId = "cr-claude",
+            name = "Claude Bot",
+            avatarId = "rocket",
+            projectDirs = listOf("/repo/app"),
+            engineKind = "claude",
+        )
+        assertEquals("claude", createClaude["engineKind"]?.jsonPrimitive?.contentOrNull)
+
+        val configureNoEngine = buildHostBotConfigurePayload(v = PROTOCOL_VERSION, rev = 2, reqId = "cfg-none", soul = "# Soul")
+        assertFalse("engineKind" in configureNoEngine)
+
+        val configureBlankEngine = buildHostBotConfigurePayload(v = PROTOCOL_VERSION, rev = 2, reqId = "cfg-blank", engineKind = " ")
+        assertFalse("engineKind" in configureBlankEngine)
+
+        val configureCodex = buildHostBotConfigurePayload(
+            v = PROTOCOL_VERSION,
+            rev = 2,
+            reqId = "cfg-codex",
+            botId = "dev",
+            engineKind = "codex",
+        )
+        assertEquals("codex", configureCodex["engineKind"]?.jsonPrimitive?.contentOrNull)
+    }
+
+    // Provisional Bot runtimes must use agentKind = "pi" with explicit steer/turn-config flags so
+    // Claude local-wait and Codex turn-configuration heuristics never misfire before agent.state reconciles.
+    @Test
+    fun provisionalBotRuntimesUsePiAgentKindAndSafeDefaultsAcrossAllEngines() {
+        for (engine in listOf("claude", "codex")) {
+            val botId = "$engine-bot"
+            val rid = "orbis-bot:$botId"
+            val snap = HostBotSnapshotUi(
+                revision = 2,
+                enabled = true,
+                botId = botId,
+                name = "$engine Bot",
+                homeDir = "/tmp/$botId",
+                runtimeId = rid,
+                sessionId = rid,
+                status = "running",
+                engineKind = engine,
+            )
+            val resolved = resolveEffectiveBotRuntime(emptyMap(), snap)!!
+            assertEquals("pi", resolved.agentKind)
+            assertEquals(true, resolved.steerSupported)
+            assertEquals(false, resolved.currentTurnConfigurationSupported)
+            assertFalse(resolved.isCodex)
+
+            val snapshotWire = Json.parseToJsonElement(
+                """
+                {
+                  "type": "host.bot.snapshot",
+                  "requestId": "read-$botId",
+                  "snapshot": {
+                    "revision": 2,
+                    "enabled": true,
+                    "botId": "$botId",
+                    "name": "$engine Bot",
+                    "homeDir": "/tmp/$botId",
+                    "runtimeId": "$rid",
+                    "sessionId": "$rid",
+                    "status": "running",
+                    "engineKind": "$engine",
+                    "items": []
+                  }
+                }
+                """.trimIndent(),
+            ).jsonObject
+            val fromSnap = reduceHostBotWireMessage(RemoteState(), snapshotWire, null, "err", botId)!!
+            val snapRt = fromSnap.nextState.runtimes[rid]!!
+            assertEquals("pi", snapRt.agentKind)
+            assertEquals(true, snapRt.steerSupported)
+            assertEquals(false, snapRt.currentTurnConfigurationSupported)
+            assertFalse(fromSnap.nextState.sessionModelPresentation(rid).supportsCurrent)
+
+            val resultWire = Json.parseToJsonElement(
+                """
+                {
+                  "type": "host.bot.result",
+                  "requestId": "host-bot:open-$botId",
+                  "status": "applied",
+                  "snapshot": {
+                    "revision": 3,
+                    "enabled": true,
+                    "botId": "$botId",
+                    "name": "$engine Bot",
+                    "homeDir": "/tmp/$botId",
+                    "runtimeId": "$rid",
+                    "sessionId": "$rid",
+                    "status": "idle",
+                    "engineKind": "$engine",
+                    "items": []
+                  },
+                  "activated": {
+                    "runtimeId": "$rid",
+                    "sessionId": "$rid",
+                    "cwd": "/tmp/$botId"
+                  }
+                }
+                """.trimIndent(),
+            ).jsonObject
+            val fromResult = reduceHostBotWireMessage(RemoteState(), resultWire, "host-bot:open-$botId", "err", botId)!!
+            val resultRt = fromResult.nextState.runtimes[rid]!!
+            assertEquals("pi", resultRt.agentKind)
+            assertEquals(true, resultRt.steerSupported)
+            assertEquals(false, resultRt.currentTurnConfigurationSupported)
+        }
+    }
+
+    // Switching optimistically to an uncached Bot must reset per-bot identity/config fields instead of
+    // leaking soul, memory, memoryTopics, model, modelReady, or thinkingLevel from the previous Bot.
+    @Test
+    fun uncachedOptimisticBotSelectionResetsPerBotFieldsInsteadOfLeakingPreviousBot() {
+        val fleetEngines = listOf(
+            BotEngineOptionUi(kind = "orbis", label = "Orbis Bot", ready = true),
+            BotEngineOptionUi(kind = "codex", label = "Codex", ready = true),
+        )
+        val fleetModels = listOf(
+            BotModelOptionUi(id = "anthropic/claude-sonnet-4-5", provider = "anthropic", providerLabel = "Anthropic", modelId = "claude-sonnet-4-5", label = "Claude Sonnet 4.5"),
+        )
+        val fleetBots = listOf(
+            BotSummaryUi(id = "default", name = "Orbis Bot", isDefault = true, runtimeId = "orbis-bot", engineKind = "orbis"),
+            BotSummaryUi(id = "codex-bot", name = "Codex 助手", isDefault = false, runtimeId = "orbis-bot:codex-bot", engineKind = "codex"),
+            BotSummaryUi(id = "cached-bot", name = "已缓存助手", isDefault = false, runtimeId = "orbis-bot:cached-bot", engineKind = "orbis"),
+        )
+        val currentSnap = HostBotSnapshotUi(
+            revision = 7,
+            enabled = true,
+            botId = "default",
+            isDefault = true,
+            name = "Orbis Bot",
+            homeDir = "/tmp/default",
+            runtimeId = "orbis-bot",
+            sessionId = "orbis-bot",
+            soul = "# Default Soul",
+            memory = "# Default Memory",
+            memoryTopics = listOf(HostBotMemoryTopicUi("ops", "keep private")),
+            modelId = "anthropic/claude-sonnet-4-5",
+            modelLabel = "Claude Sonnet 4.5",
+            modelReady = false,
+            thinkingLevel = "high",
+            availableModels = fleetModels,
+            availableEngines = fleetEngines,
+            bots = fleetBots,
+        )
+        val cachedSnap = HostBotSnapshotUi(
+            revision = 4,
+            enabled = true,
+            botId = "cached-bot",
+            isDefault = false,
+            name = "已缓存助手",
+            homeDir = "/tmp/cached",
+            runtimeId = "orbis-bot:cached-bot",
+            sessionId = "orbis-bot:cached-bot",
+            soul = "# Cached Soul",
+            memory = "# Cached Memory",
+            memoryTopics = listOf(HostBotMemoryTopicUi("cached-topic", "cached notes")),
+            modelId = "openai/gpt-5",
+            modelLabel = "GPT-5",
+            modelReady = true,
+            thinkingLevel = "low",
+            engineKind = "orbis",
+        )
+        val initialState = RemoteState(
+            botSnapshot = currentSnap,
+            botSnapshotsById = mapOf("default" to currentSnap, "cached-bot" to cachedSnap),
+        )
+
+        val uncached = projectOptimisticBotSelection(initialState, "codex-bot")
+        val uncachedSnap = uncached.nextState.botSnapshot!!
+        assertEquals("codex-bot", uncachedSnap.botId)
+        assertEquals("codex", uncachedSnap.engineKind)
+        assertEquals(0, uncachedSnap.revision)
+        assertEquals("", uncachedSnap.soul)
+        assertEquals("", uncachedSnap.memory)
+        assertTrue(uncachedSnap.memoryTopics.isEmpty())
+        assertNull(uncachedSnap.modelId)
+        assertNull(uncachedSnap.modelLabel)
+        assertTrue(uncachedSnap.modelReady)
+        assertEquals("medium", uncachedSnap.thinkingLevel)
+        assertEquals(fleetEngines, uncachedSnap.availableEngines)
+        assertEquals(fleetModels, uncachedSnap.availableModels)
+        val provisionalCodex = uncached.nextState.runtimes["orbis-bot:codex-bot"]!!
+        assertEquals("pi", provisionalCodex.agentKind)
+        assertEquals(true, provisionalCodex.steerSupported)
+        assertEquals(false, provisionalCodex.currentTurnConfigurationSupported)
+
+        val cached = projectOptimisticBotSelection(initialState, "cached-bot")
+        val selectedCached = cached.nextState.botSnapshot!!
+        assertEquals("# Cached Soul", selectedCached.soul)
+        assertEquals("# Cached Memory", selectedCached.memory)
+        assertEquals(listOf(HostBotMemoryTopicUi("cached-topic", "cached notes")), selectedCached.memoryTopics)
+        assertEquals("openai/gpt-5", selectedCached.modelId)
+        assertEquals("GPT-5", selectedCached.modelLabel)
+        assertTrue(selectedCached.modelReady)
+        assertEquals("low", selectedCached.thinkingLevel)
+    }
 }

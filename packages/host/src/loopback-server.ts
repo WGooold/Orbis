@@ -56,6 +56,7 @@ export type HostLoopbackServerOptions = {
   onClaudeModsEvent?: (input: unknown, signal?: AbortSignal) => "accepted" | "invalid" | "stale" | "offline" | Promise<"accepted" | "invalid" | "stale" | "offline">;
   onFileChangeBoundary?: (input: unknown, signal?: AbortSignal) => Promise<boolean>;
   onBotRpc?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
+  onBotMcp?: (input: { botId: string; mcpToken: string; body: unknown }, signal: AbortSignal) => Promise<{ status: number; body?: unknown }>;
 
   /** 本机 runtime 推上来的二进制帧（artifact 分片）。 */
   onRuntimeFrame?: (runtimeId: string, frame: Buffer) => void;
@@ -252,7 +253,7 @@ export class HostLoopbackServer {
   async #handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
     const claudeModsPath = path === "/v1/claude/mods/hello" || path === "/v1/claude/mods/poll" || path === "/v1/claude/mods/event";
-    if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary" && path !== "/v1/bot/rpc") {
+    if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary" && path !== "/v1/bot/rpc" && path !== "/v1/bot/mcp") {
       response.writeHead(404).end();
       return;
     }
@@ -262,6 +263,47 @@ export class HostLoopbackServer {
     }
     if (request.headers.authorization !== `Bearer ${this.#token}`) {
       this.#writeJson(response, 401, { error: "unauthorized" });
+      return;
+    }
+    if (path === "/v1/bot/mcp") {
+      if (this.#options.onBotMcp === undefined) {
+        this.#writeJson(response, 503, { error: "bot_mcp_unavailable" });
+        return;
+      }
+      const rawBotId = request.headers["x-orbis-bot-id"];
+      const rawMcpToken = request.headers["x-orbis-bot-mcp-token"];
+      const botId = typeof rawBotId === "string" ? rawBotId.trim() : "";
+      const mcpToken = typeof rawMcpToken === "string" ? rawMcpToken.trim() : "";
+      if (!botId || !mcpToken) {
+        this.#writeJson(response, 400, { error: "missing_bot_mcp_headers" });
+        return;
+      }
+      const controller = new AbortController();
+      const disconnected = (): void => { if (!response.writableEnded) controller.abort(); };
+      response.on("close", disconnected);
+      try {
+        const body = await readJsonRequest(request, 512 * 1024);
+        const result = await this.#options.onBotMcp({ botId, mcpToken, body }, controller.signal);
+        if (!controller.signal.aborted && !response.writableEnded) {
+          if (result.body === undefined) {
+            response.writeHead(result.status).end();
+          } else {
+            this.#writeJson(response, result.status, result.body);
+          }
+        }
+      } catch (error) {
+        const tooLarge = error instanceof Error && error.message === "request too large";
+        const invalidJson = error instanceof Error && error.message === "invalid JSON";
+        if (!controller.signal.aborted && !response.writableEnded) {
+          this.#writeJson(
+            response,
+            tooLarge ? 413 : invalidJson ? 400 : 500,
+            { error: tooLarge ? "request_too_large" : invalidJson ? "invalid_json" : "bot_mcp_error" },
+          );
+        }
+      } finally {
+        response.off("close", disconnected);
+      }
       return;
     }
     if (path === "/v1/bot/rpc") {

@@ -3,15 +3,17 @@ import { validateSessionConfiguration } from "./session-configuration-store.js";
 import { workerSelection, type WorkerBinding, type WorkerSelection } from "./bot-worker-selection.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { exec, execFile } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { constants, existsSync, realpathSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { constants, existsSync, realpathSync, statSync } from "node:fs";
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
   AgentKindSchema,
+  BotEngineKindSchema,
   BotThinkingLevelSchema,
   BotCodexPermissionsSchema,
   BotMemoryTopicPatchSchema,
@@ -23,6 +25,8 @@ import {
   type BotDecisionMode,
   BotDecisionModeSchema,
   type BotDispatchItem,
+  type BotEngineKind,
+  type BotEngineOption,
   type BotMemoryTopicPatch,
   type RuntimeEvent,
   type BotSettledRecord,
@@ -37,6 +41,14 @@ import {
   type SessionConfigurationCatalog,
   type SessionConfigurationValues,
 } from "@orbis/protocol";
+import { isAgyApprovalMode } from "./agy-permissions.js";
+import type { AgyRuntime } from "./agy-runtime.js";
+import { BOT_ENGINE_LABELS, OrbisCoreEngineAdapter, type BotEngineAdapter } from "./bot-engine.js";
+import { AgyBotEngineAdapter } from "./bot-engine-agy.js";
+import { ClaudeBotEngineAdapter } from "./bot-engine-claude.js";
+import { CodexBotEngineAdapter } from "./bot-engine-codex.js";
+import { PiBotEngineAdapter } from "./bot-engine-pi.js";
+import { handleBotMcpJsonRpc } from "./bot-mcp-server.js";
 import { sharedViewBackend } from "./shared-session-view.js";
 import { isCodexKind } from "./codex-history-catalog.js";
 import { codexWorkerPermissionSettings, DEFAULT_CODEX_WORKER_PERMISSIONS, SAVED_CODEX_PERMISSION, validCodexWorkerPermissions } from "./codex-permissions.js";
@@ -192,6 +204,11 @@ type PersistedBotLedger = {
   codexWorkerPermissions?: Record<string, string>;
   modelId?: string | null;
   thinkingLevel?: BotThinkingLevel;
+  engineKind?: BotEngineKind;
+  engineSessionId?: string | null;
+  engineModel?: string | null;
+  engineThinking?: string | null;
+  enginePermissionMode?: string | null;
   settledRecords?: BotSettledRecord[];
   /** Workbench presentation state only (ADR-0114). Hiding never deletes sessions, code, branches, or history. */
   workbenchHidden?: PersistedWorkbenchHidden;
@@ -397,11 +414,39 @@ export type BotHostCallbacks = {
     promptText: string,
     options?: { displayText?: string; directOwner?: boolean; silentTrigger?: boolean },
   ) => Promise<boolean>;
+  stopForemanRun?: (botId: string) => Promise<void>;
   resetForemanSession?: (botId: string) => Promise<void>;
   refreshForemanMetadata?: (botId: string) => Promise<void>;
   takeForemanOffline?: (botId: string, reason?: string) => Promise<void>;
   foremanRuntimeStatus?: (runtimeId: string) => BotStatus;
+  availableEngines?: () => readonly BotEngineOption[];
+  ensureAgyRuntime?: () => Promise<AgyRuntime>;
+  peekAgyRuntime?: () => AgyRuntime | undefined;
+  claudeConfigDir?: () => string;
+  onExternalEngineSessionBound?: (botId: string, engineKind: BotEngineKind, engineSessionId: string) => void;
+  createEngineAdapter?: (input: {
+    botId: string;
+    engineKind: BotEngineKind;
+    botHome: string;
+    stateDir: string;
+    mcpToken: string;
+    resolveCwd: () => string;
+    resolveExtraDirs: () => readonly string[];
+    buildSystemPrompt: () => Promise<string>;
+    initialSessionId: string | null;
+    initialModel: string | null;
+    initialThinking: string | null;
+    initialPermissionMode: string | null;
+  }) => BotEngineAdapter;
   onChanged?: (snapshot: HostBotSnapshot) => void;
+};
+
+type OwnerTurnContext = {
+  text: string;
+  at: number;
+  conversation: number;
+  proposal?: Suggestion;
+  turn: string;
 };
 
 export type BotManagerOptions = {
@@ -443,7 +488,14 @@ export class BotManager {
   readonly #power: BackgroundRunPower;
   readonly #scheduler: BotBackgroundScheduler;
   readonly #modelResolver: BotModelResolver;
+  readonly #mcpToken = randomBytes(32).toString("base64url");
+  readonly #foremanTools: AgentTool[];
   readonly #coreEngine: BotCoreEngine;
+  readonly #orbisAdapter: OrbisCoreEngineAdapter;
+  #activeAdapter: BotEngineAdapter;
+  #activeEngineKind: BotEngineKind = "orbis";
+  #activeAdapterBuiltWithoutHost = false;
+  #ensuringAdapter: Promise<BotEngineAdapter> | null = null;
   readonly #historyService: BotHistoryService;
   #extensionManager: ExtensionManager | undefined;
   #fallbackExtensionManager: ExtensionManager | undefined;
@@ -470,9 +522,10 @@ export class BotManager {
   #disposed = false;
   #conversation = 0;
   #workerChange: { text: string; conversation: number; epoch: number; expires: number; run: () => Promise<unknown> } | undefined;
-  readonly #ownerTurn = new AsyncLocalStorage<{
-    text: string; at: number; conversation: number; proposal?: Suggestion; turn: string;
-  }>();
+  readonly #ownerTurn = new AsyncLocalStorage<OwnerTurnContext>();
+  #activeOwnerTurn: OwnerTurnContext | undefined;
+  #activeTurnKind: "owner" | "background" | null = null;
+  #promptMutex: Promise<void> = Promise.resolve();
   readonly #autoReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #waitTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #runningWaitChecks = new Set<string>();
@@ -540,21 +593,28 @@ export class BotManager {
       },
     });
 
+    const codingTools = createBotCodingTools({
+      botHomeDir: this.#homeDir,
+      getProjectDirs: () => this.#ledgerCache?.projectDirs ?? [],
+      getExtraAllowedRoots: () => this.#authorizedWorktreeDirs(),
+    });
+    this.#foremanTools = createBotForemanTools(this.#createForemanToolCallbacks());
+
     this.#coreEngine = new BotCoreEngine({
       cwd: this.#homeDir,
       sessionsRoot: this.#sessionsRoot,
       modelResolver: this.#modelResolver,
       preferredModelId: () => this.#ledgerCache?.modelId ?? null,
       buildSystemPrompt: () => this.#buildForemanSystemPrompt(),
-      tools: [
-        ...createBotCodingTools({
-          botHomeDir: this.#homeDir,
-          getProjectDirs: () => this.#ledgerCache?.projectDirs ?? [],
-          getExtraAllowedRoots: () => this.#authorizedWorktreeDirs(),
-        }),
-        ...createBotForemanTools(this.#createForemanToolCallbacks()),
-      ],
+      tools: [...codingTools, ...this.#foremanTools],
     });
+
+    this.#orbisAdapter = new OrbisCoreEngineAdapter({
+      engine: this.#coreEngine,
+      modelResolver: this.#modelResolver,
+      getPreferredModelId: () => this.#ledgerCache?.modelId ?? null,
+    });
+    this.#activeAdapter = this.#orbisAdapter;
 
     this.#scheduler = new BotBackgroundScheduler({
       power: this.#power,
@@ -573,6 +633,242 @@ export class BotManager {
   get skillsDir(): string { return join(this.#homeDir, "skills"); }
   get modelResolver(): BotModelResolver { return this.#modelResolver; }
   get coreEngine(): BotCoreEngine { return this.#coreEngine; }
+  get engineKind(): BotEngineKind { return this.#activeEngineKind; }
+  get engineAdapter(): BotEngineAdapter { return this.#activeAdapter; }
+
+  async ensureEngineAdapter(): Promise<BotEngineAdapter> {
+    if (this.#disposed) {
+      return this.#orbisAdapter;
+    }
+    if (this.#ensuringAdapter) {
+      return this.#ensuringAdapter;
+    }
+    const task = (async (): Promise<BotEngineAdapter> => {
+      const ledger = await this.#loadLedger();
+      if (this.#disposed) {
+        return this.#orbisAdapter;
+      }
+      const desired: BotEngineKind = ledger.engineKind ?? "orbis";
+      if (this.#activeEngineKind !== desired) {
+        const oldAdapter = this.#activeAdapter;
+        const nextAdapter = this.#buildAdapterFor(desired, ledger);
+        if (this.#disposed) {
+          if (nextAdapter !== this.#orbisAdapter) {
+            await nextAdapter.close().catch(() => undefined);
+          }
+          return this.#orbisAdapter;
+        }
+        this.#activeAdapter = nextAdapter;
+        this.#activeEngineKind = desired;
+        this.#activeAdapterBuiltWithoutHost = desired !== "orbis" && this.#callbacks === undefined;
+        if (oldAdapter !== this.#orbisAdapter) {
+          await oldAdapter.close().catch(() => undefined);
+        }
+        if (this.#disposed && this.#activeAdapter !== this.#orbisAdapter) {
+          const dangling = this.#activeAdapter;
+          this.#activeAdapter = this.#orbisAdapter;
+          this.#activeEngineKind = "orbis";
+          this.#activeAdapterBuiltWithoutHost = false;
+          await dangling.close().catch(() => undefined);
+          return this.#orbisAdapter;
+        }
+      }
+      return this.#activeAdapter;
+    })().finally(() => {
+      if (this.#ensuringAdapter === task) {
+        this.#ensuringAdapter = null;
+      }
+    });
+    this.#ensuringAdapter = task;
+    return task;
+  }
+
+  #resolveEngineCwd(): string {
+    const dirs = this.#ledgerCache?.projectDirs ?? [];
+    for (const dir of dirs) {
+      if (!dir) continue;
+      try {
+        if (statSync(dir).isDirectory()) return dir;
+      } catch {
+        // Fallback to next bound directory or bot home
+      }
+    }
+    return this.#homeDir;
+  }
+
+  #buildAdapterFor(kind: BotEngineKind, ledger: PersistedBotLedger): BotEngineAdapter {
+    if (kind === "orbis") return this.#orbisAdapter;
+    const initialSessionId = ledger.engineSessionId ?? null;
+    const initialModel = ledger.engineModel ?? null;
+    const initialThinking = ledger.engineThinking ?? null;
+    const initialPermissionMode = ledger.enginePermissionMode ?? null;
+    const resolveCwd = () => this.#resolveEngineCwd();
+    const resolveExtraDirs = () => [...(this.#ledgerCache?.projectDirs ?? []), ...this.#authorizedWorktreeDirs()];
+    const buildSystemPrompt = () => this.#buildForemanSystemPrompt();
+
+    if (this.#callbacks?.createEngineAdapter) {
+      return this.#callbacks.createEngineAdapter({
+        botId: this.#botId,
+        engineKind: kind,
+        botHome: this.#homeDir,
+        stateDir: this.#stateDir,
+        mcpToken: this.#mcpToken,
+        resolveCwd,
+        resolveExtraDirs,
+        buildSystemPrompt,
+        initialSessionId,
+        initialModel,
+        initialThinking,
+        initialPermissionMode,
+      });
+    }
+
+    switch (kind) {
+      case "pi":
+        return new PiBotEngineAdapter({
+          botId: this.#botId,
+          botHome: this.#homeDir,
+          stateDir: this.#stateDir,
+          mcpToken: this.#mcpToken,
+          resolveCwd,
+          initialSessionId,
+          initialModel,
+          initialThinking,
+        });
+      case "agy": {
+        const initialApprovalMode =
+          initialPermissionMode && isAgyApprovalMode(initialPermissionMode)
+            ? initialPermissionMode
+            : undefined;
+        return new AgyBotEngineAdapter({
+          botId: this.#botId,
+          botHome: this.#homeDir,
+          stateDir: this.#stateDir,
+          mcpToken: this.#mcpToken,
+          resolveCwd,
+          buildSystemPrompt,
+          ensureAgyRuntime: () => {
+            if (!this.#callbacks?.ensureAgyRuntime) {
+              throw new Error("Antigravity CLI 未就绪");
+            }
+            return this.#callbacks.ensureAgyRuntime();
+          },
+          peekAgyRuntime: () => this.#callbacks?.peekAgyRuntime?.(),
+          initialSessionId,
+          initialModel,
+          initialThinking,
+          ...(initialApprovalMode !== undefined ? { initialApprovalMode } : {}),
+        });
+      }
+      case "codex":
+        return new CodexBotEngineAdapter({
+          botId: this.#botId,
+          botHome: this.#homeDir,
+          stateDir: this.#stateDir,
+          mcpToken: this.#mcpToken,
+          resolveCwd,
+          buildSystemPrompt,
+          initialSessionId,
+          initialModel,
+          initialThinking,
+          initialPermissionMode,
+        });
+      case "claude":
+        return new ClaudeBotEngineAdapter({
+          botId: this.#botId,
+          botHome: this.#homeDir,
+          stateDir: this.#stateDir,
+          configDir: this.#callbacks?.claudeConfigDir?.() ?? join(homedir(), ".claude"),
+          mcpToken: this.#mcpToken,
+          resolveCwd,
+          resolveExtraDirs,
+          buildSystemPrompt,
+          initialSessionId,
+          initialModel,
+          initialThinking,
+          initialPermissionMode,
+        });
+    }
+  }
+
+  async handleMcpRequest(
+    input: { mcpToken: string; body: unknown },
+    signal?: AbortSignal,
+  ): Promise<{ status: number; body?: unknown }> {
+    const expectedBuf = Buffer.from(this.#mcpToken, "utf8");
+    const providedBuf = Buffer.from(typeof input.mcpToken === "string" ? input.mcpToken : "", "utf8");
+    if (expectedBuf.length !== providedBuf.length || !timingSafeEqual(expectedBuf, providedBuf)) {
+      return { status: 401, body: { error: "unauthorized" } };
+    }
+    const run = () =>
+      handleBotMcpJsonRpc(
+        {
+          botId: this.#botId,
+          token: this.#mcpToken,
+          getTools: () => this.#foremanTools,
+          buildSystemPrompt: () => this.#buildForemanSystemPrompt(),
+        },
+        input.body,
+        signal,
+      );
+    const ownerTurn = this.#activeTurnKind === "owner" ? this.#activeOwnerTurn : undefined;
+    return ownerTurn !== undefined ? this.#ownerTurn.run(ownerTurn, run) : run();
+  }
+
+  async recordExternalEngineSession(engineSessionId: string): Promise<void> {
+    const trimmed = engineSessionId.trim().slice(0, 256);
+    if (!trimmed || isBotRuntimeId(trimmed)) return;
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    await this.#queueLedgerWrite(async () => {
+      const prev = ledger.engineSessionId;
+      if (prev === trimmed) return;
+      if (prev && !isBotRuntimeId(prev)) {
+        const retired = new Set(internal.retiredBotSessionIds);
+        if (!retired.has(prev)) {
+          retired.add(prev);
+          internal.retiredBotSessionIds = [...retired].slice(-MAX_RETIRED_IDS);
+          await this.#saveInternalState(internal);
+        }
+      }
+      await this.#commitLedger(ledger, { engineSessionId: trimmed }, undefined, undefined, { preserveRevision: true });
+    });
+    this.#callbacks?.onExternalEngineSessionBound?.(this.#botId, this.#activeEngineKind, trimmed);
+  }
+
+  async updateEnginePreferences(patch: {
+    model?: string | null;
+    thinking?: string | null;
+    permissionMode?: string | null;
+  }): Promise<void> {
+    const ledger = await this.#loadLedger();
+    await this.#queueLedgerWrite(async () => {
+      const changes: Partial<PersistedBotLedger> = {};
+      let changed = false;
+      if (patch.model !== undefined) {
+        const next = patch.model?.trim().slice(0, 160) || null;
+        if (next !== (ledger.engineModel ?? null)) {
+          changes.engineModel = next;
+          changed = true;
+        }
+      }
+      if (patch.thinking !== undefined) {
+        const next = patch.thinking?.trim().slice(0, 64) || null;
+        if (next !== (ledger.engineThinking ?? null)) {
+          changes.engineThinking = next;
+          changed = true;
+        }
+      }
+      if (patch.permissionMode !== undefined) {
+        const next = patch.permissionMode?.trim().slice(0, 64) || null;
+        if (next !== (ledger.enginePermissionMode ?? null)) {
+          changes.enginePermissionMode = next;
+          changed = true;
+        }
+      }
+      if (!changed) return;
+      await this.#commitLedger(ledger, changes, undefined, undefined, { preserveRevision: true });
+    });
+  }
 
   buildSystemPrompt(): Promise<string> {
     return this.#buildForemanSystemPrompt();
@@ -948,6 +1244,7 @@ export class BotManager {
     name: string;
     modelId: string | null;
     thinkingLevel: BotThinkingLevel;
+    engineKind: BotEngineKind;
     projectDirs: readonly string[];
   }> {
     const ledger = await this.#loadLedger();
@@ -956,6 +1253,7 @@ export class BotManager {
       name: ledger.name,
       modelId: ledger.modelId ?? null,
       thinkingLevel: ledger.thinkingLevel ?? "medium",
+      engineKind: ledger.engineKind ?? "orbis",
       projectDirs: ledger.projectDirs ?? [],
     };
   }
@@ -990,7 +1288,11 @@ export class BotManager {
   async #consumeTurnMemoryDelta(ledger: PersistedBotLedger): Promise<string | null> {
     await this.ensureHome();
     const [files, topics] = await Promise.all([this.#readHomeFiles(), readTopicSummaries(this.#homeDir)]);
-    const sessionId = this.#coreEngine.getSessionId() ?? this.runtimeId;
+    const engineKind: BotEngineKind = ledger.engineKind ?? "orbis";
+    const sessionId =
+      engineKind === "orbis"
+        ? (this.#coreEngine.getSessionId() ?? this.runtimeId)
+        : (this.#activeAdapter.getEngineSessionId() ?? ledger.engineSessionId ?? this.runtimeId);
     const nextTopicsSha = Object.fromEntries(topics.map((t) => [t.fileName, t.sha256]));
     const prev = this.#deliveredBaseline;
     if (!prev || prev.sessionId !== sessionId) {
@@ -1019,18 +1321,81 @@ export class BotManager {
     return delta;
   }
 
-  async promptFromBackground(...args: Parameters<BotCoreEngine["prompt"]>) {
-    this.#conversation++;
-    const ledger = await this.#loadLedger();
-    await this.#takeSuggestion(ledger);
-    const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
-    const [rawPrompt, ...rest] = args;
-    const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
-    try {
-      return await this.#ownerTurn.exit(() => this.#coreEngine.prompt(effectivePrompt, ...rest));
-    } finally {
-      await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
+  #mapExternalPromptError(error: unknown): {
+    ok: false;
+    outcome: "aborted" | "error";
+    text: "";
+    errorMessage?: string;
+  } {
+    const message = error instanceof Error ? error.message : String(error);
+    const isAbort =
+      (error instanceof Error && error.name === "AbortError") ||
+      /\b(aborted|cancelled|canceled|session_reset|engine_closed|codex_bot_adapter_closed|AbortError)\b/i.test(message) ||
+      /(Pi bot engine adapter closed|Pi session reset|Claude bot engine adapter closed)/i.test(message);
+    if (isAbort) {
+      return { ok: false, outcome: "aborted", text: "" };
     }
+    return { ok: false, outcome: "error", text: "", errorMessage: message || "external_engine_error" };
+  }
+
+  async #runSerializedPrompt<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.#promptMutex;
+    let release!: () => void;
+    this.#promptMutex = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  async promptFromBackground(...args: Parameters<BotCoreEngine["prompt"]>): Promise<{
+    ok: boolean;
+    text: string;
+    outcome: "completed" | "aborted" | "error";
+    errorMessage?: string;
+  }> {
+    return this.#runSerializedPrompt(async () => {
+      if (this.#disposed) {
+        return { ok: false, outcome: "aborted" as const, text: "" };
+      }
+      const ledger = await this.#loadLedger();
+      const adapter = await this.ensureEngineAdapter();
+      await this.#takeSuggestion(ledger);
+      if (this.#disposed) {
+        return { ok: false, outcome: "aborted" as const, text: "" };
+      }
+      const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
+      const [rawPrompt, images] = args;
+      const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
+      this.#activeTurnKind = "background";
+      this.#activeOwnerTurn = undefined;
+      try {
+        if (adapter.kind === "orbis") {
+          return await this.#ownerTurn.exit(() => this.#coreEngine.prompt(effectivePrompt, images));
+        }
+        return await this.#ownerTurn.exit(async () => {
+          try {
+            const reply = await adapter.prompt(effectivePrompt, {
+              ...(images !== undefined ? { images } : {}),
+              displayUserText: rawPrompt,
+              isBackground: true,
+            });
+            return { ok: true, outcome: "completed" as const, text: reply };
+          } catch (error) {
+            return this.#mapExternalPromptError(error);
+          }
+        });
+      } finally {
+        if (this.#activeTurnKind === "background") {
+          this.#activeTurnKind = null;
+        }
+        await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
+      }
+    });
   }
 
   #takeSuggestion(ledger: PersistedBotLedger, ownerAt?: number) {
@@ -1045,25 +1410,62 @@ export class BotManager {
     });
   }
 
-  async promptFromOwner(text: string, ...args: Parameters<BotCoreEngine["prompt"]>) {
+  async promptFromOwner(text: string, ...args: Parameters<BotCoreEngine["prompt"]>): Promise<{
+    ok: boolean;
+    text: string;
+    outcome: "completed" | "aborted" | "error";
+    errorMessage?: string;
+  }> {
     const conversation = ++this.#conversation;
     const at = Date.now();
-    const ledger = await this.#loadLedger();
-    const proposal = await this.#takeSuggestion(ledger, at);
-    if (conversation !== this.#conversation || this.#disposed) {
-      return { ok: false, outcome: "aborted" as const, text: "" };
-    }
-    const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
-    const [rawPrompt, ...rest] = args;
-    const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
-    try {
-      return await this.#ownerTurn.run(
-        { text, conversation, at, turn: randomUUID(), ...(proposal ? { proposal } : {}) },
-        () => this.#coreEngine.prompt(effectivePrompt, ...rest),
-      );
-    } finally {
-      await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
-    }
+    return this.#runSerializedPrompt(async () => {
+      if (conversation !== this.#conversation || this.#disposed) {
+        return { ok: false, outcome: "aborted" as const, text: "" };
+      }
+      const ledger = await this.#loadLedger();
+      const adapter = await this.ensureEngineAdapter();
+      const proposal = await this.#takeSuggestion(ledger, at);
+      if (conversation !== this.#conversation || this.#disposed) {
+        return { ok: false, outcome: "aborted" as const, text: "" };
+      }
+      const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
+      const [rawPrompt, images] = args;
+      const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
+      const ownerTurn: OwnerTurnContext = {
+        text,
+        conversation,
+        at,
+        turn: randomUUID(),
+        ...(proposal ? { proposal } : {}),
+      };
+      this.#activeTurnKind = "owner";
+      this.#activeOwnerTurn = ownerTurn;
+      try {
+        if (adapter.kind === "orbis") {
+          return await this.#ownerTurn.run(ownerTurn, () => this.#coreEngine.prompt(effectivePrompt, images));
+        }
+        return await this.#ownerTurn.run(ownerTurn, async () => {
+          try {
+            const reply = await adapter.prompt(effectivePrompt, {
+              ...(images !== undefined ? { images } : {}),
+              displayUserText: text,
+              isBackground: false,
+            });
+            return { ok: true, outcome: "completed" as const, text: reply };
+          } catch (error) {
+            return this.#mapExternalPromptError(error);
+          }
+        });
+      } finally {
+        if (this.#activeOwnerTurn === ownerTurn) {
+          this.#activeOwnerTurn = undefined;
+        }
+        if (this.#activeTurnKind === "owner") {
+          this.#activeTurnKind = null;
+        }
+        await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
+      }
+    });
   }
 
   async drainPendingNotices(): Promise<void> {
@@ -1128,6 +1530,7 @@ export class BotManager {
     const sessionIds = new Set<string>([this.runtimeId]);
     if (ledger.runtimeId) runtimeIds.add(ledger.runtimeId);
     if (ledger.sessionId) sessionIds.add(ledger.sessionId);
+    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) sessionIds.add(ledger.engineSessionId);
     for (const rid of internal.retiredBotRuntimeIds) if (rid) runtimeIds.add(rid);
     for (const sid of internal.retiredBotSessionIds) if (sid) sessionIds.add(sid);
     for (const item of includeWatches ? [...ledger.items, ...this.#pendingWatches.keys()] : ledger.items) {
@@ -1150,6 +1553,17 @@ export class BotManager {
       void this.dispose();
     } else {
       this.#disposed = false;
+      if (
+        this.#activeAdapter !== this.#orbisAdapter &&
+        this.#activeAdapterBuiltWithoutHost &&
+        !this.#activeAdapter.isRunning() &&
+        this.#ledgerCache
+      ) {
+        const oldAdapter = this.#activeAdapter;
+        this.#activeAdapter = this.#buildAdapterFor(this.#activeEngineKind, this.#ledgerCache);
+        this.#activeAdapterBuiltWithoutHost = false;
+        void oldAdapter.close().catch(() => undefined);
+      }
       this.#scheduler.start();
     }
   }
@@ -1164,6 +1578,16 @@ export class BotManager {
     this.#autoReleaseTimers.clear();
     for (const timer of this.#waitTimers.values()) clearTimeout(timer);
     this.#waitTimers.clear();
+    if (this.#ensuringAdapter) {
+      await this.#ensuringAdapter.catch(() => undefined);
+    }
+    if (this.#activeAdapter !== this.#orbisAdapter) {
+      const oldAdapter = this.#activeAdapter;
+      this.#activeAdapter = this.#orbisAdapter;
+      this.#activeEngineKind = "orbis";
+      this.#activeAdapterBuiltWithoutHost = false;
+      await oldAdapter.close().catch(() => undefined);
+    }
     await this.#coreEngine.close().catch(() => undefined);
     await this.#events;
     await this.#writes;
@@ -1178,7 +1602,7 @@ export class BotManager {
 
   #foremanStatus(ledger: PersistedBotLedger): BotStatus {
     if (!ledger.enabled) return "offline";
-    if (this.#coreEngine.isRunning()) return "running";
+    if (this.#coreEngine.isRunning() || this.#activeAdapter.isRunning()) return "running";
     if (this.#callbacks?.foremanRuntimeStatus) {
       const st = this.#callbacks.foremanRuntimeStatus(this.runtimeId);
       if (st !== "offline") return st;
@@ -1422,6 +1846,7 @@ export class BotManager {
       const canonicalId = enabled ? this.runtimeId : null;
       if (rawRuntimeId !== canonicalId || rawSessionId !== canonicalId) needsMigrationSave = true;
       const workerPermissions = BotCodexPermissionsSchema.safeParse(raw.codexWorkerPermissions);
+      const parsedEngineKind = BotEngineKindSchema.safeParse(raw.engineKind);
       this.#ledgerCache = {
         version: 2,
         ...(raw.codexWorkerPermissions === undefined ? {} : {
@@ -1452,6 +1877,11 @@ export class BotManager {
         items: Array.isArray(raw.items) ? raw.items as BotDispatchItem[] : [],
         modelId: typeof raw.modelId === "string" && raw.modelId.trim() ? raw.modelId.trim().slice(0, 160) : null,
         thinkingLevel: BotThinkingLevelSchema.catch("medium").parse(raw.thinkingLevel),
+        engineKind: parsedEngineKind.success ? parsedEngineKind.data : "orbis",
+        engineSessionId: typeof raw.engineSessionId === "string" && raw.engineSessionId.trim() ? raw.engineSessionId.trim().slice(0, 256) : null,
+        engineModel: typeof raw.engineModel === "string" && raw.engineModel.trim() ? raw.engineModel.trim().slice(0, 160) : null,
+        engineThinking: typeof raw.engineThinking === "string" && raw.engineThinking.trim() ? raw.engineThinking.trim().slice(0, 64) : null,
+        enginePermissionMode: typeof raw.enginePermissionMode === "string" && raw.enginePermissionMode.trim() ? raw.enginePermissionMode.trim().slice(0, 64) : null,
         settledRecords: Array.isArray(raw.settledRecords) ? (raw.settledRecords as BotSettledRecord[]).slice(-64) : [],
         workbenchHidden: parseWorkbenchHidden(raw.workbenchHidden),
       };
@@ -1478,6 +1908,11 @@ export class BotManager {
         runtimeId: this.runtimeId,
         items: [],
         modelId: null,
+        engineKind: "orbis",
+        engineSessionId: null,
+        engineModel: null,
+        engineThinking: null,
+        enginePermissionMode: null,
         settledRecords: [],
         workbenchHidden: { items: {} },
       };
@@ -1602,8 +2037,9 @@ export class BotManager {
     changes: Partial<PersistedBotLedger> = {},
     editItems: (items: BotDispatchItem[]) => BotDispatchItem[] = items => items,
     pending = this.#pendingWatches,
+    options?: { preserveRevision?: boolean },
   ): Promise<void> {
-    const revision = ledger.revision + 1;
+    const revision = options?.preserveRevision ? ledger.revision : ledger.revision + 1;
     const next = { ...ledger, ...changes, revision, items: editItems(ledger.items) };
     const removed = this.#revokedWatches(next);
     const active = next.items.filter(i => !removed.has(i));
@@ -1814,6 +2250,7 @@ export class BotManager {
 
     const retiredRt = new Set(internal.retiredBotRuntimeIds);
     const retiredSess = new Set(internal.retiredBotSessionIds);
+    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) retiredSess.add(ledger.engineSessionId);
     const knownRuntimeIds = new Set<string>();
     const knownSessionIds = new Set<string>();
     for (const item of ledger.items) {
@@ -1880,6 +2317,7 @@ export class BotManager {
     ]);
     const retiredRt = new Set(internal.retiredBotRuntimeIds);
     const retiredSess = new Set(internal.retiredBotSessionIds);
+    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) retiredSess.add(ledger.engineSessionId);
     const byKey = new Map<string, BotHistorySessionRecord>();
 
     for (const s of liveSessions) {
@@ -2341,6 +2779,7 @@ export class BotManager {
     const repos = await this.#discoverRepositories(ledger);
     const retiredRt = new Set(internal.retiredBotRuntimeIds);
     const retiredSess = new Set(internal.retiredBotSessionIds);
+    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) retiredSess.add(ledger.engineSessionId);
     const externalSessions = sessions.filter(
       (s) =>
         !this.#isInsideBotHome(s.cwd) && this.#isPathWithinProjectScope(s.cwd, ledger) &&
@@ -3652,12 +4091,17 @@ export class BotManager {
 
   async read(): Promise<HostBotSnapshot> {
     const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
+    const engineKind: BotEngineKind = ledger.engineKind ?? "orbis";
+    const adapter = await this.ensureEngineAdapter();
     const [{ soul, memory }, memoryTopics] = await Promise.all([
       this.#readHomeFiles(),
       readBotMemoryTopics(this.#homeDir),
     ]);
     const cb = this.#callbacks;
     const availableAgents = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const availableEngines: BotEngineOption[] = [
+      ...(cb?.availableEngines?.() ?? [{ kind: "orbis", label: BOT_ENGINE_LABELS.orbis, ready: true }]),
+    ];
     const [modelProbe, rawCandidates] = await Promise.all([
       this.#coreEngine.resolveModel(ledger.modelId).catch(() => ({ ready: false as const, reason: "no_configured_model_credentials" as const })),
       this.#modelResolver.listCandidates().catch(() => []),
@@ -3665,7 +4109,36 @@ export class BotManager {
     const availableModels = rawCandidates.slice(0, 96).map((c) => ({
       id: `${c.provider}/${c.id}`, provider: c.provider, providerLabel: c.providerLabel, modelId: c.id, label: c.label,
     }));
-    const modelLabel = modelProbe.ready ? modelProbe.modelLabel : (ledger.modelId ?? null);
+    let modelLabel: string | null;
+    let modelReady: boolean;
+    let thinkingSnapshot: {
+      supportedThinkingLevels: BotThinkingLevel[];
+      thinkingLevel: BotThinkingLevel;
+    };
+    if (engineKind === "orbis") {
+      modelLabel = modelProbe.ready ? modelProbe.modelLabel : (ledger.modelId ?? null);
+      modelReady = modelProbe.ready;
+      thinkingSnapshot = botThinkingState(modelProbe.ready ? modelProbe.model : null, ledger.thinkingLevel);
+    } else {
+      const cachedCaps = adapter.getCachedCapabilities();
+      const engineOpt = availableEngines.find((e) => e.kind === engineKind);
+      const rawLabel = cachedCaps.modelLabel ?? ledger.engineModel ?? BOT_ENGINE_LABELS[engineKind];
+      modelLabel = rawLabel ? rawLabel.slice(0, 160) : null;
+      modelReady = engineOpt ? engineOpt.ready : cachedCaps.ready;
+      const supported = [
+        ...new Set(
+          (cachedCaps.thinkingLevels ?? [])
+            .map((opt) => BotThinkingLevelSchema.safeParse(opt.value))
+            .filter((res): res is { success: true; data: BotThinkingLevel } => res.success)
+            .map((res) => res.data),
+        ),
+      ];
+      const parsedCurrent = BotThinkingLevelSchema.safeParse(cachedCaps.currentThinking ?? ledger.engineThinking);
+      thinkingSnapshot = {
+        supportedThinkingLevels: supported,
+        thinkingLevel: parsedCurrent.success ? parsedCurrent.data : "off",
+      };
+    }
     const knownDirectories = cb
       ? await this.#discoverAllHostDirectories(ledger).catch(() => [...(ledger.projectDirs ?? [])])
       : [...(ledger.projectDirs ?? [])];
@@ -3693,6 +4166,7 @@ export class BotManager {
     const sessionIds = new Set<string>([this.runtimeId]);
     if (ledger.runtimeId) runtimeIds.add(ledger.runtimeId);
     if (ledger.sessionId) sessionIds.add(ledger.sessionId);
+    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) sessionIds.add(ledger.engineSessionId);
     for (const id of internal.retiredBotRuntimeIds) if (id) runtimeIds.add(id);
     for (const id of internal.retiredBotSessionIds) if (id) sessionIds.add(id);
     const dispatchedRuntimeIds = new Set<string>();
@@ -3714,6 +4188,7 @@ export class BotManager {
     if (cb) {
       const retiredRt = new Set(internal.retiredBotRuntimeIds);
       const retiredSess = new Set(internal.retiredBotSessionIds);
+      if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) retiredSess.add(ledger.engineSessionId);
       externalSessions = liveSessions
         .filter((s) =>
           Boolean(s.runtimeId) && !isBotRuntimeId(s.runtimeId!) && !isBotRuntimeId(s.sessionId) &&
@@ -3788,9 +4263,11 @@ export class BotManager {
       managedSessionIds: [...sessionIds].slice(0, MAX_MANAGED_IDS),
       modelId: ledger.modelId ?? null,
       modelLabel,
-      modelReady: modelProbe.ready,
+      modelReady,
+      engineKind,
+      availableEngines,
       availableModels,
-      ...botThinkingState(modelProbe.ready ? modelProbe.model : null, ledger.thinkingLevel),
+      ...thinkingSnapshot,
       deskDigest: { generatedAt: now, gitReady: true, externalSessions, recentWorkspaces },
       settledRecords: visibleSettledRecords.slice(-64),
       collabGroups: [],
@@ -3818,6 +4295,7 @@ export class BotManager {
       memory?: string;
       memoryTopics?: readonly BotMemoryTopicPatch[];
       modelId?: string | null;
+      engineKind?: BotEngineKind;
       thinkingLevel?: BotThinkingLevel;
     },
     options?: { actor?: "owner" | "bot"; defaultThinkingLevel?: BotThinkingLevel },
@@ -3825,20 +4303,59 @@ export class BotManager {
     if (options?.actor === "bot" && (patch.projectDirs !== undefined || patch.worktreeRoot !== undefined)) {
       return { status: "error", message: "只有用户可以修改 Bot 目录范围", snapshot: await this.read() };
     }
+    if (patch.engineKind !== undefined && options?.actor !== "bot") {
+      const parsedEngine = BotEngineKindSchema.safeParse(patch.engineKind);
+      if (parsedEngine.success) {
+        const currentLedger = await this.#loadLedger();
+        const currentEngine: BotEngineKind = currentLedger.engineKind ?? "orbis";
+        const revisionMatches =
+          patch.expectedRevision === undefined || patch.expectedRevision === currentLedger.revision;
+        if (revisionMatches && parsedEngine.data !== currentEngine) {
+          if (this.#callbacks?.stopForemanRun) {
+            await this.#callbacks.stopForemanRun(this.#botId).catch(() => undefined);
+          } else if (this.#activeAdapter.isRunning()) {
+            await this.#activeAdapter.abort().catch(() => undefined);
+          }
+        }
+      }
+    }
     const result = await this.#queueLedgerWrite(() => this.#applyConfiguration(patch, options));
     if (result.status === "applied") {
-      await this.#callbacks?.refreshForemanMetadata?.(this.#botId).catch(() => undefined);
+      if (result.engineKindChanged) {
+        if (this.#callbacks?.resetForemanSession) {
+          await this.#callbacks.resetForemanSession(this.#botId).catch(() => undefined);
+        } else if (this.#activeEngineKind === "orbis") {
+          await this.#coreEngine.resetSession().catch(() => undefined);
+        }
+      } else {
+        await this.#callbacks?.refreshForemanMetadata?.(this.#botId).catch(() => undefined);
+      }
     }
     const snapshot = await this.read();
     if (result.status === "applied") this.#notify(snapshot);
-    return { ...result, snapshot };
+    return {
+      status: result.status,
+      ...(result.message !== undefined ? { message: result.message } : {}),
+      snapshot,
+    };
   }
 
   async #applyConfiguration(
     patch: Parameters<BotManager["configure"]>[0],
     options: Parameters<BotManager["configure"]>[1],
-  ): Promise<{ status: HostBotResultStatus; message?: string }> {
+  ): Promise<{ status: HostBotResultStatus; message?: string; engineKindChanged?: boolean }> {
     const ledger = await this.#loadLedger();
+    let nextEngineKind: BotEngineKind | undefined;
+    if (patch.engineKind !== undefined) {
+      const parsedEngine = BotEngineKindSchema.safeParse(patch.engineKind);
+      if (!parsedEngine.success) {
+        throw new BotError(`无效的 Bot 引擎类型: ${String(patch.engineKind)}`);
+      }
+      nextEngineKind = parsedEngine.data;
+    }
+    const currentEngineKind: BotEngineKind = ledger.engineKind ?? "orbis";
+    const engineKindChanged = nextEngineKind !== undefined && nextEngineKind !== currentEngineKind;
+    const effectiveEngineKind: BotEngineKind = nextEngineKind ?? currentEngineKind;
     const permissions = patch.codexWorkerPermissions;
     if (permissions !== undefined && (options?.actor !== "owner" || patch.expectedRevision === undefined
       || !BotCodexPermissionsSchema.safeParse(permissions).success || !validCodexWorkerPermissions(permissions, true)
@@ -3854,7 +4371,7 @@ export class BotManager {
     const modelId = patch.modelId === undefined ? (ledger.modelId ?? null) : patch.modelId?.trim().slice(0, 160) || null;
     const modelChanged = modelId !== (ledger.modelId ?? null);
     let level = patch.thinkingLevel ?? options?.defaultThinkingLevel ?? ledger.thinkingLevel;
-    if (modelChanged || patch.thinkingLevel !== undefined || options?.defaultThinkingLevel !== undefined) {
+    if (effectiveEngineKind === "orbis" && (modelChanged || patch.thinkingLevel !== undefined || options?.defaultThinkingLevel !== undefined)) {
       const resolved = await this.#coreEngine.resolveModel(modelId, modelChanged);
       const state = botThinkingState(resolved.model, level);
       if (patch.thinkingLevel !== undefined && !state.supportedThinkingLevels.includes(patch.thinkingLevel)) {
@@ -3973,12 +4490,36 @@ export class BotManager {
     }
     if (modelChanged) {
       ledger.modelId = modelId;
-      await this.#coreEngine.probeModel(modelId);
+      if (effectiveEngineKind === "orbis") {
+        await this.#coreEngine.probeModel(modelId);
+      }
       changed = true;
     }
     if (level !== undefined && (modelChanged || level !== ledger.thinkingLevel)) {
       ledger.thinkingLevel = level;
-      await this.#coreEngine.setThinkingLevel(level);
+      if (effectiveEngineKind === "orbis") {
+        await this.#coreEngine.setThinkingLevel(level);
+      }
+      changed = true;
+    }
+    if (engineKindChanged) {
+      if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) {
+        const retiredSet = new Set(internal.retiredBotSessionIds);
+        if (!retiredSet.has(ledger.engineSessionId)) {
+          retiredSet.add(ledger.engineSessionId);
+          internal.retiredBotSessionIds = [...retiredSet].slice(-MAX_RETIRED_IDS);
+          internalChanged = true;
+        }
+      }
+      changes.engineKind = nextEngineKind!;
+      changes.engineSessionId = null;
+      changes.engineModel = null;
+      changes.engineThinking = null;
+      changes.enginePermissionMode = null;
+      changes.notices = [];
+      if (ledger.suggestions) {
+        changes.suggestions = { seen: ledger.suggestions.seen };
+      }
       changed = true;
     }
     if (patch.worktreeRoot !== undefined) {
@@ -4049,12 +4590,23 @@ export class BotManager {
     }
     if (!changed && !nextDirs) return { status: "unchanged" };
     if (nextDirs) changes.projectDirs = nextDirs;
-    if (nextDirs || changes.enabled === false || changes.lookAroundEnabled === false) {
+    if (nextDirs || changes.enabled === false || changes.lookAroundEnabled === false || engineKindChanged) {
       this.#conversation++;
       if (ledger.suggestions) changes.suggestions = { seen: ledger.suggestions.seen };
     }
     if (internalChanged) await this.#saveInternalState(internal);
-    if (boundaryChanged || changes.allowApprovalDelegation !== undefined) this.#authorizationEpoch++;
+    if (boundaryChanged || changes.allowApprovalDelegation !== undefined || engineKindChanged) this.#authorizationEpoch++;
+    if (engineKindChanged) {
+      if (this.#ensuringAdapter) {
+        await this.#ensuringAdapter.catch(() => undefined);
+      }
+      this.#deliveredBaseline = null;
+      if (this.#activeAdapter !== this.#orbisAdapter) {
+        await this.#activeAdapter.close().catch(() => undefined);
+      } else if (this.#coreEngine.isRunning()) {
+        await this.#coreEngine.abort().catch(() => undefined);
+      }
+    }
     const watches = ledger.items.filter(i => i.origin === "watched");
     if (nextDirs && watches.length && this.#callbacks) {
       const sessions = await this.#callbacks.listSessions();
@@ -4063,18 +4615,33 @@ export class BotManager {
     } else {
       await this.#commitLedger(ledger, changes);
     }
+    if (engineKindChanged) {
+      this.#activeAdapter = this.#buildAdapterFor(nextEngineKind!, ledger);
+      this.#activeEngineKind = nextEngineKind!;
+      this.#activeAdapterBuiltWithoutHost = nextEngineKind! !== "orbis" && this.#callbacks === undefined;
+    }
     if (changes.enabled === false) this.#clearEdges();
-    return { status: "applied" };
+    return { status: "applied", ...(engineKindChanged ? { engineKindChanged: true } : {}) };
   }
 
   async resetSession(): Promise<{ status: HostBotResultStatus; snapshot: HostBotSnapshot }> {
-    const ledger = await this.#loadLedger();
+    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
+    await this.ensureEngineAdapter();
     this.#conversation++;
     this.#deliveredBaseline = null;
     if (ledger.suggestions) delete ledger.suggestions.pending;
     ledger.notices = [];
+    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) {
+      const retiredSet = new Set(internal.retiredBotSessionIds);
+      if (!retiredSet.has(ledger.engineSessionId)) {
+        retiredSet.add(ledger.engineSessionId);
+        internal.retiredBotSessionIds = [...retiredSet].slice(-MAX_RETIRED_IDS);
+        await this.#saveInternalState(internal);
+      }
+    }
+    ledger.engineSessionId = null;
     if (this.#callbacks?.resetForemanSession) await this.#callbacks.resetForemanSession(this.#botId);
-    else await this.#coreEngine.resetSession();
+    else await this.#activeAdapter.resetSession();
     ledger.runtimeId = ledger.enabled ? this.runtimeId : null;
     ledger.sessionId = ledger.enabled ? this.runtimeId : null;
     await this.#saveLedger(ledger);
@@ -4132,10 +4699,15 @@ export class BotManager {
       await cb.ensureForemanOnline(this.#botId);
       if (rawPrompt) await cb.submitForemanPrompt?.(this.#botId, rawPrompt, { directOwner: true });
     } else {
-      await this.#coreEngine.probeModel().catch(() => null);
+      const adapter = await this.ensureEngineAdapter();
+      if (adapter.kind === "orbis") {
+        await this.#coreEngine.probeModel().catch(() => null);
+      }
       if (rawPrompt) {
         const expandedPrompt = await this.expandSkillPrompt(rawPrompt);
-        await this.#coreEngine.setThinkingLevel(ledger.thinkingLevel ?? "medium");
+        if (adapter.kind === "orbis") {
+          await this.#coreEngine.setThinkingLevel(ledger.thinkingLevel ?? "medium");
+        }
         await this.promptFromOwner(rawPrompt, expandedPrompt);
         await this.#reconcileBotDiskAfterTurn(ledger);
       }
@@ -4546,8 +5118,22 @@ export class BotManager {
     if (this.#disposed || !ledger.enabled) return;
     const cb = this.#callbacks;
     if (cb?.submitForemanPrompt) {
-      const model = await this.#coreEngine.resolveModel(ledger.modelId).catch(() => null);
-      if (model?.ready) {
+      const engineKind: BotEngineKind = ledger.engineKind ?? "orbis";
+      let canWake = false;
+      if (engineKind === "orbis") {
+        const model = await this.#coreEngine.resolveModel(ledger.modelId).catch(() => null);
+        canWake = Boolean(model?.ready);
+      } else {
+        const opt = cb.availableEngines?.().find((e) => e.kind === engineKind);
+        if (opt) {
+          canWake = opt.ready;
+        } else {
+          const adapter = await this.ensureEngineAdapter();
+          const cached = adapter.getCachedCapabilities();
+          canWake = cached.ready || (await adapter.getCapabilities().catch(() => cached)).ready;
+        }
+      }
+      if (canWake) {
         const woke = await cb
           .submitForemanPrompt(this.#botId, wakeupPrompt, { displayText, silentTrigger: true })
           .catch(() => false);

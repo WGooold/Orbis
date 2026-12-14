@@ -751,10 +751,6 @@ private struct NavigationRoot: View, Equatable {
                     store.selectHostBot(botId)
                     setDrawer(false)
                 },
-                onCreateBot: { name, avatarId, dirs in
-                    store.createHostBot(name: name, avatarId: avatarId, projectDirs: dirs)
-                    setDrawer(false)
-                },
                 onAddHost: { setDrawer(false); push(.pairing) },
                 onUnpair: { confirmUnpair($0) },
                 onOpenRuntime: { rt in setDrawer(false); openRuntime(rt) },
