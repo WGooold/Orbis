@@ -1923,7 +1923,13 @@ ApplicationWindow {
                             spacing: 15
                             SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "bot", "bar_chart", "cloud"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
                             Label { text: pageButton.pageTitle; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; font.weight: pageButton.navSelected ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
-                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; visible: window.pageHasUpdate(pageButton.pageIndex) }
+                            StatusDot {
+                                visible: pageButton.pageIndex === 9 && (host.geminiMcpEnabled || host.geminiMcpState !== "off")
+                                Layout.rightMargin: 12
+                                color: host.geminiMcpState === "ready" ? Theme.success : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.accent)
+                                syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
+                            }
+                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; Layout.rightMargin: 12; visible: window.pageHasUpdate(pageButton.pageIndex) }
                         }
                         background: Item {
                             Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: false; opacity: (pageButton.hovered || pageButton.activeFocus ? 1 : 0) * (1 - pageButton.selectionProgress); focused: pageButton.activeFocus }
@@ -4983,37 +4989,89 @@ ApplicationWindow {
                         objectName: "geminiMcpPage"
                         visible: window.page === 9
                         Layout.fillWidth: true; spacing: 20
+                        property bool urlCopied: false
+                        property bool codeCopied: false
+                        Timer { id: geminiUrlCopiedTimer; interval: 1800; onTriggered: geminiMcpPage.urlCopied = false }
+                        Timer { id: geminiCodeCopiedTimer; interval: 1800; onTriggered: geminiMcpPage.codeCopied = false }
+
                         Card {
                             objectName: "geminiMcpStatusCard"
                             Layout.fillWidth: true
                             ColumnLayout {
-                                anchors.fill: parent; spacing: 14
+                                anchors.fill: parent; spacing: 18
                                 RowLayout {
-                                    Layout.fillWidth: true; spacing: 14
+                                    Layout.fillWidth: true; spacing: 16
+                                    NodeDisc {
+                                        symbol: "cloud"
+                                        lit: host.geminiMcpEnabled && host.geminiMcpState === "ready"
+                                    }
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 6
-                                        Heading { text: "Gemini 网页端 MCP"; Layout.fillWidth: true }
-                                        Label { text: "允许 Gemini 网页端通过端到端加密隧道控制本机"; color: Theme.inkMuted; font.pixelSize: Theme.body; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                                         RowLayout {
-                                            visible: host.geminiMcpEnabled || host.geminiMcpState !== "off"
-                                            spacing: 8
-                                            StatusDot {
-                                                color: host.geminiMcpState === "ready" ? Theme.success : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.accent)
-                                                syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
+                                            Layout.fillWidth: true; spacing: 10
+                                            Heading { text: "远程连接" }
+                                            Rectangle {
+                                                implicitHeight: 24
+                                                implicitWidth: Theme.capsuleWidth(24, mcpStatePillRow.implicitWidth, true, false, 4, 0)
+                                                radius: 12
+                                                color: host.geminiMcpState === "ready"
+                                                    ? Qt.alpha(Theme.success, Theme.dark ? 0.2 : 0.12)
+                                                    : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert")
+                                                        ? Qt.alpha(Theme.danger, Theme.dark ? 0.2 : 0.12)
+                                                        : (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert")
+                                                            ? Qt.alpha(Theme.accent, Theme.dark ? 0.2 : 0.12)
+                                                            : Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
+                                                RowLayout {
+                                                    id: mcpStatePillRow
+                                                    anchors.centerIn: parent; spacing: 6
+                                                    StatusDot {
+                                                        diameter: 7
+                                                        color: host.geminiMcpState === "ready" ? Theme.success
+                                                            : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert") ? Theme.danger
+                                                            : (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert") ? Theme.accent
+                                                            : Theme.inkFaint
+                                                        syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
+                                                    }
+                                                    Label {
+                                                        font.pixelSize: 12
+                                                        font.weight: Font.Medium
+                                                        color: host.geminiMcpState === "ready" ? Theme.success
+                                                            : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert") ? Theme.danger
+                                                            : (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert") ? Theme.accent
+                                                            : Theme.inkMuted
+                                                        text: host.geminiMcpState === "ready" ? "已就绪 · TLS 1.3"
+                                                            : host.geminiMcpState === "issuing_cert" ? "签发证书中"
+                                                            : host.geminiMcpState === "connecting" ? "连接隧道中"
+                                                            : host.geminiMcpState === "ct_alert" ? "证书异常"
+                                                            : host.geminiMcpState === "error" ? "连接失败"
+                                                            : "未开启"
+                                                    }
+                                                }
                                             }
-                                            Label {
-                                                color: host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.inkMuted
-                                                font.pixelSize: 12
-                                                wrapMode: Text.WordWrap
-                                                Layout.fillWidth: true
-                                                text: host.geminiMcpState === "ready" ? "已就绪，端到端 TLS 1.3 加密连接中"
-                                                    : host.geminiMcpState === "issuing_cert" ? "正在本机签发 HTTPS 证书"
-                                                    : host.geminiMcpState === "connecting" ? "正在连接中继隧道"
-                                                    : host.geminiMcpState === "ct_alert" ? (host.geminiMcpError || "检测到异常证书，已断开隧道")
-                                                    : host.geminiMcpState === "error" ? (host.geminiMcpError || "连接失败")
-                                                    : "未启用"
-                                            }
+                                            Item { Layout.fillWidth: true }
                                         }
+                                        Label {
+                                            text: "允许 Gemini 网页端与手机端通过端到端加密隧道安全调用本机"
+                                            color: Theme.inkMuted
+                                            font.pixelSize: Theme.label
+                                            wrapMode: Text.WordWrap
+                                            Layout.fillWidth: true
+                                        }
+                                        Label {
+                                            visible: (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert") && host.geminiMcpError.length > 0
+                                            text: host.geminiMcpError
+                                            color: Theme.danger
+                                            font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+                                    ActionButton {
+                                        objectName: "openGeminiWebFromGuideBtn"
+                                        text: "打开 Gemini"
+                                        symbol: "open_in_new"
+                                        primary: host.geminiMcpState === "ready" && host.geminiMcpAuthorizedClients > 0
+                                        onClicked: Qt.openUrlExternally("https://gemini.google.com")
                                     }
                                     AgentLatch {
                                         objectName: "toggleGeminiMcpBtn"
@@ -5022,65 +5080,147 @@ ApplicationWindow {
                                         onClicked: host.setGeminiMcpEnabled(!host.geminiMcpEnabled)
                                     }
                                 }
-                                RowLayout {
-                                    visible: host.geminiMcpEnabled && host.geminiMcpUrl.length > 0
-                                    Layout.fillWidth: true; spacing: 10
-                                    Field {
-                                        objectName: "geminiMcpUrlField"
-                                        Layout.fillWidth: true
-                                        readOnly: true
-                                        text: host.geminiMcpUrl
-                                    }
-                                    ActionButton {
-                                        objectName: "copyGeminiMcpUrlBtn"
-                                        text: "复制地址"
-                                        onClicked: host.copyGeminiMcpUrl()
-                                    }
-                                }
-                                RowLayout {
-                                    visible: host.geminiMcpEnabled && host.geminiMcpPairingCode.length > 0
-                                    Layout.fillWidth: true; spacing: 10
-                                    Field {
-                                        objectName: "geminiMcpPairingCodeField"
-                                        Layout.fillWidth: true
-                                        readOnly: true
-                                        text: "一次性授权码：" + host.geminiMcpPairingCode
-                                    }
-                                    ActionButton {
-                                        objectName: "copyGeminiMcpPairingCodeBtn"
-                                        text: "复制授权码"
-                                        onClicked: host.copyGeminiMcpPairingCode()
-                                    }
-                                    ActionButton {
-                                        objectName: "regenerateGeminiMcpPairingCodeBtn"
-                                        text: "换一个"
-                                        onClicked: host.regenerateGeminiMcpPairingCode()
-                                    }
-                                }
-                                RowLayout {
+
+                                Rectangle {
                                     visible: host.geminiMcpEnabled
+                                    Layout.fillWidth: true; height: 1; color: Theme.hairline
+                                }
+
+                                RowLayout {
+                                    visible: host.geminiMcpEnabled && host.geminiMcpUrl.length === 0 && (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert")
                                     Layout.fillWidth: true; spacing: 10
+                                    BusyIndicator { running: visible; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
                                     Label {
-                                        objectName: "geminiMcpAuthSummary"
                                         Layout.fillWidth: true
                                         color: Theme.inkMuted
                                         font.pixelSize: 12
                                         wrapMode: Text.WordWrap
-                                        text: host.geminiMcpAuthorizedClients > 0
-                                            ? ("已授权 " + host.geminiMcpAuthorizedClients + " 个 Gemini 客户端，仅已授权客户端可操作本机")
-                                            : "首次连接需在浏览器授权页输入上方一次性授权码，配对后自动失效"
+                                        text: host.geminiMcpState === "issuing_cert"
+                                            ? "正在本机签发 HTTPS 证书，首次约需 10 至 30 秒，就绪后自动显示接入地址。"
+                                            : "正在建立端到端加密中继隧道，请稍候…"
                                     }
-                                    ActionButton {
-                                        objectName: "newGeminiMcpPairingCodeBtn"
-                                        visible: host.geminiMcpPairingCode.length === 0
-                                        text: "生成新授权码"
-                                        onClicked: host.regenerateGeminiMcpPairingCode()
+                                }
+
+                                ColumnLayout {
+                                    visible: host.geminiMcpEnabled && host.geminiMcpUrl.length > 0
+                                    Layout.fillWidth: true; spacing: 6
+                                    Label {
+                                        text: "MCP 接入地址"
+                                        color: Theme.inkMuted
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
                                     }
-                                    ActionButton {
-                                        objectName: "revokeGeminiMcpGrantsBtn"
-                                        visible: host.geminiMcpAuthorizedClients > 0
-                                        text: "撤销授权"
-                                        onClicked: host.revokeGeminiMcpGrants()
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 10
+                                        Field {
+                                            objectName: "geminiMcpUrlField"
+                                            Layout.fillWidth: true
+                                            readOnly: true
+                                            text: host.geminiMcpUrl
+                                        }
+                                        ActionButton {
+                                            objectName: "copyGeminiMcpUrlBtn"
+                                            primary: host.geminiMcpState === "ready" && host.geminiMcpAuthorizedClients === 0
+                                            symbol: geminiMcpPage.urlCopied ? "check" : "content_copy"
+                                            text: geminiMcpPage.urlCopied ? "已复制" : "复制地址"
+                                            onClicked: {
+                                                host.copyGeminiMcpUrl()
+                                                geminiMcpPage.urlCopied = true
+                                                geminiUrlCopiedTimer.restart()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    visible: host.geminiMcpEnabled && host.geminiMcpPairingCode.length > 0
+                                    Layout.fillWidth: true; spacing: 6
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 8
+                                        Label {
+                                            text: "一次性授权码"
+                                            color: Theme.inkMuted
+                                            font.pixelSize: 12
+                                            font.weight: Font.DemiBold
+                                        }
+                                        Label {
+                                            text: "配对成功后自动失效"
+                                            color: Theme.inkFaint
+                                            font.pixelSize: 12
+                                            Layout.fillWidth: true
+                                        }
+                                    }
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 10
+                                        Field {
+                                            objectName: "geminiMcpPairingCodeField"
+                                            Layout.fillWidth: true
+                                            readOnly: true
+                                            text: host.geminiMcpPairingCode
+                                            font.features: ({ "tnum": 1 })
+                                        }
+                                        ActionButton {
+                                            objectName: "copyGeminiMcpPairingCodeBtn"
+                                            symbol: geminiMcpPage.codeCopied ? "check" : "content_copy"
+                                            text: geminiMcpPage.codeCopied ? "已复制" : "复制授权码"
+                                            onClicked: {
+                                                host.copyGeminiMcpPairingCode()
+                                                geminiMcpPage.codeCopied = true
+                                                geminiCodeCopiedTimer.restart()
+                                            }
+                                        }
+                                        ActionButton {
+                                            objectName: "regenerateGeminiMcpPairingCodeBtn"
+                                            symbol: "refresh"
+                                            text: "换一个"
+                                            onClicked: host.regenerateGeminiMcpPairingCode()
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: host.geminiMcpEnabled
+                                    Layout.fillWidth: true
+                                    implicitHeight: authBarRow.implicitHeight + 20
+                                    radius: Theme.radiusMd
+                                    color: Qt.alpha(Theme.ink, Theme.dark ? 0.06 : 0.035)
+                                    border.width: 1
+                                    border.color: Qt.alpha(Theme.hairline, 0.85)
+                                    RowLayout {
+                                        id: authBarRow
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 14; anchors.rightMargin: 14
+                                        anchors.topMargin: 10; anchors.bottomMargin: 10
+                                        spacing: 10
+                                        SymbolIcon {
+                                            name: "shield"
+                                            color: host.geminiMcpAuthorizedClients > 0 ? Theme.success : Theme.inkMuted
+                                            Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                                        }
+                                        Label {
+                                            objectName: "geminiMcpAuthSummary"
+                                            Layout.fillWidth: true
+                                            color: Theme.inkMuted
+                                            font.pixelSize: 12
+                                            wrapMode: Text.WordWrap
+                                            text: host.geminiMcpAuthorizedClients > 0
+                                                ? ("已授权 " + host.geminiMcpAuthorizedClients + " 个 Gemini 客户端，仅已授权客户端可操作本机")
+                                                : "首次连接需在浏览器授权页输入上方一次性授权码，配对后自动失效"
+                                        }
+                                        ActionButton {
+                                            objectName: "newGeminiMcpPairingCodeBtn"
+                                            visible: host.geminiMcpPairingCode.length === 0
+                                            symbol: "add"
+                                            text: "生成新授权码"
+                                            onClicked: host.regenerateGeminiMcpPairingCode()
+                                        }
+                                        ActionButton {
+                                            objectName: "revokeGeminiMcpGrantsBtn"
+                                            visible: host.geminiMcpAuthorizedClients > 0
+                                            danger: true
+                                            text: "撤销授权"
+                                            onClicked: host.revokeGeminiMcpGrants()
+                                        }
                                     }
                                 }
                             }
@@ -5099,7 +5239,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true; spacing: 10
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 2
-                                        Heading { text: "Gemini 网页端接入指南"; Layout.fillWidth: true }
+                                        Heading { text: "接入指南"; Layout.fillWidth: true }
                                         Label {
                                             text: "6 步完成配对，无需手动配置 OAuth 密钥"
                                             color: Theme.inkMuted
@@ -5116,27 +5256,20 @@ ApplicationWindow {
                                             geminiMcpGuideCard.userToggled = true
                                         }
                                     }
-                                    ActionButton {
-                                        objectName: "openGeminiWebFromGuideBtn"
-                                        text: "打开 Gemini"
-                                        implicitHeight: 34
-                                        font.pixelSize: Theme.caption
-                                        onClicked: Qt.openUrlExternally("https://gemini.google.com")
-                                    }
                                 }
                                 ColumnLayout {
                                     id: geminiMcpGuidePanel
                                     objectName: "geminiMcpGuidePanel"
                                     visible: geminiMcpGuideCard.guideExpanded
                                     Layout.fillWidth: true; spacing: 16
-                                    ColumnLayout {
-                                        Layout.fillWidth: true; spacing: 8
+                                    RowLayout {
+                                        Layout.fillWidth: true; spacing: 10
                                         Label {
-                                            text: "前置条件（看不到 Custom apps 时检查）"
+                                            text: "前置条件"
                                             color: Theme.inkMuted
                                             font.pixelSize: 12
                                             font.weight: Font.DemiBold
-                                            Layout.fillWidth: true
+                                            Layout.alignment: Qt.AlignVCenter
                                         }
                                         Flow {
                                             Layout.fillWidth: true; spacing: 8
@@ -5161,9 +5294,12 @@ ApplicationWindow {
                                             }
                                         }
                                     }
-                                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
-                                    ColumnLayout {
-                                        Layout.fillWidth: true; spacing: 14
+                                    GridLayout {
+                                        id: geminiStepsGrid
+                                        Layout.fillWidth: true
+                                        columns: width >= 660 ? 2 : 1
+                                        columnSpacing: 12
+                                        rowSpacing: 12
                                         Repeater {
                                             model: [
                                                 {
@@ -5193,53 +5329,84 @@ ApplicationWindow {
                                                 {
                                                     step: "5",
                                                     title: "设置工具调用权限",
-                                                    path: "侧栏 Customize（未显示先点 More）→ Connectors → 刚配对的 Orbis 应用 → App actions",
-                                                    note: "确认信任本机的 Orbis MCP 后，将 App actions 下每个工具的下拉选项设为 Always allow（始终允许），减少重复弹窗；部分操作仍需确认。"
+                                                    path: "侧栏 Customize（未显示先点 More）→ Connectors → Orbis → App actions",
+                                                    note: "确认信任后将 App actions 下工具设为 Always allow，减少重复弹窗。"
                                                 },
                                                 {
                                                     step: "6",
                                                     title: "在任务模式下用 @ 调用本机",
                                                     path: "切换至任务模式 → 对话框输入 @ → 选择本机 Orbis 应用",
-                                                    note: "推荐在任务模式下通过 @ 使用该 MCP，可读写文件、搜索目录、查系统信息与跑命令，手机端同步可用。"
+                                                    note: "推荐任务模式下通过 @ 调用，支持文件、目录与命令，手机端同步可用。"
                                                 }
                                             ]
-                                            delegate: RowLayout {
+                                            delegate: Rectangle {
+                                                id: stepTile
                                                 required property var modelData
-                                                Layout.fillWidth: true; spacing: 12
-                                                Rectangle {
-                                                    Layout.preferredWidth: 24; Layout.preferredHeight: 24
-                                                    Layout.alignment: Qt.AlignTop; Layout.topMargin: 1
-                                                    radius: 12
-                                                    color: Qt.alpha(Theme.accent, Theme.dark ? 0.24 : 0.14)
-                                                    Label {
-                                                        anchors.centerIn: parent
-                                                        text: modelData.step
-                                                        color: Theme.accent
-                                                        font.pixelSize: 12
-                                                        font.weight: Font.DemiBold
-                                                    }
-                                                }
+                                                required property int index
+                                                readonly property bool isStepDone: (index === 0 && host.geminiMcpEnabled && host.geminiMcpState === "ready")
+                                                    || (index <= 3 && host.geminiMcpAuthorizedClients > 0)
+                                                readonly property bool isStepCurrent: (index === 0 && !host.geminiMcpEnabled)
+                                                    || (index === 1 && host.geminiMcpEnabled && host.geminiMcpState === "ready" && host.geminiMcpAuthorizedClients === 0)
+                                                Layout.fillWidth: true
+                                                Layout.fillHeight: true
+                                                implicitHeight: stepTileCol.implicitHeight + 28
+                                                radius: Theme.radiusMd
+                                                color: isStepCurrent
+                                                    ? Qt.alpha(Theme.accent, Theme.dark ? 0.1 : 0.05)
+                                                    : Qt.alpha(Theme.ink, Theme.dark ? 0.05 : 0.028)
+                                                border.width: 1
+                                                border.color: isStepCurrent
+                                                    ? Qt.alpha(Theme.accent, 0.45)
+                                                    : Qt.alpha(Theme.hairline, 0.85)
                                                 ColumnLayout {
-                                                    Layout.fillWidth: true; spacing: 5
-                                                    Label {
-                                                        text: modelData.title
-                                                        color: Theme.ink
-                                                        font.pixelSize: Theme.label
-                                                        font.weight: Font.DemiBold
-                                                        wrapMode: Text.WordWrap
-                                                        Layout.fillWidth: true
+                                                    id: stepTileCol
+                                                    anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                                    anchors.margins: 14
+                                                    spacing: 8
+                                                    RowLayout {
+                                                        Layout.fillWidth: true; spacing: 8
+                                                        Rectangle {
+                                                            Layout.preferredWidth: 22; Layout.preferredHeight: 22
+                                                            radius: 11
+                                                            color: stepTile.isStepDone
+                                                                ? Qt.alpha(Theme.success, Theme.dark ? 0.25 : 0.16)
+                                                                : Qt.alpha(Theme.accent, Theme.dark ? 0.24 : 0.14)
+                                                            SymbolIcon {
+                                                                visible: stepTile.isStepDone
+                                                                anchors.centerIn: parent
+                                                                width: 14; height: 14
+                                                                name: "check"
+                                                                color: Theme.success
+                                                            }
+                                                            Label {
+                                                                visible: !stepTile.isStepDone
+                                                                anchors.centerIn: parent
+                                                                text: stepTile.modelData.step
+                                                                color: Theme.accent
+                                                                font.pixelSize: 12
+                                                                font.weight: Font.DemiBold
+                                                            }
+                                                        }
+                                                        Label {
+                                                            text: stepTile.modelData.title
+                                                            color: Theme.ink
+                                                            font.pixelSize: Theme.label
+                                                            font.weight: Font.DemiBold
+                                                            wrapMode: Text.WordWrap
+                                                            Layout.fillWidth: true
+                                                        }
                                                     }
                                                     Rectangle {
                                                         Layout.fillWidth: true
                                                         implicitHeight: pathLbl.implicitHeight + 10
                                                         radius: Theme.radiusXs
-                                                        color: Qt.alpha(Theme.accent, Theme.dark ? 0.12 : 0.07)
+                                                        color: Qt.alpha(Theme.accent, Theme.dark ? 0.13 : 0.075)
                                                         Label {
                                                             id: pathLbl
                                                             anchors.fill: parent
                                                             anchors.leftMargin: 10; anchors.rightMargin: 10
                                                             anchors.topMargin: 5; anchors.bottomMargin: 5
-                                                            text: modelData.path
+                                                            text: stepTile.modelData.path
                                                             color: Theme.accent
                                                             font.pixelSize: 12
                                                             font.weight: Font.Medium
@@ -5247,7 +5414,7 @@ ApplicationWindow {
                                                         }
                                                     }
                                                     Label {
-                                                        text: modelData.note
+                                                        text: stepTile.modelData.note
                                                         color: Theme.inkMuted
                                                         font.pixelSize: 12
                                                         lineHeight: 1.4
@@ -5259,35 +5426,38 @@ ApplicationWindow {
                                         }
                                     }
                                     Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
-                                    ColumnLayout {
-                                        Layout.fillWidth: true; spacing: 8
+                                    GridLayout {
+                                        Layout.fillWidth: true
+                                        columns: width >= 620 ? 3 : 1
+                                        columnSpacing: 14
+                                        rowSpacing: 10
                                         Repeater {
                                             model: [
-                                                { tag: "端到端加密", text: "私钥仅留本机，中继只转发密文，无法查看内容。" },
-                                                { tag: "随时断连", text: "关开关或退出即断开；点「撤销授权」吊销全部客户端。" },
-                                                { tag: "会话失效", text: "授权页 15 分钟有效，超时请关旧标签页并从 Gemini 重试。" }
+                                                { symbol: "lock", tag: "端到端加密", text: "私钥仅留本机，中继只转发密文，无法查看内容。" },
+                                                { symbol: "shield", tag: "随时断连", text: "关开关或退出即断开；点「撤销授权」吊销全部客户端。" },
+                                                { symbol: "history", tag: "会话失效", text: "授权页 15 分钟有效，超时请关旧标签页并从 Gemini 重试。" }
                                             ]
-                                            delegate: RowLayout {
+                                            delegate: ColumnLayout {
                                                 required property var modelData
-                                                Layout.fillWidth: true; spacing: 10
-                                                Rectangle {
-                                                    Layout.alignment: Qt.AlignTop
-                                                    implicitHeight: 22
-                                                    implicitWidth: Math.max(76, Theme.capsuleWidth(22, mcpSecTagLbl.implicitWidth, false, false, 0, 0))
-                                                    radius: 11
-                                                    color: Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.06)
+                                                Layout.fillWidth: true
+                                                Layout.alignment: Qt.AlignTop
+                                                spacing: 4
+                                                RowLayout {
+                                                    spacing: 6
+                                                    SymbolIcon {
+                                                        name: modelData.symbol
+                                                        color: Theme.inkMuted
+                                                        Layout.preferredWidth: 14; Layout.preferredHeight: 14
+                                                    }
                                                     Label {
-                                                        id: mcpSecTagLbl
-                                                        anchors.centerIn: parent
                                                         text: modelData.tag
                                                         color: Theme.ink
                                                         font.pixelSize: 12
-                                                        font.weight: Font.Medium
+                                                        font.weight: Font.DemiBold
                                                     }
                                                 }
                                                 Label {
                                                     Layout.fillWidth: true
-                                                    Layout.alignment: Qt.AlignVCenter
                                                     text: modelData.text
                                                     color: Theme.inkMuted
                                                     font.pixelSize: 12
