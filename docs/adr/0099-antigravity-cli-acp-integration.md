@@ -1,6 +1,6 @@
 # ADR-0099：Antigravity CLI 的 App 客户端接入
 
-日期：2026-11-27 · 状态：AGY-18 撤回 Antigravity 订阅配额查询；保留桌面端官方 CLI 登录与四种认证。修复版未发布，用户验收待完成。
+日期：2026-11-27 · 状态：AGY-23 恢复 Antigravity 订阅配额查询（复用现有协议与移动端按池展示，改用系统原生凭据读取命令且不引入额外原生 npm 依赖）；部署与用户验收待完成。
 
 历史：2026-11-19 的 ACP 草案（原编号 0090，`f13aab5`）及 AGY-01–03（末端 `028936f`）保存在本地 `archive/agy-acp-20261119`。主线的 ADR-0090 已用于 Linux Headless Host；此 ADR 取代 AGY 旧方案，不改变 Linux ADR。
 
@@ -65,9 +65,9 @@ AGY-16 覆盖 AGY-11 原 API-only 认证限制。桌面 Host 默认选择 `oauth
 - 为保留既有 API Key 用户的数据，Key 模式继续使用旧 `stateDir/agy-acp` profile、`~/.gemini` 相对布局和 `orbis-agy` app-data 名称；新认证方式使用 `stateDir/providers/antigravity/<sha256(instanceId)>`，当前单实例身份为 `orbis:agy:default`，目录作为 `GEMINI_HOME`，app-data 为 `antigravity-acp`。Orbis 当前每个 Host 只有一个 AGY 账号槽，不等同于 T3 按多个 provider instance 并存多个账号。个人登录用本地 `SSH_CONNECTION` 标记，引导官方 CLI 将该账号凭据保存在隔离 profile，而不是覆盖共享 OS keyring 项；Enterprise 凭据存储由 CLI 决定。Orbis 不持久化、刷新或跨 profile 转存 OAuth 凭据/code；配额查询会短暂读取 CLI 自有 token 文件或原生 keyring，以内存 access token 直接请求 Google，不把 token/code 放入 Orbis 凭据槽、Host 设置、Relay、日志或诊断。API Key 仍只存系统凭据槽。
 - 登录／退出与 ACP 运行共用每 profile 独占 owner lock。退出通过 CLI 公布的 `auth.logout` 能力完成；重启后由 CLI 在原 profile 中验证现有登录。Host 设置仅保存认证方式与非密钥 GCP 参数。
 - AGY 子进程仅继承必要的 PATH 和平台变量，清除宿主机 `GEMINI_API_KEY`、`GOOGLE_API_KEY`、`GOOGLE_APPLICATION_CREDENTIALS`、GCP project 等认证／计费环境。只有用户选定 Key 模式才传入对应 Key。Agent Platform 无 Key 模式允许 Google SDK 在本机默认凭据目录发现 ADC，不继承 `GOOGLE_APPLICATION_CREDENTIALS`。
-- AGY-16 曾在 Host 实现 Google 账号订阅配额查询；该实现已由 AGY-18 移除。认证方式仍通过既有 provider 投影传递；未协商 `agent.agy` 的旧客户端仍不接收该 Agent。
+- AGY-16 曾在 Host 实现 Google 账号订阅配额查询，AGY-18 一度撤回，AGY-23 已按最新决策恢复。认证方式、订阅支持状态与配额池继续通过既有 provider/quota 投影传递；未协商 `agent.agy` 的旧客户端仍不接收该 Agent。
 
-实现：[`agy-auth.ts`](../../packages/host/src/agy-auth.ts)、[`agy-login.ts`](../../packages/host/src/agy-login.ts)、[`agy-client.ts`](../../packages/host/src/agy-client.ts)、[`acp-client.ts`](../../packages/host/src/acp-client.ts)、[`provider-messages.ts`](../../packages/host/src/provider-messages.ts)、[`host-service.ts`](../../packages/host/src/host-service.ts)、[`HostController`](../../packages/windows-host/src/HostController.cpp)、[`Main.qml`](../../packages/windows-host/src/qml/Main.qml)。Fake CLI 验证不等价于真实 Google 授权或推理。
+实现：[`agy-auth.ts`](../../packages/host/src/agy-auth.ts)、[`agy-login.ts`](../../packages/host/src/agy-login.ts)、[`agy-usage.ts`](../../packages/host/src/agy-usage.ts)、[`agy-client.ts`](../../packages/host/src/agy-client.ts)、[`acp-client.ts`](../../packages/host/src/acp-client.ts)、[`provider-messages.ts`](../../packages/host/src/provider-messages.ts)、[`host-service.ts`](../../packages/host/src/host-service.ts)、[`SubscriptionQuotaSchema`](../../packages/protocol/src/subscription-quota.ts)、[`HostController`](../../packages/windows-host/src/HostController.cpp)、[`Main.qml`](../../packages/windows-host/src/qml/Main.qml)、[`HostState.swift`](../../ios/Orbis/Orbis/HostState.swift)、[`AgentProviders.kt`](../../android/app/src/main/java/com/orbising/orbis/AgentProviders.kt)。Fake CLI 与 mock HTTP 验证不等价于真实 Google 授权、配额服务或推理。
 
 ### AGY-14｜验证与交付
 
@@ -134,3 +134,10 @@ AGY 仍没有建会前模型目录。不得为了探测而另建会话、借用�
 - 仅按配对的 `invoke_subagent`／`manage_subagents` 工具调用及 `CHECKPOINT` 摘要识别子代理与终止关系，忽略普通命令输出中的同名文本；未暴露子会话身份的 `swarm`／`run_workflow`、不可读或超限日志诚实标记部分清单（`availability: "unknown", truncated: true`）；连接前遗留的未完成步骤标记 `unknown`，不误报运行中；断线时保留最后已知列表并标记 `availability: "unknown", truncated: false`。
 - 实现与断言：[`agy-agent-tasks.ts`](../../packages/host/src/agy-agent-tasks.ts)、[`agy-agent-tasks.test.ts`](../../packages/host/src/agy-agent-tasks.test.ts)、[`agy-runtime.ts`](../../packages/host/src/agy-runtime.ts)、[`agy-runtime.test.ts`](../../packages/host/src/agy-runtime.test.ts)、[`agy-approval.ts`](../../packages/host/src/agy-approval.ts)、[`agy-auth.ts`](../../packages/host/src/agy-auth.ts)、[`agy-client.ts`](../../packages/host/src/agy-client.ts)、[`agent-state-facts.test.ts`](../../packages/host/src/agent-state-facts.test.ts)。双端既有 `BackgroundTasksView`／`BackgroundTasksPanel` 与首页摘要无 `agentKind` 限制，无需改动 App（iOS Live Activity 白名单涉及已发版校验兼容，暂不在本项改动）。
 - 自动验证：`npm run typecheck`、改动文件 ESLint 及 11 个 Host 定向测试套件（185 项用例，含协议 18/19 兼容）通过；并对真实 `agy 1.5.20` 隔离 profile 会话日志做离线只读回放核验通过。部署与用户验收：尚未覆盖安装本机 `/Applications/OrbisHost.app`，待用户确认后部署并真机验收。
+
+### AGY-23｜恢复 Antigravity 订阅配额查询
+
+- 恢复 [`agy-usage.ts`](../../packages/host/src/agy-usage.ts) 与 `DesktopRuntime`／`HostService` 的 AGY 订阅配额查询接线：`oauth-personal` 与 `oauth-business` 经验证后通过 `provider.list` 和 `providers` 域通告 `subscriptionSupported: true`，并响应 `provider.subscription`；API Key 与 Agent Platform 继续返回不支持，不伪装为订阅额度。
+- 仍只读取 CLI 隔离 profile 的 `antigravity-oauth-token`（`oauth-business` 缺失文件时按需只读原生 keyring 的 `gemini:antigravity`），不持久化、不刷新、不复制 OAuth 凭据；改用平台自带命令（macOS `/usr/bin/security` 且遵循 `ORBIS_NO_KEYCHAIN=1`、Linux `secret-tool`、Windows PowerShell 只读 `CredReadW`/`CredFree`）替代 `@napi-rs/keyring` 与 `ffi-rs`，不引入额外原生 npm 依赖。
+- 复用既有 `SubscriptionQuotaSchema`（含可选 `pools`）及 iOS／Android 现有按池展示，不修改协议版本。
+- 实现与断言：[`agy-usage.ts`](../../packages/host/src/agy-usage.ts)、[`agy-usage.test.ts`](../../packages/host/src/agy-usage.test.ts)、[`desktop-runtime.ts`](../../packages/host/src/desktop-runtime.ts)、[`host-service.ts`](../../packages/host/src/host-service.ts)、[`host-service.test.ts`](../../packages/host/src/host-service.test.ts)。部署与用户验收：待完成。
