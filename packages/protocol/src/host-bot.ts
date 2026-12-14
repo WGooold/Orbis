@@ -74,6 +74,18 @@ export type BotItemOrigin = z.infer<typeof BotItemOriginSchema>;
 export const BotThinkingLevelSchema = z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 export type BotThinkingLevel = z.infer<typeof BotThinkingLevelSchema>;
 
+export const BOT_ENGINE_KINDS = ["orbis", "claude", "codex", "agy", "pi"] as const;
+export const BotEngineKindSchema = z.enum(BOT_ENGINE_KINDS);
+export type BotEngineKind = z.infer<typeof BotEngineKindSchema>;
+
+export const BotEngineOptionSchema = z.strictObject({
+  kind: BotEngineKindSchema,
+  label: z.string().min(1).max(64),
+  ready: z.boolean(),
+  reason: z.string().max(200).optional(),
+});
+export type BotEngineOption = z.infer<typeof BotEngineOptionSchema>;
+
 const RequestIdSchema = z.string().min(1).max(128);
 const NonEmptyIdSchema = z.string().min(1).max(128).refine((v) => v.trim().length > 0, "identifier must not be blank");
 
@@ -318,6 +330,7 @@ export const BotSummarySchema = z.strictObject({
   homeDir: z.string().min(1).max(4096).optional(),
   modelLabel: z.string().max(160).nullable().optional(),
   modelReady: z.boolean().optional(),
+  engineKind: BotEngineKindSchema.optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   allowApprovalDelegation: z.boolean().optional(),
   runningCount: z.number().int().nonnegative().max(1024),
@@ -383,6 +396,8 @@ export const HostBotSnapshotSchema = z.strictObject({
   modelId: z.string().min(1).max(160).nullable().optional(),
   modelLabel: z.string().max(160).nullable().optional(),
   modelReady: z.boolean().optional(),
+  engineKind: BotEngineKindSchema.optional(),
+  availableEngines: z.array(BotEngineOptionSchema).max(8).optional(),
   availableModels: z.array(BotModelOptionSchema).max(128).optional(),
   supportedThinkingLevels: z.array(BotThinkingLevelSchema).max(BotThinkingLevelSchema.options.length).optional(),
   /** Missing on older Hosts and when neither Codex source is launchable. */
@@ -414,6 +429,7 @@ export const HostBotCreateSchema = z.strictObject({
   avatarColor: z.string().max(32).nullable().optional(),
   avatarId: BotAvatarIdSchema.nullable().optional(),
   modelId: z.string().min(1).max(160).nullable().optional(),
+  engineKind: BotEngineKindSchema.optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   allowApprovalDelegation: z.boolean().optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
@@ -460,6 +476,7 @@ export const HostBotConfigureSchema = z.strictObject({
   memory: z.string().max(65_536).optional(),
   memoryTopics: z.array(BotMemoryTopicPatchSchema).max(32).optional(),
   modelId: z.string().min(1).max(160).nullable().optional(),
+  engineKind: BotEngineKindSchema.optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
 });

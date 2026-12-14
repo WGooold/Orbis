@@ -805,12 +805,19 @@ private final class PreviewTransport: OrbisTransport {
     private var botSoul = "优先在隔离分支完成改动并验证。"
     private var botMemory = "仓库根目录位于 /Projects/orbis。"
     private var botSessionId = "bot-session-1"
+    private var botEnginesById: [String: String] = [
+        "default": "claude",
+        "reviewer": "codex",
+        "design-guard": "orbis",
+        "release-ops": "pi",
+    ]
     private var resourceOrphanCleaned = false
     private var workspaceRenames: [String: String] = [:]
     private var resourceTerminatedIds: Set<String> = []
     private func previewBotSummaries() -> [[String: Any]] {
         let args = ProcessInfo.processInfo.arguments
-        guard args.contains("--preview-bot-sidebar") || args.contains("--preview-bot-sidebar-long") else {
+        let multiEngine = args.contains("--preview-bot-multi-engine")
+        guard multiEngine || args.contains("--preview-bot-sidebar") || args.contains("--preview-bot-sidebar-long") else {
             return []
         }
         var list: [[String: Any]] = [
@@ -872,6 +879,14 @@ private final class PreviewTransport: OrbisTransport {
                 "projectDirs": ["/Projects/release-pipeline"],
             ],
         ]
+        if multiEngine {
+            list = list.map { row in
+                var copy = row
+                let id = (row["id"] as? String) ?? "default"
+                copy["engineKind"] = botEnginesById[id] ?? "orbis"
+                return copy
+            }
+        }
         if args.contains("--preview-bot-sidebar-long") {
             list += [
                 ["id": "docs-keeper", "name": "文档与架构守护者", "avatarId": "cloud", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:docs", "runningCount": 0, "needsYouCount": 0, "isDefault": false, "projectDirs": ["/Projects/orbis/docs"]],
@@ -1086,6 +1101,17 @@ private final class PreviewTransport: OrbisTransport {
             snapshot["settledRecords"] = archive.filter { !closedWorkbenchRecords.contains($0["id"]!) }
             snapshot["deskDigest"] = ["externalSessions": [["runtimeId": "discover", "agentKind": "pi",
                                         "title": "未跟踪会话", "status": "running", "cwd": "/test"]]]
+        }
+        if ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") {
+            snapshot["engineKind"] = botEnginesById[botActiveId] ?? "orbis"
+            snapshot["availableEngines"] = [
+                ["kind": "orbis", "label": "Orbis Bot", "ready": true],
+                ["kind": "claude", "label": "Claude Code", "ready": true],
+                ["kind": "codex", "label": "Codex", "ready": true],
+                ["kind": "agy", "label": "Antigravity", "ready": false, "reason": "待登录"],
+                ["kind": "pi", "label": "Pi", "ready": false, "reason": "未安装"],
+            ]
+            snapshot["knownDirectories"] = ["/Projects/orbis", "/Projects/api-server", "/Projects/web-app"]
         }
         return snapshot
     }
@@ -1379,6 +1405,28 @@ private final class PreviewTransport: OrbisTransport {
                 }
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-background-tasks") { runtimes[0]["agentKind"] = "claude"; runtimes[0]["name"] = "Claude Code" }
+            if ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") {
+                runtimes[0]["agentKind"] = "pi"
+                runtimes[0]["name"] = "Orbis Bot"
+                runtimes[0]["model"] = ["provider": "claude", "id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5"]
+                runtimes[0]["permissionManagement"] = [
+                    "summary": "手动审批",
+                    "details": "每次敏感操作均需确认",
+                    "tone": "restricted",
+                    "settings": [
+                        [
+                            "id": "permissionMode",
+                            "label": "权限模式",
+                            "currentValue": "default",
+                            "options": [
+                                ["value": "default", "label": "手动审批", "description": "敏感工具调用前请求确认"],
+                                ["value": "acceptEdits", "label": "允许编辑", "description": "自动允许工作区文件修改"],
+                                ["value": "bypassPermissions", "label": "跳过权限检查", "description": "完全放行本会话工具调用"],
+                            ],
+                        ]
+                    ],
+                ]
+            }
             let launchableDshOnly = ProcessInfo.processInfo.arguments.contains("--preview-launchable-dsh")
             let managedDial = ProcessInfo.processInfo.arguments.contains("--preview-agent-enablement")
             let managedExtensions = ProcessInfo.processInfo.arguments.contains("--preview-agent-extensions")
@@ -1426,12 +1474,28 @@ private final class PreviewTransport: OrbisTransport {
                     self?.receive?(["type": "runtime.offline", "runtimeId": "preview-codex"], "ctl")
                 }
             }
-            self.event(["type": "runtime.capabilities", "capabilities": ["commands": [
+            var previewCommands: [[String: Any]] = [
                 ["name": "quit", "source": "builtin", "description": "关闭会话"],
-                ["name": "model", "source": "builtin", "description": "切换当前模型", "argument": ["kind": "select", "required": true, "options": [["value": "model-a", "label": "默认模型"]]]],
+                ["name": "model", "source": "builtin", "description": "切换当前模型", "argument": ["kind": "select", "required": true, "options": ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") ? [
+                    ["value": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5"],
+                    ["value": "claude-opus-4-5", "label": "Claude Opus 4.5"],
+                    ["value": "claude-haiku-4-5", "label": "Claude Haiku 4.5"],
+                ] : [["value": "model-a", "label": "默认模型"]]]],
                 ["name": "compact", "source": "builtin", "description": "压缩会话上下文"],
                 ["name": "tree", "source": "builtin", "description": "历史与分支", "argument": ["kind": "tree", "required": true, "options": self.treeOptions]]
-            ]]])
+            ]
+            if ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") {
+                previewCommands.insert(
+                    ["name": "thinking", "source": "builtin", "description": "思考深度", "argument": ["kind": "select", "required": true, "options": [
+                        ["value": "low", "label": "低"],
+                        ["value": "medium", "label": "中"],
+                        ["value": "high", "label": "高"],
+                        ["value": "max", "label": "极高"],
+                    ]]],
+                    at: 2
+                )
+            }
+            self.event(["type": "runtime.capabilities", "capabilities": ["commands": previewCommands]])
             for runtime in runtimes.compactMap({ $0["runtimeId"] as? String }) where runtime != "preview-codex" {
                 self.event(["type": "runtime.capabilities", "capabilities": ["commands": [
                     ["name": "quit", "source": "builtin", "description": "关闭会话"]
@@ -1895,9 +1959,12 @@ private final class PreviewTransport: OrbisTransport {
         } else if object["type"] as? String == "host.bot.configure" {
             if let soul = object["soul"] as? String { botSoul = soul }
             if let memory = object["memory"] as? String { botMemory = memory }
+            if let engineKind = object["engineKind"] as? String, !engineKind.isEmpty {
+                botEnginesById[botActiveId] = engineKind
+            }
             botRevision += 1
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
-                      "snapshot": previewBotSnapshot()], "ctl")
+                      "status": "applied", "snapshot": previewBotSnapshot()], "ctl")
         } else if object["type"] as? String == "host.bot.reset" {
             botRevision += 1
             botSessionId = "bot-session-\(botRevision)"

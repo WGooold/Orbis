@@ -2196,6 +2196,10 @@ void HostController::applyHostBot(const QJsonObject &snapshot, bool forceSwitch)
             m_hostBot.insert(QStringLiteral("availableModels"), snapshot.value("availableModels").toVariant());
             touched = true;
         }
+        if (snapshot.contains("availableEngines")) {
+            m_hostBot.insert(QStringLiteral("availableEngines"), snapshot.value("availableEngines").toVariant());
+            touched = true;
+        }
         if (m_hostBot.value("modelId").toString().trimmed().isEmpty()) {
             if (snapshot.contains("modelReady")) {
                 m_hostBot.insert(QStringLiteral("modelReady"), snapshot.value("modelReady").toVariant());
@@ -2257,15 +2261,27 @@ void HostController::selectBot(const QString &botId) {
             optimistic.insert(QStringLiteral("items"), QVariantList{});
             optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
-            optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.remove(QStringLiteral("deskDigest"));
             optimistic.remove(QStringLiteral("supportedThinkingLevels"));
             optimistic.remove(QStringLiteral("modelId"));
-            optimistic.insert(QStringLiteral("modelLabel"), matchedSummary.value(QStringLiteral("modelLabel")));
-            optimistic.insert(QStringLiteral("thinkingLevel"), matchedSummary.value(QStringLiteral("thinkingLevel")));
+            optimistic.remove(QStringLiteral("modelReady"));
+            optimistic.insert(QStringLiteral("modelReady"), true);
+            const QString summaryModelLabel = matchedSummary.value(QStringLiteral("modelLabel")).toString().trimmed();
+            if (!summaryModelLabel.isEmpty()) {
+                optimistic.insert(QStringLiteral("modelLabel"), summaryModelLabel);
+            } else {
+                optimistic.remove(QStringLiteral("modelLabel"));
+            }
+            const QString summaryThinking = matchedSummary.value(QStringLiteral("thinkingLevel")).toString().trimmed();
+            if (!summaryThinking.isEmpty()) {
+                optimistic.insert(QStringLiteral("thinkingLevel"), summaryThinking);
+            } else {
+                optimistic.remove(QStringLiteral("thinkingLevel"));
+            }
             optimistic.remove(QStringLiteral("codexWorkerPermissionSettings"));
             optimistic.remove(QStringLiteral("soul"));
             optimistic.remove(QStringLiteral("memory"));
+            optimistic.remove(QStringLiteral("memoryTopics"));
         }
         if (!optimistic.isEmpty()) {
             optimistic.insert(QStringLiteral("botId"), target);
@@ -2274,6 +2290,8 @@ void HostController::selectBot(const QString &botId) {
                 optimistic.insert(QStringLiteral("templates"), m_hostBot.value(QStringLiteral("templates")));
             if (m_hostBot.contains(QStringLiteral("availableModels")))
                 optimistic.insert(QStringLiteral("availableModels"), m_hostBot.value(QStringLiteral("availableModels")));
+            if (m_hostBot.contains(QStringLiteral("availableEngines")))
+                optimistic.insert(QStringLiteral("availableEngines"), m_hostBot.value(QStringLiteral("availableEngines")));
             if (m_hostBot.contains(QStringLiteral("knownDirectories")))
                 optimistic.insert(QStringLiteral("knownDirectories"), m_hostBot.value(QStringLiteral("knownDirectories")));
             if (!matchedSummary.isEmpty()) {
@@ -2292,6 +2310,8 @@ void HostController::selectBot(const QString &botId) {
                 if (matchedSummary.contains(QStringLiteral("decisionMode"))) optimistic.insert(QStringLiteral("decisionMode"), matchedSummary.value(QStringLiteral("decisionMode")));
                 if (matchedSummary.contains(QStringLiteral("allowApprovalDelegation"))) optimistic.insert(QStringLiteral("allowApprovalDelegation"), matchedSummary.value(QStringLiteral("allowApprovalDelegation")));
                 if (matchedSummary.contains(QStringLiteral("projectDirs"))) optimistic.insert(QStringLiteral("projectDirs"), matchedSummary.value(QStringLiteral("projectDirs")));
+                const QString summaryEngine = matchedSummary.value(QStringLiteral("engineKind")).toString().trimmed();
+                optimistic.insert(QStringLiteral("engineKind"), summaryEngine.isEmpty() ? QStringLiteral("orbis") : summaryEngine);
             }
             if (m_hostBot != optimistic) {
                 m_hostBot = optimistic;
@@ -2301,7 +2321,7 @@ void HostController::selectBot(const QString &botId) {
     }
     loadBot(target);
 }
-void HostController::createBot(const QString &name, const QString &templateId, const QString &soul, const QString &avatarColor, const QString &avatarId, const QVariantList &projectDirs) {
+void HostController::createBot(const QString &name, const QString &templateId, const QString &soul, const QString &avatarColor, const QString &avatarId, const QVariantList &projectDirs, const QString &engineKind) {
     if (!m_bridgeReady) return;
     QJsonObject params;
     if (!name.trimmed().isEmpty()) params.insert("name", name.trimmed());
@@ -2317,6 +2337,7 @@ void HostController::createBot(const QString &name, const QString &templateId, c
         }
         if (!dirsArr.isEmpty()) params.insert("projectDirs", dirsArr);
     }
+    if (!engineKind.trimmed().isEmpty()) params.insert("engineKind", engineKind.trimmed());
     command("bot.create", params, [this](const QJsonValue &value) {
         const auto res = value.toObject();
         applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res, true);

@@ -50,10 +50,13 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Scaffold
@@ -96,6 +99,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
@@ -122,8 +126,210 @@ internal fun botStatusSummary(snap: HostBotSnapshotUi?): String {
     if (board.personalCount > 0) return L10n.tr("待确认")
     if (board.runningCount > 0 || board.needsYouCount > 0) return L10n.tr("进行中")
     if (snap.status == "running") return L10n.tr("整理中")
-    if (!snap.modelReady) return L10n.tr("等待配置模型")
+    if (snap.engineKind == "orbis") {
+        if (!snap.modelReady) return L10n.tr("等待配置模型")
+    } else {
+        snap.externalEngineUnavailableReason()?.let { return L10n.tr(it) }
+    }
     return L10n.tr("空闲")
+}
+
+@Composable
+private fun OrbisBotEngineBadge(
+    engineKind: String,
+    modifier: Modifier = Modifier,
+) {
+    if (engineKind.isBlank() || engineKind == "orbis") return
+    val palette = LocalOrbisPalette.current
+    val brand = knownAgentBrand(engineKind)
+    val tint = brand?.accent() ?: palette.muted
+    val dark = LocalOrbisDarkTheme.current
+    if (brand != null) {
+        Box(
+            modifier = modifier
+                .size(20.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(tint.copy(alpha = if (dark) 0.18f else 0.11f))
+                .testTag("orbis-bot-engine-badge-$engineKind"),
+            contentAlignment = Alignment.Center,
+        ) {
+            AgentIcon(
+                brand = brand,
+                modifier = Modifier.size(13.dp),
+                description = botEngineDisplayName(engineKind),
+            )
+        }
+        return
+    }
+    Text(
+        text = botEngineDisplayName(engineKind),
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Medium,
+        color = tint,
+        maxLines = 1,
+        softWrap = false,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(tint.copy(alpha = if (dark) 0.16f else 0.10f))
+            .padding(horizontal = 6.dp, vertical = 1.dp)
+            .testTag("orbis-bot-engine-badge-$engineKind"),
+    )
+}
+
+@Composable
+private fun OrbisBotEngineIconOption(
+    option: BotEngineOptionUi,
+    selected: Boolean,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = LocalOrbisPalette.current
+    val available = option.ready
+    val selectable = enabled && (available || selected)
+    val brand = if (option.kind == "orbis") null else knownAgentBrand(option.kind)
+    val iconAlpha = if (selected) (if (available) 1f else 0.6f) else (if (available) 0.4f else 0.25f)
+    val accessibilityText = if (!available && !option.reason.isNullOrBlank()) {
+        "${option.label}，${L10n.tr(option.reason)}"
+    } else {
+        option.label
+    }
+    Box(
+        modifier = modifier
+            .size(RemoteUi.TouchTarget)
+            .testTag("orbis-bot-engine-${option.kind}")
+            .orbisKeyboardFocus()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                enabled = selectable,
+                role = Role.RadioButton,
+                onClick = { if (!selected) onSelect(option.kind) },
+            )
+            .semantics {
+                this.selected = selected
+                this.contentDescription = accessibilityText
+            },
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .size(36.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (selected) AgentIconRecess(Modifier.fillMaxSize(), CircleShape)
+            if (brand != null) {
+                AgentIcon(
+                    brand = brand,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { alpha = iconAlpha },
+                    description = null,
+                    tintOverride = if (selected && available) null else palette.faint,
+                )
+            } else {
+                Icon(
+                    OrbisSymbols.Bot,
+                    contentDescription = null,
+                    tint = if (selected && available) palette.accent else palette.faint,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { alpha = iconAlpha },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun OrbisBotEnginePicker(
+    options: List<BotEngineOptionUi>,
+    selectedKind: String,
+    enabled: Boolean = true,
+    onSelect: (String) -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val effectiveOptions = options.ifEmpty { DEFAULT_BOT_ENGINE_OPTIONS }
+    val selectedOption = effectiveOptions.firstOrNull { it.kind == selectedKind }
+    val selectedUnavailable = selectedOption != null && !selectedOption.ready
+    val selectedLabel = selectedOption?.label ?: botEngineDisplayName(selectedKind)
+    val selectedBrandColor = when {
+        selectedUnavailable -> palette.muted
+        selectedKind == "orbis" -> palette.accent
+        else -> knownAgentBrand(selectedKind)?.accent() ?: palette.accent
+    }
+    val engineName: @Composable (Modifier) -> Unit = { mod ->
+        Box(
+            modifier = mod.heightIn(min = RemoteUi.TouchTarget),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            Text(
+                text = selectedLabel,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = selectedBrandColor,
+                textAlign = TextAlign.End,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("orbis-bot-engine-picker"),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            L10n.tr("驱动底座"),
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = palette.muted,
+        )
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val inlineName = effectiveOptions.size <= 5 && maxWidth >= 324.dp
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    effectiveOptions.forEach { option ->
+                        OrbisBotEngineIconOption(
+                            option = option,
+                            selected = option.kind == selectedKind,
+                            enabled = enabled,
+                            onSelect = onSelect,
+                        )
+                    }
+                    if (inlineName) {
+                        engineName(Modifier.weight(1f))
+                    }
+                }
+                if (!inlineName) {
+                    Text(
+                        text = selectedLabel,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = selectedBrandColor,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (selectedUnavailable && !selectedOption?.reason.isNullOrBlank()) {
+            Text(
+                text = L10n.tr(selectedOption!!.reason!!),
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.muted,
+            )
+        }
+    }
 }
 
 private fun botShortRepoName(path: String): String =
@@ -510,7 +716,7 @@ internal fun OrbisBotTopBar(
     sharedWorkspaceOpen: Boolean = false,
     sharedWorkspaceUnread: Boolean = false,
     onSelectBot: ((String) -> Unit)? = null,
-    onCreateBot: ((String?, String?, List<String>) -> Unit)? = null,
+    onCreateBot: ((String?, String?, List<String>, String?) -> Unit)? = null,
     onOpenDrawer: (() -> Unit)? = null,
     showDrawerButton: Boolean = false,
 ) {
@@ -641,14 +847,23 @@ internal fun OrbisBotTopBar(
                             .padding(horizontal = 2.dp, vertical = 2.dp),
                         verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
                     ) {
-                        Text(
-                            snap?.name ?: "Orbis Bot",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = palette.ink,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                snap?.name ?: "Orbis Bot",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            if (snap != null && snap.engineKind != "orbis") {
+                                OrbisBotEngineBadge(engineKind = snap.engineKind)
+                            }
+                        }
                         val baseStatus = formatBotProjectScope(snap?.projectDirs.orEmpty())?.takeIf { it.isNotEmpty() }
                             ?.let { "$it · ${botStatusSummary(snap)}" }
                             ?: botStatusSummary(snap)
@@ -662,13 +877,17 @@ internal fun OrbisBotTopBar(
                                 showStatusLabel = true,
                             )
                         } else {
+                            val engineWarning = snap != null && (
+                                snap.externalEngineUnavailableReason() != null ||
+                                    (snap.engineKind == "orbis" && !snap.modelReady)
+                                )
                             Text(
                                 buildString {
                                     append(baseStatus)
                                     if (!resolvedModel.isNullOrBlank()) append("  ").append(resolvedModel)
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (effectiveStatus == "needs_you") palette.warning else palette.muted,
+                                color = if (effectiveStatus == "needs_you" || engineWarning) palette.warning else palette.muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -842,14 +1061,23 @@ internal fun OrbisBotTopBar(
                                         modifier = Modifier.weight(1f),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
-                                        Text(
-                                            item.name,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            color = if (selected) palette.accent else palette.ink,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                item.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (selected) palette.accent else palette.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (item.engineKind != "orbis") {
+                                                OrbisBotEngineBadge(engineKind = item.engineKind)
+                                            }
+                                        }
                                         Text(
                                             itemSummary,
                                             style = MaterialTheme.typography.labelSmall,
@@ -887,9 +1115,11 @@ internal fun OrbisBotTopBar(
             OrbisBotCreateDialog(
                 state = state,
                 model = model,
+                connected = state.e2eReady,
                 onDismiss = { createDialogOpen = false },
-                onCreateBot = { name, avatar, dirs ->
-                    onCreateBot(name, avatar, dirs)
+                onCreateBot = { name, avatar, dirs, engine ->
+                    if (!state.e2eReady || state.botBusy) return@OrbisBotCreateDialog
+                    onCreateBot(name, avatar, dirs, engine)
                     createDialogOpen = false
                 },
             )
@@ -903,12 +1133,16 @@ internal fun OrbisBotCreateDialog(
     state: RemoteState,
     model: RemoteViewModel?,
     onDismiss: () -> Unit,
-    onCreateBot: (String?, String?, List<String>) -> Unit,
+    onCreateBot: (String?, String?, List<String>, String?) -> Unit,
+    connected: Boolean = state.e2eReady,
 ) {
     val palette = LocalOrbisPalette.current
     var newName by remember { mutableStateOf("") }
+    var selectedEngineKind by remember { mutableStateOf("orbis") }
     var selectedAvatar by remember { mutableStateOf("rocket") }
     var selectedProjectDirs by remember { mutableStateOf(emptyList<String>()) }
+    val engineOptions = state.botSnapshot.resolvedAvailableEngines()
+    val maxBodyHeight = (LocalConfiguration.current.screenHeightDp.dp - 220.dp).coerceIn(180.dp, 520.dp)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -922,7 +1156,11 @@ internal fun OrbisBotCreateDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth().testTag("orbis-bot-create-dialog"),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = maxBodyHeight)
+                    .verticalScroll(rememberScrollState())
+                    .testTag("orbis-bot-create-dialog"),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 OrbisBotProjectDirsSection(
@@ -943,6 +1181,12 @@ internal fun OrbisBotCreateDialog(
                     placeholder = { Text(L10n.tr("留空则按首个项目目录自动命名")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("orbis-bot-create-name"),
+                )
+                OrbisBotEnginePicker(
+                    options = engineOptions,
+                    selectedKind = selectedEngineKind,
+                    enabled = connected && !state.botBusy,
+                    onSelect = { selectedEngineKind = it },
                 )
                 Text(L10n.tr("头像"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -971,9 +1215,13 @@ internal fun OrbisBotCreateDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    onCreateBot(newName.trim().ifEmpty { null }, selectedAvatar, selectedProjectDirs)
+                    if (!connected || state.botBusy || selectedProjectDirs.isEmpty()) return@TextButton
+                    val engineArg = selectedEngineKind.takeIf {
+                        it != "orbis" || !state.botSnapshot?.availableEngines.isNullOrEmpty()
+                    }
+                    onCreateBot(newName.trim().ifEmpty { null }, selectedAvatar, selectedProjectDirs, engineArg)
                 },
-                enabled = !state.botBusy && selectedProjectDirs.isNotEmpty(),
+                enabled = connected && !state.botBusy && selectedProjectDirs.isNotEmpty(),
                 modifier = Modifier.testTag("orbis-bot-create-confirm"),
             ) { Text(L10n.tr("创建项目 Bot")) }
         },
@@ -1025,7 +1273,7 @@ internal fun OrbisBotDrawer(
     onUnpairHost: (String) -> Unit,
     onAddHost: () -> Unit,
     onSelectBot: (String) -> Unit,
-    onCreateBot: (String?, String?, List<String>) -> Unit,
+    onCreateBot: (String?, String?, List<String>, String?) -> Unit,
     onOpenRuntime: (RuntimeSummary) -> Unit,
     onOpenSessions: () -> Unit,
     onOpenProviders: () -> Unit,
@@ -1394,14 +1642,23 @@ internal fun OrbisBotDrawer(
                                         modifier = Modifier.weight(1f),
                                         verticalArrangement = Arrangement.spacedBy(2.dp),
                                     ) {
-                                        Text(
-                                            item.name,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                            color = if (selected) palette.accent else if (item.enabled) palette.ink else palette.muted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                item.name,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (selected) palette.accent else if (item.enabled) palette.ink else palette.muted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (item.engineKind != "orbis") {
+                                                OrbisBotEngineBadge(engineKind = item.engineKind)
+                                            }
+                                        }
                                         Text(
                                             itemSummary,
                                             style = MaterialTheme.typography.labelSmall,
@@ -1535,9 +1792,11 @@ internal fun OrbisBotDrawer(
         OrbisBotCreateDialog(
             state = state,
             model = model,
+            connected = state.e2eReady,
             onDismiss = { createDialogOpen = false },
-            onCreateBot = { name, avatar, dirs ->
-                onCreateBot(name, avatar, dirs)
+            onCreateBot = { name, avatar, dirs, engine ->
+                if (!state.e2eReady || state.botBusy) return@OrbisBotCreateDialog
+                onCreateBot(name, avatar, dirs, engine)
                 createDialogOpen = false
             },
         )
@@ -3079,7 +3338,7 @@ private fun OrbisBotColdChat(
                         },
                         onOpenBotSettings = onOpenBotSettings,
                         onSelectBot = { model.selectHostBot(it) },
-                        onCreateBot = { n, a, dirs -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs) },
+                        onCreateBot = { n, a, dirs, engine -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs, engineKind = engine) },
                         onOpenDrawer = onOpenDrawer,
                         showDrawerButton = showDrawerButton,
                     )
@@ -3175,6 +3434,7 @@ private fun OrbisBotColdChat(
                     .padding(horizontal = 20.dp, vertical = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
+                val engineNotReady = snap?.externalEngineUnavailableReason() != null
                 NeumorphSurface(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -3190,11 +3450,11 @@ private fun OrbisBotColdChat(
                     ) {
                         OrbisBotCharacterAvatar(
                             avatarId = snap?.avatarId,
-                            status = if (!state.botError.isNullOrBlank()) "failed" else if (waking) "running" else "idle",
+                            status = if (!state.botError.isNullOrBlank()) "failed" else if (waking) "running" else if (engineNotReady) "needs_you" else "idle",
                             size = 56.dp,
                             showStatusDot = true,
                             ringColor = palette.material.lift,
-                            animated = state.botError.isNullOrBlank(),
+                            animated = state.botError.isNullOrBlank() && !engineNotReady,
                         )
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(
@@ -3210,7 +3470,11 @@ private fun OrbisBotColdChat(
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (!state.botError.isNullOrBlank()) palette.danger else palette.ink,
+                                    color = when {
+                                        !state.botError.isNullOrBlank() -> palette.danger
+                                        engineNotReady -> palette.warning
+                                        else -> palette.ink
+                                    },
                                 )
                                 if (waking) {
                                     CircularProgressIndicator(
@@ -3222,7 +3486,8 @@ private fun OrbisBotColdChat(
                             }
                             Text(
                                 state.botError?.takeIf(String::isNotBlank)
-                                    ?: L10n.tr("可跨仓库派发任务或跟踪电脑上的现有会话"),
+                                    ?: if (engineNotReady && snap != null) botEngineDisplayName(snap.engineKind)
+                                    else L10n.tr("可跨仓库派发任务或跟踪电脑上的现有会话"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (!state.botError.isNullOrBlank()) palette.danger else palette.muted,
                             )
@@ -3297,6 +3562,12 @@ internal fun OrbisBotSettingsSheet(
     var draftTopics by remember { mutableStateOf(emptyMap<String, String>()) }
     var selectedAvatarId by rememberSaveable { mutableStateOf("mochi") }
     var savedAvatarId by rememberSaveable { mutableStateOf("mochi") }
+    var selectedEngineKind by rememberSaveable { mutableStateOf("orbis") }
+    var savedEngineKind by rememberSaveable { mutableStateOf("orbis") }
+    var confirmEngineSwitchOpen by remember { mutableStateOf(false) }
+    var confirmDiscardOpen by remember { mutableStateOf(false) }
+    var sheetResetNonce by remember { mutableIntStateOf(0) }
+    var showCodexPermissionInfo by remember(state.hostId, snap?.botId) { mutableStateOf(false) }
     var editedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var savedProjectDirs by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var allowApprovalDelegation by rememberSaveable { mutableStateOf(false) }
@@ -3345,6 +3616,7 @@ internal fun OrbisBotSettingsSheet(
             val nextTopicNames = snap.memoryTopics.map { it.topic }
             val nextSavedTopics = snap.memoryTopics.associate { it.topic to it.content }
             val nextAvatarId = resolvedBotAvatarId(snap.avatarId)
+            val nextEngineKind = snap.engineKind.ifBlank { "orbis" }
             val nextPerms = snap.codexWorkerPermissions
 
             if (isInitial) {
@@ -3352,6 +3624,9 @@ internal fun OrbisBotSettingsSheet(
                 memoryText = snap.memory
                 draftTopics = nextSavedTopics
                 selectedAvatarId = nextAvatarId
+                selectedEngineKind = nextEngineKind
+                confirmEngineSwitchOpen = false
+                confirmDiscardOpen = false
                 editedProjectDirs = snap.projectDirs
                 allowApprovalDelegation = snap.allowApprovalDelegation
                 autoTidyUp = snap.autoTidyUp
@@ -3366,6 +3641,8 @@ internal fun OrbisBotSettingsSheet(
                 if (soulText == savedSoul) soulText = snap.soul
                 if (memoryText == savedMemory) memoryText = snap.memory
                 if (selectedAvatarId == savedAvatarId) selectedAvatarId = nextAvatarId
+                if (selectedEngineKind == savedEngineKind) selectedEngineKind = nextEngineKind
+                if (selectedEngineKind == nextEngineKind) confirmEngineSwitchOpen = false
                 if (editedProjectDirs == savedProjectDirs) editedProjectDirs = snap.projectDirs
                 if (allowApprovalDelegation == savedAllowApprovalDelegation) allowApprovalDelegation = snap.allowApprovalDelegation
                 if (autoTidyUp == savedAutoTidyUp) autoTidyUp = snap.autoTidyUp
@@ -3387,6 +3664,7 @@ internal fun OrbisBotSettingsSheet(
             topicNames = nextTopicNames
             savedTopics = nextSavedTopics
             savedAvatarId = nextAvatarId
+            savedEngineKind = nextEngineKind
             savedProjectDirs = snap.projectDirs
             savedAllowApprovalDelegation = snap.allowApprovalDelegation
             savedAutoTidyUp = snap.autoTidyUp
@@ -3423,7 +3701,35 @@ internal fun OrbisBotSettingsSheet(
         )
     }
 
-    OrbisBottomSheet(onDismissRequest = onDismiss, maxHeightFraction = 0.88f) {
+    val isDirty = loadedRevision >= 0 && snap != null && snap.botId == loadedBotId && (
+        soulText != savedSoul ||
+            memoryText != savedMemory ||
+            topicNames.any { topic -> (draftTopics[topic] ?: savedTopics[topic].orEmpty()) != savedTopics[topic].orEmpty() } ||
+            allowApprovalDelegation != savedAllowApprovalDelegation ||
+            autoTidyUp != savedAutoTidyUp ||
+            lookAroundEnabled != savedLookAroundEnabled ||
+            selectedAvatarId != savedAvatarId ||
+            editedProjectDirs != savedProjectDirs ||
+            selectedEngineKind != savedEngineKind ||
+            (permissionSettings.isNotEmpty() && workerPermissions != snap.codexWorkerPermissions)
+        )
+    val sheetScrollState = rememberScrollState()
+
+    key(sheetResetNonce) {
+    OrbisBottomSheet(
+        onDismissRequest = {
+            if (isDirty) {
+                confirmDiscardOpen = true
+                sheetResetNonce++
+            } else {
+                onDismiss()
+            }
+        },
+        maxHeightFraction = 0.88f,
+    ) {
+        BackHandler(enabled = isDirty && !confirmDiscardOpen) {
+            confirmDiscardOpen = true
+        }
         Column(
             Modifier
                 .fillMaxWidth()
@@ -3439,10 +3745,16 @@ internal fun OrbisBotSettingsSheet(
                     color = palette.ink,
                     modifier = Modifier.weight(1f),
                 )
-                NeumorphIconButton(onClick = onDismiss, icon = OrbisSymbols.Close, contentDescription = L10n.tr("关闭"), compact = true)
+                NeumorphIconButton(
+                    onClick = { if (isDirty) confirmDiscardOpen = true else onDismiss() },
+                    icon = OrbisSymbols.Close,
+                    contentDescription = L10n.tr("关闭"),
+                    compact = true,
+                    modifier = Modifier.testTag("orbis-bot-settings-close"),
+                )
             }
             Column(
-                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                Modifier.weight(1f, fill = false).verticalScroll(sheetScrollState),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3473,18 +3785,59 @@ internal fun OrbisBotSettingsSheet(
                     isDefaultBot = snap?.isDefault ?: true,
                 )
 
+                OrbisBotEnginePicker(
+                    options = snap.resolvedAvailableEngines(),
+                    selectedKind = selectedEngineKind,
+                    enabled = state.e2eReady && !state.botBusy,
+                    onSelect = { selectedEngineKind = it },
+                )
+
                 if (permissionSettings.isNotEmpty()) {
                     val summary = permissionSettings.mapNotNull { setting ->
                         setting.options.find { it.value.isNotEmpty() && it.value == workerPermissions[setting.id] }?.let {
                             "${L10n.hostText(setting.label)}: ${L10n.hostText(it.label)}"
                         }
                     }.joinToString(" · ").ifEmpty { L10n.hostText("跟随原生默认") }
-                    NeumorphTextButton(L10n.tr("Codex 子会话权限"), { editingPermissions = true },
-                        enabled = state.e2eReady && !state.botBusy, dismissOnClick = false,
-                        modifier = Modifier.fillMaxWidth().testTag("orbis-bot-codex-permissions"))
-                    Text(summary, style = MaterialTheme.typography.bodyMedium, color = palette.ink)
-                    Text(L10n.tr("新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。"),
-                        style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            NeumorphTextButton(
+                                L10n.tr("Codex 子会话权限"),
+                                { editingPermissions = true },
+                                enabled = state.e2eReady && !state.botBusy,
+                                dismissOnClick = false,
+                                modifier = Modifier.weight(1f).testTag("orbis-bot-codex-permissions"),
+                            )
+                            IconButton(
+                                onClick = { showCodexPermissionInfo = !showCodexPermissionInfo },
+                                modifier = Modifier
+                                    .size(RemoteUi.TouchTarget)
+                                    .testTag("orbis-bot-codex-permissions-info"),
+                            ) {
+                                Icon(
+                                    imageVector = if (showCodexPermissionInfo) Icons.Filled.Info else Icons.Outlined.Info,
+                                    contentDescription = L10n.tr("查看说明"),
+                                    tint = if (showCodexPermissionInfo) palette.accent else palette.muted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        Text(summary, style = MaterialTheme.typography.bodyMedium, color = palette.ink)
+                        if (showCodexPermissionInfo) {
+                            Text(
+                                L10n.tr("新建可写 Codex 任务和协作节点默认请求完全访问，不改变审批策略。生效后可联网，文件读写不受工作区限制，仍受电脑账户权限约束。可改选工作区可写、只读或跟随原生默认。"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.muted,
+                                modifier = Modifier.testTag("orbis-bot-codex-permissions-help"),
+                            )
+                        }
+                    }
                 }
 
                 NeumorphSurface(
@@ -3727,6 +4080,86 @@ internal fun OrbisBotSettingsSheet(
                     },
                 )
             }
+            fun submitSettingsSave(target: HostBotSnapshotUi) {
+                val soulPatch = soulText.takeIf { v -> v != savedSoul }
+                val memoryPatch = memoryText.takeIf { v -> v != savedMemory }
+                val topicPatches = topicNames.mapNotNull { topic ->
+                    val draftVal = draftTopics[topic] ?: savedTopics[topic].orEmpty()
+                    if (draftVal != savedTopics[topic].orEmpty()) HostBotMemoryTopicPatch(topic, draftVal) else null
+                }
+                val delegationPatch = allowApprovalDelegation.takeIf { v -> v != savedAllowApprovalDelegation }
+                val tidyPatch = autoTidyUp.takeIf { v -> v != savedAutoTidyUp }
+                val lookAroundPatch = lookAroundEnabled.takeIf { v -> v != savedLookAroundEnabled }
+                val avatarPatch = selectedAvatarId.takeIf { v -> v != savedAvatarId }
+                val dirsPatch = editedProjectDirs.takeIf { v -> v != savedProjectDirs }
+                val enginePatch = selectedEngineKind.takeIf { v -> v != savedEngineKind }
+                val permPatch = workerPermissions.takeIf { values ->
+                    permissionSettings.isNotEmpty() && values != target.codexWorkerPermissions
+                }
+                if (soulPatch == null && memoryPatch == null && topicPatches.isEmpty() &&
+                    delegationPatch == null && tidyPatch == null && lookAroundPatch == null &&
+                    avatarPatch == null && dirsPatch == null && enginePatch == null && permPatch == null
+                ) {
+                    onDismiss()
+                    return
+                }
+                pendingSaveResultSeq = state.botResultSequence
+                model.configureHostBot(
+                    rev = target.revision,
+                    soul = soulPatch,
+                    mem = memoryPatch,
+                    allowApprovalDelegation = delegationPatch,
+                    codexWorkerPermissions = permPatch,
+                    autoTidyUp = tidyPatch,
+                    lookAroundEnabled = lookAroundPatch,
+                    avatarId = avatarPatch,
+                    projectDirs = dirsPatch,
+                    memoryTopics = topicPatches.takeIf { list -> list.isNotEmpty() },
+                    engineKind = enginePatch,
+                )
+            }
+            if (confirmDiscardOpen) {
+                AlertDialog(
+                    onDismissRequest = { confirmDiscardOpen = false },
+                    title = { Text(L10n.tr("放弃更改"), fontWeight = FontWeight.SemiBold) },
+                    text = {},
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                confirmDiscardOpen = false
+                                onDismiss()
+                            },
+                            modifier = Modifier.testTag("orbis-bot-discard-confirm"),
+                        ) { Text(L10n.tr("放弃更改"), color = palette.danger) }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { confirmDiscardOpen = false },
+                            modifier = Modifier.testTag("orbis-bot-discard-cancel"),
+                        ) { Text(L10n.tr("取消")) }
+                    },
+                )
+            }
+            if (confirmEngineSwitchOpen && selectedEngineKind != savedEngineKind && snap != null) {
+                AlertDialog(
+                    onDismissRequest = { confirmEngineSwitchOpen = false },
+                    title = { Text(L10n.tr("切换底座"), fontWeight = FontWeight.SemiBold) },
+                    text = { Text(L10n.tr("切换底座将开启新对话，记忆与工作台任务会保留。")) },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                confirmEngineSwitchOpen = false
+                                submitSettingsSave(snap)
+                            },
+                            enabled = state.e2eReady && !state.botBusy && snap.botId == loadedBotId,
+                            modifier = Modifier.testTag("orbis-bot-engine-switch-confirm"),
+                        ) { Text(L10n.tr("确认切换")) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmEngineSwitchOpen = false }) { Text(L10n.tr("取消")) }
+                    },
+                )
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End)) {
                 NeumorphTextButton(
                     L10n.tr("开启新对话"),
@@ -3738,41 +4171,12 @@ internal fun OrbisBotSettingsSheet(
                 NeumorphTextButton(
                     L10n.tr("保存"),
                     {
-                        snap?.let {
-                            val soulPatch = soulText.takeIf { v -> v != savedSoul }
-                            val memoryPatch = memoryText.takeIf { v -> v != savedMemory }
-                            val topicPatches = topicNames.mapNotNull { topic ->
-                                val draftVal = draftTopics[topic] ?: savedTopics[topic].orEmpty()
-                                if (draftVal != savedTopics[topic].orEmpty()) HostBotMemoryTopicPatch(topic, draftVal) else null
+                        snap?.let { currentSnap ->
+                            if (selectedEngineKind != savedEngineKind) {
+                                confirmEngineSwitchOpen = true
+                            } else {
+                                submitSettingsSave(currentSnap)
                             }
-                            val delegationPatch = allowApprovalDelegation.takeIf { v -> v != savedAllowApprovalDelegation }
-                            val tidyPatch = autoTidyUp.takeIf { v -> v != savedAutoTidyUp }
-                            val lookAroundPatch = lookAroundEnabled.takeIf { v -> v != savedLookAroundEnabled }
-                            val avatarPatch = selectedAvatarId.takeIf { v -> v != savedAvatarId }
-                            val dirsPatch = editedProjectDirs.takeIf { v -> v != savedProjectDirs }
-                            val permPatch = workerPermissions.takeIf { values ->
-                                permissionSettings.isNotEmpty() && values != it.codexWorkerPermissions
-                            }
-                            if (soulPatch == null && memoryPatch == null && topicPatches.isEmpty() &&
-                                delegationPatch == null && tidyPatch == null && lookAroundPatch == null &&
-                                avatarPatch == null && dirsPatch == null && permPatch == null
-                            ) {
-                                onDismiss()
-                                return@let
-                            }
-                            pendingSaveResultSeq = state.botResultSequence
-                            model.configureHostBot(
-                                rev = it.revision,
-                                soul = soulPatch,
-                                mem = memoryPatch,
-                                allowApprovalDelegation = delegationPatch,
-                                codexWorkerPermissions = permPatch,
-                                autoTidyUp = tidyPatch,
-                                lookAroundEnabled = lookAroundPatch,
-                                avatarId = avatarPatch,
-                                projectDirs = dirsPatch,
-                                memoryTopics = topicPatches.takeIf { list -> list.isNotEmpty() },
-                            )
                         }
                     },
                     modifier = Modifier.testTag("orbis-bot-save"),
@@ -3782,6 +4186,7 @@ internal fun OrbisBotSettingsSheet(
                 )
             }
         }
+    }
     }
 }
 

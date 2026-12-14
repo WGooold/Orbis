@@ -4398,7 +4398,12 @@ final class HostConnection: ObservableObject {
             }
             if !requestId.hasPrefix("host-bot:") && !requestId.hasPrefix("host-bot-dis:") {
                 let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
-                botError = (trimmed?.isEmpty == false ? trimmed : nil) ?? L10n.tr("唤醒 Bot 失败，请重试")
+                let isConfigMutation = requestId.hasPrefix("host-bot-cfg:")
+                    || requestId.hasPrefix("host-bot-create:")
+                    || requestId.hasPrefix("host-bot-del:")
+                    || requestId.hasPrefix("host-bot-rst:")
+                let fallback = isConfigMutation ? L10n.tr("保存 Bot 设置失败") : L10n.tr("唤醒 Bot 失败，请重试")
+                botError = (trimmed?.isEmpty == false ? trimmed : nil) ?? fallback
             }
             if let cb = botOpenCallbacks.removeValue(forKey: requestId) {
                 cb(nil)
@@ -4826,7 +4831,7 @@ final class HostConnection: ObservableObject {
             recordConnectionEvent("protocol.error.unowned: " + String(describing: message))
         case "host.bot.snapshot":
             guard channel != nil else { return }
-            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshotPreservingEngines(snapDict, fallback: botSnapshot) {
                 if let prevCached = botSnapshotsById[parsed.botId], prevCached.revision > 0, parsed.revision < prevCached.revision {
                     if parsed.botId == selectedBotId { return } // Late read after a confirmed edit.
                 } else {
@@ -4840,6 +4845,9 @@ final class HostConnection: ObservableObject {
                     if !parsed.templates.isEmpty { cur.templates = parsed.templates }
                     if !parsed.knownDirectories.isEmpty { cur.knownDirectories = parsed.knownDirectories }
                     if !parsed.availableModels.isEmpty { cur.availableModels = parsed.availableModels }
+                    if !parsed.availableEngines.isEmpty && ((snapDict["availableEngines"] as? [[String: Any]]) != nil || cur.availableEngines.isEmpty) {
+                        cur.availableEngines = parsed.availableEngines
+                    }
                     if cur.modelId == nil {
                         cur.modelReady = parsed.modelReady
                         if parsed.modelId == nil { cur.modelLabel = parsed.modelLabel }
@@ -4883,12 +4891,12 @@ final class HostConnection: ObservableObject {
             let reqId = message["requestId"] as? String ?? ""
             if reqId.hasPrefix("host-bot:close:") {
                 finishWorkbenchClose(reqId, status: message["status"] as? String,
-                                     snapshot: (message["snapshot"] as? [String: Any]).flatMap(parseHostBotSnapshot))
+                                     snapshot: (message["snapshot"] as? [String: Any]).flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) })
                 return
             }
             if reqId.hasPrefix("host-bot:scope:") {
                 finishBotFolderSave(reqId, status: message["status"] as? String,
-                                    snapshot: (message["snapshot"] as? [String: Any]).flatMap(parseHostBotSnapshot),
+                                    snapshot: (message["snapshot"] as? [String: Any]).flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) },
                                     error: message["message"] as? String)
                 return
             }
@@ -4903,6 +4911,17 @@ final class HostConnection: ObservableObject {
                     botOpenCallbacks.removeValue(forKey: reqId)?(nil)
                     return
                 }
+            }
+            let matchesPendingRequest = !reqId.isEmpty && reqId == botPendingRequestId
+            let snapDict = message["snapshot"] as? [String: Any]
+            let hasExplicitEngines = (snapDict?["availableEngines"] as? [[String: Any]]) != nil
+            let mergedSnapshot = snapDict.flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) }
+            if !isOpen, let merged = mergedSnapshot, merged.botId != selectedBotId, !matchesPendingRequest {
+                botSnapshotsById[merged.botId] = merged
+                prefetchedBotSnapshotIds.insert(merged.botId)
+                mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
+                prefetchFleetBotsIfNeeded()
+                return
             }
             if reqId == botPendingRequestId || botPendingRequestId == nil {
                 botRequestTimeout?.cancel()
@@ -4921,11 +4940,15 @@ final class HostConnection: ObservableObject {
             }
             botLastResultStatus = status
             botResultSequence &+= 1
-            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
-                botSnapshotsById[parsed.botId] = parsed
-                prefetchedBotSnapshotIds.insert(parsed.botId)
-                if status != "error" { selectedBotId = parsed.botId }
-                botSnapshot = parsed
+            if let merged = mergedSnapshot {
+                botSnapshotsById[merged.botId] = merged
+                prefetchedBotSnapshotIds.insert(merged.botId)
+                if status == "error" && merged.botId != selectedBotId {
+                    mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
+                } else {
+                    if status != "error" { selectedBotId = merged.botId }
+                    botSnapshot = merged
+                }
             }
             let rawAct = message["activated"] as? [String: Any]
             let act = status == "error" || status == "conflict" ? nil : parseHostBotActivated(rawAct)
@@ -6351,6 +6374,33 @@ final class HostConnection: ObservableObject {
         resourceError = nil
     }
 
+    private func parseHostBotSnapshotPreservingEngines(_ dict: [String: Any], fallback: HostBotSnapshotUi? = nil) -> HostBotSnapshotUi? {
+        guard var parsed = parseHostBotSnapshot(dict) else { return nil }
+        if (dict["availableEngines"] as? [[String: Any]]) == nil {
+            let preserved = ((fallback ?? botSnapshot)?.availableEngines.isEmpty == false ? (fallback ?? botSnapshot)?.availableEngines : nil)
+                ?? (botSnapshotsById[parsed.botId]?.availableEngines.isEmpty == false ? botSnapshotsById[parsed.botId]?.availableEngines : nil)
+            if let preserved {
+                parsed.availableEngines = preserved
+            }
+        }
+        return parsed
+    }
+
+    private func mergeFleetBotFields(from incoming: HostBotSnapshotUi, hasExplicitEngines: Bool) {
+        guard var cur = botSnapshot else { return }
+        if !incoming.bots.isEmpty { cur.bots = incoming.bots }
+        if !incoming.templates.isEmpty { cur.templates = incoming.templates }
+        if !incoming.knownDirectories.isEmpty { cur.knownDirectories = incoming.knownDirectories }
+        if !incoming.availableModels.isEmpty { cur.availableModels = incoming.availableModels }
+        if !incoming.availableEngines.isEmpty && (hasExplicitEngines || cur.availableEngines.isEmpty) {
+            cur.availableEngines = incoming.availableEngines
+        }
+        cur.managedRuntimeIds = cur.managedRuntimeIds.union(incoming.managedRuntimeIds)
+        cur.managedSessionIds = cur.managedSessionIds.union(incoming.managedSessionIds)
+        botSnapshotsById[cur.botId] = cur
+        botSnapshot = cur
+    }
+
     func refreshHostBot(botId: String? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         let target = botId ?? selectedBotId
@@ -6443,12 +6493,12 @@ final class HostConnection: ObservableObject {
         refreshHostBot(botId: target)
     }
 
-    func createHostBot(name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) {
+    func createHostBot(name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, engineKind: String? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-create:" + UUID().uuidString
-        if !transport.send(buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, name: name, templateId: templateId, soul: soul, avatarColor: avatarColor, avatarId: avatarId, projectDirs: projectDirs)) {
+        if !transport.send(buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, name: name, templateId: templateId, soul: soul, avatarColor: avatarColor, avatarId: avatarId, projectDirs: projectDirs, engineKind: engineKind)) {
             botBusy = false
             return
         }
@@ -6508,12 +6558,12 @@ final class HostConnection: ObservableObject {
         scheduleBotRequestTimeout(reqId, nanoseconds: botOpenTimeoutNanoseconds, timeoutMessage: L10n.tr("唤醒 Bot 超时，请重试"))
     }
 
-    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, memoryTopics: [HostBotMemoryTopicPatch]? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil) {
+    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, memoryTopics: [HostBotMemoryTopicPatch]? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil, engineKind: String? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-cfg:" + UUID().uuidString
-        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions)) {
+        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions, engineKind: engineKind)) {
             botBusy = false
             return
         }

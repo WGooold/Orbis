@@ -32,6 +32,7 @@ import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEna
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
 import { BotError, BotWorkerStartupError, type BotHostCallbacks, type BotManager, type BotPendingApproval } from "./bot-manager.js";
+import { BOT_ENGINE_LABELS } from "./bot-engine.js";
 import type { SessionVersion } from "./bot-suggestions.js";
 import type { BotArchiveOutcome, BotSessionTarget } from "./bot-history.js";
 import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
@@ -106,6 +107,7 @@ import {
   type AgentExtensionsSnapshot,
   type HostBotSnapshot,
   type BotDispatchItem,
+  type BotEngineOption,
   type AgentKind,
   type HostProviderSummary,
   type AgentSessionSummary,
@@ -196,7 +198,7 @@ import { readFullSessionEntry } from "./session-entry-read.js";
 import { NotificationStore } from "./notification-store.js";
 import { HostRelayClient, type HostRelayState, type RelayAuthenticationError } from "./relay-client.js";
 import { browseDirectory, listPiSessions } from "./sessions.js";
-import { ActivationError, SessionSpawner } from "./spawner.js";
+import { ActivationError, SessionSpawner, resolvePiCommand } from "./spawner.js";
 import { ClaudeStartupBlocked } from "./claude-startup.js";
 import { SessionArchiveError } from "./session-archive.js";
 import { ProviderManager, ProviderError } from "./provider-manager.js";
@@ -464,7 +466,16 @@ export class HostService {
   readonly #managedDshLaunchable = new Set<DshKind>();
   readonly #managedCodexLaunchable = new Set<"codex" | "codexDesktop">();
   readonly #managedAgents = new AgentLifecycleRegistry({
-    pi: { start: async lease => this.#options.prepareLocalAgent?.("pi", lease), stop: async () => { this.#loopback?.disconnectRuntimes("agent_disabled"); } },
+    pi: {
+      start: async lease => {
+        await this.#options.prepareLocalAgent?.("pi", lease);
+        if (lease.isCurrent()) void this.#probePiLaunchable(lease.isCurrent);
+      },
+      stop: async () => {
+        this.#piLaunchable = false;
+        this.#loopback?.disconnectRuntimes("agent_disabled");
+      },
+    },
     claude: {
       start: async lease => {
         await this.#options.prepareLocalAgent?.("claude", lease);
@@ -517,12 +528,15 @@ export class HostService {
   /** A new view cannot reuse an old view's known revisions, including on same-host downgrade. */
   readonly #deviceViewEpochs = new Map<string, string>();
   readonly #workspaceViews = new Map<AgentView, HostWorkspacesState>();
+  readonly #claudeConfigDir: string;
   readonly #claudeBridge: ClaudeHookBridge;
   readonly #claudeModsBridge: ClaudeModsBridge;
   readonly #claudeBackend: ClaudeBackend;
   readonly #claudePublishedRuntimes = new Set<string>();
   readonly #claudeRejections = new Map<string, number>();
   #claudeLaunchable = false;
+  #piLaunchable = false;
+  #piProbeInFlight: Promise<boolean> | undefined;
   #claudeModsSweep: ReturnType<typeof setInterval> | undefined;
   readonly #downloads: HostDownloadService;
   readonly #uploads: HostUploadService;
@@ -1144,6 +1158,7 @@ export class HostService {
     });
     const claudeOptions = options.claude;
     const claudeConfig = claudeConfigDir(claudeOptions?.configDir ?? process.env.CLAUDE_CONFIG_DIR);
+    this.#claudeConfigDir = claudeConfig;
     this.#claudeBackend = new ClaudeBackend({ bridge: this.#claudeBridge, modsBridge: this.#claudeModsBridge,
       runtimeIds: () => [...new Set([...this.#claudeBridge.runtimeIds(), ...this.#claudeModsBridge.runtimeIds()])],
       ...(claudeOptions === undefined ? {} : {
@@ -1321,6 +1336,17 @@ export class HostService {
   #startManagedAgy(lease: AgentLifecycleLease, autoStart = true): void {
     if (!this.#options.createAgyRuntime || !lease.isCurrent() || this.#agy) return;
     const runtime = this.#agy = this.#options.createAgyRuntime(this.#identity.hostId);
+    for (const sid of this.#botWorkerSessions) {
+      if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
+    }
+    void this.#seedBotOwnedTargets()
+      .then((owned) => {
+        if (this.#agy !== runtime) return;
+        for (const sid of owned.sessionIds) {
+          if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
+        }
+      })
+      .catch(() => undefined);
     this.#backends.push(runtime);
     lease.signal.addEventListener("abort", () => runtime.revoke(), { once: true });
     const current = () => lease.isCurrent() && this.#agy === runtime && !this.#providerFactsClosing;
@@ -1344,6 +1370,7 @@ export class HostService {
       if (!current()) return;
       this.#invalidateCatalog();
       this.#broadcastDeviceReady(AGY_KIND);
+      void this.#botBackend?.refreshAllBots();
       if (runtime.isReady()) { connected = true; return; }
       // One transport-only reconnect after losing a previously verified backend.
       // Never reload a turn or repeat a create/send; explicit actions can retry readiness.
@@ -1386,6 +1413,12 @@ export class HostService {
   async #ensureAgyReady(current: () => boolean): Promise<void> {
     if (!current()) throw new AgentLaunchRevoked();
     const runtime = this.#agy;
+    if (runtime) {
+      const botOwned = await this.#seedBotOwnedTargets().catch(() => undefined);
+      for (const sid of botOwned?.sessionIds ?? this.#botWorkerSessions) {
+        if (isAgyId(sid)) runtime.registerHiddenSessionId(sid);
+      }
+    }
     await runtime?.start();
     if (!current()) throw new AgentLaunchRevoked();
     if (!runtime?.isReady() || runtime !== this.#agy)
@@ -1689,6 +1722,7 @@ export class HostService {
     this.#options.log?.(`Codex 后端已就绪（runtimeId=${runtime.runtimeId}）`);
     this.#invalidateCatalog();
     this.#broadcastDeviceReady();
+    void this.#botBackend?.refreshAllBots();
   }
 
   /** Remove the terminal Codex backend (paused or being replaced). Terminal sessions go offline. */
@@ -1704,6 +1738,7 @@ export class HostService {
     if (this.#options.codexRuntime === runtime) delete this.#options.codexRuntime;
     this.#invalidateCatalog();
     this.#broadcastDeviceReady();
+    void this.#botBackend?.refreshAllBots();
   }
 
   /** Attach a newly connected desktop proxy and immediately publish its capability. */
@@ -2109,7 +2144,12 @@ export class HostService {
       const owned = await manager.collectOwnedTargets().catch(() => ({ homeDirs: [] as string[], runtimeIds: [] as string[], sessionIds: [] as string[] }));
       for (const dir of owned.homeDirs) if (dir) homeDirs.push(dir);
       for (const rid of owned.runtimeIds) if (rid && !isBotRuntimeId(rid)) this.#botWorkerRuntimes.add(rid);
-      for (const sid of owned.sessionIds) if (sid && !isBotRuntimeId(sid)) this.#botWorkerSessions.add(sid);
+      for (const sid of owned.sessionIds) {
+        if (sid && !isBotRuntimeId(sid)) {
+          this.#botWorkerSessions.add(sid);
+          if (isAgyId(sid)) this.#agy?.registerHiddenSessionId(sid);
+        }
+      }
     }
     return {
       homeDirs,
@@ -2604,6 +2644,7 @@ export class HostService {
     await this.#options.botManager?.warmup().catch(() => undefined);
     await this.#botBackend?.warmupAllEnabled().catch(() => undefined);
     void this.#hermes?.discover().catch(() => undefined);
+    if (this.#options.botManager && !this.#disabledSources.has("pi")) void this.#probePiLaunchable();
     if (!this.#managedPolicy) void this.#startClaudeBridge();
     this.#modelLifecycle = "starting";
     this.refreshHostFacts();
@@ -2686,7 +2727,25 @@ export class HostService {
         ...(this.#options.log === undefined ? {} : { log: this.#options.log }),
         ...(this.#options.codexLaunch === undefined ? {} : { onCodexLaunch: this.#options.codexLaunch }),
         admitRuntime: () => !this.#disabledSources.has("pi") && !this.#providerFactsClosing,
-        ...(this.#options.botManager ? { onBotRpc: (input: unknown) => this.#options.botManager!.handleLoopbackRpc(input) } : {}),
+        ...(this.#options.botManager
+          ? {
+              onBotRpc: (input: unknown) => this.#options.botManager!.handleLoopbackRpc(input),
+              onBotMcp: async (
+                input: { botId: string; mcpToken: string; body: unknown },
+                signal: AbortSignal,
+              ) => {
+                const mgr = this.#options.botManager;
+                if (!mgr) return { status: 503, body: { error: "bot_mcp_unavailable" } };
+                if (mgr instanceof BotFleetManager) {
+                  return mgr.handleMcpRequest(input, signal);
+                }
+                if (input.botId !== mgr.botId) {
+                  return { status: 404, body: { error: "unknown_bot" } };
+                }
+                return mgr.handleMcpRequest({ mcpToken: input.mcpToken, body: input.body }, signal);
+              },
+            }
+          : {}),
         onClaudeHook: async (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? {} : this.#claudeBridge.accept(input, signal),
         onClaudeModsHello: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.hello(input),
         onClaudeModsPoll: input => this.#disabledSources.has("claude") || this.#providerFactsClosing ? { ok: false, error: "bridge_offline" } : this.#claudeModsBridge.pollRequest(input),
@@ -2758,6 +2817,58 @@ export class HostService {
     if (!current() || this.#providerFactsClosing || launchable === this.#claudeLaunchable) return;
     this.#claudeLaunchable = launchable;
     this.#broadcastDeviceReady();
+    void this.#botBackend?.refreshAllBots();
+  }
+
+  #probePiLaunchable(current = (): boolean => !this.#providerFactsClosing && !this.#serviceClosed): Promise<boolean> {
+    if (!this.#options.botManager) return Promise.resolve(false);
+    if (this.#piProbeInFlight) return this.#piProbeInFlight;
+    const task = resolvePiCommand()
+      .then(() => true, () => false)
+      .then((launchable) => {
+        if (current() && this.#piLaunchable !== launchable) {
+          this.#piLaunchable = launchable;
+          void this.#botBackend?.refreshAllBots();
+        }
+        return this.#piLaunchable;
+      })
+      .finally(() => {
+        if (this.#piProbeInFlight === task) this.#piProbeInFlight = undefined;
+      });
+    this.#piProbeInFlight = task;
+    return task;
+  }
+
+  #botAvailableEngines(): BotEngineOption[] {
+    const codexBackend = this.#backends.find((b) => b.kind === "codex");
+    const claudeOpt: BotEngineOption = this.#disabledSources.has("claude")
+      ? { kind: "claude", label: BOT_ENGINE_LABELS.claude, ready: false, reason: "未启用" }
+      : !this.#claudeLaunchable
+        ? { kind: "claude", label: BOT_ENGINE_LABELS.claude, ready: false, reason: "未安装" }
+        : { kind: "claude", label: BOT_ENGINE_LABELS.claude, ready: true };
+    const codexOpt: BotEngineOption = this.#disabledSources.has("codex")
+      ? { kind: "codex", label: BOT_ENGINE_LABELS.codex, ready: false, reason: "未启用" }
+      : codexBackend?.isReady() || this.#managedCodexLaunchable.has("codex")
+        ? { kind: "codex", label: BOT_ENGINE_LABELS.codex, ready: true }
+        : { kind: "codex", label: BOT_ENGINE_LABELS.codex, ready: false, reason: "未安装" };
+    const agyOpt: BotEngineOption =
+      this.#disabledSources.has(AGY_KIND) || !this.#options.createAgyRuntime
+        ? { kind: "agy", label: BOT_ENGINE_LABELS.agy, ready: false, reason: "未启用" }
+        : this.#options.agyCredentialConfigured?.() === false
+          ? { kind: "agy", label: BOT_ENGINE_LABELS.agy, ready: false, reason: "待登录" }
+          : { kind: "agy", label: BOT_ENGINE_LABELS.agy, ready: true };
+    const piOpt: BotEngineOption = this.#disabledSources.has("pi")
+      ? { kind: "pi", label: BOT_ENGINE_LABELS.pi, ready: false, reason: "未启用" }
+      : !this.#piLaunchable
+        ? { kind: "pi", label: BOT_ENGINE_LABELS.pi, ready: false, reason: "未安装" }
+        : { kind: "pi", label: BOT_ENGINE_LABELS.pi, ready: true };
+    return [
+      { kind: "orbis", label: BOT_ENGINE_LABELS.orbis, ready: true },
+      claudeOpt,
+      codexOpt,
+      agyOpt,
+      piOpt,
+    ];
   }
 
   /** Re-probe a single local Agent's CLI/launchability in place after an online install, update, or entry switch. */
@@ -2766,7 +2877,9 @@ export class HostService {
     const lease = this.#managedPolicy ? this.#managedAgents.lease(kind) : undefined;
     if (this.#managedPolicy && !lease) return;
     const isCurrent = lease ? lease.isCurrent : () => !this.#providerFactsClosing && !this.#serviceClosed;
-    if (kind === "claude") {
+    if (kind === "pi") {
+      await this.#probePiLaunchable(isCurrent);
+    } else if (kind === "claude") {
       await this.#startClaudeBridge(isCurrent);
     } else if (kind === "codex" && lease) {
       const launchable = await this.#options.prepareManagedCodex?.("codex", lease);
@@ -2784,6 +2897,7 @@ export class HostService {
     if (!isCurrent()) return;
     this.#invalidateCatalog();
     this.#broadcastDeviceReady(kind);
+    void this.#botBackend?.refreshAllBots();
   }
 
   #stopClaudeBridge(): void {
@@ -2798,6 +2912,7 @@ export class HostService {
     if (!lease.isCurrent()) return;
     if (launchable) this.#managedCodexLaunchable.add(kind);
     this.#broadcastDeviceReady();
+    if (kind === "codex" && launchable) void this.#botBackend?.refreshAllBots();
   }
 
   async #stopManagedCodex(kind: "codex" | "codexDesktop"): Promise<void> {
@@ -3339,6 +3454,7 @@ export class HostService {
       this.#invalidateCatalog();
       this.#broadcastDeviceReady();
       void this.refreshProviderFacts();
+      void this.#botBackend?.refreshAllBots();
     }
     for (const [id, features] of this.#deviceFeatures) {
       if (features.has(AGENT_ENABLEMENT_FEATURE)) this.#sendToDevice(id, { type: "agent.enablement.snapshot", snapshot: this.#enablementForDevice(id, next) });
@@ -4199,6 +4315,9 @@ export class HostService {
       ensureForemanOnline: async (botId) => this.#botBackend?.ensureBotOnline(botId) ?? null,
       submitForemanPrompt: async (botId, promptText, opts) =>
         (await this.#botBackend?.submitPrompt(botId, promptText, opts)) ?? false,
+      stopForemanRun: async (botId) => {
+        await this.#botBackend?.stopActiveRun(botId);
+      },
       resetForemanSession: async (botId) => {
         await this.#botBackend?.resetBotSession(botId);
       },
@@ -4209,6 +4328,25 @@ export class HostService {
         await this.#botBackend?.takeBotOffline(botId, reason);
       },
       foremanRuntimeStatus: (runtimeId) => this.#botBackend?.runtimeStatus(runtimeId) ?? "offline",
+      availableEngines: () => this.#botAvailableEngines(),
+      ensureAgyRuntime: async () => {
+        const current = this.#sourceCurrent(AGY_KIND);
+        await this.#ensureAgyReady(current);
+        const runtime = this.#agy;
+        if (!runtime || !runtime.isReady()) {
+          throw new ActivationError("agent_unsupported", runtime?.reason || "Antigravity CLI 未就绪");
+        }
+        return runtime;
+      },
+      peekAgyRuntime: () => this.#agy,
+      claudeConfigDir: () => this.#claudeConfigDir,
+      onExternalEngineSessionBound: (_botId, engineKind, engineSessionId) => {
+        this.#botWorkerSessions.add(engineSessionId);
+        if (engineKind === "agy") {
+          this.#agy?.registerHiddenSessionId(engineSessionId);
+        }
+        this.#invalidateCatalog();
+      },
       onChanged: snapshot => this.#broadcastBotSnapshot(snapshot),
     });
   }
@@ -4349,6 +4487,7 @@ export class HostService {
           ...(message.avatarColor !== undefined ? { avatarColor: message.avatarColor } : {}),
           ...(message.avatarId !== undefined ? { avatarId: message.avatarId } : {}),
           ...(message.modelId !== undefined ? { modelId: message.modelId } : {}),
+          ...(message.engineKind !== undefined ? { engineKind: message.engineKind } : {}),
           ...(message.thinkingLevel !== undefined ? { thinkingLevel: message.thinkingLevel } : {}),
           ...(message.allowApprovalDelegation !== undefined ? { allowApprovalDelegation: message.allowApprovalDelegation } : {}),
           ...(message.projectDirs !== undefined ? { projectDirs: message.projectDirs } : {}),
@@ -4391,6 +4530,7 @@ export class HostService {
           ...(message.memory !== undefined ? { memory: message.memory } : {}),
           ...(message.memoryTopics !== undefined ? { memoryTopics: message.memoryTopics } : {}),
           ...(message.modelId !== undefined ? { modelId: message.modelId } : {}),
+          ...(message.engineKind !== undefined ? { engineKind: message.engineKind } : {}),
           ...(message.thinkingLevel !== undefined ? { thinkingLevel: message.thinkingLevel } : {}),
           ...(message.projectDirs !== undefined ? { projectDirs: message.projectDirs } : {}),
         }, { actor: "owner" });
@@ -5638,18 +5778,34 @@ export class HostService {
     const desktopIds = this.#desktopOwnedIds;
     const botOwned = await this.#seedBotOwnedTargets();
     const isInsideBotHome = (cwd: string | undefined): boolean =>
-      Boolean(cwd && botOwned.homeDirs.some(dir => cwd === dir || cwd.startsWith(dir + "/")));
+      Boolean(
+        cwd &&
+          botOwned.homeDirs.some((dir) => {
+            const d = dir.replace(/[\\/]+$/, "");
+            return Boolean(d) && (cwd === d || cwd.startsWith(d + "/") || cwd.startsWith(d + "\\"));
+          }),
+      );
+    const isHiddenBotSession = (entry: { sessionId: string; cwd?: string }): boolean =>
+      isBotRuntimeId(entry.sessionId) ||
+      botOwned.sessionIds.has(entry.sessionId) ||
+      botOwned.runtimeIds.has(entry.sessionId) ||
+      isInsideBotHome(entry.cwd);
     const visible = sessions.filter(entry =>
       (entry.agentKind !== "codex" || !desktopIds.has(entry.sessionId)) &&
-      !isBotRuntimeId(entry.sessionId) &&
-      !botOwned.sessionIds.has(entry.sessionId) &&
-      !botOwned.runtimeIds.has(entry.sessionId) &&
-      !isInsideBotHome(entry.cwd)
+      !isHiddenBotSession(entry)
     );
 
     if (epoch === this.#catalogEpoch && !this.#serviceClosed) {
       const enabled = new Set(this.#launchableAgentsSnapshot().filter(isCodexKind));
-      const history = results.flatMap(result => result.history ? [result.history] : []);
+      const history: CodexHistoryRead[] = results.flatMap(result => {
+        if (!result.history) return [];
+        const h = result.history;
+        return [{
+          ...h,
+          ...(h.active ? { active: { ...h.active, sessions: h.active.sessions.filter(s => !isHiddenBotSession(s)) } } : {}),
+          ...(h.archived ? { archived: { ...h.archived, sessions: h.archived.sessions.filter(s => !isHiddenBotSession(s)) } } : {}),
+        }];
+      });
       for (const row of backends) if (isCodexKind(row.kind)) enabled.add(row.kind);
       const unifiedCode = unified ? {
         ...this.#codexHistory.update(history, enabled), ready: history.length > 0,

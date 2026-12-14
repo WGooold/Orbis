@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  BOT_ENGINE_KINDS,
+  BotEngineKindSchema,
+  BotEngineOptionSchema,
   DeviceE2ePayloadSchema,
   HOST_FEATURE_BOT,
   ORBIS_BOT_RUNTIME_ID,
   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
   RuntimeMetadataSchema,
+  type BotEngineKind,
+  type BotEngineOption,
   type HostBotSnapshot,
 } from "./index.js";
 
@@ -553,5 +558,135 @@ describe("host-bot protocol (ADR-0107 v2)", () => {
       requestId: "req-topic-snap",
       snapshot: snap,
     }).success).toBe(true);
+  });
+
+  it("validates multi-engine bot backend fields (engineKind and availableEngines) and rejects invalid values", () => {
+    expect(BOT_ENGINE_KINDS).toEqual(["orbis", "claude", "codex", "agy", "pi"]);
+
+    for (const kind of BOT_ENGINE_KINDS) {
+      const parsed: BotEngineKind = BotEngineKindSchema.parse(kind);
+      expect(parsed).toBe(kind);
+
+      expect(DeviceE2ePayloadSchema.safeParse({
+        type: "host.bot.create",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: `req-create-${kind}`,
+        name: `Bot ${kind}`,
+        engineKind: kind,
+      }).success).toBe(true);
+
+      expect(DeviceE2ePayloadSchema.safeParse({
+        type: "host.bot.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: `req-cfg-${kind}`,
+        expectedRevision: 1,
+        engineKind: kind,
+      }).success).toBe(true);
+    }
+
+    expect(BotEngineKindSchema.safeParse("dsh").success).toBe(false);
+    expect(BotEngineKindSchema.safeParse("").success).toBe(false);
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.create",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-create-bad-engine",
+      engineKind: "opencode",
+    }).success).toBe(false);
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.configure",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-cfg-bad-engine",
+      expectedRevision: 1,
+      engineKind: "invalid",
+    }).success).toBe(false);
+
+    const engines: BotEngineOption[] = [
+      { kind: "orbis", label: "Orbis Bot", ready: true },
+      { kind: "claude", label: "Claude Code", ready: true },
+      { kind: "codex", label: "Codex", ready: false, reason: "CLI not installed" },
+      { kind: "agy", label: "Antigravity", ready: false, reason: "Not logged in" },
+      { kind: "pi", label: "Pi", ready: true },
+    ];
+    for (const option of engines) {
+      expect(BotEngineOptionSchema.parse(option)).toEqual(option);
+    }
+    expect(BotEngineOptionSchema.safeParse({ kind: "orbis", label: "", ready: true }).success).toBe(false);
+    expect(BotEngineOptionSchema.safeParse({ kind: "orbis", label: "Orbis", ready: true, extra: 1 }).success).toBe(false);
+    expect(BotEngineOptionSchema.safeParse({ kind: "unknown", label: "Other", ready: true }).success).toBe(false);
+
+    const snapshot: HostBotSnapshot = {
+      revision: 5,
+      enabled: true,
+      name: "Claude Foreman",
+      availableAgents: ["claude", "codex"],
+      homeDir: "/Users/test/.orbis/bot",
+      worktreeRoot: null,
+      sessionId: "orbis-bot",
+      runtimeId: ORBIS_BOT_RUNTIME_ID,
+      status: "idle",
+      soul: "Rule 1",
+      memory: "",
+      runningCount: 0,
+      needsYouCount: 0,
+      items: [],
+      engineKind: "claude",
+      availableEngines: engines,
+      bots: [
+        {
+          id: "default",
+          name: "Claude Foreman",
+          enabled: true,
+          status: "idle",
+          runtimeId: ORBIS_BOT_RUNTIME_ID,
+          engineKind: "claude",
+          runningCount: 0,
+          needsYouCount: 0,
+          updatedAt: 1000,
+        },
+      ],
+    };
+
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-engine-snap",
+      snapshot,
+    }).success).toBe(true);
+
+    // Reject > 8 availableEngines entries
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-engine-too-many",
+      snapshot: {
+        ...snapshot,
+        availableEngines: Array.from({ length: 9 }, () => ({ kind: "orbis", label: "Orbis Bot", ready: true })),
+      },
+    }).success).toBe(false);
+
+    // Reject unknown engineKind on snapshot and bot summary
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-engine-bad-snap",
+      snapshot: { ...snapshot, engineKind: "unknown" },
+    }).success).toBe(false);
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-engine-bad-summary",
+      snapshot: {
+        ...snapshot,
+        bots: [{ ...snapshot.bots![0]!, engineKind: "unknown" }],
+      },
+    }).success).toBe(false);
+
+    // Legacy rejected fields remain forbidden on HostBotSnapshotSchema
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-legacy-agent-kind",
+      snapshot: { ...snapshot, agentKind: "claude" },
+    }).success).toBe(false);
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-legacy-spawn-mode",
+      snapshot: { ...snapshot, spawnMode: "headless" },
+    }).success).toBe(false);
   });
 });

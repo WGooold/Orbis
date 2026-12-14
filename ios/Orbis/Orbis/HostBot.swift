@@ -296,6 +296,62 @@ struct BotTemplateUi: Equatable, Identifiable {
     let defaultSoul: String
 }
 
+struct BotEngineOptionUi: Equatable, Hashable, Identifiable {
+    let kind: String
+    let label: String
+    let ready: Bool
+    let reason: String?
+    var id: String { kind }
+}
+
+let defaultBotEngineOptions: [BotEngineOptionUi] = [
+    BotEngineOptionUi(kind: "orbis", label: "Orbis Bot", ready: true, reason: nil),
+]
+
+func orbisBotEngineDisplayName(_ kind: String) -> String {
+    switch kind {
+    case "orbis": return "Orbis Bot"
+    case "claude": return "Claude Code"
+    case "codex": return "Codex"
+    case "agy": return "Antigravity"
+    case "pi": return "Pi"
+    default: return kind.isEmpty ? "Orbis Bot" : kind
+    }
+}
+
+private func parseBotEngineKind(_ value: Any?) -> String {
+    guard let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return "orbis"
+    }
+    return raw
+}
+
+func parseBotEngineOptions(_ raw: [[String: Any]]?) -> [BotEngineOptionUi] {
+    guard let raw else { return defaultBotEngineOptions }
+    let parsed: [BotEngineOptionUi] = raw.compactMap { row in
+        guard let kind = (row["kind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !kind.isEmpty else { return nil }
+        let rawLabel = (row["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = rawLabel?.isEmpty == false ? rawLabel! : orbisBotEngineDisplayName(kind)
+        let ready = row["ready"] as? Bool ?? false
+        let rawReason = (row["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = rawReason?.isEmpty == false ? rawReason : nil
+        return BotEngineOptionUi(kind: kind, label: label, ready: ready, reason: reason)
+    }
+    return parsed.isEmpty ? defaultBotEngineOptions : parsed
+}
+
+func orbisBotEngineUnavailableReason(_ snap: HostBotSnapshotUi?) -> String? {
+    guard let snap, snap.engineKind != "orbis" else { return nil }
+    guard let option = snap.availableEngines.first(where: { $0.kind == snap.engineKind }), !option.ready else {
+        return nil
+    }
+    if let reason = option.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+        return L10n.tr(reason)
+    }
+    return L10n.tr("未启用")
+}
+
 private func parseDecisionMode(_ value: Any?) -> String? {
     guard let mode = value as? String, ["manual", "smart", "full"].contains(mode) else { return nil }
     return mode
@@ -317,6 +373,8 @@ struct BotSummaryUi: Equatable, Identifiable {
     let isDefault: Bool
     var decisionMode: String? = nil
     var projectDirs: [String] = []
+    var engineKind: String = "orbis"
+    var modelLabel: String? = nil
 }
 
 // createdAt is the dispatch (or watch) timestamp, not the start of worker execution.
@@ -572,6 +630,8 @@ struct HostBotSnapshotUi: Equatable {
     var modelId: String? = nil
     var availableModels: [BotModelOptionUi] = []
     var codexWorkerPermissionSettings: [PermissionManagement.Setting] = []
+    var engineKind: String = "orbis"
+    var availableEngines: [BotEngineOptionUi] = defaultBotEngineOptions
     var codexWorkerPermissions: [String: String] {
         codexWorkerPermissionSettings.reduce(into: [:]) { $0[$1.id] = $1.currentValue ?? "" }
     }
@@ -760,7 +820,9 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         codexWorkerPermissionSettings: (raw["codexWorkerPermissionSettings"] as? [[String: Any]]).flatMap {
             guard let data = try? JSONSerialization.data(withJSONObject: $0) else { return nil }
             return try? JSONDecoder().decode([PermissionManagement.Setting].self, from: data)
-        } ?? []
+        } ?? [],
+        engineKind: parseBotEngineKind(raw["engineKind"]),
+        availableEngines: parseBotEngineOptions(raw["availableEngines"] as? [[String: Any]])
     )
 }
 
@@ -792,7 +854,7 @@ private func parseBotTemplates(_ raw: [[String: Any]]?) -> [BotTemplateUi] {
     }
 }
 
-private func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
+func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
     guard let raw else { return [] }
     return raw.compactMap { row in
         guard let id = row["id"] as? String, !id.isEmpty,
@@ -812,7 +874,9 @@ private func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
             needsYouCount: (row["needsYouCount"] as? NSNumber)?.intValue ?? 0,
             isDefault: row["isDefault"] as? Bool ?? (id == "default"),
             decisionMode: parseDecisionMode(row["decisionMode"]),
-            projectDirs: (row["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? []
+            projectDirs: (row["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
+            engineKind: parseBotEngineKind(row["engineKind"]),
+            modelLabel: (row["modelLabel"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         )
     }
 }
@@ -945,7 +1009,7 @@ func buildHostBotReadMessage(protocolVersion: Int, requestId: String, botId: Str
     return m
 }
 
-func buildHostBotCreateMessage(protocolVersion: Int, requestId: String, name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) -> [String: Any] {
+func buildHostBotCreateMessage(protocolVersion: Int, requestId: String, name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, engineKind: String? = nil) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.create", "protocolVersion": protocolVersion, "requestId": requestId]
     if let name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { m["name"] = name.trimmingCharacters(in: .whitespacesAndNewlines) }
     if let templateId, !templateId.isEmpty { m["templateId"] = templateId }
@@ -955,6 +1019,10 @@ func buildHostBotCreateMessage(protocolVersion: Int, requestId: String, name: St
     if let projectDirs {
         let cleaned = projectDirs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         if !cleaned.isEmpty { m["projectDirs"] = cleaned }
+    }
+    if let engineKind {
+        let trimmed = engineKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { m["engineKind"] = trimmed }
     }
     return m
 }
@@ -984,7 +1052,8 @@ func buildHostBotConfigureMessage(
     avatarId: String? = nil,
     projectDirs: [String]? = nil,
     botId: String? = nil,
-    codexWorkerPermissions: [String: String]? = nil
+    codexWorkerPermissions: [String: String]? = nil,
+    engineKind: String? = nil
 ) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.configure", "protocolVersion": protocolVersion, "requestId": requestId, "expectedRevision": expectedRevision]
     if let botId, !botId.isEmpty { m["botId"] = botId }
@@ -1014,6 +1083,10 @@ func buildHostBotConfigureMessage(
     if let avatarId, !avatarId.isEmpty { m["avatarId"] = avatarId }
     if let projectDirs {
         m["projectDirs"] = projectDirs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+    if let engineKind {
+        let trimmed = engineKind.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { m["engineKind"] = trimmed }
     }
     return m
 }
@@ -1265,14 +1338,15 @@ func projectOptimisticBotSnapshot(
         status: summary?.status ?? cached?.status ?? "idle",
         soul: cached?.soul ?? "",
         memory: cached?.memory ?? "",
+        memoryTopics: cached?.memoryTopics ?? [],
         runningCount: summary?.runningCount ?? cached?.runningCount ?? 0,
         needsYouCount: summary?.needsYouCount ?? cached?.needsYouCount ?? 0,
         items: cached?.items ?? [],
         managedRuntimeIds: curSnap.managedRuntimeIds.union([resolvedRid]),
         managedSessionIds: curSnap.managedSessionIds.union([resolvedSid]),
-        modelLabel: cached?.modelLabel ?? (cached?.modelId == nil ? curSnap.modelLabel : nil),
-        modelReady: cached?.modelReady ?? curSnap.modelReady,
-        thinkingLevel: cached?.thinkingLevel ?? curSnap.thinkingLevel,
+        modelLabel: cached != nil ? cached?.modelLabel : summary?.modelLabel,
+        modelReady: cached?.modelReady ?? true,
+        thinkingLevel: cached?.thinkingLevel ?? "medium",
         deskDigest: cached?.deskDigest,
         settledRecords: cached?.settledRecords ?? [],
         collabGroups: cached?.collabGroups ?? [],
@@ -1288,7 +1362,9 @@ func projectOptimisticBotSnapshot(
         knownDirectories: curSnap.knownDirectories.isEmpty ? (cached?.knownDirectories ?? []) : curSnap.knownDirectories,
         modelId: cached?.modelId,
         availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels,
-        codexWorkerPermissionSettings: cached?.codexWorkerPermissionSettings ?? []
+        codexWorkerPermissionSettings: cached?.codexWorkerPermissionSettings ?? [],
+        engineKind: cached?.engineKind ?? summary?.engineKind ?? "orbis",
+        availableEngines: curSnap.availableEngines.isEmpty ? (cached?.availableEngines ?? defaultBotEngineOptions) : curSnap.availableEngines
     )
 }
 
