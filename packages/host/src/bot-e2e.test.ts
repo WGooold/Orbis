@@ -19,6 +19,7 @@ import {
   toBase64Url,
 } from "@orbis/e2e";
 import {
+  DEVICE_FEATURE_AGY,
   DEVICE_FEATURE_OPENCODE,
   EnvelopeReassembler,
   HOST_FEATURE_BOT,
@@ -2001,5 +2002,208 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       >)[0] ?? {}
     )["text"];
     expect(visibleBubbleText).toBe("/skill:pr-gate 检查本次协议改动");
+  });
+
+  // AGY workers must stay hidden from ordinary device lists yet remain resumable after 3-min auto-release,
+  // while AGY foreman sessions (active and retired) stay registered in AgyRuntime's hidden set.
+  it("resumes auto-released AGY worker sessions from workbench and send_to_worker without leaking into ordinary catalog", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-agy-resume-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "host");
+    const cwd = join(root, "project");
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(cwd, { recursive: true });
+
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 30 });
+    await bot.configure({ projectDirs: [cwd] });
+    await bot.recordExternalEngineSession("agy:foreman-retired");
+    await bot.recordExternalEngineSession("agy:foreman-current");
+
+    let workerCreated = false;
+    const loads: string[] = [];
+    const closes: string[] = [];
+    const prompts: string[] = [];
+    const client: AcpConnection = {
+      supportsClose: true,
+      onNotification: undefined,
+      onExit: undefined,
+      onRequest: undefined,
+      stop: vi.fn(async () => {}),
+      notify: vi.fn(),
+      request: async (method, params) => {
+        if (method === "session/list") {
+          return {
+            sessions: [
+              { sessionId: "ordinary-user", cwd, title: "Ordinary AGY" },
+              { sessionId: "foreman-current", cwd, title: "Foreman Current" },
+              { sessionId: "foreman-retired", cwd, title: "Foreman Retired" },
+              ...(workerCreated ? [{ sessionId: "worker-1", cwd, title: "AGY Worker" }] : []),
+            ],
+          };
+        }
+        if (method === "session/new") {
+          workerCreated = true;
+          return { sessionId: "worker-1", configOptions: [] };
+        }
+        if (method === "session/load") {
+          const sid = String(params.sessionId);
+          loads.push(sid);
+          client.onNotification?.("session/update", {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "persisted worker reply" } },
+          });
+          return { configOptions: [] };
+        }
+        if (method === "session/close") {
+          closes.push(String(params.sessionId));
+          return {};
+        }
+        if (method === "session/prompt") {
+          prompts.push((params.prompt as { text: string }[])[0]!.text);
+          client.onNotification?.("session/update", {
+            sessionId: String(params.sessionId),
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "worker turn ok" } },
+          });
+          return { stopReason: "end_turn" };
+        }
+        throw new Error(method);
+      },
+    };
+
+    let agyRuntime: AgyRuntime | undefined;
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "agy-phone",
+          devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+          pskRoot: toBase64Url(psk),
+          label: "Phone",
+          createdAt: 1,
+          revoked: false,
+        },
+      ],
+    });
+
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      sessionsRoot: join(stateDir, "sessions"),
+      openClaw: false,
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      botManager: bot,
+      agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {}),
+      agyCredentialConfigured: () => true,
+      createAgyRuntime: () => (agyRuntime = new AgyRuntime(async () => client)),
+    });
+    await activeHost.start();
+
+    const phone = new MemoryPhone("agy-phone", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor((m) => m.type === "device.ready");
+    phone.send({ type: "device.features", features: [DEVICE_FEATURE_AGY, HOST_FEATURE_BOT] });
+    await phone.waitFor((m) => m.type === "device.ready");
+
+    const callTool = async (name: string, args: Parameters<typeof fauxToolCall>[1], prompt = "run tool") => {
+      let feedback = "";
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall(name, args)]),
+        (context) => {
+          feedback = JSON.stringify(context.messages.at(-1));
+          return fauxAssistantMessage([fauxText("ok")]);
+        },
+      ]);
+      await bot.open({ prompt });
+      await vi.waitFor(() => expect(feedback.length).toBeGreaterThan(0), { timeout: 5_000 });
+      return feedback;
+    };
+
+    try {
+      await callTool("dispatch_worker", {
+        title: "AGY worker",
+        prompt: "Do initial task",
+        repoPath: cwd,
+        agentKind: "agy",
+      });
+
+      // Wait for initial turn completion and automatic runtime release.
+      await vi.waitFor(async () => {
+        const snap = await bot.read();
+        const item = snap.items[0];
+        expect(item?.status).toBe("completed");
+        expect(item?.sessionId).toBe("agy:worker-1");
+        expect(item?.runtimeId).toBeNull();
+      }, { timeout: 5_000 });
+      expect(closes).toContain("worker-1");
+
+      // AgyRuntime catalog keeps the worker resumable while hiding active and retired foreman sessions.
+      const nativeCatalogIds = (await agyRuntime!.catalog()).map((row) => row.sessionId);
+      expect(nativeCatalogIds).toContain("agy:ordinary-user");
+      expect(nativeCatalogIds).toContain("agy:worker-1");
+      expect(nativeCatalogIds).not.toContain("agy:foreman-current");
+      expect(nativeCatalogIds).not.toContain("agy:foreman-retired");
+
+      // Ordinary device session.list still filters out the AGY worker as well as foreman sessions.
+      phone.send({ type: "session.list", requestId: "agy-catalog-1" });
+      const catalogReply = await phone.waitFor(
+        (m) => m.type === "session.list.result" && m.requestId === "agy-catalog-1",
+      );
+      const visibleIds = (catalogReply.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId);
+      expect(visibleIds).toContain("agy:ordinary-user");
+      expect(visibleIds).not.toContain("agy:worker-1");
+      expect(visibleIds).not.toContain("agy:foreman-current");
+      expect(visibleIds).not.toContain("agy:foreman-retired");
+
+      // send_to_worker after auto-release resumes the AGY worker via session/load and sends follow-up.
+      const itemId = (await bot.read()).items[0]!.id;
+      const sendFeedback = await callTool("send_to_worker", { itemId, message: "Follow up after release" });
+      expect(sendFeedback).not.toContain("session_not_found");
+      expect(loads).toEqual(["worker-1"]);
+      expect(prompts.some((p) => p.includes("Follow up after release"))).toBe(true);
+
+      // Wait for second auto-release, then verify opening the card from phone workbench resumes cleanly.
+      await vi.waitFor(async () => {
+        const item = (await bot.read()).items.find((i) => i.id === itemId);
+        expect(item?.status).toBe("completed");
+        expect(item?.runtimeId).toBeNull();
+      }, { timeout: 5_000 });
+
+      phone.send({
+        type: "session.activate",
+        requestId: "workbench-open-worker",
+        target: { type: "resume", sessionId: "agy:worker-1", agentKind: "agy" },
+      });
+      const activated = await phone.waitFor(
+        (m) =>
+          (m.type === "session.activated" || m.type === "protocol.error") &&
+          m.requestId === "workbench-open-worker",
+      );
+      expect(activated.type).toBe("session.activated");
+      expect(activated.sessionId).toBe("agy:worker-1");
+      expect(loads).toEqual(["worker-1", "worker-1"]);
+
+      // Hidden AGY foreman sessions remain unresumable through ordinary session.activate.
+      for (const hiddenId of ["agy:foreman-current", "agy:foreman-retired"]) {
+        const reqId = `open-${hiddenId}`;
+        phone.send({
+          type: "session.activate",
+          requestId: reqId,
+          target: { type: "resume", sessionId: hiddenId, agentKind: "agy" },
+        });
+        const err = await phone.waitFor(
+          (m) => (m.type === "session.activated" || m.type === "protocol.error") && m.requestId === reqId,
+        );
+        expect(err.type).toBe("protocol.error");
+        expect(err.code).toBe("session_not_found");
+      }
+    } finally {
+      bot.dispose();
+    }
   });
 });

@@ -739,6 +739,7 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     await vi.waitFor(async () => {
       const owned = await fleet.defaultManager.ownedTargetSet();
       expect(owned.sessionIds).toContain("claude-ext-sess-99");
+      expect(owned.engineSessionIds).toContain("claude-ext-sess-99");
     });
     expect(boundSessions).toContainEqual({
       botId,
@@ -769,14 +770,17 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     expect(toCodex.snapshot.engineKind).toBe("codex");
     expect(claudeAdapter!.closed).toBe(true);
 
-    // Old Claude session ID must remain retired in ownedTargetSet(), managedSessionIds, and internal-state.json.
+    // Old Claude session ID must remain retired in ownedTargetSet(), engineSessionIds, managedSessionIds, and internal-state.json.
     const ownedAfter = await fleet.defaultManager.ownedTargetSet();
     expect(ownedAfter.sessionIds).toContain("claude-ext-sess-99");
+    expect(ownedAfter.engineSessionIds).toContain("claude-ext-sess-99");
+    expect((await fleet.collectOwnedTargets()).engineSessionIds).toContain("claude-ext-sess-99");
     expect(toCodex.snapshot.managedSessionIds).toContain("claude-ext-sess-99");
     const internalState = JSON.parse(
       await readFile(join(stateDir, "bot", "internal-state.json"), "utf8"),
-    ) as { retiredBotSessionIds?: string[] };
+    ) as { retiredBotSessionIds?: string[]; retiredEngineSessionIds?: string[] };
     expect(internalState.retiredBotSessionIds).toContain("claude-ext-sess-99");
+    expect(internalState.retiredEngineSessionIds).toContain("claude-ext-sess-99");
 
     // Chat entries must have been reset on engine switch.
     backend.dispatchCommand(botRt, "cmd-sync-after", {
@@ -1952,5 +1956,51 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     expect(
       restoredMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "text").map((b) => b.text).join(""),
     ).toBe(hugeText);
+  });
+
+  // Worker session IDs must stay in sessionIds (for ordinary device filtering) without polluting engineSessionIds.
+  it("separates foreman engineSessionIds from dispatched worker sessionIds in owned targets", async () => {
+    const stateDir = await makeTempDir("orbis-bot-owned-sep-");
+    const fleet = new BotFleetManager(stateDir, {
+      modelResolver: makeEmptyModelResolver(),
+    });
+    fleets.push(fleet);
+    const manager = fleet.defaultManager;
+    await manager.recordExternalEngineSession("agy:foreman-old");
+    await manager.recordExternalEngineSession("agy:foreman-current");
+    const ledgerPath = join(stateDir, "orbis-bot.json");
+    const ledger = JSON.parse(await readFile(ledgerPath, "utf8")) as { items: unknown[] };
+    ledger.items.push({
+      id: "item-agy-worker-1",
+      title: "AGY worker",
+      repoPath: stateDir,
+      cwd: stateDir,
+      branch: null,
+      agentKind: "agy",
+      sessionId: "agy:worker-sess-1",
+      runtimeId: null,
+      status: "completed",
+      summary: "done",
+      pendingPrompt: null,
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    await writeFile(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`, "utf8");
+
+    const reloaded = new BotFleetManager(stateDir, {
+      modelResolver: makeEmptyModelResolver(),
+    });
+    fleets.push(reloaded);
+    const owned = await reloaded.defaultManager.ownedTargetSet();
+    expect(owned.sessionIds).toEqual(
+      expect.arrayContaining(["agy:foreman-old", "agy:foreman-current", "agy:worker-sess-1"]),
+    );
+    expect(owned.engineSessionIds).toEqual(expect.arrayContaining(["agy:foreman-old", "agy:foreman-current"]));
+    expect(owned.engineSessionIds).not.toContain("agy:worker-sess-1");
+
+    const fleetOwned = await reloaded.collectOwnedTargets();
+    expect(fleetOwned.sessionIds).toContain("agy:worker-sess-1");
+    expect(fleetOwned.engineSessionIds).toEqual(expect.arrayContaining(["agy:foreman-old", "agy:foreman-current"]));
+    expect(fleetOwned.engineSessionIds).not.toContain("agy:worker-sess-1");
   });
 });

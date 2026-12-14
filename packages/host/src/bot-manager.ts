@@ -277,6 +277,7 @@ type PersistedBotInternalState = {
   waits: PersistedBotWait[];
   retiredBotSessionIds: string[];
   retiredBotRuntimeIds: string[];
+  retiredEngineSessionIds: string[];
   lastTidyUpAt: number | null;
   lastLookAroundAt: number | null;
   consecutiveTidyUpFailures: number;
@@ -820,13 +821,8 @@ export class BotManager {
       if (!current()) return;
       const prev = ledger.engineSessionId;
       if (prev === trimmed) return;
-      if (prev && !isBotRuntimeId(prev)) {
-        const retired = new Set(internal.retiredBotSessionIds);
-        if (!retired.has(prev)) {
-          retired.add(prev);
-          internal.retiredBotSessionIds = [...retired].slice(-MAX_RETIRED_IDS);
-          await this.#saveInternalState(internal);
-        }
+      if (this.#retireEngineSessionId(internal, prev)) {
+        await this.#saveInternalState(internal);
       }
       if (!current()) return;
       await this.#commitLedger(ledger, { engineSessionId: trimmed }, undefined, undefined, { preserveRevision: true });
@@ -1525,27 +1521,72 @@ export class BotManager {
     return changed;
   }
 
-  async ownedTargetSet(includeWatches = false): Promise<{ homeDir: string; runtimeIds: string[]; sessionIds: string[] }> {
+  #retireEngineSessionId(internal: PersistedBotInternalState, engineSessionId: string | null | undefined): boolean {
+    if (!engineSessionId || isBotRuntimeId(engineSessionId)) return false;
+    let changed = false;
+    const retiredBot = new Set(internal.retiredBotSessionIds);
+    if (!retiredBot.has(engineSessionId)) {
+      retiredBot.add(engineSessionId);
+      internal.retiredBotSessionIds = [...retiredBot].slice(-MAX_RETIRED_IDS);
+      changed = true;
+    }
+    const retiredEngine = new Set(internal.retiredEngineSessionIds);
+    if (!retiredEngine.has(engineSessionId)) {
+      retiredEngine.add(engineSessionId);
+      internal.retiredEngineSessionIds = [...retiredEngine].slice(-MAX_RETIRED_IDS);
+      changed = true;
+    }
+    return changed;
+  }
+
+  async ownedTargetSet(includeWatches = false): Promise<{
+    homeDir: string;
+    runtimeIds: string[];
+    sessionIds: string[];
+    engineSessionIds: string[];
+  }> {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     const runtimeIds = new Set<string>([this.runtimeId]);
     const sessionIds = new Set<string>([this.runtimeId]);
+    const engineSessionIds = new Set<string>();
     if (ledger.runtimeId) runtimeIds.add(ledger.runtimeId);
     if (ledger.sessionId) sessionIds.add(ledger.sessionId);
-    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) sessionIds.add(ledger.engineSessionId);
+    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) {
+      sessionIds.add(ledger.engineSessionId);
+      engineSessionIds.add(ledger.engineSessionId);
+    }
     for (const rid of internal.retiredBotRuntimeIds) if (rid) runtimeIds.add(rid);
     for (const sid of internal.retiredBotSessionIds) if (sid) sessionIds.add(sid);
+    for (const sid of internal.retiredEngineSessionIds) {
+      if (sid && !isBotRuntimeId(sid)) engineSessionIds.add(sid);
+    }
     for (const item of includeWatches ? [...ledger.items, ...this.#pendingWatches.keys()] : ledger.items) {
       if (includeWatches || item.origin !== "watched") {
         if (item.runtimeId) runtimeIds.add(item.runtimeId);
         if (item.sessionId) sessionIds.add(item.sessionId);
       }
     }
-    return { homeDir: this.#homeDir, runtimeIds: [...runtimeIds], sessionIds: [...sessionIds] };
+    return {
+      homeDir: this.#homeDir,
+      runtimeIds: [...runtimeIds],
+      sessionIds: [...sessionIds],
+      engineSessionIds: [...engineSessionIds],
+    };
   }
 
-  async collectOwnedTargets(includeWatches = false): Promise<{ homeDirs: string[]; runtimeIds: string[]; sessionIds: string[] }> {
+  async collectOwnedTargets(includeWatches = false): Promise<{
+    homeDirs: string[];
+    runtimeIds: string[];
+    sessionIds: string[];
+    engineSessionIds: string[];
+  }> {
     const owned = await this.ownedTargetSet(includeWatches);
-    return { homeDirs: [owned.homeDir], runtimeIds: owned.runtimeIds, sessionIds: owned.sessionIds };
+    return {
+      homeDirs: [owned.homeDir],
+      runtimeIds: owned.runtimeIds,
+      sessionIds: owned.sessionIds,
+      engineSessionIds: owned.engineSessionIds,
+    };
   }
 
   attachHost(callbacks: BotHostCallbacks | undefined): void {
@@ -2177,8 +2218,12 @@ export class BotManager {
       const rawRetiredRuntimes = Array.isArray(raw.retiredBotRuntimeIds)
         ? raw.retiredBotRuntimeIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
         : [];
+      const rawRetiredEngineSessions = Array.isArray(raw.retiredEngineSessionIds)
+        ? raw.retiredEngineSessionIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : [];
       const retiredBotSessionIds = [...new Set([...rawRetiredSessions, ...this.#migratedLegacySessionIds])].slice(-MAX_RETIRED_IDS);
       const retiredBotRuntimeIds = [...new Set([...rawRetiredRuntimes, ...this.#migratedLegacyRuntimeIds])].slice(-MAX_RETIRED_IDS);
+      const retiredEngineSessionIds = [...new Set(rawRetiredEngineSessions)].slice(-MAX_RETIRED_IDS);
       const migrated = raw.version !== 2 || this.#migratedLegacyRuntimeIds.size > 0 || this.#migratedLegacySessionIds.size > 0;
       this.#internalCache = {
         version: 2,
@@ -2187,6 +2232,7 @@ export class BotManager {
         waits,
         retiredBotSessionIds,
         retiredBotRuntimeIds,
+        retiredEngineSessionIds,
         lastTidyUpAt: typeof raw.lastTidyUpAt === "number" ? raw.lastTidyUpAt : null,
         lastLookAroundAt: typeof raw.lastLookAroundAt === "number" ? raw.lastLookAroundAt : null,
         consecutiveTidyUpFailures: typeof raw.consecutiveTidyUpFailures === "number" ? raw.consecutiveTidyUpFailures : 0,
@@ -2205,6 +2251,7 @@ export class BotManager {
         waits: [],
         retiredBotSessionIds: [...this.#migratedLegacySessionIds].slice(-MAX_RETIRED_IDS),
         retiredBotRuntimeIds: [...this.#migratedLegacyRuntimeIds].slice(-MAX_RETIRED_IDS),
+        retiredEngineSessionIds: [],
         lastTidyUpAt: null,
         lastLookAroundAt: null,
         consecutiveTidyUpFailures: 0,
@@ -4440,13 +4487,8 @@ export class BotManager {
       changed = true;
     }
     if (engineKindChanged) {
-      if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) {
-        const retiredSet = new Set(internal.retiredBotSessionIds);
-        if (!retiredSet.has(ledger.engineSessionId)) {
-          retiredSet.add(ledger.engineSessionId);
-          internal.retiredBotSessionIds = [...retiredSet].slice(-MAX_RETIRED_IDS);
-          internalChanged = true;
-        }
+      if (this.#retireEngineSessionId(internal, ledger.engineSessionId)) {
+        internalChanged = true;
       }
       changes.engineKind = nextEngineKind!;
       changes.engineSessionId = null;
@@ -4568,9 +4610,7 @@ export class BotManager {
     // Clear the binding on the same queue as session_bound. A write already
     // in flight finishes first; one queued with the old generation is ignored.
     await this.#queueLedgerWrite(async () => {
-      const previous = ledger.engineSessionId;
-      if (previous && !isBotRuntimeId(previous) && !internal.retiredBotSessionIds.includes(previous)) {
-        internal.retiredBotSessionIds = [...internal.retiredBotSessionIds, previous].slice(-MAX_RETIRED_IDS);
+      if (this.#retireEngineSessionId(internal, ledger.engineSessionId)) {
         await this.#saveInternalState(internal);
       }
       const id = ledger.enabled ? this.runtimeId : null;

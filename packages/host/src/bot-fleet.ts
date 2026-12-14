@@ -230,27 +230,36 @@ export class BotFleetManager {
     homeDirs: Set<string>;
     runtimeIds: Set<string>;
     sessionIds: Set<string>;
+    engineSessionIds: Set<string>;
   }> {
     await this.#ensureLoaded();
     const homeDirs = new Set<string>();
     const runtimeIds = new Set<string>();
     const sessionIds = new Set<string>();
+    const engineSessionIds = new Set<string>();
     const managers = [...this.#managers.values()].filter((m) => m.botId !== excludeBotId);
     const sets = await Promise.all(managers.map((m) => m.ownedTargetSet(includeWatches)));
     for (const s of sets) {
       homeDirs.add(s.homeDir);
       for (const rid of s.runtimeIds) runtimeIds.add(rid);
       for (const sid of s.sessionIds) sessionIds.add(sid);
+      for (const sid of s.engineSessionIds) engineSessionIds.add(sid);
     }
-    return { homeDirs, runtimeIds, sessionIds };
+    return { homeDirs, runtimeIds, sessionIds, engineSessionIds };
   }
 
-  async collectOwnedTargets(includeWatches = false): Promise<{ homeDirs: string[]; runtimeIds: string[]; sessionIds: string[] }> {
+  async collectOwnedTargets(includeWatches = false): Promise<{
+    homeDirs: string[];
+    runtimeIds: string[];
+    sessionIds: string[];
+    engineSessionIds: string[];
+  }> {
     const all = await this.#collectFleetTargets(undefined, includeWatches);
     return {
       homeDirs: [...all.homeDirs],
       runtimeIds: [...all.runtimeIds],
       sessionIds: [...all.sessionIds],
+      engineSessionIds: [...all.engineSessionIds],
     };
   }
 
