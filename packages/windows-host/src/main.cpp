@@ -9,6 +9,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QCryptographicHash>
+#include <QCursor>
 #include <QDateTime>
 #include <QDeadlineTimer>
 #include <QDir>
@@ -28,34 +29,6 @@
 #include "MotionPreferences.h"
 #ifdef Q_OS_MACOS
 #include "HostRendering.h"
-#elif defined(Q_OS_WIN)
-#include <cstdio>
-#include <cstring>
-#include <qt_windows.h>
-static LONG WINAPI smokeHoldExceptionHandler(EXCEPTION_POINTERS *info) {
-    if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
-    const DWORD code = info->ExceptionRecord->ExceptionCode;
-    if (code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    static void *frames[24]{};
-    static char modName[260]{};
-    const USHORT count = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
-    std::fprintf(stderr, "[smoke-hold] exc=0x%08lx frames=%u\n", static_cast<unsigned long>(code), static_cast<unsigned>(count));
-    for (USHORT i = 0; i < count; ++i) {
-        HMODULE mod = nullptr;
-        modName[0] = '\0';
-        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCSTR>(frames[i]), &mod) && mod) {
-            GetModuleFileNameA(mod, modName, sizeof(modName) - 1);
-            const char *base = std::strrchr(modName, '\\');
-            std::fprintf(stderr, "  #%u %s+0x%llx\n", static_cast<unsigned>(i), base ? base + 1 : modName,
-                         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(frames[i]) - reinterpret_cast<uintptr_t>(mod)));
-        } else {
-            std::fprintf(stderr, "  #%u %p\n", static_cast<unsigned>(i), frames[i]);
-        }
-    }
-    std::fflush(stderr);
-    return EXCEPTION_CONTINUE_SEARCH;
-}
 #elif defined(Q_OS_LINUX) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -313,22 +286,7 @@ int main(int argc, char *argv[]) {
         malloc_trim(0);
 #endif
     });
-    const auto smokeHoldTrace = [&](const char *step) {
-        if (parser.isSet("smoke-hold")) {
-            std::fprintf(stderr, "[smoke-hold] %s\n", step);
-            std::fflush(stderr);
-        }
-    };
-#ifdef Q_OS_WIN
-    if (parser.isSet("smoke-hold")) {
-        ULONG guarantee = 65536;
-        SetThreadStackGuarantee(&guarantee);
-        AddVectoredExceptionHandler(1, smokeHoldExceptionHandler);
-    }
-#endif
-    smokeHoldTrace("before-ensureWindow");
     if (!(unloadWhenHidden && parser.isSet("tray")) && !ensureWindow()) return 3;
-    smokeHoldTrace("after-ensureWindow");
     auto showPage = [&](std::optional<int> targetPage = std::nullopt) {
         const bool wasUnloaded = (window == nullptr);
         if (wasUnloaded && targetPage.has_value()) savedPage = *targetPage;
@@ -393,12 +351,10 @@ int main(int argc, char *argv[]) {
     QObject::connect(&controller, &HostController::exitCancelled, &app, [&] { replyInstaller("cancelled"); if (parser.isSet("prepare-update")) app.exit(20); });
     // HOST-EXIT-06: a failed cleanup keeps the Host running; bring its reason to the front.
     QObject::connect(&controller, &HostController::exitFailed, &app, [&] { replyInstaller("failed"); show(); });
-    smokeHoldTrace("before-tray");
     QSystemTrayIcon tray(QIcon(":/src/assets/orbis.png"));
     QMenu menu;
     menu.addAction("打开 Orbis", &app, show);
     TrayResourceMenu trayResources(&controller, &menu, [&] { showPage(5); }, &app);
-    smokeHoldTrace("after-trayResources");
     menu.addAction("添加手机", &controller, [&controller, show] { show(); controller.pair(); });
     auto *updateAction = menu.addAction("升级新版 Host", &controller, [&controller, show] { show(); controller.updateHost(); });
     menu.addSeparator();
@@ -406,7 +362,12 @@ int main(int argc, char *argv[]) {
     menu.addAction("暂停连接", &controller, &HostController::stopHost);
     menu.addSeparator();
     auto *exitAction = menu.addAction("退出 Orbis", &controller, &HostController::requestExit);
+#ifndef Q_OS_WIN
+    // Qt 6.8's QWindowsPopupMenu recurses infinitely (0xC00000FD in qwindows.dll)
+    // when QSystemTrayIcon::setContextMenu() receives a QMenu containing a submenu.
+    // On Windows we popup the QMenu directly on Context activation instead.
     tray.setContextMenu(&menu);
+#endif
     const auto syncTrayState = [&] {
         const bool hasUpdate = controller.hostUpdateAvailable();
         updateAction->setVisible(hasUpdate);
@@ -422,11 +383,19 @@ int main(int argc, char *argv[]) {
     QObject::connect(&controller, &HostController::changed, &app, syncTrayState);
     QObject::connect(&controller, &HostController::resourcesChanged, &app, syncTrayState);
     if (trayAvailable) { app.setQuitOnLastWindowClosed(false); tray.show(); }
-    smokeHoldTrace("after-tray-show");
 #ifdef Q_OS_MACOS
     if (unloadWhenHidden) QTimer::singleShot(0, &app, [show] { macInstallReopenHandler([show] { QTimer::singleShot(0, qApp, show); }); });
 #endif
-    QObject::connect(&tray, &QSystemTrayIcon::activated, &app, [show](QSystemTrayIcon::ActivationReason reason) { if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) show(); });
+    QObject::connect(&tray, &QSystemTrayIcon::activated, &app, [show
+#ifdef Q_OS_WIN
+                                                               , &menu
+#endif
+    ](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) show();
+#ifdef Q_OS_WIN
+        else if (reason == QSystemTrayIcon::Context) { menu.popup(QCursor::pos()); menu.activateWindow(); }
+#endif
+    });
     QObject::connect(&tray, &QSystemTrayIcon::messageClicked, &app, [&controller, show] { show(); if (controller.hostUpdateAvailable()) controller.updateHost(); });
     QObject::connect(&controller, &HostController::notification, &tray, [&tray](const QString &title, const QString &body) { tray.showMessage(title, body, QSystemTrayIcon::Information, 4000); });
     QObject::connect(&app, &QApplication::aboutToQuit, &controller, &HostController::shutdown);
@@ -1244,7 +1213,6 @@ int main(int argc, char *argv[]) {
         });
         smokeCheck->start(8000);
     }
-    smokeHoldTrace("before-exec");
     const int result = app.exec();
     // A successful smoke run must reach verified cleanup, not leave via a test-only Quit bypass.
     if (parser.isSet("smoke-exit")) {
