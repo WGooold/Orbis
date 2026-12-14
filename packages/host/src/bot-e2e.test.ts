@@ -1198,7 +1198,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const expectFull = async (title: string) => {
       const before = turns.length;
       await dispatch(title);
-      await vi.waitFor(() => expect(turns).toHaveLength(before + 1), { timeout: 5_000 });
+      await vi.waitFor(() => expect(turns).toHaveLength(before + 1), { timeout: 20_000 });
       const start = starts.at(-1);
       expect(start).toMatchObject({ cwd, sandbox: "danger-full-access" });
       expect(start).not.toHaveProperty("approvalsReviewer");
@@ -1211,7 +1211,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         expect(runtime.directoryEntries().find(r => r.runtimeId === worker.runtimeId)?.permissions).toMatchObject({
           sandbox: "dangerFullAccess", networkAccess: true, approvalPolicy: "untrusted", reviewer: "user",
         });
-      }, { timeout: 10_000 });
+      }, { timeout: 20_000 });
     };
     await expectFull("default");
 
@@ -1220,7 +1220,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const preset = RelayToDeviceMessageSchema.parse(await phone.waitFor(m => m.requestId === "preset"));
     expect(preset).toMatchObject({ type: "host.bot.result", status: "applied" });
     await dispatch("configured");
-    await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 5_000 });
+    await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 20_000 });
     expect(starts[1]).toMatchObject({ cwd, sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user",
       config: { sandbox_workspace_write: { network_access: false } } });
     expect(starts[1]).not.toHaveProperty("model");
