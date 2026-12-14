@@ -152,7 +152,6 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
     const fullToolOutput = "PI_TOOL_RESULT_ROW\n".repeat(30);
     const events: RuntimeEvent[] = [];
     const metas: RuntimeMetadata[] = [];
-    let managed!: BotManagedPiSession;
     let finishTurnFn: (() => void) | undefined;
 
     const fake = createFakePiProcess((frame, proc) => {
@@ -214,7 +213,7 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
     });
 
     const onBound = vi.fn();
-    managed = new BotManagedPiSession({
+    const managed = new BotManagedPiSession({
       botId: "alpha",
       botHome,
       stateDir,
@@ -387,7 +386,6 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
   it("prevents duplicate replies across turn_end/agent_end/agent_settled, filters non-blocking UI requests, and ignores stale child close", async () => {
     const { botHome, stateDir, cwd } = await makeDirs();
     const events: RuntimeEvent[] = [];
-    let managed!: BotManagedPiSession;
     let promptCount = 0;
 
     const fake = createFakePiProcess((frame, proc) => {
@@ -443,7 +441,7 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
       }
     });
 
-    managed = new BotManagedPiSession({
+    const managed = new BotManagedPiSession({
       botId: "alpha",
       botHome,
       stateDir,

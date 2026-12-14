@@ -34,7 +34,6 @@ function project(items, groups, delegating) {
     const visibleItems = []
     const runtimes = new Set()
     let watched = 0
-    let hasSettledMember = false
     for (const item of items) {
         if (item.runtimeId) runtimes.add(item.runtimeId)
         // Never reassign a truncated group to another one on the strength of a stale node link.
@@ -47,7 +46,6 @@ function project(items, groups, delegating) {
             if (item.origin === "watched") ++watched
         } else {
             owner.members.push(item)
-            if (item.status === "completed" || item.status === "failed") hasSettledMember = true
         }
     }
     for (const card of cards) {

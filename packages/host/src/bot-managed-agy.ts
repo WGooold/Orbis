@@ -8,7 +8,6 @@ import {
   type ChatMessage,
   type RemoteSessionEntry,
   type RuntimeCommand,
-  type RuntimeEvent,
   type RuntimeMetadata,
   type RuntimeSlashCommand,
 } from "@orbis/protocol";

@@ -49,7 +49,6 @@ import { BotManagedClaudeSession } from "./bot-managed-claude.js";
 import { BotManagedCodexSession } from "./bot-managed-codex.js";
 import { BotManagedOrbisSession } from "./bot-managed-orbis.js";
 import { BotManagedPiSession } from "./bot-managed-pi.js";
-import type { ManagedSessionTurnOutcome } from "./session-profile.js";
 import { handleBotMcpJsonRpc } from "./bot-mcp-server.js";
 import { sharedViewBackend } from "./shared-session-view.js";
 import { isCodexKind } from "./codex-history-catalog.js";

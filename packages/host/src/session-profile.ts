@@ -126,7 +126,8 @@ export function applySessionMetadataPolicy(
 ): RuntimeMetadata {
   let next: RuntimeMetadata = profile.metadataOverlay ? profile.metadataOverlay(metadata) : { ...metadata };
   if (!profile.features.contextUsage && next.contextUsage !== undefined) {
-    const { contextUsage: _dropped, ...rest } = next;
+    const rest = { ...next };
+    delete rest.contextUsage;
     next = rest;
   }
   return next;

@@ -243,7 +243,7 @@ function parseAskUserQuestion(input: JsonObject): ParsedAskUserQuestion | null {
       const o = asObject(opt);
       const rawLabel = typeof o.label === "string" ? o.label.trim() : "";
       if (!rawLabel) continue;
-      let baseValue = rawLabel.slice(0, 256);
+      const baseValue = rawLabel.slice(0, 256);
       let value = baseValue;
       let dup = 2;
       while (usedOptionValues.has(value)) {

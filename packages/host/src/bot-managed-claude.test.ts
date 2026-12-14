@@ -164,7 +164,6 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
     const fullToolOutput = "FULL_TOOL_OUTPUT_LINE\n".repeat(40);
     const events: RuntimeEvent[] = [];
     const metas: RuntimeMetadata[] = [];
-    let managed!: BotManagedClaudeSession;
 
     const fake = createFakeClaudeProcess((frame, proc) => {
       if (frame.type === "control_request") {
@@ -275,7 +274,7 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
     });
 
     const onBound = vi.fn();
-    managed = new BotManagedClaudeSession({
+    const managed = new BotManagedClaudeSession({
       botId: "alpha",
       botHome,
       stateDir,
@@ -468,7 +467,6 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
     const { botHome, stateDir, configDir, cwd } = await makeDirs();
     const events: RuntimeEvent[] = [];
     const hugeOptionLabel = `Option-${"X".repeat(300)}`;
-    let managed!: BotManagedClaudeSession;
 
     const fake = createFakeClaudeProcess((frame, proc) => {
       if (frame.type === "control_request") {
@@ -551,7 +549,7 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
       }
     });
 
-    managed = new BotManagedClaudeSession({
+    const managed = new BotManagedClaudeSession({
       botId: "alpha",
       botHome,
       stateDir,

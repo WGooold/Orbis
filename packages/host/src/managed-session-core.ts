@@ -27,7 +27,6 @@ import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import {
   buildSegmentedStandbyEntries,
-  type BotEngineTranscriptStore,
   type BotManagedSessionCallbacks,
 } from "./bot-engine.js";
 import {
