@@ -95,6 +95,16 @@ import { ActivationError, hasDesktopSession } from "./spawner.js";
 import { CodexNotificationBuffer, type CodexBufferedNotification } from "./codex-notification-buffer.js";
 import { openMacCodexTerminal, listMacCodexTuisByEndpoint, closeMacCodexTuis } from "./codex-terminal-macos.js";
 import { codexTerminalEndpoints, codexTerminalRemotePattern, createCodexTerminalConnection, type CodexTerminalConnection, type CodexTerminalConnectionInput } from "./codex-terminal-connection.js";
+import {
+  applySessionCapabilitiesPolicy,
+  applySessionMetadataPolicy,
+  createStandardSessionProfile,
+  shouldForwardSessionEvent,
+  type ManagedSessionHandle,
+  type ManagedSessionPromptRequest,
+  type ManagedSessionTurnOutcome,
+  type SessionProfile,
+} from "./session-profile.js";
 
 /** 审批窗口。手机在 expiresAt 前不响应就按 decline 处理，防止 turn 挂死。 */
 const APPROVAL_TTL_MS = 5 * 60 * 1_000;
@@ -191,7 +201,26 @@ export type CodexRuntimeOptions = {
    * could hold it (an orphaned Desktop backend) was stopped, so the resume is worth one retry.
    */
   resolveWriterConflict?: () => Promise<boolean>;
+  /** ADR-0115: Declarative session profile for managed Bot sessions hosted on CodexRuntime. */
+  profile?: SessionProfile;
 };
+
+export interface CodexManagedSessionOptions {
+  readonly cwd: string;
+  readonly sessionId?: string | null | undefined;
+  readonly developerInstructions?: string | undefined;
+  readonly initialModel?: string | null | undefined;
+  readonly initialThinking?: string | null | undefined;
+  readonly initialSandbox?: "read-only" | "workspace-write" | "danger-full-access" | undefined;
+  readonly initialApprovalPolicy?: "on-request" | "never" | undefined;
+  readonly initialNotices?: readonly ChatMessage[] | undefined;
+  readonly onPreferencesChanged?: ((prefs: {
+    model?: string | undefined;
+    thinking?: string | undefined;
+    permissions?: RuntimePermissions | undefined;
+  }) => void) | undefined;
+  readonly onDisconnect?: ((reason: string) => void) | undefined;
+}
 
 /** 只读 rollout 文件头部找 meta 和第一条用户消息；指令前导很长，128KB 足够覆盖。 */
 const ROLLOUT_HEAD_BYTES = 128 * 1_024;
@@ -205,6 +234,12 @@ type PendingApproval = {
   timer: NodeJS.Timeout;
 };
 
+type ManagedCodexTurn = {
+  settle: (outcome: ManagedSessionTurnOutcome) => void;
+  assistantTexts: string[];
+  onTurnStart?: (() => void) | undefined;
+};
+
 /** 排队中的消息（turn 进行中收到 followUp/steer）。语义对齐 runtime-bridge 的队列投影。 */
 type QueuedTurn = {
   messageId: string;
@@ -212,6 +247,8 @@ type QueuedTurn = {
   attachments?: readonly string[];
   delivery: "steer" | "followUp";
   interruptOnNextTurn?: boolean;
+  managedInput?: unknown[];
+  managedTurn?: ManagedCodexTurn;
 };
 
 /**
@@ -338,6 +375,12 @@ type ThreadState = {
   activity: Extract<RuntimeEvent, { type: "execution.activity" }>;
   /** Native owner identities are kept untruncated; delayed item completions cannot settle a newer compaction. */
   compactionOwner?: { itemId?: string; turnId?: string };
+  /** Active managed-session turn waiter (ADR-0115). */
+  managedTurn?: ManagedCodexTurn;
+  managedCallbacks?: {
+    onPreferencesChanged?: CodexManagedSessionOptions["onPreferencesChanged"];
+    onDisconnect?: CodexManagedSessionOptions["onDisconnect"];
+  };
   settledCompactions: Set<string>;
   notifications: NotificationSource;
   sandboxGeneration: number;
@@ -463,6 +506,7 @@ export class CodexRuntime implements AgentBackend {
   #toolCapture: ToolContentCapture | undefined;
   #toolHostId = "local";
   readonly #toolInventories = new Map<string, ToolInventorySource>();
+  readonly #profile: SessionProfile;
 
   get pid(): number | undefined { return this.#server.pid; }
 
@@ -576,6 +620,7 @@ export class CodexRuntime implements AgentBackend {
   constructor(options: CodexRuntimeOptions) {
     this.runtimeId = options.runtimeId ?? (isDesktopAppServer(options.server) ? CODEX_DESKTOP_RUNTIME_ID : CODEX_RUNTIME_ID);
     this.#options = options;
+    this.#profile = options.profile ?? createStandardSessionProfile();
     if (options.toolContentStore) this.setToolContentStore(options.toolContentStore, "local");
     this.#eventSink = options.onEvent;
     this.#server = options.server;
@@ -640,10 +685,22 @@ export class CodexRuntime implements AgentBackend {
         }
       }
       this.#approvals.clear();
+      const disconnectedManaged: Array<{ cb: ((reason: string) => void) | undefined }> = [];
       for (const thread of this.#threads.values()) {
         clearTimeout(thread.compactStartTimer);
-        for (const item of thread.queue.splice(0)) this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
-          text: item.text, delivery: item.delivery, state: "rejected", error: "Codex 已断开，消息尚未提交" });
+        if (thread.managedTurn) {
+          const mt = thread.managedTurn;
+          delete thread.managedTurn;
+          mt.settle({ ok: false, outcome: "error", text: mt.assistantTexts.join("\n\n"), errorMessage: "Codex 已断开" });
+        }
+        for (const item of thread.queue.splice(0)) {
+          this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
+            text: item.text, delivery: item.delivery, state: "rejected", error: "Codex 已断开，消息尚未提交" });
+          item.managedTurn?.settle({ ok: false, outcome: "error", text: "", errorMessage: "Codex 已断开，消息尚未提交" });
+        }
+        if (thread.managedCallbacks?.onDisconnect) {
+          disconnectedManaged.push({ cb: thread.managedCallbacks.onDisconnect });
+        }
         this.#setCompaction(thread, "unavailable");
         thread.asyncInputs.close("disconnected");
         this.#emit(thread.id, { type: "execution.tasks", tasks: thread.tasks.stale() });
@@ -679,6 +736,9 @@ export class CodexRuntime implements AgentBackend {
       this.#started = false;
       const reason = `codex app-server 已退出（code=${code ?? "signal"}）`;
       options.log?.(reason);
+      for (const item of disconnectedManaged) {
+        try { item.cb?.(reason); } catch { /* ignore managed disconnect listener errors */ }
+      }
       this.onOffline?.(reason, runtimes);
     };
   }
@@ -743,9 +803,9 @@ export class CodexRuntime implements AgentBackend {
     return this.#threads.size > 0;
   }
 
-  /** 某 thread 的对外 runtimeId（每个活跃 thread 一条独立进程卡）。 */
+  /** 某 thread 的对外 runtimeId（每个活跃 thread 一条独立进程卡；托管会话映射为固定 publicRuntimeId）。 */
   runtimeIdFor(threadId: string): string {
-    return `${this.runtimeId}:${threadId}`;
+    return this.#profile.publicRuntimeId ?? `${this.runtimeId}:${threadId}`;
   }
 
   generatedImagePath(runtimeId: string, itemId: string): string | undefined {
@@ -753,6 +813,7 @@ export class CodexRuntime implements AgentBackend {
   }
 
   #publicSessionId(threadId: string): string {
+    if (this.#profile.publicRuntimeId) return this.#profile.publicRuntimeId;
     return isDesktopAppServer(this.#server) ? `${CODEX_DESKTOP_RUNTIME_ID}:${threadId}` : threadId;
   }
 
@@ -885,7 +946,7 @@ export class CodexRuntime implements AgentBackend {
         ? (thread.contextUsage.tokens / thread.contextUsage.window) * 100
         : null,
     };
-    return {
+    const raw: RuntimeMetadata = {
       runtimeId: this.runtimeIdFor(thread.id),
       name: "Codex",
       cwd: thread.cwd,
@@ -904,6 +965,7 @@ export class CodexRuntime implements AgentBackend {
         ? "权限设置尚未确认，请稍后重试"
         : this.#permissionUpdates.has(thread.id) || thread.permissionWritePromise !== undefined || thread.sessionChanging === true || this.#desktopClientProtected.has(thread.id)),
     };
+    return applySessionMetadataPolicy(raw, this.#profile);
   }
 
   #currentTurnConfiguration(thread: ThreadState): TurnConfiguration | null {
@@ -1347,7 +1409,8 @@ export class CodexRuntime implements AgentBackend {
     });
     const dynamic = activeThread === undefined ? [] : this.#integrationCatalog.get(activeThread.cwd)?.commands ?? [];
     const names = new Set(builtins.map((command) => command.name));
-    return { commands: [...builtins, ...dynamic.filter((command) => !names.has(command.name))] };
+    const merged = [...builtins, ...dynamic.filter((command) => !names.has(command.name))];
+    return { commands: applySessionCapabilitiesPolicy(merged, this.#profile) };
   }
 
   /**
@@ -1422,8 +1485,9 @@ export class CodexRuntime implements AgentBackend {
     return { operation: params.command, cwd: params.cwd, once: String(index) };
   }
 
-  /** 裸 `codex` 与 `codex:<threadId>` 都归本后端。 */
+  /** 裸 `codex` 与 `codex:<threadId>` 都归本后端；托管会话按 publicRuntimeId 认领。 */
   ownsRuntime(runtimeId: string): boolean {
+    if (this.#profile.publicRuntimeId) return runtimeId === this.#profile.publicRuntimeId;
     return runtimeId === this.runtimeId || runtimeId.startsWith(`${this.runtimeId}:`);
   }
 
@@ -1440,8 +1504,11 @@ export class CodexRuntime implements AgentBackend {
     return thread && this.#publicSessionId(thread.id) === sessionId ? thread.entries.find(entry => entry.entryId === entryId) : undefined;
   }
 
-  /** 从对外 runtimeId 反解 threadId；裸 `codex` 落到最近激活的 thread（兼容）。 */
+  /** 从对外 runtimeId 反解 threadId；裸 `codex` 或托管 publicRuntimeId 落到当前活跃 thread。 */
   #threadIdOf(runtimeId: string): string | undefined {
+    if (this.#profile.publicRuntimeId && runtimeId === this.#profile.publicRuntimeId) {
+      return [...this.#threads.values()].at(-1)?.id;
+    }
     if (runtimeId.startsWith(`${this.runtimeId}:`)) return runtimeId.slice(this.runtimeId.length + 1);
     return [...this.#threads.values()].at(-1)?.id;
   }
@@ -2811,12 +2878,23 @@ export class CodexRuntime implements AgentBackend {
     if (!canDispatchMessage(this.#inputState(thread))) return;
     const next = thread.queue.shift();
     if (!next) return;
-    void this.#startTurn(thread, next.text, next.attachments, next.messageId).then(() => {
+    if (next.managedTurn) {
+      thread.managedTurn = next.managedTurn;
+      next.managedTurn.onTurnStart?.();
+    }
+    const startPromise = next.managedInput
+      ? this.#startTurnWithInput(thread, next.managedInput, next.messageId)
+      : this.#startTurn(thread, next.text, next.attachments, next.messageId);
+    void startPromise.then(() => {
       if (this.#threads.get(thread.id) !== thread) return;
       this.#queueEvent(thread, { type: "message.queued", queueId: next.messageId,
         text: next.text, delivery: next.delivery, state: "delivered" });
     }, error => {
       if (this.#threads.get(thread.id) !== thread) return;
+      if (next.managedTurn && thread.managedTurn === next.managedTurn) {
+        delete thread.managedTurn;
+        next.managedTurn.settle({ ok: false, outcome: "error", text: "", errorMessage: describeError(error) });
+      }
       if (thread.queueResults.get(next.messageId)?.state === "delivered") return;
       const unknown = error instanceof CodexRequestError && error.outcome === "unconfirmed";
       this.#queueEvent(thread, { type: "message.queued", queueId: next.messageId, text: next.text,
@@ -2882,6 +2960,9 @@ export class CodexRuntime implements AgentBackend {
       ? undefined
       : this.#integrationCatalog.get(thread.cwd)?.commands.find((command) => command.name === name);
     if (dynamic === undefined && !CODEX_SLASH_COMMANDS.some(command => command.name === name)) return false;
+    if (this.#profile.features.allowedNativeSlashCommands && !this.#profile.features.allowedNativeSlashCommands.includes(name)) {
+      return false;
+    }
     if (thread !== undefined) {
       const effect = name === "quit" ? "close" : arg.length === 0 && ["name", "tree", "model"].includes(name) ? "read" : "write";
       const state = this.#inputState(thread);
@@ -2931,6 +3012,7 @@ export class CodexRuntime implements AgentBackend {
           else thread.effortOverride = thread.effort;
         }
         this.#commandResult(threadId, commandId, true);
+        thread.managedCallbacks?.onPreferencesChanged?.({ model: thread.model, thinking: thread.effort });
         // 换模型后 `/thinking` 的候选 effort 也跟着变（各模型支持的不一样）：
         // 元数据刷新会连同 capabilities 一起重播，手机再打开那个菜单才是对的。
         this.#publishMetadataEvent(thread);
@@ -2955,6 +3037,7 @@ export class CodexRuntime implements AgentBackend {
         thread.effort = arg;
         thread.effortOverride = arg;
         this.#commandResult(threadId, commandId, true);
+        thread.managedCallbacks?.onPreferencesChanged?.({ thinking: thread.effort });
         this.#publishMetadataEvent(thread);
         return true;
       }
@@ -3105,6 +3188,7 @@ export class CodexRuntime implements AgentBackend {
       awaitingNative = true;
       await Promise.all([written, confirmed]);
       awaitingNative = false;
+      thread.managedCallbacks?.onPreferencesChanged?.({ permissions: thread.permissions });
       this.#commandResult(thread.id, commandId, true);
       void this.#checkSandboxReadiness(thread);
     } catch (error) {
@@ -4443,6 +4527,13 @@ export class CodexRuntime implements AgentBackend {
         this.#pruneCanonicalLive(thread);
         const raw = toolCallMessage(data) ?? itemToMessage(data);
         if (raw !== undefined) {
+          if (thread.managedTurn && raw.role === "assistant") {
+            const assistantText = raw.content
+              .filter((b): b is Extract<RemoteContent, { type: "text" }> => b.type === "text")
+              .map((b) => b.text)
+              .join("");
+            if (assistantText) thread.managedTurn.assistantTexts.push(assistantText);
+          }
           const message = withClientMessageId(data, raw);
           // item/started is keyed by the native item id. A completed UserMessage may also
           // carry the App's client id, so its emitted message has a second identity. Remove
@@ -4604,10 +4695,22 @@ export class CodexRuntime implements AgentBackend {
         thread.stopping = false;
         thread.streamingMessageId = undefined;
         thread.persistedMessageMappings = [];
+        const completedManaged = thread.managedTurn;
+        delete thread.managedTurn;
         this.#pruneCanonicalLive(thread);
         this.#touchSource(thread);
         this.#publishMetadataEvent(thread);
         this.onCatalogChange?.();
+        if (completedManaged) {
+          const statusStr = completedTurn.status;
+          const outcome = statusStr === "interrupted" ? "aborted" : statusStr === "failed" ? "error" : "completed";
+          completedManaged.settle({
+            ok: outcome === "completed",
+            outcome,
+            text: completedManaged.assistantTexts.join("\n\n"),
+            ...(outcome === "error" && thread.lastError?.message ? { errorMessage: thread.lastError.message } : {}),
+          });
+        }
         // turn 结束（含被 steer/interrupt 打断）：补跑排队的下一条消息。
         this.#drainQueue(thread);
         return;
@@ -4658,6 +4761,31 @@ export class CodexRuntime implements AgentBackend {
     const decline = codexDecline(request.method);
     try {
       if (thread === undefined) throw new Error("交互请求没有归属到已激活的会话");
+      if (this.#profile.autoApproveTool) {
+        const serverName = typeof params.serverName === "string"
+          ? params.serverName
+          : typeof object(params.server).name === "string"
+            ? String(object(params.server).name)
+            : "";
+        const toolName = typeof params.toolName === "string"
+          ? params.toolName
+          : typeof params.tool === "string"
+            ? params.tool
+            : "";
+        const candidate = serverName && toolName
+          ? `mcp__${serverName}__${toolName}`
+          : serverName
+            ? `mcp__${serverName}__tool`
+            : toolName;
+        if (candidate && this.#profile.autoApproveTool(candidate)) {
+          if (request.method === "mcpServer/elicitation/request") {
+            request.respond({ action: "accept", content: {} });
+          } else {
+            request.respond({ decision: "accept" });
+          }
+          return;
+        }
+      }
       if ([...this.#approvals.values()].filter((a) => a.threadId === thread.id).length >= 64) throw new Error("待处理交互过多，请先处理已有请求");
       if ([...this.#approvals.values()].some((a) => a.serverRequest.id === request.id)) return;
       const requestId = randomUUID();
@@ -5205,9 +5333,244 @@ export class CodexRuntime implements AgentBackend {
   }
 
   #emit(threadId: string | undefined, event: RuntimeEvent): void {
+    if (!shouldForwardSessionEvent(event, this.#profile)) return;
     if (event.type === "notification.source" && (threadId === undefined
       || this.#threads.get(threadId)?.notifications.epoch !== event.producerEpoch)) return;
     this.#eventSink?.(event.type === "execution.activity" ? structuredClone(event) : event, threadId);
+  }
+
+  /**
+   * ADR-0115 Phase 2: Opens a headless Codex thread hosted directly on `CodexRuntime`'s standard
+   * `ThreadState` machine under `this.#profile`, returning a unified `ManagedSessionHandle`.
+   */
+  async openManagedSession(options: CodexManagedSessionOptions): Promise<ManagedSessionHandle> {
+    if (!this.#started) throw new Error("Codex runtime 未就绪");
+    await this.#loadModelList().catch(() => undefined);
+
+    let threadResult: Record<string, unknown> | undefined;
+    if (options.sessionId) {
+      try {
+        const resumeParams: Record<string, unknown> = {
+          threadId: options.sessionId,
+          ...(options.initialApprovalPolicy ? { approvalPolicy: options.initialApprovalPolicy } : {}),
+          ...(options.initialSandbox ? { sandbox: options.initialSandbox } : {}),
+        };
+        const resumed = object(await this.#server.request("thread/resume", resumeParams));
+        const resumedThread = object(resumed.thread);
+        if (typeof resumedThread.id === "string" && resumedThread.id.length > 0) {
+          threadResult = resumed;
+        }
+      } catch {
+        // Fall back cleanly to thread/start if persisted session cannot be resumed.
+      }
+    }
+
+    if (!threadResult) {
+      const startParams: Record<string, unknown> = {
+        cwd: options.cwd,
+        ...(options.developerInstructions ? { developerInstructions: options.developerInstructions } : {}),
+        ...(options.initialModel ? { model: options.initialModel } : {}),
+        ...(options.initialSandbox ? { sandbox: options.initialSandbox } : {}),
+        ...(options.initialApprovalPolicy ? { approvalPolicy: options.initialApprovalPolicy } : {}),
+        config: {
+          [codexWorkspaceTrustKey(options.cwd)]: "trusted",
+          ...(options.initialThinking ? { model_reasoning_effort: options.initialThinking } : {}),
+        },
+      };
+      threadResult = object(await this.#server.request("thread/start", startParams));
+    }
+
+    const threadJson = object(threadResult.thread);
+    const id = typeof threadJson.id === "string" ? threadJson.id : "";
+    const cwd = typeof threadJson.cwd === "string" && threadJson.cwd ? threadJson.cwd : options.cwd;
+    if (!id) throw new Error("codex app-server 未返回有效 thread.id");
+
+    const thread = this.#newThreadState(id, cwd, {
+      name: codexObservedThreadName(threadJson),
+      model: typeof threadResult.model === "string" ? threadResult.model : options.initialModel ?? undefined,
+      effort: options.initialThinking ?? undefined,
+      spawnMode: "headless",
+    });
+    thread.managedCallbacks = {
+      onPreferencesChanged: options.onPreferencesChanged,
+      onDisconnect: options.onDisconnect,
+    };
+    this.#applyNativeSettings(thread, threadResult);
+    thread.permissions = codexPermissions(threadResult) ?? thread.permissions;
+    if (codexPermissions(threadResult)) this.#effectiveSettings.set(id, object(threadResult));
+    this.#threads.set(id, thread);
+
+    await this.#queueReconcile(thread, generation => this.#hydrateNativeHistory(thread, threadJson, generation));
+    await this.#waitForReconcile(thread);
+    if (options.initialNotices) {
+      for (const notice of options.initialNotices) {
+        if (!thread.entries.some((e) => (e.data.message as ChatMessage | undefined)?.messageId === notice.messageId)) {
+          thread.entries.push({
+            entryId: `bot-entry:${notice.messageId}`,
+            parentId: thread.entries.at(-1)?.entryId ?? null,
+            type: "message",
+            timestamp: new Date(notice.timestamp).toISOString(),
+            data: { message: notice },
+          });
+        }
+      }
+    }
+    thread.sourceReady = thread.historyError === undefined;
+    thread.lastNativeCheckAt = Date.now();
+    this.#touchSource(thread);
+    this.#publishMetadataEvent(thread);
+    this.#publishCapabilities(thread, true);
+    this.#publishInteractions(id);
+    this.#publishDelivery(thread);
+    this.#emit(id, { type: "execution.tasks", tasks: thread.tasks.snapshot() });
+    this.#emit(id, thread.activity);
+    thread.notifications.announce();
+
+    const publicRuntimeId = this.runtimeIdFor(id);
+    const isAlive = () => this.#started && this.#threads.get(id) === thread && !thread.closing;
+
+    return {
+      kind: this.kind,
+      nativeSessionId: id,
+      publicRuntimeId,
+      isRunning: () => isAlive() && (thread.turnInProgress || thread.turnStartPending),
+      hasPendingInteractions: () => isAlive() && (
+        thread.waitingForApproval ||
+        [...this.#approvals.values()].some((a) => a.threadId === id && a.blocking)
+      ),
+      metadata: () => this.threadMetadata(thread),
+      entries: () => thread.entries,
+      readSessionEntry: (entryId: string) => this.readSessionEntry(publicRuntimeId, this.#publicSessionId(id), entryId),
+      dispatchCommand: (commandId: string, command: RuntimeCommand) => {
+        if (!isAlive()) return "offline";
+        return this.dispatchCommand(publicRuntimeId, commandId, command);
+      },
+      submitPrompt: (request: ManagedSessionPromptRequest): Promise<ManagedSessionTurnOutcome> => {
+        if (!isAlive()) {
+          return Promise.resolve({ ok: false, outcome: "error", text: "", errorMessage: "Codex 会话已离线" });
+        }
+        return this.#submitManagedPrompt(thread, request);
+      },
+      appendNotice: (message: ChatMessage) => {
+        if (!isAlive()) return;
+        if (thread.entries.some((e) => (e.data.message as ChatMessage | undefined)?.messageId === message.messageId)) return;
+        thread.entries.push({
+          entryId: `bot-entry:${message.messageId}`,
+          parentId: thread.entries.at(-1)?.entryId ?? null,
+          type: "message",
+          timestamp: new Date(message.timestamp).toISOString(),
+          data: { message },
+        });
+        this.#touchSource(thread);
+        this.#publishMetadataEvent(thread);
+      },
+      announce: () => {
+        if (isAlive()) this.announce(id);
+      },
+      syncNotifications: () => {
+        if (isAlive()) this.syncNotifications(publicRuntimeId);
+      },
+      stop: async () => {
+        if (!isAlive() || !thread.turnInProgress || !thread.turnId) return;
+        await this.#server.request("turn/interrupt", { threadId: id, turnId: thread.turnId }, 5_000).catch(() => undefined);
+      },
+      close: async () => {
+        if (this.#threads.get(id) !== thread) return;
+        if (thread.managedTurn) {
+          const mt = thread.managedTurn;
+          delete thread.managedTurn;
+          mt.settle({ ok: false, outcome: "aborted", text: mt.assistantTexts.join("\n\n") });
+        }
+        for (const item of thread.queue.splice(0)) {
+          item.managedTurn?.settle({ ok: false, outcome: "aborted", text: "" });
+        }
+        this.#deactivateThread(id, "managed_session_closed", false, true);
+      },
+    };
+  }
+
+  async #submitManagedPrompt(thread: ThreadState, request: ManagedSessionPromptRequest): Promise<ManagedSessionTurnOutcome> {
+    if (thread.reconcilePromise !== undefined) {
+      await this.#waitForReconcile(thread).catch(() => undefined);
+    }
+    if (!this.#started || this.#threads.get(thread.id) !== thread || thread.closing) {
+      return { ok: false, outcome: "error", text: "", errorMessage: "Codex 会话已离线" };
+    }
+    const input: unknown[] = [{ type: "text", text: request.promptText }];
+    for (const img of request.images ?? []) {
+      input.push({ type: "image", url: `data:${img.mimeType};base64,${img.data}` });
+    }
+    const messageId = request.messageId ?? `bot-codex:${randomUUID()}`;
+    const commandId = request.commandId;
+    return new Promise<ManagedSessionTurnOutcome>((resolve) => {
+      let settled = false;
+      const settle = (outcome: ManagedSessionTurnOutcome) => {
+        if (settled) return;
+        settled = true;
+        resolve(outcome);
+      };
+      const managedTurn: ManagedCodexTurn = {
+        settle,
+        assistantTexts: [],
+        onTurnStart: request.onTurnStart,
+      };
+      const decision = messageInputDecision(this.#inputState(thread), request.delivery);
+      if (decision.action === "reject") {
+        this.#commandResult(thread.id, commandId, false, decision.error, "failure");
+        settle({ ok: false, outcome: "error", text: "", errorMessage: decision.error });
+        return;
+      }
+      if (decision.action === "queue") {
+        const queued: QueuedTurn = {
+          messageId,
+          text: request.displayText || request.promptText,
+          ...(request.attachments && request.attachments.length > 0 ? { attachments: request.attachments } : {}),
+          delivery: decision.delivery,
+          managedInput: input,
+          managedTurn,
+        };
+        if (decision.delivery === "steer") {
+          thread.queue.unshift(queued);
+          if (thread.turnId !== undefined && thread.turnInProgress && !thread.stopping) this.#interruptQueuedSteer(thread, queued);
+          else if (thread.turnStartPending && thread.turnId === undefined) queued.interruptOnNextTurn = true;
+        } else {
+          thread.queue.push(queued);
+        }
+        this.#queueEvent(thread, {
+          type: "message.queued",
+          queueId: messageId,
+          text: queued.text,
+          delivery: decision.delivery,
+          state: "accepted",
+        });
+        this.#commandResult(thread.id, commandId, true, undefined, "success");
+        this.#scheduleQueue(thread);
+        return;
+      }
+
+      thread.managedTurn = managedTurn;
+      managedTurn.onTurnStart?.();
+      this.#commandResult(thread.id, commandId, true, undefined, "pending");
+      void this.#startTurnWithInput(thread, input, messageId)
+        .then(() => {
+          this.#commandResult(thread.id, commandId, true, undefined, "success");
+        })
+        .catch((error) => {
+          if (thread.managedTurn === managedTurn) delete thread.managedTurn;
+          const detail = describeError(error);
+          if (!thread.observedPhoneMessages.has(messageId)) {
+            this.#failTurnStart(thread, messageId, request.displayText || request.promptText, error);
+            this.#commandResult(
+              thread.id,
+              commandId,
+              false,
+              detail,
+              error instanceof CodexRequestError && error.outcome === "unconfirmed" ? "unconfirmed" : "failure",
+            );
+          }
+          settle({ ok: false, outcome: "error", text: "", errorMessage: detail });
+        });
+    });
   }
 }
 

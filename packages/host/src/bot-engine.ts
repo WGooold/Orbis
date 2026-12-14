@@ -11,6 +11,7 @@ import {
   type RuntimeMetadata,
   type RuntimeSlashCommand,
 } from "@orbis/protocol";
+import type { ToolContentReader, ToolContentStore } from "@orbis/runtime-bridge";
 import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreEngine, BotCoreStreamEvent, BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import type { BotModelResolver } from "./bot-model-resolver.js";
@@ -100,6 +101,8 @@ export interface BotManagedSessionCallbacks {
  * metadata, and entry reads straight through the standard AgentBackend state machine.
  */
 export interface BotManagedSessionHost {
+  readonly toolContents?: ToolContentReader | undefined;
+  setToolContentStore?(store: ToolContentStore, hostId: string): void;
   attachHost(callbacks: BotManagedSessionCallbacks): void;
   detachHost(): void;
   isRunning(): boolean;

@@ -45,8 +45,8 @@ import { isAgyApprovalMode } from "./agy-permissions.js";
 import type { AgyRuntime } from "./agy-runtime.js";
 import { BOT_ENGINE_LABELS, OrbisCoreEngineAdapter, type BotEngineAdapter } from "./bot-engine.js";
 import { BotManagedAgySession } from "./bot-managed-agy.js";
+import { BotManagedCodexSession } from "./bot-managed-codex.js";
 import { ClaudeBotEngineAdapter } from "./bot-engine-claude.js";
-import { CodexBotEngineAdapter } from "./bot-engine-codex.js";
 import { PiBotEngineAdapter } from "./bot-engine-pi.js";
 import type { ManagedSessionTurnOutcome } from "./session-profile.js";
 import { handleBotMcpJsonRpc } from "./bot-mcp-server.js";
@@ -772,7 +772,7 @@ export class BotManager {
         });
       }
       case "codex":
-        return new CodexBotEngineAdapter({
+        return new BotManagedCodexSession({
           botId: this.#botId,
           botHome: this.#homeDir,
           stateDir: this.#stateDir,
@@ -783,6 +783,16 @@ export class BotManager {
           initialModel,
           initialThinking,
           initialPermissionMode,
+          onSessionBound: (nativeSessionId) => {
+            void this.recordExternalEngineSession(nativeSessionId).catch(() => undefined);
+          },
+          onPreferencesChanged: (prefs) => {
+            void this.updateEnginePreferences({
+              ...(prefs.model !== undefined ? { model: prefs.model } : {}),
+              ...(prefs.thinking !== undefined ? { thinking: prefs.thinking } : {}),
+              ...(prefs.permissionMode !== undefined ? { permissionMode: prefs.permissionMode } : {}),
+            }).catch(() => undefined);
+          },
         });
       case "claude":
         return new ClaudeBotEngineAdapter({

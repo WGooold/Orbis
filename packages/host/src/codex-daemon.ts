@@ -67,14 +67,22 @@ export type CodexTransport = {
 
 export type CodexAppServerOptions = {
   /**
-   * `owned` = 自己 spawn 一个 app-server；`desktop` = 用官方 proxy 接桌面版守护进程；
-   * `external` = 接一个已经在跑的 ws 端点（`endpoint` 必填），自己不拥有任何进程。
+   * `owned` = 自己 spawn 一个 app-server（WS）；`stdio` = 自己 spawn 一个无头 app-server（stdio 行协议）；
+   * `desktop` = 用官方 proxy 接桌面版守护进程；`external` = 接一个已经在跑的 ws 端点（`endpoint` 必填），自己不拥有任何进程。
    */
-  mode?: "owned" | "desktop" | "external";
+  mode?: "owned" | "stdio" | "desktop" | "external";
   /** `external` 模式下要接的 WebSocket 端点。 */
   endpoint?: string;
   /** 外部已运行 app-server 端点对应的本机进程 PID（例如 Codex Desktop 包装器记录的 codexPid）。 */
   externalPid?: number;
+  /** `owned` / `stdio` 模式下可选的工作目录。 */
+  cwd?: string;
+  /** `owned` / `stdio` 模式下可选的环境变量覆盖。 */
+  env?: NodeJS.ProcessEnv;
+  /** `owned` / `stdio` 模式下追加到 `codex app-server` 的额外 CLI 参数（例如 `-c mcp_servers.*`）。 */
+  extraArgs?: readonly string[];
+  /** 可选自定义 CLI 解析（测试/隔离场景）。 */
+  resolveCli?: () => Promise<CodexCommand>;
   /**
    * 注入传输（测试）：提供后**不 spawn 子进程、不探测 healthz**。
    * 缺省用所选 CLI spawn `codex app-server --listen ws://…`。
@@ -133,7 +141,7 @@ export class CodexAppServer {
     this.#options = options;
     // `external` 用的是别人给的端点：不是自己选的端口，更不该被“owned 的占位端口”盖掉。
     this.#endpoint = options.endpointOverride
-      ?? (options.mode === "external" ? options.endpoint : options.mode === "desktop" ? undefined : "ws://127.0.0.1:0");
+      ?? (options.mode === "external" ? options.endpoint : options.mode === "desktop" || options.mode === "stdio" ? undefined : "ws://127.0.0.1:0");
   }
 
   /** TUI attach 用的端点：`codex resume <id> --remote <endpoint>`。 */
@@ -141,7 +149,7 @@ export class CodexAppServer {
     return this.#endpoint;
   }
 
-  get mode(): "owned" | "desktop" | "external" {
+  get mode(): "owned" | "stdio" | "desktop" | "external" {
     return this.#options.mode ?? "owned";
   }
 
@@ -172,8 +180,12 @@ export class CodexAppServer {
         server.#transport = await wsTransport(options.endpoint, timeoutMs);
       } else if (options.mode === "desktop") {
         server.#transport = await desktopTransport(options);
+      } else if (options.mode === "stdio") {
+        const cli = options.resolveCli ? await options.resolveCli() : await resolveCodexCommand();
+        server.#codexCommand = { command: cli.command, prefixArgs: [...cli.prefixArgs] };
+        server.#transport = await spawnedStdioTransport(cli, ["app-server", "-c", "thread_unload_delay_secs=0", ...(options.extraArgs ?? [])], options, "codex:stdio");
       } else {
-        const { command, prefixArgs } = await resolveCodexCommand();
+        const { command, prefixArgs } = options.resolveCli ? await options.resolveCli() : await resolveCodexCommand();
         server.#codexCommand = { command, prefixArgs: [...prefixArgs] };
         const port = await freePort();
         server.#endpoint = `ws://127.0.0.1:${port}`;
@@ -181,9 +193,10 @@ export class CodexAppServer {
         // CODEX-SHARED-HISTORY-01: native source categories do not isolate Desktop
         // history. Reuse the selected CLI instead of downloading a second runtime.
         // Unload only after the final subscriber leaves AND the turn is idle.
-        const env = codexTerminalEnvironment();
-        const invocation = agentInvocation({ command, prefixArgs }, ["app-server", "-c", "thread_unload_delay_secs=0", "--listen", server.#endpoint], env);
+        const env = options.env ?? codexTerminalEnvironment();
+        const invocation = agentInvocation({ command, prefixArgs }, ["app-server", "-c", "thread_unload_delay_secs=0", "--listen", server.#endpoint, ...(options.extraArgs ?? [])], env);
         const child = spawnFn(invocation.command, invocation.args, {
+          ...(options.cwd ? { cwd: options.cwd } : {}),
           stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env,
           ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         });
@@ -499,24 +512,34 @@ function wsTransport(url: string, timeoutMs: number): Promise<CodexTransport> {
 }
 
 async function desktopTransport(options: CodexAppServerOptions): Promise<CodexTransport> {
-  const { command, prefixArgs } = await resolveCodexCommand();
-  const invocation = agentInvocation({ command, prefixArgs }, ["app-server", "proxy"]);
+  const cli = options.resolveCli ? await options.resolveCli() : await resolveCodexCommand();
+  return spawnedStdioTransport(cli, ["app-server", "proxy"], options, "codex:proxy");
+}
+
+async function spawnedStdioTransport(
+  cli: CodexCommand,
+  subArgs: readonly string[],
+  options: CodexAppServerOptions,
+  logTag: string,
+): Promise<CodexTransport> {
+  const env = options.env ?? (options.mode === "stdio" ? codexTerminalEnvironment() : undefined);
+  const invocation = agentInvocation(cli, subArgs, env);
   const child = (options.spawnImpl ?? spawn)(invocation.command, invocation.args, {
+    ...(options.cwd ? { cwd: options.cwd } : {}),
+    ...(env ? { env } : {}),
     stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
   });
-  const tree = process.platform === "win32" && windowsScriptCommand(command);
+  const tree = process.platform === "win32" && windowsScriptCommand(cli.command);
   const stdin = child.stdin;
   const stdout = child.stdout;
   if (stdin === null || stdout === null) {
-    void stopAgentProcess(child, process.env, tree);
-    throw new Error("Codex desktop proxy 未提供 stdio 通道");
+    void stopAgentProcess(child, env ?? process.env, tree);
+    throw new Error(`${logTag} 未提供 stdio 通道`);
   }
-  child.stderr?.on("data", (chunk: Buffer) => options.log?.(`[codex:proxy] ${chunk.toString("utf8").trim().slice(0, 300)}`));
+  child.stderr?.on("data", (chunk: Buffer) => options.log?.(`[${logTag}] ${chunk.toString("utf8").trim().slice(0, 300)}`));
 
-  // `codex app-server proxy` is the official stdio bridge to the desktop
-  // daemon. It forwards the app-server's newline-delimited JSON frames; it
-  // does not speak WebSocket on its stdio streams.
+  // Newline-delimited JSON frames over stdio (used by both Desktop proxy and headless stdio app-server).
   const messageHandlers: Array<(text: string) => void> = [];
   const closeHandlers: Array<(code: number | null) => void> = [];
   let buffer = "";

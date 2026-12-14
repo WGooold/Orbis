@@ -24,6 +24,7 @@ import {
   type RuntimeSlashCommand,
   type ToolSummary,
 } from "@orbis/protocol";
+import { ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import type {
@@ -248,11 +249,33 @@ export class BotForemanBackend {
   readonly #options: BotForemanBackendOptions;
   readonly #active = new Map<string, ActiveBotSession>();
   readonly #ensuring = new Map<string, Promise<{ runtimeId: string; sessionId: string } | null>>();
+  #toolStore: ToolContentStore | undefined;
+  #toolHostId: string | undefined;
   #sink: (event: RuntimeEvent, runtimeId: string) => void = () => {};
   #stopped = false;
 
   onMetadataChange?: (metadata: RuntimeMetadata) => void;
   onOffline?: (metadata: RuntimeMetadata, reason: string) => void;
+
+  readonly toolContents: ToolContentReader = {
+    read: async (owner, request, signal) => {
+      const session = this.#active.get(request.runtimeId);
+      const reader = session?.managed?.toolContents;
+      if (!reader) throw new ToolContentReadError("content_unavailable");
+      return reader.read(owner, request, signal);
+    },
+    cancel: async (owner, readId) => {
+      await this.#toolStore?.cancel(owner, readId);
+    },
+  };
+
+  setToolContentStore(store: ToolContentStore, hostId: string): void {
+    this.#toolStore = store;
+    this.#toolHostId = hostId;
+    for (const session of this.#active.values()) {
+      session.managed?.setToolContentStore?.(store, hostId);
+    }
+  }
 
   constructor(options: BotForemanBackendOptions) {
     this.#options = options;
@@ -1543,6 +1566,9 @@ export class BotForemanBackend {
   }
 
   #attachManaged(session: ActiveBotSession, managed: BotManagedSessionHost): void {
+    if (this.#toolStore) {
+      managed.setToolContentStore?.(this.#toolStore, this.#toolHostId ?? this.#options.hostId);
+    }
     managed.attachHost({
       onEvent: (event) => {
         if (this.#active.get(session.runtimeId) !== session || session.managed !== managed) return;
