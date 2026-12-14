@@ -143,12 +143,18 @@ function bucketWindow(bucket: JsonObject): SubscriptionQuotaWindow | undefined {
   return { name, remainingPercent: Math.round(fraction * 10_000) / 100, resetsAt };
 }
 
-function familyLabel(bucketId: string, groupName: string): string {
-  if (bucketId.startsWith("gemini-argon-")) return groupName || "Gemini Argon";
-  if (bucketId.startsWith("gemini-carbon-")) return groupName || "Gemini Carbon";
-  if (bucketId.startsWith("gemini-")) return "Gemini";
-  if (bucketId.startsWith("3p-")) return "Claude & GPT (shared)";
-  return groupName || bucketId;
+function poolIdForBucket(bucketId: string, window: unknown): string {
+  const suffix = window === "5h" ? /[-_]5h$/iu : window === "weekly" ? /[-_]weekly$/iu : undefined;
+  const normalized = suffix ? bucketId.replace(suffix, "") : bucketId;
+  return normalized || bucketId;
+}
+
+function familyLabel(poolId: string, groupName: string): string {
+  if (poolId === "gemini-argon" || poolId.startsWith("gemini-argon-")) return groupName || "Gemini Argon";
+  if (poolId === "gemini-carbon" || poolId.startsWith("gemini-carbon-")) return groupName || "Gemini Carbon";
+  if (poolId === "gemini" || poolId.startsWith("gemini-")) return "Gemini";
+  if (poolId === "3p" || poolId.startsWith("3p-")) return "Claude & GPT (shared)";
+  return groupName || poolId;
 }
 
 function poolsFromSummary(value: unknown): SubscriptionQuotaPool[] {
@@ -163,9 +169,10 @@ function poolsFromSummary(value: unknown): SubscriptionQuotaPool[] {
     for (const value of buckets) {
       const bucket = object(value);
       if (bucket.disabled === true) continue;
-      const id = boundedText(bucket.bucketId, 256);
+      const rawId = boundedText(bucket.bucketId, 256);
       const window = bucketWindow(bucket);
-      if (!id || !window) continue;
+      if (!rawId || !window) continue;
+      const id = poolIdForBucket(rawId, bucket.window);
       const previous = pools.get(id);
       if (previous) {
         // Keep the stricter duplicate reading if both Cloud Code hosts return the same bucket.

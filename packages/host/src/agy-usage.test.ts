@@ -61,6 +61,56 @@ describe("AGY-23 subscription quota", () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
+  it("merges window-suffixed bucket IDs such as gemini-5h/gemini-weekly and 3p-5h/3p-weekly into single pools", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-agy-suffixed-"));
+    try {
+      await tokenFixture(root, personal);
+      const summary = {
+        groups: [
+          {
+            displayName: "Gemini Models",
+            buckets: [
+              { bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.50134015, resetTime: "2026-12-20T01:27:55Z" },
+              { bucketId: "gemini-5h", window: "5h", remainingFraction: 0.75138813, resetTime: "2026-12-14T09:06:38Z" },
+            ],
+          },
+          {
+            displayName: "Claude and GPT models",
+            buckets: [
+              { bucketId: "3p-weekly", window: "weekly", remainingFraction: 1 },
+              { bucketId: "3p-5h", window: "5h", remainingFraction: 1 },
+            ],
+          },
+        ],
+      };
+      const fetcher = fetchResult(summary);
+      const quota = await queryAgySubscriptionQuota(root, personal, fetcher, Date.parse("2026-12-14T04:56:00Z"));
+      expect(quota.pools).toEqual([
+        {
+          id: "gemini",
+          label: "Gemini",
+          windows: [
+            { name: "five_hour", remainingPercent: 75.14, resetsAt: Date.parse("2026-12-14T09:06:38Z") },
+            { name: "seven_day", remainingPercent: 50.13, resetsAt: Date.parse("2026-12-20T01:27:55Z") },
+          ],
+        },
+        {
+          id: "3p",
+          label: "Claude & GPT (shared)",
+          windows: [
+            { name: "five_hour", remainingPercent: 100, resetsAt: null },
+            { name: "seven_day", remainingPercent: 100, resetsAt: null },
+          ],
+        },
+      ]);
+      expect(quota.windows).toEqual([
+        { name: "five_hour", remainingPercent: 75.14, resetsAt: Date.parse("2026-12-14T09:06:38Z") },
+        { name: "seven_day", remainingPercent: 50.13, resetsAt: Date.parse("2026-12-20T01:27:55Z") },
+      ]);
+      expect(SubscriptionQuotaSchema.safeParse(quota).success).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   it("uses the prod quota host first for Enterprise and never tries subscription for API billing", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-agy-business-"));
     try {
