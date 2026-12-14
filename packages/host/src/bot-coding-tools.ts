@@ -133,7 +133,7 @@ async function withFileMutationQueue<T>(filePath: string, fn: () => Promise<T>):
 function canonicalizePath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   try {
-    return fs.realpathSync(resolved);
+    return (fs.realpathSync.native ?? fs.realpathSync)(resolved);
   } catch {
     // Walk up to the nearest existing ancestor so symlinked parents are still resolved.
     const trailing: string[] = [];
@@ -144,7 +144,7 @@ function canonicalizePath(targetPath: string): string {
       trailing.unshift(path.basename(cursor));
       cursor = parent;
       try {
-        return path.join(fs.realpathSync(cursor), ...trailing);
+        return path.join((fs.realpathSync.native ?? fs.realpathSync)(cursor), ...trailing);
       } catch {
         // Keep walking up.
       }

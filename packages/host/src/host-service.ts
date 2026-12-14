@@ -12,7 +12,8 @@ import { assertWorkerSelection, resolveWorkerCatalog, workerSelection, type Work
  * 会话目录聚合、进程激活能力（`browse` / L1 / L2）见 `sessions.ts` / `spawner.ts`（spec §8）。
  */
 import { homedir, hostname } from "node:os";
-import { constants, realpathSync } from "node:fs";
+import { constants, realpathSync as nodeRealpathSync } from "node:fs";
+const realpathSync = (p: string): string => (nodeRealpathSync.native ?? nodeRealpathSync)(p);
 import { access, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { basename, isAbsolute, join, normalize, sep } from "node:path";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";

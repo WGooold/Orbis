@@ -1007,12 +1007,15 @@ private slots:
         auto *dragFrom = findVisualItem(detail, "providerDragHandle-openai-copy");
         auto *dragTo = findVisualItem(detail, "providerDragHandle-openrouter");
         QVERIFY(dragFrom && dragTo);
-        QTRY_VERIFY(window->property("canReorderProviders").toBool());
-        QTRY_VERIFY(revealForPointer(dragFrom) && revealForPointer(dragTo));
-        const auto from = dragFrom->mapToScene(dragFrom->boundingRect().center()).toPoint();
         auto *dragArea = findVisualItem(detail, "providerDragArea-openai-copy");
         auto *destinationRow = findVisualItem(detail, "providerRow-openrouter");
         QVERIFY(dragArea && destinationRow);
+        QTRY_VERIFY(window->property("canReorderProviders").toBool());
+        QTRY_VERIFY(destinationRow->width() > 10 && dragFrom->width() > 0 &&
+                    qAbs(destinationRow->mapRectToScene(destinationRow->boundingRect()).center().y() -
+                         dragFrom->mapToScene(dragFrom->boundingRect().center()).y()) > 20);
+        QTRY_VERIFY(revealForPointer(dragFrom) && revealForPointer(dragTo));
+        const auto from = dragFrom->mapToScene(dragFrom->boundingRect().center()).toPoint();
         // The source slot and provider rows can move when the floating menu
         // closes and the layout polishes. Track the destination row, not its
         // old handle position, while the pointer stream is in progress.

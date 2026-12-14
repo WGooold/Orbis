@@ -4,7 +4,8 @@ import { workerSelection, type WorkerBinding, type WorkerSelection } from "./bot
 import { AsyncLocalStorage } from "node:async_hooks";
 import { exec, execFile } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { constants, existsSync, realpathSync, statSync } from "node:fs";
+import { constants, existsSync, realpathSync as nodeRealpathSync, statSync } from "node:fs";
+const realpathSync = (p: string): string => (nodeRealpathSync.native ?? nodeRealpathSync)(p);
 import { access, chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";

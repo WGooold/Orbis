@@ -20,7 +20,7 @@ const quota = { checkedAt: 1, windows: [{ name: "five_hour" as const, remainingP
 describe("Host subscription query ownership", () => {
   it("reads the selected official account, coalesces duplicate queries and serializes switching", async () => {
     const { manager, paths } = await fixture();
-    const official = (await manager.list("codex"))[0]!;
+    const official = (await manager.list("codex")).find(p => p.enabled)!;
     await manager.save("codex", "third", "Third", { auth: { OPENAI_API_KEY: "vendor" }, config: 'model_provider = "third"\n[model_providers.third]\nname = "third"\nbase_url = "https://vendor.test/v1"\n' }, true);
     let finish!: (value: typeof quota) => void;
     const query = vi.spyOn(subscriptions, "querySubscriptionQuota").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
@@ -79,7 +79,7 @@ describe("Host subscription query ownership", () => {
   it("rejects third-party base overrides but allows unrelated API keys when querying official OAuth", async () => {
     const { manager, paths } = await fixture();
     const query = vi.spyOn(subscriptions, "querySubscriptionQuota").mockResolvedValue(quota);
-    const official = (await manager.list("codex"))[0]!;
+    const official = (await manager.list("codex")).find(p => p.enabled)!;
     vi.stubEnv("ORBIS_NO_KEYCHAIN", "1");
     vi.stubEnv("OPENAI_API_KEY", "sk-unrelated");
     expect(await manager.querySubscription("codex", official.id)).toEqual(quota);
@@ -111,7 +111,7 @@ describe("Host subscription query ownership", () => {
     const manager = new ProviderManager(join(root, "state"), paths);
     await manager.oauth("import");
     const accounts = await manager.oauth("list") as { id: string }[];
-    const official = (await manager.list("codex"))[0]!;
+    const official = (await manager.list("codex")).find(p => p.enabled)!;
     await manager.save("codex", official.id, official.name, { auth: {}, config: "" }, false, true, { authBinding: { source: "managed_account", authProvider: "codex_oauth", accountId: accounts[0]!.id } });
 
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 40, limit_window_seconds: 18000 } } })));
