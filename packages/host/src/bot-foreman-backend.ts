@@ -8,6 +8,7 @@ import {
   ORBIS_DEFAULT_BOT_ID,
   RecoverableSessionSource,
   SessionSyncPreparer,
+  WIRE_LIVE_LIMIT_BYTES,
   botRuntimeId,
   createToolSummary,
   isBotRuntimeId,
@@ -59,7 +60,10 @@ type ActiveTurn = {
   id: string;
   startedAt: number;
   user?: ChatMessage;
-  assistant: ChatMessage;
+  userCommitted: boolean;
+  assistant?: ChatMessage;
+  hasAssistantContent: boolean;
+  persistedMessages: { messageId: string; entryId: string }[];
   tools: Map<string, ToolSummary>;
 };
 
@@ -198,14 +202,23 @@ function appendEntry(entries: RemoteSessionEntry[], message: ChatMessage): strin
   return entryId;
 }
 
-function addAssistantDelta(message: ChatMessage, type: "text" | "thinking", delta: string): number {
-  const last = message.content.at(-1);
-  if (last?.type === type) {
-    last.text += delta;
-    return message.content.length - 1;
+// Leave room in the live preview for the turn, user message and active tools.
+const assistantSegment = new Uint8Array(WIRE_LIVE_LIMIT_BYTES / 2);
+const encoder = new TextEncoder();
+
+// Split assistant text/thinking into <= 4 KiB UTF-8 segments without splitting multi-byte chars or surrogate pairs.
+function* assistantTextParts(previous: ChatMessage | undefined, type: "text" | "thinking", text: string) {
+  const last = previous?.content[0];
+  let prefix = last?.type === type ? last.text : "";
+  while (text) {
+    const count = encoder.encodeInto(text, assistantSegment.subarray(Buffer.byteLength(prefix))).read;
+    if (count) {
+      const delta = text.slice(0, count);
+      yield { start: !prefix, delta, content: [{ type, text: prefix + delta }] };
+      text = text.slice(count);
+    }
+    prefix = "";
   }
-  message.content.push({ type, text: delta });
-  return message.content.length - 1;
 }
 
 async function loadImageAttachments(paths: readonly string[] | undefined): Promise<{
@@ -346,18 +359,28 @@ export class BotForemanBackend {
         while (notices.length && notices[0]!.timestamp < msg.timestamp) {
           appendEntry(entries, noticeMessage(notices.shift()!));
         }
+        if (!msg.text) continue;
+        index += 1;
+        appendEntry(entries, {
+          messageId: `bot-restored:${botId}:${index}`,
+          role: "user",
+          content: [{ type: "text", text: msg.text }],
+          timestamp: msg.timestamp,
+        });
+        continue;
       }
-      index += 1;
-      const content: ChatMessage["content"] = [];
-      if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
-      if (msg.text) content.push({ type: "text", text: msg.text });
-      if (content.length === 0) continue;
-      appendEntry(entries, {
-        messageId: `bot-restored:${botId}:${index}`,
-        role: msg.role,
-        content,
-        timestamp: msg.timestamp,
-      });
+      for (const [type, raw] of [["thinking", msg.thinking], ["text", msg.text]] as const) {
+        if (!raw) continue;
+        for (const { content } of assistantTextParts(undefined, type, raw)) {
+          index += 1;
+          appendEntry(entries, {
+            messageId: `bot-restored:${botId}:${index}`,
+            role: "assistant",
+            content,
+            timestamp: msg.timestamp,
+          });
+        }
+      }
     }
     for (const notice of notices) appendEntry(entries, noticeMessage(notice));
     return entries;
@@ -1075,7 +1098,7 @@ export class BotForemanBackend {
       if (run.stopping || this.#stopped || session.run !== run) {
         receiptStatus = "cancelled";
       } else if (!config.enabled) {
-        if (run.turn.assistant.content.length === 0) {
+        if (!run.turn.hasAssistantContent) {
           run.syntheticErrorReply = true;
           this.#appendAssistantChunk(session, run.turn, "text", "模型调用未能完成：Bot 当前已停用");
         }
@@ -1116,13 +1139,13 @@ export class BotForemanBackend {
             const fallbackReply = isMissingCreds
               ? NO_MODEL_REPLY
               : `模型调用未能完成：${res.errorMessage ?? "未知错误"}`;
-            if (run.turn.assistant.content.length === 0) {
+            if (!run.turn.hasAssistantContent) {
               if (!isMissingCreds) run.syntheticErrorReply = true;
               this.#appendAssistantChunk(session, run.turn, "text", fallbackReply);
             }
             receiptStatus = isMissingCreds ? "success" : "failure";
           } else {
-            if (run.turn.assistant.content.length === 0 && res.text.trim()) {
+            if (!run.turn.hasAssistantContent && res.text.trim()) {
               this.#appendAssistantChunk(session, run.turn, "text", res.text);
             }
             receiptStatus = "success";
@@ -1130,7 +1153,7 @@ export class BotForemanBackend {
         }
       }
     } catch (error) {
-      if (run.turn.assistant.content.length === 0 && !run.stopping) {
+      if (!run.turn.hasAssistantContent && !run.stopping) {
         const detail = error instanceof Error ? error.message : String(error);
         run.syntheticErrorReply = true;
         this.#appendAssistantChunk(session, run.turn, "text", `模型执行异常：${detail}`);
@@ -1146,8 +1169,12 @@ export class BotForemanBackend {
   #newTurn(user?: ChatMessage): ActiveTurn {
     const startedAt = user?.timestamp ?? Date.now();
     return {
-      id: randomUUID(), startedAt, ...(user ? { user } : {}),
-      assistant: { messageId: randomUUID(), role: "assistant", content: [], timestamp: startedAt },
+      id: randomUUID(),
+      startedAt,
+      ...(user ? { user } : {}),
+      userCommitted: false,
+      hasAssistantContent: false,
+      persistedMessages: [],
       tools: new Map(),
     };
   }
@@ -1229,10 +1256,18 @@ export class BotForemanBackend {
     } else if (event.type === "thinking_delta" && event.delta) {
       this.#appendAssistantChunk(session, turn, "thinking", event.delta);
     } else if (event.type === "tool_start") {
-      const wireId = `bot-tool:${createHash("sha256")
-        .update(JSON.stringify([session.runtimeId, turn.id, event.toolCallId]))
-        .digest("hex")
-        .slice(0, 32)}`;
+      const prev = turn.tools.get(event.toolCallId);
+      if (prev?.phase === "finished") return;
+      if (!prev && turn.assistant) {
+        this.#commit(session, turn, turn.assistant);
+        delete turn.assistant;
+      }
+      const wireId =
+        prev?.tool.toolCallId ??
+        `bot-tool:${createHash("sha256")
+          .update(JSON.stringify([session.runtimeId, turn.id, event.toolCallId]))
+          .digest("hex")
+          .slice(0, 32)}`;
       const inputSummary = formatBotToolInputSummary(event.toolName, event.args);
       const summary = createToolSummary({
         tool: {
@@ -1242,7 +1277,7 @@ export class BotForemanBackend {
         toolName: event.toolName,
         phase: "running",
         turnId: turn.id,
-        order: turn.tools.size,
+        order: prev?.order ?? turn.tools.size,
         contents: [],
         ...(inputSummary ? { inputSummary } : {}),
       });
@@ -1257,6 +1292,11 @@ export class BotForemanBackend {
       session.source.upsertMessage({ message: toolMsg, finished: false, contentComplete: false });
     } else if (event.type === "tool_end") {
       const prev = turn.tools.get(event.toolCallId);
+      if (prev?.phase === "finished") return;
+      if (!prev && turn.assistant) {
+        this.#commit(session, turn, turn.assistant);
+        delete turn.assistant;
+      }
       const wireId =
         prev?.tool.toolCallId ??
         `bot-tool:${createHash("sha256")
@@ -1286,7 +1326,7 @@ export class BotForemanBackend {
         content: [],
         toolSummary: summary,
       };
-      session.source.upsertMessage({ message: toolMsg, finished: true, contentComplete: true });
+      this.#commit(session, turn, toolMsg);
     }
   }
 
@@ -1297,21 +1337,27 @@ export class BotForemanBackend {
     delta: string,
   ): void {
     if (!delta) return;
-    if (turn.assistant.content.length === 0) {
+    turn.hasAssistantContent = true;
+    for (const { start, delta: piece, content } of assistantTextParts(turn.assistant, type, delta)) {
+      if (start) {
+        if (turn.assistant) this.#commit(session, turn, turn.assistant);
+        turn.assistant = { messageId: randomUUID(), role: "assistant", content: [], timestamp: Date.now() };
+        this.#send(session, {
+          type: "message.started",
+          message: { ...turn.assistant, content: [] },
+        });
+      }
+      const message = turn.assistant!;
+      message.content = content;
       this.#send(session, {
-        type: "message.started",
-        message: { ...turn.assistant, content: [] },
+        type: "message.delta",
+        messageId: message.messageId,
+        contentType: type,
+        contentIndex: 0,
+        delta: piece,
       });
+      this.#upsertLiveMessage(session, message);
     }
-    const index = addAssistantDelta(turn.assistant, type, delta);
-    this.#send(session, {
-      type: "message.delta",
-      messageId: turn.assistant.messageId,
-      contentType: type,
-      contentIndex: index,
-      delta,
-    });
-    this.#upsertLiveMessage(session, turn.assistant);
   }
 
   #upsertLiveMessage(session: ActiveBotSession, message: ChatMessage): void {
@@ -1322,38 +1368,54 @@ export class BotForemanBackend {
     });
   }
 
+  // A completed message can leave live state before the turn settles.
+  #commit(session: ActiveBotSession, turn: ActiveTurn, message?: ChatMessage, flush = true): void {
+    const messages: ChatMessage[] = [];
+    if (turn.user && !turn.userCommitted) {
+      turn.userCommitted = true;
+      messages.push(turn.user);
+    }
+    if (message) messages.push(message);
+    if (messages.length === 0) return;
+    const mappings: { messageId: string; entryId: string }[] = [];
+    for (const item of messages) {
+      const mapping = { messageId: item.messageId, entryId: appendEntry(session.entries, item) };
+      turn.persistedMessages.push(mapping);
+      mappings.push(mapping);
+      if (item.role !== "tool") this.#send(session, { type: "message.finished", message: item });
+    }
+    session.source.reconcile(session.entries, session.entries.at(-1)!.entryId, mappings);
+    if (flush) session.source.flushPending();
+  }
+
   #finishTurn(
     session: ActiveBotSession,
     turn: ActiveTurn,
     outcome: "unknown" | "completed" | "failed" | "cancelled",
     endedAt = Date.now(),
   ): void {
-    const persistedMessages: { messageId: string; entryId: string }[] = [];
-    const keepMessages = outcome === "completed" || outcome === "unknown" || turn.assistant.content.length > 0;
-    const commit = (message: ChatMessage) => {
-      persistedMessages.push({ messageId: message.messageId, entryId: appendEntry(session.entries, message) });
-      if (message.role !== "tool") this.#send(session, { type: "message.finished", message });
-    };
+    const keepMessages =
+      outcome === "completed" ||
+      outcome === "unknown" ||
+      turn.assistant !== undefined ||
+      turn.persistedMessages.length > 0;
     if (keepMessages) {
-      if (turn.user) commit(turn.user);
-      if (turn.assistant.content.length > 0) commit(turn.assistant);
-      for (const summary of turn.tools.values()) {
-        if (summary.phase === "finished") {
-          commit({ messageId: summary.tool.toolCallId, role: "tool", timestamp: endedAt, content: [], toolSummary: summary });
-        }
-      }
+      this.#commit(session, turn, turn.assistant, false);
     }
-
+    const { persistedMessages } = turn;
     const finishedEvent: RuntimeEvent = {
-      type: "turn.finished", turnId: turn.id, startedAt: turn.startedAt,
-      durationMs: Math.max(0, endedAt - turn.startedAt), outcome, persistedMessages,
+      type: "turn.finished",
+      turnId: turn.id,
+      startedAt: turn.startedAt,
+      durationMs: Math.max(0, endedAt - turn.startedAt),
+      outcome,
+      persistedMessages,
     };
     session.source.transaction(() => {
       session.source.observe(finishedEvent);
       if (turn.user) session.source.discardLiveMessage(turn.user.messageId);
-      session.source.discardLiveMessage(turn.assistant.messageId);
+      if (turn.assistant) session.source.discardLiveMessage(turn.assistant.messageId);
       for (const summary of turn.tools.values()) session.source.discardLiveMessage(summary.tool.toolCallId);
-      session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null, persistedMessages);
     });
     session.source.flushPending();
     this.#send(session, finishedEvent);
@@ -1368,10 +1430,11 @@ export class BotForemanBackend {
     for (const cmdId of run.commands) {
       this.#result(session, cmdId, status, status === "failure" ? "Bot 回合未能完成" : undefined);
     }
-    // A previous native turn may already have committed the queued user message.
+    // A previous native turn or mid-turn segment may already have committed the queued user message.
     // Once delivered, a failed turn stays "delivered" (and retains its user + error message in chat);
     // only pre-delivery failures become "rejected", and aborts without real output become "cancelled".
-    const hasRealAssistantContent = run.turn.assistant.content.length > 0 && !run.syntheticErrorReply;
+    const hasRealAssistantContent =
+      (run.turn.hasAssistantContent || run.turn.persistedMessages.length > 0) && !run.syntheticErrorReply;
     if (run.queued && run.turn.user && status !== "success") {
       if (status === "cancelled" && !hasRealAssistantContent) {
         this.#recordDelivery(session, run.queued, "cancelled");
