@@ -4,9 +4,18 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
 
+export interface AuthorizedMcpClient {
+  id: string;
+  name: string;
+  redirectHost?: string;
+  authorizedAt: number;
+  lastUsedAt?: number;
+}
+
 export interface LocalMcpAuthState {
   pairingCode: string;
   authorizedClients: number;
+  clients: AuthorizedMcpClient[];
 }
 
 export interface LocalMcpServerOptions {
@@ -31,6 +40,7 @@ interface StoredGrantMeta {
   createdAt: number;
   expiresAt?: number;
   clientId?: string;
+  lastUsedAt?: number;
 }
 
 interface StoredRefreshMeta {
@@ -41,7 +51,7 @@ interface StoredRefreshMeta {
 
 interface PersistedGrants {
   version: 1 | 2;
-  grants: Array<{ hash: string; createdAt: number; expiresAt?: number; clientId?: string }>;
+  grants: Array<{ hash: string; createdAt: number; expiresAt?: number; clientId?: string; lastUsedAt?: number }>;
   approvalSecret?: string;
   refreshTokens?: Array<{ hash: string; clientId: string; accessHash?: string; createdAt: number }>;
   clients?: RegisteredClient[];
@@ -425,11 +435,58 @@ export class LocalGeminiMcpServer {
     return removed;
   }
 
+  private listAuthorizedClients(): AuthorizedMcpClient[] {
+    const byId = new Map<string, AuthorizedMcpClient>();
+    const upsert = (id: string, createdAt: number, lastUsedAt?: number, isStandalone = false) => {
+      const existing = byId.get(id);
+      if (existing) {
+        existing.authorizedAt = Math.min(existing.authorizedAt, createdAt);
+        if (lastUsedAt !== undefined) {
+          existing.lastUsedAt = existing.lastUsedAt !== undefined ? Math.max(existing.lastUsedAt, lastUsedAt) : lastUsedAt;
+        }
+        return;
+      }
+      const reg = !isStandalone ? this.registeredClients.get(id) : undefined;
+      let redirectHost: string | undefined;
+      if (reg?.redirectUris?.[0]) {
+        try {
+          redirectHost = new URL(reg.redirectUris[0]).hostname;
+        } catch {
+          redirectHost = undefined;
+        }
+      }
+      const fallbackName = isStandalone ? "本机授权令牌" : "Gemini 客户端";
+      byId.set(id, {
+        id,
+        name: (reg?.clientName || "").trim() || fallbackName,
+        ...(redirectHost ? { redirectHost } : {}),
+        authorizedAt: createdAt,
+        ...(lastUsedAt !== undefined ? { lastUsedAt } : {}),
+      });
+    };
+
+    for (const [hash, meta] of this.grants) {
+      if (meta.clientId) {
+        upsert(meta.clientId, meta.createdAt, meta.lastUsedAt, false);
+      } else {
+        upsert(`grant:${hash.slice(0, 16)}`, meta.createdAt, meta.lastUsedAt, true);
+      }
+    }
+    for (const rt of this.refreshTokens.values()) {
+      if (rt.clientId) {
+        upsert(rt.clientId, rt.createdAt, undefined, false);
+      }
+    }
+    return [...byId.values()].sort((a, b) => (b.lastUsedAt ?? b.authorizedAt) - (a.lastUsedAt ?? a.authorizedAt));
+  }
+
   getAuthState(): LocalMcpAuthState {
     this.pruneExpiredGrants();
+    const clients = this.listAuthorizedClients();
     return {
       pairingCode: this.pairingCode,
-      authorizedClients: this.grants.size,
+      authorizedClients: clients.length,
+      clients,
     };
   }
 
@@ -459,6 +516,7 @@ export class LocalGeminiMcpServer {
               createdAt: typeof g.createdAt === "number" ? g.createdAt : now,
               ...(typeof g.expiresAt === "number" ? { expiresAt: g.expiresAt } : {}),
               ...(typeof g.clientId === "string" ? { clientId: g.clientId } : {}),
+              ...(typeof g.lastUsedAt === "number" ? { lastUsedAt: g.lastUsedAt } : {}),
             });
           }
         }
@@ -529,6 +587,50 @@ export class LocalGeminiMcpServer {
     return this.getAuthState();
   }
 
+  async revokeClient(id: string): Promise<LocalMcpAuthState> {
+    await this.ensureLoaded();
+    const target = id.trim();
+    if (!target) return this.getAuthState();
+    let changed = false;
+    if (target.startsWith("grant:")) {
+      const prefix = target.slice("grant:".length);
+      for (const [hash, meta] of this.grants) {
+        if (!meta.clientId && hash.startsWith(prefix)) {
+          this.grants.delete(hash);
+          changed = true;
+        }
+      }
+    } else {
+      for (const [hash, meta] of this.grants) {
+        if (meta.clientId === target) {
+          this.grants.delete(hash);
+          changed = true;
+        }
+      }
+      for (const [hash, rt] of this.refreshTokens) {
+        if (rt.clientId === target) {
+          this.refreshTokens.delete(hash);
+          changed = true;
+        }
+      }
+      for (const [code, pending] of this.pendingCodes) {
+        if (pending.clientId === target) {
+          this.pendingCodes.delete(code);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      await this.persist();
+      if (this.listAuthorizedClients().length === 0 && !this.pairingCode) {
+        this.pairingCode = generateReadablePairingCode();
+        this.failedPairingAttempts = 0;
+      }
+      this.notifyStateChange();
+    }
+    return this.getAuthState();
+  }
+
   private persist(): Promise<void> {
     const stateFile = this.options.stateFile;
     if (!this.approvalSecret) {
@@ -542,6 +644,7 @@ export class LocalGeminiMcpServer {
         createdAt: meta.createdAt,
         ...(meta.expiresAt !== undefined ? { expiresAt: meta.expiresAt } : {}),
         ...(meta.clientId !== undefined ? { clientId: meta.clientId } : {}),
+        ...(meta.lastUsedAt !== undefined ? { lastUsedAt: meta.lastUsedAt } : {}),
       })),
       approvalSecret: this.approvalSecret,
       refreshTokens: [...this.refreshTokens.entries()].map(([hash, meta]) => ({
@@ -663,9 +766,17 @@ export class LocalGeminiMcpServer {
     if (!auth?.startsWith("Bearer ")) return false;
     this.pruneExpiredGrants();
     const candidate = Buffer.from(sha256Hex(auth.slice("Bearer ".length).trim()), "hex");
-    for (const storedHex of this.grants.keys()) {
+    for (const [storedHex, meta] of this.grants.entries()) {
       const stored = Buffer.from(storedHex, "hex");
-      if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) return true;
+      if (stored.length === candidate.length && timingSafeEqual(stored, candidate)) {
+        const now = Date.now();
+        const prev = meta.lastUsedAt ?? 0;
+        meta.lastUsedAt = now;
+        if (now - prev >= 30_000) {
+          this.notifyStateChange();
+        }
+        return true;
+      }
     }
     return false;
   }

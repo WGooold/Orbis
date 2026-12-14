@@ -92,6 +92,7 @@ class HostController : public QObject {
     Q_PROPERTY(QString geminiMcpError READ geminiMcpError NOTIFY changed)
     Q_PROPERTY(QString geminiMcpPairingCode READ geminiMcpPairingCode NOTIFY changed)
     Q_PROPERTY(int geminiMcpAuthorizedClients READ geminiMcpAuthorizedClients NOTIFY changed)
+    Q_PROPERTY(QVariantList geminiMcpClients READ geminiMcpClients NOTIFY changed)
     Q_PROPERTY(bool claudeInstalled READ claudeInstalled NOTIFY changed)
     Q_PROPERTY(bool claudeCompatible READ claudeCompatible NOTIFY changed)
     Q_PROPERTY(QString claudeVersion READ claudeVersion NOTIFY changed)
@@ -227,6 +228,7 @@ public:
     QString geminiMcpError() const { return m_geminiMcpError; }
     QString geminiMcpPairingCode() const { return m_geminiMcpPairingCode; }
     int geminiMcpAuthorizedClients() const { return m_geminiMcpAuthorizedClients; }
+    QVariantList geminiMcpClients() const { return m_geminiMcpClients; }
     bool claudeInstalled() const { return m_claudeInstalled; }
     bool claudeCompatible() const { return m_claudeCompatible; }
     QString claudeVersion() const { return m_claudeVersion; }
@@ -400,6 +402,7 @@ public:
     Q_INVOKABLE void copyGeminiMcpPairingCode();
     Q_INVOKABLE void regenerateGeminiMcpPairingCode();
     Q_INVOKABLE void revokeGeminiMcpGrants();
+    Q_INVOKABLE void revokeGeminiMcpClient(const QString &clientId);
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void checkUpdatesIfStale();
     Q_INVOKABLE void checkAgentUpdatesIfStale();
@@ -672,6 +675,7 @@ private:
     void applyGeminiMcpStatus(const QJsonObject &status);
     QString m_geminiMcpState = QStringLiteral("off"), m_geminiMcpUrl, m_geminiMcpError, m_geminiMcpPairingCode;
     int m_geminiMcpAuthorizedClients = 0;
+    QVariantList m_geminiMcpClients;
     bool m_claudeInstalled = false;
     bool m_claudeCompatible = false;
     QString m_claudeVersion, m_claudeMinimumVersion, m_claudeVersionError;

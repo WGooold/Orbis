@@ -4,7 +4,8 @@ import { createSecureContext, createServer as createTlsServer, type SecureContex
 import WebSocket from "ws";
 import { LocalAcmeClient, type AcmeExternalBinding } from "./acme-client.js";
 import { CertificateTransparencyMonitor, type CtAlertEvent } from "./ct-monitor.js";
-import { LocalGeminiMcpServer } from "./http-handler.js";
+import { LocalGeminiMcpServer, type AuthorizedMcpClient } from "./http-handler.js";
+export type { AuthorizedMcpClient };
 import { terminateAllMcpCommands } from "./mcp-tools.js";
 import {
   decodeTunnelFrame,
@@ -26,6 +27,7 @@ export interface GeminiMcpStatus {
   error: string;
   pairingCode: string;
   authorizedClients: number;
+  clients: AuthorizedMcpClient[];
   ctAlert?: CtAlertEvent | undefined;
 }
 
@@ -78,6 +80,7 @@ export class GeminiMcpService {
     error: "",
     pairingCode: "",
     authorizedClients: 0,
+    clients: [],
   };
 
   private ws: WebSocket | undefined;
@@ -109,6 +112,7 @@ export class GeminiMcpService {
         this.updateStatus({
           pairingCode: authState.pairingCode,
           authorizedClients: authState.authorizedClients,
+          clients: authState.clients,
         });
       },
     });
@@ -130,6 +134,11 @@ export class GeminiMcpService {
 
   async revokeAllGrants(): Promise<GeminiMcpStatus> {
     await this.mcpServer.revokeAllGrants();
+    return this.getStatus();
+  }
+
+  async revokeClient(clientId: string): Promise<GeminiMcpStatus> {
+    await this.mcpServer.revokeClient(clientId);
     return this.getStatus();
   }
 

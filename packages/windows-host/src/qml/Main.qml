@@ -4991,6 +4991,11 @@ ApplicationWindow {
                         Layout.fillWidth: true; spacing: 20
                         property bool urlCopied: false
                         property bool codeCopied: false
+                        function formatMcpClientTime(ms) {
+                            var n = Number(ms || 0)
+                            if (!isFinite(n) || n <= 0) return ""
+                            return new Date(n).toLocaleString(Qt.locale(), "MM-dd hh:mm")
+                        }
                         Timer { id: geminiUrlCopiedTimer; interval: 1800; onTriggered: geminiMcpPage.urlCopied = false }
                         Timer { id: geminiCodeCopiedTimer; interval: 1800; onTriggered: geminiMcpPage.codeCopied = false }
 
@@ -5179,47 +5184,170 @@ ApplicationWindow {
                                 }
 
                                 Rectangle {
+                                    objectName: "geminiMcpClientsPanel"
                                     visible: host.geminiMcpEnabled
                                     Layout.fillWidth: true
-                                    implicitHeight: authBarRow.implicitHeight + 20
+                                    implicitHeight: authPanelCol.implicitHeight + 28
                                     radius: Theme.radiusMd
                                     color: Qt.alpha(Theme.ink, Theme.dark ? 0.06 : 0.035)
                                     border.width: 1
                                     border.color: Qt.alpha(Theme.hairline, 0.85)
-                                    RowLayout {
-                                        id: authBarRow
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 14; anchors.rightMargin: 14
-                                        anchors.topMargin: 10; anchors.bottomMargin: 10
-                                        spacing: 10
-                                        SymbolIcon {
-                                            name: "shield"
-                                            color: host.geminiMcpAuthorizedClients > 0 ? Theme.success : Theme.inkMuted
-                                            Layout.preferredWidth: Theme.iconSm; Layout.preferredHeight: Theme.iconSm
+                                    ColumnLayout {
+                                        id: authPanelCol
+                                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                        anchors.margins: 14
+                                        spacing: 12
+                                        RowLayout {
+                                            Layout.fillWidth: true; spacing: 10
+                                            SymbolIcon {
+                                                name: "shield"
+                                                color: host.geminiMcpAuthorizedClients > 0 ? Theme.success : Theme.inkMuted
+                                                width: 18; height: 18
+                                                Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                                                Layout.alignment: Qt.AlignVCenter
+                                            }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true; spacing: 2
+                                                RowLayout {
+                                                    spacing: 8
+                                                    Label {
+                                                        text: "已授权客户端"
+                                                        color: Theme.ink
+                                                        font.pixelSize: Theme.label
+                                                        font.weight: Font.DemiBold
+                                                    }
+                                                    Rectangle {
+                                                        visible: host.geminiMcpAuthorizedClients > 0
+                                                        implicitHeight: 20
+                                                        implicitWidth: Math.max(22, clientCountLbl.implicitWidth + 12)
+                                                        radius: 10
+                                                        color: Qt.alpha(Theme.success, Theme.dark ? 0.24 : 0.14)
+                                                        Label {
+                                                            id: clientCountLbl
+                                                            anchors.centerIn: parent
+                                                            text: String(host.geminiMcpAuthorizedClients)
+                                                            color: Theme.success
+                                                            font.pixelSize: 12
+                                                            font.weight: Font.DemiBold
+                                                            font.features: ({ "tnum": 1 })
+                                                        }
+                                                    }
+                                                }
+                                                Label {
+                                                    objectName: "geminiMcpAuthSummary"
+                                                    Layout.fillWidth: true
+                                                    color: Theme.inkMuted
+                                                    font.pixelSize: 12
+                                                    wrapMode: Text.WordWrap
+                                                    text: host.geminiMcpAuthorizedClients > 0
+                                                        ? ("已授权 " + host.geminiMcpAuthorizedClients + " 个 Gemini 客户端，仅列表中客户端可操作本机")
+                                                        : "首次连接需在浏览器授权页输入上方一次性授权码，配对后自动失效"
+                                                }
+                                            }
+                                            ActionButton {
+                                                objectName: "newGeminiMcpPairingCodeBtn"
+                                                visible: host.geminiMcpPairingCode.length === 0
+                                                symbol: "add"
+                                                text: "生成新授权码"
+                                                onClicked: host.regenerateGeminiMcpPairingCode()
+                                            }
+                                            ActionButton {
+                                                objectName: "revokeGeminiMcpGrantsBtn"
+                                                visible: host.geminiMcpAuthorizedClients > 0
+                                                danger: true
+                                                text: "全部撤销"
+                                                onClicked: host.revokeGeminiMcpGrants()
+                                            }
                                         }
-                                        Label {
-                                            objectName: "geminiMcpAuthSummary"
+                                        ColumnLayout {
+                                            objectName: "geminiMcpClientsList"
+                                            visible: host.geminiMcpClients.length > 0
                                             Layout.fillWidth: true
-                                            color: Theme.inkMuted
-                                            font.pixelSize: 12
-                                            wrapMode: Text.WordWrap
-                                            text: host.geminiMcpAuthorizedClients > 0
-                                                ? ("已授权 " + host.geminiMcpAuthorizedClients + " 个 Gemini 客户端，仅已授权客户端可操作本机")
-                                                : "首次连接需在浏览器授权页输入上方一次性授权码，配对后自动失效"
-                                        }
-                                        ActionButton {
-                                            objectName: "newGeminiMcpPairingCodeBtn"
-                                            visible: host.geminiMcpPairingCode.length === 0
-                                            symbol: "add"
-                                            text: "生成新授权码"
-                                            onClicked: host.regenerateGeminiMcpPairingCode()
-                                        }
-                                        ActionButton {
-                                            objectName: "revokeGeminiMcpGrantsBtn"
-                                            visible: host.geminiMcpAuthorizedClients > 0
-                                            danger: true
-                                            text: "撤销授权"
-                                            onClicked: host.revokeGeminiMcpGrants()
+                                            spacing: 8
+                                            Repeater {
+                                                model: host.geminiMcpClients
+                                                delegate: Rectangle {
+                                                    id: clientRow
+                                                    required property var modelData
+                                                    objectName: "geminiMcpClientRow-" + String(modelData.id || "")
+                                                    Layout.fillWidth: true
+                                                    implicitHeight: clientRowLayout.implicitHeight + 20
+                                                    radius: Theme.radiusSm
+                                                    color: Theme.surfaceLift
+                                                    border.width: 1
+                                                    border.color: Qt.alpha(Theme.hairline, 0.75)
+                                                    RowLayout {
+                                                        id: clientRowLayout
+                                                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+                                                        anchors.leftMargin: 12; anchors.rightMargin: 12
+                                                        anchors.topMargin: 10; anchors.bottomMargin: 10
+                                                        spacing: 12
+                                                        Rectangle {
+                                                            Layout.preferredWidth: 32; Layout.preferredHeight: 32
+                                                            Layout.alignment: Qt.AlignVCenter
+                                                            radius: 16
+                                                            color: Qt.alpha(Theme.accent, Theme.dark ? 0.2 : 0.12)
+                                                            SymbolIcon {
+                                                                anchors.centerIn: parent
+                                                                width: 16; height: 16
+                                                                name: "cloud"
+                                                                color: Theme.accent
+                                                            }
+                                                        }
+                                                        ColumnLayout {
+                                                            Layout.fillWidth: true; spacing: 3
+                                                            RowLayout {
+                                                                Layout.fillWidth: true; spacing: 8
+                                                                Label {
+                                                                    text: String(clientRow.modelData.name || "Gemini 客户端")
+                                                                    color: Theme.ink
+                                                                    font.pixelSize: Theme.label
+                                                                    font.weight: Font.DemiBold
+                                                                    elide: Text.ElideRight
+                                                                }
+                                                                Rectangle {
+                                                                    visible: String(clientRow.modelData.redirectHost || "").length > 0
+                                                                    implicitHeight: 20
+                                                                    implicitWidth: redirectHostLbl.implicitWidth + 12
+                                                                    radius: 10
+                                                                    color: Qt.alpha(Theme.ink, Theme.dark ? 0.1 : 0.055)
+                                                                    Label {
+                                                                        id: redirectHostLbl
+                                                                        anchors.centerIn: parent
+                                                                        text: String(clientRow.modelData.redirectHost || "")
+                                                                        color: Theme.inkMuted
+                                                                        font.pixelSize: 12
+                                                                    }
+                                                                }
+                                                                Item { Layout.fillWidth: true }
+                                                            }
+                                                            Label {
+                                                                Layout.fillWidth: true
+                                                                color: Theme.inkMuted
+                                                                font.pixelSize: 12
+                                                                font.features: ({ "tnum": 1 })
+                                                                elide: Text.ElideRight
+                                                                text: {
+                                                                    var parts = []
+                                                                    var authAt = geminiMcpPage.formatMcpClientTime(clientRow.modelData.authorizedAt)
+                                                                    if (authAt) parts.push("授权于 " + authAt)
+                                                                    var usedAt = geminiMcpPage.formatMcpClientTime(clientRow.modelData.lastUsedAt)
+                                                                    if (usedAt) parts.push("最近活跃 " + usedAt)
+                                                                    return parts.join(" · ") || "已授权"
+                                                                }
+                                                            }
+                                                        }
+                                                        ActionButton {
+                                                            objectName: "revokeGeminiMcpClientBtn-" + String(clientRow.modelData.id || "")
+                                                            danger: true
+                                                            implicitHeight: 34
+                                                            font.pixelSize: Theme.caption
+                                                            text: "撤销"
+                                                            onClicked: host.revokeGeminiMcpClient(String(clientRow.modelData.id || ""))
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }

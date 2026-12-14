@@ -1195,6 +1195,31 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       }).toString(),
     });
     expect(replayRefresh.status).toBe(400);
+
+    // 6. Verify per-client metadata (name, redirectHost, lastUsedAt) and individual revokeClient()
+    const authState = mcpServer.getAuthState();
+    expect(authState.clients).toHaveLength(1);
+    expect(authState.clients[0]).toMatchObject({
+      id: reg.client_id,
+      name: "Enterprise Connector",
+      redirectHost: "connector.example.org",
+    });
+    expect(typeof authState.clients[0]?.lastUsedAt).toBe("number");
+
+    const afterRevoke = await mcpServer.revokeClient(reg.client_id);
+    expect(afterRevoke.authorizedClients).toBe(0);
+    expect(afterRevoke.clients).toHaveLength(0);
+    expect(afterRevoke.pairingCode.length).toBeGreaterThan(0);
+
+    const revokedAccess = await fetch(`${origin}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokens2.access_token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+    });
+    expect(revokedAccess.status).toBe(401);
   });
 
   it("preserves multi-byte UTF-8 across 64 KiB read_file chunks and keeps independent stdout/stderr offsets in command_job", async () => {

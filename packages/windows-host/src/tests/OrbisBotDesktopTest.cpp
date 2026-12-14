@@ -201,6 +201,7 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("error"), 10000);
         QVERIFY(controller.geminiMcpError().contains("Relay"));
         const QString sampleEndpoint = QStringLiteral("https://u-8f3k2a9b10.mcp.orbis.test/mcp");
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
         controller.receiveLine(QJsonObject{
             {"event", "geminiMcp"},
             {"status", QJsonObject{
@@ -208,11 +209,33 @@ private slots:
                 {"state", "ready"},
                 {"hostname", "u-8f3k2a9b10.mcp.orbis.test"},
                 {"endpointUrl", sampleEndpoint},
-                {"error", ""}
+                {"error", ""},
+                {"authorizedClients", 2},
+                {"clients", QJsonArray{
+                    QJsonObject{
+                        {"id", "client-gemini-web"},
+                        {"name", "Gemini Web"},
+                        {"redirectHost", "oauth-redirect.googleusercontent.com"},
+                        {"authorizedAt", nowMs - 3600000},
+                        {"lastUsedAt", nowMs - 120000}
+                    },
+                    QJsonObject{
+                        {"id", "client-gemini-mobile"},
+                        {"name", "Gemini Mobile"},
+                        {"redirectHost", "oauth-redirect.googleusercontent.com"},
+                        {"authorizedAt", nowMs - 86400000}
+                    }
+                }}
             }}
         });
         QTRY_VERIFY(geminiUrlField->isVisible() && geminiCopyBtn && geminiCopyBtn->isVisible());
         QCOMPARE(geminiUrlField->property("text").toString(), sampleEndpoint);
+        auto *clientRow1 = findVisualItem(window->contentItem(), "geminiMcpClientRow-client-gemini-web");
+        auto *clientRow2 = findVisualItem(window->contentItem(), "geminiMcpClientRow-client-gemini-mobile");
+        auto *revokeClient1Btn = findVisualItem(window->contentItem(), "revokeGeminiMcpClientBtn-client-gemini-web");
+        QTRY_VERIFY2(clientRow1 && clientRow1->isVisible(), "First authorized Gemini MCP client row must be visible");
+        QTRY_VERIFY2(clientRow2 && clientRow2->isVisible(), "Second authorized Gemini MCP client row must be visible");
+        QVERIFY2(revokeClient1Btn && revokeClient1Btn->isVisible(), "Per-client revoke button must be visible");
         QVERIFY(QMetaObject::invokeMethod(geminiCopyBtn, "clicked"));
         QCOMPARE(controller.message(), QString("Gemini MCP 地址已复制"));
         if (!shotDir.isEmpty()) {
