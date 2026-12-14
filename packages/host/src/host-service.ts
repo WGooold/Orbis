@@ -172,7 +172,7 @@ import { CLAUDE_AUTH_FAILURE, CLAUDE_LOCAL_WAIT } from "./claude-worker.js";
 import { ClaudeModsBridge } from "./claude-mods-bridge.js";
 import { claudeConfigDir } from "./claude-transcript.js";
 import { relayHttpBase } from "./config.js";
-import { CodexRuntime } from "./codex-runtime.js";
+import { CodexCatalogBatch, CodexRuntime } from "./codex-runtime.js";
 import { CodexHistoryCatalog, codexMode, isCodexHistoryId, isCodexKind, type CodexHistoryRead } from "./codex-history-catalog.js";
 import { OpenCodeServiceConnection, type OpenCodeServiceStatus } from "./opencode-service-connection.js";
 import { OpenCodeBackend } from "./opencode-backend.js";
@@ -6098,6 +6098,7 @@ export class HostService {
     // Query ready backends concurrently so one slow backend does not stall the whole catalog.
     // 逐后端记结果：拉取失败或后端没就绪，在模型里都不能退化成「它没有会话」（ADR-0032 模块 03）。
     const unified = [...this.#deviceFeatures.values()].some(features => features.has(CODEX_UNIFIED_HISTORY));
+    const codexBatch = new CodexCatalogBatch();
     const results = await Promise.all(this.#backends.filter(backend => !this.#disabledSources.has(backend.kind)).map(async (backend): Promise<{
       sessions: AgentSessionSummary[];
       summary: HostCatalogBackend;
@@ -6108,12 +6109,14 @@ export class HostService {
       }
       const started = Date.now();
       try {
-        if (unified && backend instanceof CodexRuntime) {
+        if (backend instanceof CodexRuntime) {
           const { kind, historyStore } = backend;
-          const [active, archived] = await Promise.all([backend.catalogViews(false, true), backend.catalogViews(true, true)]);
+          const [active, archived] = await Promise.all([
+            backend.catalogViews(false, unified, codexBatch), backend.catalogViews(true, unified, codexBatch),
+          ]);
           const sessions = [...new Map([...active.legacy, ...archived.legacy].map(row => [row.sessionId, row])).values()];
           return { sessions, summary: { kind, ready: true, sessions: sessions.length, complete: true, elapsedMs: Date.now() - started },
-            history: { kind, store: historyStore, active: active.unified, archived: archived.unified } };
+            ...(unified ? { history: { kind, store: historyStore, active: active.unified, archived: archived.unified } } : {}) };
         }
         const load = (archived: boolean) => backend.catalogCoverage?.(archived)
           ?? (archived ? backend.catalog(true) : backend.catalog()).then(sessions => ({ sessions, complete: true }));

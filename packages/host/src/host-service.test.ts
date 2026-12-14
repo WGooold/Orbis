@@ -6328,7 +6328,9 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     } finally { await runtime.stop(); }
   });
 
-  it("keeps terminal and desktop Codex identities separate over the device protocol", async () => {
+  // One sidebar refresh should query a verified shared history only once, without
+  // collapsing the legacy ownership ledger or treating an unknown home as shared.
+  it.each([true, false])("keeps terminal and desktop Codex identities separate over the device protocol (shared=%s)", async shared => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-dual-codex-host-"));
     relay = await startRelayLocal(stateDir);
     const entry = (id: string) => ({ id, cwd: "D:/repo", createdAt: 1_780_000_000, updatedAt: 1_780_000_001, turns: [] });
@@ -6348,12 +6350,13 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       if (method === "thread/unsubscribe") return {};
       throw new Error(`unexpected desktop RPC: ${method}`);
     });
+    const history = shared ? { historyHome: join(stateDir, "verified") } : {};
     const terminal = new CodexRuntime({
-      server: { mode: "owned", request: terminalRequest, notify: vi.fn() } as unknown as CodexAppServer,
+      server: { ...history, mode: "owned", request: terminalRequest, notify: vi.fn() } as unknown as CodexAppServer,
       onEvent: () => {}, rolloutRoot: join(stateDir, "terminal-rollouts"),
     });
     const desktop = new CodexRuntime({
-      server: { mode: "desktop", request: desktopRequest, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
+      server: { ...history, mode: "desktop", request: desktopRequest, notify: vi.fn(), stop: vi.fn(async () => {}) } as unknown as CodexAppServer,
       onEvent: () => {}, rolloutRoot: join(stateDir, "desktop-rollouts"),
     });
     try {
@@ -6380,6 +6383,10 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       expect(listed.type).toBe("session.list.result");
       expect((listed.sessions as Array<{ sessionId: string; agentKind: string }>).map(item => [item.sessionId, item.agentKind]))
         .toEqual([["terminal-thread", "codex"], ["codex-desktop:desktop-thread", "codexDesktop"]]);
+
+      const archiveLists = [...terminalRequest.mock.calls, ...desktopRequest.mock.calls]
+        .filter(([method, params]) => method === "thread/list" && params?.archived);
+      expect(archiveLists).toHaveLength(shared ? 1 : 2);
 
       const terminalResumeCount = terminalRequest.mock.calls.filter(([method]) => method === "thread/resume").length;
       const desktopResumeCount = desktopRequest.mock.calls.filter(([method]) => method === "thread/resume").length;
