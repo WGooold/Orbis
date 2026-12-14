@@ -193,6 +193,7 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                         } else if (on && group != null && (preview != null || !managed))
                             ProviderQuotaPair(state, group, preview, canQuery = canUse, onQuery = { onQuerySubscription(it, hostId) })
                     }
+                    val agyLocked = preview?.kind == "agy" && providers.size <= 1 && !preview.enabled
                     val title = when {
                         write != null -> L10n.tr(if (write.target) "正在启用" else "正在停用")
                         managed && row == null -> L10n.tr("正在读取 Agent")
@@ -200,14 +201,15 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                         managed && group == null -> L10n.tr("已启用")
                         operation?.requestId != null -> L10n.tr("正在切换配置")
                         preview == null -> if (operation?.loading == true) L10n.tr("正在读取供应商") else L10n.tr("当前没有可用供应商")
+                        agyLocked -> L10n.tr("请在电脑上登录")
                         preview.additive && preview.enabled -> L10n.tr("移出 {0}", preview.name)
                         preview.additive -> L10n.tr("启用 {0}", preview.name)
                         preview.enabled -> L10n.tr("正在使用 {0}", preview.name)
                         else -> L10n.tr("切换到 {0}", preview.name)
                     }
                     NeumorphActionButton(text = title, modifier = Modifier.fillMaxWidth().testTag("provider-apply"),
-                        enabled = if (managed && !on) canEdit && write == null && row != null && !moving else canUse && preview != null && preview.kind != "agy" && (!preview.enabled || preview.additive),
-                        icon = if (managed && !on) Icons.Rounded.PowerSettingsNew else if (preview?.enabled == true || managed && group == null) OrbisSymbols.Check else OrbisSymbols.SwapHoriz,
+                        enabled = if (managed && !on) canEdit && write == null && row != null && !moving else canUse && preview != null && !agyLocked && (!preview.enabled || preview.additive),
+                        icon = if (managed && !on) Icons.Rounded.PowerSettingsNew else if (agyLocked) Icons.Rounded.Lock else if (preview?.enabled == true || managed && group == null) OrbisSymbols.Check else OrbisSymbols.SwapHoriz,
                         onClick = {
                             if (managed && !on) { toggle(true); return@NeumorphActionButton }
                             val selected = preview ?: return@NeumorphActionButton
@@ -248,8 +250,24 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                             }
                         }
                         if (providers.isNotEmpty() || !managed)
-                            Text(if (providers.isEmpty()) "0 / 0" else "${currentIndex + 1} / ${providers.size}",
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (providers.size > 1) {
+                                    val dotAccent = agentBrand(kind).accent()
+                                    val palette = LocalOrbisPalette.current
+                                    Row(horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        providers.take(5).forEachIndexed { idx, item ->
+                                            val dotColor = when {
+                                                idx == currentIndex -> dotAccent
+                                                item.enabled -> palette.success.copy(alpha = 0.7f)
+                                                else -> palette.faint.copy(alpha = 0.65f)
+                                            }
+                                            Box(Modifier.size(if (idx == currentIndex) 6.dp else 4.dp).background(dotColor, CircleShape))
+                                        }
+                                    }
+                                }
+                                Text(if (providers.isEmpty()) "0 / 0" else "${currentIndex + 1} / ${providers.size}",
+                                    style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                     }
                 }
             }

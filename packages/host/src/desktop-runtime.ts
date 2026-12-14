@@ -39,7 +39,8 @@ import { TokenUsageStore, type TokenUsageReadOptions, type TokenUsageSnapshot } 
 import { readOpenClawDesktopSettings, saveOpenClawDesktopSettings } from "./openclaw-gateway.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
 import { AGY_VERSION, AgyCliIncompatibleError, AgyCliMissingError, AgyProfileLockedError, findAgy, openAgyProfile, verifyAgyConnection } from "./agy-client.js";
-import { agyAuthIssue, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuthConfig, type AgyAuthConfig } from "./agy-auth.js";
+import { agyAuthIssue, agyProfile, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuthConfig, type AgyAuthConfig } from "./agy-auth.js";
+import { AgyAccountManager, agyInstanceIdForAccount, type AgyAccountSummary } from "./agy-accounts.js";
 import { signInAgyEnterprise, signOutAgyGoogle, startAgyPersonalLogin, type AgyCodeLogin } from "./agy-login.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
 import { queryAgySubscriptionQuota } from "./agy-usage.js";
@@ -79,7 +80,6 @@ import { CLAUDE_MIN_VERSION, claudeVersionRequirement, readClaudeVersion } from 
 import { fetchClaudeLatestVersion, updateClaudeCode } from "./claude-update.js";
 import { CODEX_STARTUP_ARGS, PI_STARTUP_ENV, PI_WORKSPACE_APPROVAL_ARGS, codexWorkspaceApprovalArgs } from "./agent-startup.js";
 import { openMacAgentTerminal } from "./macos-agent-terminal.js";
-import { claudeConfigDir } from "./claude-transcript.js";
 import { adoptLoginShellEnvironment, adoptWindowsEnvironment } from "./login-shell-env.js";
 import { checkOrbisStarred, starOrbisRepo } from "./github-star.js";
 import { agentInstallRoot } from "./agent-root.js";
@@ -182,7 +182,16 @@ async function terminalWorkspace(cwd: string | undefined): Promise<string> {
   return cwd;
 }
 
-type AgyLoginAttempt = { auth: AgyAuthConfig; abort: AbortController; code?: AgyCodeLogin; completing?: boolean };
+type AgyLoginAttempt = {
+  auth: AgyAuthConfig;
+  abort: AbortController;
+  code?: AgyCodeLogin;
+  completing?: boolean;
+  stagingInstanceId?: string;
+  targetId?: string;
+  label?: string;
+  addAccount?: boolean;
+};
 
 /** Owns only the Host process started by the desktop app. No TCP management endpoint is exposed. */
 export class DesktopRuntime {
@@ -208,9 +217,13 @@ export class DesktopRuntime {
   #service: HostService | undefined;
   #agyAuth: AgyAuthConfig = { ...DEFAULT_AGY_AUTH };
   #agyVerified = false;
+  #agyActiveAccountId: string | null = null;
+  readonly #agyApiKeys = new Map<string, string>();
+  readonly #agyAccounts: AgyAccountManager;
   #agyLogin: AgyLoginAttempt | undefined;
   readonly #agySetupAbort = new AbortController();
   #agySetupCleanup: Promise<void> | undefined;
+  #claudeLoginRunning = false;
   readonly #openClawNative = new OpenClawNativeSettings(() => this.#qa ? undefined : this.#service?.openClawSettingsConnection);
   #disposing: Promise<void> | undefined;
   #codex: CodexAppServer | undefined;
@@ -274,6 +287,7 @@ export class DesktopRuntime {
     this.#emit = emit;
     this.#qa = qa;
     this.#stateDir = resolveStateDir(stateDir);
+    this.#agyAccounts = new AgyAccountManager(this.#stateDir);
     this.#pausedResources = new HostResourceManager({
       stateDir: this.#stateDir,
       desktopUiPid: process.ppid,
@@ -477,10 +491,45 @@ export class DesktopRuntime {
     return "unknown"; // ADC is not an API key and its source is not inspected.
   }
 
+  #agyInstanceId(): string {
+    if (this.#agyAuth.authMethod === "oauth-business" && this.#agyActiveAccountId && this.#agyActiveAccountId !== "default") {
+      return agyInstanceIdForAccount({ id: this.#agyActiveAccountId, authMethod: "oauth-business" });
+    }
+    return "orbis:agy:default";
+  }
+
+  async #syncAgyFromActiveAccount(accounts: AgyAccountSummary[]): Promise<void> {
+    const active = accounts.find(a => a.active);
+    if (!active) { this.#agyActiveAccountId = null; return; }
+    this.#agyActiveAccountId = active.id;
+    const key = this.#agyApiKeys.get(active.id) ?? (active.id === "default" ? this.#agyAuth.apiKey : "");
+    this.#agyAuth = {
+      authMethod: active.authMethod,
+      apiKey: agyUsesGoogle(active.authMethod) ? "" : key,
+      gcpProject: active.gcpProject ?? "",
+      gcpLocation: active.gcpLocation ?? "",
+    };
+  }
+
   async agySetupInfo() {
+    const accounts = this.#qa ? [] : await this.#agyAccounts.adoptLegacy(this.#agyAuth, this.#agyVerified).catch(() => []);
+    if (!this.#qa && accounts.length > 0 && !this.#agyEnvironmentKey()) {
+      const active = accounts.find(a => a.active);
+      if (active) {
+        this.#agyActiveAccountId = active.id;
+        if (active.authMethod === "oauth-personal" && await this.#agyAccounts.hasSavedPersonalToken(active.id)) {
+          this.#agyAuth = { ...DEFAULT_AGY_AUTH, authMethod: "oauth-personal" };
+        }
+      }
+    }
     const { authMethod, gcpProject, gcpLocation } = this.#agyAuthConfig();
     const source = this.#qa ? "unsupported" : this.#agyEnvironmentKey() ? "environment" : this.#agyVerified ? "saved" : "none";
-    return { source, authMethod, gcpProject, gcpLocation, requiredVersion: AGY_VERSION, installed: !this.#qa && await findAgy() };
+    return {
+      source, authMethod, gcpProject, gcpLocation, requiredVersion: AGY_VERSION,
+      installed: !this.#qa && await findAgy(),
+      accounts,
+      activeAccountId: this.#agyActiveAccountId,
+    };
   }
 
   #assertAgySetupEditable(): void {
@@ -496,16 +545,39 @@ export class DesktopRuntime {
     return { verification: await this.agyCredentialVerifier(auth, { signal: this.#agySetupAbort.signal }) };
   }
 
-  async applyAgyCredential(value: unknown) {
+  async applyAgyCredential(value: unknown, options: { accountId?: string; label?: string; addAccount?: boolean } = {}) {
     this.#assertAgySetupEditable();
     const auth = value === null ? { ...DEFAULT_AGY_AUTH } : parseAgyAuthConfig(value);
     if (!auth || (value !== null && (agyUsesGoogle(auth.authMethod) || agyAuthIssue(auth)))) throw new Error("Antigravity CLI 认证设置无效");
     await this.cancelAgyLogin();
     const previous = this.#agyAuth;
+    if (value !== null) {
+      const saved = await this.#agyAccounts.saveAccount({
+        ...(options.accountId ? { id: options.accountId } : options.addAccount ? {} : this.#agyActiveAccountId ? { id: this.#agyActiveAccountId } : {}),
+        authMethod: auth.authMethod,
+        ...(options.label ? { label: options.label } : {}),
+        ...(auth.gcpProject ? { gcpProject: auth.gcpProject } : {}),
+        ...(auth.gcpLocation ? { gcpLocation: auth.gcpLocation } : {}),
+        hasVaultKey: Boolean(auth.apiKey),
+        activate: true,
+      });
+      this.#agyActiveAccountId = saved.account.id;
+      if (auth.apiKey) this.#agyApiKeys.set(saved.account.id, auth.apiKey);
+      else this.#agyApiKeys.delete(saved.account.id);
+    } else if (this.#agyActiveAccountId) {
+      const activeId = this.#agyActiveAccountId;
+      const list = await this.#agyAccounts.list().catch(() => []);
+      if (list.length <= 1 && list.some(a => a.id === activeId)) {
+        await this.#agyAccounts.remove(activeId).catch(() => {});
+        this.#agyApiKeys.delete(activeId);
+        this.#agyActiveAccountId = null;
+      }
+    }
     this.#agyAuth = auth;
     this.#agyVerified = value !== null;
     if (previous.authMethod !== auth.authMethod || previous.apiKey !== auth.apiKey ||
         previous.gcpProject !== auth.gcpProject || previous.gcpLocation !== auth.gcpLocation) await this.#service?.refreshAgyConnection();
+    this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
     return this.agySetupInfo();
   }
@@ -516,36 +588,75 @@ export class DesktopRuntime {
     }
   }
 
-  async startAgyLogin(value?: unknown) {
+  async startAgyLogin(value?: unknown, options: { addAccount?: boolean; targetId?: string; label?: string } = {}) {
     this.#assertAgySetupEditable();
     if (this.#agyLogin) throw new Error("Antigravity 登录流程已在进行");
     const auth = value === undefined ? this.#agyAuth : parseAgyAuthConfig(value);
     if (!auth || !agyUsesGoogle(auth.authMethod) || agyAuthIssue(auth)) throw new Error("Google 登录设置无效");
-    const login: AgyLoginAttempt = { auth, abort: new AbortController() };
+    const existingAccounts = await this.#agyAccounts.adoptLegacy(this.#agyAuth, this.#agyVerified).catch(() => []);
+    const useStagingPersonal = auth.authMethod === "oauth-personal" && (options.addAccount === true || Boolean(options.targetId));
+    const stagingInstanceId = useStagingPersonal ? `orbis:agy:staging:${randomUUID()}`
+      : auth.authMethod === "oauth-business" && (options.addAccount === true || Boolean(options.targetId))
+        ? agyInstanceIdForAccount({ id: options.targetId || randomUUID(), authMethod: "oauth-business" })
+      : undefined;
+    const login: AgyLoginAttempt = {
+      auth, abort: new AbortController(),
+      ...(stagingInstanceId ? { stagingInstanceId } : {}),
+      ...(options.targetId ? { targetId: options.targetId } : {}),
+      ...(options.label ? { label: options.label } : {}),
+      ...(options.addAccount ? { addAccount: true } : {}),
+    };
     this.#agyLogin = login;
     const signal = AbortSignal.any([login.abort.signal, this.#agySetupAbort.signal]);
     try {
-      await this.#requireAgyDisabled();
+      // Isolated staging personal logins never touch the running active profile lock, so the user
+      // can add another Google account without disabling Antigravity CLI first.
+      if (!useStagingPersonal && !(auth.authMethod === "oauth-business" && stagingInstanceId)) {
+        await this.#requireAgyDisabled();
+      }
       signal.throwIfAborted();
       if (auth.authMethod === "oauth-business") {
-        await signInAgyEnterprise(this.#stateDir, auth, { signal, onAuthorizationUrl: authorizationUrl => {
-          signal.throwIfAborted();
-          if (this.#agyLogin === login) this.#emit({ event: "agyLoginUrl", authorizationUrl, authMethod: auth.authMethod });
-        } });
-        return this.#finishAgyLogin(auth, signal);
+        await signInAgyEnterprise(this.#stateDir, auth, {
+          signal,
+          ...(stagingInstanceId ? { instanceId: stagingInstanceId } : {}),
+          onAuthorizationUrl: authorizationUrl => {
+            signal.throwIfAborted();
+            if (this.#agyLogin === login) this.#emit({ event: "agyLoginUrl", authorizationUrl, authMethod: auth.authMethod });
+          },
+        });
+        const saved = await this.#agyAccounts.saveAccount({
+          ...(options.targetId ? { id: options.targetId } : stagingInstanceId ? { id: stagingInstanceId.replace(/^orbis:agy:enterprise:/, "") } : existingAccounts.length === 0 ? { id: "default" } : {}),
+          authMethod: "oauth-business",
+          ...(options.label ? { label: options.label } : {}),
+          gcpProject: auth.gcpProject,
+          gcpLocation: auth.gcpLocation,
+          activate: true,
+        });
+        this.#agyActiveAccountId = saved.account.id;
+        return this.#finishAgyLogin(auth, signal, existingAccounts.length > 0);
       }
-      login.code = await startAgyPersonalLogin(this.#stateDir, auth, { signal });
+      login.code = await startAgyPersonalLogin(this.#stateDir, auth, {
+        signal,
+        ...(stagingInstanceId ? { instanceId: stagingInstanceId } : {}),
+      });
       signal.throwIfAborted();
       return { authorizationUrl: login.code.authorizationUrl };
     } finally {
-      if (this.#agyLogin === login && (!login.code || signal.aborted)) this.#agyLogin = undefined;
+      if (this.#agyLogin === login && (!login.code || signal.aborted)) {
+        if (login.stagingInstanceId && login.auth.authMethod === "oauth-personal" && (!login.code || signal.aborted)) {
+          await rm(agyProfile(this.#stateDir, "oauth-personal", login.stagingInstanceId).directory, { recursive: true, force: true }).catch(() => {});
+        }
+        this.#agyLogin = undefined;
+      }
     }
   }
 
-  async #finishAgyLogin(auth: AgyAuthConfig, signal: AbortSignal) {
+  async #finishAgyLogin(auth: AgyAuthConfig, signal: AbortSignal, reconnect = false) {
     signal.throwIfAborted();
     this.#agyAuth = auth;
     this.#agyVerified = true;
+    if (reconnect) await this.#service?.refreshAgyConnection();
+    this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
     return { ...(await this.agySetupInfo()), verification: "verified" };
   }
@@ -555,25 +666,44 @@ export class DesktopRuntime {
     if (!login?.code || login.completing) throw new Error("没有待完成的 Antigravity 登录");
     login.completing = true;
     const signal = AbortSignal.any([login.abort.signal, this.#agySetupAbort.signal]);
+    const stagingDir = login.stagingInstanceId ? agyProfile(this.#stateDir, "oauth-personal", login.stagingInstanceId).directory : undefined;
     try {
       await login.code.complete(code);
-      const check = await this.agyCredentialVerifier(login.auth, { signal, stateDir: this.#stateDir });
+      const check = await this.agyCredentialVerifier(login.auth, {
+        signal,
+        stateDir: this.#stateDir,
+        ...(login.stagingInstanceId ? { instanceId: login.stagingInstanceId } : {}),
+      });
       if (check !== "verified") {
         if (check === "profileBusy") throw new AgyProfileLockedError();
         if (check === "cliMissing") throw new AgyCliMissingError();
         if (check === "cliIncompatible") throw new AgyCliIncompatibleError("本机 Antigravity CLI 版本或认证方式不兼容");
         throw new Error("Antigravity CLI 未确认已登录，请重新检测");
       }
-      return await this.#finishAgyLogin(login.auth, signal);
-    } finally { if (this.#agyLogin === login) this.#agyLogin = undefined; }
+      const saved = await this.#agyAccounts.savePersonalFromProfile(login.code.profileGeminiDir, login.code.appDataDir, {
+        ...(login.targetId ? { targetId: login.targetId } : {}),
+        ...(login.label ? { label: login.label } : {}),
+        activate: true,
+      }).catch(() => null);
+      if (saved) this.#agyActiveAccountId = saved.account.id;
+      return await this.#finishAgyLogin(login.auth, signal, Boolean(login.stagingInstanceId));
+    } finally {
+      if (stagingDir) await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      if (this.#agyLogin === login) this.#agyLogin = undefined;
+    }
   }
 
   async cancelAgyLogin() {
     const login = this.#agyLogin;
     if (!login) return;
     login.abort.abort();
+    const stagingDir = login.stagingInstanceId && login.auth.authMethod === "oauth-personal"
+      ? agyProfile(this.#stateDir, "oauth-personal", login.stagingInstanceId).directory : undefined;
     try { await login.code?.cancel(); }
-    finally { if (this.#agyLogin === login) this.#agyLogin = undefined; }
+    finally {
+      if (stagingDir) await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      if (this.#agyLogin === login) this.#agyLogin = undefined;
+    }
   }
 
   async logoutAgyGoogle() {
@@ -581,10 +711,80 @@ export class DesktopRuntime {
     if (this.#agyLogin) throw new Error("请先取消进行中的登录");
     await this.#requireAgyDisabled();
     const auth = this.#agyAuth;
-    await signOutAgyGoogle(this.#stateDir, auth, { signal: this.#agySetupAbort.signal });
+    await signOutAgyGoogle(this.#stateDir, auth, { signal: this.#agySetupAbort.signal, instanceId: this.#agyInstanceId() });
+    if (this.#agyActiveAccountId) {
+      await this.#agyAccounts.remove(this.#agyActiveAccountId).catch(() => {});
+      this.#agyActiveAccountId = null;
+    }
     this.#agyVerified = false;
+    this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
     return this.agySetupInfo();
+  }
+
+  async listAgyAccounts() {
+    if (this.#qa) return { accounts: [], activeAccountId: null };
+    const accounts = await this.#agyAccounts.adoptLegacy(this.#agyAuth, this.#agyVerified);
+    const active = accounts.find(a => a.active);
+    if (active) this.#agyActiveAccountId = active.id;
+    return { accounts, activeAccountId: this.#agyActiveAccountId };
+  }
+
+  async hydrateAgyAccountKey(accountId: string, apiKey: string) {
+    this.#assertAgySetupEditable();
+    const id = accountId.trim();
+    if (!id) throw new Error("缺少账号标识");
+    if (apiKey.trim()) this.#agyApiKeys.set(id, apiKey.trim());
+    else this.#agyApiKeys.delete(id);
+    if (this.#agyActiveAccountId === id && !agyUsesGoogle(this.#agyAuth.authMethod)) {
+      this.#agyAuth = { ...this.#agyAuth, apiKey: apiKey.trim() };
+    }
+    return { ok: true };
+  }
+
+  async selectAgyAccount(accountId: string) {
+    this.#assertAgySetupEditable();
+    if (this.#agyLogin) throw new ProviderError("请先完成或取消进行中的登录");
+    const result = await this.#agyAccounts.select(accountId);
+    const target = result.account;
+    if (!agyUsesGoogle(target.authMethod) && target.hasVaultKey && !this.#agyApiKeys.get(target.id)) {
+      if (!(target.id === "default" && this.#agyAuth.apiKey)) {
+        throw new ProviderError("此账号的 API Key 尚未加载，请在电脑端重新验证");
+      }
+    }
+    await this.#syncAgyFromActiveAccount(result.accounts);
+    this.#agyVerified = true;
+    await this.#service?.refreshAgyConnection();
+    this.#service?.announceProviderChange("agy");
+    await this.#service?.refreshProviderFacts();
+    this.#emit({ event: "providersChanged", kind: "agy" });
+    return this.agySetupInfo();
+  }
+
+  async renameAgyAccount(accountId: string, label: string) {
+    this.#assertAgySetupEditable();
+    await this.#agyAccounts.rename(accountId, label);
+    this.#service?.announceProviderChange("agy");
+    await this.#service?.refreshProviderFacts();
+    this.#emit({ event: "providersChanged", kind: "agy" });
+    return this.agySetupInfo();
+  }
+
+  async removeAgyAccount(accountId: string) {
+    this.#assertAgySetupEditable();
+    if (this.#agyLogin) throw new ProviderError("请先完成或取消进行中的登录");
+    const removed = await this.#agyAccounts.remove(accountId);
+    this.#agyApiKeys.delete(accountId);
+    if (removed.activeChanged) {
+      this.#agyActiveAccountId = null;
+      this.#agyVerified = false;
+      this.#agyAuth = { ...DEFAULT_AGY_AUTH };
+      await this.#service?.refreshAgyConnection();
+    }
+    this.#service?.announceProviderChange("agy");
+    await this.#service?.refreshProviderFacts();
+    this.#emit({ event: "providersChanged", kind: "agy" });
+    return { ...(await this.agySetupInfo()), removedHasVaultKey: removed.removed.hasVaultKey === true, removedAccountId: removed.removed.id };
   }
 
   async retryAgyCredential() {
@@ -592,7 +792,7 @@ export class DesktopRuntime {
     const auth = this.#agyAuthConfig();
     const live = agyUsesGoogle(auth.authMethod) ? await this.#service?.retryAgyConnection() : undefined;
     const verification = live === undefined
-      ? await this.agyCredentialVerifier(auth, { signal: this.#agySetupAbort.signal, stateDir: this.#stateDir })
+      ? await this.agyCredentialVerifier(auth, { signal: this.#agySetupAbort.signal, stateDir: this.#stateDir, instanceId: this.#agyInstanceId() })
       : live ? "verified" : "unavailable";
     this.#agySetupAbort.signal.throwIfAborted();
     if (agyUsesGoogle(auth.authMethod)) this.#agyVerified = verification === "verified";
@@ -1083,7 +1283,7 @@ export class DesktopRuntime {
   async #claudeIntegrationSettled(): Promise<void> { await this.#claudeIntegrationTask; }
 
   #claudeLauncher(): ClaudeLauncher {
-    const terminal = new TerminalClaudeLauncher({ stateDir: this.#stateDir, configDir: claudeConfigDir(process.env.CLAUDE_CONFIG_DIR) });
+    const terminal = new TerminalClaudeLauncher({ stateDir: this.#stateDir, configDir: () => this.#providers.activeClaudeConfigDir() });
     return {
       unavailable: () => terminal.unavailable(),
       launch: async request => { await this.#claudeIntegrationSettled(); await terminal.launch(request); },
@@ -1272,9 +1472,14 @@ export class DesktopRuntime {
           agyCredentialConfigured: () => this.#agyHasCredential(),
           agyCredentialVerified: () => this.#agyVerified,
           agyAuthenticationMethod: () => this.#agyAuthenticationMethod(),
+          agyListProviders: () => this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified),
+          agySwitchAccount: async (id: string) => {
+            await this.selectAgyAccount(id);
+            return this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified);
+          },
           agySubscriptionSupported: () => this.#agySubscriptionSupported(),
           queryAgySubscription: () => queryAgySubscriptionQuota(this.#stateDir, this.#agyAuthConfig()),
-          createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig() }), hostId, agySubmissionFence(this.#stateDir)),
+          createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() }), hostId, agySubmissionFence(this.#stateDir)),
         } : {}),
         ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
@@ -2313,7 +2518,77 @@ export class DesktopRuntime {
     return usageTemplate(template, baseUrl || providerFields(profile).baseUrl);
   }
   getProvider(kind: string, id: string): ReturnType<ProviderManager["get"]> { return this.#providers.get(providerKind(kind), id); }
-  oauth(operation: string, id: string): Promise<unknown> { return this.#providers.oauth(operation, id); }
+  async oauth(operation: string, id: string, extra = ""): Promise<unknown> {
+    const result = await this.#providers.oauth(operation, id, extra);
+    if (operation === "import" || operation === "rename" || (operation === "poll" && typeof result === "object" && result !== null && (result as { pending?: boolean }).pending === false)) {
+      this.#service?.announceProviderChange("codex");
+      this.#emit({ event: "providersChanged", kind: "codex" });
+    }
+    return result;
+  }
+  async accountsState(kind: string): Promise<unknown> {
+    if (kind === "agy") return this.listAgyAccounts();
+    if (kind !== "codex" && kind !== "claude") throw new ProviderError("此 Agent 暂不支持托管账号管理");
+    return this.#providers.accountsState(kind);
+  }
+  async selectAccount(kind: string, accountId: string | null): Promise<unknown> {
+    if (kind === "agy") {
+      if (!accountId) throw new ProviderError("请选择要切换的 Antigravity 账号");
+      return this.selectAgyAccount(accountId);
+    }
+    if (kind !== "codex" && kind !== "claude") throw new ProviderError("此 Agent 暂不支持托管账号切换");
+    await this.#requireProviderEnabled(kind);
+    if (this.#starting) throw new ProviderError("Host 正在启动，请稍后重试");
+    const work = async () => {
+      const result = await this.#providers.selectAccount(kind, accountId);
+      this.#bot.invalidateModels();
+      this.#service?.announceProviderChange(kind);
+      void this.#bot.read().then(snapshot => this.#emit({ event: "botChanged", snapshot })).catch(() => undefined);
+      return result;
+    };
+    return this.#service ? this.#service.changeProvider(kind, work, "switch") : work();
+  }
+  async renameAccount(kind: string, accountId: string, displayName: string): Promise<unknown> {
+    if (kind === "agy") return this.renameAgyAccount(accountId, displayName);
+    if (kind !== "codex" && kind !== "claude") throw new ProviderError("此 Agent 暂不支持重命名账号");
+    const result = await this.#providers.renameAccount(kind, accountId, displayName);
+    this.#service?.announceProviderChange(kind);
+    this.#emit({ event: "providersChanged", kind });
+    return result;
+  }
+  async removeAccount(kind: string, accountId: string): Promise<unknown> {
+    if (kind === "agy") return this.removeAgyAccount(accountId);
+    if (kind !== "codex" && kind !== "claude") throw new ProviderError("此 Agent 暂不支持移除账号");
+    const result = await this.#providers.removeAccount(kind, accountId);
+    this.#service?.announceProviderChange(kind);
+    this.#emit({ event: "providersChanged", kind });
+    return result;
+  }
+  async startClaudeLogin(targetId?: string): Promise<{ started: boolean }> {
+    if (this.#claudeLoginRunning) throw new ProviderError("Claude 账号登录已在进行，请先完成或取消");
+    this.#claudeLoginRunning = true;
+    void (async () => {
+      try {
+        const result = await this.#providers.loginClaudeAccount({
+          ...(targetId ? { targetId } : {}),
+          activate: true,
+          onAuthorizationUrl: url => this.#emit({ event: "claudeLoginUrl", authorizationUrl: url, targetId: targetId ?? "" }),
+        });
+        this.#bot.invalidateModels();
+        this.#service?.announceProviderChange("claude");
+        this.#emit({ event: "providersChanged", kind: "claude" });
+        this.#emit({ event: "claudeLoginFinished", ok: true, accounts: result.accounts, providers: result.providers });
+      } catch (error) {
+        this.#emit({ event: "claudeLoginFinished", ok: false, error: error instanceof Error ? error.message : String(error) });
+      } finally {
+        this.#claudeLoginRunning = false;
+      }
+    })();
+    return { started: true };
+  }
+  async cancelClaudeLogin(): Promise<void> {
+    await this.#providers.cancelClaudeLogin();
+  }
   providerPresets(kind: string): unknown {
     return providerPresets.filter(p => p.kind === providerKind(kind)).map(p => ({
       id: p.id, name: p.name, category: p.category, group: p.group ?? "cloud_router",

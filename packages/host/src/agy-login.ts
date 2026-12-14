@@ -41,15 +41,17 @@ export function parseAgyAuthorizationUrl(raw: string, kind: "code" | "browser"):
 
 export interface AgyCodeLogin {
   authorizationUrl: string;
+  profileGeminiDir: string;
+  appDataDir: string;
   complete(code: unknown): Promise<void>;
   cancel(): Promise<void>;
 }
 
 /** The CLI opens no browser in remote mode. The private Host UI opens the validated link and passes the user's code to stdin. */
-export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions): Promise<AgyCodeLogin> {
+export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions & { instanceId?: string }): Promise<AgyCodeLogin> {
   const env = options.env ?? process.env;
   const cli = options.cli ?? await resolveAgy(env);
-  const profile = agyProfile(stateDir, "oauth-personal");
+  const profile = agyProfile(stateDir, "oauth-personal", options.instanceId);
   const owner = await lockAgyProfile(profile, options.signal);
   let child;
   try {
@@ -114,6 +116,8 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
   let used = false;
   return {
     authorizationUrl: url.href,
+    profileGeminiDir: profile.geminiDir,
+    appDataDir: profile.appDataDir,
     async complete(value) {
       if (used || finished || stopping) throw new AgyLoginExpiredError("Antigravity 登录流程已结束，请重新开始");
       used = true;
@@ -132,11 +136,11 @@ export async function startAgyPersonalLogin(stateDir: string, auth: AgyAuthConfi
   };
 }
 
-async function withNativeAgyProfile<T>(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions, browser: boolean,
+async function withNativeAgyProfile<T>(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions & { instanceId?: string }, browser: boolean,
   run: (client: Awaited<ReturnType<typeof connectAgy>>) => Promise<T>): Promise<T> {
   const env = options.env ?? process.env;
   const cli = options.cli ?? await resolveAgy(env);
-  const profile = agyProfile(stateDir, auth.authMethod);
+  const profile = agyProfile(stateDir, auth.authMethod, options.instanceId);
   const owner = await lockAgyProfile(profile, options.signal);
   let client: Awaited<ReturnType<typeof connectAgy>> | undefined;
   let listenerInstalled = false;
@@ -177,7 +181,7 @@ async function withNativeAgyProfile<T>(stateDir: string, auth: AgyAuthConfig, op
 }
 
 /** Gemini Enterprise uses the official ACP browser flow; do not feed personal login codes to it. */
-export async function signInAgyEnterprise(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions): Promise<void> {
+export async function signInAgyEnterprise(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions & { instanceId?: string }): Promise<void> {
   let observedUrl: string | undefined;
   const onAuthorizationUrl = (raw: string) => {
     const url = parseAgyAuthorizationUrl(raw, "browser");
@@ -193,7 +197,7 @@ export async function signInAgyEnterprise(stateDir: string, auth: AgyAuthConfig,
   });
 }
 
-export async function signOutAgyGoogle(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions): Promise<void> {
+export async function signOutAgyGoogle(stateDir: string, auth: AgyAuthConfig, options: AgyProcessOptions & { instanceId?: string }): Promise<void> {
   if (!agyUsesGoogle(auth.authMethod)) throw new Error("当前不是 Google 登录方式");
   await withNativeAgyProfile(stateDir, auth, options, false, async client => {
     if (!client.supportsLogout) throw new Error("Antigravity CLI 未提供退出登录能力");
