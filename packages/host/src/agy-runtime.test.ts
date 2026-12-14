@@ -2,11 +2,12 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { RuntimeEventSchema, type ChatMessage, type RuntimeEvent } from "@orbis/protocol";
+import { RuntimeEventSchema, WIRE_LIVE_LIMIT_BYTES, type ChatMessage, type RuntimeEvent, type RuntimeMetadata } from "@orbis/protocol";
 import { AcpUnconfirmedError, record, type AcpConnection, type JsonObject } from "./acp-client.js";
 import type { AgyConnection } from "./agy-client.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { AgyRuntime, type AgyMcpServerSpec } from "./agy-runtime.js";
+import { BOT_FOREMAN_SESSION_FEATURES, resolveSessionFeatures, type SessionProfile } from "./session-profile.js";
 
 const configuration = (currentValue = "mdl-a") => [{ type: "select", id: "nativeModel", category: "model", currentValue,
   options: [{ group: "Gemini", name: "Gemini", options: [{ value: "mdl-a", name: "A" }, { value: "mdl-b", name: "B" }] }] }];
@@ -609,12 +610,27 @@ describe("AGY worker native configuration barrier (fake ACP)", () => {
   });
 });
 
-describe("AGY external headless session channel", () => {
-  // Bot foreman AGY sessions share the single ACP connection while staying invisible to classic mode.
-  it("passes mcpServers to session/new and session/load, suppresses load replay by default, and stays out of classic directory and catalog", async () => {
-    const { client, runtime, events, update } = setup();
-    const onMetadataChange = vi.fn();
-    runtime.onMetadataChange = onMetadataChange;
+describe("AGY managed session channel (ADR-0115)", () => {
+  const botProfile = (overrides?: Partial<SessionProfile>): SessionProfile => ({
+    role: "bot_foreman",
+    publicRuntimeId: "orbis-bot:alpha",
+    features: BOT_FOREMAN_SESSION_FEATURES,
+    autoApproveTool: (name) => name.includes("orbis_bot") || name.includes("dispatch_worker"),
+    metadataOverlay: (meta) => ({
+      ...meta,
+      runtimeId: "orbis-bot:alpha",
+      sessionId: "orbis-bot:alpha",
+      name: "Alpha Bot",
+      botRole: "foreman",
+    }),
+    ...overrides,
+  });
+
+  // Bot managed sessions reuse the full AgyRuntime state machine while staying out of classic catalog & directory.
+  it("opens managed sessions with publicRuntimeId mapping, mcpServers, replay normalization, and catalog isolation", async () => {
+    const { client, runtime, events: classicEvents, update } = setup();
+    const onClassicMetadata = vi.fn();
+    runtime.onMetadataChange = onClassicMetadata;
     vi.mocked(client.request).mockImplementation(async (method, params) => {
       if (method === "session/list") {
         return {
@@ -627,7 +643,13 @@ describe("AGY external headless session channel", () => {
       }
       if (method === "session/new") return { sessionId: "fresh", configOptions: configuration("mdl-a") };
       if (method === "session/load") {
-        update(String(params.sessionId), "agent_message_chunk", "historical replay");
+        const sid = String(params.sessionId);
+        update(sid, "user_message_chunk", "[Orbis Bot 系统背景]\nsecret\n[/Orbis Bot 系统背景]\n\nhello bot");
+        update(sid, "agent_message_chunk", "historical reply");
+        client.onNotification?.("session/update", {
+          sessionId: sid,
+          update: { sessionUpdate: "usage_update", used: 4200, size: 128_000 },
+        });
         return { configOptions: configuration("mdl-b") };
       }
       if (method === "session/set_config_option") return { configOptions: configuration(String(params.value)) };
@@ -637,106 +659,217 @@ describe("AGY external headless session channel", () => {
     });
     await runtime.start();
     try {
-      const httpMcp: AgyMcpServerSpec[] = [
-        { type: "http", name: "orbis-bot", url: "http://127.0.0.1:4321/v1/bot/mcp", headers: [{ name: "authorization", value: "Bearer tok" }] },
-      ];
-      const onUpdateNew = vi.fn();
-      const created = await runtime.openExternalSession({
-        cwd: process.cwd(),
-        mcpServers: httpMcp,
-        callbacks: { onUpdate: onUpdateNew },
-      });
-      expect(client.request).toHaveBeenCalledWith("session/new", { cwd: process.cwd(), mcpServers: httpMcp });
-      expect(created.nativeId).toBe("fresh");
-      expect(created.sessionId).toBe("agy:fresh");
-      expect(created.configOptions.model?.current).toBe("mdl-a");
-      expect(runtime.directoryEntries()).toEqual([]);
-      expect(runtime.ownsRuntime("agy:fresh")).toBe(false);
-      expect(onMetadataChange).not.toHaveBeenCalled();
-      expect((await runtime.catalog()).map(item => item.sessionId)).toEqual(["agy:existing", "agy:foreman-saved"]);
-
-      const updatedOptions = await created.setConfigOption("nativeModel", "mdl-b");
-      expect(client.request).toHaveBeenCalledWith("session/set_config_option", { sessionId: "fresh", configId: "nativeModel", value: "mdl-b" }, 30_000);
-      expect(updatedOptions?.model?.current).toBe("mdl-b");
-      expect(created.configOptions.model?.current).toBe("mdl-b");
-
-      await expect(created.prompt([{ type: "text", text: "hello" }])).resolves.toEqual({ stopReason: "end_turn" });
-      expect(client.request).toHaveBeenCalledWith("session/prompt", { sessionId: "fresh", prompt: [{ type: "text", text: "hello" }] }, 0);
-      created.cancel();
-      expect(client.notify).toHaveBeenCalledWith("session/cancel", { sessionId: "fresh" });
-      await created.close();
-      expect(client.request).toHaveBeenCalledWith("session/close", { sessionId: "fresh" });
-
       const stdioMcp: AgyMcpServerSpec[] = [
-        { name: "orbis-cli", command: "node", args: ["mcp.mjs"], env: [{ name: "ORBIS_BOT_ID", value: "default" }] },
+        { name: "orbis-bot", command: "node", args: ["mcp.cjs"], env: [{ name: "ORBIS_BOT_ID", value: "alpha" }] },
       ];
-      const onUpdateLoaded = vi.fn();
-      const loaded = await runtime.openExternalSession({
+      const managedEvents: RuntimeEvent[] = [];
+      const managedMeta: RuntimeMetadata[] = [];
+      const created = await runtime.openManagedSession({
+        cwd: process.cwd(),
+        mcpServers: stdioMcp,
+        profile: botProfile(),
+        onEvent: (event) => { RuntimeEventSchema.parse(event); managedEvents.push(event); },
+        onMetadataChange: (meta) => { managedMeta.push(meta); },
+      });
+      expect(client.request).toHaveBeenCalledWith("session/new", { cwd: process.cwd(), mcpServers: stdioMcp });
+      expect(created.nativeSessionId).toBe("agy:fresh");
+      expect(created.publicRuntimeId).toBe("orbis-bot:alpha");
+      expect(created.metadata()).toMatchObject({
+        runtimeId: "orbis-bot:alpha",
+        sessionId: "orbis-bot:alpha",
+        name: "Alpha Bot",
+        botRole: "foreman",
+        modelSelection: { model: "mdl-a" },
+      });
+      expect(runtime.directoryEntries()).toEqual([]);
+      expect(onClassicMetadata).not.toHaveBeenCalled();
+      expect(classicEvents).toEqual([]);
+      // allowSessionClose: false hides runtime.close capability and rejects session.close commands.
+      const caps = managedEvents.find((e) => e.type === "runtime.capabilities");
+      expect(caps && caps.type === "runtime.capabilities" && caps.capabilities.commands.some((c) => c.name === "runtime.close")).toBe(false);
+      expect(created.dispatchCommand("c-close", { type: "session.close", sessionId: "orbis-bot:alpha", closeGeneration: "any" })).toBe("unsupported");
+
+      expect((await runtime.catalog()).map((item) => item.sessionId)).toEqual(["agy:existing", "agy:foreman-saved"]);
+      await created.close();
+      expect(client.request).toHaveBeenCalledWith("session/close", { sessionId: "fresh" }, 5_000);
+
+      // Reopen via session/load: replays normalized user message, assistant reply, and contextUsage.
+      const loadedEvents: RuntimeEvent[] = [];
+      const loaded = await runtime.openManagedSession({
         cwd: process.cwd(),
         sessionId: "agy:foreman-saved",
         mcpServers: stdioMcp,
-        callbacks: { onUpdate: onUpdateLoaded },
+        profile: botProfile(),
+        normalizeReplayedMessage: (msg) => {
+          if (msg.role !== "user") return msg;
+          return {
+            ...msg,
+            content: msg.content.map((b) =>
+              b.type === "text" ? { ...b, text: b.text.replace(/^\[Orbis Bot 系统背景\][\s\S]*?\[\/Orbis Bot 系统背景\]\n\n/, "") } : b,
+            ),
+          };
+        },
+        onEvent: (event) => { RuntimeEventSchema.parse(event); loadedEvents.push(event); },
+        onMetadataChange: () => {},
       });
       expect(client.request).toHaveBeenCalledWith("session/load", { sessionId: "foreman-saved", cwd: process.cwd(), mcpServers: stdioMcp }, 120_000);
-      expect(loaded.nativeId).toBe("foreman-saved");
-      expect(loaded.sessionId).toBe("agy:foreman-saved");
-      expect(loaded.configOptions.model?.current).toBe("mdl-b");
-      expect(onUpdateLoaded).not.toHaveBeenCalled();
-
-      update("foreman-saved", "agent_message_chunk", "live chunk");
-      expect(onUpdateLoaded).toHaveBeenCalledExactlyOnceWith({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "live chunk" } });
-      expect((await runtime.catalog()).map(item => item.sessionId)).toEqual(["agy:existing"]);
-      expect(runtime.directoryEntries()).toEqual([]);
-      expect(events).toEqual([]);
+      expect(loaded.nativeSessionId).toBe("agy:foreman-saved");
+      expect(loaded.entries()).toHaveLength(2);
+      const firstMsg = loaded.entries()[0]?.data.message as ChatMessage;
+      expect(firstMsg.content).toEqual([{ type: "text", text: "hello bot" }]);
+      expect(loaded.metadata().contextUsage).toEqual({
+        tokens: 4200,
+        contextWindow: 128_000,
+        percent: (4200 / 128_000) * 100,
+      });
+      expect((await runtime.catalog()).map((item) => item.sessionId)).toEqual(["agy:existing"]);
+      expect(classicEvents).toEqual([]);
     } finally { await runtime.stop(); }
   });
 
-  // External updates and permission RPCs stay isolated from the classic event sink.
-  it("routes session/update and session/request_permission to external callbacks without leaking to classic sink", async () => {
-    const { client, runtime, events, update } = setup();
+  // Managed sessions inherit wire segmentation, contextUsage updates, and feature flag filtering natively.
+  it("segments long assistant output, forwards usage_update as contextUsage, and honors feature flags", async () => {
+    const { client, runtime, update } = setup();
+    let finishPrompt!: (value: unknown) => void;
+    vi.mocked(client.request).mockImplementation(async (method) => {
+      if (method === "session/list") return { sessions: [] };
+      if (method === "session/new") return { sessionId: "fresh", configOptions: configuration("mdl-a") };
+      if (method === "session/close") return {};
+      if (method === "session/prompt") return new Promise((resolve) => { finishPrompt = resolve; });
+      return {};
+    });
     await runtime.start();
     try {
-      const onUpdate = vi.fn();
-      const onRequest = vi.fn(async () => ({ outcome: { outcome: "selected", optionId: "native-once" } }));
-      const handle = await runtime.openExternalSession({
+      const managedEvents: RuntimeEvent[] = [];
+      const managedMeta: RuntimeMetadata[] = [];
+      const handle = await runtime.openManagedSession({
         cwd: process.cwd(),
-        callbacks: { onUpdate, onRequest },
+        profile: botProfile(),
+        onEvent: (event) => { RuntimeEventSchema.parse(event); managedEvents.push(event); },
+        onMetadataChange: (meta) => { managedMeta.push(meta); },
       });
 
-      update("fresh", "agent_message_chunk", "bot reply");
+      const promptPromise = handle.submitPrompt({
+        commandId: "cmd-1",
+        displayText: "write long report",
+        promptText: "[preamble]\nwrite long report",
+      });
+      await vi.waitFor(() => expect(finishPrompt).toBeTypeOf("function"));
+
+      const hugeChunk = "A".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.8));
+      update("fresh", "agent_message_chunk", hugeChunk);
       client.onNotification?.("session/update", {
         sessionId: "fresh",
-        update: { sessionUpdate: "config_option_update", configOptions: configuration("mdl-b") },
+        update: { sessionUpdate: "usage_update", used: 9100, size: 200_000 },
       });
-      expect(onUpdate).toHaveBeenNthCalledWith(1, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "bot reply" } });
-      expect(onUpdate).toHaveBeenNthCalledWith(2, { sessionUpdate: "config_option_update", configOptions: configuration("mdl-b") });
-      expect(handle.configOptions.model?.current).toBe("mdl-b");
-      expect(events).toEqual([]);
+      finishPrompt({ stopReason: "end_turn" });
 
-      const respond = vi.fn();
-      const reject = vi.fn();
-      const permissionParams = {
-        sessionId: "fresh",
-        toolCall: { toolCallId: "tc-1", title: "Run tool" },
-        options: [oneTimeApproval],
-      };
-      client.onRequest?.({ method: "session/request_permission", params: permissionParams, respond, reject });
-      expect(onRequest).toHaveBeenCalledExactlyOnceWith("session/request_permission", permissionParams);
-      await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "selected", optionId: "native-once" } }));
-      expect(reject).not.toHaveBeenCalled();
-      expect(events).toEqual([]);
-
+      const outcome = await promptPromise;
+      expect(outcome).toEqual({ ok: true, outcome: "completed", text: hugeChunk });
+      // Wire segmentation splits the huge assistant output into >= 2 assistant entries + 1 clean user entry.
+      const assistantEntries = handle.entries().filter((e) => (e.data.message as ChatMessage | undefined)?.role === "assistant");
+      expect(assistantEntries.length).toBeGreaterThanOrEqual(2);
+      const userEntry = handle.entries()[0]?.data.message as ChatMessage;
+      expect(userEntry.content).toEqual([{ type: "text", text: "write long report" }]);
+      // contextUsage is published on metadata.
+      expect(handle.metadata().contextUsage).toEqual({
+        tokens: 9100,
+        contextWindow: 200_000,
+        percent: (9100 / 200_000) * 100,
+      });
+      // readSessionEntry retrieves any persisted segment entry by ID.
+      const firstSeg = await handle.readSessionEntry(assistantEntries[0]!.entryId);
+      expect(firstSeg?.entryId).toBe(assistantEntries[0]!.entryId);
       await handle.close();
 
-      // Without an onRequest callback, permission requests cancel safely without leaking to classic sink.
-      await runtime.openExternalSession({
+      // When contextUsage feature flag is disabled, metadata strips contextUsage.
+      const stripped = await runtime.openManagedSession({
         cwd: process.cwd(),
-        callbacks: { onUpdate: vi.fn() },
+        profile: botProfile({
+          publicRuntimeId: "orbis-bot:beta",
+          features: resolveSessionFeatures(BOT_FOREMAN_SESSION_FEATURES, { contextUsage: false }),
+        }),
+        onEvent: () => {},
+        onMetadataChange: () => {},
       });
-      const fallbackRespond = vi.fn();
-      client.onRequest?.({ method: "session/request_permission", params: permissionParams, respond: fallbackRespond, reject: vi.fn() });
-      expect(fallbackRespond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "cancelled" } });
-      expect(events).toEqual([]);
+      client.onNotification?.("session/update", {
+        sessionId: "fresh",
+        update: { sessionUpdate: "usage_update", used: 5000, size: 100_000 },
+      });
+      expect(stripped.metadata().contextUsage).toBeUndefined();
+    } finally { await runtime.stop(); }
+  });
+
+  // Auto-approves Orbis Bot MCP tools via profile.autoApproveTool while routing non-MCP tools to interactive approvals.
+  it("auto-approves Orbis MCP tools and surfaces non-MCP permissions without leaking to classic sink", async () => {
+    const { client, runtime, events: classicEvents } = setup();
+    let finishPrompt!: (value: unknown) => void;
+    vi.mocked(client.request).mockImplementation(async (method) => {
+      if (method === "session/list") return { sessions: [] };
+      if (method === "session/new") return { sessionId: "fresh", configOptions: configuration("mdl-a") };
+      if (method === "session/close") return {};
+      if (method === "session/prompt") return new Promise((resolve) => { finishPrompt = resolve; });
+      return {};
+    });
+    await runtime.start();
+    try {
+      const managedEvents: RuntimeEvent[] = [];
+      const handle = await runtime.openManagedSession({
+        cwd: process.cwd(),
+        profile: botProfile(),
+        onEvent: (event) => { RuntimeEventSchema.parse(event); managedEvents.push(event); },
+        onMetadataChange: () => {},
+      });
+
+      const turnPromise = handle.submitPrompt({ displayText: "run", promptText: "run" });
+      await vi.waitFor(() => expect(finishPrompt).toBeTypeOf("function"));
+
+      // 1. Orbis MCP tool is auto-approved immediately without emitting interaction.requested.
+      const mcpRespond = vi.fn();
+      client.onRequest?.({
+        method: "session/request_permission",
+        params: {
+          sessionId: "fresh",
+          toolCall: { toolCallId: "tc-mcp", title: "mcp__orbis_bot__dispatch_worker", kind: "execute" },
+          options: [oneTimeApproval],
+        },
+        respond: mcpRespond,
+        reject: vi.fn(),
+      });
+      expect(mcpRespond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "selected", optionId: "native-once" } });
+      expect(handle.hasPendingInteractions()).toBe(false);
+
+      // 2. Non-MCP shell command emits interaction.requested and updates status to waiting_local_interaction.
+      const shellRespond = vi.fn();
+      client.onRequest?.({
+        method: "session/request_permission",
+        params: {
+          sessionId: "fresh",
+          toolCall: { toolCallId: "tc-sh", title: "Run shell command", kind: "execute" },
+          options: [oneTimeApproval],
+        },
+        respond: shellRespond,
+        reject: vi.fn(),
+      });
+      expect(handle.hasPendingInteractions()).toBe(true);
+      expect(handle.metadata().status).toBe("waiting_local_interaction");
+      const reqEv = managedEvents.find((e) => e.type === "interaction.requested");
+      expect(reqEv?.type).toBe("interaction.requested");
+      if (reqEv?.type === "interaction.requested" && reqEv.request.kind === "select") {
+        expect(reqEv.request.runtimeId).toBe("orbis-bot:alpha");
+        handle.dispatchCommand("resp-1", {
+          type: "interaction.respond",
+          requestId: reqEv.request.requestId,
+          extensionId: reqEv.request.extensionId,
+          response: { kind: "select", value: reqEv.request.options[0]!.value },
+        });
+      }
+      expect(shellRespond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "selected", optionId: "native-once" } });
+      expect(handle.hasPendingInteractions()).toBe(false);
+      expect(classicEvents).toEqual([]);
+
+      finishPrompt({ stopReason: "end_turn" });
+      await turnPromise;
     } finally { await runtime.stop(); }
   });
 
@@ -761,29 +894,37 @@ describe("AGY external headless session channel", () => {
     runtime.registerHiddenSessionId("persisted-b");
     await runtime.start();
     try {
-      expect((await runtime.catalog()).map(item => item.sessionId)).toEqual(["agy:existing"]);
+      expect((await runtime.catalog()).map((item) => item.sessionId)).toEqual(["agy:existing"]);
       runtime.registerHiddenSessionId("agy:existing");
       failList = true;
       expect(await runtime.catalog()).toEqual([]);
     } finally { await runtime.stop(); }
   });
 
-  // Shared ACP disconnect must notify external sessions once and clear active external handles.
-  it("notifies external callbacks on disconnect and clears active external sessions", async () => {
+  // Shared ACP disconnect must notify managed sessions once without triggering classic onOffline.
+  it("notifies managed callbacks on disconnect and settles cleanly without emitting classic onOffline", async () => {
     const { client, runtime, update } = setup();
+    const onClassicOffline = vi.fn();
+    runtime.onOffline = onClassicOffline;
     await runtime.start();
     try {
-      const onUpdate = vi.fn();
+      const onEvent = vi.fn();
       const onDisconnect = vi.fn();
-      const handle = await runtime.openExternalSession({
+      const handle = await runtime.openManagedSession({
         cwd: process.cwd(),
-        callbacks: { onUpdate, onDisconnect },
+        profile: botProfile(),
+        onEvent,
+        onMetadataChange: () => {},
+        onDisconnect,
       });
       client.onExit?.("fixture disconnected");
       expect(onDisconnect).toHaveBeenCalledExactlyOnceWith("fixture disconnected");
+      expect(onClassicOffline).not.toHaveBeenCalled();
+      onEvent.mockClear();
       update("fresh", "agent_message_chunk", "stale");
-      expect(onUpdate).not.toHaveBeenCalled();
-      await expect(handle.prompt([{ type: "text", text: "after disconnect" }])).rejects.toThrow();
+      expect(onEvent).not.toHaveBeenCalled();
+      const after = await handle.submitPrompt({ displayText: "after", promptText: "after" });
+      expect(after.ok).toBe(false);
       await runtime.stop();
       expect(onDisconnect).toHaveBeenCalledTimes(1);
     } finally { await runtime.stop(); }

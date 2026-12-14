@@ -44,10 +44,11 @@ import {
 import { isAgyApprovalMode } from "./agy-permissions.js";
 import type { AgyRuntime } from "./agy-runtime.js";
 import { BOT_ENGINE_LABELS, OrbisCoreEngineAdapter, type BotEngineAdapter } from "./bot-engine.js";
-import { AgyBotEngineAdapter } from "./bot-engine-agy.js";
+import { BotManagedAgySession } from "./bot-managed-agy.js";
 import { ClaudeBotEngineAdapter } from "./bot-engine-claude.js";
 import { CodexBotEngineAdapter } from "./bot-engine-codex.js";
 import { PiBotEngineAdapter } from "./bot-engine-pi.js";
+import type { ManagedSessionTurnOutcome } from "./session-profile.js";
 import { handleBotMcpJsonRpc } from "./bot-mcp-server.js";
 import { sharedViewBackend } from "./shared-session-view.js";
 import { isCodexKind } from "./codex-history-catalog.js";
@@ -740,7 +741,7 @@ export class BotManager {
           initialPermissionMode && isAgyApprovalMode(initialPermissionMode)
             ? initialPermissionMode
             : undefined;
-        return new AgyBotEngineAdapter({
+        return new BotManagedAgySession({
           botId: this.#botId,
           botHome: this.#homeDir,
           stateDir: this.#stateDir,
@@ -758,6 +759,16 @@ export class BotManager {
           initialModel,
           initialThinking,
           ...(initialApprovalMode !== undefined ? { initialApprovalMode } : {}),
+          onSessionBound: (nativeSessionId) => {
+            void this.recordExternalEngineSession(nativeSessionId).catch(() => undefined);
+          },
+          onPreferencesChanged: (prefs) => {
+            void this.updateEnginePreferences({
+              ...(prefs.model !== undefined ? { model: prefs.model } : {}),
+              ...(prefs.thinking !== undefined ? { thinking: prefs.thinking } : {}),
+              ...(prefs.approvalMode !== undefined ? { permissionMode: prefs.approvalMode } : {}),
+            }).catch(() => undefined);
+          },
         });
       }
       case "codex":
@@ -1466,6 +1477,69 @@ export class BotManager {
         await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
       }
     });
+  }
+
+  /**
+   * ADR-0115: Executes a prompt on a `BotManagedSessionHost` while preserving BotManager's
+   * owner/background provenance (`#ownerTurn`, `#activeTurnKind`), suggestion consumption,
+   * memory delta injection, and post-turn disk reconciliation without blocking native
+   * `followUp`/`steer` queuing inside the underlying standard runtime.
+   */
+  async executeManagedPrompt(input: {
+    readonly isBackground: boolean;
+    readonly displayText: string;
+    readonly rawPrompt: string;
+    readonly submit: (effectivePrompt: string, onTurnStart: () => void) => Promise<ManagedSessionTurnOutcome>;
+  }): Promise<ManagedSessionTurnOutcome> {
+    if (this.#disposed) {
+      return { ok: false, outcome: "aborted", text: "" };
+    }
+    const at = Date.now();
+    const conversation = input.isBackground ? this.#conversation : ++this.#conversation;
+    const ledger = await this.#loadLedger();
+    const proposal = input.isBackground
+      ? await this.#takeSuggestion(ledger)
+      : await this.#takeSuggestion(ledger, at);
+    if (this.#disposed) {
+      return { ok: false, outcome: "aborted", text: "" };
+    }
+    const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
+    const effectivePrompt = delta ? `${delta}\n\n${input.rawPrompt}` : input.rawPrompt;
+    const ownerTurn: OwnerTurnContext | undefined = input.isBackground
+      ? undefined
+      : {
+          text: input.displayText,
+          conversation,
+          at,
+          turn: randomUUID(),
+          ...(proposal ? { proposal } : {}),
+        };
+    let activated = false;
+    const onTurnStart = () => {
+      activated = true;
+      if (ownerTurn) {
+        this.#activeTurnKind = "owner";
+        this.#activeOwnerTurn = ownerTurn;
+      } else {
+        this.#activeTurnKind = "background";
+        this.#activeOwnerTurn = undefined;
+      }
+    };
+    try {
+      return ownerTurn
+        ? await this.#ownerTurn.run(ownerTurn, () => input.submit(effectivePrompt, onTurnStart))
+        : await this.#ownerTurn.exit(() => input.submit(effectivePrompt, onTurnStart));
+    } finally {
+      if (activated) {
+        if (ownerTurn) {
+          if (this.#activeOwnerTurn === ownerTurn) this.#activeOwnerTurn = undefined;
+          if (this.#activeTurnKind === "owner" && !this.#activeOwnerTurn) this.#activeTurnKind = null;
+        } else if (this.#activeTurnKind === "background") {
+          this.#activeTurnKind = null;
+        }
+      }
+      await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
+    }
   }
 
   async drainPendingNotices(): Promise<void> {

@@ -1,0 +1,452 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  RuntimeEventSchema,
+  WIRE_LIVE_LIMIT_BYTES,
+  type ChatMessage,
+  type RuntimeEvent,
+  type RuntimeMetadata,
+} from "@orbis/protocol";
+import type { AcpConnection } from "./acp-client.js";
+import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
+import { AgyRuntime } from "./agy-runtime.js";
+import { BotEngineTranscriptStore } from "./bot-engine.js";
+import { BotForemanBackend } from "./bot-foreman-backend.js";
+import { BotManagedAgySession, normalizeReplayedBotAgyMessage } from "./bot-managed-agy.js";
+import { BotManager } from "./bot-manager.js";
+
+const configOptions = (model = "mdl-a", thinking = "medium") => [
+  {
+    type: "select",
+    id: "nativeModel",
+    category: "model",
+    currentValue: model,
+    options: [
+      {
+        group: "Gemini",
+        name: "Gemini",
+        options: [
+          { value: "mdl-a", name: "Gemini A" },
+          { value: "mdl-b", name: "Gemini B" },
+        ],
+      },
+    ],
+  },
+  {
+    type: "select",
+    id: "nativeThinking",
+    category: "thought_level",
+    currentValue: thinking,
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ],
+  },
+];
+
+const oneTimeOption = { optionId: "once", name: "Allow once", kind: "allow_once" };
+
+function createAgyFixture() {
+  let promptHandler: ((params: Record<string, unknown>) => Promise<unknown>) | undefined;
+  let nextNewId = 1;
+  const loadedPayloads = new Map<string, () => void>();
+  const client: AcpConnection = {
+    supportsClose: true,
+    onNotification: undefined,
+    onExit: undefined,
+    onRequest: undefined,
+    stop: vi.fn(async () => {}),
+    notify: vi.fn(),
+    request: vi.fn(async (method, params) => {
+      if (method === "session/list") return { sessions: [] };
+      if (method === "session/new") return { sessionId: `bot-agy-${nextNewId++}`, configOptions: configOptions() };
+      if (method === "session/load") {
+        loadedPayloads.get(String(params.sessionId))?.();
+        return { configOptions: configOptions("mdl-b", "high") };
+      }
+      if (method === "session/set_config_option") {
+        const currentModel = params.configId === "nativeModel" ? String(params.value) : "mdl-a";
+        const currentThinking = params.configId === "nativeThinking" ? String(params.value) : "medium";
+        return { configOptions: configOptions(currentModel, currentThinking) };
+      }
+      if (method === "session/prompt") {
+        if (promptHandler) return promptHandler(params as Record<string, unknown>);
+        return { stopReason: "end_turn" };
+      }
+      if (method === "session/close") return {};
+      throw new Error(`unexpected method: ${method}`);
+    }),
+  };
+  const runtime = new AgyRuntime(async () => client, "local");
+  const emitUpdate = (sessionId: string, update: Record<string, unknown>) => {
+    client.onNotification?.("session/update", { sessionId, update });
+  };
+  return {
+    client,
+    runtime,
+    emitUpdate,
+    setPromptHandler: (fn: (params: Record<string, unknown>) => Promise<unknown>) => {
+      promptHandler = fn;
+    },
+    onLoad: (sessionId: string, fn: () => void) => {
+      loadedPayloads.set(sessionId, fn);
+    },
+  };
+}
+
+describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
+  const dirs: string[] = [];
+
+  afterEach(async () => {
+    await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  async function makeDirs() {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-managed-agy-"));
+    dirs.push(root);
+    return {
+      botHome: join(root, "bot-home"),
+      stateDir: join(root, "state"),
+      cwd: root,
+    };
+  }
+
+  // Replayed AGY user messages strip Bot system preamble, attachment suffix, and silent background triggers.
+  it("normalizes replayed Bot AGY user messages cleanly", () => {
+    const withPreamble: ChatMessage = {
+      messageId: "m1",
+      role: "user",
+      timestamp: 1,
+      content: [
+        {
+          type: "text",
+          text: "[Orbis Bot 系统背景]\n你是工头\n[/Orbis Bot 系统背景]\n\n帮我看下代码\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：[\"/tmp/a.png\"]]",
+        },
+      ],
+    };
+    expect(normalizeReplayedBotAgyMessage(withPreamble)?.content).toEqual([
+      { type: "text", text: "帮我看下代码" },
+    ]);
+
+    const background: ChatMessage = {
+      messageId: "m2",
+      role: "user",
+      timestamp: 2,
+      content: [{ type: "text", text: "[Orbis Bot 背景已更新]\n新背景\n[/Orbis Bot 背景已更新]\n\n[后台事件：worker finished]" }],
+    };
+    expect(normalizeReplayedBotAgyMessage(background)).toBeNull();
+  });
+
+  // 0-Token standby serves persisted transcript & handles permission updates without opening an AGY ACP session.
+  it("operates in 0-Token standby mode before first prompt and hydrates persisted transcript", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const transcript = new BotEngineTranscriptStore(botHome, "agy");
+    await transcript.appendMany([
+      { role: "user", text: "hi earlier", timestamp: 1000 },
+      { role: "assistant", text: "hello back", timestamp: 1001 },
+    ]);
+
+    const ensureAgyRuntime = vi.fn();
+    const onPrefs = vi.fn();
+    const managed = new BotManagedAgySession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      mcpToken: "tok-1",
+      resolveCwd: () => cwd,
+      buildSystemPrompt: async () => "Foreman system instructions",
+      ensureAgyRuntime,
+      onPreferencesChanged: onPrefs,
+    });
+
+    const events: RuntimeEvent[] = [];
+    const metas: RuntimeMetadata[] = [];
+    managed.attachHost({
+      onEvent: (ev) => { RuntimeEventSchema.parse(ev); events.push(ev); },
+      onMetadataChange: (meta) => { metas.push(meta); },
+      getBotIdentity: () => ({ botName: "Alpha Bot", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [{ name: "skill:triage", description: "Triage issues", source: "skill" }],
+    });
+
+    const dispatch = managed.dispatchCommand("sync-1", {
+      type: "session.sync",
+      sessionId: "orbis-bot:alpha",
+      syncId: "s1",
+      range: "preview",
+    });
+    expect(dispatch).toBe("handled");
+
+    await vi.waitFor(() => expect(events.some((e) => e.type === "session.snapshot")).toBe(true));
+    const snap = events.find((e) => e.type === "session.snapshot");
+    expect(snap?.type === "session.snapshot" && snap.entries.length).toBe(2);
+    expect(ensureAgyRuntime).not.toHaveBeenCalled();
+
+    // Legacy "mode" permission update works in standby and persists preference.
+    managed.dispatchCommand("perm-1", { type: "permissions.update", settingId: "mode", value: "auto-edit" });
+    expect(onPrefs).toHaveBeenCalledWith({ approvalMode: "auto-edit" });
+    expect(managed.metadata().permissions?.approvalPolicy).toBe("auto-edit");
+    await managed.close();
+  });
+
+  // First prompt writes MCP bridge, opens real AgyRuntime managed session, segments long replies, reports contextUsage, and auto-approves MCP tools.
+  it("runs end-to-end on AgyRuntime with MCP bridge, segmentation, contextUsage, approvals, and reset", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const fixture = createAgyFixture();
+    await fixture.runtime.start();
+
+    const onBound = vi.fn();
+    const onPrefs = vi.fn();
+    const managed = new BotManagedAgySession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      mcpToken: "secret-mcp-token",
+      resolveCwd: () => cwd,
+      buildSystemPrompt: async () => "Foreman system instructions",
+      ensureAgyRuntime: async () => fixture.runtime,
+      peekAgyRuntime: () => fixture.runtime,
+      onSessionBound: onBound,
+      onPreferencesChanged: onPrefs,
+    });
+
+    const events: RuntimeEvent[] = [];
+    const metas: RuntimeMetadata[] = [];
+    managed.attachHost({
+      onEvent: (ev) => { RuntimeEventSchema.parse(ev); events.push(ev); },
+      onMetadataChange: (meta) => { metas.push(meta); },
+      getBotIdentity: () => ({ botName: "Alpha Bot", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [{ name: "skill:daily", description: "Daily check", source: "skill" }],
+    });
+
+    try {
+      const longOutput = "长报告".repeat(Math.ceil((WIRE_LIVE_LIMIT_BYTES * 0.7) / 9));
+      const mcpRespond = vi.fn();
+      const shellRespond = vi.fn();
+
+      fixture.setPromptHandler(async (params) => {
+        const sid = String(params.sessionId);
+        // Verify MCP tool auto-approved and non-MCP shell tool surfaces interaction.requested.
+        fixture.client.onRequest?.({
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc-mcp", title: "mcp__orbis_bot__get_bot_status", kind: "execute" },
+            options: [oneTimeOption],
+          },
+          respond: mcpRespond,
+          reject: vi.fn(),
+        });
+        fixture.client.onRequest?.({
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc-shell", title: "Run npm test", kind: "execute" },
+            options: [oneTimeOption],
+          },
+          respond: shellRespond,
+          reject: vi.fn(),
+        });
+        const pendingReq = events.find((e) => e.type === "interaction.requested");
+        if (pendingReq?.type === "interaction.requested" && pendingReq.request.kind === "select") {
+          managed.dispatchCommand("approve-1", {
+            type: "interaction.respond",
+            requestId: pendingReq.request.requestId,
+            extensionId: pendingReq.request.extensionId,
+            response: { kind: "select", value: pendingReq.request.options[0]!.value },
+          });
+        }
+        fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: longOutput } });
+        fixture.emitUpdate(sid, { sessionUpdate: "usage_update", used: 12_345, size: 200_000 });
+        return { stopReason: "end_turn" };
+      });
+
+      const outcome = await managed.submitPrompt({
+        commandId: "cmd-1",
+        displayText: "生成报告",
+        promptText: "生成报告",
+      });
+      expect(outcome).toEqual({ ok: true, outcome: "completed", text: longOutput });
+      expect(onBound).toHaveBeenCalledWith("agy:bot-agy-1");
+      expect(managed.getEngineSessionId()).toBe("agy:bot-agy-1");
+
+      // Verify MCP bridge script was written with token and passed via session/new mcpServers.
+      const bridgePath = join(botHome, "bin", "orbis-bot-mcp.cjs");
+      const bridgeScript = await readFile(bridgePath, "utf8");
+      expect(bridgeScript).toContain("secret-mcp-token");
+      expect(fixture.client.request).toHaveBeenCalledWith(
+        "session/new",
+        expect.objectContaining({
+          cwd,
+          mcpServers: [
+            expect.objectContaining({ name: "orbis-bot", args: [bridgePath] }),
+          ],
+        }),
+      );
+
+      // Verify preamble was injected into prompt sent to ACP, while user bubble kept clean displayText.
+      const promptCall = vi.mocked(fixture.client.request).mock.calls.find(([m]) => m === "session/prompt");
+      expect(JSON.stringify(promptCall?.[1])).toContain("[Orbis Bot 系统背景]");
+      expect(mcpRespond).toHaveBeenCalledWith({ outcome: { outcome: "selected", optionId: "once" } });
+      expect(shellRespond).toHaveBeenCalledWith({ outcome: { outcome: "selected", optionId: "once" } });
+
+      // Verify contextUsage, capabilities (including skill command), and segmentation on metadata/sync.
+      expect(managed.metadata().contextUsage).toEqual({
+        tokens: 12_345,
+        contextWindow: 200_000,
+        percent: (12_345 / 200_000) * 100,
+      });
+      const capsEvent = [...events].reverse().find((e) => e.type === "runtime.capabilities");
+      expect(
+        capsEvent?.type === "runtime.capabilities" &&
+          capsEvent.capabilities.commands.map((c) => c.name),
+      ).toEqual(expect.arrayContaining(["model", "thinking", "skill:daily"]));
+
+      // Verify legacy /permission command normalizes to AGY_APPROVAL_SETTING on live handle.
+      managed.dispatchCommand("cmd-perm", { type: "slash.execute", name: "permission", args: "auto-tools" });
+      expect(managed.metadata().permissions?.approvalPolicy).toBe("auto-tools");
+      expect(onPrefs).toHaveBeenCalledWith({ approvalMode: "auto-tools" });
+      managed.dispatchCommand("cmd-perm-2", {
+        type: "permissions.update",
+        settingId: AGY_APPROVAL_SETTING,
+        value: "ask",
+      });
+      expect(managed.metadata().permissions?.approvalPolicy).toBe("ask");
+
+      // Verify disconnect preserves entries in standby and resetSession clears everything cleanly.
+      fixture.client.onExit?.("acp_dropped");
+      expect(managed.isRunning()).toBe(false);
+      await managed.resetSession();
+      expect(managed.getEngineSessionId()).toBeNull();
+      expect(await managed.readPersistedTranscript()).toEqual([]);
+    } finally {
+      await managed.close();
+      await fixture.runtime.stop();
+    }
+  });
+
+  // Full BotForemanBackend + BotManager + BotManagedAgySession + AgyRuntime end-to-end integration.
+  it("integrates BotForemanBackend and BotManager directly with AgyRuntime managed sessions", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const fixture = createAgyFixture();
+    await fixture.runtime.start();
+
+    const manager = new BotManager(stateDir, {
+      botId: "alpha",
+      homeDir: botHome,
+    });
+    manager.attachHost({
+      availableAgents: () => ["agy"],
+      availableEngines: () => [
+        { kind: "orbis", label: "Orbis", ready: true },
+        { kind: "agy", label: "Antigravity CLI", ready: true },
+      ],
+      listSessions: async () => [],
+      activateSession: async () => {
+        throw new Error("not used");
+      },
+      sendPrompt: async () => false,
+      runtimeStatus: () => "offline",
+      pendingInteractions: () => [],
+      respondInteraction: async () => false,
+      ensureAgyRuntime: async () => fixture.runtime,
+      peekAgyRuntime: () => fixture.runtime,
+    });
+    await manager.configure({ enabled: true, name: "Alpha Foreman", engineKind: "agy", projectDirs: [cwd] });
+
+    const backend = new BotForemanBackend({
+      hostId: "host-local",
+      resolveBotManager: async (botId) => (botId === "alpha" ? manager : null),
+      listBotManagers: async () => [manager],
+    });
+    const events: RuntimeEvent[] = [];
+    const metas: RuntimeMetadata[] = [];
+    backend.setEventSink((ev) => {
+      RuntimeEventSchema.parse(ev);
+      events.push(ev);
+    });
+    backend.onMetadataChange = (meta) => {
+      metas.push(meta);
+    };
+
+    try {
+      const online = await backend.ensureBotOnline("alpha");
+      expect(online).toEqual({ runtimeId: "orbis-bot:alpha", sessionId: "orbis-bot:alpha" });
+      expect(backend.runtimeStatus("orbis-bot:alpha")).toBe("idle");
+
+      fixture.setPromptHandler(async (params) => {
+        const sid = String(params.sessionId);
+        fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "工头已收到指令" } });
+        fixture.emitUpdate(sid, { sessionUpdate: "usage_update", used: 3200, size: 100_000 });
+        return { stopReason: "end_turn" };
+      });
+
+      const dispatch = backend.dispatchCommand("orbis-bot:alpha", "cmd-user-1", {
+        type: "user_message",
+        text: "汇报进度",
+        messageId: "msg-user-1",
+      });
+      expect(dispatch).toBe("handled");
+
+      await vi.waitFor(() =>
+        expect(
+          events.some(
+            (e) => e.type === "command.result" && e.commandId === "cmd-user-1" && e.status === "success",
+          ),
+        ).toBe(true),
+      );
+
+      // Metadata reflects Bot identity + live AGY contextUsage.
+      const latestMeta = metas.at(-1);
+      expect(latestMeta).toMatchObject({
+        runtimeId: "orbis-bot:alpha",
+        name: "Alpha Foreman",
+        botRole: "foreman",
+        contextUsage: { tokens: 3200, contextWindow: 100_000, percent: 3.2 },
+      });
+
+      // session.sync and readSessionEntry serve the native AgyRuntime entries cleanly.
+      events.length = 0;
+      backend.dispatchCommand("orbis-bot:alpha", "cmd-sync-1", {
+        type: "session.sync",
+        sessionId: "orbis-bot:alpha",
+        syncId: "sync-live",
+        range: "preview",
+      });
+      const snapshot = events.find((e) => e.type === "session.snapshot");
+      expect(snapshot?.type).toBe("session.snapshot");
+      if (snapshot?.type === "session.snapshot") {
+        expect(snapshot.entries.length).toBeGreaterThanOrEqual(2);
+        const firstEntryId = snapshot.entries[0]!.entryId;
+        const readBack = await backend.readSessionEntry("orbis-bot:alpha", "orbis-bot:alpha", firstEntryId);
+        expect(readBack?.entryId).toBe(firstEntryId);
+      }
+
+      // publishNotice appends cleanly to the live managed session.
+      backend.publishNotice("alpha", { id: "n-1", timestamp: Date.now(), text: "后台通知：任务完成" });
+      events.length = 0;
+      backend.dispatchCommand("orbis-bot:alpha", "cmd-sync-2", {
+        type: "session.sync",
+        sessionId: "orbis-bot:alpha",
+        syncId: "sync-notice",
+        range: "preview",
+      });
+      const afterNotice = events.find((e) => e.type === "session.snapshot");
+      expect(
+        afterNotice?.type === "session.snapshot" &&
+          afterNotice.entries.some((e) => JSON.stringify(e.data).includes("后台通知：任务完成")),
+      ).toBe(true);
+
+      // resetBotSession closes the AGY session and leaves clean standby state.
+      await backend.resetBotSession("alpha");
+      expect(backend.runtimeStatus("orbis-bot:alpha")).toBe("idle");
+      expect((await manager.readIdentityConfig()).engineKind).toBe("agy");
+    } finally {
+      await backend.stop();
+      await manager.dispose();
+      await fixture.runtime.stop();
+    }
+  });
+});

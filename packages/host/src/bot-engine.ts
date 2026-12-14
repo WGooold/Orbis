@@ -1,9 +1,23 @@
 import { appendFile, mkdir, open, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import { BotThinkingLevelSchema, type BotEngineKind } from "@orbis/protocol";
+import {
+  BotThinkingLevelSchema,
+  type BotEngineKind,
+  type ChatMessage,
+  type RemoteSessionEntry,
+  type RuntimeCommand,
+  type RuntimeEvent,
+  type RuntimeMetadata,
+  type RuntimeSlashCommand,
+} from "@orbis/protocol";
+import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreEngine, BotCoreStreamEvent, BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import type { BotModelResolver } from "./bot-model-resolver.js";
+import type {
+  ManagedSessionPromptRequest,
+  ManagedSessionTurnOutcome,
+} from "./session-profile.js";
 
 export const BOT_ENGINE_LABELS: Readonly<Record<BotEngineKind, string>> = {
   orbis: "Orbis Bot",
@@ -67,8 +81,45 @@ export interface BotEnginePromptOptions {
   isBackground?: boolean;
 }
 
+export interface BotManagedSessionCallbacks {
+  readonly onEvent: (event: RuntimeEvent) => void;
+  readonly onMetadataChange: (metadata: RuntimeMetadata) => void;
+  readonly onStateChanged?: (() => void) | undefined;
+  readonly getBotIdentity: () => {
+    readonly botName: string;
+    readonly homeDir: string;
+    readonly hostname: string;
+    readonly notices: readonly ChatMessage[];
+  };
+  readonly getSkillCommands: () => readonly RuntimeSlashCommand[];
+}
+
+/**
+ * ADR-0115: Direct native-session bridge implemented by unified Bot engines (AGY in Phase 1,
+ * Codex/Claude/Pi/OrbisCore in Phases 2–4). Lets `BotForemanBackend` route commands, events,
+ * metadata, and entry reads straight through the standard AgentBackend state machine.
+ */
+export interface BotManagedSessionHost {
+  attachHost(callbacks: BotManagedSessionCallbacks): void;
+  detachHost(): void;
+  isRunning(): boolean;
+  hasPendingInteractions(): boolean;
+  metadata(): RuntimeMetadata;
+  readSessionEntry(entryId: string): Promise<RemoteSessionEntry | undefined>;
+  dispatchCommand(commandId: string, command: RuntimeCommand): CommandDispatch;
+  submitPrompt(request: ManagedSessionPromptRequest): Promise<ManagedSessionTurnOutcome>;
+  appendNotice(message: ChatMessage): void;
+  announce(): void;
+  syncNotifications(): void;
+  refreshIdentity(): void;
+  stop(): Promise<void>;
+  resetSession(): Promise<void>;
+}
+
 export interface BotEngineAdapter {
   readonly kind: BotEngineKind;
+  /** Present when this engine runs directly on a standard AgentBackend via ADR-0115. */
+  readonly managedSession?: BotManagedSessionHost | undefined;
   subscribe(listener: (event: BotEngineEvent) => void): () => void;
   isRunning(): boolean;
   getEngineSessionId(): string | null;

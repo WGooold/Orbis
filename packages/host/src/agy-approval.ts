@@ -9,10 +9,21 @@ const extensionId = "orbis.agy.acp";
 export const cancelAgyPermission = (rpc: AcpRequest): void => rpc.respond({ outcome: { outcome: "cancelled" } });
 const selectPermission = (optionId: string) => ({ outcome: { outcome: "selected", optionId } });
 
+export interface AgyApprovalsOptions {
+  readonly autoApproveTool?: ((toolName: string, kind?: string) => boolean) | undefined;
+  readonly richInteractions?: boolean | undefined;
+}
+
 /** The native callback and options stay in the owned connection. App IDs cannot select an unoffered option. */
 export class AgyApprovals {
   readonly #pending = new Map<string, { rpc: AcpRequest; request: InteractionRequest; decode: (response: InteractionResponse) => JsonObject | undefined; timer: NodeJS.Timeout; childId?: string }>();
-  constructor(private readonly runtimeId: string, private readonly emit: (event: RuntimeEvent) => void, private readonly onChange?: () => void) {}
+  constructor(
+    private readonly runtimeId: string,
+    private readonly emit: (event: RuntimeEvent) => void,
+    private readonly onChange?: () => void,
+    private readonly options?: AgyApprovalsOptions,
+  ) {}
+  get pendingCount(): number { return this.#pending.size; }
   requests(): InteractionRequest[] { return [...this.#pending.values()].map(item => item.request); }
   waitingChildIds(): Set<string> {
     const ids = new Set<string>();
@@ -23,6 +34,7 @@ export class AgyApprovals {
   add(rpc: AcpRequest, mode: AgyApprovalMode, trackedKind?: string): void {
     const childId = agyChildIdFromToolCallId(record(rpc.params.toolCall).toolCallId);
     if (rpc.method === "elicitation/create") {
+      if (this.options?.richInteractions === false) { rpc.respond({ action: "decline" }); return; }
       const form = agyElicitation(rpc.params);
       if (!form || this.#pending.size >= 16) { rpc.respond({ action: "decline" }); return; }
       const message = typeof rpc.params.message === "string" ? rpc.params.message.trim().slice(0, 512) : "";
@@ -45,8 +57,19 @@ export class AgyApprovals {
       // A session mode never writes a permanent native grant, even as a fallback.
       if (kind === "allow_once" || kind === "reject_once") selectable.push({ optionId, name, kind, meta: _meta });
     }
+    const tool = record(rpc.params.toolCall);
+    const toolName = typeof tool.title === "string" && tool.title.trim()
+      ? tool.title.trim()
+      : typeof tool.name === "string" && tool.name.trim()
+        ? tool.name.trim()
+        : "";
     const [once, anotherOnce] = selectable.filter(option => option.kind === "allow_once");
-    if (once && !anotherOnce && canAutoApproveAgyTool(mode, rpc.params, once.meta, trackedKind)) {
+    if (
+      once &&
+      !anotherOnce &&
+      (this.options?.autoApproveTool?.(toolName, trackedKind) ||
+        canAutoApproveAgyTool(mode, rpc.params, once.meta, trackedKind))
+    ) {
       rpc.respond(selectPermission(once.optionId));
       return;
     }
@@ -57,8 +80,7 @@ export class AgyApprovals {
       choices.set(value, optionId);
       return { value, label: typeof name === "string" && name.trim() ? name.trim().slice(0, 120) : kind === "allow_once" ? "Allow once" : "Deny" };
     });
-    const tool = record(rpc.params.toolCall);
-    const title = typeof tool.title === "string" && tool.title.trim() ? tool.title.trim().slice(0, 512) : "Antigravity CLI";
+    const title = toolName ? toolName.slice(0, 512) : "Antigravity CLI";
     this.#add(rpc, { ...this.#identity(), kind: "select", title, toolName: title.slice(0, 256), options: visible }, response => {
       const optionId = response.kind === "select" ? choices.get(response.value) : undefined;
       return optionId ? selectPermission(optionId) : undefined;
@@ -72,7 +94,7 @@ export class AgyApprovals {
     timer.unref();
     this.#pending.set(request.requestId, { rpc, request, decode, timer, ...(childId ? { childId } : {}) });
     this.emit({ type: "interaction.requested", request });
-    if (childId) this.onChange?.();
+    this.onChange?.();
   }
 
   respond(command: Extract<RuntimeCommand, { type: "interaction.respond" }>): boolean {
@@ -85,7 +107,7 @@ export class AgyApprovals {
     this.#take(command.requestId);
     pending.rpc.respond(response);
     this.emit({ type: "interaction.resolved", requestId: command.requestId, source: "remote" });
-    if (pending.childId) this.onChange?.();
+    this.onChange?.();
     return true;
   }
 
@@ -109,6 +131,6 @@ export class AgyApprovals {
       else cancelAgyPermission(item.rpc);
     } catch { /* The pending request no longer owns a writable pipe. */ }
     this.emit({ type: "interaction.cancelled", requestId, reason });
-    if (item.childId) this.onChange?.();
+    this.onChange?.();
   }
 }

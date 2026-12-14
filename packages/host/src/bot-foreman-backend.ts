@@ -31,6 +31,7 @@ import type {
   BotEngineEvent,
   BotEngineInteractionReply,
   BotEngineInteractionRequest,
+  BotManagedSessionHost,
 } from "./bot-engine.js";
 import type { BotNotice } from "./bot-background-events.js";
 import type { BotManager } from "./bot-manager.js";
@@ -84,6 +85,8 @@ type ActiveBotSession = {
   runtimeId: string;
   manager: BotManager;
   adapter: BotEngineAdapter;
+  managed: BotManagedSessionHost | undefined;
+  skillCommands: RuntimeSlashCommand[];
   engineKind: BotEngineKind;
   botName: string;
   selectedModel: string;
@@ -276,25 +279,35 @@ export class BotForemanBackend {
     if (!runtimeId) return "offline";
     const session = this.#active.get(runtimeId);
     if (!session) return "offline";
+    if (session.managed) {
+      if (session.managed.hasPendingInteractions()) return "needs_you";
+      return session.managed.isRunning() ? "running" : "idle";
+    }
     if (session.pendingInteractions.size > 0) return "needs_you";
     return session.run ? "running" : "idle";
   }
 
   async readSessionEntry(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined> {
     if (runtimeId !== sessionId) return undefined;
-    return this.#active.get(runtimeId)?.source.entry(entryId);
+    const session = this.#active.get(runtimeId);
+    if (!session) return undefined;
+    if (session.managed) return session.managed.readSessionEntry(entryId);
+    return session.source.entry(entryId);
   }
 
   syncNotifications(runtimeId: string): void {
     const session = this.#active.get(runtimeId);
-    if (session) {
-      this.#send(session, {
-        type: "interaction.snapshot",
-        requests: [...session.pendingInteractions.values()].map((item) =>
-          toWireInteractionRequest(session.runtimeId, item),
-        ),
-      });
+    if (!session) return;
+    if (session.managed) {
+      session.managed.syncNotifications();
+      return;
     }
+    this.#send(session, {
+      type: "interaction.snapshot",
+      requests: [...session.pendingInteractions.values()].map((item) =>
+        toWireInteractionRequest(session.runtimeId, item),
+      ),
+    });
   }
 
   announce(runtimeId?: string): void {
@@ -306,6 +319,10 @@ export class BotForemanBackend {
           ? [this.#active.get(runtimeId)!]
           : [];
     for (const session of targets) {
+      if (session.managed) {
+        session.managed.announce();
+        continue;
+      }
       void this.#emitCapabilities(session);
       this.#send(session, {
         type: "delivery.snapshot",
@@ -390,12 +407,16 @@ export class BotForemanBackend {
       await manager.ensureHome();
 
       const adapter = await manager.ensureEngineAdapter();
+      const managed = adapter.managedSession;
       if (config.engineKind === "orbis") {
         await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
         await manager.coreEngine.probeModel().catch(() => null);
       }
-      const restored = await adapter.readPersistedTranscript();
-      const entries = this.#buildRestoredEntries(normalizedId, manager, restored);
+      const [restored, skillCommands] = await Promise.all([
+        managed ? Promise.resolve([] as BotCoreTranscriptMessage[]) : adapter.readPersistedTranscript(),
+        this.#loadSkillCommands(manager),
+      ]);
+      const entries = managed ? [] : this.#buildRestoredEntries(normalizedId, manager, restored);
 
       const source = new RecoverableSessionSource(runtimeId, (event) => this.#sink(event, runtimeId), {
         coalesceMs: 40,
@@ -405,6 +426,8 @@ export class BotForemanBackend {
         runtimeId,
         manager,
         adapter,
+        managed,
+        skillCommands,
         engineKind: config.engineKind,
         botName: config.name,
         selectedModel:
@@ -426,12 +449,16 @@ export class BotForemanBackend {
         unsubscribeEngine: () => {},
       };
 
-      session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
       this.#active.set(runtimeId, session);
-      source.transaction(() => {
-        source.reconcile(entries, entries.at(-1)?.entryId ?? null);
-        source.setAvailability(true, true);
-      });
+      if (managed) {
+        this.#attachManaged(session, managed);
+      } else {
+        session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+        source.transaction(() => {
+          source.reconcile(entries, entries.at(-1)?.entryId ?? null);
+          source.setAvailability(true, true);
+        });
+      }
       this.#publishMetadata(session);
       this.announce(runtimeId);
       return { runtimeId, sessionId: runtimeId };
@@ -472,33 +499,49 @@ export class BotForemanBackend {
       await this.ensureBotOnline(botId);
       return;
     }
-    const adapter = await manager.ensureEngineAdapter();
+    const [adapter, skillCommands] = await Promise.all([
+      manager.ensureEngineAdapter(),
+      this.#loadSkillCommands(manager),
+    ]);
+    session.skillCommands = skillCommands;
+    session.botName = config.name;
+    session.projectDirs = config.projectDirs;
     if (session.adapter !== adapter || session.engineKind !== config.engineKind) {
+      session.managed?.detachHost();
       session.unsubscribeEngine();
       session.pendingInteractions.clear();
       session.remoteResolvedInteractions.clear();
       session.adapter = adapter;
+      session.managed = adapter.managedSession;
       session.engineKind = config.engineKind;
-      session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
-      const restored = await adapter.readPersistedTranscript();
-      session.entries = this.#buildRestoredEntries(session.botId, manager, restored);
-      session.source.transaction(() => {
-        session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
-        session.source.setAvailability(true, true);
-      });
-      session.source.flushPending();
-      this.#send(session, { type: "interaction.snapshot", requests: [] });
+      if (session.managed) {
+        session.unsubscribeEngine = () => {};
+        this.#attachManaged(session, session.managed);
+      } else {
+        session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+        const restored = await adapter.readPersistedTranscript();
+        session.entries = this.#buildRestoredEntries(session.botId, manager, restored);
+        session.source.transaction(() => {
+          session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
+          session.source.setAvailability(true, true);
+        });
+        session.source.flushPending();
+        this.#send(session, { type: "interaction.snapshot", requests: [] });
+      }
+    }
+    if (session.managed) {
+      session.selectedModel = adapter.getCachedCapabilities().currentModel ?? "";
+      session.managed.refreshIdentity();
+      return;
     }
     if (config.engineKind === "orbis") {
       await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
       await manager.coreEngine.probeModel().catch(() => null);
     }
-    session.botName = config.name;
     session.selectedModel =
       config.engineKind === "orbis"
         ? (config.modelId ?? "auto")
         : (adapter.getCachedCapabilities().currentModel ?? "");
-    session.projectDirs = config.projectDirs;
     this.#publishMetadata(session);
     void this.#emitCapabilities(session);
   }
@@ -507,6 +550,10 @@ export class BotForemanBackend {
     const runtimeId = botRuntimeId(botId);
     const session = this.#active.get(runtimeId);
     if (!session) return;
+    if (session.managed) {
+      await session.managed.stop().catch(() => undefined);
+      return;
+    }
     this.#declineQueue(session);
     const activeRun = session.run;
     if (!activeRun) return;
@@ -522,37 +569,56 @@ export class BotForemanBackend {
     const session = this.#active.get(runtimeId);
     const manager = session?.manager ?? (await this.#options.resolveBotManager(botId));
     if (session) {
-      this.#declineQueue(session);
-      const activeRun = session.run;
-      if (activeRun) {
-        activeRun.stopping = true;
-        await session.adapter.abort().catch(() => undefined);
-        if (session.run === activeRun) {
-          this.#finishRun(session, "cancelled");
+      if (session.managed) {
+        await session.managed.stop().catch(() => undefined);
+      } else {
+        this.#declineQueue(session);
+        const activeRun = session.run;
+        if (activeRun) {
+          activeRun.stopping = true;
+          await session.adapter.abort().catch(() => undefined);
+          if (session.run === activeRun) {
+            this.#finishRun(session, "cancelled");
+          }
         }
+        session.pendingInteractions.clear();
+        session.remoteResolvedInteractions.clear();
       }
-      session.pendingInteractions.clear();
-      session.remoteResolvedInteractions.clear();
     }
     const nextAdapter = manager ? await manager.ensureEngineAdapter() : undefined;
     if (session && manager && nextAdapter) {
       if (session.adapter !== nextAdapter || session.engineKind !== manager.engineKind) {
+        session.managed?.detachHost();
         session.unsubscribeEngine();
         session.adapter = nextAdapter;
+        session.managed = nextAdapter.managedSession;
         session.engineKind = manager.engineKind;
-        session.unsubscribeEngine = nextAdapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+        if (session.managed) {
+          session.unsubscribeEngine = () => {};
+          this.#attachManaged(session, session.managed);
+        } else {
+          session.unsubscribeEngine = nextAdapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+        }
       }
     }
     await nextAdapter?.resetSession();
     if (session && manager) {
-      const config = await manager.readIdentityConfig();
+      const [config, skillCommands] = await Promise.all([
+        manager.readIdentityConfig(),
+        this.#loadSkillCommands(manager),
+      ]);
       session.botName = config.name;
       session.engineKind = config.engineKind;
+      session.projectDirs = config.projectDirs;
+      session.skillCommands = skillCommands;
       session.selectedModel =
         config.engineKind === "orbis"
           ? (config.modelId ?? "auto")
           : (session.adapter.getCachedCapabilities().currentModel ?? "");
-      session.projectDirs = config.projectDirs;
+      if (session.managed) {
+        session.managed.refreshIdentity();
+        return;
+      }
       session.entries = [];
       session.receipts.clear();
       session.deliveries.clear();
@@ -571,6 +637,14 @@ export class BotForemanBackend {
     const runtimeId = botRuntimeId(botId);
     const session = this.#active.get(runtimeId);
     if (!session) return;
+    if (session.managed) {
+      const meta = this.#metadata(session);
+      await session.managed.stop().catch(() => undefined);
+      session.managed.detachHost();
+      this.#active.delete(runtimeId);
+      this.onOffline?.(meta, reason);
+      return;
+    }
     session.unsubscribeEngine();
     session.pendingInteractions.clear();
     session.remoteResolvedInteractions.clear();
@@ -597,6 +671,10 @@ export class BotForemanBackend {
     // Offline notices are restored from this Bot's ledger, never replayed as prompts.
     if (!session || session.botId !== botId || this.#stopped) return;
     const message = noticeMessage(notice);
+    if (session.managed) {
+      session.managed.appendNotice(message);
+      return;
+    }
     if (session.entries.some(e => (e.data.message as ChatMessage | undefined)?.messageId === message.messageId)) return;
     const entryId = appendEntry(session.entries, message);
     session.source.reconcile(session.entries, entryId, [{ entryId, messageId: message.messageId }]);
@@ -615,6 +693,18 @@ export class BotForemanBackend {
     if (!session) return false;
     const visibleText = (options?.displayText ?? promptText).trim();
     if (!visibleText) return false;
+
+    if (session.managed) {
+      void this.#runManagedPrompt(session, {
+        messageId: `bot-prompt:${randomUUID()}`,
+        displayText: visibleText,
+        rawPrompt: promptText,
+        delivery: options?.delivery ?? (session.managed.isRunning() ? "followUp" : undefined),
+        isBackground: !options?.directOwner,
+        silentUserBubble: options?.silentTrigger === true,
+      });
+      return true;
+    }
 
     const syntheticCommand: PromptCommand = {
       type: "user_message",
@@ -676,6 +766,10 @@ export class BotForemanBackend {
         this.dispatchCommand(runtimeId, commandId, command);
       });
       return "handled";
+    }
+
+    if (session.managed) {
+      return this.#dispatchManagedCommand(session, session.managed, commandId, command);
     }
 
     switch (command.type) {
@@ -1448,7 +1542,153 @@ export class BotForemanBackend {
     this.#send(session, { type: "runtime.capabilities", capabilities: { commands } });
   }
 
+  #attachManaged(session: ActiveBotSession, managed: BotManagedSessionHost): void {
+    managed.attachHost({
+      onEvent: (event) => {
+        if (this.#active.get(session.runtimeId) !== session || session.managed !== managed) return;
+        this.#send(session, event);
+      },
+      onMetadataChange: (metadata) => {
+        if (this.#active.get(session.runtimeId) !== session || session.managed !== managed) return;
+        this.onMetadataChange?.(metadata);
+      },
+      onStateChanged: () => {
+        if (this.#active.get(session.runtimeId) !== session || session.managed !== managed) return;
+        this.#options.onBotStateChanged?.(session.botId);
+      },
+      getBotIdentity: () => ({
+        botName: session.botName,
+        homeDir: session.homeDir,
+        hostname: session.hostname,
+        notices: session.manager.userNotices().map(noticeMessage),
+      }),
+      getSkillCommands: () => session.skillCommands,
+    });
+  }
+
+  async #loadSkillCommands(manager: BotManager): Promise<RuntimeSlashCommand[]> {
+    const installedSkills = await manager.listInstalledSkills();
+    return installedSkills.slice(0, 64).map((skill) => {
+      const desc = (skill.description ?? skill.name).replace(/\r?\n+/g, " ").trim().slice(0, 240);
+      return {
+        name: `skill:${skill.directory}`,
+        description: desc || skill.name,
+        source: "skill" as const,
+      };
+    });
+  }
+
+  #dispatchManagedCommand(
+    session: ActiveBotSession,
+    managed: BotManagedSessionHost,
+    commandId: string,
+    command: RuntimeCommand,
+  ): CommandDispatch {
+    if (command.type === "user_message") {
+      if (!command.text.trim()) {
+        this.#result(session, commandId, "failure", "empty_message");
+        return "handled";
+      }
+      void this.#runManagedPrompt(session, {
+        commandId,
+        messageId: command.messageId,
+        displayText: command.text,
+        rawPrompt: command.text,
+        attachments: command.attachments,
+        delivery: command.delivery,
+        isBackground: false,
+        silentUserBubble: false,
+      });
+      return "handled";
+    }
+    if (command.type === "slash.execute" && command.name.startsWith("skill:")) {
+      const skillSlug = command.name.slice("skill:".length).trim();
+      if (!skillSlug) {
+        this.#result(session, commandId, "failure", "missing_skill_name");
+        return "handled";
+      }
+      const trimmedArgs = command.args.trim();
+      const text = trimmedArgs ? `/${command.name} ${trimmedArgs}` : `/${command.name}`;
+      void this.#runManagedPrompt(session, {
+        commandId,
+        messageId: command.messageId,
+        displayText: text,
+        rawPrompt: text,
+        isBackground: false,
+        silentUserBubble: false,
+      });
+      return "handled";
+    }
+    return managed.dispatchCommand(commandId, command);
+  }
+
+  async #runManagedPrompt(
+    session: ActiveBotSession,
+    params: {
+      readonly commandId?: string | undefined;
+      readonly messageId?: string | undefined;
+      readonly displayText: string;
+      readonly rawPrompt: string;
+      readonly attachments?: readonly string[] | undefined;
+      readonly delivery?: DeliveryMode | undefined;
+      readonly isBackground: boolean;
+      readonly silentUserBubble: boolean;
+    },
+  ): Promise<void> {
+    const managed = session.managed;
+    if (!managed) return;
+    try {
+      const [{ images, nonImagePaths }, basePrompt, config] = await Promise.all([
+        loadImageAttachments(params.attachments),
+        session.manager.expandSkillPrompt(params.rawPrompt),
+        session.manager.readIdentityConfig(),
+      ]);
+      if (this.#stopped || this.#active.get(session.runtimeId) !== session || session.managed !== managed) {
+        if (params.commandId) this.#result(session, params.commandId, "cancelled");
+        return;
+      }
+      if (!config.enabled) {
+        if (params.commandId) this.#result(session, params.commandId, "failure", "Bot 当前已停用");
+        return;
+      }
+      const allPaths = params.attachments ?? [];
+      const promptWithAttachments =
+        allPaths.length > 0
+          ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`
+          : basePrompt;
+      await session.manager.executeManagedPrompt({
+        isBackground: params.isBackground,
+        displayText: params.displayText,
+        rawPrompt: promptWithAttachments,
+        submit: (effectivePrompt, onTurnStart) =>
+          managed.submitPrompt({
+            commandId: params.commandId,
+            messageId: params.messageId,
+            displayText: params.displayText,
+            promptText: effectivePrompt,
+            ...(images.length > 0 ? { images } : {}),
+            ...(params.attachments && params.attachments.length > 0 ? { attachments: params.attachments } : {}),
+            ...(params.delivery ? { delivery: params.delivery } : {}),
+            silentUserBubble: params.silentUserBubble,
+            onTurnStart,
+          }),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (params.commandId) {
+        this.#result(session, params.commandId, "failure", detail || "Bot 回合未能完成");
+      }
+    } finally {
+      if (!this.#stopped && this.#active.get(session.runtimeId) === session && !managed.isRunning()) {
+        void session.manager.drainPendingNotices();
+      }
+    }
+  }
+
   #metadata(session: ActiveBotSession): RuntimeMetadata {
+    if (session.managed) {
+      return session.managed.metadata();
+    }
     const caps = session.adapter.getCachedCapabilities();
     const model = caps.currentModelInfo ?? null;
     const thinkingLevel = caps.currentThinking?.trim() || undefined;
