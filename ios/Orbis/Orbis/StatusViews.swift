@@ -610,10 +610,11 @@ struct AgentProvidersView: View {
                     .disabled(!editable || moving).accessibilityIdentifier("agent-enable-action")
             } else if let provider {
                 let active = provider.enabled && !provider.additive
-                OrbisActionButton(title: provider.kind == "agy" && !provider.enabled ? L10n.tr("请在电脑上登录") : actionTitle(provider),
-                    symbol: active ? "checkmark" : provider.kind == "agy" ? "lock" : provider.additive ? (provider.enabled ? "xmark" : "plus") : "arrow.left.arrow.right",
-                    tint: palette.agent(provider.kind)) { if provider.kind != "agy" { apply(provider) } }
-                    .disabled(provider.kind == "agy" || active || moving || !online || !host.canChangeProvider(for: provider.kind))
+                let agyLocked = provider.kind == "agy" && profiles.count <= 1 && !provider.enabled
+                OrbisActionButton(title: agyLocked ? L10n.tr("请在电脑上登录") : actionTitle(provider),
+                    symbol: active ? "checkmark" : agyLocked ? "lock" : provider.additive ? (provider.enabled ? "xmark" : "plus") : "arrow.left.arrow.right",
+                    tint: palette.agent(provider.kind)) { if !agyLocked { apply(provider) } }
+                    .disabled(agyLocked || active || moving || !online || !host.canChangeProvider(for: provider.kind))
                     .accessibilityIdentifier("provider-action-" + provider.id)
             } else {
                 OrbisActionButton(title: L10n.tr(managed && group == nil ? "已启用" : host.providersLoading ? "正在读取供应商" : "当前没有可用供应商"), symbol: managed && group == nil ? "checkmark" : nil) {}.disabled(true)
@@ -642,10 +643,21 @@ struct AgentProvidersView: View {
                     if let feedback = displayedNotice { feedbackRow(feedback) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
                 if !profiles.isEmpty || !managed {
-                    Text("\(profiles.isEmpty ? 0 : selectedIndex + 1) / \(profiles.count)")
-                        .accessibilityLabel(L10n.tr("配置 {0} / {1}", profiles.isEmpty ? 0 : selectedIndex + 1, profiles.count))
-                        .accessibilityIdentifier("provider-position")
-                        .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                    HStack(spacing: 6) {
+                        if profiles.count > 1 {
+                            HStack(spacing: 3) {
+                                ForEach(Array(profiles.prefix(5).enumerated()), id: \.element.id) { idx, item in
+                                    Circle()
+                                        .fill(idx == selectedIndex ? palette.agent(kind) : item.enabled ? palette.success.opacity(0.7) : palette.faint.opacity(0.65))
+                                        .frame(width: idx == selectedIndex ? 6 : 4, height: idx == selectedIndex ? 6 : 4)
+                                }
+                            }.accessibilityHidden(true)
+                        }
+                        Text("\(profiles.isEmpty ? 0 : selectedIndex + 1) / \(profiles.count)")
+                            .accessibilityLabel(L10n.tr("配置 {0} / {1}", profiles.isEmpty ? 0 : selectedIndex + 1, profiles.count))
+                            .accessibilityIdentifier("provider-position")
+                            .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                    }
                 }
             }.frame(minHeight: 20, alignment: .top)
         }.padding(.horizontal, compact ? 16 : 20).padding(.top, compact ? 6 : 12).padding(.bottom, compact ? 12 : 16)

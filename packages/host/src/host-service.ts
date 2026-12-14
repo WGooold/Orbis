@@ -344,6 +344,8 @@ export type HostServiceOptions = {
   agyCredentialConfigured?: () => boolean;
   agyCredentialVerified?: () => boolean;
   agyAuthenticationMethod?: () => "managed_account" | "native_oauth" | "api_key" | "none" | "unknown";
+  agyListProviders?: () => Promise<ProviderSummary[]>;
+  agySwitchAccount?: (id: string) => Promise<ProviderSummary[]>;
   createOpenCodeConnection?: () => OpenCodeServiceConnection;
   /** 按需启动并连接 Codex Desktop；返回的 runtime 会被动态挂载到本服务。 */
   ensureCodexDesktop?: () => Promise<CodexRuntime | undefined>;
@@ -752,10 +754,13 @@ export class HostService {
       try {
         if (kind === "agy" && this.#options.createAgyRuntime) {
           const authenticated = this.#options.agyCredentialConfigured?.() === true;
-          summary = { agentKind: "agy", availability: "ready", current: authenticated ? "antigravity" : null,
-            profiles: [{ id: "antigravity", name: "Antigravity", enabled: authenticated, globalDefault: true,
-              mode: "exclusive", official: true, subscriptionSupported: false }],
-            profilesTruncated: false, authenticated, authentication: { availability: authenticated ? "ready" : "unknown",
+          const agyProfiles = this.#options.agyListProviders ? await this.#options.agyListProviders() : [{ id: "antigravity", kind: "agy" as const, name: "Antigravity", enabled: authenticated, globalDefault: true,
+            mode: "exclusive" as const, official: true, subscriptionSupported: false }];
+          const activeAgy = agyProfiles.find(p => p.enabled);
+          summary = { agentKind: "agy", availability: "ready", current: activeAgy?.id ?? (authenticated ? "antigravity" : null),
+            profiles: agyProfiles.slice(0, 64).map(p => ({ id: p.id, name: p.name, enabled: p.enabled, globalDefault: p.globalDefault === true,
+              mode: p.mode, official: p.official === true, subscriptionSupported: false })),
+            profilesTruncated: agyProfiles.length > 64, authenticated, authentication: { availability: authenticated ? "ready" : "unknown",
               method: this.#options.agyAuthenticationMethod?.() ?? (authenticated ? "unknown" : "none"),
               credentialPresent: authenticated, bindingReady: authenticated,
               verified: this.#options.agyCredentialVerified?.() === true ? true : null },
@@ -2324,13 +2329,22 @@ export class HostService {
       if (request.kind === "agy") {
         if (request.type === "provider.list") {
           const authenticated = this.#options.agyCredentialConfigured?.() === true;
-          const providers: ProviderSummary[] = [{ id: "antigravity", kind: "agy", name: "Antigravity", enabled: authenticated,
+          const providers: ProviderSummary[] = this.#options.agyListProviders ? await this.#options.agyListProviders() : [{ id: "antigravity", kind: "agy", name: "Antigravity", enabled: authenticated,
             mode: "exclusive", globalDefault: true, official: true,
             subscriptionSupported: false }];
           send(providerResult(request, providers));
           return;
         }
-        if (request.type !== "provider.subscription" || request.id !== "antigravity") throw new ProviderError("Antigravity 供应商请求无效");
+        if (request.type === "provider.switch") {
+          if (!this.#options.agySwitchAccount) throw new ProviderError("此 Host 暂不支持切换 Antigravity 账号");
+          const providers = await this.changeProvider("agy", () => this.#options.agySwitchAccount!(request.id!));
+          requireCurrent();
+          send(providerResult(request, providers));
+          this.announceProviderChange("agy", deviceId);
+          void this.refreshProviderFacts();
+          return;
+        }
+        if (request.type !== "provider.subscription" || !request.id) throw new ProviderError("Antigravity 供应商请求无效");
         // AGY-18: a client with cached support still needs a correlated, local rejection.
         // Native Google sign-in is for ACP only; never use its credentials to query quota.
         throw new ProviderError("Antigravity 不支持查询订阅配额");

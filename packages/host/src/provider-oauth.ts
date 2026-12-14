@@ -12,21 +12,28 @@ const text = (value: unknown): string => typeof value === "string" ? value : "";
 const clientId = "app_EMoamEEZ73f0CkXaXp7hrann";
 const issuer = "https://auth.openai.com";
 type Tokens = { id_token: string; access_token: string; refresh_token: string; account_id: string };
-type Account = { id: string; subject: string; workspace: string; email: string; refreshToken: string; idToken: string; updatedAt: number; authenticatedAt: number };
+type Account = { id: string; subject: string; workspace: string; email: string; displayName?: string; planType?: string; refreshToken: string; idToken: string; updatedAt: number; authenticatedAt: number };
 type Store = { version: 1; accounts: Account[]; defaultId?: string };
-export type OAuthAccount = { id: string; email: string; workspace: string; authenticatedAt: number; isDefault: boolean };
+export type OAuthAccount = { id: string; email: string; workspace: string; displayName?: string; planType?: string; authenticatedAt: number; isDefault: boolean };
+export type CodexNativeLoginInfo = { email: string; workspace: string; subject: string; planType?: string; savedAccountId?: string };
 export type ManagedAuthMarker = { accountId: string; identity: string; fingerprint: string };
 type Pending = { userCode: string; expiresAt: number; interval: number; nextPoll: number; targetId?: string };
 export function tokenClaims(jwt: string): Obj {
   try { return object(JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8"))); } catch { return {}; }
 }
-function identity(idToken: string, fallbackWorkspace = ""): { subject: string; workspace: string; email: string } {
+function planTypeFromClaims(claims: Obj): string | undefined {
+  const authClaims = object(claims["https://api.openai.com/auth"]);
+  const raw = text(authClaims.chatgpt_plan_type) || text(claims.chatgpt_plan_type);
+  return raw.trim() || undefined;
+}
+function identity(idToken: string, fallbackWorkspace = ""): { subject: string; workspace: string; email: string; planType?: string } {
   const claims = tokenClaims(idToken);
   const workspace = text(object(claims["https://api.openai.com/auth"]).chatgpt_account_id) || text(claims.chatgpt_account_id) || fallbackWorkspace;
   const subject = text(claims.sub);
   if (!subject || !workspace) throw new ProviderError("账号缺少用户或工作区身份，请重新登录");
   if (fallbackWorkspace && workspace !== fallbackWorkspace) throw new ProviderError("登录凭据中的工作区身份不一致");
-  return { subject, workspace, email: text(claims.email) };
+  const planType = planTypeFromClaims(claims);
+  return { subject, workspace, email: text(claims.email), ...(planType ? { planType } : {}) };
 }
 function nativeTokens(auth: unknown): Tokens {
   const value = object(object(auth).tokens);
@@ -61,7 +68,35 @@ export class CodexOAuthAccounts {
   }
   async list(): Promise<OAuthAccount[]> {
     const store = await this.#load();
-    return store.accounts.map(a => ({ id: a.id, email: a.email, workspace: a.workspace, authenticatedAt: a.authenticatedAt, isDefault: a.id === store.defaultId }));
+    return store.accounts.map(a => ({
+      id: a.id, email: a.email, workspace: a.workspace,
+      ...(a.displayName ? { displayName: a.displayName } : {}),
+      ...(a.planType ? { planType: a.planType } : {}),
+      authenticatedAt: a.authenticatedAt, isDefault: a.id === store.defaultId,
+    }));
+  }
+  async rename(id: string, displayName: string): Promise<OAuthAccount[]> {
+    const trimmed = displayName.trim();
+    if (trimmed.length > 80) throw new ProviderError("账号名称不能超过 80 个字符");
+    const store = await this.#load();
+    const account = store.accounts.find(a => a.id === id);
+    if (!account) throw new ProviderError("OAuth 账号不存在");
+    if (trimmed) account.displayName = trimmed; else delete account.displayName;
+    await this.#save(store);
+    return this.list();
+  }
+  async inspectNative(auth: unknown): Promise<CodexNativeLoginInfo | null> {
+    let tokens: Tokens;
+    try { tokens = nativeTokens(auth); } catch { return null; }
+    let owner: { subject: string; workspace: string; email: string; planType?: string };
+    try { owner = identity(tokens.id_token, tokens.account_id); } catch { return null; }
+    const store = await this.#load().catch(() => ({ version: 1 as const, accounts: [] as Account[] }));
+    const same = store.accounts.find(a => a.subject === owner.subject && a.workspace === owner.workspace);
+    return {
+      email: owner.email, workspace: owner.workspace, subject: owner.subject,
+      ...(owner.planType ? { planType: owner.planType } : {}),
+      ...(same ? { savedAccountId: same.id } : {}),
+    };
   }
   async defaultId(): Promise<string | undefined> { return (await this.#load()).defaultId; }
   async setDefault(id: string): Promise<void> {
@@ -88,7 +123,11 @@ export class CodexOAuthAccounts {
       if (target.subject !== owner.subject || target.workspace !== owner.workspace) throw new ProviderError("登录身份与所选账号不同，请使用添加账号");
     }
     const id = targetId || same?.id || randomUUID();
-    const account: Account = { id, ...owner, refreshToken: tokens.refresh_token, idToken: tokens.id_token, updatedAt, authenticatedAt: this.now() };
+    const account: Account = {
+      id, ...owner,
+      ...(same?.displayName ? { displayName: same.displayName } : {}),
+      refreshToken: tokens.refresh_token, idToken: tokens.id_token, updatedAt, authenticatedAt: this.now(),
+    };
     if (same) Object.assign(same, account); else store.accounts.push(account);
     store.defaultId ??= id;
     await this.#save(store);

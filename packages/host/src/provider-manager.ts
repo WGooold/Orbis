@@ -11,7 +11,8 @@ import { ProviderError } from "./provider-error.js";
 import { backfillCodex, codexOfficial, defaultCodexPreferences, extractCodexCommon, prepareCodex, type CodexPreferences } from "./provider-codex.js";
 import { validateUsageScript, type UsageScript } from "./provider-usage.js";
 import { backfillCatalog, catalogFilename, catalogSpecs, managedCatalogPath, prepareCatalog } from "./provider-catalog.js";
-import { CodexOAuthAccounts, managedAuthMarker, tokenClaims, type ManagedAuthMarker } from "./provider-oauth.js";
+import { CodexOAuthAccounts, managedAuthMarker, tokenClaims, type CodexNativeLoginInfo, type ManagedAuthMarker, type OAuthAccount } from "./provider-oauth.js";
+import { ClaudeOAuthAccounts, type ClaudeLoginRunner, type ClaudeNativeLoginInfo, type ClaudeOAuthAccount } from "./claude-oauth.js";
 import { CodexProxy, type ProxySnapshot } from "./codex-proxy.js";
 import { defaultProxyPreferences, proxyPreferences, proxyRoute, projectProxy, restoreProxy, upstreamFormat, validateCodexRouting, type ProxyPreferences, type ProxyTakeover } from "./provider-proxy-config.js";
 import { publicProviderAuthentication, publicProviderHealth, publicProviderRouting, publicProviderUsage } from "./provider-public-state.js";
@@ -20,9 +21,33 @@ import { isNativeProviderKind, kimiOfficial, nativeProviderFile, nativeProviderR
 export { ProviderError } from "./provider-error.js";
 
 type ObjectValue = Record<string, unknown>;
-export type ProviderMetadata = { category?: string; notes?: string; websiteUrl?: string; icon?: string; sortIndex?: number; commonConfigEnabled?: boolean; usageScript?: UsageScript; authBinding?: { source: "managed_account"; authProvider: "codex_oauth"; accountId?: string } | null };
+export type ManagedAuthProvider = "codex_oauth" | "claude_oauth";
+export type ProviderMetadata = { category?: string; notes?: string; websiteUrl?: string; icon?: string; sortIndex?: number; commonConfigEnabled?: boolean; usageScript?: UsageScript; authBinding?: { source: "managed_account"; authProvider: ManagedAuthProvider; accountId?: string } | null };
 export type ProviderProfile = { id: string; kind: AgentKind; name: string; config: ObjectValue; nativeFormat?: "v2" } & ProviderMetadata;
-export type ProviderSummary = { id: string; kind: AgentKind; name: string; enabled: boolean; mode: "exclusive" | "additive"; official?: boolean; subscriptionSupported?: boolean; globalDefault?: boolean; canSetDefault?: boolean; readOnly?: boolean; category?: string | undefined; notes?: string | undefined; websiteUrl?: string | undefined; icon?: string | undefined; sortIndex?: number | undefined };
+export type ProviderSummary = { id: string; kind: AgentKind; name: string; enabled: boolean; mode: "exclusive" | "additive"; official?: boolean; subscriptionSupported?: boolean; globalDefault?: boolean; canSetDefault?: boolean; readOnly?: boolean; category?: string | undefined; notes?: string | undefined; websiteUrl?: string | undefined; icon?: string | undefined; sortIndex?: number | undefined; authProvider?: ManagedAuthProvider | undefined; accountId?: string | undefined };
+export type ManagedAccountEntry = {
+  id: string;
+  kind: "codex" | "claude";
+  label: string;
+  email: string;
+  displayName?: string;
+  detail?: string;
+  planType?: string;
+  authenticatedAt: number;
+  isDefault?: boolean;
+  needsSignIn?: boolean;
+  active: boolean;
+  providerId: string | null;
+};
+export type ManagedAccountsState = {
+  kind: "codex" | "claude";
+  activeAccountId: string | null;
+  activeMode: "managed" | "native" | "third_party";
+  activeProviderId: string | null;
+  nativeProviderId: string | null;
+  nativeLogin: CodexNativeLoginInfo | ClaudeNativeLoginInfo | null;
+  accounts: ManagedAccountEntry[];
+};
 type Store = { version: 1; providers: ProviderProfile[]; current: Partial<Record<AgentKind, string>>; codexPreferences?: CodexPreferences; managedAuth?: ManagedAuthMarker; proxyPreferences?: ProxyPreferences; proxyToken?: string; proxyTakeover?: ProxyTakeover };
 type FileChange = { path: string; before: string | null; after: string | null };
 export type ProviderPaths = { codex: string; pi: string; dsh: string; claude?: string } & Partial<Record<NativeProviderKind, string>>;
@@ -79,8 +104,8 @@ export function providerMetadata(value: unknown): ProviderMetadata {
     const binding = value.authBinding;
     if (binding === null) result.authBinding = null;
     else {
-      if (!object(binding) || binding.source !== "managed_account" || binding.authProvider !== "codex_oauth" || (binding.accountId !== undefined && (typeof binding.accountId !== "string" || binding.accountId.length > 128))) throw new ProviderError("托管账号绑定格式无效");
-      result.authBinding = { source: "managed_account", authProvider: "codex_oauth", ...(binding.accountId ? { accountId: binding.accountId as string } : {}) };
+      if (!object(binding) || binding.source !== "managed_account" || (binding.authProvider !== "codex_oauth" && binding.authProvider !== "claude_oauth") || (binding.accountId !== undefined && (typeof binding.accountId !== "string" || binding.accountId.length > 128))) throw new ProviderError("托管账号绑定格式无效");
+      result.authBinding = { source: "managed_account", authProvider: binding.authProvider, ...(binding.accountId ? { accountId: binding.accountId as string } : {}) };
     }
   }
   return result;
@@ -140,6 +165,7 @@ export class ProviderManager {
   readonly #journal: string;
   readonly #hooks: ProviderHooks;
   readonly #oauth: CodexOAuthAccounts;
+  readonly #claudeOauth: ClaudeOAuthAccounts;
   readonly #proxy: CodexProxy;
   #suspending = false;
   #takeoverActive = false;
@@ -147,7 +173,7 @@ export class ProviderManager {
   #piDefault = "";
   #queue: Promise<unknown> = Promise.resolve();
   #subscriptionQueries = new Map<string, Promise<SubscriptionQuota>>();
-  constructor(stateDir: string, paths?: ProviderPaths, hooks: ProviderHooks = {}) {
+  constructor(stateDir: string, paths?: ProviderPaths, hooks: ProviderHooks = {}, options: { claudeLoginRunner?: ClaudeLoginRunner } = {}) {
     // An explicit root must never fall through to the user's own files.
     const kimiHome = (): string | undefined => this.kimiHome;
     const beside = (name: string): string => join(dirname(paths!.codex), name);
@@ -164,6 +190,7 @@ export class ProviderManager {
     this.#journal = join(stateDir, "providers-transaction.json");
     this.#hooks = hooks;
     this.#oauth = new CodexOAuthAccounts(join(stateDir, "codex-oauth-accounts.json"));
+    this.#claudeOauth = new ClaudeOAuthAccounts(stateDir, Date.now, options.claudeLoginRunner);
     this.#proxy = new CodexProxy(() => this.#run(() => this.#proxySnapshot()), hooks.proxyStatus);
   }
   #run<T>(work: () => Promise<T>): Promise<T> {
@@ -311,6 +338,7 @@ export class ProviderManager {
       official: officialProvider(p),
       subscriptionSupported: store.current[kind] === p.id && subscriptionSupported(p),
       globalDefault: native ? p.id === native.defaultId : kind === "pi" && p.id === this.#piDefault,
+      ...(p.authBinding ? { authProvider: p.authBinding.authProvider, ...(p.authBinding.accountId ? { accountId: p.authBinding.accountId } : {}) } : {}),
       ...(native ? { canSetDefault: p.id !== native.defaultId, readOnly: native.readOnly.includes(p.id) } : kind === "pi" ? { canSetDefault: p.id !== this.#piDefault } : {}),
     }));
   }
@@ -332,8 +360,13 @@ export class ProviderManager {
         ?? (summaries.filter(summary => summary.enabled).length === 1 ? summaries.find(summary => summary.enabled) : undefined)
         : summaries.find(summary => summary.enabled);
       const profile = store.providers.find(candidate => candidate.kind === kind && candidate.id === selected?.id);
-      const accountIds = new Set(profile?.authBinding ? (await this.#oauth.list()).map(account => account.id) : []);
-      const authentication = publicProviderAuthentication(profile, accountIds, profile?.authBinding ? await this.#oauth.defaultId() : undefined);
+      const bindingProvider = profile?.authBinding?.authProvider;
+      const accountIds = new Set(
+        bindingProvider === "codex_oauth" ? (await this.#oauth.list()).map(account => account.id)
+          : bindingProvider === "claude_oauth" ? (await this.#claudeOauth.list(this.paths.claude)).map(account => account.id)
+          : []
+      );
+      const authentication = publicProviderAuthentication(profile, accountIds, bindingProvider === "codex_oauth" ? await this.#oauth.defaultId() : undefined);
       const status = this.#proxy.publicStatus;
       await atomicWrite(this.#file, json(store));
       return { agentKind: kind, availability: "ready", current: selected?.id ?? null,
@@ -371,9 +404,11 @@ export class ProviderManager {
         if (!claudeOfficial({ ...live, env: { ...process.env, ...(object(live.env) ? live.env : {}) } })) throw new ProviderError("当前环境变量使用了第三方或 API Key 配置，无法查询官方订阅");
         const env = object(live.env) ? live.env : {};
         const token = env.CLAUDE_CODE_OAUTH_TOKEN ?? process.env.CLAUDE_CODE_OAUTH_TOKEN;
+        const managedClaudeId = profile.authBinding?.authProvider === "claude_oauth" ? profile.authBinding.accountId : undefined;
+        const configDir = managedClaudeId ? this.#claudeOauth.profileHome(managedClaudeId) : this.paths.claude;
         requireCurrent();
-        const credentials = typeof token === "string" && token.trim() ? { claudeAiOauth: { accessToken: token } }
-          : await claudeSubscriptionCredentials(this.paths.claude, !!process.env.CLAUDE_CONFIG_DIR);
+        const credentials = !managedClaudeId && typeof token === "string" && token.trim() ? { claudeAiOauth: { accessToken: token } }
+          : await claudeSubscriptionCredentials(configDir, Boolean(managedClaudeId) || !!process.env.CLAUDE_CONFIG_DIR);
         requireCurrent();
         return querySubscriptionQuota("claude", credentials);
       }
@@ -454,10 +489,17 @@ export class ProviderManager {
       const active = this.#summaries(store, kind, live).find(p => p.id === id)?.enabled;
       const profile: ProviderProfile = { ...existing, id, kind, name: name.trim(), config: structuredClone(config), ...metadata };
       if (profile.authBinding) {
-        if (kind !== "codex" || !codexOfficial(profile.config)) throw new ProviderError("ChatGPT 托管账号只适用于 Codex 官方配置");
-        const accountId = profile.authBinding.accountId || await this.#oauth.defaultId();
-        if (!(await this.#oauth.list()).some(account => account.id === accountId)) throw new ProviderError("请先添加或选择可用的 ChatGPT 账号");
-        profile.config.auth = {}; profile.category = "official";
+        if (profile.authBinding.authProvider === "codex_oauth") {
+          if (kind !== "codex" || !codexOfficial(profile.config)) throw new ProviderError("ChatGPT 托管账号只适用于 Codex 官方配置");
+          const accountId = profile.authBinding.accountId || await this.#oauth.defaultId();
+          if (!(await this.#oauth.list()).some(account => account.id === accountId)) throw new ProviderError("请先添加或选择可用的 ChatGPT 账号");
+          profile.config.auth = {}; profile.category = "official";
+        } else if (profile.authBinding.authProvider === "claude_oauth") {
+          if (kind !== "claude" || !claudeOfficial(profile.config)) throw new ProviderError("Claude 托管账号只适用于 Claude Code 官方配置");
+          const accountId = profile.authBinding.accountId;
+          if (!accountId || !(await this.#claudeOauth.list(this.paths.claude)).some(account => account.id === accountId)) throw new ProviderError("请先添加或选择可用的 Claude 账号");
+          profile.category = "official";
+        }
       }
       if (kind === "codex" && !profile.category) profile.category = codexOfficial(config) ? "official" : "custom";
       if (kind === "claude") profile.category = claudeOfficial(config) ? "official" : (profile.category && profile.category !== "official" ? profile.category : "custom");
@@ -552,21 +594,299 @@ export class ProviderManager {
       return { preferences: store.proxyPreferences, ...this.#proxy.status, takeover: this.proxyTakeoverActive };
     });
   }
-  oauth(operation: string, id = ""): Promise<unknown> {
+  #ensureManagedProfile(store: Store, kind: "codex" | "claude", accountId: string, label: string, updateName = false): ProviderProfile {
+    const authProvider: ManagedAuthProvider = kind === "codex" ? "codex_oauth" : "claude_oauth";
+    let profile = store.providers.find(p => p.kind === kind && p.authBinding?.authProvider === authProvider && p.authBinding.accountId === accountId);
+    const trimmed = label.trim().slice(0, 80) || (kind === "codex" ? "ChatGPT 账号" : "Claude 账号");
+    if (profile) {
+      if (updateName || !profile.name.trim()) profile.name = trimmed;
+      return profile;
+    }
+    const existingCount = store.providers.filter(p => p.kind === kind).length;
+    profile = {
+      id: randomUUID(),
+      kind,
+      name: trimmed,
+      category: "official",
+      sortIndex: existingCount,
+      config: kind === "codex" ? { auth: {}, config: "" } : { env: {} },
+      authBinding: { source: "managed_account", authProvider, accountId },
+    };
+    store.providers.push(profile);
+    return profile;
+  }
+
+  #ensureNativeOfficialProfile(store: Store, kind: "codex" | "claude"): ProviderProfile {
+    let profile = store.providers.find(p => p.kind === kind && !p.authBinding && (kind === "codex" ? codexOfficial(p.config) : claudeOfficial(p.config)));
+    if (profile) return profile;
+    const existingCount = store.providers.filter(p => p.kind === kind).length;
+    profile = {
+      id: randomUUID(),
+      kind,
+      name: kind === "codex" ? "OpenAI 官方" : "Claude 官方订阅",
+      category: "official",
+      sortIndex: existingCount,
+      config: kind === "codex" ? { auth: {}, config: "" } : { env: {} },
+    };
+    store.providers.push(profile);
+    return profile;
+  }
+
+  async #buildAccountsState(store: Store, kind: "codex" | "claude", live: ObjectValue): Promise<ManagedAccountsState> {
+    const activeProfile = store.providers.find(p => p.kind === kind && p.id === store.current[kind]);
+    const nativeProfile = store.providers.find(p => p.kind === kind && !p.authBinding && (kind === "codex" ? codexOfficial(p.config) : claudeOfficial(p.config)));
+    if (kind === "codex") {
+      const [accounts, defaultId, nativeLogin] = await Promise.all([
+        this.#oauth.list(),
+        this.#oauth.defaultId(),
+        this.#oauth.inspectNative(live.auth),
+      ]);
+      const isManaged = activeProfile?.authBinding?.authProvider === "codex_oauth";
+      const isOfficial = activeProfile ? codexOfficial(activeProfile.config) : false;
+      const activeMode: ManagedAccountsState["activeMode"] = isManaged ? "managed" : isOfficial ? "native" : "third_party";
+      const activeAccountId = isManaged ? (activeProfile!.authBinding!.accountId || defaultId || null)
+        : isOfficial ? (nativeLogin?.savedAccountId ?? null) : null;
+      const rows: ManagedAccountEntry[] = accounts.map((a: OAuthAccount) => {
+        const bound = store.providers.find(p => p.kind === "codex" && p.authBinding?.authProvider === "codex_oauth" && p.authBinding.accountId === a.id);
+        return {
+          id: a.id,
+          kind: "codex",
+          label: a.displayName || a.email || a.workspace,
+          email: a.email,
+          ...(a.displayName ? { displayName: a.displayName } : {}),
+          detail: a.displayName && a.email ? a.email : a.workspace,
+          ...(a.planType ? { planType: a.planType } : {}),
+          authenticatedAt: a.authenticatedAt,
+          isDefault: a.isDefault,
+          active: activeAccountId === a.id,
+          providerId: bound?.id ?? null,
+        };
+      });
+      return {
+        kind: "codex",
+        activeAccountId,
+        activeMode,
+        activeProviderId: store.current.codex ?? null,
+        nativeProviderId: nativeProfile?.id ?? null,
+        nativeLogin,
+        accounts: rows,
+      };
+    }
+    const [accounts, nativeLogin] = await Promise.all([
+      this.#claudeOauth.list(this.paths.claude),
+      this.#claudeOauth.inspectSystemDefault(this.paths.claude),
+    ]);
+    const isManaged = activeProfile?.authBinding?.authProvider === "claude_oauth";
+    const isOfficial = activeProfile ? claudeOfficial(activeProfile.config) : false;
+    const activeMode: ManagedAccountsState["activeMode"] = isManaged ? "managed" : isOfficial ? "native" : "third_party";
+    const activeAccountId = isManaged ? (activeProfile!.authBinding!.accountId ?? null) : null;
+    const rows: ManagedAccountEntry[] = accounts.map((a: ClaudeOAuthAccount) => {
+      const bound = store.providers.find(p => p.kind === "claude" && p.authBinding?.authProvider === "claude_oauth" && p.authBinding.accountId === a.id);
+      return {
+        id: a.id,
+        kind: "claude",
+        label: a.displayName || a.email,
+        email: a.email,
+        ...(a.displayName ? { displayName: a.displayName } : {}),
+        ...(a.displayName && a.email ? { detail: a.email } : a.organizationName ? { detail: a.organizationName } : {}),
+        ...(a.planType ? { planType: a.planType } : {}),
+        authenticatedAt: a.authenticatedAt,
+        ...(a.needsSignIn ? { needsSignIn: true } : {}),
+        active: activeAccountId === a.id,
+        providerId: bound?.id ?? null,
+      };
+    });
+    return {
+      kind: "claude",
+      activeAccountId,
+      activeMode,
+      activeProviderId: store.current.claude ?? null,
+      nativeProviderId: nativeProfile?.id ?? null,
+      nativeLogin,
+      accounts: rows,
+    };
+  }
+
+  accountsState(kind: "codex" | "claude"): Promise<ManagedAccountsState> {
+    return this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#sync(store, kind);
+      await atomicWrite(this.#file, json(store));
+      return this.#buildAccountsState(store, kind, live);
+    });
+  }
+
+  selectAccount(kind: "codex" | "claude", accountId: string | null): Promise<{ accounts: ManagedAccountsState; providers: ProviderSummary[] }> {
+    return this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#sync(store, kind);
+      let profile: ProviderProfile;
+      if (accountId) {
+        if (kind === "codex") {
+          const account = (await this.#oauth.list()).find(a => a.id === accountId);
+          if (!account) throw new ProviderError("ChatGPT 账号不存在，请刷新列表");
+          profile = this.#ensureManagedProfile(store, "codex", account.id, account.displayName || account.email || account.workspace);
+        } else {
+          const account = (await this.#claudeOauth.list(this.paths.claude)).find(a => a.id === accountId);
+          if (!account) throw new ProviderError("Claude 账号不存在，请刷新列表");
+          if (account.needsSignIn) throw new ProviderError("此 Claude 账号需要重新登录");
+          profile = this.#ensureManagedProfile(store, "claude", account.id, account.displayName || account.email);
+        }
+      } else {
+        profile = this.#ensureNativeOfficialProfile(store, kind);
+      }
+      if (store.current[kind] !== profile.id) {
+        await this.#apply(store, profile, live, true);
+      } else {
+        await atomicWrite(this.#file, json(store));
+      }
+      const nextLive = await this.#live(kind);
+      return {
+        accounts: await this.#buildAccountsState(store, kind, nextLive),
+        providers: this.#summaries(store, kind, nextLive),
+      };
+    });
+  }
+
+  renameAccount(kind: "codex" | "claude", accountId: string, displayName: string): Promise<{ accounts: ManagedAccountsState; providers: ProviderSummary[] }> {
+    return this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#sync(store, kind);
+      let nextLabel = displayName.trim();
+      if (kind === "codex") {
+        const list = await this.#oauth.rename(accountId, displayName);
+        const item = list.find(a => a.id === accountId);
+        if (!item) throw new ProviderError("ChatGPT 账号不存在");
+        nextLabel = item.displayName || item.email || item.workspace;
+      } else {
+        const list = await this.#claudeOauth.rename(accountId, displayName, this.paths.claude);
+        const item = list.find(a => a.id === accountId);
+        if (!item) throw new ProviderError("Claude 账号不存在");
+        nextLabel = item.displayName || item.email;
+      }
+      this.#ensureManagedProfile(store, kind, accountId, nextLabel, true);
+      await atomicWrite(this.#file, json(store));
+      return {
+        accounts: await this.#buildAccountsState(store, kind, live),
+        providers: this.#summaries(store, kind, live),
+      };
+    });
+  }
+
+  removeAccount(kind: "codex" | "claude", accountId: string): Promise<{ accounts: ManagedAccountsState; providers: ProviderSummary[] }> {
+    return this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#sync(store, kind);
+      const authProvider: ManagedAuthProvider = kind === "codex" ? "codex_oauth" : "claude_oauth";
+      const active = store.providers.find(p => p.kind === kind && p.id === store.current[kind]);
+      const defaultId = kind === "codex" ? await this.#oauth.defaultId() : undefined;
+      if (active?.authBinding?.authProvider === authProvider && (active.authBinding.accountId || defaultId) === accountId) {
+        throw new ProviderError("请先切换到其他账号或供应商，再移除此账号");
+      }
+      store.providers = store.providers.filter(p => !(p.kind === kind && p.authBinding?.authProvider === authProvider && p.authBinding.accountId === accountId));
+      if (kind === "codex") await this.#oauth.remove(accountId);
+      else await this.#claudeOauth.remove(accountId, this.paths.claude);
+      await atomicWrite(this.#file, json(store));
+      return {
+        accounts: await this.#buildAccountsState(store, kind, live),
+        providers: this.#summaries(store, kind, live),
+      };
+    });
+  }
+
+  /** Interactive Claude CLI OAuth login runs outside the short file-mutation lock, then registers & syncs under lock. */
+  async loginClaudeAccount(options: {
+    targetId?: string;
+    env?: NodeJS.ProcessEnv;
+    onAuthorizationUrl?: (url: string) => void;
+    activate?: boolean;
+  } = {}): Promise<{ account: ClaudeOAuthAccount; accounts: ManagedAccountsState; providers: ProviderSummary[] }> {
+    const account = await this.#claudeOauth.login({
+      systemClaudeDir: this.paths.claude,
+      ...(options.targetId ? { targetId: options.targetId } : {}),
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.onAuthorizationUrl ? { onAuthorizationUrl: options.onAuthorizationUrl } : {}),
+    });
+    const synced = await this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#sync(store, "claude");
+      const profile = this.#ensureManagedProfile(store, "claude", account.id, account.displayName || account.email, !options.targetId);
+      if (options.activate === true) {
+        await this.#apply(store, profile, live, true);
+      } else {
+        await atomicWrite(this.#file, json(store));
+      }
+      const nextLive = await this.#live("claude");
+      return {
+        accounts: await this.#buildAccountsState(store, "claude", nextLive),
+        providers: this.#summaries(store, "claude", nextLive),
+      };
+    });
+    return { account, ...synced };
+  }
+
+  cancelClaudeLogin(): Promise<void> {
+    return this.#claudeOauth.cancelLogin();
+  }
+
+  async activeClaudeConfigDir(): Promise<string> {
+    const store = await this.#load().catch(() => ({ version: 1 as const, providers: [] as ProviderProfile[], current: {} as Partial<Record<AgentKind, string>> }));
+    const active = store.providers.find(p => p.kind === "claude" && p.id === store.current.claude);
+    if (active?.authBinding?.authProvider === "claude_oauth" && active.authBinding.accountId) {
+      return this.#claudeOauth.profileHome(active.authBinding.accountId);
+    }
+    return this.paths.claude;
+  }
+
+  async claudeConfigDirs(): Promise<string[]> {
+    const homes = await this.#claudeOauth.allProfileHomes();
+    return [...new Set([this.paths.claude, ...homes])];
+  }
+
+  oauth(operation: string, id = "", extra = ""): Promise<unknown> {
     return this.#run(async () => {
       if (operation === "list") return this.#oauth.list();
       if (operation === "start") return this.#oauth.start(id || undefined);
-      if (operation === "poll") return this.#oauth.poll(id);
+      if (operation === "poll") {
+        const result = await this.#oauth.poll(id);
+        if (!result.pending && result.accountId) {
+          const store = await this.#load();
+          const account = (await this.#oauth.list()).find(a => a.id === result.accountId);
+          if (account) {
+            this.#ensureManagedProfile(store, "codex", account.id, account.displayName || account.email || account.workspace);
+            await atomicWrite(this.#file, json(store));
+          }
+        }
+        return result;
+      }
       if (operation === "cancel") { this.#oauth.cancel(id); return {}; }
       if (operation === "import") {
         const auth = parseObject(await read(join(this.paths.codex, "auth.json")), "Codex auth.json");
-        await this.#oauth.importNative(auth); return this.#oauth.list();
+        const importedId = await this.#oauth.importNative(auth);
+        const list = await this.#oauth.list();
+        const account = list.find(a => a.id === importedId);
+        if (account) {
+          const store = await this.#load();
+          this.#ensureManagedProfile(store, "codex", account.id, account.displayName || account.email || account.workspace);
+          await atomicWrite(this.#file, json(store));
+        }
+        return list;
+      }
+      if (operation === "rename") {
+        const list = await this.#oauth.rename(id, extra);
+        const account = list.find(a => a.id === id);
+        if (account) {
+          const store = await this.#load();
+          this.#ensureManagedProfile(store, "codex", account.id, account.displayName || account.email || account.workspace, true);
+          await atomicWrite(this.#file, json(store));
+        }
+        return list;
       }
       if (operation === "default") { await this.#oauth.setDefault(id); return this.#oauth.list(); }
       if (operation === "remove") {
         const store = await this.#load();
         const defaultId = await this.#oauth.defaultId();
-        if (store.providers.some(p => p.authBinding && (p.authBinding.accountId || defaultId) === id)) throw new ProviderError("此账号仍被供应商使用，请先在卡片中取消绑定或选择其他账号");
+        if (store.providers.some(p => p.authBinding?.authProvider === "codex_oauth" && (p.authBinding.accountId || defaultId) === id)) throw new ProviderError("此账号仍被供应商使用，请先在卡片中取消绑定或选择其他账号");
         await this.#oauth.remove(id); return this.#oauth.list();
       }
       throw new ProviderError("未知账号操作");
@@ -743,7 +1063,11 @@ export class ProviderManager {
       store.current.codex = profile.id;
     } else if (profile.kind === "claude") {
       const outgoing = (await this.#load()).providers.find(p => p.kind === "claude" && p.id === store.current.claude)?.config;
-      desired.push({ path: join(this.paths.claude, "settings.json"), after: json(prepareClaude(profile.config, live, outgoing)) });
+      const nextClaude = prepareClaude(profile.config, live, outgoing);
+      desired.push({ path: join(this.paths.claude, "settings.json"), after: json(nextClaude) });
+      if (profile.authBinding?.authProvider === "claude_oauth" && profile.authBinding.accountId) {
+        desired.push({ path: join(this.#claudeOauth.profileHome(profile.authBinding.accountId), "settings.json"), after: json(nextClaude) });
+      }
       store.current.claude = profile.id;
     } else {
       desired.push({ path: join(this.paths.dsh, "cordis.patch.yml"), after: profile.config.patch as string });

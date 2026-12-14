@@ -2075,6 +2075,205 @@ private slots:
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }
+
+    // MULTI-ACCOUNT-DOCK-01: Codex, Claude Code and Antigravity surface tactile inline multi-account
+    // slot grids, dashed "+" ghost slots, header quick-switch avatar stacks and one-click switching.
+    void multiAccountDocksSwitchAndGuideVisually() {
+        QTemporaryDir root;
+        QVERIFY(root.isValid());
+        QDir().mkpath(root.filePath("packages/host/dist"));
+        QFile file(root.filePath("packages/host/dist/desktop-bridge.js"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"JS(
+const out = value => process.stdout.write(JSON.stringify(value) + "\n");
+let codexActive = "acc-work";
+let agyActive = "agy-1";
+const codexState = () => ({
+  kind: "codex",
+  activeMode: "managed",
+  activeAccountId: codexActive,
+  accounts: [
+    { id: "acc-work", label: "work@team.com", email: "work@team.com", planType: "plus", detail: "Team Workspace", active: codexActive === "acc-work", providerId: "prov-work" },
+    { id: "acc-personal", label: "me@home.com", email: "me@home.com", planType: "pro", detail: "Personal", active: codexActive === "acc-personal", providerId: "prov-personal" }
+  ]
+});
+const codexProviders = () => ([
+  { id: "prov-work", name: "work@team.com", kind: "codex", mode: "exclusive", category: "official", enabled: codexActive === "acc-work", subscriptionSupported: true, authProvider: "codex_oauth", authAccountId: "acc-work" },
+  { id: "prov-personal", name: "me@home.com", kind: "codex", mode: "exclusive", category: "official", enabled: codexActive === "acc-personal", subscriptionSupported: true, authProvider: "codex_oauth", authAccountId: "acc-personal" },
+  { id: "openrouter", name: "OpenRouter", kind: "codex", mode: "exclusive", category: "aggregator", enabled: false, subscriptionSupported: false, websiteUrl: "https:\/\/openrouter.ai" }
+]);
+const claudeState = () => ({
+  kind: "claude",
+  activeMode: "native",
+  nativeProviderId: "claude-official",
+  nativeLogin: { email: "dev@anthropic.example", planType: "max_5x", organizationName: "Orbis Lab" },
+  accounts: []
+});
+const agyAccounts = () => ([
+  { id: "agy-1", label: "alice@gmail.com", email: "alice@gmail.com", authMethod: "oauth-personal", active: agyActive === "agy-1", hasVaultKey: false },
+  { id: "agy-2", label: "Work Vertex", email: "bob@company.com", authMethod: "oauth-business", gcpProject: "orbis-prod", gcpLocation: "us-central1", active: agyActive === "agy-2", hasVaultKey: false }
+]);
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    out({
+      id,
+      result: {
+        hostId: "fixture-multi",
+        hostName: "Fixture",
+        devices: [{ deviceId: "phone-1", label: "iPhone", path: "lan", createdAt: 1 }],
+        agentEnablement: {
+          revision: 1,
+          agents: [
+            { kind: "codex", label: "Codex", enabled: true },
+            { kind: "claude", label: "Claude Code", enabled: true },
+            { kind: "agy", label: "Antigravity CLI", enabled: true }
+          ]
+        },
+        agentVersionRequirements: {
+          codex: { kind: "reference", version: "0.167.0" },
+          claude: { kind: "minimum", version: "2.1.287" },
+          agy: { kind: "minimum", version: "1.5.17" }
+        },
+        agySetup: { source: "saved", installed: true, authMethod: "oauth-personal", verification: "verified", activeAccountId: agyActive, accounts: agyAccounts() }
+      }
+    });
+    out({ event: "state", state: "connected" });
+    out({ event: "claudeStatus", installed: true, compatible: true, version: "2.1.300", minimumVersion: "2.1.287" });
+    out({ event: "status", runtimeCount: 0, devices: [{ deviceId: "phone-1", label: "iPhone", path: "lan", createdAt: 1 }],
+          model: { domains: [{ domain: "backends", value: { backends: [
+            { kind: "codex", ready: true, launchable: true, runtimeCount: 0 },
+            { kind: "claude", ready: true, launchable: true, runtimeCount: 0 },
+            { kind: "agy", ready: true, launchable: true, runtimeCount: 0 }
+          ] } }] } });
+    return;
+  }
+  if (method === "provider.list") {
+    out({ id, result: params.kind === "codex" ? codexProviders() : [{ id: "claude-official", name: "Claude Official", kind: "claude", mode: "exclusive", category: "official", enabled: true, subscriptionSupported: true }] });
+    return;
+  }
+  if (method === "provider.presets") { out({ id, result: [] }); return; }
+  if (method === "provider.accounts.state") {
+    out({ id, result: params.kind === "codex" ? codexState() : claudeState() });
+    return;
+  }
+  if (method === "provider.accounts.select") {
+    codexActive = params.accountId || "acc-work";
+    out({ id, result: { accounts: codexState(), providers: codexProviders() } });
+    return;
+  }
+  if (method === "provider.claude.login.start") {
+    out({ id, result: { started: true } });
+    setTimeout(() => out({ event: "claudeLoginUrl", authorizationUrl: "https:\/\/claude.ai/oauth/authorize?client_id=fixture" }), 20);
+    return;
+  }
+  if (method === "provider.claude.login.cancel") {
+    out({ id, result: { cancelled: true } });
+    return;
+  }
+  if (method === "agy.accounts.select") {
+    agyActive = params.accountId;
+    out({ id, result: { source: "saved", installed: true, authMethod: agyActive === "agy-2" ? "oauth-business" : "oauth-personal", verification: "verified", activeAccountId: agyActive, accounts: agyAccounts() } });
+    return;
+  }
+  if (method === "shutdown") { out({ id, result: {} }); process.exit(0); }
+  out({ id, result: {} });
+});
+)JS");
+        file.close();
+
+        const auto desktop = root.filePath("desktop");
+        QDir().mkpath(desktop);
+        HostController controller(root.path(), desktop, root.filePath("state"), desktop, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_fixture";
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&](const QList<QQmlError> &warnings) {
+            qmlWarnings.append(warnings);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(desktop + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1120, 820);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady(), 10000);
+        const auto screenshotDir = qEnvironmentVariable("ORBIS_MULTI_ACCOUNT_SCREENSHOT_DIR");
+
+        // 1. Codex: 2 managed accounts appear in inline dock (NOT duplicated in API providers), plus dashed "+" slot and header avatar stack pill.
+        QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, QString("codex"))));
+        auto *detail = findVisualItem(window->contentItem(), "agentDetail");
+        QVERIFY(detail);
+        QTRY_VERIFY(findVisualItem(detail, "accountCard-codex-acc-work") != nullptr);
+        auto *codexDock = findVisualItem(detail, "accountSwitcherDock-codex");
+        auto *codexAddSlot = findVisualItem(detail, "addAccountSlot-codex");
+        auto *headerPill = findVisualItem(detail, "headerAccountSwitchPill");
+        QVERIFY(codexDock && codexDock->isVisible());
+        QVERIFY(codexAddSlot && codexAddSlot->isVisible());
+        QVERIFY(headerPill && headerPill->isVisible());
+        // Managed Codex accounts stay in the account dock; only OpenRouter appears in the lower API provider list.
+        QTRY_VERIFY(findVisualItem(detail, "providerRow-openrouter") != nullptr);
+        QVERIFY(findVisualItem(detail, "providerRow-prov-work") == nullptr);
+        QVERIFY(findVisualItem(detail, "providerRow-prov-personal") == nullptr);
+        controller.m_providerQuotas.insert("codex:prov-work", QVariantMap{{"fiveHour", 84}, {"sevenDay", 62}});
+        emit controller.providersChanged();
+        QTest::qWait(60);
+        if (!screenshotDir.isEmpty()) {
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-codex-accounts-light.png"));
+        }
+        // One-click switch to the second Codex account.
+        controller.selectAccount("codex", "acc-personal");
+        QTRY_COMPARE(controller.codexAccounts().value("activeAccountId").toString(), QString("acc-personal"));
+
+        // 2. Claude Code: even with 1 native login, the roster pill + dashed "+" slot make multi-account obvious.
+        QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, QString("claude"))));
+        QTRY_VERIFY(findVisualItem(detail, "accountCard-claude-__native__") != nullptr);
+        auto *claudeAddSlot = findVisualItem(detail, "addAccountSlot-claude");
+        QVERIFY(claudeAddSlot && claudeAddSlot->isVisible());
+        QVERIFY(headerPill->isVisible());
+        if (!screenshotDir.isEmpty()) {
+            QTest::qWait(60);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-claude-accounts-light.png"));
+        }
+        controller.startClaudeLogin();
+        QTRY_VERIFY(findVisualItem(detail, "claudeInlineLoginDrawer") && findVisualItem(detail, "claudeInlineLoginDrawer")->isVisible());
+        QTRY_VERIFY(findVisualItem(detail, "claudeCopyLoginUrl") && findVisualItem(detail, "claudeCopyLoginUrl")->isVisible());
+        controller.cancelClaudeLogin();
+        QTRY_VERIFY(!controller.claudeLogin().value("inProgress").toBool());
+
+        // 3. Antigravity (AGY): inline 2-account dock, one-click switch, and adding another Google account stays enabled while AGY is active.
+        QVERIFY(QMetaObject::invokeMethod(window, "goAgent", Q_ARG(QVariant, QString("agy"))));
+        QTRY_VERIFY(findVisualItem(detail, "accountCard-agy-agy-1") != nullptr);
+        QTRY_VERIFY(findVisualItem(detail, "accountCard-agy-agy-2") != nullptr);
+        auto *agyAddSlot = findVisualItem(detail, "addAccountSlot-agy");
+        QVERIFY(agyAddSlot && agyAddSlot->isVisible());
+        QVERIFY(headerPill->isVisible());
+        if (!screenshotDir.isEmpty()) {
+            QTest::qWait(60);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-agy-accounts-light.png"));
+            if (auto *themeObj = engine.singletonInstance<QObject *>("Orbis.Host", "Theme")) {
+                if (auto *prefs = themeObj->property("preferences").value<QObject *>()) prefs->setProperty("mode", "dark");
+            }
+            QTest::qWait(80);
+            QVERIFY(window->grabWindow().save(screenshotDir + "/desktop-agy-accounts-dark.png"));
+        }
+        controller.selectAgyAccount("agy-2");
+        QTRY_COMPARE(controller.agySetup().value("activeAccountId").toString(), QString("agy-2"));
+        auto *agyCard = findVisualItem(detail, "agySetupCard");
+        QVERIFY(agyCard);
+        agyCard->setProperty("addingAccount", true);
+        auto *agyGoogleLogin = findVisualItem(detail, "agyGoogleLogin");
+        QTRY_VERIFY(agyGoogleLogin && agyGoogleLogin->isVisible() && agyGoogleLogin->isEnabled());
+
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
 };
 QTEST_MAIN(OverviewRowHoverTest)
 #include "OverviewRowHoverTest.moc"
