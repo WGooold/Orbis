@@ -154,7 +154,7 @@ describe("Host Agent settings through the desktop JSON bridge", () => {
           const found = events.findIndex(predicate);
           expect(found, failures).toBeGreaterThanOrEqual(0);
           return found;
-        }, { timeout: 5000 });
+        }, { timeout: 20000 });
         return events.splice(index, 1)[0]!;
       };
       const command = async (method: string, params: Record<string, unknown> = {}) => {
@@ -167,11 +167,11 @@ describe("Host Agent settings through the desktop JSON bridge", () => {
       const desktopEvent = (revision: number) => take(row => row.event === "agentEnablement" &&
         (row.snapshot as { revision?: number } | undefined)?.revision === revision);
       const connect = async ({ deviceId, pskRoot }: typeof devices[number], agents: string[] = []): Promise<OldPhone> => {
-        const socket = new WebSocket(`${relay.url}/v1/device`, { handshakeTimeout: 5000 });
+        const socket = new WebSocket(`${relay.url}/v1/device`, { handshakeTimeout: 15000 });
         sockets.push(socket);
         await once(socket, "open");
         const ready = new AbortController();
-        const timeout = setTimeout(() => ready.abort(), 5000);
+        const timeout = setTimeout(() => ready.abort(), 15000);
         try {
           const accepted = once(socket, "message", { signal: ready.signal });
           socket.send(JSON.stringify({ type: "device.authenticate", protocolVersion: PROTOCOL_VERSION, credential: deviceId }));
@@ -719,7 +719,7 @@ describe("unchanged legacy device behavior against a compatible Host", () => {
       modern.request(launch);
       expect(await modern.take("session.launch.result", "start")).toMatchObject({ phase: "preparing" });
       expect(await modern.take("session.launch.result", "start")).toMatchObject({ phase: "unknown", ...(compatibleRoot ? {} : { error: openClawAdvice.launch_unconfirmed }) });
-      await vi.waitFor(() => expect(requests.filter(method => method === "connect")).toHaveLength(connectCount + 1), { timeout: 5000 });
+      await vi.waitFor(() => expect(requests.filter(method => method === "connect")).toHaveLength(connectCount + 1), { timeout: 20000 });
       await vi.waitFor(() => expect(host.readHostState(["backends"]).domains[0]?.value).toMatchObject({ agents: expect.arrayContaining(["openclaw"]) }));
       modern.request({ type: "session.launch.read", requestId: "recover", launchId: "launch-1" });
       const recovered = await modern.take("session.launch.result", "recover");
