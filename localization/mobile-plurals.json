@@ -50,5 +50,9 @@
   "{0} 个阵型草案待启动": "{0} formation draft ready",
   "共 {0} 个协作节点，零 Token 预览中，可点开换将或直接启动": "{0} collaboration node in 0-token preview; open canvas to swap models or start now",
   "{0} 个协作组": "{0} group",
-  "{0} 项任务": "{0} task"
+  "{0} 项任务": "{0} task",
+  "已将 {0} 个文件加入下载队列": "Added {0} file to downloads",
+  "已引用 {0} 个文件": "Cited {0} file",
+  "含 {0} 个较大依赖": "{0} large dependency",
+  "共 {0} 项 · {1}": "{0} item · {1}"
 }

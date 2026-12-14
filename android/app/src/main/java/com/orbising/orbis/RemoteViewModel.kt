@@ -54,6 +54,18 @@ internal interface SharedWorkspaceTestHarness {
     fun onListDirectory(path: String, query: String) { onListDirectory(path) }
     fun onListDirectory(path: String, query: String, offset: Int) { onListDirectory(path, query) }
     fun onLoadMore() {}
+    fun onSetSort(sort: String) {}
+    fun onLocate(path: String, cwd: String?, openPreviewIfFile: Boolean): Boolean = false
+    fun onScanDependencies(path: String) {}
+    fun onFetchResource(
+        path: String,
+        maxBytes: Int,
+        thumbnailMaxPx: Int?,
+        onResult: (SharedWorkspaceResourceFetchResult) -> Unit,
+    ) {
+        onResult(SharedWorkspaceResourceFetchResult.Error(null))
+    }
+    fun onClearLocateNotice() {}
     fun onReadFile(path: String) {}
     fun onRequestThumbnail(entry: SharedWorkspaceEntryUi) {}
     fun onWriteFile(directoryPath: String, fileName: String, bytes: ByteArray) {}
@@ -390,12 +402,46 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun loadMoreSharedWorkspace() {
         sharedWorkspaceTestHarness?.onLoadMore() ?: active()?.loadMoreSharedWorkspace()
     }
+    fun setSharedWorkspaceSort(sort: String) {
+        val normalized = normalizeSharedWorkspaceSort(sort)
+        sharedWorkspaceTestHarness?.onSetSort(normalized) ?: active()?.setSharedWorkspaceSort(normalized)
+    }
+    fun toggleSharedWorkspaceSort() {
+        val next = if (state.value.sharedWorkspaceSort == "modified") "name" else "modified"
+        setSharedWorkspaceSort(next)
+    }
     fun readSharedWorkspaceFile(path: String) { sharedWorkspaceTestHarness?.onReadFile(path) ?: active()?.readSharedWorkspaceFile(path) }
+    fun fetchSharedWorkspaceResource(
+        path: String,
+        maxBytes: Int = 1536 * 1024,
+        thumbnailMaxPx: Int? = null,
+        onResult: (SharedWorkspaceResourceFetchResult) -> Unit,
+    ) {
+        val harness = sharedWorkspaceTestHarness
+        if (harness != null) {
+            harness.onFetchResource(path, maxBytes, thumbnailMaxPx, onResult)
+            return
+        }
+        val conn = active()
+        if (conn == null) {
+            onResult(SharedWorkspaceResourceFetchResult.Error(null))
+        } else {
+            conn.fetchSharedWorkspaceResource(path, maxBytes, thumbnailMaxPx, onResult)
+        }
+    }
+    fun scanSharedWorkspaceDependencies(path: String) {
+        sharedWorkspaceTestHarness?.onScanDependencies(path) ?: active()?.scanSharedWorkspaceDependencies(path)
+    }
     fun requestSharedWorkspaceThumbnail(entry: SharedWorkspaceEntryUi) { sharedWorkspaceTestHarness?.onRequestThumbnail(entry) ?: active()?.requestSharedWorkspaceThumbnail(entry) }
     fun writeSharedWorkspaceFile(directoryPath: String, fileName: String, bytes: ByteArray) { sharedWorkspaceTestHarness?.onWriteFile(directoryPath, fileName, bytes) ?: active()?.writeSharedWorkspaceFile(directoryPath, fileName, bytes) }
     fun renameSharedWorkspaceEntry(path: String, newName: String) { sharedWorkspaceTestHarness?.onRenameEntry(path, newName) ?: active()?.renameSharedWorkspaceEntry(path, newName) }
     fun clearSharedWorkspaceHighlight() { sharedWorkspaceTestHarness?.onClearHighlight() ?: active()?.clearSharedWorkspaceHighlight() }
-    fun locateInSharedWorkspace(hostPath: String): Boolean = active()?.locateInSharedWorkspace(hostPath) == true
+    fun clearSharedWorkspaceLocateNotice() { sharedWorkspaceTestHarness?.onClearLocateNotice() ?: active()?.clearSharedWorkspaceLocateNotice() }
+    fun locateInSharedWorkspace(hostPath: String, cwd: String? = null, openPreviewIfFile: Boolean = true): Boolean =
+        sharedWorkspaceTestHarness?.onLocate(hostPath, cwd, openPreviewIfFile)
+            ?: (active()?.locateInSharedWorkspace(hostPath, cwd, openPreviewIfFile) == true)
+    fun locateSharedWorkspace(path: String, cwd: String? = null, openPreviewIfFile: Boolean = true): Boolean =
+        locateInSharedWorkspace(path, cwd, openPreviewIfFile)
     fun clearSharedWorkspacePreview() { sharedWorkspaceTestHarness?.onClearPreview() ?: active()?.clearSharedWorkspacePreview() }
 
     fun refreshProviderFacts() = active()?.refreshProviderModel()

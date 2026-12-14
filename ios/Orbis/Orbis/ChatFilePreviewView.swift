@@ -20,6 +20,7 @@ struct ChatFilePreviewCard: View {
     let downloadIdentifier: String
     let canOpen: () -> Bool
     let download: () -> Void
+    var openInWorkspace: (() -> Void)? = nil
     @Environment(\.openChatFilePreview) private var showPage
     @Environment(\.chatVisualActivity) private var activity
     @Environment(\.scenePhase) private var scenePhase
@@ -53,15 +54,25 @@ struct ChatFilePreviewCard: View {
                     .accessibilityIdentifier(selection == nil ? "chat-file-preview-open" : "chat-file-preview-close")
                     OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载原文件"), compact: true, action: download)
                         .accessibilityIdentifier(downloadIdentifier)
+                    if let openInWorkspace {
+                        OrbisIconButton(symbol: "folder", label: L10n.tr("在工作区查看所在目录"), compact: true, action: openInWorkspace)
+                            .accessibilityIdentifier("chat-file-open-workspace")
+                    }
                 }
             } else {
                 // The connected Host has no preview path for this type: the card is the ordinary download.
-                OrbisMotionButton(action: download) {
-                    HStack(spacing: 8) {
-                        OrbisActionSymbol(systemName: "arrow.down.doc")
-                        FileNameText(name: label)
-                    }.font(.orbisLabel()).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
-                }.buttonStyle(NeuButtonStyle()).accessibilityIdentifier(downloadIdentifier)
+                HStack(spacing: 6) {
+                    OrbisMotionButton(action: download) {
+                        HStack(spacing: 8) {
+                            OrbisActionSymbol(systemName: "arrow.down.doc")
+                            FileNameText(name: label)
+                        }.font(.orbisLabel()).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
+                    }.buttonStyle(NeuButtonStyle()).accessibilityIdentifier(downloadIdentifier)
+                    if let openInWorkspace {
+                        OrbisIconButton(symbol: "folder", label: L10n.tr("在工作区查看所在目录"), compact: true, action: openInWorkspace)
+                            .accessibilityIdentifier("chat-file-open-workspace")
+                    }
+                }
             }
             if let selection, !(selection.phase == .ready && format == .mp4) { panel(selection, palette: p) }
         }

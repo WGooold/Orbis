@@ -278,6 +278,366 @@ final class OrbisUITests: XCTestCase {
         capture("sw-12-ipad-split-preview", app: app)
     }
 
+    func testWorkspaceFileNavigationAndDependenciesRegression() {
+        let app = launch("chat", arguments: [
+            "--preview-shared-workspace",
+            "--preview-workspace-nav",
+            "--preview-reduce-motion",
+        ])
+        defer { app.terminate() }
+
+        func tapMarkdownLink(in root: XCUIElement, linkLabel: String, lineAnchor: String, fallbackDx: CGFloat) {
+            let link = root.links.matching(NSPredicate(format: "label CONTAINS %@", linkLabel)).firstMatch
+            if link.waitForExistence(timeout: 3), link.frame.width > 1, link.frame.height > 1 {
+                if link.label.contains(lineAnchor) {
+                    link.coordinate(withNormalizedOffset: CGVector(dx: fallbackDx, dy: 0.5)).tap()
+                } else if link.isHittable {
+                    link.tap()
+                } else {
+                    link.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                }
+                return
+            }
+            let line = root.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", lineAnchor, linkLabel)
+            ).firstMatch
+            XCTAssertTrue(line.waitForExistence(timeout: 5), "应找到包含 \(linkLabel) 的 Markdown 链接行")
+            line.coordinate(withNormalizedOffset: CGVector(dx: fallbackDx, dy: 0.5)).tap()
+        }
+
+        // Step 1: AGY 消息中的多种文件链接、file_reference 卡片与多文件目录分组胶囊 (outputs · 3 个文件)
+        let groupPill = app.buttons["message-workspace-group"].firstMatch
+        XCTAssertTrue(groupPill.waitForExistence(timeout: 10), "包含同目录多文件的 AGY 回复应展示目录分组胶囊")
+        XCTAssertTrue(groupPill.label.contains("outputs"), "分组胶囊应指向 outputs 目录，实际: \(groupPill.label)")
+        XCTAssertTrue(
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "已完成新版分析仪表盘")).firstMatch.waitForExistence(timeout: 5)
+        )
+        XCTAssertTrue(app.buttons["chat-file-open-workspace"].firstMatch.waitForExistence(timeout: 4))
+        settle()
+        capture("ws-nav-01-chat-agy-links", app: app)
+
+        // Step 2: 点击聊天中的 dashboard.html 链接，直接打开 HTML 实时渲染预览与依赖状态条
+        tapMarkdownLink(in: app, linkLabel: "dashboard.html", lineAnchor: "交互报告", fallbackDx: 0.72)
+        let previewBack = app.buttons["sw-preview-back"].firstMatch
+        if !previewBack.waitForExistence(timeout: 3) {
+            let fallbackLine = app.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "交互报告", "dashboard.html")
+            ).firstMatch
+            if fallbackLine.exists {
+                fallbackLine.coordinate(withNormalizedOffset: CGVector(dx: 0.76, dy: 0.5)).tap()
+            }
+        }
+        XCTAssertTrue(previewBack.waitForExistence(timeout: 8), "点击聊天内 HTML 链接应直接打开工作区预览")
+        let previewContainer = app.otherElements["orbis-bottom-sheet"].exists ? app.otherElements["orbis-bottom-sheet"].firstMatch : app
+        XCTAssertTrue(previewContainer.staticTexts["dashboard.html"].waitForExistence(timeout: 5))
+        let depsChip = previewContainer.buttons["sw-deps-chip"].firstMatch
+        XCTAssertTrue(depsChip.waitForExistence(timeout: 6), "HTML 预览顶栏应展示本地依赖芯片")
+        let hasFourDeps = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "依赖", "4"),
+            object: depsChip
+        )
+        XCTAssertEqual(XCTWaiter().wait(for: [hasFourDeps], timeout: 5), .completed)
+        XCTAssertTrue(
+            previewContainer.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "含 1 个较大依赖")).firstMatch.waitForExistence(timeout: 5),
+            "包含超限内联依赖时应展示较大依赖提示条"
+        )
+        XCTAssertTrue(previewContainer.buttons["sw-load-all-deps-inline"].firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(previewContainer.webViews.firstMatch.waitForExistence(timeout: 6), "HTML 预览应挂载 WKWebView")
+        // 等待 WKWebView 完成 ./styles.css 与 ./chart.png 加载并绘制完成
+        Thread.sleep(forTimeInterval: 2.5)
+        capture("ws-nav-02-html-live-preview", app: app)
+
+        // Step 3: 点击依赖芯片展开本地依赖面板，核对各依赖状态并触发“下载文件及依赖”
+        depsChip.tap()
+        XCTAssertTrue(app.staticTexts["本地依赖"].waitForExistence(timeout: 5), "应打开本地依赖底部面板")
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "styles.css")).firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "chart.png")).firstMatch.exists)
+        XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "missing-logo.svg")).firstMatch.exists)
+        let downloadAllDepsBtn = app.buttons["sw-deps-download-all"].firstMatch
+        XCTAssertTrue(downloadAllDepsBtn.waitForExistence(timeout: 4))
+        XCTAssertTrue(downloadAllDepsBtn.label.contains("下载文件及依赖"), "实际: \(downloadAllDepsBtn.label)")
+        settle()
+        capture("ws-nav-03-html-dependencies", app: app)
+
+        downloadAllDepsBtn.tap()
+        Thread.sleep(forTimeInterval: 0.6)
+        if app.staticTexts["本地依赖"].exists {
+            let closeDeps = app.buttons["关闭"].firstMatch
+            if closeDeps.exists && closeDeps.isHittable { closeDeps.tap() }
+        }
+        XCTAssertTrue(app.staticTexts["本地依赖"].waitForNonExistence(timeout: 4), "点击下载文件及依赖后应关闭依赖面板")
+
+        // Step 4: 返回目录，核对已定位在 /Projects/orbis/outputs 并高亮目标文件
+        XCTAssertTrue(previewBack.waitForExistence(timeout: 4))
+        XCTAssertEqual(previewBack.label, "返回目录")
+        previewBack.tap()
+        let wsContainer = app.otherElements["orbis-bottom-sheet"].exists ? app.otherElements["orbis-bottom-sheet"].firstMatch : app
+        XCTAssertTrue(wsContainer.staticTexts["工作区"].waitForExistence(timeout: 5))
+        XCTAssertTrue(wsContainer.buttons["上一级目录"].waitForExistence(timeout: 4))
+        let dashCard = wsContainer.buttons.matching(NSPredicate(format: "label CONTAINS %@", "dashboard.html")).firstMatch
+        let walkthroughCard = wsContainer.buttons.matching(NSPredicate(format: "label CONTAINS %@", "walkthrough.md")).firstMatch
+        let archiveCard = wsContainer.buttons.matching(NSPredicate(format: "label CONTAINS %@", "archive.zip")).firstMatch
+        XCTAssertTrue(dashCard.waitForExistence(timeout: 5))
+        XCTAssertTrue(archiveCard.waitForExistence(timeout: 4))
+        XCTAssertTrue(walkthroughCard.waitForExistence(timeout: 4))
+        settle()
+        capture("ws-nav-04-dir-highlighted", app: app)
+
+        // Step 5: 切换按最新修改排序，再进入多选并勾选 2 项核对批量底栏
+        let sortToggle = wsContainer.buttons["sw-sort-toggle"].firstMatch
+        XCTAssertTrue(sortToggle.waitForExistence(timeout: 4))
+        sortToggle.tap()
+        let sortedByModified = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label == %@", "按名称排序"),
+            object: sortToggle
+        )
+        XCTAssertEqual(XCTWaiter().wait(for: [sortedByModified], timeout: 5), .completed)
+        settle()
+        XCTAssertTrue(dashCard.waitForExistence(timeout: 4))
+        XCTAssertTrue(walkthroughCard.waitForExistence(timeout: 4))
+        if archiveCard.exists {
+            XCTAssertLessThan(dashCard.frame.minY, archiveCard.frame.minY, "按最新修改排序后 dashboard.html 应排在 archive.zip 之上")
+        }
+
+        let multiSelectBtn = wsContainer.buttons["sw-multiselect-toggle"].firstMatch
+        XCTAssertTrue(multiSelectBtn.waitForExistence(timeout: 4))
+        multiSelectBtn.tap()
+        XCTAssertTrue(wsContainer.staticTexts["已选 0 项"].waitForExistence(timeout: 4))
+        dashCard.tap()
+        XCTAssertTrue(wsContainer.staticTexts["已选 1 项"].waitForExistence(timeout: 3))
+        walkthroughCard.tap()
+        XCTAssertTrue(wsContainer.staticTexts["已选 2 项"].waitForExistence(timeout: 3))
+        let batchDownload = wsContainer.buttons["sw-batch-download"].firstMatch
+        let batchReference = wsContainer.buttons["sw-batch-reference"].firstMatch
+        XCTAssertTrue(batchDownload.waitForExistence(timeout: 3))
+        XCTAssertTrue(batchReference.waitForExistence(timeout: 3))
+        XCTAssertTrue(batchDownload.label.contains("下载 (2)"), "实际: \(batchDownload.label)")
+        XCTAssertTrue(batchReference.label.contains("引用 (2)"), "实际: \(batchReference.label)")
+        settle()
+        capture("ws-nav-05-multiselect-batch", app: app)
+
+        wsContainer.buttons["sw-cancel-multiselect"].firstMatch.tap()
+        XCTAssertTrue(wsContainer.staticTexts["工作区"].waitForExistence(timeout: 4))
+
+        // Step 6: 打开 walkthrough.md，验证 Markdown 本地图片渲染、依赖 (2) 芯片与同级切换器
+        XCTAssertTrue(walkthroughCard.waitForExistence(timeout: 4))
+        walkthroughCard.tap()
+        XCTAssertTrue(
+            wsContainer.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "工作区文件导航说明")).firstMatch.waitForExistence(timeout: 6),
+            "应渲染 walkthrough.md 标题"
+        )
+        let localImageBtn = wsContainer.buttons.matching(NSPredicate(format: "label CONTAINS %@", "性能架构图")).firstMatch
+        XCTAssertTrue(localImageBtn.waitForExistence(timeout: 6), "Markdown 相对路径本地图片 ./chart.png 应加载并渲染")
+        XCTAssertFalse(wsContainer.staticTexts["文件缺失"].exists)
+        let mdDepsChip = wsContainer.buttons["sw-deps-chip"].firstMatch
+        XCTAssertTrue(mdDepsChip.waitForExistence(timeout: 5))
+        let hasTwoDeps = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "依赖", "2"),
+            object: mdDepsChip
+        )
+        XCTAssertEqual(XCTWaiter().wait(for: [hasTwoDeps], timeout: 5), .completed)
+        XCTAssertTrue(wsContainer.buttons["sw-sibling-prev"].waitForExistence(timeout: 4))
+        XCTAssertTrue(wsContainer.buttons["sw-sibling-next"].exists)
+        Thread.sleep(forTimeInterval: 1.5)
+        capture("ws-nav-06-markdown-local-image", app: app)
+
+        // Step 7: 点击 walkthrough.md 内相对链接跳转 detail.md，核对返回上一文件栈并回退验证
+        let relLinkCandidate = wsContainer.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "详细设计文档")).firstMatch
+        if relLinkCandidate.exists && !relLinkCandidate.isHittable {
+            let previewScroll = wsContainer.scrollViews.firstMatch
+            if previewScroll.exists { previewScroll.swipeUp() }
+            settle()
+        }
+        tapMarkdownLink(in: wsContainer, linkLabel: "详细设计文档", lineAnchor: "点击相对链接", fallbackDx: 0.82)
+        let detailBody = wsContainer.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "你已通过 Markdown 相对链接")).firstMatch
+        if !detailBody.waitForExistence(timeout: 3) {
+            if relLinkCandidate.exists {
+                relLinkCandidate.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+            }
+        }
+        XCTAssertTrue(detailBody.waitForExistence(timeout: 6), "点击 Markdown 相对链接应跳转至 detail.md")
+        XCTAssertTrue(wsContainer.staticTexts["detail.md"].waitForExistence(timeout: 4))
+        let backToPrevFile = wsContainer.buttons["sw-preview-back"].firstMatch
+        XCTAssertTrue(backToPrevFile.waitForExistence(timeout: 4))
+        XCTAssertEqual(backToPrevFile.label, "返回上一文件")
+        settle()
+        capture("ws-nav-07-markdown-relative-nav", app: app)
+
+        // 回退到 walkthrough.md，再关闭工作区回到聊天页
+        backToPrevFile.tap()
+        XCTAssertTrue(
+            wsContainer.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "工作区文件导航说明")).firstMatch.waitForExistence(timeout: 6),
+            "点击返回上一文件应回退到 walkthrough.md"
+        )
+        XCTAssertEqual(wsContainer.buttons["sw-preview-back"].firstMatch.label, "返回目录")
+        let backToChatBtn = wsContainer.buttons["回对话"].firstMatch
+        if backToChatBtn.waitForExistence(timeout: 3) && backToChatBtn.isHittable {
+            backToChatBtn.tap()
+        } else {
+            wsContainer.buttons["关闭"].firstMatch.tap()
+        }
+        XCTAssertTrue(app.buttons["sw-preview-back"].firstMatch.waitForNonExistence(timeout: 4))
+
+        // Step 8: 回到聊天点击多文件目录分组胶囊 (outputs · 3 个文件)，直接打开 outputs 目录视图
+        let pillInChat = app.buttons["message-workspace-group"].firstMatch
+        XCTAssertTrue(pillInChat.waitForExistence(timeout: 6))
+        pillInChat.tap()
+        XCTAssertTrue(app.staticTexts["工作区"].waitForExistence(timeout: 6), "点击多文件分组胶囊应直接打开工作区目录")
+        let reopenedWs = app.otherElements["orbis-bottom-sheet"].exists ? app.otherElements["orbis-bottom-sheet"].firstMatch : app
+        XCTAssertTrue(reopenedWs.buttons.matching(NSPredicate(format: "label CONTAINS %@", "dashboard.html")).firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(reopenedWs.buttons["上一级目录"].waitForExistence(timeout: 4))
+        XCTAssertFalse(reopenedWs.buttons["sw-preview-back"].exists, "点击目录分组胶囊不应打开单个文件预览")
+        settle()
+        capture("ws-nav-08-chat-group-pill", app: app)
+    }
+
+    func testOfflineDownloadsDependenciesAndExportRegression() {
+        // Part 1: Workspace smart dependency buttons hide "加载全部依赖" and unlock Export once downloaded.
+        let wsApp = launch("chat", arguments: [
+            "--preview-shared-workspace",
+            "--preview-workspace-nav",
+            "--preview-reduce-motion",
+        ])
+        defer { wsApp.terminate() }
+
+        let groupPill = wsApp.buttons["message-workspace-group"].firstMatch
+        XCTAssertTrue(groupPill.waitForExistence(timeout: 10))
+
+        let dashLink = wsApp.links.matching(NSPredicate(format: "label CONTAINS %@", "dashboard.html")).firstMatch
+        if dashLink.waitForExistence(timeout: 3), dashLink.isHittable {
+            dashLink.tap()
+        } else {
+            let line = wsApp.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "交互报告", "dashboard.html")
+            ).firstMatch
+            XCTAssertTrue(line.waitForExistence(timeout: 5))
+            line.coordinate(withNormalizedOffset: CGVector(dx: 0.76, dy: 0.5)).tap()
+        }
+
+        let previewBack = wsApp.buttons["sw-preview-back"].firstMatch
+        XCTAssertTrue(previewBack.waitForExistence(timeout: 8))
+        let previewContainer = wsApp.otherElements["orbis-bottom-sheet"].exists ? wsApp.otherElements["orbis-bottom-sheet"].firstMatch : wsApp
+        let depsChip = previewContainer.buttons["sw-deps-chip"].firstMatch
+        XCTAssertTrue(depsChip.waitForExistence(timeout: 6))
+
+        // Before download: large dependency is unloaded -> both "加载全部依赖" and "下载文件及依赖" are shown.
+        depsChip.tap()
+        XCTAssertTrue(wsApp.staticTexts["本地依赖"].waitForExistence(timeout: 5))
+        let loadAllBtn = wsApp.buttons["sw-deps-load-all"].firstMatch
+        let downloadAllBtn = wsApp.buttons["sw-deps-download-all"].firstMatch
+        XCTAssertTrue(loadAllBtn.waitForExistence(timeout: 4), "存在未加载的大依赖时应展示「加载全部依赖」按钮")
+        XCTAssertTrue(downloadAllBtn.waitForExistence(timeout: 4), "尚未全部下载时应展示「下载文件及依赖」按钮")
+        XCTAssertFalse(wsApp.buttons["sw-deps-export-standalone-html"].exists)
+        XCTAssertFalse(wsApp.buttons["sw-deps-export-zip"].exists)
+        settle()
+        capture("ws-deps-smart-before-download", app: wsApp)
+
+        // Trigger download of dashboard.html + all existing dependencies, then wait for large-dep banner to clear.
+        downloadAllBtn.tap()
+        XCTAssertTrue(wsApp.staticTexts["本地依赖"].waitForNonExistence(timeout: 5))
+        let largeDepBanner = previewContainer.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "含 1 个较大依赖")).firstMatch
+        XCTAssertTrue(largeDepBanner.waitForNonExistence(timeout: 10), "全量下载完成后大依赖提示条应消失")
+
+        // Reopen dependency sheet: "加载全部依赖" & "下载文件及依赖" are hidden; "已全部下载" & Export buttons appear.
+        depsChip.tap()
+        XCTAssertTrue(wsApp.staticTexts["本地依赖"].waitForExistence(timeout: 5))
+        XCTAssertTrue(wsApp.descendants(matching: .any)["sw-deps-all-downloaded"].firstMatch.waitForExistence(timeout: 5), "全部下载完成后应展示「已全部下载」状态")
+        XCTAssertTrue(wsApp.buttons["sw-deps-export-standalone-html"].firstMatch.waitForExistence(timeout: 4), "HTML 全部下载后应展示「导出单文件 HTML」")
+        XCTAssertTrue(wsApp.buttons["sw-deps-export-zip"].firstMatch.waitForExistence(timeout: 4), "全部下载后应展示「打包分享 (.zip)」")
+        XCTAssertFalse(wsApp.buttons["sw-deps-load-all"].exists, "全部下载完成后应隐藏「加载全部依赖」")
+        XCTAssertFalse(wsApp.buttons["sw-deps-download-all"].exists, "全部下载完成后应隐藏「下载文件及依赖」")
+        settle()
+        capture("ws-deps-smart-after-download-export", app: wsApp)
+        wsApp.terminate()
+
+        // Part 2: 100% Offline Downloads reader (no Host) renders local HTML CSS/PNG, Markdown images/links, and Share/Export menu.
+        let offlineApp = launch("downloads", arguments: [
+            "--preview-offline-downloads",
+            "--preview-reduce-motion",
+        ])
+        defer { offlineApp.terminate() }
+
+        let dashboardCard = offlineApp.buttons["download-card-offline-dashboard"].firstMatch
+        XCTAssertTrue(dashboardCard.waitForExistence(timeout: 8), "离线下载页应列出已下载的 dashboard.html")
+        dashboardCard.tap()
+
+        XCTAssertTrue(offlineApp.webViews.firstMatch.waitForExistence(timeout: 8), "离线 HTML 应在安全 WKWebView 中渲染")
+        let shareExportMenu = offlineApp.buttons["download-share-export-menu"].firstMatch
+        XCTAssertTrue(shareExportMenu.waitForExistence(timeout: 6), "含本地依赖的离线 HTML 顶栏应显示分享与导出菜单")
+        Thread.sleep(forTimeInterval: 2.0)
+        capture("offline-downloads-html-rendered", app: offlineApp)
+
+        shareExportMenu.tap()
+        XCTAssertTrue(offlineApp.buttons["导出单文件 HTML"].firstMatch.waitForExistence(timeout: 4), "HTML 导出菜单应提供「导出单文件 HTML」")
+        XCTAssertTrue(offlineApp.buttons["打包分享 (.zip)"].firstMatch.exists, "HTML 导出菜单应提供「打包分享 (.zip)」")
+        XCTAssertTrue(offlineApp.buttons["仅分享原文件"].firstMatch.exists, "HTML 导出菜单应提供「仅分享原文件」")
+        settle()
+        capture("offline-downloads-html-export-menu", app: offlineApp)
+
+        // Dismiss menu cleanly and return to Downloads list.
+        offlineApp.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.85)).tap()
+        XCTAssertTrue(offlineApp.buttons["导出单文件 HTML"].firstMatch.waitForNonExistence(timeout: 4))
+        offlineApp.buttons["返回"].firstMatch.tap()
+
+        // Open downloaded walkthrough.md: verify offline local image, Markdown export menu (ZIP only), and relative link nav.
+        let walkthroughCard = offlineApp.buttons["download-card-offline-walkthrough"].firstMatch
+        XCTAssertTrue(walkthroughCard.waitForExistence(timeout: 5))
+        walkthroughCard.tap()
+        XCTAssertTrue(
+            offlineApp.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "工作区文件导航说明")).firstMatch.waitForExistence(timeout: 6)
+        )
+        XCTAssertTrue(
+            offlineApp.buttons.matching(NSPredicate(format: "label CONTAINS %@", "性能架构图")).firstMatch.waitForExistence(timeout: 6),
+            "离线 Markdown 应从本地已下载文件渲染 ./chart.png"
+        )
+        XCTAssertFalse(offlineApp.staticTexts["未下载此关联文件"].exists)
+        XCTAssertTrue(shareExportMenu.waitForExistence(timeout: 6), "含本地依赖的离线 Markdown 顶栏应显示分享与导出菜单")
+        shareExportMenu.tap()
+        XCTAssertTrue(offlineApp.buttons["打包分享 (.zip)"].firstMatch.waitForExistence(timeout: 4))
+        XCTAssertTrue(offlineApp.buttons["仅分享原文件"].firstMatch.exists)
+        XCTAssertFalse(offlineApp.buttons["导出单文件 HTML"].exists, "Markdown 导出菜单不应显示「导出单文件 HTML」")
+        settle()
+        capture("offline-downloads-markdown-export-menu", app: offlineApp)
+        offlineApp.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.85)).tap()
+        XCTAssertTrue(offlineApp.buttons["打包分享 (.zip)"].firstMatch.waitForNonExistence(timeout: 4))
+
+        // Tap relative Markdown link ./detail.md -> opens detail.md in-place with back stack.
+        let detailLink = offlineApp.links.matching(NSPredicate(format: "label CONTAINS %@", "详细设计文档")).firstMatch
+        if detailLink.waitForExistence(timeout: 3), detailLink.isHittable {
+            detailLink.tap()
+        } else {
+            let linkLine = offlineApp.staticTexts.matching(
+                NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "点击相对链接", "详细设计文档")
+            ).firstMatch
+            XCTAssertTrue(linkLine.waitForExistence(timeout: 5))
+            linkLine.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.5)).tap()
+        }
+        XCTAssertTrue(
+            offlineApp.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "你已通过 Markdown 相对链接")).firstMatch.waitForExistence(timeout: 6),
+            "点击离线 Markdown 相对链接应原位打开已下载的 detail.md"
+        )
+        let backPrev = offlineApp.buttons["返回上一文件"].firstMatch
+        XCTAssertTrue(backPrev.waitForExistence(timeout: 4), "原位跳转后顶栏返回按钮应切换为「返回上一文件」")
+        settle()
+        capture("offline-downloads-markdown-relative-nav", app: offlineApp)
+
+        backPrev.tap()
+        XCTAssertTrue(
+            offlineApp.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "工作区文件导航说明")).firstMatch.waitForExistence(timeout: 5)
+        )
+        offlineApp.buttons["返回"].firstMatch.tap()
+
+        // Plain file with no dependencies keeps direct ShareLink without extra menu tap.
+        let plainCard = offlineApp.buttons["download-card-offline-plain"].firstMatch
+        if !plainCard.isHittable {
+            offlineApp.scrollViews.firstMatch.swipeUp()
+        }
+        XCTAssertTrue(plainCard.waitForExistence(timeout: 5))
+        plainCard.tap()
+        XCTAssertTrue(offlineApp.buttons["分享"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(offlineApp.buttons["download-share-export-menu"].exists)
+    }
+
     // BOT-CARD-01: a tap on the outer padding, not an approval button, selects the original worker.
     func testWorkbenchCardOpensOriginalSessionFromPadding() {
         let app = launch("home", dark: false, arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-reduce-motion"])

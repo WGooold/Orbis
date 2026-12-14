@@ -38,14 +38,37 @@ actor FileReaderWorker {
     private var sweptTemporaryFiles = false
 
     /// FILE-PREVIEW-03: a saved page opens in the offline reader from a digest-checked copy of the local file.
-    func webPage(_ url: URL, name: String, sha256: String?) throws -> ChatFilePreview.WebResource {
+    func webPage(_ url: URL, name: String, sha256: String?, virtualPath: String? = nil) throws -> ChatFilePreview.WebResource {
         guard let format = ChatFilePreview.Format(fileName: name), format.isWeb else { throw unsupported }
         let bytes = try snapshot(url, limit: format.budget, sha256: sha256)
         guard !bytes.isEmpty else { throw unsupported }
         let text = format == .svg ? "image/svg+xml" : "text/html"
         let mime = String(data: bytes, encoding: .utf8) != nil ? text + "; charset=utf-8" : text
-        return .init(path: "page." + (format == .svg ? "svg" : "html"), mimeType: mime, body: bytes,
+        let trimmedVirtual = virtualPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entryPath = (trimmedVirtual?.isEmpty == false ? trimmedVirtual! : "page." + (format == .svg ? "svg" : "html"))
+        return .init(path: entryPath, mimeType: mime, body: bytes,
                      sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+    }
+
+    /// FILE-PREVIEW-03: read and SHA-256 verify a local downloaded dependency asset off the main thread.
+    func readVerifiedAsset(url: URL, sha256: String?, maxBytes: Int = 16 * 1024 * 1024) throws -> Data {
+        try Task.checkCancellation()
+        return try Self.readVerifiedDataSync(url: url, sha256: sha256, maxBytes: maxBytes)
+    }
+
+    nonisolated static func readVerifiedDataSync(url: URL, sha256: String?, maxBytes: Int) throws -> Data {
+        try checkFile(url, maxBytes: maxBytes)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        // Snapshot, rather than mmap or hand a writable Downloads path to a reader.
+        let bytes = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        guard bytes.count > 0, bytes.count <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
+        if let sha256 {
+            guard SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == sha256.lowercased() else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+        }
+        return bytes
     }
 
     func read(_ source: NativeFileReaderSource, format: ChatFilePreview.Format, fullScreen: Bool) async throws -> FileReaderContent {
@@ -106,16 +129,7 @@ actor FileReaderWorker {
     }
 
     private func snapshot(_ url: URL, limit: Int, sha256: String?) throws -> Data {
-        try Self.checkFile(url, maxBytes: limit)
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        // Snapshot, rather than mmap or hand a writable Downloads path to a reader.
-        let bytes = try handle.read(upToCount: limit + 1) ?? Data()
-        guard bytes.count > 0, bytes.count <= limit else { throw unsupported }
-        if let sha256 {
-            guard SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == sha256 else { throw unsupported }
-        }
-        return bytes
+        try Self.readVerifiedDataSync(url: url, sha256: sha256, maxBytes: limit)
     }
 
     private func stage(_ bytes: Data, suffix: String) throws -> ReaderTemporaryFile {
@@ -195,7 +209,9 @@ struct NativeFileReader: View {
                 else { ProgressView().accessibilityLabel(L10n.tr("正在加载预览")) }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            .task {
+            .task(id: source) {
+                content = nil
+                failed = false
                 do {
                     let value = try await FileReaderWorker.shared.read(source, format: format, fullScreen: fullScreen)
                     if !Task.isCancelled { content = value }
@@ -339,6 +355,167 @@ private struct LocalVideoPreview: UIViewControllerRepresentable {
     }
 }
 
+/// Builds a snapshot of verified, completed same-host downloads owned by `transfers`.
+@MainActor
+func offlineDownloadRecords(for hostKey: String, transfers: FileTransfers) -> [OfflineDownloadRecord] {
+    transfers.currentTasks.compactMap { item -> OfflineDownloadRecord? in
+        guard item.direction == "download",
+              item.status == "completed",
+              item.hostKey == hostKey,
+              let verified = transfers.completedLocalDownload(item.id),
+              let localPath = verified.localPath,
+              !localPath.isEmpty else {
+            return nil
+        }
+        return OfflineDownloadRecord(
+            id: verified.id,
+            hostKey: verified.hostKey,
+            sourcePath: verified.sourcePath ?? verified.name,
+            name: verified.name,
+            localPath: localPath,
+            sha256: verified.sha256,
+            size: verified.size
+        )
+    }
+}
+
+/// Off-main-thread exporter for standalone HTML and relative-path-preserving ZIP bundles.
+/// Enforces FILE-PREVIEW-03 file validation and SHA-256 integrity on every read file.
+enum OfflineBundleExportWorker {
+    static func exportStandaloneHTML(
+        mainRecord: OfflineDownloadRecord,
+        allRecords: [OfflineDownloadRecord],
+        maxTotalBytes: Int = 32 * 1024 * 1024
+    ) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            sweepStaleExports()
+            let mainData = try FileReaderWorker.readVerifiedDataSync(
+                url: URL(fileURLWithPath: mainRecord.localPath),
+                sha256: mainRecord.sha256,
+                maxBytes: maxTotalBytes
+            )
+            let bundled = OfflineHTMLBundler.buildStandaloneHTML(
+                mainSourcePath: mainRecord.sourcePath,
+                mainHTMLData: mainData,
+                resolveAsset: { resolvedPath in
+                    guard let matched = findMatchingOfflineDownload(
+                        resolvedPath: resolvedPath,
+                        hostKey: mainRecord.hostKey,
+                        records: allRecords
+                    ) else { return nil }
+                    guard let assetData = try? FileReaderWorker.readVerifiedDataSync(
+                        url: URL(fileURLWithPath: matched.localPath),
+                        sha256: matched.sha256,
+                        maxBytes: 16 * 1024 * 1024
+                    ) else { return nil }
+                    return (assetData, inferredSharedWorkspaceMimeType(for: resolvedPath))
+                },
+                maxTotalBytes: maxTotalBytes
+            )
+            let stem = sanitizedExportStem(from: mainRecord.name, fallback: "page")
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("orbis-export-\(stem).html")
+            try bundled.write(to: url, options: .atomic)
+            return url
+        }.value
+    }
+
+    static func exportZipBundle(
+        mainRecord: OfflineDownloadRecord,
+        dependencies: [OfflineDownloadRecord],
+        maxEntryBytes: Int = 32 * 1024 * 1024,
+        maxTotalBytes: Int = 64 * 1024 * 1024
+    ) async throws -> URL {
+        try await Task.detached(priority: .userInitiated) {
+            sweepStaleExports()
+            let mainData = try FileReaderWorker.readVerifiedDataSync(
+                url: URL(fileURLWithPath: mainRecord.localPath),
+                sha256: mainRecord.sha256,
+                maxBytes: maxEntryBytes
+            )
+            var totalBytes = mainData.count
+            var loadedDeps: [(record: OfflineDownloadRecord, data: Data)] = []
+            for dep in dependencies {
+                guard dep.id != mainRecord.id else { continue }
+                guard let depData = try? FileReaderWorker.readVerifiedDataSync(
+                    url: URL(fileURLWithPath: dep.localPath),
+                    sha256: dep.sha256,
+                    maxBytes: maxEntryBytes
+                ) else { continue }
+                guard totalBytes + depData.count <= maxTotalBytes else { continue }
+                totalBytes += depData.count
+                loadedDeps.append((dep, depData))
+            }
+            let relativeMap = OfflineZipBundler.computeRelativeBundlePaths(
+                mainSourcePath: mainRecord.sourcePath,
+                dependencySourcePaths: loadedDeps.map(\.record.sourcePath)
+            )
+            var zipEntries: [(relativePath: String, data: Data)] = []
+            zipEntries.append((relativeMap[mainRecord.sourcePath] ?? mainRecord.name, mainData))
+            for item in loadedDeps {
+                let rel = relativeMap[item.record.sourcePath] ?? item.record.name
+                zipEntries.append((rel, item.data))
+            }
+            let zipData = OfflineZipBundler.buildZip(entries: zipEntries)
+            let stem = sanitizedExportStem(from: mainRecord.name, fallback: "bundle")
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(stem)-bundle.zip")
+            try zipData.write(to: url, options: .atomic)
+            return url
+        }.value
+    }
+
+    private static func sanitizedExportStem(from fileName: String, fallback: String) -> String {
+        let base = ((fileName as NSString).lastPathComponent as NSString).deletingPathExtension
+        let cleaned = base
+            .replacingOccurrences(of: #"[/\\:*?"<>|\n\r\t]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: " .-"))
+        if cleaned.isEmpty { return fallback }
+        return String(cleaned.prefix(80))
+    }
+
+    private static func sweepStaleExports() {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-600)
+        let entries = (try? fm.contentsOfDirectory(
+            at: fm.temporaryDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey]
+        )) ?? []
+        for entry in entries {
+            let name = entry.lastPathComponent
+            guard name.hasPrefix("orbis-export-") || name.hasSuffix("-bundle.zip") else { continue }
+            if let modified = (try? entry.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               modified < cutoff {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+}
+
+/// Presents a UIKit share sheet cleanly on top of the topmost presented controller (including
+/// inside nested `OrbisSheetViewController` bottom sheets) with iPad popover anchoring.
+@MainActor
+func presentOrbisShareSheet(items: [Any]) {
+    guard !items.isEmpty else { return }
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let keyWindow = scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+        ?? scenes.first?.windows.first
+    guard var presenter = keyWindow?.rootViewController else { return }
+    while let next = presenter.presentedViewController, !next.isBeingDismissed {
+        presenter = next
+    }
+    let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+    if let popover = controller.popoverPresentationController {
+        popover.sourceView = presenter.view
+        popover.sourceRect = CGRect(
+            x: presenter.view.bounds.midX,
+            y: min(presenter.view.bounds.maxY - 24, presenter.view.bounds.minY + 64),
+            width: 1,
+            height: 1
+        )
+        popover.permittedArrowDirections = [.up]
+    }
+    presenter.present(controller, animated: !UIAccessibility.isReduceMotionEnabled)
+}
+
 struct DownloadedFilePage: View {
     static func supportsPreview(_ task: FileTransfer) -> Bool {
         guard task.size > 0 else { return false }
@@ -347,60 +524,345 @@ struct DownloadedFilePage: View {
     }
 
     let task: FileTransfer?
+    var transfers: FileTransfers? = nil
     let back: () -> Void
     @Environment(\.orbisPageActivity) private var activity
     @Environment(\.scenePhase) private var phase
+    @Environment(\.colorScheme) private var scheme
+    @State private var currentTask: FileTransfer?
+    @State private var historyStack: [FileTransfer] = []
+    @State private var markdownReloadToken = UUID()
     @State private var file: URL?
     @State private var unreadable = false
     @State private var officeCopy: ReaderTemporaryFile?
     @State private var preparingOffice = false
+    @State private var downloadedDeps: [FileTransfer] = []
+    @State private var exporting = false
+    @State private var feedbackMessage: String?
+
+    private var activeTask: FileTransfer? { currentTask ?? task }
+    private var palette: OrbisPalette { OrbisPalette(scheme) }
 
     var body: some View {
+        let current = activeTask
+        let currentFormat = current.flatMap { ChatFilePreview.Format(fileName: $0.name) }
         VStack(spacing: 0) {
-            OrbisPageHeader(title: task?.name ?? L10n.tr("预览"), back: back) {
-                if let file, task?.direction == "download" {
-                    ShareLink(item: file) { OrbisActionSymbol(systemName: "square.and.arrow.up").frame(width: 48, height: 48) }
-                        .accessibilityLabel(L10n.tr("分享"))
+            OrbisPageHeader(
+                title: current?.name ?? L10n.tr("预览"),
+                backLabel: historyStack.isEmpty ? L10n.tr("返回") : L10n.tr("返回上一文件"),
+                back: handleBack
+            ) {
+                if exporting {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 48, height: 48)
+                        .accessibilityLabel(L10n.tr("正在打包导出…"))
+                } else if let file, let current, current.direction == "download" {
+                    if downloadedDeps.isEmpty {
+                        ShareLink(item: file) { OrbisActionSymbol(systemName: "square.and.arrow.up").frame(width: 48, height: 48) }
+                            .accessibilityLabel(L10n.tr("分享"))
+                    } else {
+                        Menu {
+                            if currentFormat == .html {
+                                Button {
+                                    exportDownloadedBundle(task: current, deps: downloadedDeps, asStandaloneHTML: true)
+                                } label: {
+                                    Label(L10n.tr("导出单文件 HTML"), systemImage: "doc.richtext")
+                                }
+                                .accessibilityIdentifier("download-export-standalone-html")
+                            }
+                            Button {
+                                exportDownloadedBundle(task: current, deps: downloadedDeps, asStandaloneHTML: false)
+                            } label: {
+                                Label(L10n.tr("打包分享 (.zip)"), systemImage: "doc.zipper")
+                            }
+                            .accessibilityIdentifier("download-export-zip")
+                            Button {
+                                presentOrbisShareSheet(items: [file])
+                            } label: {
+                                Label(L10n.tr("仅分享原文件"), systemImage: "square.and.arrow.up")
+                            }
+                            .accessibilityIdentifier("download-share-original")
+                        } label: {
+                            OrbisActionSymbol(systemName: "square.and.arrow.up")
+                                .frame(width: 48, height: 48)
+                        }
+                        .accessibilityLabel(L10n.tr("分享与导出"))
+                        .accessibilityIdentifier("download-share-export-menu")
+                    }
                 }
             }
-            Group {
-                if let file, let task, activity.isTop, phase == .active {
-                    if let format = ChatFilePreview.Format(fileName: task.name), !format.isWeb {
-                        NativeFileReader(source: .download(file, sha256: task.sha256), format: format, fullScreen: true)
-                    } else if ChatFilePreview.Format(fileName: task.name)?.isWeb == true {
-                        DownloadedWebPage(file: file, task: task)
-                    } else if let officeCopy, QLPreviewController.canPreview(officeCopy.url as NSURL) {
-                        OfficeQuickLook(file: officeCopy)
-                    } else if preparingOffice {
-                        ProgressView().accessibilityLabel(L10n.tr("正在加载预览"))
-                    } else {
-                        Text(L10n.tr("此文件无法预览")).font(.orbisLabel())
+            ZStack(alignment: .bottom) {
+                Group {
+                    if let file, let current, activity.isTop, phase == .active {
+                        if let format = currentFormat, !format.isWeb {
+                            if format == .markdown {
+                                NativeFileReader(source: .download(file, sha256: current.sha256), format: format, fullScreen: true)
+                                    .id(current.id)
+                                    .environment(\.workspaceMarkdownContext, offlineMarkdownContext(for: current))
+                            } else {
+                                NativeFileReader(source: .download(file, sha256: current.sha256), format: format, fullScreen: true)
+                                    .id(current.id)
+                            }
+                        } else if currentFormat?.isWeb == true {
+                            DownloadedWebPage(file: file, task: current, transfers: transfers)
+                                .id(current.id)
+                        } else if let officeCopy, QLPreviewController.canPreview(officeCopy.url as NSURL) {
+                            OfficeQuickLook(file: officeCopy)
+                        } else if preparingOffice {
+                            ProgressView().accessibilityLabel(L10n.tr("正在加载预览"))
+                        } else {
+                            Text(L10n.tr("此文件无法预览")).font(.orbisLabel())
+                        }
+                    } else if unreadable || current == nil { Text(L10n.tr("此文件无法预览")).font(.orbisLabel()) }
+                    else if file == nil { ProgressView().accessibilityLabel(L10n.tr("正在加载预览")) }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if exporting {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.tr("正在打包导出…"))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(palette.text)
                     }
-                } else if unreadable || task == nil { Text(L10n.tr("此文件无法预览")).font(.orbisLabel()) }
-                else if file == nil { ProgressView().accessibilityLabel(L10n.tr("正在加载预览")) }
-            }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        }.task(id: task?.id) {
-            file = nil; officeCopy = nil; unreadable = false; preparingOffice = false
-            guard let task, let path = task.localPath else { return }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .orbisModalSurface(radius: OrbisRadius.control)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if let msg = feedbackMessage {
+                    Text(msg)
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(palette.text)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .orbisModalSurface(radius: OrbisRadius.control)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 20)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .orbisBackPriority("downloaded-file-history", active: !historyStack.isEmpty) {
+            handleBack()
+        }
+        .onChange(of: task?.id) { _, _ in
+            currentTask = nil
+            historyStack = []
+            markdownReloadToken = UUID()
+        }
+        .task(id: activeTask?.id) {
+            file = nil
+            officeCopy = nil
+            unreadable = false
+            preparingOffice = false
+            downloadedDeps = []
+            exporting = false
+            guard let active = activeTask, let path = active.localPath else { return }
             let url = URL(fileURLWithPath: path)
             let valid = await Task.detached(priority: .utility) { (try? FileReaderWorker.checkFile(url)) != nil }.value
             guard !Task.isCancelled else { return }
             guard valid else { unreadable = true; return }
-            preparingOffice = officeExtensions.contains((task.name as NSString).pathExtension.lowercased())
+            preparingOffice = officeExtensions.contains((active.name as NSString).pathExtension.lowercased())
             file = url
             if preparingOffice {
-                let copy = try? await FileReaderWorker.shared.office(url, name: task.name, sha256: task.sha256)
+                let copy = try? await FileReaderWorker.shared.office(url, name: active.name, sha256: active.sha256)
                 if !Task.isCancelled { officeCopy = copy; preparingOffice = false }
+                return
+            }
+            // Off-main scan of same-host downloaded dependencies for HTML / Markdown Share/Export menu.
+            let format = ChatFilePreview.Format(fileName: active.name)
+            if active.direction == "download",
+               let transfers,
+               (format == .html || format == .markdown) {
+                let allRecords = offlineDownloadRecords(for: active.hostKey, transfers: transfers)
+                let taskById = Dictionary(uniqueKeysWithValues: transfers.currentTasks.map { ($0.id, $0) })
+                let mainRecord = OfflineDownloadRecord(
+                    id: active.id,
+                    hostKey: active.hostKey,
+                    sourcePath: active.sourcePath ?? active.name,
+                    name: active.name,
+                    localPath: path,
+                    sha256: active.sha256,
+                    size: active.size
+                )
+                let isMarkdown = format == .markdown
+                let budget = format?.budget ?? (8 * 1024 * 1024)
+                let matchedIds: [String] = await Task.detached(priority: .utility) {
+                    guard let bytes = try? FileReaderWorker.readVerifiedDataSync(
+                        url: url,
+                        sha256: mainRecord.sha256,
+                        maxBytes: budget
+                    ),
+                    let mainText = String(data: bytes, encoding: .utf8) ?? String(data: bytes, encoding: .isoLatin1) else {
+                        return []
+                    }
+                    let deps = collectOfflineDownloadedDependencies(
+                        mainRecord: mainRecord,
+                        mainText: mainText,
+                        isMarkdown: isMarkdown,
+                        allRecords: allRecords,
+                        readText: { record in
+                            guard let data = try? FileReaderWorker.readVerifiedDataSync(
+                                url: URL(fileURLWithPath: record.localPath),
+                                sha256: record.sha256,
+                                maxBytes: 4 * 1024 * 1024
+                            ) else { return nil }
+                            return String(data: data, encoding: .utf8)
+                        }
+                    )
+                    return deps.map(\.id)
+                }.value
+                guard !Task.isCancelled else { return }
+                downloadedDeps = matchedIds.compactMap { id in
+                    guard let verified = transfers.completedLocalDownload(id) else { return nil }
+                    return taskById[verified.id] ?? verified
+                }
+            }
+        }
+    }
+
+    private func handleBack() {
+        feedbackMessage = nil
+        if let previous = historyStack.popLast() {
+            currentTask = previous
+            markdownReloadToken = UUID()
+        } else {
+            back()
+        }
+    }
+
+    private func offlineMarkdownContext(for active: FileTransfer) -> WorkspaceMarkdownContext {
+        let basePath = active.sourcePath ?? active.name
+        let hostKey = active.hostKey
+        let transfersRef = transfers
+        return WorkspaceMarkdownContext(
+            baseFilePath: basePath,
+            reloadToken: markdownReloadToken,
+            transfers: nil,
+            isOfflineDownloads: true,
+            fetchResource: { resolvedPath, completion in
+                Task { @MainActor in
+                    guard let transfersRef else {
+                        completion(.failed(nil))
+                        return
+                    }
+                    let records = offlineDownloadRecords(for: hostKey, transfers: transfersRef)
+                    guard let matched = findMatchingOfflineDownload(
+                        resolvedPath: resolvedPath,
+                        hostKey: hostKey,
+                        records: records
+                    ),
+                    let verified = transfersRef.completedLocalDownload(matched.id),
+                    let localPath = verified.localPath else {
+                        completion(.failed(nil))
+                        return
+                    }
+                    let url = URL(fileURLWithPath: localPath)
+                    let sha256 = verified.sha256
+                    let mime = inferredSharedWorkspaceMimeType(for: resolvedPath)
+                    do {
+                        let data = try await FileReaderWorker.shared.readVerifiedAsset(
+                            url: url,
+                            sha256: sha256,
+                            maxBytes: 16 * 1024 * 1024
+                        )
+                        completion(.loaded(data: data, mimeType: mime))
+                    } catch {
+                        completion(.failed(nil))
+                    }
+                }
+            },
+            onOpenLink: { resolvedPath in
+                guard let transfersRef else {
+                    showTransientFeedback(L10n.tr("未下载此关联文件"))
+                    return
+                }
+                let records = offlineDownloadRecords(for: hostKey, transfers: transfersRef)
+                guard let matched = findMatchingOfflineDownload(
+                    resolvedPath: resolvedPath,
+                    hostKey: hostKey,
+                    records: records
+                ),
+                let verified = transfersRef.completedLocalDownload(matched.id) else {
+                    showTransientFeedback(L10n.tr("未下载此关联文件"))
+                    return
+                }
+                guard verified.id != active.id else { return }
+                historyStack.append(active)
+                currentTask = verified
+                markdownReloadToken = UUID()
+            }
+        )
+    }
+
+    private func exportDownloadedBundle(task active: FileTransfer, deps: [FileTransfer], asStandaloneHTML: Bool) {
+        guard !exporting, let localPath = active.localPath else { return }
+        exporting = true
+        feedbackMessage = nil
+        let mainRecord = OfflineDownloadRecord(
+            id: active.id,
+            hostKey: active.hostKey,
+            sourcePath: active.sourcePath ?? active.name,
+            name: active.name,
+            localPath: localPath,
+            sha256: active.sha256,
+            size: active.size
+        )
+        let allRecords = transfers.map { offlineDownloadRecords(for: active.hostKey, transfers: $0) } ?? []
+        let depRecords: [OfflineDownloadRecord] = deps.compactMap { item in
+            guard let depPath = item.localPath else { return nil }
+            return OfflineDownloadRecord(
+                id: item.id,
+                hostKey: item.hostKey,
+                sourcePath: item.sourcePath ?? item.name,
+                name: item.name,
+                localPath: depPath,
+                sha256: item.sha256,
+                size: item.size
+            )
+        }
+        Task { @MainActor in
+            do {
+                let exportURL: URL
+                if asStandaloneHTML {
+                    exportURL = try await OfflineBundleExportWorker.exportStandaloneHTML(
+                        mainRecord: mainRecord,
+                        allRecords: allRecords
+                    )
+                } else {
+                    exportURL = try await OfflineBundleExportWorker.exportZipBundle(
+                        mainRecord: mainRecord,
+                        dependencies: depRecords
+                    )
+                }
+                exporting = false
+                presentOrbisShareSheet(items: [exportURL])
+            } catch {
+                exporting = false
+                showTransientFeedback(L10n.tr("导出失败，请重试"))
+            }
+        }
+    }
+
+    private func showTransientFeedback(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.2)) { feedbackMessage = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if feedbackMessage == text { feedbackMessage = nil }
             }
         }
     }
 }
 
-/// A saved page in the same offline reader as chat previews. Only the file itself is served; it has no Host,
-/// so files it references are missing rather than fetched.
+/// A saved page in the same offline reader as chat previews. Resolves relative resources strictly
+/// from verified, completed same-host local downloads (zero Host requests).
 private struct DownloadedWebPage: View {
     let file: URL
     let task: FileTransfer
+    let transfers: FileTransfers?
     @State private var page: ChatFilePreview.WebResource?
     @State private var policy: WKContentRuleList?
     @Environment(\.orbisReduceMotion) private var reduceMotion
@@ -408,11 +870,52 @@ private struct DownloadedWebPage: View {
     @State private var failed = false
     @State private var id = UUID()
     var body: some View {
+        let baseHostPath = task.sourcePath ?? task.name
         ZStack {
             if failed { Text(L10n.tr("此文件无法预览")).font(.orbisLabel()) }
             else if let page, let policy {
                 PreviewWebSurface(page: id, entry: page, resources: { path, done in
-                    done(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == page.path ? page : nil)
+                    let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    if trimmed == page.path {
+                        done(page)
+                        return
+                    }
+                    guard !trimmed.isEmpty, let transfers else {
+                        done(nil)
+                        return
+                    }
+                    let resolvedHostPath = workspaceHostPath(fromVirtualWebPath: path, baseHostPath: baseHostPath)
+                    let records = offlineDownloadRecords(for: task.hostKey, transfers: transfers)
+                    guard let matched = findMatchingOfflineDownload(
+                        resolvedPath: resolvedHostPath,
+                        hostKey: task.hostKey,
+                        records: records
+                    ),
+                    let verified = transfers.completedLocalDownload(matched.id),
+                    let localPath = verified.localPath else {
+                        done(nil)
+                        return
+                    }
+                    let assetURL = URL(fileURLWithPath: localPath)
+                    let sha256 = verified.sha256
+                    let mime = inferredSharedWorkspaceMimeType(for: resolvedHostPath)
+                    Task { @MainActor in
+                        do {
+                            let data = try await FileReaderWorker.shared.readVerifiedAsset(
+                                url: assetURL,
+                                sha256: sha256,
+                                maxBytes: 16 * 1024 * 1024
+                            )
+                            done(ChatFilePreview.WebResource(
+                                path: trimmed,
+                                mimeType: mime,
+                                body: data,
+                                sha256: sha256 ?? ""
+                            ))
+                        } catch {
+                            done(nil)
+                        }
+                    }
                 }, policy: policy, interactive: true, admitted: { true }, painted: { painted = true }, captured: { _ in },
                     failed: { failed = true })
                 .opacity(painted ? 1 : 0)
@@ -423,8 +926,18 @@ private struct DownloadedWebPage: View {
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: painted)
         .orbisContentOwnsHorizontalDrag()
         .task(id: task.id) {
+            painted = false
+            failed = false
+            page = nil
+            id = UUID()
             do {
-                let verified = try await FileReaderWorker.shared.webPage(file, name: task.name, sha256: task.sha256)
+                let virtualPath = workspaceVirtualWebPath(for: baseHostPath)
+                let verified = try await FileReaderWorker.shared.webPage(
+                    file,
+                    name: task.name,
+                    sha256: task.sha256,
+                    virtualPath: virtualPath
+                )
                 let compiled = try await PreviewWebSurface.compilePolicy()
                 if !Task.isCancelled { page = verified; policy = compiled }
             } catch { if !Task.isCancelled { failed = true } }

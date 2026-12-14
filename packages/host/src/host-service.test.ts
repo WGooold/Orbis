@@ -2114,6 +2114,139 @@ describe("host end-to-end over relay", () => {
     expect(Buffer.from(decodeArtifactChunkFrame(data.payload).data).toString()).toEqual(text);
   }, 15_000);
 
+  it("handles host.shared_workspace.locate, dependencies (including orbis-message-file:), and modified-time sort over E2E", async () => {
+    expect(channelForDeviceMessage({ type: "host.shared_workspace.locate.result" })).toBe("msg");
+    expect(channelForDeviceMessage({ type: "host.shared_workspace.dependencies.result" })).toBe("msg");
+
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-sw-locate-e2e-"));
+    relay = await startRelay(stateDir);
+    const cwd = await realpath(stateDir);
+    const reportsDir = join(cwd, "reports");
+    await mkdir(reportsDir, { recursive: true });
+    await writeFile(join(reportsDir, "style.css"), "body { color: #111; }", "utf8");
+    await writeFile(join(reportsDir, "chart.png"), Buffer.from("png-bytes"));
+    const reportPath = join(reportsDir, "report.html");
+    await writeFile(reportPath, `<link rel="stylesheet" href="./style.css"><img src="./chart.png">`, "utf8");
+
+    const tOld = new Date(1_700_000_010_000);
+    const tMid = new Date(1_700_000_020_000);
+    const tNew = new Date(1_700_000_030_000);
+    await utimes(join(reportsDir, "style.css"), tOld, tOld);
+    await utimes(join(reportsDir, "chart.png"), tNew, tNew);
+    await utimes(reportPath, tMid, tMid);
+
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      reconnect: false,
+      lan: false,
+      probeIntervalMs: 0,
+    });
+    await host.start();
+    const paired = await pairDevice({ relay, host });
+    device = paired.device;
+    await device.openChannel("relay", paired.pskRoot, host.hostId, host.hostId);
+    await readMatching(device, msg => msg.type === "device.path");
+    device.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_MESSAGE_RENDER] }));
+    await readMatching(device, msg => msg.type === "device.ready");
+
+    const descriptor = host.loopback?.descriptor;
+    if (!descriptor) throw new Error("loopback descriptor missing");
+    runtime = await TestRuntime.connect({
+      url: descriptor.url,
+      token: descriptor.token,
+      metadata: { runtimeId: "pi-sw-locate-fixture", name: "Pi", cwd, status: "idle", sessionId: "sw-locate-session" },
+    });
+    await runtime.next();
+    await readMatching(device, msg => msg.type === "runtime.online");
+
+    const message: ChatMessage = {
+      messageId: "delivery-html",
+      role: "assistant",
+      timestamp: 1,
+      content: [{ type: "text", text: "[HTML 报告](reports/report.html)" }],
+    };
+    runtime.publish(1, { type: "message.finished", message });
+    const outcome = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => (msg.event as RuntimeEvent | undefined)?.type === "message.finished"));
+    if (outcome.type !== "runtime.event" || outcome.event.type !== "message.finished") throw new Error("completed reply missing");
+    const file = outcome.event.message.content.find(block => block.type === "render" && block.purpose === "output");
+    if (file?.type !== "render" || !file.file?.referenceId) throw new Error("reference missing");
+    const referenceId = file.file.referenceId;
+
+    // 1. Locate via orbis-message-file: referenceId with sort="modified"
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.locate",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-loc-ref",
+      path: referenceId,
+      sort: "modified",
+    }));
+    const locRes = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.locate.result" && msg.requestId === "req-loc-ref"));
+    if (locRes.type !== "host.shared_workspace.locate.result") throw new Error("unexpected");
+    expect(locRes.ok).toBe(true);
+    expect(locRes.kind).toBe("file");
+    expect(locRes.resolvedPath).toBe(reportPath);
+    expect(locRes.directoryPath).toBe(reportsDir);
+    expect(locRes.entry?.path).toBe(reportPath);
+    expect(locRes.sort).toBe("modified");
+    expect(locRes.entries.map(e => e.name)).toEqual(["chart.png", "report.html", "style.css"]);
+
+    // 2. Dependencies via orbis-message-file: referenceId
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.dependencies",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-deps-ref",
+      path: referenceId,
+    }));
+    const depsRes = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.dependencies.result" && msg.requestId === "req-deps-ref"));
+    if (depsRes.type !== "host.shared_workspace.dependencies.result") throw new Error("unexpected");
+    expect(depsRes.ok).toBe(true);
+    expect(depsRes.path).toBe(reportPath);
+    expect(depsRes.dependencies.map(d => d.name)).toEqual(["style.css", "chart.png"]);
+    expect(depsRes.totalBytes).toBe(Buffer.byteLength("body { color: #111; }") + Buffer.byteLength("png-bytes"));
+
+    // 3. Unknown orbis-message-file: referenceId rejected cleanly on both locate & dependencies
+    const bogusRef = `orbis-message-file:${"0".repeat(64)}`;
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.locate",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-loc-bad",
+      path: bogusRef,
+    }));
+    const locBad = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.locate.result" && msg.requestId === "req-loc-bad"));
+    if (locBad.type !== "host.shared_workspace.locate.result") throw new Error("unexpected");
+    expect(locBad.ok).toBe(false);
+    expect(locBad.error).toBe("目标文件不可用");
+
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.dependencies",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-deps-bad",
+      path: bogusRef,
+    }));
+    const depsBad = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.dependencies.result" && msg.requestId === "req-deps-bad"));
+    if (depsBad.type !== "host.shared_workspace.dependencies.result") throw new Error("unexpected");
+    expect(depsBad.ok).toBe(false);
+    expect(depsBad.error).toBe("目标文件不可用");
+
+    // 4. host.shared_workspace.list forwards sort="modified"
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.list",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-list-mod",
+      path: reportsDir,
+      sort: "modified",
+    }));
+    const listRes = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.list.result" && msg.requestId === "req-list-mod"));
+    if (listRes.type !== "host.shared_workspace.list.result") throw new Error("unexpected");
+    expect(listRes.ok).toBe(true);
+    expect(listRes.sort).toBe("modified");
+    expect(listRes.entries.map(e => e.name)).toEqual(["chart.png", "report.html", "style.css"]);
+  }, 15_000);
+
   // FILE-PREVIEW-02/03 / SC116, SC118, SC122, SC126: exercise actual E2E envelopes and the existing receiver-driven path.
   it.each([
     ["relay", "web"], ["lan", "web"], ["relay", "text"], ["lan", "text"],
