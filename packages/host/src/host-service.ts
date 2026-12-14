@@ -94,6 +94,7 @@ import {
   HOST_FEATURE_SESSION_SPAWN_AUTO,
   HOST_FEATURE_RESOURCES,
   HOST_FEATURE_SHARED_WORKSPACE,
+  MESSAGE_FILE_PREFIX,
   DEVICE_FEATURE_EXPLICIT_TUI,
   AGENT_ENABLEMENT_FEATURE,
   AGENT_ENABLEMENT_REVIEW_FEATURE,
@@ -269,7 +270,7 @@ export function channelForDeviceMessage(message: {
       .concat(message.unchanged ?? []);
     if (domains.length > 0 && domains.every(domain => domain === "execution")) return "ctl";
   }
-  if (message.type === "agent.state.snapshot" || message.type === "agent.state.range.page" || message.type === "session.catalog.page" || message.type === "diagnostics.page" || message.type === "transport.fields.page" || message.type === "host.shared_workspace.list.result" || message.type === "host.shared_workspace.read_file.result") return "msg";
+  if (message.type === "agent.state.snapshot" || message.type === "agent.state.range.page" || message.type === "session.catalog.page" || message.type === "diagnostics.page" || message.type === "transport.fields.page" || message.type === "host.shared_workspace.list.result" || message.type === "host.shared_workspace.read_file.result" || message.type === "host.shared_workspace.locate.result" || message.type === "host.shared_workspace.dependencies.result") return "msg";
   if (message.type !== "runtime.event") return "ctl";
   const eventType = message.event?.type ?? "";
   if (eventType === "session.tool.content.page" || eventType === "session.change.detail.page") return "bulk";
@@ -5318,7 +5319,7 @@ export class HostService {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
       const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
-      void manager.handleList(message.requestId, message.path, message.query, message.offset).then(result => {
+      void manager.handleList(message.requestId, message.path, message.query, message.offset, message.sort).then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
@@ -5349,6 +5350,62 @@ export class HostService {
       const epoch = this.#deviceViewEpochs.get(deviceId);
       const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
       void manager.handleRename(message.requestId, message.path, message.newName).then(result => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
+      return;
+    }
+    if (message.type === "host.shared_workspace.locate") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void (async () => {
+        let targetPath = message.path;
+        let cwd = message.cwd;
+        if (message.path.startsWith(MESSAGE_FILE_PREFIX)) {
+          try {
+            targetPath = await this.#messageFileReferences.resolve(message.path, deviceId);
+            cwd = undefined;
+          } catch {
+            return {
+              type: "host.shared_workspace.locate.result" as const,
+              requestId: message.requestId,
+              ok: false,
+              entries: [],
+              error: "目标文件不可用",
+            };
+          }
+        }
+        return await manager.handleLocate(message.requestId, targetPath, cwd, message.sort);
+      })().then(result => {
+        if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+        this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
+      }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });
+      return;
+    }
+    if (message.type === "host.shared_workspace.dependencies") {
+      const authenticatedLink = this.#links.get(deviceId);
+      const epoch = this.#deviceViewEpochs.get(deviceId);
+      const manager = this.#options.sharedWorkspaceManager ?? this.#sharedWorkspaceManager;
+      void (async () => {
+        let targetPath = message.path;
+        if (message.path.startsWith(MESSAGE_FILE_PREFIX)) {
+          try {
+            targetPath = await this.#messageFileReferences.resolve(message.path, deviceId);
+          } catch {
+            return {
+              type: "host.shared_workspace.dependencies.result" as const,
+              requestId: message.requestId,
+              ok: false,
+              path: message.path,
+              dependencies: [],
+              totalBytes: 0,
+              error: "目标文件不可用",
+            };
+          }
+        }
+        return await manager.handleDependencies(message.requestId, targetPath);
+      })().then(result => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { ...result, protocolVersion: PROTOCOL_VERSION });
       }).catch(error => { this.#options.onDeviceError?.(deviceId, error); });

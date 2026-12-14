@@ -252,4 +252,187 @@ class SharedWorkspaceTest {
             triggerSharedWorkspaceEntryDownload(fileEntry, hostId, emptyMap()) { false },
         )
     }
+
+    @Test
+    fun resolveRelativePathHandlesPosixWindowsDotDotQueryHashAndPercentEncoding() {
+        assertEquals(
+            "/Users/demo/project/assets/hero image.png",
+            sharedWorkspaceResolveRelativePath("/Users/demo/project/docs", "../assets/hero%20image.png?v=2#top"),
+        )
+        assertEquals(
+            "/Users/demo/project/docs/sub/chart.svg",
+            sharedWorkspaceResolveRelativePath("/Users/demo/project/docs", "./sub/chart.svg#L5"),
+        )
+        assertEquals(
+            "/etc/hosts",
+            sharedWorkspaceResolveRelativePath("/Users/demo", "/var/../etc/hosts"),
+        )
+        assertEquals(
+            "C:\\Users\\demo\\assets\\中文 图.png",
+            sharedWorkspaceResolveRelativePath("C:\\Users\\demo\\docs", "..\\assets\\%E4%B8%AD%E6%96%87%20%E5%9B%BE.png?raw=1"),
+        )
+        assertEquals(
+            "C:\\Users\\demo\\file.md",
+            sharedWorkspaceResolveRelativePath("/ignored", "file:///C:/Users/demo/file.md#L10"),
+        )
+        assertEquals(
+            "/Users/demo/out.html",
+            sharedWorkspaceResolveRelativePath("/ignored", "file:///Users/demo/sub/../out.html#anchor"),
+        )
+    }
+
+    @Test
+    fun wireBuildersAndParsersHandleSortLocateAndDependencies() {
+        val defaultSortList = buildSharedWorkspaceListPayload(
+            protocolVersion = 2,
+            requestId = "req-list-default",
+            path = "/Projects/design",
+            sort = "name",
+        )
+        assertFalse(defaultSortList.containsKey("sort"))
+
+        val modifiedSortList = buildSharedWorkspaceListPayload(
+            protocolVersion = 2,
+            requestId = "req-list-mod",
+            path = "/Projects/design",
+            sort = "modified",
+        )
+        assertEquals("modified", modifiedSortList["sort"]?.jsonPrimitive?.contentOrNull)
+
+        val stateAfterModifiedList = RemoteState(
+            sharedWorkspaceListReqId = "req-list-mod",
+            sharedWorkspaceCurrentPath = "/Projects/design",
+            sharedWorkspaceSort = "modified",
+        ).finishSharedWorkspaceList(
+            buildJsonObject {
+                put("requestId", "req-list-mod")
+                put("ok", true)
+                put("path", "/Projects/design")
+                put("parentPath", "/Projects")
+                put("sort", "modified")
+                put("entries", JsonArray(emptyList()))
+            },
+        )
+        assertEquals("modified", stateAfterModifiedList.sharedWorkspaceSort)
+        assertTrue(
+            stateAfterModifiedList.sharedWorkspaceDirectoryCache.containsKey(
+                sharedWorkspaceDirCacheKey("/Projects/design", "modified"),
+            ),
+        )
+        assertFalse(
+            stateAfterModifiedList.sharedWorkspaceDirectoryCache.containsKey(
+                sharedWorkspaceDirCacheKey("/Projects/design", "name"),
+            ),
+        )
+
+        val locateReq = buildSharedWorkspaceLocatePayload(
+            protocolVersion = 2,
+            requestId = "req-loc",
+            path = "docs/spec.md",
+            cwd = "/Projects/design",
+            sort = "modified",
+        )
+        assertEquals("host.shared_workspace.locate", locateReq["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("docs/spec.md", locateReq["path"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("/Projects/design", locateReq["cwd"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("modified", locateReq["sort"]?.jsonPrimitive?.contentOrNull)
+
+        val locateRes = parseSharedWorkspaceLocateResult(
+            buildJsonObject {
+                put("type", "host.shared_workspace.locate.result")
+                put("requestId", "req-loc")
+                put("ok", true)
+                put("kind", "file")
+                put("resolvedPath", "/Projects/design/docs/spec.md")
+                put("directoryPath", "/Projects/design/docs")
+                put("parentPath", "/Projects/design")
+                put(
+                    "entry",
+                    buildJsonObject {
+                        put("name", "spec.md")
+                        put("path", "/Projects/design/docs/spec.md")
+                        put("kind", "file")
+                        put("sizeBytes", 512L)
+                        put("modifiedAtMs", 1_700_000_000_000L)
+                        put("mimeType", "text/markdown")
+                        put("previewKind", "text")
+                    },
+                )
+                put("entries", JsonArray(emptyList()))
+                put("totalEntries", 1)
+                put("truncated", false)
+                put("sort", "modified")
+            },
+        )
+        assertTrue(locateRes.ok)
+        assertEquals("file", locateRes.kind)
+        assertEquals("/Projects/design/docs/spec.md", locateRes.resolvedPath)
+        assertEquals("/Projects/design/docs", locateRes.directoryPath)
+        assertEquals("spec.md", locateRes.entry?.name)
+        assertEquals("modified", locateRes.sort)
+
+        val depsReq = buildSharedWorkspaceDependenciesPayload(
+            protocolVersion = 2,
+            requestId = "req-deps",
+            path = "/Projects/design/index.html",
+        )
+        assertEquals("host.shared_workspace.dependencies", depsReq["type"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("/Projects/design/index.html", depsReq["path"]?.jsonPrimitive?.contentOrNull)
+
+        val depsRes = parseSharedWorkspaceDependenciesResult(
+            buildJsonObject {
+                put("type", "host.shared_workspace.dependencies.result")
+                put("requestId", "req-deps")
+                put("ok", true)
+                put("path", "/Projects/design/index.html")
+                put("totalBytes", 2_100_000L)
+                put("truncated", false)
+                put(
+                    "dependencies",
+                    JsonArray(
+                        listOf(
+                            buildJsonObject {
+                                put("reference", "./styles.css")
+                                put("path", "/Projects/design/styles.css")
+                                put("name", "styles.css")
+                                put("kind", "style")
+                                put("mimeType", "text/css")
+                                put("sizeBytes", 4096L)
+                                put("modifiedAtMs", 1_700_000_000_000L)
+                                put("exists", true)
+                                put("tooLargeForInline", false)
+                            },
+                            buildJsonObject {
+                                put("reference", "./hero.png")
+                                put("path", "/Projects/design/hero.png")
+                                put("name", "hero.png")
+                                put("kind", "image")
+                                put("mimeType", "image/png")
+                                put("sizeBytes", 2_095_904L)
+                                put("modifiedAtMs", 1_700_000_000_000L)
+                                put("exists", true)
+                                put("tooLargeForInline", true)
+                            },
+                            buildJsonObject {
+                                put("reference", "./missing.js")
+                                put("path", "/Projects/design/missing.js")
+                                put("name", "missing.js")
+                                put("kind", "script")
+                                put("sizeBytes", 0L)
+                                put("modifiedAtMs", 0L)
+                                put("exists", false)
+                            },
+                        ),
+                    ),
+                )
+            },
+        )
+        assertTrue(depsRes.ok)
+        assertEquals("/Projects/design/index.html", depsRes.path)
+        assertEquals(2_100_000L, depsRes.totalBytes)
+        assertEquals(3, depsRes.dependencies.size)
+        assertEquals("style", depsRes.dependencies[0].kind)
+        assertTrue(depsRes.dependencies[1].tooLargeForInline)
+        assertFalse(depsRes.dependencies[2].exists)
+    }
 }

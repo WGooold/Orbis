@@ -581,7 +581,7 @@ private struct NavigationRoot: View, Equatable {
         case .providers: AgentProvidersView(onBack: back)
         case .history: HistoryBranchView(onBack: back)
         case .downloads: DownloadsView(onBack: back, onOpen: { push(.downloadedFile($0)) })
-        case .downloadedFile(let id): DownloadedFilePage(task: facts.source.transfers.completedLocalDownload(id), back: back)
+        case .downloadedFile(let id): DownloadedFilePage(task: facts.source.transfers.completedLocalDownload(id), transfers: facts.source.transfers, back: back)
         case .filePreview(let id):
             ChatFilePreviewPage(preview: facts.source.transfers.browserPreview, id: id) {
                 if navigation.pages.last == .filePreview(id) { back() }

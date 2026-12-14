@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Markdown
 
@@ -53,6 +54,8 @@ struct MarkdownMessage: View {
     @Environment(\.orbisReduceMotion) private var reduceMotion
     @Environment(\.chatVisualActivity) private var activity
     @Environment(\.orbisFileActions) private var fileActions
+    @Environment(\.openWorkspacePath) private var openWorkspacePath
+    @Environment(\.workspaceMarkdownContext) private var workspaceMarkdownContext
     @Environment(\.downloadFlight) private var downloadFlight
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
@@ -113,10 +116,27 @@ struct MarkdownMessage: View {
             .environment(\.openURL, OpenURLAction { url in
                 let scheme = url.scheme?.lowercased() ?? ""
                 if ["http", "https", "mailto"].contains(scheme) { return .systemAction }
-                let path = url.isFileURL ? url.path : url.absoluteString.removingPercentEncoding ?? url.absoluteString
-                if messageFileReferenceId(path) == nil && !url.isFileURL &&
-                    path.range(of: #"^(?:/(?!/)|[A-Za-z]:[\\/])"#, options: .regularExpression) == nil { return .discarded }
-                if fileActions?.download(path: path) == true { downloadFlight?.launch() }
+                guard let parsed = parseMarkdownFileLinkTarget(url.absoluteString) else { return .discarded }
+                if let workspaceContext = workspaceMarkdownContext {
+                    let resolved: String
+                    if messageFileReferenceId(parsed.path) != nil {
+                        resolved = parsed.path
+                    } else {
+                        let baseDir = sharedWorkspaceParentDirectory(of: workspaceContext.baseFilePath)
+                        resolved = sharedWorkspaceResolveRelativePath(baseDir: baseDir, relativePath: parsed.path)
+                    }
+                    workspaceContext.onOpenLink(resolved)
+                    return .handled
+                }
+                if let openWorkspacePath {
+                    openWorkspacePath(parsed.path, true)
+                    return .handled
+                }
+                if messageFileReferenceId(parsed.path) == nil && !url.isFileURL &&
+                    parsed.path.range(of: #"^(?:/(?!/)|[A-Za-z]:[\\/])"#, options: .regularExpression) == nil {
+                    return .discarded
+                }
+                if fileActions?.download(path: parsed.path) == true { downloadFlight?.launch() }
                 return .handled
             })
             .onChange(of: text) { previous, value in
@@ -152,6 +172,32 @@ struct MarkdownMessage: View {
         case .spacer: Spacer().frame(height: 2)
         case .divider: Rectangle().fill(p.outline).frame(height: 1)
         case .image(let alt, let url): MarkdownImageView(alt: alt, url: url)
+        case .localImage(let alt, let reference):
+            if let workspaceContext = workspaceMarkdownContext {
+                WorkspaceMarkdownLocalImageView(alt: alt, reference: reference, context: workspaceContext)
+            } else if let openWorkspacePath {
+                Button {
+                    openWorkspacePath(reference, true)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(p.accent)
+                        Text(alt.isEmpty ? sharedWorkspaceFolderDisplayName(reference) : alt)
+                            .font(.orbisLabel(.medium))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 40)
+                }
+                .buttonStyle(NeuButtonStyle(radius: 12))
+            } else {
+                Text(alt.isEmpty ? reference : alt)
+                    .font(.orbisLabel())
+                    .foregroundStyle(p.secondary)
+            }
         case .table(let section): MarkdownTableView(section: section)
         case .code(let language, let code): CodeBlockView(text: code, language: language, clock: clock, base: row.base, now: now)
         case .quote(let value):
@@ -262,5 +308,229 @@ private struct MarkdownImageView: View {
             }
             Link(alt.isEmpty ? L10n.tr("打开图片") : alt, destination: url).font(.orbisCaption())
         }.neuSurface(inset: true, radius: 12, intensity: 0.4, padding: 12)
+    }
+}
+
+private struct WorkspaceMarkdownLocalImageView: View {
+    let alt: String
+    let reference: String
+    let context: WorkspaceMarkdownContext
+
+    var body: some View {
+        if let transfers = context.transfers {
+            ObservedWorkspaceMarkdownLocalImageView(alt: alt, reference: reference, context: context, transfers: transfers)
+        } else {
+            WorkspaceMarkdownLocalImageBody(alt: alt, reference: reference, context: context, transfers: nil, downloadTask: nil)
+        }
+    }
+}
+
+private struct ObservedWorkspaceMarkdownLocalImageView: View {
+    let alt: String
+    let reference: String
+    let context: WorkspaceMarkdownContext
+    @ObservedObject var transfers: FileTransfers
+
+    private var targetPath: String {
+        let baseDir = sharedWorkspaceParentDirectory(of: context.baseFilePath)
+        return sharedWorkspaceResolveRelativePath(baseDir: baseDir, relativePath: reference)
+    }
+
+    var body: some View {
+        let downloadTask = transfers.currentTasks.first(where: { $0.direction == "download" && $0.sourcePath == targetPath })
+        WorkspaceMarkdownLocalImageBody(
+            alt: alt,
+            reference: reference,
+            context: context,
+            transfers: transfers,
+            downloadTask: downloadTask
+        )
+    }
+}
+
+private struct WorkspaceMarkdownLocalImageBody: View {
+    private enum LoadState {
+        case loading
+        case loaded(UIImage)
+        case tooLarge(Int64)
+        case failed
+    }
+
+    let alt: String
+    let reference: String
+    let context: WorkspaceMarkdownContext
+    let transfers: FileTransfers?
+    let downloadTask: FileTransfer?
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAccent) private var envAccent
+    @State private var state: LoadState = .loading
+
+    private var resolvedPath: String {
+        let baseDir = sharedWorkspaceParentDirectory(of: context.baseFilePath)
+        return sharedWorkspaceResolveRelativePath(baseDir: baseDir, relativePath: reference)
+    }
+
+    private var fileName: String {
+        sharedWorkspaceFolderDisplayName(resolvedPath)
+    }
+
+    var body: some View {
+        let p = OrbisPalette(scheme)
+        let accent = envAccent ?? p.accent
+        let targetPath = resolvedPath
+
+        Group {
+            switch state {
+            case .loaded(let uiImage):
+                Button {
+                    context.onOpenLink(targetPath)
+                } label: {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxHeight: 280)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .accessibilityLabel(alt.isEmpty ? fileName : alt)
+                        if !alt.isEmpty {
+                            Text(alt)
+                                .font(.orbisCaption())
+                                .foregroundStyle(p.secondary)
+                                .lineLimit(2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .neuSurface(inset: true, radius: 12, intensity: 0.4, padding: 10)
+                }
+                .buttonStyle(.plain)
+
+            case .tooLarge(let sizeBytes):
+                let isTransferring = ["queued", "downloading", "verifying"].contains(downloadTask?.status ?? "")
+                if isTransferring {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(L10n.tr("正在加载依赖…"))
+                            .font(.orbisLabel())
+                            .foregroundStyle(p.secondary)
+                        Spacer(minLength: 4)
+                        Text(formatSharedFileSize(sizeBytes))
+                            .font(.orbisCaption(mono: true).monospacedDigit())
+                            .foregroundStyle(p.secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .neuSurface(inset: true, radius: 12, intensity: 0.4, padding: 12)
+                } else if let transfers {
+                    Button {
+                        _ = triggerSharedWorkspacePathDownload(path: targetPath, name: fileName, transfers: transfers)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "photo")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(accent)
+                            Text("\(L10n.tr("图片")) · \(formatSharedFileSize(sizeBytes))")
+                                .font(.orbisLabel(.medium))
+                                .foregroundStyle(p.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(L10n.tr("点击加载"))
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(accent)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(NeuButtonStyle(radius: 12))
+                } else {
+                    Text(L10n.tr("未下载此关联文件"))
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.secondary)
+                        .padding(.horizontal, 12)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .neuSurface(inset: true, radius: 12, intensity: 0.4)
+                }
+
+            case .loading:
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(alt.isEmpty ? fileName : alt)
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .neuSurface(inset: true, radius: 12, intensity: 0.4, padding: 12)
+
+            case .failed:
+                Button {
+                    context.onOpenLink(targetPath)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "photo")
+                            .font(.system(size: 14))
+                            .foregroundStyle(p.secondary)
+                        Text(alt.isEmpty ? fileName : alt)
+                            .font(.orbisLabel())
+                            .foregroundStyle(p.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        Text(context.isOfflineDownloads ? L10n.tr("未下载此关联文件") : L10n.tr("文件缺失"))
+                            .font(.orbisCaption())
+                            .foregroundStyle(context.isOfflineDownloads ? p.secondary : p.error)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .neuSurface(inset: true, radius: 12, intensity: 0.4)
+            }
+        }
+        .task(id: "\(targetPath)\u{0000}\(context.reloadToken)\u{0000}\(downloadTask?.status ?? ""):\(downloadTask?.localPath ?? "")") {
+            await loadImage(targetPath: targetPath, downloadTask: downloadTask)
+        }
+    }
+
+    private func loadImage(targetPath: String, downloadTask: FileTransfer?) async {
+        if !context.isOfflineDownloads,
+           downloadTask?.status == "completed",
+           let localPath = downloadTask?.localPath {
+            let expectedSha = downloadTask?.sha256
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let data = try? FileReaderWorker.readVerifiedDataSync(
+                    url: URL(fileURLWithPath: localPath),
+                    sha256: expectedSha,
+                    maxBytes: 32 * 1024 * 1024
+                ) else { return nil }
+                return downsampleSharedWorkspaceThumbnail(data: data, maxPixelSize: 1600) ?? UIImage(data: data)
+            }.value
+            if !Task.isCancelled, let decoded {
+                state = .loaded(decoded)
+                return
+            }
+        }
+        let fetchResult: SharedWorkspaceResourceFetchResult = await withCheckedContinuation { continuation in
+            context.fetchResource(targetPath) { result in
+                continuation.resume(returning: result)
+            }
+        }
+        guard !Task.isCancelled else { return }
+        switch fetchResult {
+        case .loaded(let data, _):
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                downsampleSharedWorkspaceThumbnail(data: data, maxPixelSize: 1600) ?? UIImage(data: data)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let decoded {
+                state = .loaded(decoded)
+            } else {
+                state = .failed
+            }
+        case .tooLarge(let sizeBytes):
+            state = .tooLarge(sizeBytes)
+        case .failed:
+            state = .failed
+        }
     }
 }

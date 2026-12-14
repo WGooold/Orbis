@@ -145,7 +145,8 @@ internal fun FilePreviewPage(name: String, onBack: () -> Unit, actions: @Composa
  */
 @Composable
 internal fun ChatFilePreviewCard(block: String, source: ChatFilePreview.Source, name: String, allowsPreview: Boolean = true,
-    downloading: Boolean = false, downloadTag: String = "message-file-reference", onDownload: () -> Unit, fallback: @Composable () -> Unit) {
+    downloading: Boolean = false, downloadTag: String = "message-file-reference", onDownload: () -> Unit,
+    onOpenInWorkspace: (() -> Unit)? = null, fallback: @Composable () -> Unit) {
     val actions = LocalFilePreviewActions.current
     val format = FilePreviewFormat.fromName(name)
     if (actions == null || !allowsPreview || LocalStreamingText.current || format == null) { fallback(); return }
@@ -178,6 +179,15 @@ internal fun ChatFilePreviewCard(block: String, source: ChatFilePreview.Source, 
                     Icon(if (current == null) OrbisSymbols.KeyboardArrowDown else Icons.Rounded.ExpandLess, contentDescription = null,
                         tint = colors.onSurfaceVariant)
                 }
+            }
+            if (onOpenInWorkspace != null) {
+                NeumorphIconButton(
+                    onClick = onOpenInWorkspace,
+                    icon = OrbisSymbols.Folder,
+                    contentDescription = L10n.tr("在工作区查看所在目录"),
+                    compact = true,
+                    enabled = active,
+                )
             }
             Box(contentAlignment = Alignment.Center) {
                 NeumorphIconButton(onClick = onDownload, icon = OrbisSymbols.Download, contentDescription = L10n.tr("下载原文件"),
