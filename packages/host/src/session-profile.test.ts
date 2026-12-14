@@ -91,6 +91,8 @@ describe("SessionProfile policy filters (ADR-0115)", () => {
         backgroundTasks: false,
         executionActivity: false,
         nativeSlashCommands: false,
+        historyTree: false,
+        turnFileChanges: false,
       }),
     };
 
@@ -100,17 +102,39 @@ describe("SessionProfile policy filters (ADR-0115)", () => {
     const cmds = applySessionCapabilitiesPolicy(
       [
         { name: "model", source: "builtin" },
+        { name: "tree", source: "builtin" },
         { name: "runtime.close", source: "builtin", closeGeneration: "g1" },
       ],
       restricted,
     );
     expect(cmds).toEqual([]);
 
+    // historyTree: false alone filters /tree even when nativeSlashCommands is true without an allowlist.
+    const noTreeProfile: SessionProfile = {
+      role: "standard",
+      features: resolveSessionFeatures(STANDARD_SESSION_FEATURES, { historyTree: false, turnFileChanges: false }),
+    };
+    const noTreeCmds = applySessionCapabilitiesPolicy(
+      [
+        { name: "model", source: "builtin" },
+        { name: "tree", source: "builtin" },
+      ],
+      noTreeProfile,
+    );
+    expect(noTreeCmds.map((c) => c.name)).toEqual(["model"]);
+
     const taskEvent: RuntimeEvent = { type: "execution.tasks", tasks: [] };
-    const activityEvent: RuntimeEvent = { type: "execution.activity", activities: [] };
+    const activityEvent: RuntimeEvent = { type: "execution.activity", compaction: "unavailable", retry: "unavailable" };
+    const changesEvent: RuntimeEvent = {
+      type: "session.changes.summaries",
+      sessionId: "s1",
+      turns: [],
+    };
     const turnEvent: RuntimeEvent = { type: "turn.started", turnId: "t1", startedAt: 1 };
     expect(shouldForwardSessionEvent(taskEvent, restricted)).toBe(false);
     expect(shouldForwardSessionEvent(activityEvent, restricted)).toBe(false);
+    expect(shouldForwardSessionEvent(changesEvent, restricted)).toBe(false);
+    expect(shouldForwardSessionEvent(changesEvent, noTreeProfile)).toBe(false);
     expect(shouldForwardSessionEvent(turnEvent, restricted)).toBe(true);
   });
 });

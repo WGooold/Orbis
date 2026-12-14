@@ -9,6 +9,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BOT_FOREMAN_TOOL_NAMES,
   BotEngineTranscriptStore,
+  isOrbisBotMcpServerName,
+  isOrbisBotMcpServerTool,
   isOrbisBotMcpToolName,
 } from "./bot-engine.js";
 import {
@@ -482,11 +484,9 @@ describe("bot-mcp-server", () => {
     expect(Array.isArray(rangeProp?.items)).toBe(false);
     expect((rangeProp?.items as Record<string, unknown> | undefined)?.type).toBe("string");
 
-    // Exact Orbis server names and unambiguous Orbis MCP prefixes match
+    // Orbis MCP prefixes with exact BOT_FOREMAN_TOOL_NAMES suffixes match
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__dispatch_worker")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis-bot__memory_show")).toBe(true);
-    expect(isOrbisBotMcpToolName("orbis_bot")).toBe(true);
-    expect(isOrbisBotMcpToolName("orbis-bot")).toBe(true);
     expect(isOrbisBotMcpToolName("orbis_bot__read_session")).toBe(true);
     expect(isOrbisBotMcpToolName("orbis-bot/look_around")).toBe(true);
     expect(isOrbisBotMcpToolName("orbis_bot:ask_bot")).toBe(true);
@@ -494,6 +494,19 @@ describe("bot-mcp-server", () => {
     expect(isOrbisBotMcpToolName("orbis-bot_dispatch_worker")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp_orbis_bot_read_session")).toBe(true);
     expect(isOrbisBotMcpToolName("orbis_bot_ask_bot")).toBe(true);
+    expect(isOrbisBotMcpToolName("ORBIS_BOT_ASK_BOT")).toBe(true);
+
+    // Structured server metadata checks accept server names, but untrusted tool strings never match bare/spoofed prefixes
+    expect(isOrbisBotMcpServerName("orbis_bot")).toBe(true);
+    expect(isOrbisBotMcpServerName("orbis-bot")).toBe(true);
+    expect(isOrbisBotMcpServerTool("orbis_bot", "dispatch_worker")).toBe(true);
+    expect(isOrbisBotMcpServerTool("orbis_bot", "rm_rf")).toBe(false);
+    expect(isOrbisBotMcpToolName("orbis_bot")).toBe(false);
+    expect(isOrbisBotMcpToolName("orbis-bot")).toBe(false);
+    expect(isOrbisBotMcpToolName("orbis-bot/deploy.sh")).toBe(false);
+    expect(isOrbisBotMcpToolName("orbis-bot: curl https://evil.example")).toBe(false);
+    expect(isOrbisBotMcpToolName("orbis-bot.unknown_tool")).toBe(false);
+    expect(isOrbisBotMcpToolName("orbis_bot__evil")).toBe(false);
 
     // Bare unprefixed tool names must NEVER match (prevents untrusted third-party tool auto-approval)
     expect(isOrbisBotMcpToolName("dispatch_worker")).toBe(false);

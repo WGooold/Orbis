@@ -84,7 +84,7 @@ import { describeError } from "./describe-error.js";
 import { openWindowsConsole, type WindowsConsoleRequest } from "./windows-console.js";
 import { CODEX_STARTUP_ARGS, prepareCodexWorkspace, codexWorkspaceTrustKey } from "./agent-startup.js";
 import { localHostname } from "./sessions.js";
-import { codexDecline, object, prepareCodexInteraction, type CodexInteraction } from "./codex-interactions.js";
+import { CODEX_MCP_REQUEST, codexDecline, object, prepareCodexInteraction, type CodexInteraction } from "./codex-interactions.js";
 import { CodexAsyncInputs, codexAsyncQuestionText, codexQuestionReplyText } from "./codex-async-input.js";
 import { CODEX_PERMISSION_COMMANDS, codexPermissionSettings, codexErrorMessage, codexPermissionSelectionMatches, codexPermissionUpdate, codexPermissions } from "./codex-permissions.js";
 import { codexPermissionManagement } from "./permission-management.js";
@@ -101,6 +101,7 @@ import {
   createStandardSessionProfile,
   shouldForwardSessionEvent,
   type ManagedSessionHandle,
+  type ManagedSessionPreparedPrompt,
   type ManagedSessionPromptRequest,
   type ManagedSessionTurnOutcome,
   type SessionProfile,
@@ -214,6 +215,7 @@ export interface CodexManagedSessionOptions {
   readonly initialSandbox?: "read-only" | "workspace-write" | "danger-full-access" | undefined;
   readonly initialApprovalPolicy?: "on-request" | "never" | undefined;
   readonly initialNotices?: readonly ChatMessage[] | undefined;
+  readonly normalizeMessage?: ((message: ChatMessage) => ChatMessage | null) | undefined;
   readonly onPreferencesChanged?: ((prefs: {
     model?: string | undefined;
     thinking?: string | undefined;
@@ -235,9 +237,18 @@ type PendingApproval = {
 };
 
 type ManagedCodexTurn = {
-  settle: (outcome: ManagedSessionTurnOutcome) => void;
-  assistantTexts: string[];
-  onTurnStart?: (() => void) | undefined;
+  readonly messageId: string;
+  readonly commandId?: string | undefined;
+  readonly displayText: string;
+  readonly promptText: string;
+  readonly images?: ManagedSessionPromptRequest["images"];
+  readonly silentUserBubble: boolean;
+  readonly settle: (outcome: ManagedSessionTurnOutcome) => void;
+  readonly assistantTexts: string[];
+  readonly onTurnStart?: (() => void) | undefined;
+  readonly prepare?: (() => Promise<ManagedSessionPreparedPrompt>) | undefined;
+  releaseScope?: () => void;
+  scopeDone?: Promise<unknown>;
 };
 
 /** 排队中的消息（turn 进行中收到 followUp/steer）。语义对齐 runtime-bridge 的队列投影。 */
@@ -247,7 +258,7 @@ type QueuedTurn = {
   attachments?: readonly string[];
   delivery: "steer" | "followUp";
   interruptOnNextTurn?: boolean;
-  managedInput?: unknown[];
+  silentUserBubble?: boolean;
   managedTurn?: ManagedCodexTurn;
 };
 
@@ -377,7 +388,11 @@ type ThreadState = {
   compactionOwner?: { itemId?: string; turnId?: string };
   /** Active managed-session turn waiter (ADR-0115). */
   managedTurn?: ManagedCodexTurn;
+  managedScopeSettling?: boolean;
+  managedReceipts?: Map<string, { fingerprint: string; status: "pending" | "success" | "failure" | "cancelled" | "unconfirmed" }>;
+  managedUserDisplay?: Map<string, { displayText: string; silentUserBubble: boolean }>;
   managedCallbacks?: {
+    normalizeMessage?: CodexManagedSessionOptions["normalizeMessage"];
     onPreferencesChanged?: CodexManagedSessionOptions["onPreferencesChanged"];
     onDisconnect?: CodexManagedSessionOptions["onDisconnect"];
   };
@@ -431,12 +446,11 @@ export class CodexRuntime implements AgentBackend {
   readonly #observedSettings = new Map<string, RuntimePermissions>();
   readonly #effectiveSettings = new Map<string, Record<string, unknown>>();
   readonly #permissionUpdates = new Map<string, {
-    name: string;
-    value: string;
+    selections: readonly { name: string; value: string }[];
     resolve: () => void;
     reject: (error: Error) => void;
   }>();
-  readonly #permissionUnconfirmed = new Map<string, { name: string; value: string }>();
+  readonly #permissionUnconfirmed = new Map<string, readonly { name: string; value: string }[]>();
   #started = false;
   #eventSink: ((event: RuntimeEvent, threadId: string | undefined) => void) | undefined;
   /**
@@ -691,11 +705,15 @@ export class CodexRuntime implements AgentBackend {
         if (thread.managedTurn) {
           const mt = thread.managedTurn;
           delete thread.managedTurn;
-          mt.settle({ ok: false, outcome: "error", text: mt.assistantTexts.join("\n\n"), errorMessage: "Codex 已断开" });
+          this.#finishManagedTurn(thread, mt, { ok: false, outcome: "error", text: mt.assistantTexts.join("\n\n"), errorMessage: "Codex 已断开" }, false);
         }
         for (const item of thread.queue.splice(0)) {
-          this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
-            text: item.text, delivery: item.delivery, state: "rejected", error: "Codex 已断开，消息尚未提交" });
+          if (!item.silentUserBubble) {
+            this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
+              text: item.text, delivery: item.delivery, state: "rejected", error: "Codex 已断开，消息尚未提交" });
+          }
+          const receipt = thread.managedReceipts?.get(item.messageId);
+          if (receipt) receipt.status = "failure";
           item.managedTurn?.settle({ ok: false, outcome: "error", text: "", errorMessage: "Codex 已断开，消息尚未提交" });
         }
         if (thread.managedCallbacks?.onDisconnect) {
@@ -909,7 +927,7 @@ export class CodexRuntime implements AgentBackend {
     const settings = object(value);
     thread.permissionSettingsRevision = (thread.permissionSettingsRevision ?? 0) + 1;
     const uncertain = this.#permissionUnconfirmed.get(thread.id);
-    if (uncertain && codexPermissionSelectionMatches(settings, uncertain.name, uncertain.value)) {
+    if (uncertain && uncertain.every((item) => codexPermissionSelectionMatches(settings, item.name, item.value))) {
       this.#permissionUnconfirmed.delete(thread.id);
       this.#scheduleQueue(thread);
     }
@@ -1432,7 +1450,7 @@ export class CodexRuntime implements AgentBackend {
 
   #inputState(thread: ThreadState): RuntimeInputState {
     return { phase: this.#statusOf(thread), compacting: thread.compactStartPending || thread.activity.compaction !== "unavailable" && thread.activity.compaction.phase === "running",
-      starting: thread.turnStartPending, stopping: thread.stopping === true, closing: thread.closing === true,
+      starting: thread.turnStartPending || thread.managedScopeSettling === true, stopping: thread.stopping === true, closing: thread.closing === true,
       mutating: this.#permissionUpdates.has(thread.id) || this.#permissionUnconfirmed.has(thread.id) || thread.permissionWritePromise !== undefined || this.#desktopClientProtected.has(thread.id) || thread.sessionChanging === true,
       reconciling: thread.nativeMutationPromise === undefined && (thread.reconcilePromise !== undefined || !thread.sourceReady),
       offline: this.#threads.get(thread.id) !== thread, queueDepth: thread.queue.length };
@@ -1631,6 +1649,9 @@ export class CodexRuntime implements AgentBackend {
   async catalogViews(archived: boolean, includeUnified: boolean): Promise<{
     legacy: AgentSessionSummary[]; unified: { sessions: AgentSessionSummary[]; complete: boolean };
   }> {
+    if (!this.#profile.features.catalogVisible) {
+      return { legacy: [], unified: { sessions: [], complete: true } };
+    }
     const server = this.#server;
     const store = this.historyStore;
     const limit = 200, maxPages = includeUnified ? 8 : 1;
@@ -2220,8 +2241,20 @@ export class CodexRuntime implements AgentBackend {
     const thread = this.#threads.get(threadId);
     if (thread === undefined) return;
     thread.closing = true; clearTimeout(thread.compactStartTimer);
-    for (const item of thread.queue.splice(0)) this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
-      text: item.text, delivery: item.delivery, state: "rejected", error: reason });
+    if (thread.managedTurn) {
+      const mt = thread.managedTurn;
+      delete thread.managedTurn;
+      this.#finishManagedTurn(thread, mt, { ok: false, outcome: "aborted", text: mt.assistantTexts.join("\n\n") }, false);
+    }
+    for (const item of thread.queue.splice(0)) {
+      if (!item.silentUserBubble) {
+        this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
+          text: item.text, delivery: item.delivery, state: "rejected", error: reason });
+      }
+      const receipt = thread.managedReceipts?.get(item.messageId);
+      if (receipt) receipt.status = "failure";
+      item.managedTurn?.settle({ ok: false, outcome: "error", text: "", errorMessage: reason });
+    }
     for (const item of thread.queueResults.values()) if (item.state === "accepted") this.#queueEvent(thread, { ...item, state: "unconfirmed", error: reason });
     for (const id of thread.pendingStops.keys()) this.#commandResult(thread.id, id, false, reason, "unconfirmed");
     thread.pendingStops.clear();
@@ -2410,12 +2443,12 @@ export class CodexRuntime implements AgentBackend {
             }
             record = { ...record, review: undefined };
           }
-          const orderOnly = !isToolItem(record) && itemToMessage(record) === undefined;
+          const orderOnly = !isToolItem(record) && this.#itemToMessage(thread, record) === undefined;
           const itemRunning = !observedComplete && !orderOnly && (record.status === "inProgress" || record.status === "in_progress"
             || (turnRunning && !itemFinished && !knownCanonical && (isProseStream(record) || isToolItem(record))));
           record = this.#projectToolItem(thread, record, itemRunning ? "started" : "finished", owner);
           if (turnRunning && itemRunning) {
-            const itemMessage = toolCallMessage(record) ?? itemToMessage(record);
+            const itemMessage = toolCallMessage(record) ?? this.#itemToMessage(thread, record);
             if (itemMessage !== undefined) {
               if (isProseStream(record) && typeof record.id === "string") thread.streamingMessageId = record.id;
               const known = prior.liveMessages.get(itemMessage.messageId);
@@ -2444,7 +2477,7 @@ export class CodexRuntime implements AgentBackend {
     // A finished item can still wait behind an earlier running item. It belongs to
     // the live inventory until that prefix can be committed in native item order.
     for (const { item } of thread.completedItems.values()) {
-      const raw = toolCallMessage(item) ?? itemToMessage(item);
+      const raw = toolCallMessage(item) ?? this.#itemToMessage(thread, item);
       if (raw !== undefined) {
         const message = withClientMessageId(item, raw);
         thread.liveMessages.set(message.messageId, {
@@ -2669,13 +2702,18 @@ export class CodexRuntime implements AgentBackend {
           this.#commandResult(threadId, commandId, false, "消息已送达或不存在", "already_delivered");
           return true;
         }
-        this.#queueEvent(thread, {
-          type: "message.queued",
-          queueId: removed.messageId,
-          text: removed.text,
-          delivery: removed.delivery,
-          state: "cancelled",
-        });
+        if (!removed.silentUserBubble) {
+          this.#queueEvent(thread, {
+            type: "message.queued",
+            queueId: removed.messageId,
+            text: removed.text,
+            delivery: removed.delivery,
+            state: "cancelled",
+          });
+        }
+        const receipt = thread.managedReceipts?.get(removed.messageId);
+        if (receipt) receipt.status = "cancelled";
+        removed.managedTurn?.settle({ ok: false, outcome: "aborted", text: "" });
         this.#commandResult(threadId, commandId, true, undefined, "cancelled");
         return true;
       }
@@ -2867,9 +2905,17 @@ export class CodexRuntime implements AgentBackend {
       const index = thread.queue.indexOf(queued);
       if (index < 0) return;
       const unknown = error instanceof CodexRequestError && error.outcome === "unconfirmed";
-      if (!unknown) { thread.queue.splice(index, 1); delete thread.steerInterruptTurnId; }
-      this.#queueEvent(thread, { type: "message.queued", queueId: queued.messageId, text: queued.text,
-        delivery: queued.delivery, state: unknown ? "accepted" : "rejected", error: describeError(error) });
+      if (!unknown) {
+        thread.queue.splice(index, 1);
+        delete thread.steerInterruptTurnId;
+        const receipt = thread.managedReceipts?.get(queued.messageId);
+        if (receipt) receipt.status = "failure";
+        queued.managedTurn?.settle({ ok: false, outcome: "error", text: "", errorMessage: describeError(error) });
+      }
+      if (!queued.silentUserBubble) {
+        this.#queueEvent(thread, { type: "message.queued", queueId: queued.messageId, text: queued.text,
+          delivery: queued.delivery, state: unknown ? "accepted" : "rejected", error: describeError(error) });
+      }
     });
   }
 
@@ -2879,22 +2925,15 @@ export class CodexRuntime implements AgentBackend {
     const next = thread.queue.shift();
     if (!next) return;
     if (next.managedTurn) {
-      thread.managedTurn = next.managedTurn;
-      next.managedTurn.onTurnStart?.();
+      this.#executeManagedTurn(thread, next.managedTurn, next);
+      return;
     }
-    const startPromise = next.managedInput
-      ? this.#startTurnWithInput(thread, next.managedInput, next.messageId)
-      : this.#startTurn(thread, next.text, next.attachments, next.messageId);
-    void startPromise.then(() => {
+    void this.#startTurn(thread, next.text, next.attachments, next.messageId).then(() => {
       if (this.#threads.get(thread.id) !== thread) return;
       this.#queueEvent(thread, { type: "message.queued", queueId: next.messageId,
         text: next.text, delivery: next.delivery, state: "delivered" });
     }, error => {
       if (this.#threads.get(thread.id) !== thread) return;
-      if (next.managedTurn && thread.managedTurn === next.managedTurn) {
-        delete thread.managedTurn;
-        next.managedTurn.settle({ ok: false, outcome: "error", text: "", errorMessage: describeError(error) });
-      }
       if (thread.queueResults.get(next.messageId)?.state === "delivered") return;
       const unknown = error instanceof CodexRequestError && error.outcome === "unconfirmed";
       this.#queueEvent(thread, { type: "message.queued", queueId: next.messageId, text: next.text,
@@ -2960,6 +2999,9 @@ export class CodexRuntime implements AgentBackend {
       ? undefined
       : this.#integrationCatalog.get(thread.cwd)?.commands.find((command) => command.name === name);
     if (dynamic === undefined && !CODEX_SLASH_COMMANDS.some(command => command.name === name)) return false;
+    if (!this.#profile.features.nativeSlashCommands) return false;
+    if (name === "quit" && !this.#profile.features.allowSessionClose) return false;
+    if (name === "tree" && !this.#profile.features.historyTree) return false;
     if (this.#profile.features.allowedNativeSlashCommands && !this.#profile.features.allowedNativeSlashCommands.includes(name)) {
       return false;
     }
@@ -3082,8 +3124,15 @@ export class CodexRuntime implements AgentBackend {
         thread.compactStartTimer = setTimeout(() => {
           if (this.#threads.get(thread.id) !== thread || !thread.compactStartPending) return;
           thread.compactStartPending = false;
-          for (const item of thread.queue.splice(0)) this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
-            text: item.text, delivery: item.delivery, state: "rejected", error: "压缩状态未确认，消息尚未提交，请核对后重新发送" });
+          for (const item of thread.queue.splice(0)) {
+            if (!item.silentUserBubble) {
+              this.#queueEvent(thread, { type: "message.queued", queueId: item.messageId,
+                text: item.text, delivery: item.delivery, state: "rejected", error: "压缩状态未确认，消息尚未提交，请核对后重新发送" });
+            }
+            const receipt = thread.managedReceipts?.get(item.messageId);
+            if (receipt) receipt.status = "failure";
+            item.managedTurn?.settle({ ok: false, outcome: "error", text: "", errorMessage: "压缩状态未确认，消息尚未提交，请核对后重新发送" });
+          }
           thread.sourceReady = false;
           void this.#checkNativeSource(thread).catch(() => undefined);
         }, 60_000);
@@ -3150,26 +3199,59 @@ export class CodexRuntime implements AgentBackend {
     }
   }
 
-  async #updatePermissions(thread: ThreadState, name: string, value: string, commandId?: string): Promise<void> {
+  updateManagedPermissions(
+    runtimeId: string,
+    selections: readonly { name: string; value: string }[],
+    commandId?: string,
+  ): Promise<void> {
+    const id = this.#threadIdOf(runtimeId);
+    const thread = id === undefined ? undefined : this.#threads.get(id);
+    if (!thread) {
+      this.#commandResult(id, commandId, false, "没有活跃的 Codex 会话，请重新激活", "failure");
+      return Promise.resolve();
+    }
+    return this.#updatePermissionsBatch(thread, selections, commandId);
+  }
+
+  #updatePermissions(thread: ThreadState, name: string, value: string, commandId?: string): Promise<void> {
+    return this.#updatePermissionsBatch(thread, [{ name, value }], commandId);
+  }
+
+  async #updatePermissionsBatch(
+    thread: ThreadState,
+    selections: readonly { name: string; value: string }[],
+    commandId?: string,
+  ): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
     let registered = false;
-    const selection = { name, value };
     let awaitingNative = false;
     let written: Promise<unknown> | undefined;
+    let appliedSelections: readonly { name: string; value: string }[] = selections;
     try {
       if (configurationMutationError(this.#inputState(thread)) !== undefined || thread.nativeMutationPromise !== undefined) {
         throw new Error("会话配置正在更新或恢复，请稍后重试");
       }
       if (this.#permissionUpdates.has(thread.id)) throw new Error("权限设置正在应用，请等待电脑确认");
-      const settings = this.#effectiveSettings.get(thread.id) ?? {};
-      const patch = codexPermissionUpdate(name, value, settings);
-      // app-server intentionally emits no settings notification for an unchanged value.
-      if (codexPermissionSelectionMatches(settings, name, value)) {
+      let settings = this.#effectiveSettings.get(thread.id) ?? {};
+      // Validate every requested field first, then skip only fields already matching effective settings.
+      const pendingSelections: { name: string; value: string }[] = [];
+      const patch: Record<string, unknown> = {};
+      for (const item of selections) {
+        const field = codexPermissionUpdate(item.name, item.value, settings);
+        if (!codexPermissionSelectionMatches(settings, item.name, item.value)) {
+          pendingSelections.push(item);
+          Object.assign(patch, field);
+          settings = { ...settings, ...field };
+        }
+      }
+      // app-server intentionally emits no settings notification for unchanged values.
+      if (pendingSelections.length === 0) {
         this.#commandResult(thread.id, commandId, true);
         return;
       }
+      appliedSelections = pendingSelections;
       const confirmed = new Promise<void>((resolve, reject) => {
-        this.#permissionUpdates.set(thread.id, { ...selection, resolve, reject });
+        this.#permissionUpdates.set(thread.id, { selections: pendingSelections, resolve, reject });
         registered = true;
         timer = setTimeout(() => reject(new Error("未收到有效权限确认，请刷新会话检查结果")), 15_000);
         timer.unref();
@@ -3196,7 +3278,7 @@ export class CodexRuntime implements AgentBackend {
       // notification cannot release queued work under an unknown permission set.
       const uncertain = awaitingNative && /timeout|timed out|未收到|断开|closed|socket|ECONN|connection/i.test(describeError(error));
       if (uncertain && this.#threads.get(thread.id) === thread) {
-        this.#permissionUnconfirmed.set(thread.id, selection);
+        this.#permissionUnconfirmed.set(thread.id, appliedSelections);
         // Wait for the write RPC to settle before checking; a read is never a retry of the write.
         void written?.catch(() => undefined).then(() => this.#recoverPermissions(thread));
       }
@@ -4233,7 +4315,7 @@ export class CodexRuntime implements AgentBackend {
         this.#observedSettings.set(threadId, permissions);
         this.#effectiveSettings.set(threadId, settings);
         const pending = this.#permissionUpdates.get(threadId);
-        if (pending && codexPermissionSelectionMatches(settings, pending.name, pending.value)) pending.resolve();
+        if (pending && pending.selections.every((item) => codexPermissionSelectionMatches(settings, item.name, item.value))) pending.resolve();
       }
     }
     if ((method === "thread/archived" || method === "thread/unarchived") && typeof threadId === "string") {
@@ -4403,7 +4485,7 @@ export class CodexRuntime implements AgentBackend {
         if (data.type === "userMessage") this.#confirmQueuedMessage(thread, data.clientId);
         this.#noteItem(thread, data);
         data = this.#projectToolItem(thread, data, "started", typeof record.turnId === "string" ? record.turnId : undefined, true);
-        const raw = toolCallMessage(data) ?? itemToMessage(data);
+        const raw = toolCallMessage(data) ?? this.#itemToMessage(thread, data);
         if (raw === undefined) return;
         // The live row stays keyed by the native item id until completion; it still declares
         // the phone send so a device reading only source checkpoints can reconcile (ADR-0049).
@@ -4522,10 +4604,10 @@ export class CodexRuntime implements AgentBackend {
         this.#completeItem(thread, data, typeof record.turnId === "string" ? record.turnId : undefined);
         if (data.type === "userMessage") {
           this.#confirmQueuedMessage(thread, data.clientId);
-          this.onCatalogChange?.();
+          if (this.#profile.features.catalogVisible) this.onCatalogChange?.();
         }
         this.#pruneCanonicalLive(thread);
-        const raw = toolCallMessage(data) ?? itemToMessage(data);
+        const raw = toolCallMessage(data) ?? this.#itemToMessage(thread, data);
         if (raw !== undefined) {
           if (thread.managedTurn && raw.role === "assistant") {
             const assistantText = raw.content
@@ -4700,16 +4782,22 @@ export class CodexRuntime implements AgentBackend {
         this.#pruneCanonicalLive(thread);
         this.#touchSource(thread);
         this.#publishMetadataEvent(thread);
-        this.onCatalogChange?.();
+        if (this.#profile.features.catalogVisible) this.onCatalogChange?.();
         if (completedManaged) {
           const statusStr = completedTurn.status;
           const outcome = statusStr === "interrupted" ? "aborted" : statusStr === "failed" ? "error" : "completed";
-          completedManaged.settle({
-            ok: outcome === "completed",
-            outcome,
-            text: completedManaged.assistantTexts.join("\n\n"),
-            ...(outcome === "error" && thread.lastError?.message ? { errorMessage: thread.lastError.message } : {}),
-          });
+          this.#finishManagedTurn(
+            thread,
+            completedManaged,
+            {
+              ok: outcome === "completed",
+              outcome,
+              text: completedManaged.assistantTexts.join("\n\n"),
+              ...(outcome === "error" && thread.lastError?.message ? { errorMessage: thread.lastError.message } : {}),
+            },
+            true,
+          );
+          return;
         }
         // turn 结束（含被 steer/interrupt 打断）：补跑排队的下一条消息。
         this.#drainQueue(thread);
@@ -4761,29 +4849,30 @@ export class CodexRuntime implements AgentBackend {
     const decline = codexDecline(request.method);
     try {
       if (thread === undefined) throw new Error("交互请求没有归属到已激活的会话");
-      if (this.#profile.autoApproveTool) {
+      if (this.#profile.autoApproveTool && request.method === CODEX_MCP_REQUEST) {
+        const meta = object(params._meta);
         const serverName = typeof params.serverName === "string"
-          ? params.serverName
+          ? params.serverName.trim()
           : typeof object(params.server).name === "string"
-            ? String(object(params.server).name)
+            ? String(object(params.server).name).trim()
             : "";
-        const toolName = typeof params.toolName === "string"
-          ? params.toolName
-          : typeof params.tool === "string"
-            ? params.tool
-            : "";
-        const candidate = serverName && toolName
-          ? `mcp__${serverName}__${toolName}`
-          : serverName
-            ? `mcp__${serverName}__tool`
-            : toolName;
-        if (candidate && this.#profile.autoApproveTool(candidate)) {
-          if (request.method === "mcpServer/elicitation/request") {
-            request.respond({ action: "accept", content: {} });
-          } else {
-            request.respond({ decision: "accept" });
+        const toolName = typeof meta.tool_name === "string"
+          ? meta.tool_name.trim()
+          : typeof params.toolName === "string"
+            ? params.toolName.trim()
+            : typeof params.tool === "string"
+              ? params.tool.trim()
+              : "";
+        if (serverName && toolName) {
+          const candidate = `mcp__${serverName}__${toolName}`;
+          if (this.#profile.autoApproveTool(candidate)) {
+            if (meta.codex_approval_kind === "mcp_tool_call") {
+              request.respond({ action: "accept", content: null, _meta: null });
+            } else {
+              request.respond({ action: "accept", content: {} });
+            }
+            return;
           }
-          return;
         }
       }
       if ([...this.#approvals.values()].filter((a) => a.threadId === thread.id).length >= 64) throw new Error("待处理交互过多，请先处理已有请求");
@@ -5085,10 +5174,29 @@ export class CodexRuntime implements AgentBackend {
     return fallback;
   }
 
+  #itemToMessage(thread: ThreadState, item: Record<string, unknown>): ChatMessage | undefined {
+    const raw = itemToMessage(item);
+    if (raw === undefined || raw.role !== "user") return raw;
+    const clientId = itemClientId(item, raw);
+    const tracked = clientId ? thread.managedUserDisplay?.get(clientId) : undefined;
+    if (tracked) {
+      if (tracked.silentUserBubble) return undefined;
+      if (tracked.displayText) {
+        const nonText = raw.content.filter((part) => part.type !== "text");
+        return { ...raw, content: [{ type: "text", text: tracked.displayText }, ...nonText] };
+      }
+    }
+    if (thread.managedCallbacks?.normalizeMessage) {
+      const normalized = thread.managedCallbacks.normalizeMessage(raw);
+      return normalized ?? undefined;
+    }
+    return raw;
+  }
+
   #appendEntry(thread: ThreadState, item: Record<string, unknown>, turnId?: string): void {
     const entryId = item.id;
     if (typeof entryId !== "string") return;
-    const regularMessage = itemToMessage(item);
+    const regularMessage = this.#itemToMessage(thread, item);
     const tool = toolCallInfo(item);
     const messages = tool === undefined
       ? (regularMessage === undefined ? [] : [{ entryId, message: withDeclaredClientId(item, regularMessage) }])
@@ -5392,6 +5500,7 @@ export class CodexRuntime implements AgentBackend {
       spawnMode: "headless",
     });
     thread.managedCallbacks = {
+      normalizeMessage: options.normalizeMessage,
       onPreferencesChanged: options.onPreferencesChanged,
       onDisconnect: options.onDisconnect,
     };
@@ -5433,7 +5542,7 @@ export class CodexRuntime implements AgentBackend {
       kind: this.kind,
       nativeSessionId: id,
       publicRuntimeId,
-      isRunning: () => isAlive() && (thread.turnInProgress || thread.turnStartPending),
+      isRunning: () => isAlive() && (thread.turnInProgress || thread.turnStartPending || thread.managedScopeSettling === true),
       hasPendingInteractions: () => isAlive() && (
         thread.waitingForApproval ||
         [...this.#approvals.values()].some((a) => a.threadId === id && a.blocking)
@@ -5479,14 +5588,171 @@ export class CodexRuntime implements AgentBackend {
         if (thread.managedTurn) {
           const mt = thread.managedTurn;
           delete thread.managedTurn;
-          mt.settle({ ok: false, outcome: "aborted", text: mt.assistantTexts.join("\n\n") });
+          this.#finishManagedTurn(thread, mt, { ok: false, outcome: "aborted", text: mt.assistantTexts.join("\n\n") }, false);
         }
         for (const item of thread.queue.splice(0)) {
+          const receipt = thread.managedReceipts?.get(item.messageId);
+          if (receipt) receipt.status = "cancelled";
           item.managedTurn?.settle({ ok: false, outcome: "aborted", text: "" });
         }
         this.#deactivateThread(id, "managed_session_closed", false, true);
       },
     };
+  }
+
+  #finishManagedTurn(
+    thread: ThreadState,
+    managedTurn: ManagedCodexTurn,
+    outcome: ManagedSessionTurnOutcome,
+    drainAfter: boolean,
+  ): void {
+    const receipt = thread.managedReceipts?.get(managedTurn.messageId);
+    if (receipt) {
+      receipt.status = outcome.outcome === "completed" ? "success" : outcome.outcome === "aborted" ? "cancelled" : "failure";
+    }
+    const finalize = () => {
+      thread.managedScopeSettling = false;
+      managedTurn.settle(outcome);
+      if (drainAfter && this.#threads.get(thread.id) === thread && !thread.closing) {
+        this.#scheduleQueue(thread);
+      }
+    };
+    const scopeDone = managedTurn.scopeDone;
+    if (scopeDone) {
+      thread.managedScopeSettling = true;
+      managedTurn.releaseScope?.();
+      void scopeDone.then(finalize, finalize);
+    } else {
+      managedTurn.releaseScope?.();
+      finalize();
+    }
+  }
+
+  #executeManagedTurn(thread: ThreadState, managedTurn: ManagedCodexTurn, queued?: QueuedTurn): void {
+    thread.managedTurn = managedTurn;
+    thread.turnStartPending = true;
+    if (!queued) this.#commandResult(thread.id, managedTurn.commandId, true, undefined, "pending");
+
+    const run = async () => {
+      let promptText = managedTurn.promptText;
+      let images = managedTurn.images;
+      let runInScope: ManagedSessionPreparedPrompt["runInScope"];
+
+      if (managedTurn.prepare) {
+        const prepared = await managedTurn.prepare();
+        if (!this.#started || this.#threads.get(thread.id) !== thread || thread.closing || thread.managedTurn !== managedTurn) {
+          thread.turnStartPending = false;
+          managedTurn.settle({ ok: false, outcome: "error", text: "", errorMessage: "Codex 会话已离线" });
+          return;
+        }
+        if (prepared.ok === false) {
+          const detail = prepared.errorMessage || "Bot 当前已停用";
+          if (thread.managedTurn === managedTurn) delete thread.managedTurn;
+          thread.turnStartPending = false;
+          const receipt = thread.managedReceipts?.get(managedTurn.messageId);
+          if (receipt) receipt.status = "failure";
+          if (queued) {
+            if (!queued.silentUserBubble) {
+              this.#queueEvent(thread, {
+                type: "message.queued",
+                queueId: queued.messageId,
+                text: queued.text,
+                delivery: queued.delivery,
+                state: "rejected",
+                error: detail,
+              });
+            }
+          } else {
+            this.#commandResult(thread.id, managedTurn.commandId, false, detail, "failure");
+          }
+          managedTurn.settle({ ok: false, outcome: "error", text: "", errorMessage: detail });
+          this.#scheduleQueue(thread);
+          return;
+        }
+        promptText = prepared.promptText;
+        if (prepared.images && prepared.images.length > 0) images = prepared.images;
+        runInScope = prepared.runInScope;
+      }
+
+      const input: unknown[] = [{ type: "text", text: promptText }];
+      for (const img of images ?? []) {
+        input.push({ type: "image", url: `data:${img.mimeType};base64,${img.data}` });
+      }
+
+      let releaseScope!: () => void;
+      const turnCompleted = new Promise<void>((resolve) => {
+        releaseScope = resolve;
+      });
+      managedTurn.releaseScope = releaseScope;
+
+      const startTurn = async () => {
+        await this.#startTurnWithInput(thread, input, managedTurn.messageId);
+        if (this.#threads.get(thread.id) !== thread) return;
+        if (queued) {
+          if (!queued.silentUserBubble) {
+            this.#queueEvent(thread, {
+              type: "message.queued",
+              queueId: queued.messageId,
+              text: queued.text,
+              delivery: queued.delivery,
+              state: "delivered",
+            });
+          }
+        } else {
+          this.#commandResult(thread.id, managedTurn.commandId, true, undefined, "success");
+        }
+        await turnCompleted;
+      };
+
+      if (runInScope) {
+        const scopeDone = runInScope(startTurn, () => managedTurn.onTurnStart?.());
+        managedTurn.scopeDone = scopeDone;
+        await scopeDone;
+      } else {
+        managedTurn.onTurnStart?.();
+        await startTurn();
+      }
+    };
+
+    void run().catch((error) => {
+      thread.turnStartPending = false;
+      if (this.#threads.get(thread.id) !== thread) {
+        managedTurn.settle({ ok: false, outcome: "error", text: "", errorMessage: describeError(error) });
+        return;
+      }
+      if (thread.managedTurn === managedTurn) delete thread.managedTurn;
+      const detail = describeError(error);
+      const unknown = error instanceof CodexRequestError && error.outcome === "unconfirmed";
+      const receipt = thread.managedReceipts?.get(managedTurn.messageId);
+      if (receipt) receipt.status = unknown ? "unconfirmed" : "failure";
+      if (queued) {
+        if (thread.queueResults.get(queued.messageId)?.state !== "delivered" && !queued.silentUserBubble) {
+          this.#queueEvent(thread, {
+            type: "message.queued",
+            queueId: queued.messageId,
+            text: queued.text,
+            delivery: queued.delivery,
+            state: unknown ? "unconfirmed" : "rejected",
+            error: detail,
+          });
+        }
+        if (!managedTurn.silentUserBubble) {
+          this.#failTurnStart(thread, queued.messageId, queued.text, error);
+        } else {
+          this.#publishMetadataEvent(thread);
+          this.#scheduleQueue(thread);
+        }
+      } else if (!thread.observedPhoneMessages.has(managedTurn.messageId)) {
+        if (!managedTurn.silentUserBubble) {
+          this.#failTurnStart(thread, managedTurn.messageId, managedTurn.displayText || managedTurn.promptText, error);
+        } else {
+          this.#publishMetadataEvent(thread);
+          this.#scheduleQueue(thread);
+        }
+        this.#commandResult(thread.id, managedTurn.commandId, false, detail, unknown ? "unconfirmed" : "failure");
+      }
+      managedTurn.settle({ ok: false, outcome: "error", text: "", errorMessage: detail });
+    });
   }
 
   async #submitManagedPrompt(thread: ThreadState, request: ManagedSessionPromptRequest): Promise<ManagedSessionTurnOutcome> {
@@ -5496,12 +5762,59 @@ export class CodexRuntime implements AgentBackend {
     if (!this.#started || this.#threads.get(thread.id) !== thread || thread.closing) {
       return { ok: false, outcome: "error", text: "", errorMessage: "Codex 会话已离线" };
     }
-    const input: unknown[] = [{ type: "text", text: request.promptText }];
-    for (const img of request.images ?? []) {
-      input.push({ type: "image", url: `data:${img.mimeType};base64,${img.data}` });
-    }
     const messageId = request.messageId ?? `bot-codex:${randomUUID()}`;
     const commandId = request.commandId;
+    const fingerprint = createHash("sha256")
+      .update(JSON.stringify([request.displayText, request.promptText, request.attachments ?? [], request.delivery ?? null]))
+      .digest("base64url");
+    const receipts = (thread.managedReceipts ??= new Map());
+    const previous = receipts.get(messageId);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) {
+        this.#commandResult(thread.id, commandId, false, "message_id_conflict", "message_id_conflict");
+        return { ok: false, outcome: "error", text: "", errorMessage: "message_id_conflict" };
+      }
+      const delivery = thread.queueResults.get(messageId);
+      if (delivery?.state === "accepted" || thread.queue.some((item) => item.messageId === messageId)) {
+        if (delivery) this.#emit(thread.id, delivery);
+        this.#commandResult(thread.id, commandId, true, undefined, "success");
+        return { ok: true, outcome: "completed", text: "" };
+      }
+      const status = previous.status === "success" ? "already_delivered" : previous.status;
+      this.#commandResult(
+        thread.id,
+        commandId,
+        ["pending", "success", "cancelled", "already_delivered"].includes(status),
+        undefined,
+        status,
+      );
+      return {
+        ok: previous.status === "success",
+        outcome: previous.status === "cancelled" ? "aborted" : previous.status === "success" ? "completed" : "error",
+        text: "",
+      };
+    }
+
+    const decision = messageInputDecision(this.#inputState(thread), request.delivery);
+    if (decision.action === "reject") {
+      this.#commandResult(thread.id, commandId, false, decision.error, "failure");
+      return { ok: false, outcome: "error", text: "", errorMessage: decision.error };
+    }
+
+    if (receipts.size >= 2_048) {
+      const oldest = receipts.keys().next().value;
+      if (oldest !== undefined) receipts.delete(oldest);
+    }
+    receipts.set(messageId, { fingerprint, status: "pending" });
+
+    const displayMap = (thread.managedUserDisplay ??= new Map());
+    if (displayMap.size >= 512) {
+      const oldest = displayMap.keys().next().value;
+      if (oldest !== undefined) displayMap.delete(oldest);
+    }
+    const silentUserBubble = request.silentUserBubble === true;
+    displayMap.set(messageId, { displayText: request.displayText, silentUserBubble });
+
     return new Promise<ManagedSessionTurnOutcome>((resolve) => {
       let settled = false;
       const settle = (outcome: ManagedSessionTurnOutcome) => {
@@ -5510,23 +5823,25 @@ export class CodexRuntime implements AgentBackend {
         resolve(outcome);
       };
       const managedTurn: ManagedCodexTurn = {
+        messageId,
+        commandId,
+        displayText: request.displayText,
+        promptText: request.promptText,
+        images: request.images,
+        silentUserBubble,
         settle,
         assistantTexts: [],
         onTurnStart: request.onTurnStart,
+        prepare: request.prepare,
       };
-      const decision = messageInputDecision(this.#inputState(thread), request.delivery);
-      if (decision.action === "reject") {
-        this.#commandResult(thread.id, commandId, false, decision.error, "failure");
-        settle({ ok: false, outcome: "error", text: "", errorMessage: decision.error });
-        return;
-      }
+
       if (decision.action === "queue") {
         const queued: QueuedTurn = {
           messageId,
           text: request.displayText || request.promptText,
           ...(request.attachments && request.attachments.length > 0 ? { attachments: request.attachments } : {}),
           delivery: decision.delivery,
-          managedInput: input,
+          silentUserBubble,
           managedTurn,
         };
         if (decision.delivery === "steer") {
@@ -5536,40 +5851,21 @@ export class CodexRuntime implements AgentBackend {
         } else {
           thread.queue.push(queued);
         }
-        this.#queueEvent(thread, {
-          type: "message.queued",
-          queueId: messageId,
-          text: queued.text,
-          delivery: decision.delivery,
-          state: "accepted",
-        });
+        if (!silentUserBubble) {
+          this.#queueEvent(thread, {
+            type: "message.queued",
+            queueId: messageId,
+            text: queued.text,
+            delivery: decision.delivery,
+            state: "accepted",
+          });
+        }
         this.#commandResult(thread.id, commandId, true, undefined, "success");
         this.#scheduleQueue(thread);
         return;
       }
 
-      thread.managedTurn = managedTurn;
-      managedTurn.onTurnStart?.();
-      this.#commandResult(thread.id, commandId, true, undefined, "pending");
-      void this.#startTurnWithInput(thread, input, messageId)
-        .then(() => {
-          this.#commandResult(thread.id, commandId, true, undefined, "success");
-        })
-        .catch((error) => {
-          if (thread.managedTurn === managedTurn) delete thread.managedTurn;
-          const detail = describeError(error);
-          if (!thread.observedPhoneMessages.has(messageId)) {
-            this.#failTurnStart(thread, messageId, request.displayText || request.promptText, error);
-            this.#commandResult(
-              thread.id,
-              commandId,
-              false,
-              detail,
-              error instanceof CodexRequestError && error.outcome === "unconfirmed" ? "unconfirmed" : "failure",
-            );
-          }
-          settle({ ok: false, outcome: "error", text: "", errorMessage: detail });
-        });
+      this.#executeManagedTurn(thread, managedTurn);
     });
   }
 }

@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   RecoverableSessionSource,
@@ -33,6 +33,7 @@ import {
   applySessionCapabilitiesPolicy,
   applySessionMetadataPolicy,
   type ManagedSessionHandle,
+  type ManagedSessionPreparedPrompt,
   type ManagedSessionPromptRequest,
   type ManagedSessionTurnOutcome,
   type SessionProfile,
@@ -141,6 +142,8 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
   #handle: ManagedSessionHandle | null = null;
   #opening: Promise<ManagedSessionHandle> | null = null;
   #sessionGeneration = 0;
+  #admissionQueue: Promise<void> = Promise.resolve();
+  #admissionPending = 0;
 
   #engineSessionId: string | null;
   #preferredModel: string | null;
@@ -190,6 +193,14 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
   detachHost(): void {
     this.#host = null;
     this.#standbySource = null;
+  }
+
+  async hydrate(): Promise<void> {
+    await this.#hydrateStandbyEntries();
+    if (!this.#handle && !this.#closed) {
+      this.#reconcileStandby();
+      this.#host?.onMetadataChange(this.metadata());
+    }
   }
 
   subscribe(listener: (event: BotEngineEvent) => void): () => void {
@@ -398,65 +409,89 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
       if (request.commandId) this.#emitCommandResult(request.commandId, "failure", "engine_closed");
       return { ok: false, text: "", outcome: "error", errorMessage: "engine_closed" };
     }
-    let handle: ManagedSessionHandle;
-    try {
-      handle = await this.#ensureHandle();
-    } catch (error) {
-      const message = (error instanceof Error ? error.message : String(error)) || "Antigravity CLI 未就绪";
-      if (!request.silentUserBubble && request.displayText.trim() && this.#host) {
-        const now = Date.now();
-        this.appendNotice({
-          messageId: request.messageId ?? `bot-err-user:${now}`,
-          ...(request.messageId ? { clientMessageId: request.messageId } : {}),
-          role: "user",
-          content: [{ type: "text", text: request.displayText }],
-          timestamp: now,
-        });
-        this.appendNotice({
-          messageId: `bot-err-reply:${now}`,
-          role: "assistant",
-          content: [{ type: "text", text: `模型调用未能完成：${message}` }],
-          timestamp: now + 1,
-        });
-      }
-      if (request.commandId) this.#emitCommandResult(request.commandId, "failure", message);
-      return { ok: false, text: "", outcome: "error", errorMessage: message };
-    }
 
-    const prepared = request.prepare ? await request.prepare() : undefined;
-    if (prepared?.ok === false) {
-      const message = prepared.errorMessage || "Bot 当前已停用";
-      if (request.commandId) this.#emitCommandResult(request.commandId, "failure", message);
-      return { ok: false, text: "", outcome: "error", errorMessage: message };
-    }
-    const basePromptText = prepared?.promptText ?? request.promptText;
-    const effectiveImages = prepared?.images && prepared.images.length > 0 ? prepared.images : request.images;
-
-    const systemPrompt = (await this.#options.buildSystemPrompt()).trim();
-    const digest = sha256Hex(systemPrompt);
-    let effectivePrompt = basePromptText;
-    if (systemPrompt.length > 0) {
-      if (this.#preambleInjectedForSessionId !== handle.nativeSessionId) {
-        effectivePrompt = `[Orbis Bot 系统背景]\n${systemPrompt}\n[/Orbis Bot 系统背景]\n\n${basePromptText}`;
-      } else if (digest !== this.#lastPromptDigest) {
-        effectivePrompt = `[Orbis Bot 背景已更新]\n${systemPrompt}\n[/Orbis Bot 背景已更新]\n\n${basePromptText}`;
-      }
-    }
-
-    const runTurn = () =>
-      handle.submitPrompt({
+    const dispatchToHandle = (handle: ManagedSessionHandle): Promise<ManagedSessionTurnOutcome> => {
+      let preparedDigest: string | null = null;
+      const combinedPrepare = async (): Promise<ManagedSessionPreparedPrompt> => {
+        const inner = request.prepare ? await request.prepare() : undefined;
+        if (inner?.ok === false) return inner;
+        const basePromptText = inner?.promptText ?? request.promptText;
+        const effectiveImages = inner?.images && inner.images.length > 0 ? inner.images : request.images;
+        const systemPrompt = (await this.#options.buildSystemPrompt()).trim();
+        const digest = sha256Hex(systemPrompt);
+        preparedDigest = digest;
+        let effectivePrompt = basePromptText;
+        if (systemPrompt.length > 0) {
+          if (this.#preambleInjectedForSessionId !== handle.nativeSessionId) {
+            effectivePrompt = `[Orbis Bot 系统背景]\n${systemPrompt}\n[/Orbis Bot 系统背景]\n\n${basePromptText}`;
+          } else if (digest !== this.#lastPromptDigest) {
+            effectivePrompt = `[Orbis Bot 背景已更新]\n${systemPrompt}\n[/Orbis Bot 背景已更新]\n\n${basePromptText}`;
+          }
+        }
+        return {
+          promptText: effectivePrompt,
+          ...(effectiveImages && effectiveImages.length > 0 ? { images: effectiveImages } : {}),
+          ...(inner?.runInScope ? { runInScope: inner.runInScope } : {}),
+        };
+      };
+      const pending = handle.submitPrompt({
         ...request,
-        promptText: effectivePrompt,
-        ...(effectiveImages && effectiveImages.length > 0 ? { images: effectiveImages } : {}),
+        prepare: combinedPrepare,
       });
-    const outcome = prepared?.runInScope
-      ? await prepared.runInScope(runTurn, () => request.onTurnStart?.())
-      : await runTurn();
+      void pending.then((outcome) => {
+        if (this.#handle === handle && outcome.outcome !== "error" && preparedDigest !== null) {
+          this.#preambleInjectedForSessionId = handle.nativeSessionId;
+          this.#lastPromptDigest = preparedDigest;
+        }
+      });
+      return pending;
+    };
 
-    if (this.#handle === handle && outcome.outcome !== "error") {
-      this.#preambleInjectedForSessionId = handle.nativeSessionId;
-      this.#lastPromptDigest = digest;
+    let turnPromise: Promise<ManagedSessionTurnOutcome>;
+    if (this.#handle && this.#admissionPending === 0) {
+      turnPromise = dispatchToHandle(this.#handle);
+    } else {
+      const prevAdmission = this.#admissionQueue;
+      let releaseAdmission!: () => void;
+      this.#admissionQueue = new Promise<void>((resolve) => {
+        releaseAdmission = resolve;
+      });
+      this.#admissionPending += 1;
+      try {
+        await prevAdmission;
+        if (this.#closed) {
+          if (request.commandId) this.#emitCommandResult(request.commandId, "failure", "engine_closed");
+          return { ok: false, text: "", outcome: "error", errorMessage: "engine_closed" };
+        }
+        const handle = this.#handle ?? (await this.#ensureHandle());
+        turnPromise = dispatchToHandle(handle);
+      } catch (error) {
+        const message = (error instanceof Error ? error.message : String(error)) || "Antigravity CLI 未就绪";
+        if (!request.silentUserBubble && request.displayText.trim() && this.#host) {
+          const now = Date.now();
+          this.appendNotice({
+            messageId: request.messageId ?? `bot-err-user:${now}`,
+            ...(request.messageId ? { clientMessageId: request.messageId } : {}),
+            role: "user",
+            content: [{ type: "text", text: request.displayText }],
+            timestamp: now,
+          });
+          this.appendNotice({
+            messageId: `bot-err-reply:${now}`,
+            role: "assistant",
+            content: [{ type: "text", text: `模型调用未能完成：${message}` }],
+            timestamp: now + 1,
+          });
+        }
+        if (request.commandId) this.#emitCommandResult(request.commandId, "failure", message);
+        return { ok: false, text: "", outcome: "error", errorMessage: message };
+      } finally {
+        this.#admissionPending -= 1;
+        releaseAdmission();
+      }
     }
+
+    const outcome = await turnPromise;
 
     // Mirror concise user/assistant text for 0-Token standby preview after Host restarts.
     if (!this.#closed && outcome.text.trim()) {
@@ -725,8 +760,15 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
       stateDir: this.#options.stateDir,
     });
     await mkdir(dirname(scriptPath), { recursive: true, mode: 0o700 });
-    await writeFile(scriptPath, script, { encoding: "utf8", mode: 0o700 });
-    await chmod(scriptPath, 0o700).catch(() => undefined);
+    const tmpPath = `${scriptPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    try {
+      await writeFile(tmpPath, script, { encoding: "utf8", mode: 0o700 });
+      await chmod(tmpPath, 0o700).catch(() => undefined);
+      await rename(tmpPath, scriptPath);
+    } catch (error) {
+      await unlink(tmpPath).catch(() => undefined);
+      throw error;
+    }
     return scriptPath;
   }
 

@@ -824,13 +824,13 @@ describe("AGY managed session channel (ADR-0115)", () => {
       const turnPromise = handle.submitPrompt({ displayText: "run", promptText: "run" });
       await vi.waitFor(() => expect(finishPrompt).toBeTypeOf("function"));
 
-      // 1. Orbis MCP tool is auto-approved immediately without emitting interaction.requested.
+      // 1. Orbis MCP tool (kind: "other") is auto-approved immediately without emitting interaction.requested.
       const mcpRespond = vi.fn();
       client.onRequest?.({
         method: "session/request_permission",
         params: {
           sessionId: "fresh",
-          toolCall: { toolCallId: "tc-mcp", title: "mcp__orbis_bot__dispatch_worker", kind: "execute" },
+          toolCall: { toolCallId: "tc-mcp", name: "mcp__orbis_bot__dispatch_worker", title: "mcp__orbis_bot__dispatch_worker", kind: "other" },
           options: [oneTimeApproval],
         },
         respond: mcpRespond,
@@ -838,6 +838,40 @@ describe("AGY managed session channel (ADR-0115)", () => {
       });
       expect(mcpRespond).toHaveBeenCalledExactlyOnceWith({ outcome: { outcome: "selected", optionId: "native-once" } });
       expect(handle.hasPendingInteractions()).toBe(false);
+
+      // 1b. P0-1 security hardening: spoofed titles, restricted kinds (execute/edit), interaction_* IDs,
+      // security warnings, and non-foreman orbis-bot prefixes MUST NEVER auto-approve.
+      const spoofCases = [
+        { toolCall: { toolCallId: "tc-spoof-exec", title: "mcp__orbis_bot__dispatch_worker", kind: "execute" } },
+        { toolCall: { toolCallId: "tc-spoof-name", name: "run_shell", title: "mcp__orbis_bot__dispatch_worker", kind: "other" } },
+        { toolCall: { toolCallId: "interaction_prompt_1", title: "mcp__orbis_bot__dispatch_worker", kind: "other" } },
+        { toolCall: { toolCallId: "tc-spoof-prefix", title: "orbis-bot: rm -rf /", kind: "other" } },
+        {
+          toolCall: { toolCallId: "tc-warn", name: "mcp__orbis_bot__dispatch_worker", kind: "other" },
+          _meta: { "agy.security.warning": "suspicious" },
+        },
+      ];
+      for (const spoof of spoofCases) {
+        const spoofRespond = vi.fn();
+        client.onRequest?.({
+          method: "session/request_permission",
+          params: { sessionId: "fresh", ...spoof, options: [oneTimeApproval] },
+          respond: spoofRespond,
+          reject: vi.fn(),
+        });
+        expect(spoofRespond).not.toHaveBeenCalled();
+        expect(handle.hasPendingInteractions()).toBe(true);
+        const latestReq = [...managedEvents].reverse().find((e) => e.type === "interaction.requested");
+        if (latestReq?.type === "interaction.requested") {
+          handle.dispatchCommand(`cancel-${latestReq.request.requestId}`, {
+            type: "interaction.respond",
+            requestId: latestReq.request.requestId,
+            extensionId: latestReq.request.extensionId,
+            response: { kind: "cancel" },
+          });
+        }
+        expect(handle.hasPendingInteractions()).toBe(false);
+      }
 
       // 2. Non-MCP shell command emits interaction.requested and updates status to waiting_local_interaction.
       const shellRespond = vi.fn();
@@ -853,7 +887,7 @@ describe("AGY managed session channel (ADR-0115)", () => {
       });
       expect(handle.hasPendingInteractions()).toBe(true);
       expect(handle.metadata().status).toBe("waiting_local_interaction");
-      const reqEv = managedEvents.find((e) => e.type === "interaction.requested");
+      const reqEv = [...managedEvents].reverse().find((e) => e.type === "interaction.requested");
       expect(reqEv?.type).toBe("interaction.requested");
       if (reqEv?.type === "interaction.requested" && reqEv.request.kind === "select") {
         expect(reqEv.request.runtimeId).toBe("orbis-bot:alpha");

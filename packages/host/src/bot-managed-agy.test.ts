@@ -233,7 +233,7 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
           method: "session/request_permission",
           params: {
             sessionId: sid,
-            toolCall: { toolCallId: "tc-mcp", title: "mcp__orbis_bot__get_bot_status", kind: "execute" },
+            toolCall: { toolCallId: "tc-mcp", name: "mcp__orbis_bot__list_workbench", title: "mcp__orbis_bot__list_workbench", kind: "other" },
             options: [oneTimeOption],
           },
           respond: mcpRespond,
@@ -446,6 +446,140 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
     } finally {
       await backend.stop();
       await manager.dispose();
+      await fixture.runtime.stop();
+    }
+  });
+
+  // P0-2 + P1-1: Queued owner followUp must NOT run prepare()/runInScope() until in-flight background turn finishes,
+  // silent background turns must suppress message.queued, and cold-start concurrent prompts preserve FIFO without duplicating preamble.
+  it("defers prepare/runInScope until dequeue, preserves turn scope isolation, and suppresses silent message.queued", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const fixture = createAgyFixture();
+    await fixture.runtime.start();
+
+    const events: RuntimeEvent[] = [];
+    let activeScope: "none" | "background" | "owner" = "none";
+    const observedScopesDuringPrompt: string[] = [];
+    const sentPrompts: string[] = [];
+    let releaseBgPrompt!: () => void;
+    const bgGate = new Promise<void>((resolve) => {
+      releaseBgPrompt = resolve;
+    });
+    let ownerPrepareCalled = false;
+
+    const managed = new BotManagedAgySession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      mcpToken: "tok",
+      resolveCwd: () => cwd,
+      buildSystemPrompt: async () => "AGY System Prompt",
+      ensureAgyRuntime: async () => fixture.runtime,
+      peekAgyRuntime: () => fixture.runtime,
+    });
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+      onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Alpha", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [],
+    });
+
+    try {
+      let callIndex = 0;
+      fixture.setPromptHandler(async (params) => {
+        const sid = String(params.sessionId);
+        const promptText = JSON.stringify(params.prompt);
+        sentPrompts.push(promptText);
+        const idx = ++callIndex;
+        observedScopesDuringPrompt.push(`start:${idx}:${activeScope}`);
+        if (idx === 1) {
+          await bgGate;
+          observedScopesDuringPrompt.push(`end:${idx}:${activeScope}`);
+          fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "bg-done" } });
+        } else {
+          fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `turn-${idx}-done` } });
+        }
+        return { stopReason: "end_turn" };
+      });
+
+      // Cold-start background turn + queued owner followUp + queued silent background followUp.
+      const bgPromise = managed.submitPrompt({
+        messageId: "bg-1",
+        displayText: "[后台事件：worker 完成]",
+        promptText: "[后台事件：worker 完成]",
+        silentUserBubble: true,
+        prepare: async () => ({
+          ok: true,
+          promptText: "[后台事件：worker 完成]",
+          runInScope: async (fn, onStart) => {
+            activeScope = "background";
+            onStart();
+            try {
+              return await fn();
+            } finally {
+              activeScope = "none";
+            }
+          },
+        }),
+      });
+      const ownerPromise = managed.submitPrompt({
+        messageId: "owner-1",
+        displayText: "帮我部署",
+        promptText: "帮我部署",
+        delivery: "followUp",
+        prepare: async () => {
+          ownerPrepareCalled = true;
+          return {
+            ok: true,
+            promptText: "帮我部署",
+            runInScope: async (fn, onStart) => {
+              activeScope = "owner";
+              onStart();
+              try {
+                return await fn();
+              } finally {
+                activeScope = "none";
+              }
+            },
+          };
+        },
+      });
+      const silentQueuedBg = managed.submitPrompt({
+        messageId: "bg-2",
+        displayText: "[后台事件：二次提醒]",
+        promptText: "[后台事件：二次提醒]",
+        delivery: "followUp",
+        silentUserBubble: true,
+      });
+
+      await vi.waitFor(() => expect(sentPrompts).toHaveLength(1));
+      // While background turn 1 is still active, owner's prepare() and runInScope() MUST NOT have run!
+      expect(ownerPrepareCalled).toBe(false);
+      expect(activeScope).toBe("background");
+      // Silent queued background prompt must never emit message.queued.
+      expect(events.some((e) => e.type === "message.queued" && e.queueId === "bg-2")).toBe(false);
+
+      releaseBgPrompt();
+      const [r1, r2, r3] = await Promise.all([bgPromise, ownerPromise, silentQueuedBg]);
+      expect(r1.text).toBe("bg-done");
+      expect(r2.text).toBe("turn-2-done");
+      expect(r3.text).toBe("turn-3-done");
+
+      expect(observedScopesDuringPrompt).toEqual([
+        "start:1:background",
+        "end:1:background",
+        "start:2:owner",
+        "start:3:none",
+      ]);
+      // Preamble injected ONLY on Turn 1, never duplicated on Turn 2 or 3.
+      expect(sentPrompts[0]).toContain("[Orbis Bot 系统背景]");
+      expect(sentPrompts[1]).not.toContain("[Orbis Bot 系统背景]");
+      expect(sentPrompts[2]).not.toContain("[Orbis Bot 系统背景]");
+    } finally {
+      await managed.close();
       await fixture.runtime.stop();
     }
   });

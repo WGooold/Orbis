@@ -46,6 +46,7 @@ import { resolvePiCommand } from "./spawner.js";
 const PI_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]$|^[A-Za-z0-9]$/;
 const ALL_PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+const COMPACT_RPC_TIMEOUT_MS = 120_000;
 const ABORT_FALLBACK_KILL_MS = 5_000;
 const CLOSE_GRACE_MS = 2_000;
 const MAX_STDERR_TAIL_CHARS = 4096;
@@ -71,7 +72,8 @@ interface ActivePiTurn {
   assistantText: string;
   lastSnapshotText: string;
   lastSnapshotThinking: string;
-  lastErrorMessage?: string;
+  pendingBoundaryAt?: number | undefined;
+  lastErrorMessage?: string | undefined;
   settled: boolean;
   resolve: (outcome: ManagedSessionTurnOutcome) => void;
 }
@@ -554,7 +556,7 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
         return "handled";
       }
       this.#core.setActivity({ compaction: { phase: "running" } });
-      void this.#sendRpc({ type: "compact" })
+      void this.#sendRpc({ type: "compact" }, COMPACT_RPC_TIMEOUT_MS)
         .then(() => {
           this.#core.setActivity({ compaction: { phase: "idle" } });
           this.#core.emitCommandResult(commandId, "success");
@@ -706,6 +708,7 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
   #attachChildListeners(child: ChildProcess): void {
     child.stdin?.on("error", () => {});
     child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (this.#child !== child) return;
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
       this.#stderrTail = (this.#stderrTail + text).slice(-MAX_STDERR_TAIL_CHARS);
     });
@@ -722,12 +725,11 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
       this.#drainStdout(true);
     });
     child.on("error", (err: Error) => this.#onChildExit(child, `Pi process error: ${err.message}`));
-    child.on("exit", (code, signal) => {
-      if (this.#child === child) {
-        const tail = this.#stdoutDecoder.end();
-        if (tail) this.#stdoutBuffer += tail;
-        this.#drainStdout(true);
-      }
+    child.on("close", (code, signal) => {
+      if (this.#child !== child) return;
+      const tail = this.#stdoutDecoder.end();
+      if (tail) this.#stdoutBuffer += tail;
+      this.#drainStdout(true);
       const suffix = this.#stderrTail.trim().slice(-240);
       this.#onChildExit(child, `Pi process exited (code=${code ?? "null"}, signal=${signal ?? "null"})${suffix ? `: ${suffix}` : ""}`);
     });
@@ -751,10 +753,13 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
   }
 
   #onChildExit(child: ChildProcess, reason: string): void {
-    if (this.#child === child) {
-      this.#child = null;
-      this.#started = false;
-    }
+    if (this.#child !== child) return;
+    this.#child = null;
+    this.#started = false;
+    this.#cleanupChildState(reason);
+  }
+
+  #cleanupChildState(reason: string): void {
     this.#clearAbortTimer();
     for (const [id, rpc] of this.#pendingRpc) {
       clearTimeout(rpc.timer);
@@ -876,8 +881,14 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
       return;
     }
     if (type === "auto_retry_start") {
-      const attempt = typeof parsed.attempt === "number" ? parsed.attempt : 1;
-      const maxAttempts = typeof parsed.maxAttempts === "number" ? parsed.maxAttempts : undefined;
+      const attempt =
+        typeof parsed.attempt === "number" && Number.isFinite(parsed.attempt) && parsed.attempt >= 0
+          ? Math.floor(parsed.attempt)
+          : 1;
+      const maxAttempts =
+        typeof parsed.maxAttempts === "number" && Number.isFinite(parsed.maxAttempts) && parsed.maxAttempts > 0
+          ? Math.floor(parsed.maxAttempts)
+          : undefined;
       const errMsg = typeof parsed.errorMessage === "string" ? parsed.errorMessage.trim() : "";
       const detailParts = [
         ...(maxAttempts !== undefined ? [`${attempt}/${maxAttempts}`] : []),
@@ -910,10 +921,12 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
       const subType = typeof ev.type === "string" ? ev.type : "";
       const delta = typeof ev.delta === "string" ? ev.delta : "";
       if (subType === "text_delta" && delta) {
+        this.#flushPendingTurnBoundary(turn);
         turn.assistantText += delta;
         turn.lastSnapshotText += delta;
         turn.driver.appendText(delta);
       } else if (subType === "thinking_delta" && delta) {
+        this.#flushPendingTurnBoundary(turn);
         turn.lastSnapshotThinking += delta;
         turn.driver.appendThinking(delta);
       }
@@ -921,12 +934,17 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
     }
 
     if (type === "message_end") {
+      const msg = asRecord(parsed.message);
+      if (msg.role === "assistant" && turn.pendingBoundaryAt !== undefined) {
+        this.#flushPendingTurnBoundary(turn);
+      }
       this.#applyAssistantSnapshot(turn, parsed.message);
       this.#updateUsageFromMessage(parsed.message);
       return;
     }
 
     if (type === "tool_execution_start") {
+      this.#flushPendingTurnBoundary(turn);
       const toolName = typeof parsed.toolName === "string" ? parsed.toolName : "tool";
       const toolCallId = typeof parsed.toolCallId === "string" && parsed.toolCallId ? parsed.toolCallId : `pi-tool-${randomUUID()}`;
       const args = isPlainObject(parsed.args) ? parsed.args : undefined;
@@ -947,34 +965,63 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
     if (type === "turn_end") {
       this.#applyAssistantSnapshot(turn, parsed.message);
       this.#updateUsageFromMessage(parsed.message);
-      turn.driver.turnBoundary(Date.now());
-      turn.lastSnapshotText = "";
-      turn.lastSnapshotThinking = "";
+      // Defer emitting turn_boundary and clearing snapshot state until a subsequent sub-turn
+      // actually starts producing output, so a trailing agent_end(messages) never duplicates text.
+      if (turn.pendingBoundaryAt !== undefined) {
+        this.#flushPendingTurnBoundary(turn);
+      }
+      turn.pendingBoundaryAt = Date.now();
       return;
     }
 
-    if (type === "agent_end" || type === "agent_settled") {
-      if (type === "agent_end" && parsed.willRetry === true) return;
-      if (Array.isArray(parsed.messages)) {
-        for (let i = parsed.messages.length - 1; i >= 0; i--) {
-          const msg = parsed.messages[i];
-          if (isPlainObject(msg) && msg.role === "assistant") {
-            this.#applyAssistantSnapshot(turn, msg);
-            this.#updateUsageFromMessage(msg);
-            break;
-          }
-        }
+    if (type === "agent_end") {
+      if (parsed.willRetry === true) {
+        turn.lastErrorMessage = undefined;
+        return;
       }
+      if (parsed.aborted === true) {
+        turn.aborted = true;
+      }
+      this.#applyTrailingMessages(turn, parsed.messages);
+      // Wait for agent_settled before concluding the turn (Pi may still run follow-ups or compaction).
+      return;
+    }
+
+    if (type === "agent_settled") {
+      this.#applyTrailingMessages(turn, parsed.messages);
+      turn.pendingBoundaryAt = undefined;
       this.#clearAbortTimer();
       this.#core.clearInteractions("cancelled");
       this.#activeTurn = null;
       turn.settled = true;
-      if (turn.aborted) {
+      const aborted = parsed.aborted === true || turn.aborted;
+      if (aborted) {
         turn.resolve({ ok: false, outcome: "aborted", text: turn.assistantText });
       } else if (turn.lastErrorMessage) {
         turn.resolve({ ok: false, outcome: "error", text: turn.assistantText, errorMessage: turn.lastErrorMessage });
       } else {
         turn.resolve({ ok: true, outcome: "completed", text: turn.assistantText });
+      }
+    }
+  }
+
+  #flushPendingTurnBoundary(turn: ActivePiTurn): void {
+    if (turn.pendingBoundaryAt === undefined) return;
+    const at = turn.pendingBoundaryAt;
+    turn.pendingBoundaryAt = undefined;
+    turn.driver.turnBoundary(at);
+    turn.lastSnapshotText = "";
+    turn.lastSnapshotThinking = "";
+  }
+
+  #applyTrailingMessages(turn: ActivePiTurn, messages: unknown): void {
+    if (!Array.isArray(messages)) return;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (isPlainObject(msg) && msg.role === "assistant") {
+        this.#applyAssistantSnapshot(turn, msg);
+        this.#updateUsageFromMessage(msg);
+        break;
       }
     }
   }
@@ -1000,11 +1047,32 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
   }
 
   #handleExtensionUiRequest(frame: JsonObject): void {
-    const requestId = typeof frame.id === "string" && frame.id.trim() ? frame.id.trim() : "";
     const method = typeof frame.method === "string" ? frame.method : "";
+    // Non-blocking UI notifications do not expect a response and must never become blocking cards.
+    if (
+      method === "notify" ||
+      method === "setStatus" ||
+      method === "setWidget" ||
+      method === "setTitle" ||
+      method === "set_editor_text" ||
+      method === "setWorkingMessage"
+    ) {
+      return;
+    }
+
+    const requestId = typeof frame.id === "string" && frame.id.trim() ? frame.id.trim() : "";
     if (!requestId) return;
     const title = typeof frame.title === "string" && frame.title.trim() ? frame.title.trim() : "Pi 扩展请求确认";
     const description = typeof frame.message === "string" && frame.message.trim() ? frame.message.trim() : undefined;
+
+    const sendCancel = (): void => {
+      if (!this.#isAlive()) return;
+      try {
+        this.#writeJsonLine({ type: "extension_ui_response", id: requestId, cancelled: true });
+      } catch {
+        // Ignore closed stdin
+      }
+    };
 
     const sendResponse = (response: InteractionResponse): boolean => {
       if (!this.#isAlive()) return false;
@@ -1026,16 +1094,37 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
 
     if (method === "select") {
       const rawOpts = Array.isArray(frame.options) ? frame.options : [];
-      const options = rawOpts
-        .map((opt) => (typeof opt === "string" ? { value: opt, label: opt } : null))
-        .filter((o): o is { value: string; label: string } => o !== null);
-      if (options.length > 0) {
-        this.#core.addInteraction(
-          { requestId, extensionId: "pi", kind: "select", title, ...(description ? { description } : {}), options },
-          sendResponse,
-        );
+      const options: Array<{ value: string; label: string; description?: string }> = [];
+      for (const opt of rawOpts) {
+        if (typeof opt === "string" && opt.length > 0) {
+          options.push({ value: opt, label: opt });
+        } else if (isPlainObject(opt)) {
+          const value =
+            typeof opt.value === "string" && opt.value.length > 0
+              ? opt.value
+              : typeof opt.label === "string" && opt.label.length > 0
+                ? opt.label
+                : "";
+          const label =
+            typeof opt.label === "string" && opt.label.length > 0 ? opt.label : value;
+          const optDesc =
+            typeof opt.description === "string" && opt.description.trim()
+              ? opt.description.trim()
+              : undefined;
+          if (value && label) {
+            options.push({ value, label, ...(optDesc ? { description: optDesc } : {}) });
+          }
+        }
+      }
+      if (options.length === 0) {
+        sendCancel();
         return;
       }
+      this.#core.addInteraction(
+        { requestId, extensionId: "pi", kind: "select", title, ...(description ? { description } : {}), options },
+        sendResponse,
+      );
+      return;
     }
 
     if (method === "input") {
@@ -1046,10 +1135,16 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
       return;
     }
 
-    this.#core.addInteraction(
-      { requestId, extensionId: "pi", kind: "confirm", title, ...(description ? { description } : {}) },
-      sendResponse,
-    );
+    if (method === "confirm") {
+      this.#core.addInteraction(
+        { requestId, extensionId: "pi", kind: "confirm", title, ...(description ? { description } : {}) },
+        sendResponse,
+      );
+      return;
+    }
+
+    // Unsupported interactive methods (e.g. `editor`): cancel immediately rather than showing a spurious confirm card.
+    sendCancel();
   }
 
   async #steerInFlight(request: ManagedSessionPromptRequest): Promise<boolean> {
@@ -1144,7 +1239,7 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
     const child = this.#child;
     this.#child = null;
     this.#started = false;
-    this.#clearAbortTimer();
+    this.#cleanupChildState("Pi process terminated");
     if (!child) return;
     try {
       child.stdin?.end();
@@ -1159,7 +1254,7 @@ export class BotManagedPiSession implements BotEngineAdapter, BotManagedSessionH
       await new Promise<void>((resolveWait) => {
         const timer = setTimeout(resolveWait, CLOSE_GRACE_MS);
         timer.unref?.();
-        child.once("exit", () => {
+        child.once("close", () => {
           clearTimeout(timer);
           resolveWait();
         });

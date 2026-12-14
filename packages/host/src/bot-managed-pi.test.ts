@@ -383,4 +383,117 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
       await manager.dispose();
     }
   });
+
+  // P0-4 + P1-2 + P1-6: No duplicate text on turn_end + agent_end + agent_settled, multi-step turnBoundary,
+  // non-blocking extension_ui_request filtering & object select options, and stale child close isolation.
+  it("prevents duplicate replies across turn_end/agent_end/agent_settled, filters non-blocking UI requests, and ignores stale child close", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const events: RuntimeEvent[] = [];
+    let managed!: BotManagedPiSession;
+    let promptCount = 0;
+
+    const fake = createFakePiProcess((frame, proc) => {
+      if (frame.type === "get_state") {
+        proc.emitFrame({
+          type: "response",
+          id: frame.id,
+          success: true,
+          data: { sessionId: `pi-sess-${fake.procs.length}`, thinkingLevel: "medium" },
+        });
+      } else if (frame.type === "get_available_models") {
+        proc.emitFrame({ type: "response", id: frame.id, success: true, data: { models: [] } });
+      } else if (frame.type === "prompt") {
+        promptCount += 1;
+        proc.emitFrame({ type: "response", id: frame.id, success: true, data: {} });
+        if (promptCount === 1) {
+          // Non-blocking notifications must produce ZERO interaction.requested cards or responses.
+          proc.emitFrame({ type: "extension_ui_request", id: "n-1", method: "notify", title: "FYI", message: "hello" });
+          proc.emitFrame({ type: "extension_ui_request", id: "n-2", method: "setStatus", message: "working" });
+          // Unsupported `editor` must auto-cancel without emitting a confirm card.
+          proc.emitFrame({ type: "extension_ui_request", id: "ed-1", method: "editor", title: "Edit" });
+          // Object-formatted `select` options must produce a valid select interaction.
+          proc.emitFrame({
+            type: "extension_ui_request",
+            id: "sel-1",
+            method: "select",
+            title: "Pick target",
+            options: [
+              { value: "v1", label: "Target A", description: "Fast" },
+              { value: "v2", label: "Target B" },
+            ],
+          });
+          // Sub-turn 1 + tool + turn_end -> Sub-turn 2 + turn_end + agent_end(messages) + agent_settled.
+          proc.emitFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Checking..." } });
+          proc.emitFrame({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls" } });
+          proc.emitFrame({ type: "tool_execution_end", toolCallId: "t1", toolName: "bash", result: "ok", isError: false });
+          proc.emitFrame({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "Checking..." }] } });
+          proc.emitFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "All good." } });
+          proc.emitFrame({ type: "turn_end", message: { role: "assistant", content: [{ type: "text", text: "All good." }] } });
+          // Real Pi sends agent_end with the same final assistant message right after turn_end, followed by agent_settled.
+          proc.emitFrame({
+            type: "agent_end",
+            messages: [{ role: "assistant", content: [{ type: "text", text: "All good." }] }],
+          });
+          setTimeout(() => proc.emitFrame({ type: "agent_settled" }), 10);
+        } else {
+          // On child #2, emit stale close on child #1 mid-turn to verify P1-6 isolation!
+          fake.procs[0]!.child.emit("close", 0, null);
+          proc.emitFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Child2 alive" } });
+          proc.emitFrame({ type: "agent_end", messages: [{ role: "assistant", content: [{ type: "text", text: "Child2 alive" }] }] });
+          proc.emitFrame({ type: "agent_settled" });
+        }
+      }
+    });
+
+    managed = new BotManagedPiSession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      mcpToken: "tok",
+      resolveCwd: () => cwd,
+      resolveCli: async () => ({ command: "pi", prefixArgs: [] }),
+      spawnProcess: fake.spawnProcess,
+    });
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+        if (ev.type === "interaction.requested" && ev.request.kind === "select") {
+          managed.dispatchCommand("sel-resp", {
+            type: "interaction.respond",
+            requestId: ev.request.requestId,
+            extensionId: ev.request.extensionId,
+            response: { kind: "select", value: "v2" },
+          });
+        }
+      },
+      onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Pi", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [],
+    });
+
+    try {
+      const o1 = await managed.submitPrompt({ messageId: "p1", displayText: "check", promptText: "check" });
+      // Must NOT duplicate "All good." when agent_end repeats the turn_end assistant message!
+      expect(o1).toEqual({ ok: true, outcome: "completed", text: "Checking...All good." });
+
+      // Only the `select` interaction was surfaced; notify/setStatus/editor never emitted interaction cards.
+      const interactions = events.filter((e) => e.type === "interaction.requested");
+      expect(interactions).toHaveLength(1);
+      expect(interactions[0]!.type === "interaction.requested" && interactions[0]!.request.kind).toBe("select");
+      expect(fake.procs[0]!.received).toContainEqual({ type: "extension_ui_response", id: "ed-1", cancelled: true });
+      expect(fake.procs[0]!.received).toContainEqual({ type: "extension_ui_response", id: "sel-1", value: "v2" });
+      expect(fake.procs[0]!.received.some((m) => m.id === "n-1" || m.id === "n-2")).toBe(false);
+
+      // Multi-step turn_end emitted a turnBoundary between sub-turn 1 and sub-turn 2.
+      expect(events.filter((e) => e.type === "turn.started").length).toBe(2);
+
+      // Reset spawns child #2; stale close from child #1 mid-turn MUST NOT disturb child #2!
+      await managed.resetSession();
+      const o2 = await managed.submitPrompt({ messageId: "p2", displayText: "after reset", promptText: "after reset" });
+      expect(o2).toEqual({ ok: true, outcome: "completed", text: "Child2 alive" });
+    } finally {
+      await managed.close();
+    }
+  });
 });

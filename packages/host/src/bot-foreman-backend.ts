@@ -531,16 +531,29 @@ export class BotForemanBackend {
     session.botName = config.name;
     session.projectDirs = config.projectDirs;
     if (session.adapter !== adapter || session.engineKind !== config.engineKind) {
-      session.managed?.detachHost();
+      if (session.managed) {
+        await session.managed.stop().catch(() => undefined);
+        session.managed.detachHost();
+      } else {
+        this.#declineQueue(session);
+        const activeRun = session.run;
+        if (activeRun) {
+          activeRun.stopping = true;
+          await session.adapter.abort().catch(() => undefined);
+          if (session.run === activeRun) this.#finishRun(session, "cancelled");
+        }
+      }
       session.unsubscribeEngine();
       session.pendingInteractions.clear();
       session.remoteResolvedInteractions.clear();
+      this.#send(session, { type: "interaction.snapshot", requests: [] });
       session.adapter = adapter;
       session.managed = adapter.managedSession;
       session.engineKind = config.engineKind;
       if (session.managed) {
         session.unsubscribeEngine = () => {};
         this.#attachManaged(session, session.managed);
+        await session.managed.hydrate?.();
       } else {
         session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
         const restored = await adapter.readPersistedTranscript();
@@ -550,17 +563,19 @@ export class BotForemanBackend {
           session.source.setAvailability(true, true);
         });
         session.source.flushPending();
-        this.#send(session, { type: "interaction.snapshot", requests: [] });
       }
-    }
-    if (session.managed) {
-      session.selectedModel = adapter.getCachedCapabilities().currentModel ?? "";
-      session.managed.refreshIdentity();
-      return;
     }
     if (config.engineKind === "orbis") {
       await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
       await manager.coreEngine.probeModel().catch(() => null);
+    }
+    if (session.managed) {
+      session.selectedModel =
+        config.engineKind === "orbis"
+          ? (config.modelId ?? "auto")
+          : (adapter.getCachedCapabilities().currentModel ?? "");
+      session.managed.refreshIdentity();
+      return;
     }
     session.selectedModel =
       config.engineKind === "orbis"
@@ -620,6 +635,7 @@ export class BotForemanBackend {
         if (session.managed) {
           session.unsubscribeEngine = () => {};
           this.#attachManaged(session, session.managed);
+          await session.managed.hydrate?.();
         } else {
           session.unsubscribeEngine = nextAdapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
         }

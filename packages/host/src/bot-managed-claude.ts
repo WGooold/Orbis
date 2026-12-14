@@ -122,6 +122,7 @@ interface ActiveClaudeTurn {
   readonly streamedTextByMsgId: Map<string, string>;
   readonly streamedThinkingByMsgId: Map<string, string>;
   accumulatedText: string;
+  pendingBoundaryAt: number | null;
   readonly startedToolCalls: Map<string, { toolName: string }>;
   readonly endedToolCallIds: Set<string>;
   interruptFallbackTimer: ReturnType<typeof setTimeout> | null;
@@ -215,27 +216,65 @@ function formatToolInputPreview(toolName: string, input: JsonObject): string | u
   }
 }
 
-function parseAskUserQuestion(input: JsonObject): QuestionnaireQuestion[] | null {
+interface ParsedAskUserQuestion {
+  readonly questions: QuestionnaireQuestion[];
+  readonly keyById: Map<string, string>;
+  readonly optionLabelByIdAndValue: Map<string, Map<string, string>>;
+}
+
+function parseAskUserQuestion(input: JsonObject): ParsedAskUserQuestion | null {
   const rawQuestions = input.questions;
   if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return null;
   const parsed: QuestionnaireQuestion[] = [];
-  for (let i = 0; i < rawQuestions.length; i++) {
+  const keyById = new Map<string, string>();
+  const optionLabelByIdAndValue = new Map<string, Map<string, string>>();
+  const usedQuestionIds = new Set<string>();
+
+  for (let i = 0; i < rawQuestions.length && parsed.length < 16; i++) {
     const q = asObject(rawQuestions[i]);
     const prompt = typeof q.question === "string" ? q.question.trim() : "";
     if (!prompt) continue;
     const rawOpts = Array.isArray(q.options) ? q.options : [];
-    const options = rawOpts
-      .map((opt) => {
-        const o = asObject(opt);
-        const label = typeof o.label === "string" ? o.label.trim() : "";
-        if (!label) return null;
-        const description = typeof o.description === "string" && o.description.trim() ? o.description.trim() : undefined;
-        return { value: label, label, ...(description ? { description } : {}) };
-      })
-      .filter((o): o is { value: string; label: string; description?: string } => o !== null);
-    const header = typeof q.header === "string" && q.header.trim() ? q.header.trim().slice(0, 64) : undefined;
+    const usedOptionValues = new Set<string>();
+    const labelByValue = new Map<string, string>();
+    const options: Array<{ value: string; label: string; description?: string }> = [];
+    for (const opt of rawOpts) {
+      if (options.length >= 32) break;
+      const o = asObject(opt);
+      const rawLabel = typeof o.label === "string" ? o.label.trim() : "";
+      if (!rawLabel) continue;
+      let baseValue = rawLabel.slice(0, 256);
+      let value = baseValue;
+      let dup = 2;
+      while (usedOptionValues.has(value)) {
+        const suffix = `#${dup++}`;
+        value = `${baseValue.slice(0, 256 - suffix.length)}${suffix}`;
+      }
+      usedOptionValues.add(value);
+      labelByValue.set(value, rawLabel);
+      const description =
+        typeof o.description === "string" && o.description.trim()
+          ? o.description.trim().slice(0, 4_000)
+          : undefined;
+      options.push({
+        value,
+        label: rawLabel.slice(0, 512),
+        ...(description ? { description } : {}),
+      });
+    }
+    const header =
+      typeof q.header === "string" && q.header.trim() ? q.header.trim().slice(0, 100) : undefined;
+    const rawBaseId = (header ?? `q${i + 1}`).slice(0, 240);
+    let id = rawBaseId;
+    let suffix = 2;
+    while (usedQuestionIds.has(id)) {
+      id = `${rawBaseId}_${suffix++}`.slice(0, 256);
+    }
+    usedQuestionIds.add(id);
+    keyById.set(id, prompt);
+    optionLabelByIdAndValue.set(id, labelByValue);
     parsed.push({
-      id: header ?? `q${i + 1}`,
+      id,
       ...(header ? { header } : {}),
       question: prompt.slice(0, 4_000),
       options,
@@ -243,7 +282,7 @@ function parseAskUserQuestion(input: JsonObject): QuestionnaireQuestion[] | null
       allowOther: true,
     });
   }
-  return parsed.length > 0 ? parsed : null;
+  return parsed.length > 0 ? { questions: parsed, keyById, optionLabelByIdAndValue } : null;
 }
 
 async function writeFileAtomic(targetPath: string, content: string, mode = 0o600): Promise<void> {
@@ -285,6 +324,8 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
   #observedPermissionMode: string | null = null;
   #models: ClaudeModelEntry[] = [];
   #contextWindowOverride: number | null = null;
+  #lastStepContextTokens: number | null = null;
+  #abortingStartup = false;
   #catalogProbed = false;
   #closed = false;
 
@@ -490,15 +531,15 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
     const canonical = fromCliPermissionMode(mode);
     const valid = CLAUDE_PERMISSION_MODE_OPTIONS.some((o) => o.value === canonical);
     if (!valid) throw new Error(`invalid_claude_permission_mode: ${mode}`);
-    this.#preferredPermissionMode = canonical;
-    this.#options.onPreferencesChanged?.({ permissionMode: canonical });
     if (this.#proc && !this.#proc.exited && this.#proc.initialized) {
       await this.#sendControlRequest(this.#proc, {
         subtype: "set_permission_mode",
         mode: toCliPermissionMode(canonical),
-      }).catch(() => undefined);
+      });
       this.#observedPermissionMode = canonical;
     }
+    this.#preferredPermissionMode = canonical;
+    this.#options.onPreferencesChanged?.({ permissionMode: canonical });
     this.#core.publishMetadata();
   }
 
@@ -508,6 +549,7 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
     this.#observedModel = null;
     this.#observedPermissionMode = null;
     this.#contextWindowOverride = null;
+    this.#lastStepContextTokens = null;
     await this.#core.reset();
   }
 
@@ -928,7 +970,7 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
       this.#drainStdout(proc, true);
     });
     child.on("error", (err: Error) => this.#onProcessExit(proc, `Claude process error: ${err.message}`));
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       const tail = proc.stdoutDecoder.end();
       if (tail) proc.stdoutBuffer += tail;
       this.#drainStdout(proc, true);
@@ -1007,12 +1049,20 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
 
   #updateUsage(usageObj: unknown, modelHint?: string | null): void {
     const u = asObject(usageObj);
-    const input = typeof u.input_tokens === "number" ? u.input_tokens : 0;
-    const cacheCreate = typeof u.cache_creation_input_tokens === "number" ? u.cache_creation_input_tokens : 0;
-    const cacheRead = typeof u.cache_read_input_tokens === "number" ? u.cache_read_input_tokens : 0;
+    const input = typeof u.input_tokens === "number" && Number.isFinite(u.input_tokens) ? u.input_tokens : 0;
+    const cacheCreate =
+      typeof u.cache_creation_input_tokens === "number" && Number.isFinite(u.cache_creation_input_tokens)
+        ? u.cache_creation_input_tokens
+        : 0;
+    const cacheRead =
+      typeof u.cache_read_input_tokens === "number" && Number.isFinite(u.cache_read_input_tokens)
+        ? u.cache_read_input_tokens
+        : 0;
     const totalContext = input + cacheCreate + cacheRead;
     if (totalContext <= 0) return;
-    const window = this.#contextWindowOverride ?? defaultContextWindowForModel(modelHint ?? this.#observedModel ?? this.#preferredModel);
+    this.#lastStepContextTokens = totalContext;
+    const window =
+      this.#contextWindowOverride ?? defaultContextWindowForModel(modelHint ?? this.#observedModel ?? this.#preferredModel);
     this.#core.setContextUsage({ tokens: totalContext, contextWindow: window });
   }
 
@@ -1082,11 +1132,12 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
       }
 
       // Rich AskUserQuestion -> native questionnaire InteractionRequest (ADR-0115).
-      const questions =
+      const parsedAsk =
         toolName === "AskUserQuestion" && this.#buildProfile().features.richInteractions
           ? parseAskUserQuestion(input)
           : null;
-      if (questions) {
+      if (parsedAsk) {
+        const { questions, keyById, optionLabelByIdAndValue } = parsedAsk;
         this.#core.addInteraction(
           {
             requestId,
@@ -1099,15 +1150,20 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
             if (proc.exited) return false;
             if (response.kind === "questionnaire") {
               const answers: Record<string, string> = {};
-              const rawQuestions = Array.isArray(input.questions) ? input.questions : [];
               const byId = new Map(response.answers.map((a) => [a.id, a]));
-              for (let i = 0; i < questions.length; i++) {
-                const q = questions[i]!;
-                const rawQ = asObject(rawQuestions[i]);
-                const key = typeof rawQ.question === "string" && rawQ.question.trim() ? rawQ.question : q.question;
+              for (const q of questions) {
+                const key = keyById.get(q.id) ?? q.question;
                 const ans = byId.get(q.id);
                 if (!ans) continue;
-                const joined = ans.other?.trim() || ans.values.join(", ");
+                const labelMap = optionLabelByIdAndValue.get(q.id);
+                const selectedLabels = ans.values.map((v) => labelMap?.get(v) ?? v);
+                const mainParts = [
+                  ...selectedLabels,
+                  ...(ans.other?.trim() ? [ans.other.trim()] : []),
+                ];
+                const main = mainParts.join(", ");
+                const notes = ans.notes?.trim() ?? "";
+                const joined = main && notes ? `${main} (${notes})` : main || notes;
                 if (joined) answers[key] = joined;
               }
               this.#writeJsonLine(proc, {
@@ -1234,6 +1290,7 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
       const block = asObject(event.content_block);
       const blockType = typeof block.type === "string" ? block.type : "";
       if (blockType === "tool_use") {
+        this.#flushPendingTurnBoundary(turn);
         const toolCallId = typeof block.id === "string" && block.id.trim() ? block.id.trim() : `tool-${randomUUID()}`;
         const toolName = typeof block.name === "string" && block.name.trim() ? block.name.trim() : "tool";
         if (!turn.startedToolCalls.has(toolCallId)) {
@@ -1260,7 +1317,15 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
     }
   }
 
+  #flushPendingTurnBoundary(turn: ActiveClaudeTurn): void {
+    if (turn.pendingBoundaryAt === null) return;
+    const at = turn.pendingBoundaryAt;
+    turn.pendingBoundaryAt = null;
+    turn.driver.turnBoundary(at);
+  }
+
   #appendStreamed(turn: ActiveClaudeTurn, kind: "text" | "thinking", delta: string): void {
+    this.#flushPendingTurnBoundary(turn);
     const msgId = turn.currentMessageId;
     const map = kind === "text" ? turn.streamedTextByMsgId : turn.streamedThinkingByMsgId;
     map.set(msgId, (map.get(msgId) ?? "") + delta);
@@ -1291,6 +1356,7 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
       if (!isPlainObject(rawBlock)) continue;
       const blockType = typeof rawBlock.type === "string" ? rawBlock.type : "";
       if (blockType === "tool_use") {
+        this.#flushPendingTurnBoundary(turn);
         const toolCallId = typeof rawBlock.id === "string" && rawBlock.id.trim() ? rawBlock.id.trim() : `tool-${randomUUID()}`;
         const toolName = typeof rawBlock.name === "string" && rawBlock.name.trim() ? rawBlock.name.trim() : "tool";
         const args = isPlainObject(rawBlock.input) ? rawBlock.input : undefined;
@@ -1329,6 +1395,7 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
     if (!turn || turn.proc !== proc) return;
     const message = asObject(frame.message);
     const content = Array.isArray(message.content) ? message.content : [];
+    let sawToolResult = false;
     for (const rawBlock of content) {
       if (!isPlainObject(rawBlock) || rawBlock.type !== "tool_result") continue;
       const toolCallId = typeof rawBlock.tool_use_id === "string" ? rawBlock.tool_use_id.trim() : "";
@@ -1341,6 +1408,10 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
       const isError = Boolean(rawBlock.is_error);
       const resultText = extractToolResultText(rawBlock.content);
       turn.driver.finishTool(toolCallId, toolName, resultText, isError);
+      sawToolResult = true;
+    }
+    if (sawToolResult) {
+      turn.pendingBoundaryAt = Date.now();
     }
   }
 
@@ -1354,15 +1425,29 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
     }
 
     // Extract authoritative model contextWindow from result.modelUsage when available.
+    // Never feed cumulative `frame.usage` into contextUsage (it sums tokens across all tool steps);
+    // instead recompute contextUsage from the latest per-step context tokens with the authoritative window.
     const modelUsage = asObject(frame.modelUsage);
-    for (const rawEntry of Object.values(modelUsage)) {
-      const entry = asObject(rawEntry);
-      if (typeof entry.contextWindow === "number" && entry.contextWindow > 0) {
-        this.#contextWindowOverride = entry.contextWindow;
-        break;
+    const observedEntry = this.#observedModel ? asObject(modelUsage[this.#observedModel]) : {};
+    let discoveredWindow: number | null =
+      typeof observedEntry.contextWindow === "number" && Number.isFinite(observedEntry.contextWindow) && observedEntry.contextWindow > 0
+        ? observedEntry.contextWindow
+        : null;
+    if (discoveredWindow === null) {
+      for (const rawEntry of Object.values(modelUsage)) {
+        const entry = asObject(rawEntry);
+        if (typeof entry.contextWindow === "number" && Number.isFinite(entry.contextWindow) && entry.contextWindow > 0) {
+          discoveredWindow = entry.contextWindow;
+          break;
+        }
       }
     }
-    if (frame.usage) this.#updateUsage(frame.usage);
+    if (discoveredWindow !== null) {
+      this.#contextWindowOverride = discoveredWindow;
+      if (this.#lastStepContextTokens !== null && this.#lastStepContextTokens > 0) {
+        this.#core.setContextUsage({ tokens: this.#lastStepContextTokens, contextWindow: discoveredWindow });
+      }
+    }
 
     const isError = Boolean(frame.is_error);
     const resultString = typeof frame.result === "string" ? frame.result : "";
@@ -1412,13 +1497,19 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
       return { ok: false, outcome: "error", text: "", errorMessage: "engine_closed" };
     }
 
+    this.#abortingStartup = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       const allowResume = attempt === 0;
       let proc: RunningClaudeProcess;
       try {
         ({ proc } = await this.#ensureProcess(allowResume));
       } catch (error) {
-        if (allowResume && this.#engineSessionId) {
+        if (this.#abortingStartup) {
+          this.#abortingStartup = false;
+          return { ok: false, outcome: "aborted", text: "" };
+        }
+        const errMsg = error instanceof Error ? error.message : String(error);
+        if (allowResume && this.#engineSessionId && RESUME_ERROR_PATTERN.test(errMsg)) {
           this.#engineSessionId = null;
           continue;
         }
@@ -1426,8 +1517,12 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
           ok: false,
           outcome: "error",
           text: "",
-          errorMessage: error instanceof Error ? error.message : String(error),
+          errorMessage: errMsg,
         };
+      }
+      if (this.#abortingStartup) {
+        this.#abortingStartup = false;
+        return { ok: false, outcome: "aborted", text: "" };
       }
 
       const currentPrompt = await this.#options.buildSystemPrompt();
@@ -1456,6 +1551,7 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
           streamedTextByMsgId: new Map(),
           streamedThinkingByMsgId: new Map(),
           accumulatedText: "",
+          pendingBoundaryAt: null,
           startedToolCalls: new Map(),
           endedToolCallIds: new Set(),
           interruptFallbackTimer: null,
@@ -1503,11 +1599,21 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
 
   async #abortCurrentTurn(): Promise<void> {
     const turn = this.#activeTurn;
-    if (!turn) return;
+    if (!turn) {
+      // Stop arrived during #ensureProcess startup before #activeTurn was registered.
+      this.#abortingStartup = true;
+      this.#core.clearInteractions("cancelled");
+      await this.#terminateCurrentProcess();
+      return;
+    }
     turn.aborted = true;
     this.#core.clearInteractions("cancelled");
     if (!turn.proc.exited) {
       void this.#sendControlRequest(turn.proc, { subtype: "interrupt" }, INTERRUPT_FALLBACK_TIMEOUT_MS).catch(() => undefined);
+      if (turn.interruptFallbackTimer) {
+        clearTimeout(turn.interruptFallbackTimer);
+        turn.interruptFallbackTimer = null;
+      }
       turn.interruptFallbackTimer = setTimeout(() => {
         if (this.#activeTurn === turn) {
           void this.#terminateProcess(turn.proc);
@@ -1535,7 +1641,7 @@ export class BotManagedClaudeSession implements BotEngineAdapter, BotManagedSess
       await new Promise<void>((resolveWait) => {
         const timer = setTimeout(resolveWait, CLOSE_GRACE_MS);
         timer.unref?.();
-        proc.child.once("exit", () => {
+        proc.child.once("close", () => {
           clearTimeout(timer);
           resolveWait();
         });

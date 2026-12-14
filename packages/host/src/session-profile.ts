@@ -137,6 +137,7 @@ export function applySessionCapabilitiesPolicy(
       if (profile.features.allowSessionClose) filtered.push(cmd);
       continue;
     }
+    if (cmd.name === "tree" && !profile.features.historyTree) continue;
     if (!profile.features.nativeSlashCommands) continue;
     if (allowlist !== null && !allowlist.has(cmd.name)) continue;
     filtered.push(cmd);
@@ -150,6 +151,16 @@ export function shouldForwardSessionEvent(
 ): boolean {
   if (event.type === "execution.tasks" && !profile.features.backgroundTasks) return false;
   if (event.type === "execution.activity" && !profile.features.executionActivity) return false;
+  if (
+    !profile.features.turnFileChanges &&
+    (event.type === "session.changes.summaries" ||
+      event.type === "session.changes.updated" ||
+      event.type === "session.changes.page" ||
+      event.type === "session.change.detail.page" ||
+      event.type === "session.changes.failed")
+  ) {
+    return false;
+  }
   return true;
 }
 

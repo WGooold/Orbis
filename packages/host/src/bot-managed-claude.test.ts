@@ -246,7 +246,14 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
           proc.emitFrame({
             type: "stream_event",
             session_id: "claude-sess-1",
-            event: { type: "message_start", message: { id: "msg-a2" } },
+            event: {
+              type: "message_start",
+              message: {
+                id: "msg-a2",
+                model: "claude-sonnet-4-6",
+                usage: { input_tokens: 12_000, cache_read_input_tokens: 8_000 },
+              },
+            },
           });
           proc.emitFrame({
             type: "stream_event",
@@ -258,7 +265,9 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
             session_id: "claude-sess-1",
             is_error: false,
             result: hugeReply,
-            usage: { input_tokens: 12_000, cache_read_input_tokens: 8_000 },
+            // P0-3: Cumulative result.usage across multi-step tool calls can exceed contextWindow;
+            // it must NEVER overwrite the per-step contextUsage reported by message_start/assistant.
+            usage: { input_tokens: 280_000, cache_read_input_tokens: 120_000 },
             modelUsage: { "claude-sonnet-4-6": { contextWindow: 200_000 } },
           });
         }
@@ -452,6 +461,164 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
     } finally {
       await backend.stop();
       await manager.dispose();
+    }
+  });
+
+  // P0-3 + P1-3 + P1-7 + P2: modelUsage contextWindow recalculation, AskUserQuestion bounds/dedup/key mapping/notes,
+  // multi-step tool turnBoundary separation, and setPermissionMode RPC error propagation.
+  it("recalculates contextWindow without cumulative inflation, hardens AskUserQuestion, emits tool turnBoundary, and propagates permission RPC errors", async () => {
+    const { botHome, stateDir, configDir, cwd } = await makeDirs();
+    const events: RuntimeEvent[] = [];
+    const hugeOptionLabel = `Option-${"X".repeat(300)}`;
+    let managed!: BotManagedClaudeSession;
+
+    const fake = createFakeClaudeProcess((frame, proc) => {
+      if (frame.type === "control_request") {
+        const req = (frame.request ?? {}) as Record<string, unknown>;
+        if (req.subtype === "initialize") {
+          proc.emitFrame({
+            type: "control_response",
+            response: { subtype: "success", request_id: frame.request_id, response: { models: [] } },
+          });
+          return;
+        }
+        if (req.subtype === "set_permission_mode") {
+          proc.emitFrame({
+            type: "control_response",
+            response: { subtype: "error", request_id: frame.request_id, error: "permission_rejected_by_cli" },
+          });
+          return;
+        }
+      }
+      if (frame.type === "user") {
+        proc.emitFrame({ type: "system", subtype: "init", session_id: "claude-harden-1", model: "claude-opus-4-6", permissionMode: "default" });
+        // AskUserQuestion with a skipped blank question, duplicate headers, >32 options, >256-char option label, and >16 questions.
+        const manyOptions = [
+          { label: hugeOptionLabel, description: "D".repeat(5000) },
+          ...Array.from({ length: 40 }, (_, i) => ({ label: `Choice ${i + 1}` })),
+        ];
+        const questions = [
+          { header: "Skipped", question: "   ", options: [] },
+          { header: "Dup", question: "First valid question?", options: manyOptions },
+          { header: "Dup", question: "Second valid question?", options: [{ label: "Yes" }, { label: "No" }] },
+          ...Array.from({ length: 20 }, (_, i) => ({ header: `Extra ${i}`, question: `Extra Q${i}?`, options: [{ label: "A" }] })),
+        ];
+        proc.emitFrame({
+          type: "control_request",
+          request_id: "req-hard-ask",
+          request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: { questions } },
+        });
+        return;
+      }
+      if (frame.type === "control_response") {
+        // Multi-step turn: pre-tool text -> tool_use -> tool_result -> post-tool text (must emit turnBoundary!)
+        proc.emitFrame({
+          type: "stream_event",
+          session_id: "claude-harden-1",
+          event: { type: "message_start", message: { id: "s1", model: "claude-opus-4-6", usage: { input_tokens: 50_000 } } },
+        });
+        proc.emitFrame({
+          type: "stream_event",
+          session_id: "claude-harden-1",
+          event: { type: "content_block_delta", delta: { type: "text_delta", text: "Step 1 prose." } },
+        });
+        proc.emitFrame({
+          type: "assistant",
+          session_id: "claude-harden-1",
+          message: { id: "s1", content: [{ type: "tool_use", id: "tu-step", name: "Read", input: { path: "a.ts" } }] },
+        });
+        proc.emitFrame({
+          type: "user",
+          session_id: "claude-harden-1",
+          message: { content: [{ type: "tool_result", tool_use_id: "tu-step", content: "file-body" }] },
+        });
+        proc.emitFrame({
+          type: "stream_event",
+          session_id: "claude-harden-1",
+          event: { type: "message_start", message: { id: "s2", model: "claude-opus-4-6", usage: { input_tokens: 100_000 } } },
+        });
+        proc.emitFrame({
+          type: "stream_event",
+          session_id: "claude-harden-1",
+          event: { type: "content_block_delta", delta: { type: "text_delta", text: "Step 2 conclusion." } },
+        });
+        proc.emitFrame({
+          type: "result",
+          session_id: "claude-harden-1",
+          is_error: false,
+          result: "Step 1 prose.Step 2 conclusion.",
+          usage: { input_tokens: 999_999 },
+          modelUsage: { "claude-opus-4-6": { contextWindow: 1_000_000 } },
+        });
+      }
+    });
+
+    managed = new BotManagedClaudeSession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      configDir,
+      mcpToken: "tok",
+      resolveCwd: () => cwd,
+      buildSystemPrompt: async () => "Claude Foreman",
+      resolveCli: async () => ({ command: "claude", prefixArgs: [] }),
+      spawnProcess: fake.spawnProcess,
+    });
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+        if (ev.type === "interaction.requested" && ev.request.kind === "questionnaire") {
+          const qs = ev.request.questions;
+          expect(qs).toHaveLength(16);
+          expect(new Set(qs.map((q) => q.id)).size).toBe(16);
+          expect(qs[0]!.options).toHaveLength(32);
+          expect(qs[0]!.options[0]!.value.length).toBeLessThanOrEqual(256);
+          expect(qs[1]!.id).toBe("Dup_2");
+          managed.dispatchCommand("ans-hard", {
+            type: "interaction.respond",
+            requestId: ev.request.requestId,
+            extensionId: ev.request.extensionId,
+            response: {
+              kind: "questionnaire",
+              answers: [
+                { id: qs[0]!.id, values: [qs[0]!.options[0]!.value], notes: "extra note" },
+                { id: qs[1]!.id, values: ["Yes"] },
+              ],
+            },
+          });
+        }
+      },
+      onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Claude", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [],
+    });
+
+    try {
+      const outcome = await managed.submitPrompt({ messageId: "m-h1", displayText: "go", promptText: "go" });
+      expect(outcome.ok).toBe(true);
+
+      // Verify AskUserQuestion mapped skipped-question answers to exact non-empty keys, restored full label, and preserved notes.
+      const askReply = fake.procs[0]!.received.find(
+        (m) => m.type === "control_response" && (m.response as Record<string, unknown>)?.request_id === "req-hard-ask",
+      );
+      const updatedInput = ((askReply?.response as Record<string, unknown>)?.response as Record<string, unknown>)?.updatedInput as Record<string, unknown>;
+      expect(updatedInput.answers).toEqual({
+        "First valid question?": `${hugeOptionLabel} (extra note)`,
+        "Second valid question?": "Yes",
+      });
+
+      // Verify P0-3: contextWindow updated to 1M from modelUsage and percent recomputed from last step (100k / 1M = 10%), ignoring 999,999 cumulative usage.
+      expect(managed.metadata().contextUsage).toEqual({ tokens: 100_000, contextWindow: 1_000_000, percent: 10 });
+
+      // Verify P1-7: multi-step tool call emitted a turnBoundary (at least 2 turn.started and 2 turn.finished events).
+      expect(events.filter((e) => e.type === "turn.started").length).toBeGreaterThanOrEqual(2);
+      expect(events.filter((e) => e.type === "turn.finished").length).toBeGreaterThanOrEqual(2);
+
+      // Verify P2: setPermissionMode propagates live CLI rejection instead of swallowing it.
+      await expect(managed.setPermissionMode("plan")).rejects.toThrow(/permission_rejected_by_cli/);
+    } finally {
+      await managed.close();
     }
   });
 });

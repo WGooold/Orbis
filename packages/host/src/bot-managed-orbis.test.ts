@@ -154,4 +154,82 @@ describe("BotManagedOrbisSession (ADR-0115 Phase 4)", () => {
       await toolStore.dispose();
     }
   });
+
+  // P2: silentUserBubble skips NO_MODEL_REPLY fallback on missing credentials, and resetSession resets core before engine.
+  it("skips NO_MODEL_REPLY on silent background turns and resets ManagedSessionCore before engine.resetSession", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-managed-orbis-p2-"));
+    dirs.push(root);
+    const callOrder: string[] = [];
+    let holdPrompt = false;
+    let releasePrompt!: () => void;
+    const { engine, modelResolver } = createFakeOrbisCore(async () => {
+      if (holdPrompt) {
+        await new Promise<void>((resolve) => {
+          releasePrompt = resolve;
+        });
+        return { ok: false, outcome: "aborted", text: "" };
+      }
+      return {
+        ok: false,
+        outcome: "error",
+        text: "",
+        errorMessage: "no_configured_model_credentials",
+      };
+    });
+    vi.mocked(engine.abort).mockImplementation(async () => {
+      callOrder.push("core.abort");
+      releasePrompt?.();
+    });
+    vi.mocked(engine.resetSession).mockImplementation(async () => {
+      callOrder.push("engine.resetSession");
+    });
+
+    const managed = new BotManagedOrbisSession({
+      botId: "default",
+      botHome: root,
+      engine,
+      modelResolver,
+    });
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+      },
+      onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Orbis Bot", homeDir: root, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [],
+    });
+
+    try {
+      const bgOutcome = await managed.submitPrompt({
+        messageId: "bg-nocred",
+        displayText: "[后台事件：测试]",
+        promptText: "[后台事件：测试]",
+        silentUserBubble: true,
+      });
+      expect(bgOutcome).toEqual({
+        ok: false,
+        outcome: "error",
+        text: "",
+        errorMessage: "no_configured_model_credentials",
+      });
+
+      const userOutcome = await managed.submitPrompt({
+        messageId: "u-nocred",
+        displayText: "你好",
+        promptText: "你好",
+      });
+      expect(userOutcome.ok).toBe(true);
+      expect(userOutcome.text).toContain("尚未配置可用的模型供应商凭据");
+
+      // Start an active turn, then resetSession() -> ManagedSessionCore.reset() must abort BEFORE engine.resetSession().
+      holdPrompt = true;
+      const inflight = managed.submitPrompt({ messageId: "u-active", displayText: "run", promptText: "run" });
+      await vi.waitFor(() => expect(managed.isRunning()).toBe(true));
+      await managed.resetSession();
+      await inflight;
+      expect(callOrder).toEqual(["core.abort", "engine.resetSession"]);
+    } finally {
+      await managed.close();
+    }
+  });
 });

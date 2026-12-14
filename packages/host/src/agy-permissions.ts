@@ -26,14 +26,24 @@ export function agyPermissionMetadata(mode: AgyApprovalMode): Pick<RuntimeMetada
 const toolKinds = new Set(["read", "edit", "delete", "move", "search", "execute", "fetch"]);
 const hasAgyWarning = (meta: unknown): boolean => Object.hasOwn(record(meta), "agy.security.warning");
 
-/** ACP also carries native questions as permission requests. Never infer authorization from titles or option labels. */
-export function canAutoApproveAgyTool(mode: AgyApprovalMode, params: JsonObject, optionMeta: unknown, trackedKind?: string): boolean {
-  if (mode === "ask") return false;
+/** Built-in AGY tool kinds that carry shell/filesystem side effects and must never be auto-approved via name/title heuristics. */
+export const RESTRICTED_AGY_TOOL_KINDS: ReadonlySet<string> = new Set(["execute", "edit", "delete", "move"]);
+
+/** Shared safety guardrails for any AGY permission auto-approval path (never bypass warnings, native questions, or kind mismatches). */
+export function isSafeAgyAutoApprovalRequest(params: JsonObject, optionMeta: unknown, trackedKind?: string): boolean {
   const tool = record(params.toolCall);
   const id = tool.toolCallId;
   if (typeof id !== "string" || !id || id.length > 512 || id !== id.trim() || id.startsWith("interaction_")) return false;
   if (hasAgyWarning(params._meta) || hasAgyWarning(tool._meta) || hasAgyWarning(optionMeta)) return false;
   if (tool.kind != null && trackedKind !== undefined && tool.kind !== trackedKind) return false;
+  return true;
+}
+
+/** ACP also carries native questions as permission requests. Never infer authorization from titles or option labels. */
+export function canAutoApproveAgyTool(mode: AgyApprovalMode, params: JsonObject, optionMeta: unknown, trackedKind?: string): boolean {
+  if (mode === "ask") return false;
+  if (!isSafeAgyAutoApprovalRequest(params, optionMeta, trackedKind)) return false;
+  const tool = record(params.toolCall);
   const kind = tool.kind ?? trackedKind;
   return mode === "auto-edit" ? kind === "edit" : typeof kind === "string" && toolKinds.has(kind);
 }

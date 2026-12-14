@@ -20,6 +20,7 @@ import {
   createStandardSessionProfile,
   shouldForwardSessionEvent,
   type ManagedSessionHandle,
+  type ManagedSessionPreparedPrompt,
   type ManagedSessionPromptRequest,
   type ManagedSessionTurnOutcome,
   type SessionProfile,
@@ -70,6 +71,7 @@ type ManagedPromptContext = {
   readonly promptParts: readonly AgyPromptPart[];
   readonly silentUserBubble?: boolean | undefined;
   readonly onTurnStart?: (() => void) | undefined;
+  readonly prepare?: (() => Promise<ManagedSessionPreparedPrompt>) | undefined;
   readonly settle: (outcome: ManagedSessionTurnOutcome) => void;
 };
 const publicId = (id: string) => `agy:${id}`;
@@ -544,6 +546,7 @@ export class AgyRuntime implements AgentBackend {
             promptParts,
             silentUserBubble: request.silentUserBubble,
             onTurnStart: request.onTurnStart,
+            ...(request.prepare ? { prepare: request.prepare } : {}),
             settle,
           };
           const cmdId = request.commandId ?? `managed:${randomUUID()}`;
@@ -1037,6 +1040,13 @@ export class AgyRuntime implements AgentBackend {
     if (session.closing && command.type !== "session.sync") { this.#result(session, commandId, "failure", "session_closing"); return "handled"; }
     switch (command.type) {
       case "slash.execute":
+        if (
+          !session.profile.features.nativeSlashCommands ||
+          (session.profile.features.allowedNativeSlashCommands &&
+            !session.profile.features.allowedNativeSlashCommands.includes(command.name))
+        ) {
+          return "unsupported";
+        }
         if (command.name !== "model" && command.name !== "thinking") return "unsupported";
         void this.#setOption(session, client, commandId, command.name, command.args);
         break;
@@ -1089,7 +1099,7 @@ export class AgyRuntime implements AgentBackend {
         this.#send(session, { type: "delivery.snapshot", items: [...session.deliveries.values()].map(({ queueId, text, delivery, state, error }) => ({ queueId, text, delivery, state, ...(error ? { error } : {}) })), complete: session.deliveries.size < 96 });
         this.syncNotifications(runtimeId);
         this.#send(session, { type: "execution.tasks", tasks: session.tasks.snapshot() });
-        session.tasks.scheduleRefresh(0);
+        if (session.profile.features.backgroundTasks) session.tasks.scheduleRefresh(0);
         this.#result(session, commandId, "success"); break;
       case "user_message": this.#submit(session, client, commandId, command); break;
       case "stop":
@@ -1118,6 +1128,7 @@ export class AgyRuntime implements AgentBackend {
   }
 
   #delivery(session: Active, item: Queued, state: QueueEvent["state"], error?: string): void {
+    if (item.managedPrompt?.silentUserBubble) return;
     const event = { type: "message.queued" as const, queueId: item.id, text: item.command.text.slice(0, 4096), delivery: item.delivery, state,
       ...(error ? { error } : {}) };
     session.deliveries.set(item.id, event);
@@ -1165,8 +1176,8 @@ export class AgyRuntime implements AgentBackend {
         return;
       }
       const delivery = session.deliveries.get(userId);
-      if (delivery?.state === "accepted") {
-        this.#send(session, delivery);
+      if (delivery?.state === "accepted" || session.queue.some(item => item.id === userId)) {
+        if (delivery) this.#send(session, delivery);
         this.#result(session, commandId, "success");
         managedPrompt?.settle({ ok: true, text: "", outcome: "completed" });
         return;
@@ -1224,7 +1235,7 @@ export class AgyRuntime implements AgentBackend {
     // clean displayText in turn.user while sending transformed promptParts (preamble + images) to ACP.
     const promptText = agyPromptText(command.text, command.attachments);
     const displayText = managedPrompt ? managedPrompt.displayText : promptText;
-    const promptParts: readonly AgyPromptPart[] = managedPrompt ? managedPrompt.promptParts : [{ type: "text", text: promptText }];
+    let promptParts: readonly AgyPromptPart[] = managedPrompt ? managedPrompt.promptParts : [{ type: "text", text: promptText }];
     const silentUserBubble = managedPrompt?.silentUserBubble === true;
     const turn: Turn = { id: randomUUID(), startedAt, stops: new Set(), commands: new Set(commandId === undefined ? [] : [commandId]),
       ...(queued ? { queued } : {}),
@@ -1242,7 +1253,6 @@ export class AgyRuntime implements AgentBackend {
       ...(managedPrompt ? { settle: managedPrompt.settle } : {}),
     };
     session.turn = turn;
-    managedPrompt?.onTurnStart?.();
     session.tasks.setTurnRunning(true);
     if (commandId !== undefined) this.#result(session, commandId, "pending");
     if (!silentUserBubble) this.#live(session, turn.user);
@@ -1250,7 +1260,8 @@ export class AgyRuntime implements AgentBackend {
     session.source.observe(started);
     this.#send(session, started);
     this.#publish(session);
-    let status: Receipt["status"];
+    let status: Receipt["status"] | undefined;
+    let errorMessage: string | undefined;
     try {
       if (this.fence && !session.managed && !await this.fence(session.nativeId, userId)) throw new AcpUnconfirmedError("Antigravity message identity already submitted");
       if (client !== this.#client || session.turn !== turn || this.#stopping) {
@@ -1258,29 +1269,71 @@ export class AgyRuntime implements AgentBackend {
         return;
       }
       if (turn.stopping || session.closing) { this.#finish(session, "cancelled"); return; }
-      if (binding) {
-        if (this.#active.get(session.row.sessionId) !== session || session.configRevision !== binding.revision ||
-            session.generation !== binding.generation) throw new AcpUnconfirmedError("AGY configuration changed");
-        this.#verifySelection(session, binding.confirmed, binding.requested);
+
+      // ADR-0115: Run managed turn preparation and enter runInScope ONLY when this turn
+      // actually starts executing (after any queue wait), preventing owner/background provenance leaks.
+      let prepared: ManagedSessionPreparedPrompt | undefined;
+      if (managedPrompt?.prepare) {
+        prepared = await managedPrompt.prepare();
+        if (client !== this.#client || session.turn !== turn || this.#stopping) {
+          turn.settle?.({ ok: false, text: turn.assistantText, outcome: "error", errorMessage: "Antigravity CLI 连接已变化" });
+          return;
+        }
+        if (turn.stopping || session.closing) { this.#finish(session, "cancelled"); return; }
+        if (prepared.ok === false) {
+          errorMessage = prepared.errorMessage || "Bot 当前已停用";
+          status = "failure";
+        } else {
+          const nextParts: AgyPromptPart[] = [{ type: "text", text: prepared.promptText }];
+          if (prepared.images && prepared.images.length > 0) {
+            for (const img of prepared.images) nextParts.push({ type: "image", data: img.data, mimeType: img.mimeType });
+          } else {
+            for (const part of promptParts) if (part.type !== "text") nextParts.push(part);
+          }
+          promptParts = nextParts;
+        }
       }
-      if (client.connected === false) throw new Error("Antigravity CLI 已离线");
-      turn.sent = true;
-      // Orbis has already staged these as Host paths. Do not read the local file or add unnegotiated ACP client FS tools.
-      // Like DSH ACP, the response ends the whole turn, not just admission. A quiet tool can run for hours.
-      const pending = client.request("session/prompt", { sessionId: session.nativeId, prompt: [...promptParts] }, 0);
-      if (queued) {
-        // The turn now owns this input on ACP. Publish its live bubble before retiring the queue row.
-        session.source.flushPending();
-        this.#delivery(session, queued, "delivered");
+
+      if (status === undefined) {
+        const launchPrompt = (): Promise<unknown> => {
+          if (binding) {
+            if (this.#active.get(session.row.sessionId) !== session || session.configRevision !== binding.revision ||
+                session.generation !== binding.generation) throw new AcpUnconfirmedError("AGY configuration changed");
+            this.#verifySelection(session, binding.confirmed, binding.requested);
+          }
+          if (client.connected === false) throw new Error("Antigravity CLI 已离线");
+          turn.sent = true;
+          // Orbis has already staged these as Host paths. Do not read the local file or add unnegotiated ACP client FS tools.
+          // Like DSH ACP, the response ends the whole turn, not just admission. A quiet tool can run for hours.
+          const pending = client.request("session/prompt", { sessionId: session.nativeId, prompt: [...promptParts] }, 0);
+          if (queued) {
+            // The turn now owns this input on ACP. Publish its live bubble before retiring the queue row.
+            session.source.flushPending();
+            this.#delivery(session, queued, "delivered");
+          }
+          if (binding) delete session.workerFirstPending;
+          accepted?.(true);
+          return pending;
+        };
+        const toStatus = (raw: unknown): Receipt["status"] => {
+          const result = record(raw);
+          return turn.overflow ? "unconfirmed" : result.stopReason === "cancelled" ? "cancelled"
+            : ["end_turn", "max_tokens", "max_turn_requests", "refusal"].includes(String(result.stopReason)) ? "success" : "unconfirmed";
+        };
+        if (prepared?.runInScope) {
+          status = await prepared.runInScope(async () => toStatus(await launchPrompt()), () => managedPrompt?.onTurnStart?.());
+        } else {
+          managedPrompt?.onTurnStart?.();
+          // Keep standard ACP prompts on a single direct `await` (zero extra microtask hop).
+          status = toStatus(await launchPrompt());
+        }
       }
-      if (binding) delete session.workerFirstPending;
-      accepted?.(true);
-      const result = record(await pending);
-      status = turn.overflow ? "unconfirmed" : result.stopReason === "cancelled" ? "cancelled"
-        : ["end_turn", "max_tokens", "max_turn_requests", "refusal"].includes(String(result.stopReason)) ? "success" : "unconfirmed";
-    } catch (error) { status = error instanceof AcpUnconfirmedError ? "unconfirmed" : "failure"; }
+    } catch (error) {
+      status = error instanceof AcpUnconfirmedError ? "unconfirmed" : "failure";
+      errorMessage = error instanceof Error ? error.message : String(error);
+    }
     finally { accepted?.(false); }
-    if (session.turn === turn) this.#finish(session, status);
+    if (session.turn === turn) this.#finish(session, status ?? "failure", errorMessage);
   }
 
   #live(session: Active, message: ChatMessage): void {
@@ -1303,12 +1356,13 @@ export class AgyRuntime implements AgentBackend {
     session.row.messageCount = session.entries.length;
   }
 
-  #finish(session: Active, status: Receipt["status"]): void {
+  #finish(session: Active, status: Receipt["status"], errorMessage?: string): void {
     const turn = session.turn!;
     session.approvals.clear("cancelled");
     const receipt = session.receipts.get(turn.user.messageId);
     if (receipt) receipt.status = status;
-    for (const id of turn.commands) this.#result(session, id, status, status === "failure" ? "Antigravity CLI 未完成回合" : undefined);
+    const detail = errorMessage || "Antigravity CLI 未完成回合";
+    for (const id of turn.commands) this.#result(session, id, status, status === "failure" ? detail : undefined);
     const { persistedMessages } = turn;
     const confirmed = status === "success" || status === "cancelled" && (!!turn.assistant || persistedMessages.length > 0);
     const userPersisted = confirmed || persistedMessages.length > 0;
@@ -1339,7 +1393,7 @@ export class AgyRuntime implements AgentBackend {
       ok: status === "success",
       text: turn.assistantText,
       outcome: status === "success" ? "completed" : status === "cancelled" ? "aborted" : "error",
-      ...(status === "failure" || status === "unconfirmed" ? { errorMessage: "Antigravity CLI 未完成回合" } : {}),
+      ...(status === "failure" || status === "unconfirmed" ? { errorMessage: detail } : {}),
     });
     if (status === "unconfirmed" || status === "failure") this.#declineQueue(session);
     else queueMicrotask(() => {

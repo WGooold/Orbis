@@ -300,8 +300,8 @@ export class BotManagedOrbisSession implements BotEngineAdapter, BotManagedSessi
   }
 
   async resetSession(): Promise<void> {
-    await this.engine.resetSession();
     await this.#core.reset();
+    await this.engine.resetSession();
   }
 
   async close(): Promise<void> {
@@ -477,7 +477,7 @@ export class BotManagedOrbisSession implements BotEngineAdapter, BotManagedSessi
       }
       if (!result.ok) {
         this.#lastUnavailableReason = result.errorMessage;
-        if (result.errorMessage === "no_configured_model_credentials") {
+        if (result.errorMessage === "no_configured_model_credentials" && !request.silentUserBubble) {
           driver.appendText(NO_MODEL_REPLY);
           return { ok: true, outcome: "completed", text: NO_MODEL_REPLY };
         }

@@ -1611,69 +1611,6 @@ export class BotManager {
     return { ok: true, effectivePrompt, runInScope };
   }
 
-  /**
-   * ADR-0115: Executes a prompt on a `BotManagedSessionHost` while preserving BotManager's
-   * owner/background provenance (`#ownerTurn`, `#activeTurnKind`), suggestion consumption,
-   * memory delta injection, and post-turn disk reconciliation without blocking native
-   * `followUp`/`steer` queuing inside the underlying standard runtime.
-   */
-  async executeManagedPrompt(input: {
-    readonly isBackground: boolean;
-    readonly displayText: string;
-    readonly rawPrompt: string;
-    readonly submit: (effectivePrompt: string, onTurnStart: () => void) => Promise<ManagedSessionTurnOutcome>;
-  }): Promise<ManagedSessionTurnOutcome> {
-    if (this.#disposed) {
-      return { ok: false, outcome: "aborted", text: "" };
-    }
-    const at = Date.now();
-    const conversation = input.isBackground ? this.#conversation : ++this.#conversation;
-    const ledger = await this.#loadLedger();
-    const proposal = input.isBackground
-      ? await this.#takeSuggestion(ledger)
-      : await this.#takeSuggestion(ledger, at);
-    if (this.#disposed) {
-      return { ok: false, outcome: "aborted", text: "" };
-    }
-    const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
-    const effectivePrompt = delta ? `${delta}\n\n${input.rawPrompt}` : input.rawPrompt;
-    const ownerTurn: OwnerTurnContext | undefined = input.isBackground
-      ? undefined
-      : {
-          text: input.displayText,
-          conversation,
-          at,
-          turn: randomUUID(),
-          ...(proposal ? { proposal } : {}),
-        };
-    let activated = false;
-    const onTurnStart = () => {
-      activated = true;
-      if (ownerTurn) {
-        this.#activeTurnKind = "owner";
-        this.#activeOwnerTurn = ownerTurn;
-      } else {
-        this.#activeTurnKind = "background";
-        this.#activeOwnerTurn = undefined;
-      }
-    };
-    try {
-      return ownerTurn
-        ? await this.#ownerTurn.run(ownerTurn, () => input.submit(effectivePrompt, onTurnStart))
-        : await this.#ownerTurn.exit(() => input.submit(effectivePrompt, onTurnStart));
-    } finally {
-      if (activated) {
-        if (ownerTurn) {
-          if (this.#activeOwnerTurn === ownerTurn) this.#activeOwnerTurn = undefined;
-          if (this.#activeTurnKind === "owner" && !this.#activeOwnerTurn) this.#activeTurnKind = null;
-        } else if (this.#activeTurnKind === "background") {
-          this.#activeTurnKind = null;
-        }
-      }
-      await this.#reconcileBotDiskAfterTurn(ledger).catch(() => undefined);
-    }
-  }
-
   async drainPendingNotices(): Promise<void> {
     const ledger = await this.#loadLedger();
     await this.#reconcileBotDiskAfterTurn(ledger);

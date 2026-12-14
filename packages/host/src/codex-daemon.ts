@@ -24,6 +24,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process"
 import { createServer, type AddressInfo } from "node:net";
 import { platform } from "node:os";
 import { isAbsolute } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
 
@@ -542,18 +543,23 @@ async function spawnedStdioTransport(
   // Newline-delimited JSON frames over stdio (used by both Desktop proxy and headless stdio app-server).
   const messageHandlers: Array<(text: string) => void> = [];
   const closeHandlers: Array<(code: number | null) => void> = [];
+  const decoder = new StringDecoder("utf8");
   let buffer = "";
   let closed = false;
+  stdin.on("error", () => {
+    // Ignore EPIPE / broken pipe when child exits while a frame is in flight.
+  });
   const emitClose = (code: number | null): void => {
     if (closed) return;
     closed = true;
+    buffer += decoder.end();
     const trailing = buffer.trim();
     buffer = "";
     if (trailing.length > 0) for (const handler of [...messageHandlers]) handler(trailing);
     for (const handler of [...closeHandlers]) handler(code);
   };
   stdout.on("data", (chunk: Buffer) => {
-    buffer += chunk.toString("utf8");
+    buffer += decoder.write(chunk);
     let newline = buffer.indexOf("\n");
     while (newline >= 0) {
       const line = buffer.slice(0, newline).trim();
@@ -566,7 +572,7 @@ async function spawnedStdioTransport(
     options.log?.(`Codex desktop proxy 进程错误：${error.message}`);
     emitClose(null);
   });
-  child.on("exit", code => emitClose(code));
+  child.on("close", code => emitClose(code));
 
   return {
     ...(child.pid === undefined ? {} : { pid: child.pid }),
@@ -579,8 +585,8 @@ async function spawnedStdioTransport(
       try { stdin.end(); } catch { /* 进程可能已先退出。 */ }
       void stopAgentProcess(child, process.env, tree);
       await new Promise<void>(resolve => {
-        if (child.exitCode !== null) { resolve(); return; }
-        child.once("exit", () => resolve());
+        if (closed || child.exitCode !== null) { resolve(); return; }
+        child.once("close", () => resolve());
         setTimeout(resolve, 1_000).unref();
       });
     },

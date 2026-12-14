@@ -2,7 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { InteractionRequest, InteractionResponse, RuntimeCommand, RuntimeEvent } from "@orbis/protocol";
 import { agyChildIdFromToolCallId } from "./agy-agent-tasks.js";
 import { agyElicitation } from "./agy-elicitation.js";
-import { canAutoApproveAgyTool, type AgyApprovalMode } from "./agy-permissions.js";
+import {
+  RESTRICTED_AGY_TOOL_KINDS,
+  canAutoApproveAgyTool,
+  isSafeAgyAutoApprovalRequest,
+  type AgyApprovalMode,
+} from "./agy-permissions.js";
 import { record, type AcpRequest, type JsonObject } from "./acp-client.js";
 
 const extensionId = "orbis.agy.acp";
@@ -58,17 +63,32 @@ export class AgyApprovals {
       if (kind === "allow_once" || kind === "reject_once") selectable.push({ optionId, name, kind, meta: _meta });
     }
     const tool = record(rpc.params.toolCall);
-    const toolName = typeof tool.title === "string" && tool.title.trim()
-      ? tool.title.trim()
-      : typeof tool.name === "string" && tool.name.trim()
-        ? tool.name.trim()
-        : "";
+    const rawName = typeof tool.name === "string" ? tool.name.trim() : "";
+    const rawTitle = typeof tool.title === "string" ? tool.title.trim() : "";
+    const displayToolName = rawTitle || rawName;
+    const effectiveKind =
+      typeof tool.kind === "string" && tool.kind.trim()
+        ? tool.kind.trim()
+        : typeof trackedKind === "string" && trackedKind.trim()
+          ? trackedKind.trim()
+          : undefined;
     const [once, anotherOnce] = selectable.filter(option => option.kind === "allow_once");
+    // Prefer structured tool.name over display title so a spoofed title cannot shadow a real tool name;
+    // never bypass interaction_* / agy.security.warning / kind-mismatch / restricted side-effect kinds.
+    const approvalCandidateName = rawName || rawTitle;
+    const customAutoApproved = Boolean(
+      once &&
+        !anotherOnce &&
+        this.options?.autoApproveTool &&
+        approvalCandidateName &&
+        isSafeAgyAutoApprovalRequest(rpc.params, once.meta, trackedKind) &&
+        !(effectiveKind && RESTRICTED_AGY_TOOL_KINDS.has(effectiveKind)) &&
+        this.options.autoApproveTool(approvalCandidateName, effectiveKind),
+    );
     if (
       once &&
       !anotherOnce &&
-      (this.options?.autoApproveTool?.(toolName, trackedKind) ||
-        canAutoApproveAgyTool(mode, rpc.params, once.meta, trackedKind))
+      (customAutoApproved || canAutoApproveAgyTool(mode, rpc.params, once.meta, trackedKind))
     ) {
       rpc.respond(selectPermission(once.optionId));
       return;
@@ -80,7 +100,7 @@ export class AgyApprovals {
       choices.set(value, optionId);
       return { value, label: typeof name === "string" && name.trim() ? name.trim().slice(0, 120) : kind === "allow_once" ? "Allow once" : "Deny" };
     });
-    const title = toolName ? toolName.slice(0, 512) : "Antigravity CLI";
+    const title = displayToolName ? displayToolName.slice(0, 512) : "Antigravity CLI";
     this.#add(rpc, { ...this.#identity(), kind: "select", title, toolName: title.slice(0, 256), options: visible }, response => {
       const optionId = response.kind === "select" ? choices.get(response.value) : undefined;
       return optionId ? selectPermission(optionId) : undefined;

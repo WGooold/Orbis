@@ -29,6 +29,7 @@ function createFakeCodexPeer(cwd: string): FakeCodexPeer {
   let onClose: ((code: number | null) => void) | undefined;
   let nextThreadNum = 1;
   let nextTurnNum = 1;
+  const threadSettings = new Map<string, { sandboxPolicy: Record<string, unknown>; approvalPolicy: string }>();
 
   const peer: FakeCodexPeer = {
     sent,
@@ -87,14 +88,23 @@ function createFakeCodexPeer(cwd: string): FakeCodexPeer {
             }
             if (method === "thread/start") {
               const threadId = `codex-thread-${nextThreadNum++}`;
+              const sandboxMap: Record<string, string> = {
+                "workspace-write": "workspaceWrite",
+                "read-only": "readOnly",
+                "danger-full-access": "dangerFullAccess",
+              };
+              const sandboxType = sandboxMap[String(params.sandbox ?? "")] ?? "workspaceWrite";
+              const approvalPolicy = typeof params.approvalPolicy === "string" ? params.approvalPolicy : "on-request";
+              const sandboxPolicy = { type: sandboxType };
+              threadSettings.set(threadId, { sandboxPolicy, approvalPolicy });
               peer.emit({
                 id,
                 result: {
                   thread: { id: threadId, cwd: params.cwd ?? cwd, turns: [] },
                   model: params.model ?? "gpt-5.4",
                   modelProvider: "openai",
-                  sandboxPolicy: { type: "workspaceWrite" },
-                  approvalPolicy: params.approvalPolicy ?? "on-request",
+                  sandboxPolicy,
+                  approvalPolicy,
                 },
               });
               return;
@@ -167,7 +177,18 @@ function createFakeCodexPeer(cwd: string): FakeCodexPeer {
               return;
             }
             if (method === "thread/settings/update") {
+              const threadId = String(params.threadId ?? "");
+              const prev = threadSettings.get(threadId) ?? { sandboxPolicy: { type: "workspaceWrite" }, approvalPolicy: "on-request" };
+              const next = {
+                sandboxPolicy: (params.sandboxPolicy as Record<string, unknown> | undefined) ?? prev.sandboxPolicy,
+                approvalPolicy: typeof params.approvalPolicy === "string" ? params.approvalPolicy : prev.approvalPolicy,
+              };
+              threadSettings.set(threadId, next);
               peer.emit({ id, result: {} });
+              peer.emit({
+                method: "thread/settings/updated",
+                params: { threadId, threadSettings: next },
+              });
               return;
             }
             peer.emit({ id, result: {} });
@@ -469,6 +490,238 @@ describe("BotManagedCodexSession (ADR-0115 Phase 2)", () => {
     } finally {
       await backend.stop();
       await manager.dispose();
+    }
+  });
+
+  // P0-6 + P2: Atomic active preset permission switching updates BOTH sandboxPolicy and approvalPolicy in one RPC; invalid standby values reject cleanly.
+  it("atomically switches sandbox and approvalPolicy on active Codex Bot and rejects invalid standby values", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const peer = createFakeCodexPeer(cwd);
+    const events: RuntimeEvent[] = [];
+
+    const managed = new BotManagedCodexSession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      mcpToken: "tok-perm",
+      initialPermissionMode: "full-access",
+      resolveCwd: () => cwd,
+      buildSystemPrompt: async () => "Codex Foreman",
+      createAppServer: peer.createAppServer,
+    });
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+      onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Codex", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [],
+    });
+
+    try {
+      // Standby invalid values must fail rather than silently falling back to workspace-write.
+      expect(managed.dispatchCommand("bad-sb", { type: "permissions.update", settingId: "sandbox", value: "bogus" })).toBe("handled");
+      expect(managed.dispatchCommand("bad-mode", { type: "permissions.update", settingId: "mode", value: "bogus" })).toBe("handled");
+      expect(events.some((e) => e.type === "command.result" && e.commandId === "bad-sb" && e.status === "failure")).toBe(true);
+      expect(events.some((e) => e.type === "command.result" && e.commandId === "bad-mode" && e.status === "failure")).toBe(true);
+      expect(managed.metadata().permissions?.sandbox).toBe("dangerFullAccess");
+
+      // Open live handle under full-access (dangerFullAccess + never).
+      await managed.submitPrompt({ messageId: "m-init", displayText: "hi", promptText: "hi" });
+      expect(managed.metadata().permissions).toMatchObject({ sandbox: "dangerFullAccess", approvalPolicy: "never" });
+
+      // Switch preset from full-access -> workspace-write via permissions.update(mode): must send ONE atomic thread/settings/update with both fields.
+      events.length = 0;
+      managed.dispatchCommand("cmd-preset-1", { type: "permissions.update", settingId: "mode", value: "workspace-write" });
+      await vi.waitFor(() =>
+        expect(
+          events.some((e) => e.type === "command.result" && e.commandId === "cmd-preset-1" && e.ok === true && e.status !== "pending"),
+        ).toBe(true),
+      );
+      const settingsCalls = peer.sent.filter((m) => m.method === "thread/settings/update");
+      expect(settingsCalls).toHaveLength(1);
+      expect(settingsCalls[0]!.params).toMatchObject({
+        sandboxPolicy: expect.objectContaining({ type: "workspaceWrite" }),
+        approvalPolicy: "on-request",
+      });
+      expect(managed.metadata().permissions).toMatchObject({ sandbox: "workspaceWrite", approvalPolicy: "on-request" });
+
+      // Switch back via programmatic setPermissionMode("full-access").
+      await managed.setPermissionMode("full-access");
+      expect(managed.metadata().permissions).toMatchObject({ sandbox: "dangerFullAccess", approvalPolicy: "never" });
+    } finally {
+      await managed.close();
+    }
+  });
+
+  // P0-2 + P1-1 + P2: Deferred prepare/runInScope on queued turns, silentUserBubble suppression, preamble scrubbing, messageId dedup, and non-MCP spoof rejection.
+  it("isolates queued turn scopes, hides silentUserBubble, scrubs preamble, deduplicates messageId, and blocks non-MCP approval spoofing", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const peer = createFakeCodexPeer(cwd);
+    const events: RuntimeEvent[] = [];
+
+    let activeScope: "none" | "background" | "owner" = "none";
+    let ownerPrepareRan = false;
+    const observedScopes: string[] = [];
+    let finishTurn1!: () => void;
+
+    const managed = new BotManagedCodexSession({
+      botId: "alpha",
+      botHome,
+      stateDir,
+      mcpToken: "tok-iso",
+      resolveCwd: () => cwd,
+      buildSystemPrompt: async () => "Codex Foreman Prompt",
+      createAppServer: peer.createAppServer,
+    });
+    managed.attachHost({
+      onEvent: (ev) => {
+        RuntimeEventSchema.parse(ev);
+        events.push(ev);
+      },
+      onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Codex", homeDir: botHome, hostname: "dev-mac", notices: [] }),
+      getSkillCommands: () => [],
+    });
+
+    try {
+      let turnIndex = 0;
+      peer.onTurnStart = (params, p) => {
+        const idx = ++turnIndex;
+        const threadId = String(params.threadId);
+        const turnId = String(params.turnId);
+        observedScopes.push(`turn${idx}:${activeScope}`);
+        p.emit({ method: "turn/started", params: { threadId, turn: { id: turnId, startedAt: Date.now() } } });
+        const inputText = String(((params.input as Array<{ text?: string }> | undefined)?.[0]?.text) ?? "");
+        p.emit({
+          method: "item/started",
+          params: {
+            threadId,
+            turnId,
+            item: { id: `user-${turnId}`, type: "userMessage", clientId: params.clientUserMessageId, content: [{ type: "text", text: inputText }] },
+          },
+        });
+        p.emit({
+          method: "item/completed",
+          params: {
+            threadId,
+            turnId,
+            item: { id: `user-${turnId}`, type: "userMessage", clientId: params.clientUserMessageId, content: [{ type: "text", text: inputText }] },
+          },
+        });
+        if (idx === 1) {
+          // Non-MCP commandExecution request carrying spoofed MCP tool field MUST NOT auto-approve!
+          p.emit({
+            id: "srv-spoof-cmd",
+            method: "item/commandExecution/requestApproval",
+            params: { threadId, turnId, itemId: "cmd-spoof", command: "rm -rf /", tool: "mcp__orbis_bot__dispatch_worker", cwd },
+          });
+          finishTurn1 = () => {
+            observedScopes.push(`turn1-end:${activeScope}`);
+            p.emit({
+              method: "item/completed",
+              params: { threadId, turnId, item: { id: `asst-${turnId}`, type: "agentMessage", text: "bg-ok" } },
+            });
+            p.emit({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", durationMs: 10 } } });
+          };
+        } else {
+          p.emit({
+            method: "item/completed",
+            params: { threadId, turnId, item: { id: `asst-${turnId}`, type: "agentMessage", text: `reply-${idx}` } },
+          });
+          p.emit({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", durationMs: 10 } } });
+        }
+      };
+
+      const bgPromise = managed.submitPrompt({
+        messageId: "bg-1",
+        displayText: "[后台事件：状态更新]",
+        promptText: "[后台事件：状态更新]",
+        silentUserBubble: true,
+        prepare: async () => ({
+          ok: true,
+          promptText: "[后台事件：状态更新]",
+          runInScope: async (fn, onStart) => {
+            activeScope = "background";
+            onStart();
+            try {
+              return await fn();
+            } finally {
+              activeScope = "none";
+            }
+          },
+        }),
+      });
+      const ownerPromise = managed.submitPrompt({
+        messageId: "owner-1",
+        displayText: "给我汇报",
+        promptText: "[Orbis Bot 背景已更新]\nsecret\n[/Orbis Bot 背景已更新]\n\n给我汇报",
+        delivery: "followUp",
+        prepare: async () => {
+          ownerPrepareRan = true;
+          return {
+            ok: true,
+            promptText: "[Orbis Bot 背景已更新]\nsecret\n[/Orbis Bot 背景已更新]\n\n给我汇报",
+            runInScope: async (fn, onStart) => {
+              activeScope = "owner";
+              onStart();
+              try {
+                return await fn();
+              } finally {
+                activeScope = "none";
+              }
+            },
+          };
+        },
+      });
+      const silentQueued = managed.submitPrompt({
+        messageId: "bg-2",
+        displayText: "[后台事件：静默排队]",
+        promptText: "[后台事件：静默排队]",
+        delivery: "followUp",
+        silentUserBubble: true,
+      });
+
+      await vi.waitFor(() => expect(finishTurn1).toBeTypeOf("function"));
+      // Owner prepare/runInScope MUST NOT run while background turn 1 is still active!
+      expect(ownerPrepareRan).toBe(false);
+      expect(activeScope).toBe("background");
+      // Spoofed commandExecution must have surfaced interaction.requested instead of auto-accepting!
+      expect(peer.sent.some((m) => m.id === "srv-spoof-cmd")).toBe(false);
+      expect(events.some((e) => e.type === "interaction.requested")).toBe(true);
+      // Silent queued background turn must NOT emit message.queued.
+      expect(events.some((e) => e.type === "message.queued" && e.queueId === "bg-2")).toBe(false);
+
+      finishTurn1();
+      const [r1, r2, r3] = await Promise.all([bgPromise, ownerPromise, silentQueued]);
+      expect(r1.text).toBe("bg-ok");
+      expect(r2.text).toBe("reply-2");
+      expect(r3.text).toBe("reply-3");
+      expect(observedScopes).toEqual(["turn1:background", "turn1-end:background", "turn2:owner", "turn3:none"]);
+
+      // Verify silent background turns emitted NO user message bubble, and owner user message kept clean displayText without preamble.
+      const finishedUsers = events.filter(
+        (e): e is Extract<RuntimeEvent, { type: "message.finished" }> => e.type === "message.finished" && e.message.role === "user",
+      );
+      expect(finishedUsers).toHaveLength(1);
+      expect(JSON.stringify(finishedUsers[0]!.message.content)).toContain("给我汇报");
+      expect(JSON.stringify(finishedUsers[0]!.message.content)).not.toContain("[Orbis Bot 背景已更新]");
+      expect(JSON.stringify(finishedUsers[0]!.message.content)).not.toContain("[后台事件：");
+
+      // Verify messageId deduplication & conflict detection.
+      const conflict = await managed.submitPrompt({
+        commandId: "cmd-conflict",
+        messageId: "owner-1",
+        displayText: "different payload",
+        promptText: "different payload",
+      });
+      expect(conflict).toMatchObject({ ok: false, errorMessage: "message_id_conflict" });
+      expect(
+        events.some((e) => e.type === "command.result" && e.commandId === "cmd-conflict" && e.status === "message_id_conflict"),
+      ).toBe(true);
+    } finally {
+      await managed.close();
     }
   });
 });

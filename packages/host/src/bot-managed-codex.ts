@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { ChildProcess, SpawnOptions } from "node:child_process";
 import {
@@ -39,6 +39,7 @@ import {
   applySessionCapabilitiesPolicy,
   applySessionMetadataPolicy,
   type ManagedSessionHandle,
+  type ManagedSessionPreparedPrompt,
   type ManagedSessionPromptRequest,
   type ManagedSessionTurnOutcome,
   type SessionProfile,
@@ -84,14 +85,47 @@ const CODEX_PERMISSION_PRESETS: readonly CodexPermissionPreset[] = [
 ];
 
 const RESUMED_PROMPT_NEEDS_SYNC_SENTINEL = "__resumed_needs_sync__";
+const CODEX_PREAMBLE_RE = /^\[Orbis Bot (?:系统背景|背景已更新)\]\n[\s\S]*?\n\[\/Orbis Bot (?:系统背景|背景已更新)\]\n\n/;
+const CODEX_MEMORY_DELTA_RE = /^\[(?:记忆更新|Orbis Bot 记忆更新)[^\]]*\]\n[\s\S]*?\n\[\/(?:记忆更新|Orbis Bot 记忆更新)[^\]]*\]\n\n/;
+const CODEX_ATTACHMENT_SUFFIX_RE = /\n\n\[用户附带的本机文件绝对路径（可在 dispatch_worker \/ send_to_worker 的 attachments 参数中透传）：[\s\S]*\]$/;
 
-function resolveCodexPreset(mode: string | null | undefined): CodexPermissionPreset {
+function stripCodexBotDecorations(text: string): string {
+  return text
+    .replace(CODEX_PREAMBLE_RE, "")
+    .replace(CODEX_MEMORY_DELTA_RE, "")
+    .replace(CODEX_ATTACHMENT_SUFFIX_RE, "")
+    .trim();
+}
+
+export function normalizeBotCodexMessage(message: ChatMessage): ChatMessage | null {
+  if (message.role !== "user") return message;
+  const nextContent: ChatMessage["content"] = [];
+  for (const block of message.content) {
+    if (block.type === "text") {
+      const cleaned = stripCodexBotDecorations(block.text);
+      if (cleaned.startsWith("[后台事件：")) return null;
+      if (cleaned) nextContent.push({ ...block, text: cleaned });
+    } else {
+      nextContent.push(block);
+    }
+  }
+  if (nextContent.length === 0) return null;
+  return { ...message, content: nextContent };
+}
+
+function tryResolveCodexPreset(mode: string | null | undefined): CodexPermissionPreset | undefined {
   const normalized = mode?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === "workspace-write" || normalized === "workspacewrite") return CODEX_PERMISSION_PRESETS[0]!;
   if (normalized === "read-only" || normalized === "readonly") return CODEX_PERMISSION_PRESETS[1]!;
   if (normalized === "full-access" || normalized === "danger-full-access" || normalized === "dangerfullaccess") {
     return CODEX_PERMISSION_PRESETS[2]!;
   }
-  return CODEX_PERMISSION_PRESETS[0]!;
+  return undefined;
+}
+
+function resolveCodexPreset(mode: string | null | undefined): CodexPermissionPreset {
+  return tryResolveCodexPreset(mode) ?? CODEX_PERMISSION_PRESETS[0]!;
 }
 
 function presetModeFromRuntimePermissions(perms: RuntimePermissions | undefined): CodexBotPermissionMode | undefined {
@@ -176,6 +210,8 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
   #handle: ManagedSessionHandle | null = null;
   #opening: Promise<ManagedSessionHandle> | null = null;
   #sessionGeneration = 0;
+  #admissionQueue: Promise<void> = Promise.resolve();
+  #admissionPending = 0;
 
   #engineSessionId: string | null;
   #preferredModel: string | null;
@@ -235,6 +271,14 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
   detachHost(): void {
     this.#host = null;
     this.#standbySource = null;
+  }
+
+  async hydrate(): Promise<void> {
+    await this.#hydrateStandbyEntries();
+    if (!this.#handle && !this.#closed) {
+      this.#reconcileStandby();
+      this.#host?.onMetadataChange(this.metadata());
+    }
   }
 
   subscribe(listener: (event: BotEngineEvent) => void): () => void {
@@ -374,20 +418,22 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
       (command.type === "slash.execute" && command.name === "permission")
     ) {
       const value = command.type === "permissions.update" ? command.value.trim() : command.args.trim();
-      const preset = resolveCodexPreset(value);
+      const preset = tryResolveCodexPreset(value);
+      if (!preset) {
+        this.#emitCommandResult(commandId, "failure", "configuration_unavailable");
+        return "handled";
+      }
       this.#permissionMode = preset.value;
       this.#options.onPreferencesChanged?.({ permissionMode: preset.value });
-      if (this.#handle) {
-        this.#handle.dispatchCommand(commandId, {
-          type: "permissions.update",
-          settingId: "sandbox",
-          value: preset.runtimeSandbox,
-        });
-        this.#handle.dispatchCommand(`managed-codex-approval:${Date.now()}`, {
-          type: "permissions.update",
-          settingId: "approvals",
-          value: preset.approvalPolicy,
-        });
+      if (this.#runtime && this.#handle) {
+        void this.#runtime.updateManagedPermissions(
+          this.#publicRuntimeId,
+          [
+            { name: "sandbox", value: preset.runtimeSandbox },
+            { name: "approvals", value: preset.approvalPolicy },
+          ],
+          commandId,
+        );
         return "handled";
       }
       this.#host?.onMetadataChange(this.metadata());
@@ -432,7 +478,11 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
 
     if (command.type === "permissions.update") {
       if (command.settingId === "sandbox") {
-        const nextPreset = resolveCodexPreset(command.value);
+        const nextPreset = tryResolveCodexPreset(command.value);
+        if (!nextPreset) {
+          this.#emitCommandResult(commandId, "failure", "configuration_unavailable");
+          return "handled";
+        }
         this.#permissionMode = nextPreset.value;
         this.#options.onPreferencesChanged?.({ permissionMode: nextPreset.value });
         this.#host?.onMetadataChange(this.metadata());
@@ -440,6 +490,10 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
         return "handled";
       }
       if (command.settingId === "approvals") {
+        if (!["on-request", "untrusted", "never"].includes(command.value)) {
+          this.#emitCommandResult(commandId, "failure", "configuration_unavailable");
+          return "handled";
+        }
         if (command.value === "never") this.#permissionMode = "full-access";
         else if (this.#permissionMode === "full-access") this.#permissionMode = "workspace-write";
         this.#options.onPreferencesChanged?.({ permissionMode: this.#permissionMode });
@@ -479,61 +533,83 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
       return { ok: false, outcome: "error", text: "", errorMessage: "engine_closed" };
     }
 
-    const systemPrompt = (await this.#options.buildSystemPrompt()).trim();
-    const digest = sha256Hex(systemPrompt);
-
-    let handle: ManagedSessionHandle;
-    try {
-      handle = await this.#ensureHandle(systemPrompt, digest);
-    } catch (error) {
-      const message = (error instanceof Error ? error.message : String(error)) || "Codex CLI 未就绪";
-      if (!request.silentUserBubble && request.displayText.trim() && this.#host) {
-        const now = Date.now();
-        this.appendNotice({
-          messageId: request.messageId ?? `bot-err-user:${now}`,
-          ...(request.messageId ? { clientMessageId: request.messageId } : {}),
-          role: "user",
-          content: [{ type: "text", text: request.displayText }],
-          timestamp: now,
-        });
-        this.appendNotice({
-          messageId: `bot-err-reply:${now}`,
-          role: "assistant",
-          content: [{ type: "text", text: `模型调用未能完成：${message}` }],
-          timestamp: now + 1,
-        });
-      }
-      if (request.commandId) this.#emitCommandResult(request.commandId, "failure", message);
-      return { ok: false, outcome: "error", text: "", errorMessage: message };
-    }
-
-    const prepared = request.prepare ? await request.prepare() : undefined;
-    if (prepared?.ok === false) {
-      const message = prepared.errorMessage || "Bot 当前已停用";
-      if (request.commandId) this.#emitCommandResult(request.commandId, "failure", message);
-      return { ok: false, text: "", outcome: "error", errorMessage: message };
-    }
-    const basePromptText = prepared?.promptText ?? request.promptText;
-    const effectiveImages = prepared?.images && prepared.images.length > 0 ? prepared.images : request.images;
-
-    let effectivePrompt = basePromptText;
-    if (systemPrompt.length > 0 && this.#lastPromptDigest !== null && this.#lastPromptDigest !== digest) {
-      effectivePrompt = `[Orbis Bot 背景已更新]\n${systemPrompt}\n[/Orbis Bot 背景已更新]\n\n${basePromptText}`;
-    }
-
-    const runTurn = () =>
-      handle.submitPrompt({
+    const dispatchToHandle = (handle: ManagedSessionHandle): Promise<ManagedSessionTurnOutcome> => {
+      let preparedDigest: string | null = null;
+      const combinedPrepare = async (): Promise<ManagedSessionPreparedPrompt> => {
+        const inner = request.prepare ? await request.prepare() : undefined;
+        if (inner?.ok === false) return inner;
+        const basePromptText = inner?.promptText ?? request.promptText;
+        const effectiveImages = inner?.images && inner.images.length > 0 ? inner.images : request.images;
+        const systemPrompt = (await this.#options.buildSystemPrompt()).trim();
+        const digest = sha256Hex(systemPrompt);
+        preparedDigest = digest;
+        let effectivePrompt = basePromptText;
+        if (systemPrompt.length > 0 && this.#lastPromptDigest !== null && this.#lastPromptDigest !== digest) {
+          effectivePrompt = `[Orbis Bot 背景已更新]\n${systemPrompt}\n[/Orbis Bot 背景已更新]\n\n${basePromptText}`;
+        }
+        return {
+          promptText: effectivePrompt,
+          ...(effectiveImages && effectiveImages.length > 0 ? { images: effectiveImages } : {}),
+          ...(inner?.runInScope ? { runInScope: inner.runInScope } : {}),
+        };
+      };
+      const pending = handle.submitPrompt({
         ...request,
-        promptText: effectivePrompt,
-        ...(effectiveImages && effectiveImages.length > 0 ? { images: effectiveImages } : {}),
+        prepare: combinedPrepare,
       });
-    const outcome = prepared?.runInScope
-      ? await prepared.runInScope(runTurn, () => request.onTurnStart?.())
-      : await runTurn();
+      void pending.then((outcome) => {
+        if (this.#handle === handle && outcome.outcome !== "error" && preparedDigest !== null) {
+          this.#lastPromptDigest = preparedDigest;
+        }
+      });
+      return pending;
+    };
 
-    if (this.#handle === handle && outcome.outcome !== "error") {
-      this.#lastPromptDigest = digest;
+    let turnPromise: Promise<ManagedSessionTurnOutcome>;
+    if (this.#handle && this.#admissionPending === 0) {
+      turnPromise = dispatchToHandle(this.#handle);
+    } else {
+      const prevAdmission = this.#admissionQueue;
+      let releaseAdmission!: () => void;
+      this.#admissionQueue = new Promise<void>((resolve) => {
+        releaseAdmission = resolve;
+      });
+      this.#admissionPending += 1;
+      try {
+        await prevAdmission;
+        if (this.#closed) {
+          if (request.commandId) this.#emitCommandResult(request.commandId, "failure", "engine_closed");
+          return { ok: false, outcome: "error", text: "", errorMessage: "engine_closed" };
+        }
+        const handle = this.#handle ?? (await this.#ensureHandle());
+        turnPromise = dispatchToHandle(handle);
+      } catch (error) {
+        const message = (error instanceof Error ? error.message : String(error)) || "Codex CLI 未就绪";
+        if (!request.silentUserBubble && request.displayText.trim() && this.#host) {
+          const now = Date.now();
+          this.appendNotice({
+            messageId: request.messageId ?? `bot-err-user:${now}`,
+            ...(request.messageId ? { clientMessageId: request.messageId } : {}),
+            role: "user",
+            content: [{ type: "text", text: request.displayText }],
+            timestamp: now,
+          });
+          this.appendNotice({
+            messageId: `bot-err-reply:${now}`,
+            role: "assistant",
+            content: [{ type: "text", text: `模型调用未能完成：${message}` }],
+            timestamp: now + 1,
+          });
+        }
+        if (request.commandId) this.#emitCommandResult(request.commandId, "failure", message);
+        return { ok: false, outcome: "error", text: "", errorMessage: message };
+      } finally {
+        this.#admissionPending -= 1;
+        releaseAdmission();
+      }
     }
+
+    const outcome = await turnPromise;
 
     if (!this.#closed && outcome.text.trim()) {
       const records: BotCoreTranscriptMessage[] = [];
@@ -645,17 +721,11 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
     const preset = resolveCodexPreset(mode);
     this.#permissionMode = preset.value;
     this.#options.onPreferencesChanged?.({ permissionMode: preset.value });
-    if (this.#handle) {
-      this.#handle.dispatchCommand(`managed-codex-sandbox:${Date.now()}`, {
-        type: "permissions.update",
-        settingId: "sandbox",
-        value: preset.runtimeSandbox,
-      });
-      this.#handle.dispatchCommand(`managed-codex-approvals:${Date.now()}`, {
-        type: "permissions.update",
-        settingId: "approvals",
-        value: preset.approvalPolicy,
-      });
+    if (this.#runtime && this.#handle) {
+      await this.#runtime.updateManagedPermissions(this.#publicRuntimeId, [
+        { name: "sandbox", value: preset.runtimeSandbox },
+        { name: "approvals", value: preset.approvalPolicy },
+      ]);
     } else {
       this.#host?.onMetadataChange(this.metadata());
     }
@@ -701,11 +771,11 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
     else if (server) await server.stop().catch(() => undefined);
   }
 
-  async #ensureHandle(systemPrompt: string, digest: string): Promise<ManagedSessionHandle> {
+  async #ensureHandle(): Promise<ManagedSessionHandle> {
     if (this.#closed) throw new Error("engine_closed");
     if (this.#handle) return this.#handle;
     if (this.#opening) return this.#opening;
-    const task = this.#openManagedHandle(systemPrompt, digest);
+    const task = this.#openManagedHandle();
     this.#opening = task;
     try {
       return await task;
@@ -714,12 +784,16 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
     }
   }
 
-  async #openManagedHandle(systemPrompt: string, digest: string): Promise<ManagedSessionHandle> {
+  async #openManagedHandle(): Promise<ManagedSessionHandle> {
     const generation = this.#sessionGeneration;
     const assertCurrent = () => {
       if (this.#closed) throw new Error("engine_closed");
       if (this.#sessionGeneration !== generation) throw new Error("session_reset");
     };
+
+    const systemPrompt = (await this.#options.buildSystemPrompt()).trim();
+    const digest = sha256Hex(systemPrompt);
+    assertCurrent();
 
     const cwd = this.#options.resolveCwd();
     const mcpBridgePath = await this.#writeMcpBridgeScript();
@@ -814,6 +888,7 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
         initialSandbox: preset.sandbox,
         initialApprovalPolicy: preset.approvalPolicy,
         initialNotices: identity?.notices,
+        normalizeMessage: normalizeBotCodexMessage,
         onPreferencesChanged: (prefs) => {
           if (prefs.model !== undefined) this.#preferredModel = prefs.model;
           if (prefs.thinking !== undefined) this.#preferredThinking = prefs.thinking;
@@ -881,8 +956,15 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
       stateDir: this.#options.stateDir,
     });
     await mkdir(dirname(scriptPath), { recursive: true, mode: 0o700 });
-    await writeFile(scriptPath, script, { encoding: "utf8", mode: 0o700 });
-    await chmod(scriptPath, 0o700).catch(() => undefined);
+    const tmpPath = `${scriptPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    try {
+      await writeFile(tmpPath, script, { encoding: "utf8", mode: 0o700 });
+      await chmod(tmpPath, 0o700).catch(() => undefined);
+      await rename(tmpPath, scriptPath);
+    } catch (error) {
+      await unlink(tmpPath).catch(() => undefined);
+      throw error;
+    }
     return scriptPath;
   }
 
