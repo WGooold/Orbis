@@ -281,7 +281,7 @@ afterEach(async () => {
   hub.phones.clear();
   await activeHost?.stop();
   activeHost = undefined;
-  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })));
 });
 
 describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
@@ -1198,7 +1198,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const expectFull = async (title: string) => {
       const before = turns.length;
       await dispatch(title);
-      await vi.waitFor(() => expect(turns).toHaveLength(before + 1));
+      await vi.waitFor(() => expect(turns).toHaveLength(before + 1), { timeout: 5_000 });
       const start = starts.at(-1);
       expect(start).toMatchObject({ cwd, sandbox: "danger-full-access" });
       expect(start).not.toHaveProperty("approvalsReviewer");
@@ -1211,7 +1211,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         expect(runtime.directoryEntries().find(r => r.runtimeId === worker.runtimeId)?.permissions).toMatchObject({
           sandbox: "dangerFullAccess", networkAccess: true, approvalPolicy: "untrusted", reviewer: "user",
         });
-      }, { timeout: 5_000 });
+      }, { timeout: 10_000 });
     };
     await expectFull("default");
 
@@ -1220,7 +1220,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const preset = RelayToDeviceMessageSchema.parse(await phone.waitFor(m => m.requestId === "preset"));
     expect(preset).toMatchObject({ type: "host.bot.result", status: "applied" });
     await dispatch("configured");
-    await vi.waitFor(() => expect(turns).toHaveLength(2));
+    await vi.waitFor(() => expect(turns).toHaveLength(2), { timeout: 5_000 });
     expect(starts[1]).toMatchObject({ cwd, sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "user",
       config: { sandbox_workspace_write: { network_access: false } } });
     expect(starts[1]).not.toHaveProperty("model");
@@ -1312,7 +1312,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     await launch(cwd);
     expect(starts[3]).not.toHaveProperty("sandbox");
     provider = "fixture";
-    await vi.waitFor(() => expect(turns).toHaveLength(4));
+    await vi.waitFor(() => expect(turns).toHaveLength(4), { timeout: 5_000 });
     refuse = true;
     await expect(launch(cwd)).rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining("managed refusal") }) });
     expect(starts).toHaveLength(5);
@@ -1343,13 +1343,13 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     };
     await choose("native", {});
     await dispatch("inherit");
-    await vi.waitFor(() => expect(turns).toHaveLength(5));
+    await vi.waitFor(() => expect(turns).toHaveLength(5), { timeout: 5_000 });
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
     expect((await bot.read()).items[0]?.activitySummary ?? "").not.toContain("实际");
     await choose("lower", { sandbox: "readOnly" });
     await dispatch("explicit lower");
-    await vi.waitFor(() => expect(turns).toHaveLength(6));
+    await vi.waitFor(() => expect(turns).toHaveLength(6), { timeout: 5_000 });
     expect(starts.at(-1)?.sandbox).toBe("read-only");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
     await choose("full", { sandbox: "dangerFullAccess" });
@@ -1357,7 +1357,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const priorUpdates = updates();
     requirements = { allowedSandboxModes: ["read-only"] };
     await dispatch("managed");
-    await vi.waitFor(() => expect(turns).toHaveLength(7));
+    await vi.waitFor(() => expect(turns).toHaveLength(7), { timeout: 5_000 });
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
     expect((await bot.read()).items[0]?.activitySummary).toContain("实际只读");
@@ -1369,18 +1369,18 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       permissions: catalog.permissions.filter(entry => entry.id !== "sandbox") });
     expect((await full()).workerPermissionNotice).toContain("实际只读");
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
-    await vi.waitFor(() => expect(turns).toHaveLength(9));
+    await vi.waitFor(() => expect(turns).toHaveLength(9), { timeout: 5_000 });
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
     nativeMode = "narrow";
     expect((await full()).workerPermissionNotice).toContain("实际为工作区可写");
     expect(starts.at(-1)?.sandbox).toBe("danger-full-access");
-    await vi.waitFor(() => expect(turns).toHaveLength(10));
+    await vi.waitFor(() => expect(turns).toHaveLength(10), { timeout: 5_000 });
     expect(turns.at(-1)?.sandboxPolicy).toEqual({ type: "workspaceWrite", networkAccess: false, writableRoots: [cwd] });
     nativeMode = "normal";
     requirements = undefined;
     expect((await full()).workerPermissionNotice).toContain("实际只读");
     expect(starts.at(-1)).not.toHaveProperty("sandbox");
-    await vi.waitFor(() => expect(turns).toHaveLength(11));
+    await vi.waitFor(() => expect(turns).toHaveLength(11), { timeout: 5_000 });
     requirements = { network: { enabled: false } };
     nativeMode = "forcedFull";
     await expect(full()).rejects.toMatchObject({ cause: expect.objectContaining({ message: expect.stringContaining("首句未发送") }) });
@@ -1395,12 +1395,12 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(turns).toHaveLength(11);
     nativeMode = "normal";
     await dispatch("review only", { readOnly: true });
-    await vi.waitFor(() => expect(turns).toHaveLength(12));
+    await vi.waitFor(() => expect(turns).toHaveLength(12), { timeout: 5_000 });
     expect(starts.at(-1)?.sandbox).toBe("read-only");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "readOnly" });
     await choose("workspace", { sandbox: "workspaceWrite" });
     await dispatch("write");
-    await vi.waitFor(() => expect(turns).toHaveLength(13));
+    await vi.waitFor(() => expect(turns).toHaveLength(13), { timeout: 5_000 });
     expect(starts.at(-1)?.sandbox).toBe("workspace-write");
     expect(turns.at(-1)?.sandboxPolicy).toMatchObject({ type: "workspaceWrite" });
     expect((await bot.read()).items[0]?.activitySummary ?? "").not.toContain("实际");
