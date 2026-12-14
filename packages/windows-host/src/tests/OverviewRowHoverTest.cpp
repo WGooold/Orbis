@@ -1920,6 +1920,7 @@ private slots:
 
         auto *context7Row = findVisualItem(extPane, "mcpCard-context7");
         QVERIFY(context7Row && context7Row->isVisible());
+        QTRY_VERIFY(context7Row->width() > 40 && context7Row->height() > 20);
         QVERIFY(revealForPointer(context7Row));
         const QPoint context7Click(qRound(context7Row->mapToScene(QPointF(24, context7Row->height() / 2)).x()),
                                    qRound(context7Row->mapToScene(QPointF(24, context7Row->height() / 2)).y()));

@@ -36,12 +36,13 @@ static LONG WINAPI smokeHoldExceptionHandler(EXCEPTION_POINTERS *info) {
     if (!info || !info->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     const DWORD code = info->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_STACK_OVERFLOW && code != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-    void *frames[24]{};
+    static void *frames[24]{};
+    static char modName[260]{};
     const USHORT count = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
     std::fprintf(stderr, "[smoke-hold] exc=0x%08lx frames=%u\n", static_cast<unsigned long>(code), static_cast<unsigned>(count));
     for (USHORT i = 0; i < count; ++i) {
         HMODULE mod = nullptr;
-        char modName[260]{};
+        modName[0] = '\0';
         if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCSTR>(frames[i]), &mod) && mod) {
             GetModuleFileNameA(mod, modName, sizeof(modName) - 1);
@@ -319,7 +320,11 @@ int main(int argc, char *argv[]) {
         }
     };
 #ifdef Q_OS_WIN
-    if (parser.isSet("smoke-hold")) AddVectoredExceptionHandler(1, smokeHoldExceptionHandler);
+    if (parser.isSet("smoke-hold")) {
+        ULONG guarantee = 65536;
+        SetThreadStackGuarantee(&guarantee);
+        AddVectoredExceptionHandler(1, smokeHoldExceptionHandler);
+    }
 #endif
     smokeHoldTrace("before-ensureWindow");
     if (!(unloadWhenHidden && parser.isSet("tray")) && !ensureWindow()) return 3;
