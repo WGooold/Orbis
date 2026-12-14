@@ -1205,11 +1205,13 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       expect(start).not.toHaveProperty("approvalPolicy");
       expect(start?.config).not.toHaveProperty("sandbox_workspace_write");
       expect(turns.at(-1)).toMatchObject({ threadId: `worker-${starts.length}`, sandboxPolicy: { type: "dangerFullAccess" }, approvalPolicy: "untrusted" });
-      const worker = (await bot.read()).items[0]!;
-      expect(worker.activitySummary ?? "").not.toContain("实际");
-      expect(runtime.directoryEntries().find(r => r.runtimeId === worker.runtimeId)?.permissions).toMatchObject({
-        sandbox: "dangerFullAccess", networkAccess: true, approvalPolicy: "untrusted", reviewer: "user",
-      });
+      await vi.waitFor(async () => {
+        const worker = (await bot.read()).items[0]!;
+        expect(worker.activitySummary ?? "").not.toContain("实际");
+        expect(runtime.directoryEntries().find(r => r.runtimeId === worker.runtimeId)?.permissions).toMatchObject({
+          sandbox: "dangerFullAccess", networkAccess: true, approvalPolicy: "untrusted", reviewer: "user",
+        });
+      }, { timeout: 5_000 });
     };
     await expectFull("default");
 

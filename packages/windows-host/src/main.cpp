@@ -393,10 +393,12 @@ int main(int argc, char *argv[]) {
     QObject::connect(&controller, &HostController::exitCancelled, &app, [&] { replyInstaller("cancelled"); if (parser.isSet("prepare-update")) app.exit(20); });
     // HOST-EXIT-06: a failed cleanup keeps the Host running; bring its reason to the front.
     QObject::connect(&controller, &HostController::exitFailed, &app, [&] { replyInstaller("failed"); show(); });
+    smokeHoldTrace("before-tray");
     QSystemTrayIcon tray(QIcon(":/src/assets/orbis.png"));
     QMenu menu;
     menu.addAction("打开 Orbis", &app, show);
     TrayResourceMenu trayResources(&controller, &menu, [&] { showPage(5); }, &app);
+    smokeHoldTrace("after-trayResources");
     menu.addAction("添加手机", &controller, [&controller, show] { show(); controller.pair(); });
     auto *updateAction = menu.addAction("升级新版 Host", &controller, [&controller, show] { show(); controller.updateHost(); });
     menu.addSeparator();
@@ -420,6 +422,7 @@ int main(int argc, char *argv[]) {
     QObject::connect(&controller, &HostController::changed, &app, syncTrayState);
     QObject::connect(&controller, &HostController::resourcesChanged, &app, syncTrayState);
     if (trayAvailable) { app.setQuitOnLastWindowClosed(false); tray.show(); }
+    smokeHoldTrace("after-tray-show");
 #ifdef Q_OS_MACOS
     if (unloadWhenHidden) QTimer::singleShot(0, &app, [show] { macInstallReopenHandler([show] { QTimer::singleShot(0, qApp, show); }); });
 #endif
@@ -1241,6 +1244,7 @@ int main(int argc, char *argv[]) {
         });
         smokeCheck->start(8000);
     }
+    smokeHoldTrace("before-exec");
     const int result = app.exec();
     // A successful smoke run must reach verified cleanup, not leave via a test-only Quit bypass.
     if (parser.isSet("smoke-exit")) {
