@@ -795,6 +795,9 @@ internal fun OrbisBotProjectDirsSection(
     }
 }
 
+internal fun botTopBarRuntimeTitle(runtime: RuntimeSummary, baseStatus: String): String =
+    if (runtime.presentationStatus == "compacting") runtime.presentationTitle else baseStatus
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun OrbisBotTopBar(
@@ -972,7 +975,7 @@ internal fun OrbisBotTopBar(
                         if (runtime != null) {
                             ChatRuntimeStatus(
                                 status = runtime.presentationStatus,
-                                title = baseStatus,
+                                title = botTopBarRuntimeTitle(runtime, baseStatus),
                                 isChatSyncing = isChatSyncing,
                                 modelLabel = resolvedModel,
                                 thinkingLevel = resolvedThinking,

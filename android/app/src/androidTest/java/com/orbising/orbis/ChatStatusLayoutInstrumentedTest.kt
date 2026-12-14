@@ -13,9 +13,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onRoot
@@ -25,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -102,6 +105,58 @@ class ChatStatusLayoutInstrumentedTest {
                         assertEquals(layouts[index].isLineEllipsized(0), layout.isLineEllipsized(0))
                     }
                 }
+            }
+        }
+    }
+
+    @Test fun botAndNormalTruncatedFullContentButtonIsNotVerticallyClipped() {
+        val isBot = mutableStateOf(true)
+        val hasTruncated = mutableStateOf(false)
+        val fontScale = mutableStateOf(1f)
+        var openedCount = 0
+        var densityPx = 1f
+        compose.setContent {
+            OrbisTheme {
+                val baseDensity = LocalDensity.current
+                densityPx = baseDensity.density
+                CompositionLocalProvider(LocalDensity provides Density(baseDensity.density, fontScale.value)) {
+                    Box(Modifier.width(360.dp)) {
+                        ChatStatusHeaderRow(
+                            isBotMainChat = isBot.value,
+                            displayReadPending = false,
+                            hasTruncatedContent = hasTruncated.value,
+                            onOpenFullContent = { openedCount++ },
+                        )
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("chat-status-row").assertDoesNotExist()
+        for (bot in listOf(true, false)) {
+            for (scale in listOf(1f, 1.5f)) {
+                compose.runOnIdle {
+                    isBot.value = bot
+                    hasTruncated.value = true
+                    fontScale.value = scale
+                }
+                val rowBounds = compose.onNodeWithTag("chat-status-row").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val buttonBounds = compose.onNodeWithTag("chat-full-content-button").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val label = L10n.tr("完整内容")
+                val layout = textLayout(label)
+                val minTouchPx = with(Density(densityPx, scale)) { RemoteUi.TouchTarget.toPx() }
+                val verticalPaddingPx = with(Density(densityPx, scale)) { 24.dp.toPx() }
+                assertTrue("Row height ${rowBounds.height} < minTouch $minTouchPx (bot=$bot, scale=$scale)", rowBounds.height + 1f >= minTouchPx)
+                assertTrue("Button height ${buttonBounds.height} < minTouch $minTouchPx (bot=$bot, scale=$scale)", buttonBounds.height + 1f >= minTouchPx)
+                assertTrue("Button must fit inside status row vertically (bot=$bot, scale=$scale)",
+                    buttonBounds.top >= rowBounds.top - 1f && buttonBounds.bottom <= rowBounds.bottom + 1f)
+                assertEquals(1, layout.lineCount)
+                assertFalse("Label must not overflow vertically (bot=$bot, scale=$scale)", layout.didOverflowHeight)
+                assertFalse("Label must not ellipsize (bot=$bot, scale=$scale)", layout.isLineEllipsized(0))
+                assertTrue("Button vertical inner space ${buttonBounds.height - verticalPaddingPx} < text height ${layout.size.height} (bot=$bot, scale=$scale)",
+                    buttonBounds.height - verticalPaddingPx + 1f >= layout.size.height)
+                val before = openedCount
+                compose.onNodeWithTag("chat-full-content-button").performClick()
+                compose.runOnIdle { assertEquals(before + 1, openedCount) }
             }
         }
     }

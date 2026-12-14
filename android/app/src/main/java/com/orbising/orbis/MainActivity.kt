@@ -2418,9 +2418,12 @@ internal fun ChatScreen(
     // 节点 ID 只在页面内部流转，不会再被拼进输入框。
     var historyOpen by remember(runtimeId, sessionId) { mutableStateOf(false) }
     val canReturnToLaunchDraft by rememberUpdatedState(LocalPageActive.current && !historyOpen && !downloadManagerOpen)
-    // A foreman has a linear transcript. Reading it must not request /tree or send a branch command.
+    // Capability-driven history mode (ADR-0115 Phase 5): a Bot main chat defaults to linear
+    // transcript search when the backend profile omits /tree, and unlocks HistoryTreePage automatically
+    // if /tree is advertised in runtime capabilities.
+    val useLinearHistory = usesLinearTranscriptHistory(isBotMainChat, state.capabilities[runtimeId]?.commands)
     val optionCommand = when {
-        historyOpen -> "tree".takeUnless { isBotMainChat }
+        historyOpen -> "tree".takeUnless { useLinearHistory }
         modelConfigurationOpen -> modelConfigurationSetting
         else -> selectedSlashCommandName
     }
@@ -2671,7 +2674,7 @@ internal fun ChatScreen(
     }
     // Business admission also runs immediately before the load, not just at gesture start.
     fun canLoadHistory(retrying: Boolean = false, fromHistory: Boolean = false): Boolean = initialPositioned &&
-        (!historyOpen || (isBotMainChat && fromHistory)) &&
+        (!historyOpen || (useLinearHistory && fromHistory)) &&
         projection != null && sessionId != null && historyState?.hasOlder == true && historyState.oldestEntryId != null && !displayReadPending &&
         !historyAnchorPending && historyRead?.phase?.active != true &&
         (if (retrying) historyFailure else !historyFailure)
@@ -2793,7 +2796,7 @@ internal fun ChatScreen(
     }
 
     val historyPage: @Composable () -> Unit = {
-        if (isBotMainChat) {
+        if (useLinearHistory) {
             key(presentationIdentity) {
                 TranscriptHistoryPage(
                     projection = projection,
@@ -3648,20 +3651,17 @@ internal fun ChatScreen(
                 verticalArrangement = Arrangement.spacedBy(24.dp),
             ) {
                 item(key = "chat-status") {
-                    if (!isBotMainChat || truncatedContent != null) {
-                        Row(Modifier.fillMaxWidth().height(if (isBotMainChat) 32.dp else 48.dp), verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
-                                if (displayReadPending && !isBotMainChat)
-                                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                            }
-                            Spacer(Modifier.weight(1f))
-                            if (truncatedContent != null) NeumorphTextButton(L10n.tr("完整内容"), {
-                                model.requestFullEntry(runtimeId, truncatedContent.first)
+                    ChatStatusHeaderRow(
+                        isBotMainChat = isBotMainChat,
+                        displayReadPending = displayReadPending,
+                        hasTruncatedContent = truncatedContent != null,
+                        onOpenFullContent = {
+                            truncatedContent?.let {
+                                model.requestFullEntry(runtimeId, it.first)
                                 fullContentDialogOpen = true
-                            })
-                        }
-                    }
+                            }
+                        },
+                    )
                 }
                 if (isBotMainChat && chatItems.isEmpty() && (!awaitingInitialBotSync || showBotSyncPlaceholder)) {
                     item(key = "bot-calm-empty") {
@@ -5130,6 +5130,50 @@ private fun ComposerContextNotice(status: ComposerStatus) {
         color = if (status.severity == ContextUsageSeverity.Critical) MaterialTheme.colorScheme.error
             else MaterialTheme.colorScheme.primary,
     )
+}
+
+/**
+ * ADR-0115 Phase 5: Drives history-page mode from advertised `/tree` capability on Bot main chats
+ * instead of hardcoding a linear-only UI fork.
+ */
+internal fun usesLinearTranscriptHistory(
+    isBotMainChat: Boolean,
+    commands: List<RuntimeSlashCommand>?,
+): Boolean = isBotMainChat && commands?.none { it.name == "tree" } != false
+
+/**
+ * 会话列表顶部状态行：展示读取进度与截断消息的「完整内容」入口。
+ * 使用最小触控高度而非固定高度，确保 Bot 主对话与放大字号下按钮和文案不被纵向裁剪。
+ */
+@Composable
+internal fun ChatStatusHeaderRow(
+    isBotMainChat: Boolean,
+    displayReadPending: Boolean,
+    hasTruncatedContent: Boolean,
+    onOpenFullContent: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!isBotMainChat || hasTruncatedContent) {
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .heightIn(min = RemoteUi.TouchTarget)
+                .testTag("chat-status-row"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                if (displayReadPending && !isBotMainChat)
+                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            }
+            Spacer(Modifier.weight(1f))
+            if (hasTruncatedContent) NeumorphTextButton(
+                text = L10n.tr("完整内容"),
+                onClick = onOpenFullContent,
+                modifier = Modifier.testTag("chat-full-content-button"),
+            )
+        }
+    }
 }
 
 @Composable

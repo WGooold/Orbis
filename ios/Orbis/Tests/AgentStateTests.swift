@@ -467,4 +467,32 @@ struct AgentStateTests {
         #expect(!request.acceptsResponse(["kind": "questionnaire", "answers": [["id": "unknown", "values": ["yes"]]]]))
         #expect(!request.acceptsResponse(["kind": "questionnaire", "answers": []]))
     }
+
+    @Test func botForemanIdentityPreservesBotRoleAndProjectsContextAndCompaction() {
+        let h = Harness()
+        h.receive([
+            domain("identity", [
+                "runtimeId": "runtime",
+                "sessionId": "session",
+                "name": "Orbis Bot",
+                "cwd": "/tmp/bot",
+                "hostId": "host",
+                "botRole": "foreman",
+            ]),
+            domain("execution", [
+                "phase": "running",
+                "compaction": ["phase": "running"],
+            ]),
+            domain("context", [
+                "tokens": 60_000,
+                "contextWindow": 200_000,
+                "percent": 30.0,
+            ]),
+        ])
+        #expect(h.runtime.botRole == "foreman")
+        #expect(h.runtime.presentationStatus == "compacting")
+        #expect(h.runtime.contextUsage?.tokens == 60_000)
+        #expect(h.runtime.contextUsage?.contextWindow == 200_000)
+        #expect(contextUsagePercent(h.runtime.contextUsage) == 30.0)
+    }
 }

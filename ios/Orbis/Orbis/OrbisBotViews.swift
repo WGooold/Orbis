@@ -472,6 +472,7 @@ private struct BotChatMenu: View {
     let actions: ChatSessionActions?
     let onOpenSettings: () -> Void
     let onDownloads: () -> Void
+    var onHistory: (() -> Void)? = nil
     @Environment(\.sharedWorkspacePresentation) private var workspace
     @Environment(\.downloadFlight) private var downloadFlight
     @State private var historyOpen = false
@@ -498,7 +499,13 @@ private struct BotChatMenu: View {
                 items.append(OrbisMenuItem(title: L10n.tr("会话历史"), symbol: "clock.arrow.circlepath",
                                            identifier: "bot-chat-history") {
                     guard actions.isCurrent else { return }
-                    historyOpen = true
+                    // ADR-0115 Phase 5: unlock full history tree when the backend profile advertises /tree.
+                    let hasHistoryTree = actions.connection.commands[actions.runtimeId]?.contains(where: { $0.name == "tree" }) == true
+                    if hasHistoryTree, let onHistory {
+                        onHistory()
+                    } else {
+                        historyOpen = true
+                    }
                 })
             }
             if store.selectedHostId != nil {
@@ -608,6 +615,7 @@ struct OrbisBotTopBar: View {
     var showDrawerButton: Bool = false
     let onOpenWorkbench: () -> Void
     let onDownloads: () -> Void
+    var onHistory: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
 
@@ -720,7 +728,9 @@ struct OrbisBotTopBar: View {
                                 let scope = formatBotProjectScope(snap?.projectDirs ?? [])
                                 let hasModel = !(subtitleModel ?? "").isEmpty
                                 let base: String
-                                if let scope, !scope.isEmpty {
+                                if let runtime, runtime.presentationStatus == "compacting" {
+                                    base = runtime.presentationTitle
+                                } else if let scope, !scope.isEmpty {
                                     base = hasModel ? scope : "\(scope)  \(statusText)"
                                 } else {
                                     base = statusText
@@ -753,7 +763,8 @@ struct OrbisBotTopBar: View {
                 model: liveActions != nil ? store.chatScreens : nil,
                 actions: liveActions,
                 onOpenSettings: onOpenSettings,
-                onDownloads: onDownloads
+                onDownloads: onDownloads,
+                onHistory: onHistory
             )
             ZStack(alignment: .topTrailing) {
                 let activeTint: Color? = personal ? palette.warning : (count > 0 ? palette.accent : nil)
@@ -2957,7 +2968,7 @@ struct OrbisBotWorkspaceView: View {
                 store.refreshHostBot()
                 settingsOpen = true
             }, onOpenDrawer: onOpenDrawer, showDrawerButton: showDrawerButton,
-               onOpenWorkbench: { navigate(.workbench) }, onDownloads: onDownloads)
+               onOpenWorkbench: { navigate(.workbench) }, onDownloads: onDownloads, onHistory: onHistory)
             OrbisBotConnectionStrip(store: store, palette: palette)
         }
     }

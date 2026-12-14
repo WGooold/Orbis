@@ -2105,4 +2105,39 @@ class HostBotTest {
         assertTrue(selectedCached.modelReady)
         assertEquals("low", selectedCached.thinkingLevel)
     }
+
+    @Test
+    fun botSessionProfileCapabilitiesCompactionAndContextUsageFlowThroughStandardUiHelpers() {
+        val modelCmd = RuntimeSlashCommand(name = "model", description = "Switch model", source = "builtin")
+        val treeCmd = RuntimeSlashCommand(name = "tree", description = "History tree", source = "builtin")
+
+        // Normal sessions always use the standard history tree page.
+        assertFalse(usesLinearTranscriptHistory(isBotMainChat = false, commands = null))
+        assertFalse(usesLinearTranscriptHistory(isBotMainChat = false, commands = listOf(modelCmd)))
+        // Bot main chat defaults to linear transcript when /tree is not advertised, and unlocks tree when advertised.
+        assertTrue(usesLinearTranscriptHistory(isBotMainChat = true, commands = null))
+        assertTrue(usesLinearTranscriptHistory(isBotMainChat = true, commands = listOf(modelCmd)))
+        assertFalse(usesLinearTranscriptHistory(isBotMainChat = true, commands = listOf(modelCmd, treeCmd)))
+
+        val botRuntime = RuntimeSummary(
+            runtimeId = "orbis-bot",
+            name = "Orbis Bot",
+            cwd = "/Users/dev/.orbis/bot/home",
+            status = "running",
+            sessionId = "orbis-bot",
+            agentKind = "pi",
+            botRole = "foreman",
+            compactionPhase = "running",
+            contextUsage = RuntimeContextUsage(tokens = 150_000, contextWindow = 200_000, percent = 75.0),
+            domainAvailability = mapOf("context" to "ready"),
+        )
+        assertEquals(botRuntime.presentationTitle, botTopBarRuntimeTitle(botRuntime, "待命"))
+        val idleBot = botRuntime.copy(compactionPhase = "idle")
+        assertEquals("待命", botTopBarRuntimeTitle(idleBot, "待命"))
+
+        val status = composerStatus(botRuntime)
+        assertEquals(0.75f, status.contextProgress)
+        assertEquals(ContextUsageSeverity.Elevated, status.severity)
+        assertNotNull(status.contextLabel)
+    }
 }
