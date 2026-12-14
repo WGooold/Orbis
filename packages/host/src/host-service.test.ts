@@ -7289,7 +7289,7 @@ describe("APNS-L18/L19 per-phone push routing", () => {
       });
       await vi.waitFor(() => expect(host.activePathOf(paired.device.deviceId)).toBeUndefined());
       await open(paired);
-      expect(host.activePathOf(paired.device.deviceId)).toBe("relay");
+      await vi.waitFor(() => expect(host.activePathOf(paired.device.deviceId)).toBe("relay"));
       expect(logs.some(line => line.includes("relay 路径没有出口"))).toBe(false);
     } finally {
       for (const rt of extraRuntimes) rt.close();

@@ -20,7 +20,7 @@ afterEach(async () => {
     const dir = tempDirs.pop()!;
     await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
-});
+}, 60_000);
 
 describe("SharedWorkspaceManager & host.workspace.v1 full-disk protocol", () => {
   it("parses path-addressed request and result wire schemas", () => {

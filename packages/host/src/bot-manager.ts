@@ -5309,8 +5309,8 @@ export class BotManager {
 
   async #checkWorkerPermissionScope(ledger: PersistedBotLedger, repoPath: string, cwd: string): Promise<void> {
     const dirs = ledger.projectDirs ?? [];
-    const repo = await realpath(repoPath);
-    const target = await realpath(cwd);
+    const repo = realpathSync(repoPath);
+    const target = realpathSync(cwd);
     const inside = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
     const bound = (path: string) => dirs.some(dir => inside(path, this.#canonicalPrimaryPath(dir)));
     if (!isAbsolute(repoPath) || !isAbsolute(cwd) || (dirs.length && !bound(repo))
@@ -5319,7 +5319,7 @@ export class BotManager {
     }
     if (target === repo || bound(target)) return;
     const worktrees = this.#canonicalPrimaryPath(ledger.worktreeRoot || join(dirname(repoPath), "worktrees"));
-    const common = async (dir: string) => realpath((await execFileAsync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 2_000 })).stdout.trim());
+    const common = async (dir: string) => realpathSync((await execFileAsync("git", ["-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 2_000 })).stdout.trim());
     if (!inside(target, worktrees) || await common(repo) !== await common(target)) {
       throw new BotError("Codex 子会话工作树不属于当前项目");
     }
@@ -5354,7 +5354,7 @@ export class BotManager {
     if (isCodexKind(agentKind) || launchPermissions) {
       const dirs = ledger.projectDirs;
       const root = ledger.worktreeRoot;
-      const resolvedCwd = await realpath(cwd);
+      const resolvedCwd = realpathSync(cwd);
       checkPermission = () => {
         if (this.#disposed || ledger.codexWorkerPermissions !== stored || dirs !== ledger.projectDirs
           || root !== ledger.worktreeRoot || realpathSync(cwd) !== resolvedCwd) {

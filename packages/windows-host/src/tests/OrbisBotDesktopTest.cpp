@@ -844,9 +844,16 @@ private slots:
         QVERIFY(hit->isEnabled());
         QTRY_COMPARE(hit->width(), find("botItem_review")->width());
         QCOMPARE(hit->height(), find("botItem_review")->height());
-        // Make the expanded member visible even on the small offscreen test window.
+        // Make the expanded member visible even when the platform clamps window height (e.g. Windows CI HyperVMonitor).
         window->resize(1180, 1500);
-        QTRY_VERIFY(hit->height() > 0 && hit->mapToScene(hit->boundingRect().center()).y() < window->height());
+        QTest::qWait(80);
+        if (auto *scroll = window->findChild<QObject *>("pageScroll")) {
+            if (auto *viewport = qobject_cast<QQuickItem *>(scroll->property("contentItem").value<QObject *>())) {
+                const auto y = viewport->property("contentY").toReal() + hit->mapToItem(viewport, QPointF()).y() - viewport->height() / 3;
+                viewport->setProperty("contentY", qBound(0.0, y, qMax(0.0, viewport->property("contentHeight").toReal() - viewport->height())));
+            }
+        }
+        QTRY_VERIFY(hit->height() > 0 && hit->mapToScene(hit->boundingRect().center()).y() > 0 && hit->mapToScene(hit->boundingRect().center()).y() < window->height());
         QTest::qWait(120);
         const auto paddingPoint = hit->mapToScene(QPointF(6, hit->height() / 2)).toPoint();
         if (!shotDir.isEmpty()) {
