@@ -598,6 +598,11 @@ internal fun SessionDrawer(
                 contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
             ) {
                 if (sections.isEmpty()) {
+                    if (searchTerm.isEmpty() && state.homeRuntimesLoading) {
+                        item(contentType = "loading") {
+                            DirectoryLoadingSkeleton()
+                        }
+                    } else {
                     item(contentType = "empty") {
                         Column(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 28.dp),
@@ -620,6 +625,7 @@ internal fun SessionDrawer(
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         }
+                    }
                     }
                 }
                 directoryItems.forEach { branch ->

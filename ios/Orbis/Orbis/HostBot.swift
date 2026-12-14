@@ -34,10 +34,47 @@ enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
     }
 }
 
-func resolveEffectiveBotMode(storedMode: String?, supportsHostBot: Bool, botSnapshot: HostBotSnapshotUi?) -> Bool {
-    guard supportsHostBot, botSnapshot?.enabled != false else { return false }
+func resolveEffectiveBotMode(
+    storedMode: String?,
+    supportsHostBot: Bool,
+    botSnapshot: HostBotSnapshotUi?,
+    capabilitiesKnown: Bool = true
+) -> Bool {
+    guard botSnapshot?.enabled != false else { return false }
     let mode = OrbisAppMode(rawValue: storedMode ?? "") ?? OrbisAppMode.defaultMode
-    return mode == .bot
+    guard mode == .bot else { return false }
+    return supportsHostBot || !capabilitiesKnown
+}
+
+enum BotChatPresentationPhase: Equatable {
+    case activeChat
+    case loading
+    case error
+    case coldEmpty
+}
+
+/// Prevents the Bot page from flashing the default welcome/cold shell while
+/// connecting, fetching the initial snapshot, waking an existing session, or
+/// binding the active Bot runtime to ChatView.
+func resolveBotChatPresentationPhase(
+    hasReadyChat: Bool,
+    hasActiveRuntime: Bool,
+    connected: Bool,
+    supportsHostBot: Bool,
+    botSnapshot: HostBotSnapshotUi?,
+    botBusy: Bool,
+    botError: String?
+) -> BotChatPresentationPhase {
+    if hasReadyChat { return .activeChat }
+    if hasActiveRuntime { return .loading }
+    if botBusy { return .loading }
+    if let err = botError, !err.isEmpty { return .error }
+    if !connected { return .loading }
+    if supportsHostBot && botSnapshot == nil { return .loading }
+    if botSnapshot?.enabled == true, let sid = botSnapshot?.sessionId, !sid.isEmpty {
+        return .loading
+    }
+    return .coldEmpty
 }
 
 func readyAdmitsHostBot(_ ready: [String: Any]) -> Bool {

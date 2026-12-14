@@ -777,9 +777,10 @@ final class OrbisUITests: XCTestCase {
         let menu = app.buttons["bot-chat-menu"]
         XCTAssertTrue(composer.waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["orbis-bot-workbench-entry"].isHittable)
-        XCTAssertTrue(app.buttons["orbis-bot-settings"].isHittable)
+        XCTAssertTrue(menu.isHittable)
         composer.tap(); composer.typeText("bot draft")
         menu.tap()
+        XCTAssertTrue(app.buttons["orbis-bot-settings"].waitForExistence(timeout: 4))
         let history = app.buttons["bot-chat-history"]
         XCTAssertTrue(history.waitForExistence(timeout: 4))
         history.tap()
@@ -812,14 +813,19 @@ final class OrbisUITests: XCTestCase {
                                              "--preview-shared-workspace", "--preview-reduce-motion"])
         defer { app.terminate() }
         let input = app.descendants(matching: .any)["orbis-bot-cold-input"].firstMatch
+        let menu = app.buttons["bot-chat-menu"]
         XCTAssertTrue(input.waitForExistence(timeout: 8))
         input.tap(); input.typeText("cold draft")
-        XCTAssertFalse(app.buttons["bot-chat-menu"].exists)
-        app.buttons["chat-downloads"].tap()
+        XCTAssertTrue(menu.isHittable)
+        menu.tap()
+        XCTAssertFalse(app.buttons["bot-chat-history"].exists)
+        let downloads = app.buttons["chat-downloads"]
+        XCTAssertTrue(downloads.waitForExistence(timeout: 4)); downloads.tap()
         XCTAssertTrue(app.staticTexts["下载"].waitForExistence(timeout: 4))
         app.buttons["返回"].firstMatch.tap()
         XCTAssertTrue(input.waitForExistence(timeout: 5))
         XCTAssertTrue((input.value as? String)?.contains("cold draft") == true)
+        menu.tap()
         let workspace = app.buttons["orbis-bot-workspace-btn"]
         XCTAssertTrue(waitUntilEnabled(workspace, timeout: 4)); workspace.tap()
         XCTAssertTrue(app.staticTexts["工作区"].waitForExistence(timeout: 5))
@@ -835,16 +841,21 @@ final class OrbisUITests: XCTestCase {
         let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-bot-cold-failure", "--preview-reduce-motion"])
         defer { app.terminate() }
         let input = app.descendants(matching: .any)["orbis-bot-cold-input"].firstMatch
+        let menu = app.buttons["bot-chat-menu"]
         XCTAssertTrue(input.waitForExistence(timeout: 8))
+        XCTAssertTrue(menu.isHittable)
+        menu.tap()
         XCTAssertFalse(app.buttons["orbis-bot-workspace-btn"].exists)
-        XCTAssertTrue(app.buttons["chat-downloads"].isHittable)
+        XCTAssertFalse(app.buttons["bot-chat-history"].exists)
+        XCTAssertTrue(app.buttons["chat-downloads"].waitForExistence(timeout: 4))
+        input.tap()
+        XCTAssertTrue(app.buttons["chat-downloads"].waitForNonExistence(timeout: 4))
         input.tap(); input.typeText("check draft")
         let send = app.buttons["orbis-bot-cold-send"]
         XCTAssertTrue(waitUntilEnabled(send, timeout: 3)); send.tap()
         XCTAssertTrue(app.buttons["orbis-bot-wake-retry"].waitForExistence(timeout: 5))
         XCTAssertTrue((input.value as? String)?.contains("check draft") == true)
         XCTAssertTrue(send.isEnabled)
-        XCTAssertFalse(app.buttons["bot-chat-menu"].exists)
         capture("bot-cold-draft-recovery", app: app)
     }
 

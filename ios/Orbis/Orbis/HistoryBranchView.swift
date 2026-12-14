@@ -74,7 +74,7 @@ struct HistoryBranchView: View {
                 }.padding(.horizontal, 24).padding(.top, 12)
                 Spacer(minLength: 0)
             } else if options.isEmpty && (optionCatalog?.count ?? 0) > 0 {
-                ProgressView(L10n.tr("读取中…")).padding(24)
+                OrbisListLoadingSkeleton(rows: 3)
                 OrbisActionButton(title: L10n.tr("重试"), symbol: "arrow.clockwise") {
                     let actions = ChatSessionActions(store: store, target: target)
                     if actions.isCurrent, target.runtimeId != nil { actions.loadMenuOptions("tree") }

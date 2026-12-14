@@ -123,6 +123,9 @@ struct ResourceManagerView: View {
                         } else {
                             processesContent(snap: snap, palette: palette)
                         }
+                    } else if store.resourceError?.isEmpty != false {
+                        OrbisResourceLoadingSkeleton()
+                            .accessibilityIdentifier("resource-manager-loading")
                     } else {
                         StatusSection(title: L10n.tr("概览")) {
                             Text(store.resourcesLoading ? L10n.tr("正在读取电脑资源占用…") : L10n.tr("暂无资源采样数据"))

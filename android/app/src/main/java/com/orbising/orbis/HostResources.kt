@@ -573,13 +573,17 @@ fun ResourceManagerScreen(
 
             val snap = snapshot
             if (snap == null) {
-                SettingsGroup(L10n.tr("概览")) {
-                    Text(
-                        if (loading) L10n.tr("正在读取电脑资源占用…") else L10n.tr("暂无资源采样数据"),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
-                    )
+                if (errorMessage.isNullOrBlank()) {
+                    ResourceManagerSkeleton()
+                } else {
+                    SettingsGroup(L10n.tr("概览")) {
+                        Text(
+                            if (loading) L10n.tr("正在读取电脑资源占用…") else L10n.tr("暂无资源采样数据"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
                 }
                 return@Column
             }
