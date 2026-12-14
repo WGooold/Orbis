@@ -11,17 +11,27 @@ import {
   createToolSummary,
   isBotRuntimeId,
   parseBotIdFromRuntimeId,
+  type BotEngineKind,
   type BotStatus,
   type ChatMessage,
+  type InteractionRequest,
+  type PermissionManagement,
   type RemoteSessionEntry,
   type RuntimeCommand,
   type RuntimeEvent,
   type RuntimeMetadata,
+  type RuntimePermissions,
   type RuntimeSlashCommand,
   type ToolSummary,
 } from "@orbis/protocol";
 import type { CommandDispatch } from "./agent-backend.js";
-import type { BotCoreStreamEvent } from "./bot-core-engine.js";
+import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
+import type {
+  BotEngineAdapter,
+  BotEngineEvent,
+  BotEngineInteractionReply,
+  BotEngineInteractionRequest,
+} from "./bot-engine.js";
 import type { BotNotice } from "./bot-background-events.js";
 import type { BotManager } from "./bot-manager.js";
 import { localHostname } from "./sessions.js";
@@ -59,13 +69,22 @@ type ActiveRun = {
   commands: Set<string>;
   stops: Set<string>;
   stopping: boolean;
+  delivered: boolean;
+  syntheticErrorReply: boolean;
   queued?: QueuedMessage;
+};
+
+type PendingEngineInteraction = {
+  request: BotEngineInteractionRequest;
+  expiresAt: number;
 };
 
 type ActiveBotSession = {
   botId: string;
   runtimeId: string;
   manager: BotManager;
+  adapter: BotEngineAdapter;
+  engineKind: BotEngineKind;
   botName: string;
   selectedModel: string;
   homeDir: string;
@@ -77,6 +96,8 @@ type ActiveBotSession = {
   receipts: Map<string, Receipt>;
   queue: QueuedMessage[];
   deliveries: Map<string, QueueEvent>;
+  pendingInteractions: Map<string, PendingEngineInteraction>;
+  remoteResolvedInteractions: Set<string>;
   run: ActiveRun | undefined;
   unsubscribeEngine: () => void;
 };
@@ -98,6 +119,61 @@ const IMAGE_MIME_BY_EXT: Record<string, string> = {
 
 const NO_MODEL_REPLY =
   "电脑端当前尚未配置可用的模型供应商凭据。请在电脑端 Orbis Host 的「供应商」页面启用任意模型供应商（如 Pi、Claude、Codex、DeepSeek、OpenCode 或 Kimi），即可直接对话调度；顶部工作台的零 Token 旁路跟踪与审批功能当前仍可正常使用。";
+
+const DEFAULT_INTERACTION_TTL_MS = 10 * 60_000;
+
+function toWireInteractionRequest(
+  runtimeId: string,
+  entry: PendingEngineInteraction,
+): InteractionRequest {
+  const { request, expiresAt } = entry;
+  const base = {
+    runtimeId,
+    requestId: request.requestId,
+    extensionId: request.extensionId.trim() || "bot-engine",
+    title: request.title.trim() || "需要确认",
+    ...(request.description ? { description: request.description } : {}),
+    expiresAt,
+  };
+  if (request.kind === "select") {
+    const options =
+      request.options && request.options.length > 0
+        ? request.options.map((opt) => ({
+            value: opt.value,
+            label: opt.label,
+            ...(opt.description ? { description: opt.description } : {}),
+          }))
+        : [
+            { value: "allow", label: "允许" },
+            { value: "deny", label: "拒绝" },
+          ];
+    return { ...base, kind: "select", options };
+  }
+  if (request.kind === "input") {
+    return { ...base, kind: "input" };
+  }
+  return { ...base, kind: "confirm" };
+}
+
+function toEngineInteractionReply(
+  response: Extract<RuntimeCommand, { type: "interaction.respond" }>["response"],
+): BotEngineInteractionReply {
+  switch (response.kind) {
+    case "confirm":
+      return { decision: "confirm", confirmed: response.value };
+    case "select":
+      return { decision: "select", value: response.value };
+    case "input":
+      return { decision: "input", value: response.value };
+    case "multi-select":
+      return response.values.length > 0
+        ? { decision: "select", value: response.values[0]! }
+        : { decision: "cancel" };
+    case "questionnaire":
+    case "cancel":
+      return { decision: "cancel" };
+  }
+}
 
 function noticeMessage(notice: BotNotice): ChatMessage {
   return { messageId: `bot-notice:${notice.id}`, role: "assistant", timestamp: notice.timestamp,
@@ -200,6 +276,7 @@ export class BotForemanBackend {
     if (!runtimeId) return "offline";
     const session = this.#active.get(runtimeId);
     if (!session) return "offline";
+    if (session.pendingInteractions.size > 0) return "needs_you";
     return session.run ? "running" : "idle";
   }
 
@@ -211,7 +288,12 @@ export class BotForemanBackend {
   syncNotifications(runtimeId: string): void {
     const session = this.#active.get(runtimeId);
     if (session) {
-      this.#send(session, { type: "interaction.snapshot", requests: [] });
+      this.#send(session, {
+        type: "interaction.snapshot",
+        requests: [...session.pendingInteractions.values()].map((item) =>
+          toWireInteractionRequest(session.runtimeId, item),
+        ),
+      });
     }
   }
 
@@ -236,8 +318,44 @@ export class BotForemanBackend {
         })),
         complete: true,
       });
-      this.#send(session, { type: "interaction.snapshot", requests: [] });
+      this.#send(session, {
+        type: "interaction.snapshot",
+        requests: [...session.pendingInteractions.values()].map((item) =>
+          toWireInteractionRequest(session.runtimeId, item),
+        ),
+      });
     }
+  }
+
+  #buildRestoredEntries(
+    botId: string,
+    manager: BotManager,
+    restored: readonly BotCoreTranscriptMessage[],
+  ): RemoteSessionEntry[] {
+    const entries: RemoteSessionEntry[] = [];
+    let index = 0;
+    const notices = [...manager.userNotices()];
+    for (const msg of restored) {
+      if (msg.role === "user") {
+        if (msg.text.trimStart().startsWith("[后台事件：")) continue;
+        while (notices.length && notices[0]!.timestamp < msg.timestamp) {
+          appendEntry(entries, noticeMessage(notices.shift()!));
+        }
+      }
+      index += 1;
+      const content: ChatMessage["content"] = [];
+      if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
+      if (msg.text) content.push({ type: "text", text: msg.text });
+      if (content.length === 0) continue;
+      appendEntry(entries, {
+        messageId: `bot-restored:${botId}:${index}`,
+        role: msg.role,
+        content,
+        timestamp: msg.timestamp,
+      });
+    }
+    for (const notice of notices) appendEntry(entries, noticeMessage(notice));
+    return entries;
   }
 
   async warmupAllEnabled(): Promise<void> {
@@ -271,33 +389,14 @@ export class BotForemanBackend {
       if (!config.enabled) return null;
       await manager.ensureHome();
 
-      const engine = manager.coreEngine;
-      await engine.setThinkingLevel(config.thinkingLevel);
-      await engine.probeModel().catch(() => null);
-      const restored = await engine.readPersistedTranscript();
-
-      const entries: RemoteSessionEntry[] = [];
-      let index = 0;
-      const notices = [...manager.userNotices()];
-      for (const msg of restored) {
-        if (msg.role === "user") {
-          if (msg.text.trimStart().startsWith("[后台事件：")) continue;
-          while (notices.length && notices[0]!.timestamp < msg.timestamp) appendEntry(entries, noticeMessage(notices.shift()!));
-        }
-        index += 1;
-        const content: ChatMessage["content"] = [];
-        if (msg.thinking) content.push({ type: "thinking", text: msg.thinking });
-        if (msg.text) content.push({ type: "text", text: msg.text });
-        if (content.length === 0) continue;
-        appendEntry(entries, {
-          messageId: `bot-restored:${normalizedId}:${index}`,
-          role: msg.role,
-          content,
-          timestamp: msg.timestamp,
-        });
+      const adapter = await manager.ensureEngineAdapter();
+      if (config.engineKind === "orbis") {
+        await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
+        await manager.coreEngine.probeModel().catch(() => null);
       }
+      const restored = await adapter.readPersistedTranscript();
+      const entries = this.#buildRestoredEntries(normalizedId, manager, restored);
 
-      for (const notice of notices) appendEntry(entries, noticeMessage(notice));
       const source = new RecoverableSessionSource(runtimeId, (event) => this.#sink(event, runtimeId), {
         coalesceMs: 40,
       });
@@ -305,8 +404,13 @@ export class BotForemanBackend {
         botId: normalizedId,
         runtimeId,
         manager,
+        adapter,
+        engineKind: config.engineKind,
         botName: config.name,
-        selectedModel: config.modelId ?? "auto",
+        selectedModel:
+          config.engineKind === "orbis"
+            ? (config.modelId ?? "auto")
+            : (adapter.getCachedCapabilities().currentModel ?? ""),
         homeDir: manager.homeDir,
         projectDirs: config.projectDirs,
         hostname: localHostname(),
@@ -316,11 +420,13 @@ export class BotForemanBackend {
         receipts: new Map(),
         queue: [],
         deliveries: new Map(),
+        pendingInteractions: new Map(),
+        remoteResolvedInteractions: new Set(),
         run: undefined,
         unsubscribeEngine: () => {},
       };
 
-      session.unsubscribeEngine = engine.subscribe((ev) => this.#handleEngineEvent(session, ev));
+      session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
       this.#active.set(runtimeId, session);
       source.transaction(() => {
         source.reconcile(entries, entries.at(-1)?.entryId ?? null);
@@ -366,29 +472,87 @@ export class BotForemanBackend {
       await this.ensureBotOnline(botId);
       return;
     }
-    await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
-    await manager.coreEngine.probeModel().catch(() => null);
+    const adapter = await manager.ensureEngineAdapter();
+    if (session.adapter !== adapter || session.engineKind !== config.engineKind) {
+      session.unsubscribeEngine();
+      session.pendingInteractions.clear();
+      session.remoteResolvedInteractions.clear();
+      session.adapter = adapter;
+      session.engineKind = config.engineKind;
+      session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+      const restored = await adapter.readPersistedTranscript();
+      session.entries = this.#buildRestoredEntries(session.botId, manager, restored);
+      session.source.transaction(() => {
+        session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
+        session.source.setAvailability(true, true);
+      });
+      session.source.flushPending();
+      this.#send(session, { type: "interaction.snapshot", requests: [] });
+    }
+    if (config.engineKind === "orbis") {
+      await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
+      await manager.coreEngine.probeModel().catch(() => null);
+    }
     session.botName = config.name;
-    session.selectedModel = config.modelId ?? "auto";
+    session.selectedModel =
+      config.engineKind === "orbis"
+        ? (config.modelId ?? "auto")
+        : (adapter.getCachedCapabilities().currentModel ?? "");
     session.projectDirs = config.projectDirs;
     this.#publishMetadata(session);
     void this.#emitCapabilities(session);
+  }
+
+  async stopActiveRun(botId: string): Promise<void> {
+    const runtimeId = botRuntimeId(botId);
+    const session = this.#active.get(runtimeId);
+    if (!session) return;
+    this.#declineQueue(session);
+    const activeRun = session.run;
+    if (!activeRun) return;
+    activeRun.stopping = true;
+    await session.adapter.abort().catch(() => undefined);
+    if (session.run === activeRun) {
+      this.#finishRun(session, "cancelled");
+    }
   }
 
   async resetBotSession(botId: string): Promise<void> {
     const runtimeId = botRuntimeId(botId);
     const session = this.#active.get(runtimeId);
     const manager = session?.manager ?? (await this.#options.resolveBotManager(botId));
-    if (session?.run) {
-      session.run.stopping = true;
-      await session.manager.coreEngine.abort();
-      this.#finishRun(session, "cancelled");
-    }
     if (session) {
       this.#declineQueue(session);
+      const activeRun = session.run;
+      if (activeRun) {
+        activeRun.stopping = true;
+        await session.adapter.abort().catch(() => undefined);
+        if (session.run === activeRun) {
+          this.#finishRun(session, "cancelled");
+        }
+      }
+      session.pendingInteractions.clear();
+      session.remoteResolvedInteractions.clear();
     }
-    await manager?.coreEngine.resetSession();
-    if (session) {
+    const nextAdapter = manager ? await manager.ensureEngineAdapter() : undefined;
+    if (session && manager && nextAdapter) {
+      if (session.adapter !== nextAdapter || session.engineKind !== manager.engineKind) {
+        session.unsubscribeEngine();
+        session.adapter = nextAdapter;
+        session.engineKind = manager.engineKind;
+        session.unsubscribeEngine = nextAdapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+      }
+    }
+    await nextAdapter?.resetSession();
+    if (session && manager) {
+      const config = await manager.readIdentityConfig();
+      session.botName = config.name;
+      session.engineKind = config.engineKind;
+      session.selectedModel =
+        config.engineKind === "orbis"
+          ? (config.modelId ?? "auto")
+          : (session.adapter.getCachedCapabilities().currentModel ?? "");
+      session.projectDirs = config.projectDirs;
       session.entries = [];
       session.receipts.clear();
       session.deliveries.clear();
@@ -397,7 +561,9 @@ export class BotForemanBackend {
         session.source.setAvailability(true, true);
       });
       session.source.flushPending();
+      this.#send(session, { type: "interaction.snapshot", requests: [] });
       this.#publishMetadata(session);
+      void this.#emitCapabilities(session);
     }
   }
 
@@ -406,12 +572,17 @@ export class BotForemanBackend {
     const session = this.#active.get(runtimeId);
     if (!session) return;
     session.unsubscribeEngine();
-    if (session.run) {
-      session.run.stopping = true;
-      await session.manager.coreEngine.abort();
-      this.#finishRun(session, "cancelled");
-    }
+    session.pendingInteractions.clear();
+    session.remoteResolvedInteractions.clear();
     this.#declineQueue(session);
+    const activeRun = session.run;
+    if (activeRun) {
+      activeRun.stopping = true;
+      await session.adapter.abort().catch(() => undefined);
+      if (session.run === activeRun) {
+        this.#finishRun(session, "cancelled");
+      }
+    }
     session.source.flushPending();
     this.#active.delete(runtimeId);
     this.onOffline?.(this.#metadata(session), reason);
@@ -463,7 +634,7 @@ export class BotForemanBackend {
       };
       if (item.delivery === "steer") {
         if (session.run) session.run.stopping = true;
-        void session.manager.coreEngine.abort();
+        void session.adapter.abort().catch(() => undefined);
         session.queue.unshift(item);
       } else {
         session.queue.push(item);
@@ -567,29 +738,104 @@ export class BotForemanBackend {
           session.run.stopping = true;
           session.run.stops.add(commandId);
           this.#result(session, commandId, "pending");
-          void session.manager.coreEngine.abort();
+          void session.adapter.abort().catch(() => undefined);
         }
+        break;
+      }
+
+      case "permissions.update": {
+        if (command.settingId !== "mode") {
+          this.#result(session, commandId, "failure", "unsupported_permission_setting");
+          break;
+        }
+        const modeValue = command.value.trim();
+        if (!modeValue || !session.adapter.setPermissionMode) {
+          this.#result(session, commandId, "failure", "permission_mode_unsupported");
+          break;
+        }
+        void session.adapter
+          .setPermissionMode(modeValue)
+          .then(async () => {
+            await session.manager.updateEnginePreferences({ permissionMode: modeValue });
+            await this.refreshBotMetadata(session.botId);
+            this.#result(session, commandId, "success");
+          })
+          .catch(() => this.#result(session, commandId, "failure", "invalid_permission_mode"));
+        break;
+      }
+
+      case "interaction.respond": {
+        const pending = session.pendingInteractions.get(command.requestId);
+        if (!pending || !session.adapter.respondInteraction) {
+          this.#result(session, commandId, "failure", "interaction_not_found");
+          break;
+        }
+        const reply = toEngineInteractionReply(command.response);
+        session.remoteResolvedInteractions.add(command.requestId);
+        void session.adapter
+          .respondInteraction(command.requestId, reply)
+          .then((accepted) => {
+            if (!accepted) {
+              session.remoteResolvedInteractions.delete(command.requestId);
+              this.#result(session, commandId, "failure", "interaction_not_found");
+              return;
+            }
+            if (session.pendingInteractions.delete(command.requestId)) {
+              session.remoteResolvedInteractions.delete(command.requestId);
+              this.#send(session, { type: "interaction.resolved", requestId: command.requestId, source: "remote" });
+              this.#send(session, {
+                type: "interaction.snapshot",
+                requests: [...session.pendingInteractions.values()].map((item) =>
+                  toWireInteractionRequest(session.runtimeId, item),
+                ),
+              });
+              this.#publishMetadata(session);
+              this.#options.onBotStateChanged?.(session.botId);
+            }
+            this.#result(session, commandId, "success");
+          })
+          .catch(() => {
+            session.remoteResolvedInteractions.delete(command.requestId);
+            this.#result(session, commandId, "failure", "interaction_failed");
+          });
         break;
       }
 
       case "slash.execute": {
         if (command.name === "thinking") {
-          const level = BotThinkingLevelSchema.safeParse(command.args.trim());
-          if (!level.success) {
+          const rawArg = command.args.trim();
+          if (session.engineKind === "orbis") {
+            const level = BotThinkingLevelSchema.safeParse(rawArg);
+            if (!level.success) {
+              this.#result(session, commandId, "failure", "invalid_thinking_level");
+              break;
+            }
+            void session.manager
+              .configure({ thinkingLevel: level.data })
+              .then(async (result) => {
+                await this.refreshBotMetadata(session.botId);
+                if (result.status === "error") {
+                  this.#result(session, commandId, "failure", "invalid_thinking_level");
+                  return;
+                }
+                this.#result(session, commandId, "success");
+              })
+              .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
+            break;
+          }
+          if (!rawArg || !session.adapter.setThinkingLevel) {
             this.#result(session, commandId, "failure", "invalid_thinking_level");
             break;
           }
-          void session.manager
-            .configure({ thinkingLevel: level.data })
-            .then(async (result) => {
+          void session.adapter
+            .setThinkingLevel(rawArg)
+            .then(async () => {
+              const normalized = rawArg === "auto" || rawArg === "default" ? null : rawArg;
+              await session.manager.updateEnginePreferences({ thinking: normalized });
               await this.refreshBotMetadata(session.botId);
-              if (result.status === "error") {
-                this.#result(session, commandId, "failure", "invalid_thinking_level");
-                return;
-              }
               this.#result(session, commandId, "success");
             })
-            .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
+            .catch(() => this.#result(session, commandId, "failure", "invalid_thinking_level"));
           break;
         }
         if (command.name === "model") {
@@ -598,14 +844,48 @@ export class BotForemanBackend {
             this.#result(session, commandId, "failure", "missing_model_id");
             break;
           }
-          const modelId = rawArg === "auto" || rawArg === "__auto__" ? null : rawArg;
-          void session.manager
-            .configure({ modelId })
+          if (session.engineKind === "orbis") {
+            const modelId = rawArg === "auto" || rawArg === "__auto__" ? null : rawArg;
+            void session.manager
+              .configure({ modelId })
+              .then(async () => {
+                await this.refreshBotMetadata(session.botId);
+                this.#result(session, commandId, "success");
+              })
+              .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
+            break;
+          }
+          if (!session.adapter.setModel) {
+            this.#result(session, commandId, "failure", "model_switch_unsupported");
+            break;
+          }
+          const isAuto = rawArg === "auto" || rawArg === "__auto__";
+          const adapterModelArg = isAuto ? "auto" : rawArg;
+          const persistedModel = isAuto ? null : rawArg;
+          void session.adapter
+            .setModel(adapterModelArg)
             .then(async () => {
+              await session.manager.updateEnginePreferences({ model: persistedModel });
               await this.refreshBotMetadata(session.botId);
               this.#result(session, commandId, "success");
             })
             .catch(() => this.#result(session, commandId, "failure", "configure_failed"));
+          break;
+        }
+        if (command.name === "permission") {
+          const rawArg = command.args.trim();
+          if (!rawArg || !session.adapter.setPermissionMode) {
+            this.#result(session, commandId, "failure", "permission_mode_unsupported");
+            break;
+          }
+          void session.adapter
+            .setPermissionMode(rawArg)
+            .then(async () => {
+              await session.manager.updateEnginePreferences({ permissionMode: rawArg });
+              await this.refreshBotMetadata(session.botId);
+              this.#result(session, commandId, "success");
+            })
+            .catch(() => this.#result(session, commandId, "failure", "invalid_permission_mode"));
           break;
         }
         if (command.name.startsWith("skill:")) {
@@ -675,7 +955,7 @@ export class BotForemanBackend {
       const item: QueuedMessage = { id: userId, command, delivery: command.delivery };
       if (command.delivery === "steer") {
         if (session.run) session.run.stopping = true;
-        void session.manager.coreEngine.abort();
+        void session.adapter.abort().catch(() => undefined);
         session.queue.unshift(item);
       } else {
         session.queue.push(item);
@@ -713,16 +993,14 @@ export class BotForemanBackend {
       commands: new Set(commandId ? [commandId] : []),
       stops: new Set(),
       stopping: false,
+      delivered: false,
+      syntheticErrorReply: false,
       ...(queued ? { queued } : {}),
     };
     session.run = run;
 
     if (commandId) this.#result(session, commandId, "pending");
     this.#startTurn(session, run.turn);
-    if (queued && !silentTrigger) {
-      // The first turn has published its live bubble before retiring the queue row.
-      this.#recordDelivery(session, queued, "delivered");
-    }
     this.#publishMetadata(session);
     this.#options.onBotStateChanged?.(session.botId);
 
@@ -738,38 +1016,67 @@ export class BotForemanBackend {
           : basePrompt;
 
       const config = await session.manager.readIdentityConfig();
-      const previousLevels = session.manager.coreEngine.getModelState().supportedThinkingLevels;
-      await session.manager.coreEngine.setThinkingLevel(config.thinkingLevel);
-      const attachments = images.length > 0 ? images : undefined;
-      const res = this.#backgroundCommands.has(command)
-        ? await session.manager.promptFromBackground(promptWithAttachments, attachments)
-        : await session.manager.promptFromOwner(command.text, promptWithAttachments, attachments);
-
-      // Auto-mode may have switched providers after an authentication failure.
-      if (previousLevels.join() !== session.manager.coreEngine.getModelState().supportedThinkingLevels.join()) {
-        void this.#emitCapabilities(session);
-      }
-
-      if (res.outcome === "aborted" || run.stopping) {
+      if (run.stopping || this.#stopped || session.run !== run) {
         receiptStatus = "cancelled";
-      } else if (!res.ok) {
-        const fallbackReply =
-          res.errorMessage === "no_configured_model_credentials"
-            ? NO_MODEL_REPLY
-            : `模型调用未能完成：${res.errorMessage ?? "未知错误"}`;
+      } else if (!config.enabled) {
         if (run.turn.assistant.content.length === 0) {
-          this.#appendAssistantChunk(session, run.turn, "text", fallbackReply);
+          run.syntheticErrorReply = true;
+          this.#appendAssistantChunk(session, run.turn, "text", "模型调用未能完成：Bot 当前已停用");
         }
-        receiptStatus = res.errorMessage === "no_configured_model_credentials" ? "success" : "failure";
+        receiptStatus = "failure";
       } else {
-        if (run.turn.assistant.content.length === 0 && res.text.trim()) {
-          this.#appendAssistantChunk(session, run.turn, "text", res.text);
+        const previousLevels =
+          session.engineKind === "orbis"
+            ? session.manager.coreEngine.getModelState().supportedThinkingLevels
+            : undefined;
+        if (session.engineKind === "orbis") {
+          await session.manager.coreEngine.setThinkingLevel(config.thinkingLevel);
         }
-        receiptStatus = "success";
+        if (run.stopping || this.#stopped || session.run !== run) {
+          receiptStatus = "cancelled";
+        } else {
+          if (queued && !silentTrigger) {
+            // Preparation and readiness checks succeeded; retire the queue row before dispatch.
+            run.delivered = true;
+            this.#recordDelivery(session, queued, "delivered");
+          }
+          const attachments = images.length > 0 ? images : undefined;
+          const res = this.#backgroundCommands.has(command)
+            ? await session.manager.promptFromBackground(promptWithAttachments, attachments)
+            : await session.manager.promptFromOwner(command.text, promptWithAttachments, attachments);
+
+          // Auto-mode may have switched providers after an authentication failure.
+          if (
+            previousLevels !== undefined &&
+            previousLevels.join() !== session.manager.coreEngine.getModelState().supportedThinkingLevels.join()
+          ) {
+            void this.#emitCapabilities(session);
+          }
+
+          if (res.outcome === "aborted" || run.stopping) {
+            receiptStatus = "cancelled";
+          } else if (!res.ok) {
+            const isMissingCreds = res.errorMessage === "no_configured_model_credentials";
+            const fallbackReply = isMissingCreds
+              ? NO_MODEL_REPLY
+              : `模型调用未能完成：${res.errorMessage ?? "未知错误"}`;
+            if (run.turn.assistant.content.length === 0) {
+              if (!isMissingCreds) run.syntheticErrorReply = true;
+              this.#appendAssistantChunk(session, run.turn, "text", fallbackReply);
+            }
+            receiptStatus = isMissingCreds ? "success" : "failure";
+          } else {
+            if (run.turn.assistant.content.length === 0 && res.text.trim()) {
+              this.#appendAssistantChunk(session, run.turn, "text", res.text);
+            }
+            receiptStatus = "success";
+          }
+        }
       }
     } catch (error) {
       if (run.turn.assistant.content.length === 0 && !run.stopping) {
         const detail = error instanceof Error ? error.message : String(error);
+        run.syntheticErrorReply = true;
         this.#appendAssistantChunk(session, run.turn, "text", `模型执行异常：${detail}`);
       }
       receiptStatus = run.stopping ? "cancelled" : "failure";
@@ -797,7 +1104,49 @@ export class BotForemanBackend {
     this.#send(session, started);
   }
 
-  #handleEngineEvent(session: ActiveBotSession, event: BotCoreStreamEvent): void {
+  #handleEngineEvent(session: ActiveBotSession, event: BotEngineEvent): void {
+    if (event.type === "session_bound") {
+      void session.manager.recordExternalEngineSession(event.engineSessionId).catch(() => undefined);
+      return;
+    }
+    if (event.type === "capabilities_changed") {
+      if (session.engineKind !== "orbis") {
+        session.selectedModel = event.capabilities.currentModel ?? session.selectedModel;
+      }
+      this.#publishMetadata(session);
+      void this.#emitCapabilities(session);
+      return;
+    }
+    if (event.type === "interaction_request") {
+      const entry: PendingEngineInteraction = {
+        request: event.request,
+        expiresAt: Date.now() + DEFAULT_INTERACTION_TTL_MS,
+      };
+      session.pendingInteractions.set(event.request.requestId, entry);
+      this.#send(session, {
+        type: "interaction.requested",
+        request: toWireInteractionRequest(session.runtimeId, entry),
+      });
+      this.#publishMetadata(session);
+      this.#options.onBotStateChanged?.(session.botId);
+      return;
+    }
+    if (event.type === "interaction_resolved") {
+      const existed = session.pendingInteractions.delete(event.requestId);
+      const source = session.remoteResolvedInteractions.delete(event.requestId) ? "remote" : "local";
+      if (existed) {
+        this.#send(session, { type: "interaction.resolved", requestId: event.requestId, source });
+        this.#send(session, {
+          type: "interaction.snapshot",
+          requests: [...session.pendingInteractions.values()].map((item) =>
+            toWireInteractionRequest(session.runtimeId, item),
+          ),
+        });
+        this.#publishMetadata(session);
+        this.#options.onBotStateChanged?.(session.botId);
+      }
+      return;
+    }
     const run = session.run;
     if (!run) return;
     const { turn } = run;
@@ -951,8 +1300,15 @@ export class BotForemanBackend {
       this.#result(session, cmdId, status, status === "failure" ? "Bot 回合未能完成" : undefined);
     }
     // A previous native turn may already have committed the queued user message.
-    if (run.queued && run.turn.user && status !== "success" && !run.turn.assistant.content.length) {
-      this.#recordDelivery(session, run.queued, status === "cancelled" ? "cancelled" : "rejected");
+    // Once delivered, a failed turn stays "delivered" (and retains its user + error message in chat);
+    // only pre-delivery failures become "rejected", and aborts without real output become "cancelled".
+    const hasRealAssistantContent = run.turn.assistant.content.length > 0 && !run.syntheticErrorReply;
+    if (run.queued && run.turn.user && status !== "success") {
+      if (status === "cancelled" && !hasRealAssistantContent) {
+        this.#recordDelivery(session, run.queued, "cancelled");
+      } else if (!run.delivered) {
+        this.#recordDelivery(session, run.queued, "rejected");
+      }
     }
     session.run = undefined;
     this.#finishTurn(session, run.turn, status === "success" ? "completed" : status === "cancelled" ? "cancelled" : "failed");
@@ -1014,13 +1370,43 @@ export class BotForemanBackend {
   }
 
   async #emitCapabilities(session: ActiveBotSession): Promise<void> {
-    const [candidates, installedSkills] = await Promise.all([
-      session.manager.modelResolver.listCandidates(),
+    const adapter = session.adapter;
+    const [caps, installedSkills] = await Promise.all([
+      adapter.getCapabilities().catch(() => adapter.getCachedCapabilities()),
       session.manager.listInstalledSkills(),
     ]);
+    if (this.#stopped || this.#active.get(session.runtimeId) !== session || session.adapter !== adapter) {
+      return;
+    }
     const commands: RuntimeSlashCommand[] = [];
-    const levels = session.manager.coreEngine.getModelState().supportedThinkingLevels;
-    if (levels.length > 1) {
+    const modelOptions = (caps.models ?? [])
+      .filter((opt) => opt.value.length > 0 && opt.label.length > 0)
+      .slice(0, 64)
+      .map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+        ...(opt.description ? { description: opt.description } : {}),
+      }));
+    if (modelOptions.length > 0) {
+      commands.push({
+        name: "model",
+        description: "切换 Bot 所用模型",
+        source: "builtin",
+        argument: {
+          kind: "select",
+          required: true,
+          options: modelOptions,
+        },
+      });
+    }
+    const thinkingOptions = (caps.thinkingLevels ?? [])
+      .filter((opt) => opt.value.length > 0 && opt.label.length > 0)
+      .map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+        ...(opt.description ? { description: opt.description } : {}),
+      }));
+    if (thinkingOptions.length > 1) {
       commands.push({
         name: "thinking",
         description: "切换 Bot 推理深度",
@@ -1028,26 +1414,26 @@ export class BotForemanBackend {
         argument: {
           kind: "select",
           required: true,
-          options: levels.map((value) => ({ value, label: value })),
+          options: thinkingOptions,
         },
       });
     }
-    if (candidates.length > 0) {
-      commands.unshift({
-        name: "model",
-        description: "切换 Bot 所用模型",
+    const permissionOptions = (caps.permissionModes ?? [])
+      .filter((opt) => opt.value.length > 0 && opt.label.length > 0)
+      .map((opt) => ({
+        value: opt.value,
+        label: opt.label,
+        ...(opt.description ? { description: opt.description } : {}),
+      }));
+    if (permissionOptions.length > 0) {
+      commands.push({
+        name: "permission",
+        description: "切换 Bot 权限模式",
         source: "builtin",
         argument: {
           kind: "select",
           required: true,
-          options: [
-            { value: "auto", label: "自动跟随默认供应商", description: "按已启用的默认供应商自动选择" },
-            ...candidates.slice(0, 63).map((c) => ({
-              value: `${c.provider}/${c.id}`,
-              label: c.label,
-              description: c.providerLabel,
-            })),
-          ],
+          options: permissionOptions,
         },
       });
     }
@@ -1063,9 +1449,74 @@ export class BotForemanBackend {
   }
 
   #metadata(session: ActiveBotSession): RuntimeMetadata {
-    const engine = session.manager.coreEngine;
-    const model = engine.getActiveModelInfo();
-    const { thinkingLevel } = engine.getModelState();
+    const caps = session.adapter.getCachedCapabilities();
+    const model = caps.currentModelInfo ?? null;
+    const thinkingLevel = caps.currentThinking?.trim() || undefined;
+    const selectedModel =
+      session.engineKind === "orbis"
+        ? session.selectedModel
+        : (caps.currentModel?.trim() || session.selectedModel || undefined);
+
+    const modelSelection: RuntimeMetadata["modelSelection"] =
+      selectedModel || thinkingLevel
+        ? {
+            ...(selectedModel ? { model: selectedModel } : {}),
+            ...(thinkingLevel ? { thinking: thinkingLevel } : {}),
+          }
+        : undefined;
+
+    let permissions: RuntimePermissions | undefined;
+    let permissionManagement: PermissionManagement | undefined;
+    const validPermissionModes = (caps.permissionModes ?? []).filter(
+      (opt) => opt.value.length > 0 && opt.label.length > 0,
+    );
+    if (validPermissionModes.length > 0) {
+      const currentMode = caps.currentPermissionMode?.trim() || undefined;
+      const currentOpt = currentMode
+        ? validPermissionModes.find((opt) => opt.value === currentMode)
+        : undefined;
+      const tone: PermissionManagement["tone"] =
+        currentMode === "bypassPermissions" || currentMode === "full-access" || currentMode === "auto-tools"
+          ? "full"
+          : currentMode
+            ? "restricted"
+            : "unknown";
+      permissions =
+        session.engineKind === "codex"
+          ? currentMode === "full-access"
+            ? { sandbox: "dangerFullAccess", approvalPolicy: "never" }
+            : currentMode === "read-only"
+              ? { sandbox: "readOnly", approvalPolicy: "on-request" }
+              : currentMode === "workspace-write"
+                ? { sandbox: "workspaceWrite", approvalPolicy: "on-request" }
+                : { sandbox: "unknown", approvalPolicy: currentMode ?? "unknown" }
+          : { sandbox: "unknown", approvalPolicy: currentMode ?? "default" };
+      permissionManagement = {
+        summary: currentOpt?.label ?? currentMode ?? "默认权限",
+        details: currentOpt?.description ?? `当前 Bot 引擎（${session.engineKind}）权限模式`,
+        tone,
+        settings: [
+          {
+            id: "mode",
+            label: "权限模式",
+            ...(currentMode ? { currentValue: currentMode } : {}),
+            options: validPermissionModes.map((opt) => ({
+              value: opt.value,
+              label: opt.label,
+              ...(opt.description ? { description: opt.description } : {}),
+            })),
+          },
+        ],
+      };
+    }
+
+    const status: RuntimeMetadata["status"] =
+      session.pendingInteractions.size > 0
+        ? "waiting_local_interaction"
+        : session.run
+          ? "running"
+          : "idle";
+
     return {
       runtimeId: session.runtimeId,
       sessionId: session.runtimeId,
@@ -1073,11 +1524,28 @@ export class BotForemanBackend {
       sessionName: session.botName,
       cwd: session.homeDir,
       hostname: session.hostname,
-      status: session.run ? "running" : "idle",
+      status,
       sessionGraphSync: true,
       sessionLeafId: session.entries.at(-1)?.entryId ?? null,
       // Mobile selectors match exact /model values, not the resolved provider's bare model ID.
-      ...(model ? { model, thinkingLevel, modelSelection: { model: session.selectedModel, thinking: thinkingLevel } } : {}),
+      ...(session.engineKind === "orbis"
+        ? model
+          ? {
+              model,
+              ...(thinkingLevel ? { thinkingLevel } : {}),
+              modelSelection: {
+                model: session.selectedModel,
+                ...(thinkingLevel ? { thinking: thinkingLevel } : {}),
+              },
+            }
+          : {}
+        : {
+            ...(model ? { model } : {}),
+            ...(thinkingLevel ? { thinkingLevel } : {}),
+            ...(modelSelection ? { modelSelection } : {}),
+          }),
+      ...(permissions ? { permissions } : {}),
+      ...(permissionManagement ? { permissionManagement } : {}),
       currentTurnConfigurationSupported: false,
       steerSupported: true,
       botRole: "foreman",

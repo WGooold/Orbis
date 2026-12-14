@@ -52,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -60,6 +61,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,6 +73,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -82,7 +85,9 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -497,11 +502,44 @@ internal fun AttachmentReaderHost(owner: ChatPresentationIdentity, attached: Lis
 
 @Composable
 internal fun DownloadedFileReaderHost(state: RemoteState, content: @Composable (open: (String) -> Unit) -> Unit) {
-    var openId by remember(state.hostId) { mutableStateOf<String?>(null) }
-    val task = openId?.let { state.downloads[it] }?.takeIf { it.status == "completed" && it.savedLocation != null }
-    OrbisPageHost(open = task != null, contentKey = task?.taskId, onBack = { openId = null }, underlay = {
-        content { openId = it }
-    }) { task?.let { DownloadedFileReaderPage(it, onBack = { openId = null }) } }
+    var openStack by remember(state.hostId) { mutableStateOf<List<String>>(emptyList()) }
+    val validStack = remember(openStack, state.downloads) {
+        openStack.filter { id ->
+            val dl = state.downloads[id]
+            dl != null && dl.status == "completed" && dl.savedLocation != null
+        }
+    }
+    LaunchedEffect(validStack, openStack) {
+        if (validStack != openStack) openStack = validStack
+    }
+    val task = validStack.lastOrNull()?.let { state.downloads[it] }
+    val popBack: () -> Unit = {
+        openStack = if (validStack.size > 1) validStack.dropLast(1) else emptyList()
+    }
+    OrbisPageHost(open = task != null, contentKey = task?.taskId, onBack = popBack, underlay = {
+        content { id ->
+            val target = state.downloads[id]
+            if (target != null && target.status == "completed" && target.savedLocation != null) {
+                openStack = listOf(id)
+            }
+        }
+    }) {
+        task?.let { current ->
+            DownloadedFileReaderPage(
+                task = current,
+                onBack = popBack,
+                downloads = state.downloads,
+                onOpenRelatedDownload = { relatedId ->
+                    val target = state.downloads[relatedId]
+                    if (target != null && target.status == "completed" && target.savedLocation != null &&
+                        relatedId != validStack.lastOrNull()
+                    ) {
+                        openStack = (validStack + relatedId).takeLast(32)
+                    }
+                },
+            )
+        }
+    }
 }
 
 /** Only completed local store records can supply this input. MediaStore and legacy files share a content URI. */
@@ -527,38 +565,278 @@ internal suspend fun ownedDownloadUri(context: Context, task: ArtifactDownload):
 }
 
 @Composable
-internal fun DownloadedFileReaderPage(task: ArtifactDownload, onBack: () -> Unit) {
+private fun DownloadedShareExportAction(
+    hasDependencies: Boolean,
+    isHtmlDoc: Boolean,
+    active: Boolean,
+    exportBusy: Boolean,
+    onShareOriginal: () -> Unit,
+    onExportStandaloneHtml: () -> Unit,
+    onExportZip: () -> Unit,
+) {
+    if (!hasDependencies) {
+        NeumorphIconButton(
+            onClick = onShareOriginal,
+            icon = Icons.Outlined.Share,
+            contentDescription = L10n.tr("分享"),
+            compact = true,
+            enabled = active,
+        )
+        return
+    }
+    var menuOpen by remember { mutableStateOf(false) }
+    Box {
+        NeumorphIconButton(
+            onClick = { menuOpen = true },
+            icon = Icons.Outlined.Share,
+            contentDescription = L10n.tr("分享与导出"),
+            compact = true,
+            enabled = active && !exportBusy,
+            modifier = Modifier.testTag("download-share-export-menu"),
+        )
+        NeumorphMenu(
+            expanded = menuOpen,
+            onDismissRequest = { menuOpen = false },
+        ) {
+            if (isHtmlDoc) {
+                NeumorphMenuItem(
+                    text = { Text(L10n.tr("导出单文件 HTML")) },
+                    modifier = Modifier.testTag("download-export-standalone-html"),
+                    enabled = !exportBusy,
+                    onClick = {
+                        menuOpen = false
+                        onExportStandaloneHtml()
+                    },
+                )
+            }
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("打包分享 (.zip)")) },
+                modifier = Modifier.testTag("download-export-zip"),
+                enabled = !exportBusy,
+                onClick = {
+                    menuOpen = false
+                    onExportZip()
+                },
+            )
+            NeumorphMenuItem(
+                text = { Text(L10n.tr("仅分享原文件")) },
+                modifier = Modifier.testTag("download-share-original"),
+                enabled = !exportBusy,
+                onClick = {
+                    menuOpen = false
+                    onShareOriginal()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+internal fun DownloadedFileReaderPage(
+    task: ArtifactDownload,
+    onBack: () -> Unit,
+    downloads: Map<String, ArtifactDownload> = emptyMap(),
+    onOpenRelatedDownload: (String) -> Unit = {},
+) {
     val context = LocalContext.current
+    val appContext = context.applicationContext
+    val scope = rememberCoroutineScope()
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
     val active = LocalPageActive.current && lifecycle.isAtLeast(Lifecycle.State.STARTED)
     var uri by remember(task.taskId) { mutableStateOf<Uri?>(null) }
     var checked by remember(task.taskId) { mutableStateOf(false) }
     var cannotOpen by remember(task.taskId) { mutableStateOf(false) }
-    LaunchedEffect(task.taskId, task.savedLocation) { uri = ownedDownloadUri(context, task); checked = true }
+    var downloadedDeps by remember(task.taskId) { mutableStateOf<List<ArtifactDownload>>(emptyList()) }
+    var exportBusy by remember(task.taskId) { mutableStateOf(false) }
+    var transientNotice by remember(task.taskId) { mutableStateOf<String?>(null) }
+    var noticeNonce by remember(task.taskId) { mutableIntStateOf(0) }
+
+    fun showNotice(message: String) {
+        transientNotice = message
+        noticeNonce++
+    }
+
+    LaunchedEffect(noticeNonce) {
+        if (transientNotice != null) {
+            delay(2400)
+            transientNotice = null
+        }
+    }
+
+    LaunchedEffect(task.taskId, task.savedLocation) {
+        uri = ownedDownloadUri(context, task)
+        checked = true
+    }
+
     val local = uri
-    val kind = FilePreviewFormat.fromName(task.artifact?.fileName ?: task.displayName)
+    val effectiveName = task.artifact?.fileName ?: task.displayName
+    val kind = FilePreviewFormat.fromName(effectiveName)
+        ?: if (effectiveName.lowercase(Locale.ROOT).endsWith(".markdown")) FilePreviewFormat.MARKDOWN else null
     val format = kind?.takeUnless { it.web }
+    val isHtmlDoc = kind == FilePreviewFormat.HTML
+    val isMarkdownDoc = kind == FilePreviewFormat.MARKDOWN
+    val taskSourcePath = task.sourcePath?.takeIf { it.isNotBlank() } ?: task.artifact?.path?.takeIf { it.isNotBlank() }
+    val taskSha256 = task.artifact?.sha256?.takeIf { it.isNotBlank() }
+
+    LaunchedEffect(task.taskId, local, taskSourcePath, downloads, isHtmlDoc, isMarkdownDoc) {
+        if (local == null || taskSourcePath == null || (!isHtmlDoc && !isMarkdownDoc) || downloads.isEmpty()) {
+            downloadedDeps = emptyList()
+            return@LaunchedEffect
+        }
+        downloadedDeps = withContext(Dispatchers.IO) {
+            val mainBytes = readVerifiedDownloadBytesBlocking(appContext, task) ?: return@withContext emptyList()
+            if (mainBytes.any { it == 0.toByte() }) return@withContext emptyList()
+            val mainText = mainBytes.toString(Charsets.UTF_8)
+            collectOfflineDownloadedDependencies(
+                mainTask = task,
+                mainText = mainText,
+                isMarkdown = isMarkdownDoc,
+                downloads = downloads.values,
+                readText = { depTask ->
+                    val depBytes = readVerifiedDownloadBytesBlocking(appContext, depTask, maxBytes = 1024 * 1024)
+                    depBytes?.takeIf { it.none { b -> b == 0.toByte() } }?.toString(Charsets.UTF_8)
+                },
+            )
+        }
+    }
+
+    val offlineMarkdownCtx = remember(task.taskId, taskSourcePath, task.hostId, downloads, isMarkdownDoc) {
+        if (!isMarkdownDoc || taskSourcePath == null) return@remember null
+        val downloadedPaths = downloads.values
+            .filter {
+                it.status == "completed" &&
+                    !it.savedLocation.isNullOrBlank() &&
+                    (task.hostId == null || it.hostId == null || it.hostId == task.hostId)
+            }
+            .mapNotNull { it.sourcePath?.takeIf(String::isNotBlank) ?: it.artifact?.path?.takeIf(String::isNotBlank) }
+            .toSet()
+        WorkspaceMarkdownContext(
+            baseFilePath = taskSourcePath,
+            fetchResource = { resolvedPath, onResult ->
+                val match = findMatchingOfflineDownload(resolvedPath, task.hostId, downloads.values)
+                if (match == null) {
+                    onResult(SharedWorkspaceResourceFetchResult.Error(null))
+                } else {
+                    val replied = AtomicBoolean(false)
+                    scope.launch(Dispatchers.IO) {
+                        val bytes = readVerifiedDownloadBytes(appContext, match)
+                        val result = if (bytes != null) {
+                            val mime = match.artifact?.mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                                ?: inferSharedWorkspaceMimeType(match.sourcePath ?: match.displayName)
+                            SharedWorkspaceResourceFetchResult.Loaded(bytes, mime)
+                        } else {
+                            SharedWorkspaceResourceFetchResult.Error(null)
+                        }
+                        if (replied.compareAndSet(false, true)) onResult(result)
+                    }.invokeOnCompletion {
+                        if (replied.compareAndSet(false, true)) onResult(SharedWorkspaceResourceFetchResult.Error(null))
+                    }
+                }
+            },
+            onOpenLink = { resolvedPath ->
+                val match = findMatchingOfflineDownload(resolvedPath, task.hostId, downloads.values)
+                if (match != null) {
+                    onOpenRelatedDownload(match.taskId)
+                } else {
+                    showNotice(L10n.tr("未下载此关联文件"))
+                }
+            },
+            downloadedPaths = downloadedPaths,
+        )
+    }
+
     // FILE-PREVIEW-05: handing the original to another App is a header action beside Share, not a footer button.
     FilePreviewPage(task.displayName, onBack = onBack, actions = {
         if (local != null) {
             NeumorphIconButton(onClick = { cannotOpen = !handOffDownload(context, local, task, share = false) },
                 icon = Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = L10n.tr("用其他 App 打开"), compact = true,
                 enabled = active, modifier = Modifier.testTag("download-open-with"))
-            NeumorphIconButton(onClick = { cannotOpen = !handOffDownload(context, local, task, share = true) },
-                icon = Icons.Outlined.Share, contentDescription = L10n.tr("分享"), compact = true)
+            DownloadedShareExportAction(
+                hasDependencies = downloadedDeps.isNotEmpty(),
+                isHtmlDoc = isHtmlDoc,
+                active = active,
+                exportBusy = exportBusy,
+                onShareOriginal = { cannotOpen = !handOffDownload(context, local, task, share = true) },
+                onExportStandaloneHtml = {
+                    if (exportBusy) return@DownloadedShareExportAction
+                    exportBusy = true
+                    scope.launch {
+                        try {
+                            val exported = buildOfflineStandaloneHtmlExport(appContext, task, downloads.values)
+                            if (exported != null && shareExportedFile(context, exported.second, exported.first, "text/html")) {
+                                cannotOpen = false
+                            } else {
+                                showNotice(L10n.tr("导出失败，请重试"))
+                            }
+                        } finally {
+                            exportBusy = false
+                        }
+                    }
+                },
+                onExportZip = {
+                    if (exportBusy) return@DownloadedShareExportAction
+                    exportBusy = true
+                    scope.launch {
+                        try {
+                            val exported = buildOfflineZipExport(appContext, task, downloadedDeps)
+                            if (exported != null && shareExportedFile(context, exported.second, exported.first, "application/zip")) {
+                                cannotOpen = false
+                            } else {
+                                showNotice(L10n.tr("导出失败，请重试"))
+                            }
+                        } finally {
+                            exportBusy = false
+                        }
+                    }
+                },
+            )
         }
     }) {
-        // Only a failed handoff speaks, and only until the next attempt.
-        if (cannotOpen) Text(L10n.tr("没有可打开此文件的 App"), Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
-            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box(Modifier.fillMaxSize().testTag("download-local-reader"), contentAlignment = Alignment.Center) {
             when {
                 !checked -> CircularProgressIndicator()
                 local == null -> Text(L10n.tr("此文件无法预览"))
                 !active -> Unit
-                format != null -> NativeFileReader(NativeReaderSource.Download(local, task.artifact?.sha256), format, true, Modifier.fillMaxSize())
-                kind != null -> DownloadedWebPage(local, kind, task.artifact?.sha256, Modifier.fillMaxSize())
+                format != null -> {
+                    val readerSource = NativeReaderSource.Download(local, taskSha256)
+                    if (offlineMarkdownCtx != null) {
+                        CompositionLocalProvider(LocalWorkspaceMarkdownContext provides offlineMarkdownCtx) {
+                            NativeFileReader(readerSource, format, true, Modifier.fillMaxSize())
+                        }
+                    } else {
+                        NativeFileReader(readerSource, format, true, Modifier.fillMaxSize())
+                    }
+                }
+                kind != null -> DownloadedWebPage(
+                    uri = local,
+                    format = kind,
+                    sha256 = taskSha256,
+                    modifier = Modifier.fillMaxSize(),
+                    sourcePath = taskSourcePath,
+                    hostId = task.hostId,
+                    downloads = downloads,
+                )
                 else -> Unit // Original remains available for explicit handoff.
+            }
+        }
+        // Only a failed handoff speaks, and only until the next attempt.
+        if (cannotOpen) Text(L10n.tr("没有可打开此文件的 App"), Modifier.align(Alignment.TopCenter).padding(top = 8.dp),
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        val bannerText = if (exportBusy) L10n.tr("正在打包导出…") else transientNotice
+        if (bannerText != null) {
+            OrbisModalSurface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                shape = RemoteUi.ControlShape,
+                contentPadding = 0.dp,
+            ) {
+                Text(
+                    bannerText,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                )
             }
         }
     }
@@ -566,15 +844,38 @@ internal fun DownloadedFileReaderPage(task: ArtifactDownload, onBack: () -> Unit
 
 /**
  * FILE-PREVIEW-03: a saved page in the same offline reader as chat previews, from a digest-checked copy of the
- * local file. Only the file itself is served; files it references are missing rather than fetched.
+ * local file. When [sourcePath] and [downloads] are supplied (Downloads reader), referenced local files from
+ * the same Host are resolved strictly from SHA-256-verified completed downloads; zero Host or network calls.
  */
 @Composable
-private fun DownloadedWebPage(uri: Uri, format: FilePreviewFormat, sha256: String?, modifier: Modifier) {
+private fun DownloadedWebPage(
+    uri: Uri,
+    format: FilePreviewFormat,
+    sha256: String?,
+    modifier: Modifier,
+    sourcePath: String? = null,
+    hostId: String? = null,
+    downloads: Map<String, ArtifactDownload> = emptyMap(),
+) {
     val context = LocalContext.current
-    var page by remember(uri) { mutableStateOf<ChatFilePreview.WebResource?>(null) }
-    var failed by remember(uri) { mutableStateOf(false) }
-    var painted by remember(uri) { mutableStateOf(false) }
-    LaunchedEffect(uri, sha256) {
+    val appContext = context.applicationContext
+    val scope = rememberCoroutineScope()
+    val currentSourcePath by rememberUpdatedState(sourcePath)
+    val currentHostId by rememberUpdatedState(hostId)
+    val currentDownloads by rememberUpdatedState(downloads)
+    val entryVirtualPath = remember(sourcePath, format) {
+        if (!sourcePath.isNullOrBlank()) {
+            workspaceVirtualWebPath(sourcePath)
+        } else if (format == FilePreviewFormat.SVG) {
+            "page.svg"
+        } else {
+            "page.html"
+        }
+    }
+    var page by remember(uri, entryVirtualPath) { mutableStateOf<ChatFilePreview.WebResource?>(null) }
+    var failed by remember(uri, entryVirtualPath) { mutableStateOf(false) }
+    var painted by remember(uri, entryVirtualPath) { mutableStateOf(false) }
+    LaunchedEffect(uri, sha256, entryVirtualPath) {
         page = withContext(Dispatchers.IO) {
             runCatching {
                 val bytes = context.contentResolver.openInputStream(uri)!!.use { input ->
@@ -584,11 +885,12 @@ private fun DownloadedWebPage(uri: Uri, format: FilePreviewFormat, sha256: Strin
                     check(count in 1..format.budget)
                     buffer.copyOf(count)
                 }
-                val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-                check(sha256 == null || digest == sha256)
+                val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                val expected = sha256?.trim().orEmpty()
+                check(expected.isEmpty() || digest.equals(expected, ignoreCase = true))
                 val type = if (format == FilePreviewFormat.SVG) "image/svg+xml" else "text/html"
                 val utf8 = runCatching { Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)) }.isSuccess
-                ChatFilePreview.WebResource(if (format == FilePreviewFormat.SVG) "page.svg" else "page.html",
+                ChatFilePreview.WebResource(entryVirtualPath,
                     if (utf8) "$type; charset=utf-8" else type, bytes, digest)
             }.getOrNull()
         }
@@ -597,15 +899,69 @@ private fun DownloadedWebPage(uri: Uri, format: FilePreviewFormat, sha256: Strin
     val entry = page
     Box(modifier.contentOwnsHorizontalDrag().testTag("downloaded-web-page"), contentAlignment = Alignment.Center) {
         if (failed) Text(L10n.tr("此文件无法预览"))
-        else if (entry != null) AndroidView(
-            factory = { FrameLayout(it) }, modifier = Modifier.fillMaxSize().previewReveal(painted),
-            update = { container ->
-                if (container.childCount == 0) PreviewWebOwner.load(container, entry, fullScreen = true,
-                    resources = { path, done -> done(entry.takeIf { path.trimStart('/') == it.path }) },
-                    painted = { painted = true }, captured = {}, failed = { failed = true })
-            },
-            onRelease = PreviewWebOwner::release,
-        )
+        else if (entry != null) key(uri, entryVirtualPath) {
+            AndroidView(
+                factory = { FrameLayout(it) }, modifier = Modifier.fillMaxSize().previewReveal(painted),
+                update = { container ->
+                    if (container.childCount == 0) PreviewWebOwner.load(
+                        container = container,
+                        entry = entry,
+                        fullScreen = true,
+                        resources = { path, done ->
+                            val cleanPath = path.substringBefore('?').substringBefore('#')
+                            val decodedPath = decodePercentUtf8(cleanPath)
+                            val normalizedReq = decodedPath.trimStart('/')
+                            if (normalizedReq == entry.path || cleanPath.trimStart('/') == entry.path) {
+                                done(entry)
+                            } else {
+                                val basePath = currentSourcePath?.takeIf { it.isNotBlank() }
+                                val allDownloads = currentDownloads
+                                if (basePath == null || allDownloads.isEmpty()) {
+                                    done(null)
+                                } else {
+                                    val resolvedHostPath = workspaceHostPathFromVirtualWebPath(path, basePath)
+                                    val match = findMatchingOfflineDownload(resolvedHostPath, currentHostId, allDownloads.values)
+                                    if (match == null) {
+                                        done(null)
+                                    } else {
+                                        val replied = AtomicBoolean(false)
+                                        scope.launch(Dispatchers.IO) {
+                                            var resource: ChatFilePreview.WebResource? = null
+                                            try {
+                                                val depBytes = readVerifiedDownloadBytes(appContext, match)
+                                                if (depBytes != null) {
+                                                    val mime = match.artifact?.mimeType
+                                                        ?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                                                        ?: inferSharedWorkspaceMimeType(match.sourcePath ?: match.displayName)
+                                                    resource = ChatFilePreview.WebResource(
+                                                        path = normalizedReq,
+                                                        mimeType = mime,
+                                                        body = depBytes,
+                                                        sha256 = match.artifact?.sha256.orEmpty(),
+                                                    )
+                                                }
+                                            } finally {
+                                                if (replied.compareAndSet(false, true)) {
+                                                    done(resource)
+                                                }
+                                            }
+                                        }.invokeOnCompletion {
+                                            if (replied.compareAndSet(false, true)) {
+                                                done(null)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        painted = { painted = true },
+                        captured = {},
+                        failed = { failed = true },
+                    )
+                },
+                onRelease = PreviewWebOwner::release,
+            )
+        }
         if (!painted && !failed) CircularProgressIndicator()
     }
 }

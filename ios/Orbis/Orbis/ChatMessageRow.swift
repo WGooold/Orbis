@@ -367,6 +367,7 @@ private struct ChatToolGroup: View {
 
 private struct MessageContentView: View {
     @Environment(\.openChatFilePreview) private var openFilePreview
+    @Environment(\.openWorkspacePath) private var openWorkspacePath
     @Environment(\.orbisFileActions) private var fileActions
     @Environment(\.downloadFlight) private var downloadFlight
     @Environment(\.colorScheme) private var scheme
@@ -416,7 +417,8 @@ private struct MessageContentView: View {
                                  allowsPreview: (message.role == "assistant" && content.purpose == "output") ||
                                      (message.role == "user" && content.renderKind == "file_reference"),
                                  allowsThumbnail: inlineThumbnailIndices.contains(index),
-                                 isUser: message.role == "user") {
+                                 isUser: message.role == "user",
+                                 openInWorkspace: openWorkspacePath.map { open in { open(reference, false) } }) {
                             if fileActions?.download(path: reference, displayName: content.file?.fileName) == true { downloadFlight?.launch() }
                         }
                     } else {
@@ -425,9 +427,13 @@ private struct MessageContentView: View {
                     }
                 case "artifact":
                     if let file = content.artifact {
+                        let openArtifactWorkspace: (() -> Void)? = {
+                            guard let openWorkspacePath, let artifactPath = file.path, !artifactPath.isEmpty else { return nil }
+                            return { openWorkspacePath(artifactPath, false) }
+                        }()
                         fileCard(name: file.fileName, label: file.fileName, block: blockKey, source: .artifact(file.artifactId),
                                  identifier: "message-artifact", allowsThumbnail: inlineThumbnailIndices.contains(index),
-                                 isUser: message.role == "user") {
+                                 isUser: message.role == "user", openInWorkspace: openArtifactWorkspace) {
                             if fileActions?.download(artifact: file) == true { downloadFlight?.launch() }
                         }
                     }
@@ -438,6 +444,48 @@ private struct MessageContentView: View {
                     }
                 }
             }
+            if !streaming && message.role == "assistant", let openWorkspacePath {
+                let markdownTexts = message.content.compactMap { block -> String? in
+                    guard !["thinking", "tool_call", "toolCall", "artifact", "render"].contains(block.type) else { return nil }
+                    return block.text
+                }
+                let sessionCwd = readContext?.runtime?.cwd ?? readContext?.connection.botSnapshot?.projectDirs.first ?? ""
+                let groups = extractMessageWorkspaceDirectoryGroups(markdownTexts: markdownTexts, cwd: sessionCwd)
+                if !groups.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(groups) { group in
+                                Button {
+                                    openWorkspacePath(group.directoryPath, false)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "folder.fill")
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(OrbisPalette(scheme).accent)
+                                        Text(group.displayName)
+                                            .font(.orbisLabel(.semibold))
+                                            .foregroundStyle(OrbisPalette(scheme).text)
+                                            .lineLimit(1)
+                                        Text(L10n.tr("{0} 个文件", group.fileCount))
+                                            .font(.orbisCaption().monospacedDigit())
+                                            .foregroundStyle(OrbisPalette(scheme).secondary)
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(OrbisPalette(scheme).faint)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 38)
+                                }
+                                .buttonStyle(NeuButtonStyle(radius: 12))
+                                .accessibilityLabel(L10n.tr("在工作区查看") + " " + group.displayName)
+                                .accessibilityIdentifier("message-workspace-group")
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
             if message.content.contains(where: { $0.truncated == true }) { TruncatedMessageContent(message: message, readContext: readContext) }
             if message.content.isEmpty && message.toolSummary == nil { Text("…").foregroundStyle(OrbisPalette(scheme).secondary) }
         }.foregroundStyle(message.isError == true ? OrbisPalette(scheme).error : OrbisPalette(scheme).text)
@@ -445,28 +493,35 @@ private struct MessageContentView: View {
 
     @ViewBuilder private func fileCard(name: String, label: String, block: String, source: ChatFilePreview.Source,
                                        identifier: String, allowsPreview: Bool = true, allowsThumbnail: Bool = true,
-                                       isUser: Bool = false, action: @escaping () -> Void) -> some View {
+                                       isUser: Bool = false, openInWorkspace: (() -> Void)? = nil, action: @escaping () -> Void) -> some View {
         if !streaming, allowsPreview, allowsThumbnail, let actions = readContext, let openFilePreview, ChatFilePreview.isThumbnailImage(name) {
             let key = ChatFilePreview.Key(session: actions.target.identity, block: block, source: source, name: name)
             ChatImageThumbnailCard(preview: actions.connection.transfers.browserPreview, thumbnails: actions.connection.transfers.thumbnails,
                                    key: key, label: label, isUser: isUser, downloadIdentifier: identifier,
-                                   canOpen: { actions.isCurrent }, download: action)
+                                   canOpen: { actions.isCurrent }, download: action, openInWorkspace: openInWorkspace)
                 .environment(\.openChatFilePreview, openFilePreview).id(key)
         } else if !streaming, allowsPreview, let actions = readContext, let openFilePreview, ChatFilePreview.Format(fileName: name) != nil {
             let key = ChatFilePreview.Key(session: actions.target.identity, block: block, source: source, name: name)
             ChatFilePreviewCard(preview: actions.connection.transfers.browserPreview, key: key, label: label, downloadIdentifier: identifier,
-                                canOpen: { actions.isCurrent }, download: action)
+                                canOpen: { actions.isCurrent }, download: action, openInWorkspace: openInWorkspace)
                 .environment(\.openChatFilePreview, openFilePreview).id(key)
-        } else { fileDownloadButton(label, identifier: identifier, action: action) }
+        } else { fileDownloadButton(label, identifier: identifier, openInWorkspace: openInWorkspace, action: action) }
     }
 
-    private func fileDownloadButton(_ label: String, identifier: String, action: @escaping () -> Void) -> some View {
-        OrbisMotionButton(action: action) {
-            HStack(spacing: 8) {
-                OrbisActionSymbol(systemName: "arrow.down.doc")
-                FileNameText(name: label)
-            }.font(.orbisLabel()).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
-        }.buttonStyle(NeuButtonStyle()).accessibilityIdentifier(identifier)
+    private func fileDownloadButton(_ label: String, identifier: String,
+                                    openInWorkspace: (() -> Void)? = nil, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            OrbisMotionButton(action: action) {
+                HStack(spacing: 8) {
+                    OrbisActionSymbol(systemName: "arrow.down.doc")
+                    FileNameText(name: label)
+                }.font(.orbisLabel()).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
+            }.buttonStyle(NeuButtonStyle()).accessibilityIdentifier(identifier)
+            if let openInWorkspace {
+                OrbisIconButton(symbol: "folder", label: L10n.tr("在工作区查看所在目录"), compact: true, action: openInWorkspace)
+                    .accessibilityIdentifier("chat-file-open-workspace")
+            }
+        }
     }
 }
 

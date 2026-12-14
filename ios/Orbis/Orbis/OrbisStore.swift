@@ -1065,6 +1065,14 @@ final class HostConnection: ObservableObject {
     @Published private(set) var sharedWorkspaceHighlightedPath: String?
     @Published private(set) var sharedWorkspaceThumbnails: [String: SharedWorkspacePlatformImage] = [:]
     @Published private(set) var sharedWorkspaceSearchQuery = ""
+    @Published var sharedWorkspaceSort: String = "name"
+    @Published private(set) var sharedWorkspaceNotice: String?
+    @Published private(set) var sharedWorkspaceDependencies: [SharedWorkspaceDependencyUi] = []
+    @Published private(set) var sharedWorkspaceDependenciesPath: String?
+    @Published private(set) var sharedWorkspaceDependenciesLoading = false
+    @Published private(set) var sharedWorkspaceDependenciesTotalBytes: Int64 = 0
+    @Published private(set) var sharedWorkspaceDependenciesTruncated = false
+    @Published private(set) var sharedWorkspaceCachedPaths: Set<String> = []
     private var sharedWorkspaceDirectoryCache: [String: SharedWorkspaceDirectorySnapshot] = [:]
     private var sharedWorkspaceDirectoryCacheOrder: [String] = []
     private var sharedWorkspaceThumbnailOrder: [String] = []
@@ -1072,6 +1080,13 @@ final class HostConnection: ObservableObject {
     private var sharedWorkspaceThumbnailQueue: [(key: String, path: String)] = []
     private var sharedWorkspaceRootsReqId: String?
     private var sharedWorkspaceListReqId: String?
+    private var sharedWorkspaceLocateReqId: String?
+    private var sharedWorkspaceLocateOpenPreview = false
+    private var sharedWorkspaceDependenciesReqId: String?
+    private var sharedWorkspaceResourceRequests: [String: (path: String, completion: (SharedWorkspaceResourceFetchResult) -> Void)] = [:]
+    private var sharedWorkspaceResourceCache: [String: (data: Data, mimeType: String?)] = [:]
+    private var sharedWorkspaceResourceCacheOrder: [String] = []
+    private var sharedWorkspaceResourceCacheBytes = 0
     var sharedWorkspaceListTimeout: Duration = .seconds(10)
     private var sharedWorkspaceReadReqId: String?
     private var sharedWorkspaceMutateReqId: String?
@@ -1093,11 +1108,17 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceLoadingMore = false
         sharedWorkspaceMutating = false
         sharedWorkspaceError = nil
+        sharedWorkspaceNotice = nil
         sharedWorkspacePreviewFile = nil
         sharedWorkspacePreviewLoading = false
         sharedWorkspaceHighlightedPath = nil
         sharedWorkspaceThumbnails = [:]
         sharedWorkspaceSearchQuery = ""
+        sharedWorkspaceDependencies = []
+        sharedWorkspaceDependenciesPath = nil
+        sharedWorkspaceDependenciesLoading = false
+        sharedWorkspaceDependenciesTotalBytes = 0
+        sharedWorkspaceDependenciesTruncated = false
         sharedWorkspaceDirectoryCache = [:]
         sharedWorkspaceDirectoryCacheOrder = []
         sharedWorkspaceThumbnailOrder = []
@@ -1105,6 +1126,18 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceThumbnailQueue = []
         sharedWorkspaceRootsReqId = nil
         sharedWorkspaceListReqId = nil
+        sharedWorkspaceLocateReqId = nil
+        sharedWorkspaceLocateOpenPreview = false
+        sharedWorkspaceDependenciesReqId = nil
+        let pendingResources = sharedWorkspaceResourceRequests
+        sharedWorkspaceResourceRequests = [:]
+        for pending in pendingResources.values {
+            pending.completion(.failed(nil))
+        }
+        sharedWorkspaceResourceCache = [:]
+        sharedWorkspaceResourceCacheOrder = []
+        sharedWorkspaceResourceCacheBytes = 0
+        sharedWorkspaceCachedPaths = []
         sharedWorkspaceReadReqId = nil
         sharedWorkspaceMutateReqId = nil
         supportsHostBot = false
@@ -4399,7 +4432,12 @@ final class HostConnection: ObservableObject {
             }
             if !requestId.hasPrefix("host-bot:") && !requestId.hasPrefix("host-bot-dis:") {
                 let trimmed = detail?.trimmingCharacters(in: .whitespacesAndNewlines)
-                botError = (trimmed?.isEmpty == false ? trimmed : nil) ?? L10n.tr("唤醒 Bot 失败，请重试")
+                let isConfigMutation = requestId.hasPrefix("host-bot-cfg:")
+                    || requestId.hasPrefix("host-bot-create:")
+                    || requestId.hasPrefix("host-bot-del:")
+                    || requestId.hasPrefix("host-bot-rst:")
+                let fallback = isConfigMutation ? L10n.tr("保存 Bot 设置失败") : L10n.tr("唤醒 Bot 失败，请重试")
+                botError = (trimmed?.isEmpty == false ? trimmed : nil) ?? fallback
             }
             if let cb = botOpenCallbacks.removeValue(forKey: requestId) {
                 cb(nil)
@@ -4814,6 +4852,24 @@ final class HostConnection: ObservableObject {
                 if channel != nil { rejectAgentExtensions(message) }
                 return
             }
+            if let id = message["requestId"] as? String {
+                if id == sharedWorkspaceLocateReqId {
+                    sharedWorkspaceLocateReqId = nil
+                    sharedWorkspaceLocateOpenPreview = false
+                    sharedWorkspaceLoading = false
+                    sharedWorkspaceError = (message["message"] as? String) ?? L10n.tr("无法定位目标路径")
+                    return
+                }
+                if id == sharedWorkspaceDependenciesReqId {
+                    sharedWorkspaceDependenciesReqId = nil
+                    sharedWorkspaceDependenciesLoading = false
+                    return
+                }
+                if let pending = sharedWorkspaceResourceRequests.removeValue(forKey: id) {
+                    pending.completion(.failed(message["message"] as? String))
+                    return
+                }
+            }
             if let result = menuOptions.consume(message) {
                 menuOptionsTimeout?.cancel()
                 menuErrors[result.runtimeId + "\u{0}" + result.name] = L10n.tr("命令选项读取失败，请重新打开菜单")
@@ -4829,7 +4885,7 @@ final class HostConnection: ObservableObject {
             recordConnectionEvent("protocol.error.unowned: " + String(describing: message))
         case "host.bot.snapshot":
             guard channel != nil else { return }
-            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
+            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshotPreservingEngines(snapDict, fallback: botSnapshot) {
                 if let prevCached = botSnapshotsById[parsed.botId], prevCached.revision > 0, parsed.revision < prevCached.revision {
                     if parsed.botId == selectedBotId { return } // Late read after a confirmed edit.
                 } else {
@@ -4843,6 +4899,9 @@ final class HostConnection: ObservableObject {
                     if !parsed.templates.isEmpty { cur.templates = parsed.templates }
                     if !parsed.knownDirectories.isEmpty { cur.knownDirectories = parsed.knownDirectories }
                     if !parsed.availableModels.isEmpty { cur.availableModels = parsed.availableModels }
+                    if !parsed.availableEngines.isEmpty && ((snapDict["availableEngines"] as? [[String: Any]]) != nil || cur.availableEngines.isEmpty) {
+                        cur.availableEngines = parsed.availableEngines
+                    }
                     if cur.modelId == nil {
                         cur.modelReady = parsed.modelReady
                         if parsed.modelId == nil { cur.modelLabel = parsed.modelLabel }
@@ -4886,12 +4945,12 @@ final class HostConnection: ObservableObject {
             let reqId = message["requestId"] as? String ?? ""
             if reqId.hasPrefix("host-bot:close:") {
                 finishWorkbenchClose(reqId, status: message["status"] as? String,
-                                     snapshot: (message["snapshot"] as? [String: Any]).flatMap(parseHostBotSnapshot))
+                                     snapshot: (message["snapshot"] as? [String: Any]).flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) })
                 return
             }
             if reqId.hasPrefix("host-bot:scope:") {
                 finishBotFolderSave(reqId, status: message["status"] as? String,
-                                    snapshot: (message["snapshot"] as? [String: Any]).flatMap(parseHostBotSnapshot),
+                                    snapshot: (message["snapshot"] as? [String: Any]).flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) },
                                     error: message["message"] as? String)
                 return
             }
@@ -4906,6 +4965,17 @@ final class HostConnection: ObservableObject {
                     botOpenCallbacks.removeValue(forKey: reqId)?(nil)
                     return
                 }
+            }
+            let matchesPendingRequest = !reqId.isEmpty && reqId == botPendingRequestId
+            let snapDict = message["snapshot"] as? [String: Any]
+            let hasExplicitEngines = (snapDict?["availableEngines"] as? [[String: Any]]) != nil
+            let mergedSnapshot = snapDict.flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) }
+            if !isOpen, let merged = mergedSnapshot, merged.botId != selectedBotId, !matchesPendingRequest {
+                botSnapshotsById[merged.botId] = merged
+                prefetchedBotSnapshotIds.insert(merged.botId)
+                mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
+                prefetchFleetBotsIfNeeded()
+                return
             }
             if reqId == botPendingRequestId || botPendingRequestId == nil {
                 botRequestTimeout?.cancel()
@@ -4924,11 +4994,15 @@ final class HostConnection: ObservableObject {
             }
             botLastResultStatus = status
             botResultSequence &+= 1
-            if let snapDict = message["snapshot"] as? [String: Any], let parsed = parseHostBotSnapshot(snapDict) {
-                botSnapshotsById[parsed.botId] = parsed
-                prefetchedBotSnapshotIds.insert(parsed.botId)
-                if status != "error" { selectedBotId = parsed.botId }
-                botSnapshot = parsed
+            if let merged = mergedSnapshot {
+                botSnapshotsById[merged.botId] = merged
+                prefetchedBotSnapshotIds.insert(merged.botId)
+                if status == "error" && merged.botId != selectedBotId {
+                    mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
+                } else {
+                    if status != "error" { selectedBotId = merged.botId }
+                    botSnapshot = merged
+                }
             }
             let rawAct = message["activated"] as? [String: Any]
             let act = status == "error" || status == "conflict" ? nil : parseHostBotActivated(rawAct)
@@ -5025,7 +5099,8 @@ final class HostConnection: ObservableObject {
                 sharedWorkspaceTotalEntries = totalEntries
                 sharedWorkspaceError = nil
                 if queryEcho.isEmpty, !resolvedPath.isEmpty {
-                    let ck = sharedWorkspaceDirCacheKey(path: resolvedPath)
+                    let responseSort = (message["sort"] as? String) ?? sharedWorkspaceSort
+                    let ck = sharedWorkspaceDirCacheKey(path: resolvedPath, sort: responseSort)
                     sharedWorkspaceDirectoryCache[ck] = SharedWorkspaceDirectorySnapshot(
                         path: resolvedPath,
                         parentPath: parentPath,
@@ -5052,6 +5127,80 @@ final class HostConnection: ObservableObject {
                 }
                 sharedWorkspaceError = (message["error"] as? String) ?? L10n.tr("目录不可读")
             }
+        case "host.shared_workspace.locate.result":
+            guard channel != nil, let reqId = message["requestId"] as? String,
+                  !reqId.isEmpty, reqId == sharedWorkspaceLocateReqId else { return }
+            sharedWorkspaceLocateReqId = nil
+            let openPreview = sharedWorkspaceLocateOpenPreview
+            sharedWorkspaceLocateOpenPreview = false
+            sharedWorkspaceLoading = false
+            sharedWorkspaceLoadingMore = false
+            let result = parseSharedWorkspaceLocateResult(message)
+            if result.ok {
+                let dirPath = result.directoryPath ?? result.resolvedPath ?? ""
+                listedWorkspacePath = dirPath.isEmpty ? nil : dirPath
+                sharedWorkspaceCurrentPath = dirPath
+                sharedWorkspaceParentPath = result.parentPath
+                sharedWorkspaceEntries = result.entries
+                sharedWorkspaceTruncated = result.truncated
+                sharedWorkspaceTotalEntries = result.totalEntries
+                sharedWorkspaceSearchQuery = ""
+                sharedWorkspaceError = nil
+                sharedWorkspaceNotice = nil
+                if !dirPath.isEmpty {
+                    let responseSort = result.sort ?? sharedWorkspaceSort
+                    let ck = sharedWorkspaceDirCacheKey(path: dirPath, sort: responseSort)
+                    sharedWorkspaceDirectoryCache[ck] = SharedWorkspaceDirectorySnapshot(
+                        path: dirPath,
+                        parentPath: result.parentPath,
+                        entries: result.entries,
+                        truncated: result.truncated,
+                        totalEntries: result.totalEntries
+                    )
+                    sharedWorkspaceDirectoryCacheOrder.removeAll { $0 == ck }
+                    sharedWorkspaceDirectoryCacheOrder.append(ck)
+                    while sharedWorkspaceDirectoryCacheOrder.count > 24 {
+                        let oldest = sharedWorkspaceDirectoryCacheOrder.removeFirst()
+                        sharedWorkspaceDirectoryCache.removeValue(forKey: oldest)
+                    }
+                }
+                if result.kind == "file", let resolved = result.resolvedPath, !resolved.isEmpty {
+                    sharedWorkspaceHighlightedPath = resolved
+                    let previewKind = result.entry?.previewKind ?? "none"
+                    if openPreview && previewKind != "none" {
+                        readSharedWorkspaceFile(path: resolved)
+                    } else {
+                        clearSharedWorkspacePreview()
+                    }
+                } else {
+                    sharedWorkspaceHighlightedPath = nil
+                    clearSharedWorkspacePreview()
+                }
+            } else if let fallbackDir = result.directoryPath, !fallbackDir.isEmpty {
+                clearSharedWorkspacePreview()
+                sharedWorkspaceHighlightedPath = nil
+                sharedWorkspaceNotice = L10n.tr("目录不存在，已定位到上一级")
+                listSharedWorkspace(path: fallbackDir)
+            } else {
+                sharedWorkspaceError = result.error ?? L10n.tr("无法定位目标路径")
+            }
+        case "host.shared_workspace.dependencies.result":
+            guard channel != nil, let reqId = message["requestId"] as? String,
+                  !reqId.isEmpty, reqId == sharedWorkspaceDependenciesReqId else { return }
+            sharedWorkspaceDependenciesReqId = nil
+            sharedWorkspaceDependenciesLoading = false
+            let parsed = parseSharedWorkspaceDependenciesResult(message)
+            guard sharedWorkspacePreviewFile?.path == parsed.path || sharedWorkspaceDependenciesPath == parsed.path else { return }
+            if parsed.ok {
+                sharedWorkspaceDependencies = parsed.dependencies
+                sharedWorkspaceDependenciesPath = parsed.path
+                sharedWorkspaceDependenciesTotalBytes = parsed.totalBytes
+                sharedWorkspaceDependenciesTruncated = parsed.truncated
+            } else {
+                sharedWorkspaceDependencies = []
+                sharedWorkspaceDependenciesTotalBytes = 0
+                sharedWorkspaceDependenciesTruncated = false
+            }
         case "host.shared_workspace.read_file.result":
             guard channel != nil else { return }
             let reqId = message["requestId"] as? String ?? ""
@@ -5065,6 +5214,42 @@ final class HostConnection: ObservableObject {
                     }
                 }
                 pumpSharedWorkspaceThumbnails()
+                return
+            }
+            if let pending = sharedWorkspaceResourceRequests.removeValue(forKey: reqId) {
+                if let parsed = parseSharedWorkspaceFileContent(message) {
+                    if parsed.tooLarge {
+                        pending.completion(.tooLarge(sizeBytes: parsed.sizeBytes))
+                    } else if parsed.encoding == "base64", parsed.content.count > 64_000 {
+                        let b64 = parsed.content
+                        let mime = parsed.mimeType ?? inferredSharedWorkspaceMimeType(for: pending.path)
+                        let path = pending.path
+                        let completion = pending.completion
+                        Task.detached(priority: .userInitiated) {
+                            let decoded = Data(base64Encoded: b64)
+                            await MainActor.run { [weak self] in
+                                guard let data = decoded else {
+                                    completion(.failed(nil))
+                                    return
+                                }
+                                if data.count <= 4 * 1024 * 1024 {
+                                    self?.storeSharedWorkspaceResource(data: data, mimeType: mime, forPath: path)
+                                }
+                                completion(.loaded(data: data, mimeType: mime))
+                            }
+                        }
+                    } else if let data = parsed.decodedData {
+                        let mime = parsed.mimeType ?? inferredSharedWorkspaceMimeType(for: pending.path)
+                        if data.count <= 4 * 1024 * 1024 {
+                            storeSharedWorkspaceResource(data: data, mimeType: mime, forPath: pending.path)
+                        }
+                        pending.completion(.loaded(data: data, mimeType: mime))
+                    } else {
+                        pending.completion(.failed(message["error"] as? String))
+                    }
+                } else {
+                    pending.completion(.failed(message["error"] as? String))
+                }
                 return
             }
             if let activeRead = sharedWorkspaceReadReqId, !reqId.isEmpty, reqId != activeRead {
@@ -5130,6 +5315,7 @@ final class HostConnection: ObservableObject {
                 "host.resources.snapshot", "host.resources.result",
                 "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
                 "host.shared_workspace.write_file.result", "host.shared_workspace.rename.result",
+                "host.shared_workspace.locate.result", "host.shared_workspace.dependencies.result",
                 "host.bot.snapshot", "host.bot.result"].contains(type) {
                 recordConnectionEvent("reply.unowned: " + type)
             } else {
@@ -6084,6 +6270,13 @@ final class HostConnection: ObservableObject {
         listSharedWorkspace(path: sharedWorkspaceCurrentPath, query: sharedWorkspaceSearchQuery, offset: sharedWorkspaceEntries.count)
     }
 
+    func toggleSharedWorkspaceSort() {
+        sharedWorkspaceSort = sharedWorkspaceSort == "modified" ? "name" : "modified"
+        if !sharedWorkspaceCurrentPath.isEmpty {
+            listSharedWorkspace(path: sharedWorkspaceCurrentPath, query: sharedWorkspaceSearchQuery)
+        }
+    }
+
     func listSharedWorkspace(path: String, query: String = "", offset: Int = 0) {
         guard connection == .secured, supportsSharedWorkspace else { return }
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6092,10 +6285,12 @@ final class HostConnection: ObservableObject {
         let folderChanged = !trimmedPath.isEmpty && sharedWorkspaceCurrentPath != trimmedPath
         let isAppend = safeOffset > 0 && !folderChanged
         listedWorkspacePath = nil
+        sharedWorkspaceLocateReqId = nil
+        sharedWorkspaceLocateOpenPreview = false
         if folderChanged {
             sharedWorkspaceThumbnailQueue.removeAll()
         }
-        let cacheKey = sharedWorkspaceDirCacheKey(path: trimmedPath)
+        let cacheKey = sharedWorkspaceDirCacheKey(path: trimmedPath, sort: sharedWorkspaceSort)
         if !isAppend {
             if trimmedQuery.isEmpty, !trimmedPath.isEmpty, let cached = sharedWorkspaceDirectoryCache[cacheKey] {
                 sharedWorkspaceCurrentPath = cached.path
@@ -6128,7 +6323,8 @@ final class HostConnection: ObservableObject {
             requestId: requestId,
             path: trimmedPath,
             query: trimmedQuery,
-            offset: isAppend ? safeOffset : 0
+            offset: isAppend ? safeOffset : 0,
+            sort: sharedWorkspaceSort == "modified" ? "modified" : nil
         )
         if !transport.send(payload) {
             if sharedWorkspaceListReqId == requestId { sharedWorkspaceListReqId = nil }
@@ -6153,6 +6349,9 @@ final class HostConnection: ObservableObject {
 
     func readSharedWorkspaceFile(path: String) {
         guard connection == .secured, supportsSharedWorkspace else { return }
+        if sharedWorkspacePreviewFile?.path != path {
+            clearSharedWorkspaceDependencies()
+        }
         sharedWorkspacePreviewLoading = true
         sharedWorkspaceError = nil
         updateSyncing()
@@ -6180,6 +6379,139 @@ final class HostConnection: ObservableObject {
                 self.sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
             }
         }
+    }
+
+    private static let sharedWorkspaceResourceCacheLimitBytes = 16 * 1024 * 1024
+
+    func isSharedWorkspaceResourceCached(path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return sharedWorkspaceResourceCache[trimmed] != nil
+    }
+
+    func fetchSharedWorkspaceResource(
+        path: String,
+        maxBytes: Int = 1536 * 1024,
+        thumbnailMaxPx: Int? = nil,
+        completion: @escaping (SharedWorkspaceResourceFetchResult) -> Void
+    ) {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            completion(.failed(nil))
+            return
+        }
+        if thumbnailMaxPx == nil, let cached = sharedWorkspaceResourceCache[trimmed] {
+            sharedWorkspaceResourceCacheOrder.removeAll { $0 == trimmed }
+            sharedWorkspaceResourceCacheOrder.append(trimmed)
+            completion(.loaded(data: cached.data, mimeType: cached.mimeType))
+            return
+        }
+        if thumbnailMaxPx == nil,
+           let task = transfers.currentTasks.first(where: { $0.direction == "download" && $0.sourcePath == trimmed && $0.status == "completed" }),
+           let localPath = task.localPath {
+            let mimeHint = inferredSharedWorkspaceMimeType(for: trimmed)
+            Task.detached(priority: .userInitiated) {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: localPath)
+                let fileSize = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+                guard fileSize <= 32 * 1024 * 1024,
+                      let data = try? Data(contentsOf: URL(fileURLWithPath: localPath)) else {
+                    await MainActor.run { completion(.failed(nil)) }
+                    return
+                }
+                await MainActor.run { [weak self] in
+                    if data.count <= 4 * 1024 * 1024 {
+                        self?.storeSharedWorkspaceResource(data: data, mimeType: mimeHint, forPath: trimmed)
+                    }
+                    completion(.loaded(data: data, mimeType: mimeHint))
+                }
+            }
+            return
+        }
+        guard connection == .secured, supportsSharedWorkspace else {
+            completion(.failed(nil))
+            return
+        }
+        let requestId = "shared-ws-res:" + UUID().uuidString
+        sharedWorkspaceResourceRequests[requestId] = (path: trimmed, completion: completion)
+        let payload = buildSharedWorkspaceReadFileMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: requestId,
+            path: trimmed,
+            maxBytes: maxBytes,
+            thumbnailMaxPx: thumbnailMaxPx
+        )
+        if !transport.send(payload) {
+            if let pending = sharedWorkspaceResourceRequests.removeValue(forKey: requestId) {
+                pending.completion(.failed(nil))
+            }
+            return
+        }
+        let generation = connectionGeneration
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, self.connectionGeneration == generation else { return }
+            if let pending = self.sharedWorkspaceResourceRequests.removeValue(forKey: requestId) {
+                pending.completion(.failed(nil))
+            }
+        }
+    }
+
+    private func storeSharedWorkspaceResource(data: Data, mimeType: String?, forPath path: String) {
+        if let existing = sharedWorkspaceResourceCache.removeValue(forKey: path) {
+            sharedWorkspaceResourceCacheBytes = max(0, sharedWorkspaceResourceCacheBytes - existing.data.count)
+        }
+        sharedWorkspaceResourceCache[path] = (data: data, mimeType: mimeType)
+        sharedWorkspaceResourceCacheBytes += data.count
+        sharedWorkspaceResourceCacheOrder.removeAll { $0 == path }
+        sharedWorkspaceResourceCacheOrder.append(path)
+        sharedWorkspaceCachedPaths.insert(path)
+        while sharedWorkspaceResourceCacheBytes > Self.sharedWorkspaceResourceCacheLimitBytes,
+              let oldest = sharedWorkspaceResourceCacheOrder.first {
+            sharedWorkspaceResourceCacheOrder.removeFirst()
+            if let removed = sharedWorkspaceResourceCache.removeValue(forKey: oldest) {
+                sharedWorkspaceResourceCacheBytes = max(0, sharedWorkspaceResourceCacheBytes - removed.data.count)
+            }
+            sharedWorkspaceCachedPaths.remove(oldest)
+        }
+    }
+
+    func scanSharedWorkspaceDependencies(path: String) {
+        guard connection == .secured, supportsSharedWorkspace else { return }
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sharedWorkspaceDependenciesPath = trimmed
+        sharedWorkspaceDependencies = []
+        sharedWorkspaceDependenciesTotalBytes = 0
+        sharedWorkspaceDependenciesTruncated = false
+        sharedWorkspaceDependenciesLoading = true
+        let requestId = "shared-ws-deps:" + UUID().uuidString
+        sharedWorkspaceDependenciesReqId = requestId
+        let generation = connectionGeneration
+        let payload = buildSharedWorkspaceDependenciesMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: requestId,
+            path: trimmed
+        )
+        if !transport.send(payload) {
+            if sharedWorkspaceDependenciesReqId == requestId { sharedWorkspaceDependenciesReqId = nil }
+            sharedWorkspaceDependenciesLoading = false
+            return
+        }
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, self.connectionGeneration == generation, self.sharedWorkspaceDependenciesReqId == requestId else { return }
+            self.sharedWorkspaceDependenciesReqId = nil
+            self.sharedWorkspaceDependenciesLoading = false
+        }
+    }
+
+    func clearSharedWorkspaceDependencies() {
+        sharedWorkspaceDependenciesReqId = nil
+        sharedWorkspaceDependenciesPath = nil
+        sharedWorkspaceDependencies = []
+        sharedWorkspaceDependenciesTotalBytes = 0
+        sharedWorkspaceDependenciesTruncated = false
+        sharedWorkspaceDependenciesLoading = false
     }
 
     func requestSharedWorkspaceThumbnail(entry: SharedWorkspaceEntryUi) {
@@ -6316,6 +6648,7 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceReadReqId = nil
         sharedWorkspacePreviewFile = nil
         sharedWorkspacePreviewLoading = false
+        clearSharedWorkspaceDependencies()
         updateSyncing()
     }
 
@@ -6323,16 +6656,52 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceHighlightedPath = nil
     }
 
+    func setSharedWorkspaceHighlightedPath(_ path: String?) {
+        sharedWorkspaceHighlightedPath = path
+    }
+
+    func clearSharedWorkspaceNotice() {
+        sharedWorkspaceNotice = nil
+    }
+
     @discardableResult
-    func locateInSharedWorkspace(hostPath: String) -> Bool {
-        guard supportsSharedWorkspace else { return false }
-        let trimmed = hostPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    func locateInSharedWorkspace(path: String, cwd: String? = nil, openPreviewIfFile: Bool = true) -> Bool {
+        guard connection == .secured, supportsSharedWorkspace else { return false }
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let parentDir = sharedWorkspaceParentDirectory(of: trimmed)
-        guard !parentDir.isEmpty else { return false }
-        sharedWorkspaceHighlightedPath = trimmed
-        clearSharedWorkspacePreview()
-        listSharedWorkspace(path: parentDir)
+        sharedWorkspaceLoading = true
+        sharedWorkspaceError = nil
+        sharedWorkspaceNotice = nil
+        listedWorkspacePath = nil
+        sharedWorkspaceListReqId = nil
+        let requestId = "shared-ws-locate:" + UUID().uuidString
+        sharedWorkspaceLocateReqId = requestId
+        sharedWorkspaceLocateOpenPreview = openPreviewIfFile
+        let generation = connectionGeneration
+        let payload = buildSharedWorkspaceLocateMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: requestId,
+            path: trimmed,
+            cwd: cwd,
+            sort: sharedWorkspaceSort
+        )
+        if !transport.send(payload) {
+            if sharedWorkspaceLocateReqId == requestId { sharedWorkspaceLocateReqId = nil }
+            sharedWorkspaceLocateOpenPreview = false
+            sharedWorkspaceLoading = false
+            sharedWorkspaceError = L10n.tr("无法定位目标路径")
+            return false
+        }
+        Task { [weak self, timeout = sharedWorkspaceListTimeout] in
+            try? await Task.sleep(for: timeout)
+            guard let self, self.connectionGeneration == generation, self.sharedWorkspaceLocateReqId == requestId else { return }
+            self.sharedWorkspaceLocateReqId = nil
+            self.sharedWorkspaceLocateOpenPreview = false
+            self.sharedWorkspaceLoading = false
+            if self.sharedWorkspaceEntries.isEmpty {
+                self.sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")
+            }
+        }
         return true
     }
 
@@ -6352,6 +6721,33 @@ final class HostConnection: ObservableObject {
 
     func clearResourceError() {
         resourceError = nil
+    }
+
+    private func parseHostBotSnapshotPreservingEngines(_ dict: [String: Any], fallback: HostBotSnapshotUi? = nil) -> HostBotSnapshotUi? {
+        guard var parsed = parseHostBotSnapshot(dict) else { return nil }
+        if (dict["availableEngines"] as? [[String: Any]]) == nil {
+            let preserved = ((fallback ?? botSnapshot)?.availableEngines.isEmpty == false ? (fallback ?? botSnapshot)?.availableEngines : nil)
+                ?? (botSnapshotsById[parsed.botId]?.availableEngines.isEmpty == false ? botSnapshotsById[parsed.botId]?.availableEngines : nil)
+            if let preserved {
+                parsed.availableEngines = preserved
+            }
+        }
+        return parsed
+    }
+
+    private func mergeFleetBotFields(from incoming: HostBotSnapshotUi, hasExplicitEngines: Bool) {
+        guard var cur = botSnapshot else { return }
+        if !incoming.bots.isEmpty { cur.bots = incoming.bots }
+        if !incoming.templates.isEmpty { cur.templates = incoming.templates }
+        if !incoming.knownDirectories.isEmpty { cur.knownDirectories = incoming.knownDirectories }
+        if !incoming.availableModels.isEmpty { cur.availableModels = incoming.availableModels }
+        if !incoming.availableEngines.isEmpty && (hasExplicitEngines || cur.availableEngines.isEmpty) {
+            cur.availableEngines = incoming.availableEngines
+        }
+        cur.managedRuntimeIds = cur.managedRuntimeIds.union(incoming.managedRuntimeIds)
+        cur.managedSessionIds = cur.managedSessionIds.union(incoming.managedSessionIds)
+        botSnapshotsById[cur.botId] = cur
+        botSnapshot = cur
     }
 
     func refreshHostBot(botId: String? = nil) {
@@ -6446,12 +6842,12 @@ final class HostConnection: ObservableObject {
         refreshHostBot(botId: target)
     }
 
-    func createHostBot(name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil) {
+    func createHostBot(name: String? = nil, templateId: String? = nil, soul: String? = nil, avatarColor: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, engineKind: String? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-create:" + UUID().uuidString
-        if !transport.send(buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, name: name, templateId: templateId, soul: soul, avatarColor: avatarColor, avatarId: avatarId, projectDirs: projectDirs)) {
+        if !transport.send(buildHostBotCreateMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, name: name, templateId: templateId, soul: soul, avatarColor: avatarColor, avatarId: avatarId, projectDirs: projectDirs, engineKind: engineKind)) {
             botBusy = false
             return
         }
@@ -6511,12 +6907,12 @@ final class HostConnection: ObservableObject {
         scheduleBotRequestTimeout(reqId, nanoseconds: botOpenTimeoutNanoseconds, timeoutMessage: L10n.tr("唤醒 Bot 超时，请重试"))
     }
 
-    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, memoryTopics: [HostBotMemoryTopicPatch]? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil) {
+    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, memoryTopics: [HostBotMemoryTopicPatch]? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil, engineKind: String? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-cfg:" + UUID().uuidString
-        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions)) {
+        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions, engineKind: engineKind)) {
             botBusy = false
             return
         }

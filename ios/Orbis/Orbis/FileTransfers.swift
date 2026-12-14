@@ -713,5 +713,29 @@ extension FileTransfers {
         guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
         tasks[index].error = message; tasks[index].status = "failed"
     }
+    /// 预览夹具（`--preview-offline-downloads`）：写入受管下载目录并注册带真实 SHA-256 的已完成下载记录。
+    func previewSeedCompletedDownload(id: String, hostId: String, sourcePath: String, name: String, data: Data) {
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let safeName = name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "\\", with: "_")
+        let destination = root.appendingPathComponent(id + "-" + String(safeName.prefix(180)))
+        try? data.write(to: destination, options: .atomic)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let task = FileTransfer(
+            id: id,
+            hostKey: hostKey,
+            hostId: hostId,
+            runtimeId: hostId,
+            sessionId: nil,
+            direction: "download",
+            name: name,
+            sourcePath: sourcePath,
+            size: Int64(data.count),
+            received: Int64(data.count),
+            sha256: digest,
+            localPath: destination.path,
+            status: "completed"
+        )
+        tasks.append(task)
+    }
 }
 #endif

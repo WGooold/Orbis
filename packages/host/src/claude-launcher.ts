@@ -47,7 +47,7 @@ export interface ClaudeLauncher {
 export type ClaudeLauncherOptions = {
   stateDir: string;
   /** The Claude config directory whose settings tell whether the Orbis plugin is installed. */
-  configDir: string;
+  configDir: string | (() => string | Promise<string>);
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   pluginDir?: string;
@@ -66,12 +66,17 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
 
   constructor(options: ClaudeLauncherOptions) { this.#options = options; }
 
+  async #resolveConfigDir(): Promise<string> {
+    return typeof this.#options.configDir === "function" ? await this.#options.configDir() : this.#options.configDir;
+  }
+
   async sessionConfiguration(cwd: string): Promise<import("@orbis/protocol").SessionConfigurationCatalog> {
     const cli = await this.#claude();
     if (cli === undefined) throw new Error("找不到 Claude Code");
     const { claudeSessionConfiguration } = await import("./session-configuration-probe.js");
     const env = { ...(this.#options.env ?? process.env) };
-    const config = claudeLaunchConfig(this.#options.configDir, env, this.#options.home);
+    const resolvedConfigDir = await this.#resolveConfigDir();
+    const config = claudeLaunchConfig(resolvedConfigDir, env, this.#options.home);
     if (config.directory === undefined) delete env.CLAUDE_CONFIG_DIR; else env.CLAUDE_CONFIG_DIR = config.directory;
     await requireClaudeModsVersion(cli, env, cwd);
     return claudeSessionConfiguration(cli, cwd, env);
@@ -94,12 +99,13 @@ export class TerminalClaudeLauncher implements ClaudeLauncher {
     const claude = (await this.#claude())!;
     let terminalAttempted = false;
     try {
-    const config = claudeLaunchConfig(this.#options.configDir, env, this.#options.home);
+    const resolvedConfigDir = await this.#resolveConfigDir();
+    const config = claudeLaunchConfig(resolvedConfigDir, env, this.#options.home);
     const launchEnv = { ...env };
     if (config.directory === undefined) delete launchEnv.CLAUDE_CONFIG_DIR;
     else launchEnv.CLAUDE_CONFIG_DIR = config.directory;
     await requireClaudeModsVersion(claude, launchEnv, request.cwd);
-    const startup = await claudeStartupSettings({ cwd: request.cwd, configDir: this.#options.configDir, env, platform,
+    const startup = await claudeStartupSettings({ cwd: request.cwd, configDir: resolvedConfigDir, env, platform,
       managedSettingsPath: claudeManagedSettingsPath(platform, env) });
     const args = [...(request.resume !== undefined ? ["--resume", request.resume]
       : request.sessionId === undefined ? [] : ["--session-id", request.sessionId]), ...startup.args];

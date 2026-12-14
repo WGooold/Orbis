@@ -595,6 +595,52 @@ func makePreviewStore(screen: String) -> OrbisStore {
             }
         }
     }
+    if ProcessInfo.processInfo.arguments.contains("--preview-offline-downloads") {
+        let hostId = previewSecure.hosts.first?.hostId ?? "preview-host"
+        let baseDir = "/Projects/orbis/outputs"
+        store.transfers.previewSeedCompletedDownload(
+            id: "offline-dashboard",
+            hostId: hostId,
+            sourcePath: "\(baseDir)/dashboard.html",
+            name: "dashboard.html",
+            data: Data(PreviewTransport.sharedWorkspaceDashboardHTML.utf8)
+        )
+        store.transfers.previewSeedCompletedDownload(
+            id: "offline-walkthrough",
+            hostId: hostId,
+            sourcePath: "\(baseDir)/walkthrough.md",
+            name: "walkthrough.md",
+            data: Data(PreviewTransport.sharedWorkspaceWalkthroughMD.utf8)
+        )
+        store.transfers.previewSeedCompletedDownload(
+            id: "offline-styles",
+            hostId: hostId,
+            sourcePath: "\(baseDir)/styles.css",
+            name: "styles.css",
+            data: Data(PreviewTransport.sharedWorkspaceDashboardCSS.utf8)
+        )
+        store.transfers.previewSeedCompletedDownload(
+            id: "offline-chart",
+            hostId: hostId,
+            sourcePath: "\(baseDir)/chart.png",
+            name: "chart.png",
+            data: PreviewTransport.sharedWorkspaceChartPNG
+        )
+        store.transfers.previewSeedCompletedDownload(
+            id: "offline-detail",
+            hostId: hostId,
+            sourcePath: "\(baseDir)/detail.md",
+            name: "detail.md",
+            data: Data(PreviewTransport.sharedWorkspaceDetailMD.utf8)
+        )
+        store.transfers.previewSeedCompletedDownload(
+            id: "offline-plain",
+            hostId: hostId,
+            sourcePath: "\(baseDir)/standalone.txt",
+            name: "standalone.txt",
+            data: Data("Plain offline note without dependencies.".utf8)
+        )
+    }
     if PreviewHistoryPrependProbe.enabled { PreviewHistoryPrependProbe.shared.bind(store.chatScreens) }
     return store
 }
@@ -808,12 +854,328 @@ private final class PreviewTransport: OrbisTransport {
     private var botSoul = "优先在隔离分支完成改动并验证。"
     private var botMemory = "仓库根目录位于 /Projects/orbis。"
     private var botSessionId = "bot-session-1"
+    private var botEnginesById: [String: String] = [
+        "default": "claude",
+        "reviewer": "codex",
+        "design-guard": "orbis",
+        "release-ops": "pi",
+    ]
     private var resourceOrphanCleaned = false
     private var workspaceRenames: [String: String] = [:]
+    private var previewDownloadPayloads: [String: Data] = [:]
     private var resourceTerminatedIds: Set<String> = []
+    fileprivate static let sharedWorkspaceChartPNG: Data = {
+        UIGraphicsImageRenderer(size: CGSize(width: 560, height: 320)).pngData { ctx in
+            let bounds = CGRect(x: 0, y: 0, width: 560, height: 320)
+            UIColor(red: 0.95, green: 0.97, blue: 0.99, alpha: 1).setFill()
+            ctx.fill(bounds)
+
+            let cardRect = CGRect(x: 20, y: 18, width: 520, height: 284)
+            let cardPath = UIBezierPath(roundedRect: cardRect, cornerRadius: 18)
+            UIColor.white.setFill()
+            cardPath.fill()
+            UIColor(red: 0.86, green: 0.89, blue: 0.94, alpha: 1).setStroke()
+            cardPath.lineWidth = 1.5
+            cardPath.stroke()
+
+            let title = "Q4 吞吐与延迟趋势 (ms / req)" as NSString
+            title.draw(at: CGPoint(x: 42, y: 34), withAttributes: [
+                .font: UIFont.boldSystemFont(ofSize: 16),
+                .foregroundColor: UIColor(red: 0.11, green: 0.15, blue: 0.24, alpha: 1),
+            ])
+
+            let plotLeft: CGFloat = 58
+            let plotRight: CGFloat = 516
+            let plotTop: CGFloat = 76
+            let plotBottom: CGFloat = 258
+            let plotHeight = plotBottom - plotTop
+
+            let cg = ctx.cgContext
+            cg.setStrokeColor(UIColor(red: 0.90, green: 0.92, blue: 0.96, alpha: 1).cgColor)
+            cg.setLineWidth(1)
+            for step in 1...3 {
+                let y = plotBottom - plotHeight * CGFloat(step) / 4.0
+                cg.move(to: CGPoint(x: plotLeft, y: y))
+                cg.addLine(to: CGPoint(x: plotRight, y: y))
+            }
+            cg.strokePath()
+
+            cg.setStrokeColor(UIColor(red: 0.36, green: 0.42, blue: 0.52, alpha: 1).cgColor)
+            cg.setLineWidth(2)
+            cg.move(to: CGPoint(x: plotLeft, y: plotTop - 4))
+            cg.addLine(to: CGPoint(x: plotLeft, y: plotBottom))
+            cg.addLine(to: CGPoint(x: plotRight, y: plotBottom))
+            cg.strokePath()
+
+            let bars: [(label: String, value: String, ratio: CGFloat, color: UIColor)] = [
+                ("W1", "68", 0.42, UIColor(red: 0.25, green: 0.43, blue: 0.92, alpha: 1)),
+                ("W2", "74", 0.56, UIColor(red: 0.31, green: 0.46, blue: 0.95, alpha: 1)),
+                ("W3", "82", 0.70, UIColor(red: 0.08, green: 0.62, blue: 0.58, alpha: 1)),
+                ("W4", "89", 0.80, UIColor(red: 0.05, green: 0.70, blue: 0.63, alpha: 1)),
+                ("W5", "94", 0.88, UIColor(red: 0.94, green: 0.60, blue: 0.12, alpha: 1)),
+                ("W6", "99", 0.95, UIColor(red: 0.96, green: 0.48, blue: 0.10, alpha: 1)),
+            ]
+            let barWidth: CGFloat = 46
+            let spacing: CGFloat = 24
+            let startX: CGFloat = plotLeft + 24
+            for (idx, bar) in bars.enumerated() {
+                let x = startX + CGFloat(idx) * (barWidth + spacing)
+                let h = plotHeight * bar.ratio
+                let rect = CGRect(x: x, y: plotBottom - h, width: barWidth, height: h)
+                let path = UIBezierPath(roundedRect: rect, byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 8, height: 8))
+                bar.color.setFill()
+                path.fill()
+                (bar.value as NSString).draw(at: CGPoint(x: x + 12, y: rect.minY - 18), withAttributes: [
+                    .font: UIFont.boldSystemFont(ofSize: 12),
+                    .foregroundColor: bar.color,
+                ])
+                (bar.label as NSString).draw(at: CGPoint(x: x + 12, y: plotBottom + 8), withAttributes: [
+                    .font: UIFont.systemFont(ofSize: 12, weight: .medium),
+                    .foregroundColor: UIColor(red: 0.36, green: 0.42, blue: 0.52, alpha: 1),
+                ])
+            }
+        }
+    }()
+    private var previewWorkspaceChartPNG: Data { Self.sharedWorkspaceChartPNG }
+    fileprivate static var sharedWorkspaceDashboardHTML: String {
+        """
+        <!DOCTYPE html>
+        <html lang="zh-CN">
+        <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0">
+          <title>Orbis Q4 性能分析报告</title>
+          <link rel="stylesheet" href="./styles.css">
+        </head>
+        <body>
+          <div class="container">
+            <header class="hero">
+              <span class="badge">LIVE PREVIEW · LOCAL ASSETS</span>
+              <h1>Orbis Q4 性能分析报告</h1>
+              <p class="subtitle">工作区离线安全沙箱已加载本地样式表与指标图表</p>
+            </header>
+            <section class="metrics">
+              <div class="card">
+                <div class="label">请求成功率</div>
+                <div class="value accent">99.4% 成功率</div>
+                <div class="delta">+1.2% 环比提升</div>
+              </div>
+              <div class="card">
+                <div class="label">端到端中位延迟</div>
+                <div class="value teal">42ms 延迟</div>
+                <div class="delta">-18ms 路由优化</div>
+              </div>
+            </section>
+            <section class="chart-panel">
+              <h2>周度吞吐与延迟趋势</h2>
+              <img src="./chart.png" alt="Metrics Chart">
+              <p class="caption">本地依赖：./styles.css · ./chart.png</p>
+            </section>
+          </div>
+        </body>
+        </html>
+        """
+    }
+    private var previewWorkspaceDashboardHTML: String { Self.sharedWorkspaceDashboardHTML }
+    fileprivate static var sharedWorkspaceDashboardCSS: String {
+        """
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+          font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+          background: #f2f5fb;
+          color: #182033;
+          padding: 16px;
+          line-height: 1.5;
+        }
+        .container { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+        .hero {
+          background: linear-gradient(135deg, #4338ca 0%, #6366f1 55%, #0ea5e9 100%);
+          color: #ffffff;
+          padding: 20px;
+          border-radius: 18px;
+          box-shadow: 0 10px 24px rgba(67, 56, 202, 0.25);
+        }
+        .badge {
+          display: inline-block;
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.06em;
+          background: rgba(255, 255, 255, 0.22);
+          padding: 4px 10px;
+          border-radius: 999px;
+          margin-bottom: 10px;
+        }
+        .hero h1 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+        .subtitle { font-size: 13px; opacity: 0.92; }
+        .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .card {
+          background: #ffffff;
+          border-radius: 16px;
+          padding: 16px;
+          box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+          border: 1px solid rgba(99, 102, 241, 0.14);
+        }
+        .card .label { font-size: 12px; color: #64748b; margin-bottom: 6px; }
+        .card .value { font-size: 20px; font-weight: 800; margin-bottom: 4px; }
+        .card .value.accent { color: #4338ca; }
+        .card .value.teal { color: #0f766e; }
+        .card .delta { font-size: 12px; color: #16a34a; font-weight: 600; }
+        .chart-panel {
+          background: #ffffff;
+          border-radius: 16px;
+          padding: 16px;
+          box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+        }
+        .chart-panel h2 { font-size: 15px; font-weight: 700; margin-bottom: 12px; color: #1e293b; }
+        .chart-panel img {
+          width: 100%;
+          height: auto;
+          display: block;
+          border-radius: 12px;
+          border: 1px solid #e2e8f0;
+        }
+        .caption { margin-top: 8px; font-size: 12px; color: #64748b; }
+        """
+    }
+    private var previewWorkspaceDashboardCSS: String { Self.sharedWorkspaceDashboardCSS }
+    fileprivate static var sharedWorkspaceWalkthroughMD: String {
+        """
+        # 工作区文件导航说明
+
+        本地架构图表自动按相对路径加载：
+
+        ![性能架构图](./chart.png)
+
+        - 支持 HTML / Markdown 依赖扫描与一键下载
+        - 点击相对链接直接跳转：[详细设计文档](./detail.md)
+        """
+    }
+    private var previewWorkspaceWalkthroughMD: String { Self.sharedWorkspaceWalkthroughMD }
+    fileprivate static var sharedWorkspaceDetailMD: String {
+        """
+        # 详细设计文档
+
+        你已通过 Markdown 相对链接在工作区内完成跳转。点击左上角返回键可回到上一篇文档，再次返回进入目录。
+        """
+    }
+    private var previewWorkspaceDetailMD: String { Self.sharedWorkspaceDetailMD }
+    private func previewWorkspaceParentPath(of path: String) -> String? {
+        if path.isEmpty || path == "/" { return nil }
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+    private func previewWorkspaceEntries(for resolvedPath: String, nowMs: Int64, sort: String?) -> [[String: Any]] {
+        let workspaceNav = ProcessInfo.processInfo.arguments.contains("--preview-workspace-nav")
+        let baseEntries: [[String: Any]]
+        if resolvedPath == "/" {
+            baseEntries = [
+                ["name": "Projects", "path": "/Projects", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 3_600_000, "previewKind": "none"],
+                ["name": "Users", "path": "/Users", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 86_400_000, "previewKind": "none"],
+            ]
+        } else if resolvedPath == "/Projects" {
+            baseEntries = [
+                ["name": "orbis", "path": "/Projects/orbis", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 60_000, "previewKind": "none"],
+            ]
+        } else if resolvedPath == "/Users" {
+            baseEntries = [
+                ["name": "demo", "path": "/Users/demo", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 86_400_000, "previewKind": "none"],
+            ]
+        } else if resolvedPath == "/Users/demo" {
+            baseEntries = [
+                ["name": "Desktop", "path": "/Users/demo/Desktop", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 86_400_000, "previewKind": "none"],
+                ["name": "README.md", "path": "/Users/demo/README.md", "kind": "file", "sizeBytes": 2480, "modifiedAtMs": nowMs - 86_400_000, "mimeType": "text/markdown", "previewKind": "text"],
+            ]
+        } else if resolvedPath == "/Users/demo/Desktop" {
+            baseEntries = [
+                ["name": "notes.txt", "path": "/Users/demo/Desktop/notes.txt", "kind": "file", "sizeBytes": 512, "modifiedAtMs": nowMs - 3_600_000, "mimeType": "text/plain", "previewKind": "text"],
+            ]
+        } else if resolvedPath == "/Users/demo/Downloads" {
+            baseEntries = (1...2500).map { idx in
+                let num = String(format: "%04d", idx)
+                return [
+                    "name": "build-\(num).log",
+                    "path": "/Users/demo/Downloads/build-\(num).log",
+                    "kind": "file",
+                    "sizeBytes": 4096 + (idx % 64) * 128,
+                    "modifiedAtMs": nowMs - Int64(idx) * 15_000,
+                    "mimeType": "text/plain; charset=utf-8",
+                    "previewKind": "text",
+                ]
+            }
+        } else if resolvedPath.hasSuffix("/outputs") {
+            if workspaceNav {
+                let html = previewWorkspaceDashboardHTML
+                let css = previewWorkspaceDashboardCSS
+                let md = previewWorkspaceWalkthroughMD
+                let detailMd = previewWorkspaceDetailMD
+                let chartPng = previewWorkspaceChartPNG
+                baseEntries = [
+                    ["name": "archive.zip", "path": "\(resolvedPath)/archive.zip", "kind": "file", "sizeBytes": 3_200_000, "modifiedAtMs": nowMs - 600_000, "mimeType": "application/zip", "previewKind": "none"],
+                    ["name": "chart.png", "path": "\(resolvedPath)/chart.png", "kind": "file", "sizeBytes": chartPng.count, "modifiedAtMs": nowMs - 25_000, "mimeType": "image/png", "previewKind": "image"],
+                    ["name": "dashboard.html", "path": "\(resolvedPath)/dashboard.html", "kind": "file", "sizeBytes": html.utf8.count, "modifiedAtMs": nowMs - 10_000, "mimeType": "text/html; charset=utf-8", "previewKind": "html"],
+                    ["name": "detail.md", "path": "\(resolvedPath)/detail.md", "kind": "file", "sizeBytes": detailMd.utf8.count, "modifiedAtMs": nowMs - 180_000, "mimeType": "text/markdown", "previewKind": "text"],
+                    ["name": "metrics-big.json", "path": "\(resolvedPath)/metrics-big.json", "kind": "file", "sizeBytes": 2_450_000, "modifiedAtMs": nowMs - 90_000, "mimeType": "application/json", "previewKind": "text"],
+                    ["name": "styles.css", "path": "\(resolvedPath)/styles.css", "kind": "file", "sizeBytes": css.utf8.count, "modifiedAtMs": nowMs - 45_000, "mimeType": "text/css; charset=utf-8", "previewKind": "text"],
+                    ["name": "walkthrough.md", "path": "\(resolvedPath)/walkthrough.md", "kind": "file", "sizeBytes": md.utf8.count, "modifiedAtMs": nowMs - 15_000, "mimeType": "text/markdown", "previewKind": "text"],
+                ]
+            } else {
+                baseEntries = [
+                    ["name": "dark-mode.png", "path": "\(resolvedPath)/dark-mode.png", "kind": "file", "sizeBytes": 142_800, "modifiedAtMs": nowMs - 120_000, "mimeType": "image/png", "previewKind": "image"],
+                    ["name": "notes.md", "path": "\(resolvedPath)/notes.md", "kind": "file", "sizeBytes": 1260, "modifiedAtMs": nowMs - 300_000, "mimeType": "text/markdown", "previewKind": "text"],
+                ]
+            }
+        } else {
+            baseEntries = [
+                ["name": "outputs", "path": "\(resolvedPath)/outputs", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 180_000, "previewKind": "none", "itemCount": workspaceNav ? 7 : 2],
+                ["name": "home-preview.png", "path": "\(resolvedPath)/home-preview.png", "kind": "file", "sizeBytes": 184_320, "modifiedAtMs": nowMs - 60_000, "mimeType": "image/png", "previewKind": "image"],
+                ["name": "spec.md", "path": "\(resolvedPath)/spec.md", "kind": "file", "sizeBytes": 3420, "modifiedAtMs": nowMs - 720_000, "mimeType": "text/markdown", "previewKind": "text"],
+                ["name": "report.pdf", "path": "\(resolvedPath)/report.pdf", "kind": "file", "sizeBytes": 48_120, "modifiedAtMs": nowMs - 2_100_000, "mimeType": "application/pdf", "previewKind": "pdf"],
+                ["name": "SharedWorkspace.swift", "path": "\(resolvedPath)/SharedWorkspace.swift", "kind": "file", "sizeBytes": 6120, "modifiedAtMs": nowMs - 7_200_000, "mimeType": "text/x-swift", "previewKind": "text"],
+            ]
+        }
+        let mappedEntries: [[String: Any]] = baseEntries.map { item in
+            guard let origPath = item["path"] as? String, let newName = workspaceRenames[origPath] else { return item }
+            var copy = item
+            let dir = (origPath as NSString).deletingLastPathComponent
+            copy["name"] = newName
+            copy["path"] = dir == "/" ? "/\(newName)" : "\(dir)/\(newName)"
+            return copy
+        }
+        if sort == "modified" {
+            return mappedEntries.sorted { lhs, rhs in
+                let lDir = (lhs["kind"] as? String) == "directory"
+                let rDir = (rhs["kind"] as? String) == "directory"
+                if lDir != rDir { return lDir }
+                let lMod = (lhs["modifiedAtMs"] as? Int64) ?? 0
+                let rMod = (rhs["modifiedAtMs"] as? Int64) ?? 0
+                if lMod != rMod { return lMod > rMod }
+                return ((lhs["name"] as? String) ?? "").localizedCaseInsensitiveCompare((rhs["name"] as? String) ?? "") == .orderedAscending
+            }
+        }
+        return mappedEntries
+    }
+    private func previewWorkspaceDownloadData(for path: String) -> Data {
+        if path.hasSuffix("/dashboard.html") || path.hasSuffix(".html") {
+            return Data(previewWorkspaceDashboardHTML.utf8)
+        }
+        if path.hasSuffix("/styles.css") || path.hasSuffix(".css") {
+            return Data(previewWorkspaceDashboardCSS.utf8)
+        }
+        if path.hasSuffix("/chart.png") {
+            return previewWorkspaceChartPNG
+        }
+        if path.hasSuffix("/walkthrough.md") {
+            return Data(previewWorkspaceWalkthroughMD.utf8)
+        }
+        if path.hasSuffix("/detail.md") {
+            return Data(previewWorkspaceDetailMD.utf8)
+        }
+        return Data("{\"status\":\"ok\",\"path\":\"\(path)\"}".utf8)
+    }
     private func previewBotSummaries() -> [[String: Any]] {
         let args = ProcessInfo.processInfo.arguments
-        guard args.contains("--preview-bot-sidebar") || args.contains("--preview-bot-sidebar-long") else {
+        let multiEngine = args.contains("--preview-bot-multi-engine")
+        guard multiEngine || args.contains("--preview-bot-sidebar") || args.contains("--preview-bot-sidebar-long") else {
             return []
         }
         var list: [[String: Any]] = [
@@ -875,6 +1237,14 @@ private final class PreviewTransport: OrbisTransport {
                 "projectDirs": ["/Projects/release-pipeline"],
             ],
         ]
+        if multiEngine {
+            list = list.map { row in
+                var copy = row
+                let id = (row["id"] as? String) ?? "default"
+                copy["engineKind"] = botEnginesById[id] ?? "orbis"
+                return copy
+            }
+        }
         if args.contains("--preview-bot-sidebar-long") {
             list += [
                 ["id": "docs-keeper", "name": "文档与架构守护者", "avatarId": "cloud", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:docs", "runningCount": 0, "needsYouCount": 0, "isDefault": false, "projectDirs": ["/Projects/orbis/docs"]],
@@ -1089,6 +1459,17 @@ private final class PreviewTransport: OrbisTransport {
             snapshot["settledRecords"] = archive.filter { !closedWorkbenchRecords.contains($0["id"]!) }
             snapshot["deskDigest"] = ["externalSessions": [["runtimeId": "discover", "agentKind": "pi",
                                         "title": "未跟踪会话", "status": "running", "cwd": "/test"]]]
+        }
+        if ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") {
+            snapshot["engineKind"] = botEnginesById[botActiveId] ?? "orbis"
+            snapshot["availableEngines"] = [
+                ["kind": "orbis", "label": "Orbis Bot", "ready": true],
+                ["kind": "claude", "label": "Claude Code", "ready": true],
+                ["kind": "codex", "label": "Codex", "ready": true],
+                ["kind": "agy", "label": "Antigravity", "ready": false, "reason": "待登录"],
+                ["kind": "pi", "label": "Pi", "ready": false, "reason": "未安装"],
+            ]
+            snapshot["knownDirectories"] = ["/Projects/orbis", "/Projects/api-server", "/Projects/web-app"]
         }
         return snapshot
     }
@@ -1331,7 +1712,8 @@ private final class PreviewTransport: OrbisTransport {
         self.receive = receive
         reconnect = { [weak self] in self?.connect(pairing: pairing, identity: identity, receive: receive, state: state) }
         dropConnection = { state(.connecting, nil) }
-        if ProcessInfo.processInfo.arguments.contains("--preview-unified-codex-phantom-offline") {
+        if ProcessInfo.processInfo.arguments.contains("--preview-unified-codex-phantom-offline")
+            || ProcessInfo.processInfo.arguments.contains("--preview-offline-downloads") {
             state(.connecting, nil)
             return
         }
@@ -1382,6 +1764,28 @@ private final class PreviewTransport: OrbisTransport {
                 }
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-background-tasks") { runtimes[0]["agentKind"] = "claude"; runtimes[0]["name"] = "Claude Code" }
+            if ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") {
+                runtimes[0]["agentKind"] = "pi"
+                runtimes[0]["name"] = "Orbis Bot"
+                runtimes[0]["model"] = ["provider": "claude", "id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5"]
+                runtimes[0]["permissionManagement"] = [
+                    "summary": "手动审批",
+                    "details": "每次敏感操作均需确认",
+                    "tone": "restricted",
+                    "settings": [
+                        [
+                            "id": "permissionMode",
+                            "label": "权限模式",
+                            "currentValue": "default",
+                            "options": [
+                                ["value": "default", "label": "手动审批", "description": "敏感工具调用前请求确认"],
+                                ["value": "acceptEdits", "label": "允许编辑", "description": "自动允许工作区文件修改"],
+                                ["value": "bypassPermissions", "label": "跳过权限检查", "description": "完全放行本会话工具调用"],
+                            ],
+                        ]
+                    ],
+                ]
+            }
             let launchableDshOnly = ProcessInfo.processInfo.arguments.contains("--preview-launchable-dsh")
             let managedDial = ProcessInfo.processInfo.arguments.contains("--preview-agent-enablement")
             let managedExtensions = ProcessInfo.processInfo.arguments.contains("--preview-agent-extensions")
@@ -1433,12 +1837,28 @@ private final class PreviewTransport: OrbisTransport {
                     self?.receive?(["type": "runtime.offline", "runtimeId": "preview-codex"], "ctl")
                 }
             }
-            self.event(["type": "runtime.capabilities", "capabilities": ["commands": [
+            var previewCommands: [[String: Any]] = [
                 ["name": "quit", "source": "builtin", "description": "关闭会话"],
-                ["name": "model", "source": "builtin", "description": "切换当前模型", "argument": ["kind": "select", "required": true, "options": [["value": "model-a", "label": "默认模型"]]]],
+                ["name": "model", "source": "builtin", "description": "切换当前模型", "argument": ["kind": "select", "required": true, "options": ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") ? [
+                    ["value": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5"],
+                    ["value": "claude-opus-4-5", "label": "Claude Opus 4.5"],
+                    ["value": "claude-haiku-4-5", "label": "Claude Haiku 4.5"],
+                ] : [["value": "model-a", "label": "默认模型"]]]],
                 ["name": "compact", "source": "builtin", "description": "压缩会话上下文"],
                 ["name": "tree", "source": "builtin", "description": "历史与分支", "argument": ["kind": "tree", "required": true, "options": self.treeOptions]]
-            ]]])
+            ]
+            if ProcessInfo.processInfo.arguments.contains("--preview-bot-multi-engine") {
+                previewCommands.insert(
+                    ["name": "thinking", "source": "builtin", "description": "思考深度", "argument": ["kind": "select", "required": true, "options": [
+                        ["value": "low", "label": "低"],
+                        ["value": "medium", "label": "中"],
+                        ["value": "high", "label": "高"],
+                        ["value": "max", "label": "极高"],
+                    ]]],
+                    at: 2
+                )
+            }
+            self.event(["type": "runtime.capabilities", "capabilities": ["commands": previewCommands]])
             for runtime in runtimes.compactMap({ $0["runtimeId"] as? String }) where runtime != "preview-codex" {
                 self.event(["type": "runtime.capabilities", "capabilities": ["commands": [
                     ["name": "quit", "source": "builtin", "description": "关闭会话"]
@@ -1902,9 +2322,12 @@ private final class PreviewTransport: OrbisTransport {
         } else if object["type"] as? String == "host.bot.configure" {
             if let soul = object["soul"] as? String { botSoul = soul }
             if let memory = object["memory"] as? String { botMemory = memory }
+            if let engineKind = object["engineKind"] as? String, !engineKind.isEmpty {
+                botEnginesById[botActiveId] = engineKind
+            }
             botRevision += 1
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
-                      "snapshot": previewBotSnapshot()], "ctl")
+                      "status": "applied", "snapshot": previewBotSnapshot()], "ctl")
         } else if object["type"] as? String == "host.bot.reset" {
             botRevision += 1
             botSessionId = "bot-session-\(botRevision)"
@@ -1965,51 +2388,12 @@ private final class PreviewTransport: OrbisTransport {
         } else if object["type"] as? String == "host.shared_workspace.list", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
             let rawPath = (object["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedPath = rawPath.isEmpty ? "/Projects/orbis" : rawPath
-            let parentPath: String? = resolvedPath == "/" ? nil : ((resolvedPath as NSString).deletingLastPathComponent.isEmpty ? "/" : (resolvedPath as NSString).deletingLastPathComponent)
+            let parentPath = previewWorkspaceParentPath(of: resolvedPath)
             let query = (object["query"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let sort = (object["sort"] as? String) == "modified" ? "modified" : "name"
             let offset = max(0, swOptionalInt(object["offset"]) ?? 0)
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            let baseEntries: [[String: Any]]
-            if resolvedPath == "/Users/demo" {
-                baseEntries = [
-                    ["name": "Desktop", "path": "/Users/demo/Desktop", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 86_400_000, "previewKind": "none"],
-                    ["name": "README.md", "path": "/Users/demo/README.md", "kind": "file", "sizeBytes": 2480, "modifiedAtMs": nowMs - 86_400_000, "mimeType": "text/markdown", "previewKind": "text"]
-                ]
-            } else if resolvedPath == "/Users/demo/Downloads" {
-                baseEntries = (1...2500).map { idx in
-                    let num = String(format: "%04d", idx)
-                    return [
-                        "name": "build-\(num).log",
-                        "path": "/Users/demo/Downloads/build-\(num).log",
-                        "kind": "file",
-                        "sizeBytes": 4096 + (idx % 64) * 128,
-                        "modifiedAtMs": nowMs - Int64(idx) * 15_000,
-                        "mimeType": "text/plain; charset=utf-8",
-                        "previewKind": "text",
-                    ]
-                }
-            } else if resolvedPath.hasSuffix("/outputs") {
-                baseEntries = [
-                    ["name": "dark-mode.png", "path": "\(resolvedPath)/dark-mode.png", "kind": "file", "sizeBytes": 142_800, "modifiedAtMs": nowMs - 120_000, "mimeType": "image/png", "previewKind": "image"],
-                    ["name": "notes.md", "path": "\(resolvedPath)/notes.md", "kind": "file", "sizeBytes": 1260, "modifiedAtMs": nowMs - 300_000, "mimeType": "text/markdown", "previewKind": "text"]
-                ]
-            } else {
-                baseEntries = [
-                    ["name": "outputs", "path": "\(resolvedPath)/outputs", "kind": "directory", "sizeBytes": 0, "modifiedAtMs": nowMs - 180_000, "previewKind": "none", "itemCount": 2],
-                    ["name": "home-preview.png", "path": "\(resolvedPath)/home-preview.png", "kind": "file", "sizeBytes": 184_320, "modifiedAtMs": nowMs - 60_000, "mimeType": "image/png", "previewKind": "image"],
-                    ["name": "spec.md", "path": "\(resolvedPath)/spec.md", "kind": "file", "sizeBytes": 3420, "modifiedAtMs": nowMs - 720_000, "mimeType": "text/markdown", "previewKind": "text"],
-                    ["name": "report.pdf", "path": "\(resolvedPath)/report.pdf", "kind": "file", "sizeBytes": 48_120, "modifiedAtMs": nowMs - 2_100_000, "mimeType": "application/pdf", "previewKind": "pdf"],
-                    ["name": "SharedWorkspace.swift", "path": "\(resolvedPath)/SharedWorkspace.swift", "kind": "file", "sizeBytes": 6120, "modifiedAtMs": nowMs - 7_200_000, "mimeType": "text/x-swift", "previewKind": "text"]
-                ]
-            }
-            let mappedEntries: [[String: Any]] = baseEntries.map { item in
-                guard let origPath = item["path"] as? String, let newName = workspaceRenames[origPath] else { return item }
-                var copy = item
-                let dir = (origPath as NSString).deletingLastPathComponent
-                copy["name"] = newName
-                copy["path"] = dir == "/" ? "/\(newName)" : "\(dir)/\(newName)"
-                return copy
-            }
+            let mappedEntries = previewWorkspaceEntries(for: resolvedPath, nowMs: nowMs, sort: sort)
             let allMatching = query.isEmpty ? mappedEntries : mappedEntries.filter { (($0["name"] as? String) ?? "").lowercased().contains(query) }
             let totalEntries = allMatching.count
             let pageEntries = Array(allMatching.dropFirst(min(offset, totalEntries)).prefix(200))
@@ -2021,17 +2405,205 @@ private final class PreviewTransport: OrbisTransport {
                 "path": resolvedPath,
                 "entries": pageEntries,
                 "totalEntries": totalEntries,
+                "sort": sort,
             ]
             if let parentPath { payload["parentPath"] = parentPath }
             if !query.isEmpty { payload["query"] = query }
             if offset > 0 { payload["offset"] = offset }
             if truncated { payload["truncated"] = true }
             receive?(payload, "ctl")
+        } else if object["type"] as? String == "host.shared_workspace.locate", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+            let rawPath = (object["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawCwd = (object["cwd"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let baseCwd = rawCwd.isEmpty ? "/Projects/orbis" : rawCwd
+            let sort = (object["sort"] as? String) == "modified" ? "modified" : "name"
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let resolvedPath: String
+            if messageFileReferenceId(rawPath) != nil {
+                resolvedPath = "/Projects/orbis/outputs/dashboard.html"
+            } else {
+                let parsed = parseMarkdownFileLinkTarget(rawPath)?.path ?? rawPath
+                let cleaned = parsed.count > 1 && parsed.hasSuffix("/") ? String(parsed.dropLast()) : parsed
+                if cleaned.isEmpty {
+                    resolvedPath = baseCwd
+                } else if cleaned.hasPrefix("/") {
+                    resolvedPath = sharedWorkspaceResolveRelativePath(baseDir: "/", relativePath: cleaned)
+                } else {
+                    resolvedPath = sharedWorkspaceResolveRelativePath(baseDir: baseCwd, relativePath: cleaned)
+                }
+            }
+            let knownDirectories: Set<String> = [
+                "/", "/Projects", "/Projects/orbis", "/Projects/orbis/outputs",
+                "/Users", "/Users/demo", "/Users/demo/Desktop", "/Users/demo/Downloads",
+            ]
+            if knownDirectories.contains(resolvedPath) {
+                let allEntries = previewWorkspaceEntries(for: resolvedPath, nowMs: nowMs, sort: sort)
+                let pageEntries = Array(allEntries.prefix(200))
+                var payload: [String: Any] = [
+                    "type": "host.shared_workspace.locate.result",
+                    "requestId": object["requestId"]!,
+                    "ok": true,
+                    "kind": "directory",
+                    "resolvedPath": resolvedPath,
+                    "directoryPath": resolvedPath,
+                    "entries": pageEntries,
+                    "totalEntries": allEntries.count,
+                    "truncated": pageEntries.count < allEntries.count,
+                    "sort": sort,
+                ]
+                if let parentPath = previewWorkspaceParentPath(of: resolvedPath) { payload["parentPath"] = parentPath }
+                receive?(payload, "ctl")
+            } else {
+                let dirPath = sharedWorkspaceParentDirectory(of: resolvedPath)
+                let parentEntries = previewWorkspaceEntries(for: dirPath, nowMs: nowMs, sort: sort)
+                if let entry = parentEntries.first(where: { ($0["path"] as? String) == resolvedPath }) {
+                    let pageEntries = Array(parentEntries.prefix(200))
+                    var payload: [String: Any] = [
+                        "type": "host.shared_workspace.locate.result",
+                        "requestId": object["requestId"]!,
+                        "ok": true,
+                        "kind": "file",
+                        "resolvedPath": resolvedPath,
+                        "directoryPath": dirPath,
+                        "entry": entry,
+                        "entries": pageEntries,
+                        "totalEntries": parentEntries.count,
+                        "truncated": pageEntries.count < parentEntries.count,
+                        "sort": sort,
+                    ]
+                    if let parentOfParent = previewWorkspaceParentPath(of: dirPath) { payload["parentPath"] = parentOfParent }
+                    receive?(payload, "ctl")
+                } else {
+                    receive?(["type": "host.shared_workspace.locate.result", "requestId": object["requestId"]!,
+                              "ok": false, "directoryPath": dirPath, "error": "路径不存在"], "ctl")
+                }
+            }
+        } else if object["type"] as? String == "host.shared_workspace.dependencies", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
+            let filePath = (object["path"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let dir = sharedWorkspaceParentDirectory(of: filePath)
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            let dependencies: [[String: Any]]
+            let totalBytes: Int64
+            if filePath.hasSuffix("/dashboard.html") {
+                let cssSize = previewWorkspaceDashboardCSS.utf8.count
+                let chartSize = previewWorkspaceChartPNG.count
+                let bigJsonSize = 2_450_000
+                dependencies = [
+                    [
+                        "reference": "./styles.css",
+                        "path": "\(dir)/styles.css",
+                        "name": "styles.css",
+                        "kind": "style",
+                        "mimeType": "text/css; charset=utf-8",
+                        "sizeBytes": cssSize,
+                        "modifiedAtMs": nowMs - 45_000,
+                        "exists": true,
+                        "tooLargeForInline": false,
+                    ],
+                    [
+                        "reference": "./chart.png",
+                        "path": "\(dir)/chart.png",
+                        "name": "chart.png",
+                        "kind": "image",
+                        "mimeType": "image/png",
+                        "sizeBytes": chartSize,
+                        "modifiedAtMs": nowMs - 25_000,
+                        "exists": true,
+                        "tooLargeForInline": false,
+                    ],
+                    [
+                        "reference": "./metrics-big.json",
+                        "path": "\(dir)/metrics-big.json",
+                        "name": "metrics-big.json",
+                        "kind": "data",
+                        "mimeType": "application/json",
+                        "sizeBytes": bigJsonSize,
+                        "modifiedAtMs": nowMs - 90_000,
+                        "exists": true,
+                        "tooLargeForInline": true,
+                    ],
+                    [
+                        "reference": "./missing-logo.svg",
+                        "path": "\(dir)/missing-logo.svg",
+                        "name": "missing-logo.svg",
+                        "kind": "image",
+                        "mimeType": "image/svg+xml",
+                        "sizeBytes": 0,
+                        "modifiedAtMs": 0,
+                        "exists": false,
+                        "tooLargeForInline": false,
+                    ],
+                ]
+                totalBytes = Int64(cssSize + chartSize + bigJsonSize)
+            } else if filePath.hasSuffix("/walkthrough.md") {
+                let chartSize = previewWorkspaceChartPNG.count
+                let detailSize = previewWorkspaceDetailMD.utf8.count
+                dependencies = [
+                    [
+                        "reference": "./chart.png",
+                        "path": "\(dir)/chart.png",
+                        "name": "chart.png",
+                        "kind": "image",
+                        "mimeType": "image/png",
+                        "sizeBytes": chartSize,
+                        "modifiedAtMs": nowMs - 25_000,
+                        "exists": true,
+                        "tooLargeForInline": false,
+                    ],
+                    [
+                        "reference": "./detail.md",
+                        "path": "\(dir)/detail.md",
+                        "name": "detail.md",
+                        "kind": "document",
+                        "mimeType": "text/markdown",
+                        "sizeBytes": detailSize,
+                        "modifiedAtMs": nowMs - 180_000,
+                        "exists": true,
+                        "tooLargeForInline": false,
+                    ],
+                ]
+                totalBytes = Int64(chartSize + detailSize)
+            } else {
+                dependencies = []
+                totalBytes = 0
+            }
+            receive?([
+                "type": "host.shared_workspace.dependencies.result",
+                "requestId": object["requestId"]!,
+                "ok": true,
+                "path": filePath,
+                "dependencies": dependencies,
+                "totalBytes": totalBytes,
+                "truncated": false,
+            ], "ctl")
         } else if object["type"] as? String == "host.shared_workspace.read_file", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
             let filePath = object["path"] as? String ?? "/Projects/orbis/spec.md"
             let name = (filePath as NSString).lastPathComponent
             let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-            if filePath.hasSuffix(".png") {
+            if filePath.hasSuffix("/metrics-big.json") {
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!,
+                          "ok": false, "tooLarge": true, "path": filePath, "name": name,
+                          "mimeType": "application/json", "previewKind": "text",
+                          "sizeBytes": 2_450_000, "modifiedAtMs": nowMs - 90_000], "ctl")
+            } else if filePath.hasSuffix("/missing-logo.svg") {
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!,
+                          "ok": false, "path": filePath, "name": name, "error": "File not found"], "ctl")
+            } else if filePath.hasSuffix("/dashboard.html") || filePath.hasSuffix(".html") {
+                let html = previewWorkspaceDashboardHTML
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "path": filePath, "name": name, "mimeType": "text/html; charset=utf-8", "previewKind": "html",
+                          "sizeBytes": html.utf8.count, "modifiedAtMs": nowMs - 10_000, "encoding": "utf8", "content": html], "ctl")
+            } else if filePath.hasSuffix("/styles.css") || filePath.hasSuffix(".css") {
+                let css = previewWorkspaceDashboardCSS
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "path": filePath, "name": name, "mimeType": "text/css; charset=utf-8", "previewKind": "text",
+                          "sizeBytes": css.utf8.count, "modifiedAtMs": nowMs - 45_000, "encoding": "utf8", "content": css], "ctl")
+            } else if filePath.hasSuffix("/chart.png") {
+                let chartPng = previewWorkspaceChartPNG
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "path": filePath, "name": name, "mimeType": "image/png", "previewKind": "image",
+                          "sizeBytes": chartPng.count, "modifiedAtMs": nowMs - 25_000, "encoding": "base64", "content": chartPng.base64EncodedString()], "ctl")
+            } else if filePath.hasSuffix(".png") {
                 let isDark = filePath.contains("dark")
                 let pngData = UIGraphicsImageRenderer(size: CGSize(width: 480, height: 320)).pngData { ctx in
                     (isDark ? UIColor(red: 0.14, green: 0.15, blue: 0.17, alpha: 1) : UIColor(red: 0.90, green: 0.92, blue: 0.95, alpha: 1)).setFill()
@@ -2061,6 +2633,16 @@ private final class PreviewTransport: OrbisTransport {
                 receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
                           "path": filePath, "name": name, "mimeType": "application/pdf", "previewKind": "pdf",
                           "sizeBytes": pdfData.count, "modifiedAtMs": nowMs - 2_100_000, "encoding": "base64", "content": pdfData.base64EncodedString()], "ctl")
+            } else if filePath.hasSuffix("/walkthrough.md") {
+                let md = previewWorkspaceWalkthroughMD
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "path": filePath, "name": name, "mimeType": "text/markdown", "previewKind": "text",
+                          "sizeBytes": md.utf8.count, "modifiedAtMs": nowMs - 15_000, "encoding": "utf8", "content": md], "ctl")
+            } else if filePath.hasSuffix("/detail.md") {
+                let md = previewWorkspaceDetailMD
+                receive?(["type": "host.shared_workspace.read_file.result", "requestId": object["requestId"]!, "ok": true,
+                          "path": filePath, "name": name, "mimeType": "text/markdown", "previewKind": "text",
+                          "sizeBytes": md.utf8.count, "modifiedAtMs": nowMs - 180_000, "encoding": "utf8", "content": md], "ctl")
             } else {
                 let text = filePath.hasSuffix(".md")
                     ? "# 工作区设计说明\n\n- **半屏轻扫**：边看聊天边预览电脑产物\n- **沉浸预览**：支持图片双指缩放、PDF 连续翻页、Markdown 渲染\n- **围绕文件提问**：底栏直接 `@path` 发给 Codex，无需切回对话"
@@ -2103,6 +2685,20 @@ private final class PreviewTransport: OrbisTransport {
             workspaceRenames[oldPath] = newName
             receive?(["type": "host.shared_workspace.rename.result", "requestId": object["requestId"]!, "ok": true,
                       "path": oldPath, "newPath": "\(parent)/\(newName)"], "ctl")
+        } else if object["type"] as? String == "artifact.read", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace"),
+                  let transferId = object["transferId"] as? String,
+                  let data = previewDownloadPayloads[transferId],
+                  let offset = sessionInteger(object["offset"]),
+                  let length = sessionInteger(object["length"]).map(Int.init) {
+            let start = Int(offset)
+            let end = min(data.count, start + length)
+            if start >= 0, end > start,
+               let chunk = try? ArtifactChunk(runtimeId: "preview-host", transferId: transferId, offset: offset, bytes: Data(data[start..<end])).encoded() {
+                receive?(["type": "_artifact.chunk", "data": chunk], "ctl")
+            }
+        } else if object["type"] as? String == "artifact.done", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace"),
+                  let transferId = object["transferId"] as? String {
+            previewDownloadPayloads.removeValue(forKey: transferId)
         } else if object["type"] as? String == "session.browse" {
             let path = object["path"] as? String
             if ProcessInfo.processInfo.arguments.contains("--preview-chat-path-mention") {
@@ -2307,6 +2903,26 @@ private final class PreviewTransport: OrbisTransport {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     self.receive?(["type": "runtime.offline", "runtimeId": runtime], "ctl")
                 }
+            } else if type == "file.download", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace"),
+                      let commandId = object["commandId"] as? String {
+                let rawPath = command["path"] as? String ?? "/Projects/orbis/outputs/dashboard.html"
+                let resolvedPath = messageFileReferenceId(rawPath) != nil ? "/Projects/orbis/outputs/dashboard.html" : rawPath
+                let name = (resolvedPath as NSString).lastPathComponent
+                let data = previewWorkspaceDownloadData(for: resolvedPath)
+                let sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                let transferId = "preview-dl-" + UUID().uuidString
+                previewDownloadPayloads[transferId] = data
+                receive?([
+                    "type": "artifact.started",
+                    "commandId": commandId,
+                    "transferId": transferId,
+                    "offset": 0,
+                    "artifact": [
+                        "fileName": name.isEmpty ? "file.dat" : name,
+                        "size": data.count,
+                        "sha256": sha256,
+                    ],
+                ], "ctl")
             }
         }
     }
@@ -2556,6 +3172,37 @@ private final class PreviewTransport: OrbisTransport {
                     message("native-reader-reply", role: "assistant", text: (1...24).map { "保留阅读正文 \($0)" }.joined(separator: "\n\n"))]
             }
             return transcript
+        }
+        if ProcessInfo.processInfo.arguments.contains("--preview-workspace-nav") {
+            let agyText = """
+            已完成新版分析仪表盘与说明文档，可直接点击打开或在工作区查看整组产物：
+
+            - 交互报告：[dashboard.html](file:///Projects/orbis/outputs/dashboard.html#L10-L20)
+            - 架构说明：[walkthrough.md](file:///Projects/orbis/outputs/walkthrough.md)
+            - 指标图表：[chart.png](outputs/chart.png)
+            - 核心代码：[SharedWorkspace.swift](SharedWorkspace.swift)
+            """
+            return [
+                message("ws-nav-user", role: "user", text: "生成新版分析仪表盘与说明文档，并汇总所有产物链接。"),
+                [
+                    "messageId": "ws-nav-agy",
+                    "role": "assistant",
+                    "timestamp": 1793232000001,
+                    "content": [
+                        ["type": "text", "text": agyText],
+                        [
+                            "type": "render",
+                            "renderKind": "file_reference",
+                            "purpose": "output",
+                            "text": "dashboard.html",
+                            "file": [
+                                "fileName": "dashboard.html",
+                                "referenceId": "orbis-message-file:" + String(repeating: "a", count: 64),
+                            ],
+                        ],
+                    ],
+                ],
+            ]
         }
         let base = [message("m1", role: "user", text: "把 iOS 的 UI 和交互体验对齐到 Android，一个页面一个页面做。"),
          ["messageId": "m2", "role": "assistant", "timestamp": 1793232000001, "content": [

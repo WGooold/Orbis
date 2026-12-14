@@ -849,10 +849,17 @@ describe("host end-to-end over relay", () => {
     const paths = { pi: join(stateDir, "pi"), codex: join(stateDir, "codex"), dsh: join(stateDir, "dsh") };
     const providers = new ProviderManager(stateDir, paths);
     await providers.save("pi", "custom", "Custom", { apiKey: "never-send-this", baseUrl: "https://example.com/v1", api: "openai-completions", models: [{ id: "model" }] }, true, false, { notes: "private-notes-never-send", usageScript: { enabled: false, language: "javascript", timeout: 10, code: "private-script-never-send" } });
+    const agyQuota = { checkedAt: 101, windows: [{ name: "five_hour" as const, remainingPercent: 40, resetsAt: 200 },
+      { name: "seven_day" as const, remainingPercent: 70, resetsAt: 300 }], pools: [{ id: "gemini-pro", label: "Gemini", windows: [
+        { name: "five_hour" as const, remainingPercent: 40, resetsAt: 200 }, { name: "seven_day" as const, remainingPercent: 70, resetsAt: 300 },
+      ] }] };
+    let agyQuotaEnabled = true;
+    const queryAgySubscription = vi.fn(async () => agyQuota);
     host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir, reconnect: false, lan: false, providers,
       createAgyRuntime: () => new AgyRuntime(async () => { throw new Error("fixture AGY process is not started"); }),
       agyCredentialConfigured: () => true, agyCredentialVerified: () => true,
-      agyAuthenticationMethod: () => "native_oauth" });
+      agyAuthenticationMethod: () => "native_oauth", agySubscriptionSupported: () => agyQuotaEnabled,
+      queryAgySubscription });
     await host.start();
     const opened = await host!.openPairingWindow();
     const connected = await TestDevice.connect({ relayUrl: relay!.url, relayHttpBase: relay!.url.replace(/^ws/u, "http"),
@@ -872,21 +879,26 @@ describe("host end-to-end over relay", () => {
     expect(JSON.stringify(list)).not.toContain("never-send-this");
     expect(JSON.stringify(list)).not.toContain("private-notes-never-send");
     expect(JSON.stringify(list)).not.toContain("private-script-never-send");
-    // AGY-18: even a verified OAuth login advertises no quota; stale clients get a terminal reply.
+    // AGY-23: verified Google OAuth advertises and serves subscription quota; non-subscription auth rejects locally.
     device.sendData(JSON.stringify({ type: "provider.list", protocolVersion: PROTOCOL_VERSION, requestId: "agy-list", kind: "agy" }));
     expect(await device.receiveReply("agy-list")).toMatchObject({ type: "provider.result", kind: "agy",
-      providers: [{ id: "antigravity", enabled: true, subscriptionSupported: false }] });
+      providers: [{ id: "antigravity", enabled: true, subscriptionSupported: true }] });
     device.sendData(JSON.stringify({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "agy-provider-state", scope: "host", domains: ["providers"] }));
     expect(await device.receiveReply("agy-provider-state")).toMatchObject({ type: "agent.state.snapshot", domains: [
       { domain: "providers", value: { providers: expect.arrayContaining([expect.objectContaining({
-        agentKind: "agy", authenticated: true, profiles: [expect.objectContaining({ id: "antigravity", subscriptionSupported: false })],
+        agentKind: "agy", authenticated: true, profiles: [expect.objectContaining({ id: "antigravity", subscriptionSupported: true })],
       })]) } },
     ] });
     device.sendData(JSON.stringify({ type: "provider.subscription", protocolVersion: PROTOCOL_VERSION, requestId: "agy-quota", kind: "agy", id: "antigravity" }));
-    const agyQuotaReply = await device.receiveReply("agy-quota");
-    expect(agyQuotaReply).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota", kind: "agy", id: "antigravity",
-      error: "Antigravity 不支持查询订阅配额" });
-    expect(agyQuotaReply).not.toHaveProperty("quota");
+    expect(await device.receiveReply("agy-quota")).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota", kind: "agy", id: "antigravity", quota: agyQuota });
+    expect(queryAgySubscription).toHaveBeenCalledOnce();
+    agyQuotaEnabled = false;
+    device.sendData(JSON.stringify({ type: "provider.subscription", protocolVersion: PROTOCOL_VERSION, requestId: "agy-quota-unsupported", kind: "agy", id: "antigravity" }));
+    const agyQuotaUnsupported = await device.receiveReply("agy-quota-unsupported");
+    expect(agyQuotaUnsupported).toMatchObject({ type: "provider.subscription.result", requestId: "agy-quota-unsupported", kind: "agy", id: "antigravity",
+      error: "当前 Antigravity 认证不提供 Google 账号订阅配额" });
+    expect(agyQuotaUnsupported).not.toHaveProperty("quota");
+    agyQuotaEnabled = true;
     // ADR-0064 (v0.1.30): retired voice.cleanup.provider.request returns unavailable immediately so 0.1.30 clients fall back cleanly.
     device.sendData(JSON.stringify({ type: "voice.cleanup.provider.request", protocolVersion: PROTOCOL_VERSION, requestId: "voice-providers", action: "providers" }));
     expect(await device.receiveReply("voice-providers")).toEqual({ type: "voice.cleanup.provider.result", protocolVersion: PROTOCOL_VERSION, requestId: "voice-providers", error: "unavailable" });
@@ -2100,6 +2112,139 @@ describe("host end-to-end over relay", () => {
     if (!("payload" in data)) throw new Error("preview chunk missing");
     expect(data.channel).toEqual("bulk");
     expect(Buffer.from(decodeArtifactChunkFrame(data.payload).data).toString()).toEqual(text);
+  }, 15_000);
+
+  it("handles host.shared_workspace.locate, dependencies (including orbis-message-file:), and modified-time sort over E2E", async () => {
+    expect(channelForDeviceMessage({ type: "host.shared_workspace.locate.result" })).toBe("msg");
+    expect(channelForDeviceMessage({ type: "host.shared_workspace.dependencies.result" })).toBe("msg");
+
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-sw-locate-e2e-"));
+    relay = await startRelay(stateDir);
+    const cwd = await realpath(stateDir);
+    const reportsDir = join(cwd, "reports");
+    await mkdir(reportsDir, { recursive: true });
+    await writeFile(join(reportsDir, "style.css"), "body { color: #111; }", "utf8");
+    await writeFile(join(reportsDir, "chart.png"), Buffer.from("png-bytes"));
+    const reportPath = join(reportsDir, "report.html");
+    await writeFile(reportPath, `<link rel="stylesheet" href="./style.css"><img src="./chart.png">`, "utf8");
+
+    const tOld = new Date(1_700_000_010_000);
+    const tMid = new Date(1_700_000_020_000);
+    const tNew = new Date(1_700_000_030_000);
+    await utimes(join(reportsDir, "style.css"), tOld, tOld);
+    await utimes(join(reportsDir, "chart.png"), tNew, tNew);
+    await utimes(reportPath, tMid, tMid);
+
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      reconnect: false,
+      lan: false,
+      probeIntervalMs: 0,
+    });
+    await host.start();
+    const paired = await pairDevice({ relay, host });
+    device = paired.device;
+    await device.openChannel("relay", paired.pskRoot, host.hostId, host.hostId);
+    await readMatching(device, msg => msg.type === "device.path");
+    device.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_MESSAGE_RENDER] }));
+    await readMatching(device, msg => msg.type === "device.ready");
+
+    const descriptor = host.loopback?.descriptor;
+    if (!descriptor) throw new Error("loopback descriptor missing");
+    runtime = await TestRuntime.connect({
+      url: descriptor.url,
+      token: descriptor.token,
+      metadata: { runtimeId: "pi-sw-locate-fixture", name: "Pi", cwd, status: "idle", sessionId: "sw-locate-session" },
+    });
+    await runtime.next();
+    await readMatching(device, msg => msg.type === "runtime.online");
+
+    const message: ChatMessage = {
+      messageId: "delivery-html",
+      role: "assistant",
+      timestamp: 1,
+      content: [{ type: "text", text: "[HTML 报告](reports/report.html)" }],
+    };
+    runtime.publish(1, { type: "message.finished", message });
+    const outcome = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => (msg.event as RuntimeEvent | undefined)?.type === "message.finished"));
+    if (outcome.type !== "runtime.event" || outcome.event.type !== "message.finished") throw new Error("completed reply missing");
+    const file = outcome.event.message.content.find(block => block.type === "render" && block.purpose === "output");
+    if (file?.type !== "render" || !file.file?.referenceId) throw new Error("reference missing");
+    const referenceId = file.file.referenceId;
+
+    // 1. Locate via orbis-message-file: referenceId with sort="modified"
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.locate",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-loc-ref",
+      path: referenceId,
+      sort: "modified",
+    }));
+    const locRes = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.locate.result" && msg.requestId === "req-loc-ref"));
+    if (locRes.type !== "host.shared_workspace.locate.result") throw new Error("unexpected");
+    expect(locRes.ok).toBe(true);
+    expect(locRes.kind).toBe("file");
+    expect(locRes.resolvedPath).toBe(reportPath);
+    expect(locRes.directoryPath).toBe(reportsDir);
+    expect(locRes.entry?.path).toBe(reportPath);
+    expect(locRes.sort).toBe("modified");
+    expect(locRes.entries.map(e => e.name)).toEqual(["chart.png", "report.html", "style.css"]);
+
+    // 2. Dependencies via orbis-message-file: referenceId
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.dependencies",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-deps-ref",
+      path: referenceId,
+    }));
+    const depsRes = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.dependencies.result" && msg.requestId === "req-deps-ref"));
+    if (depsRes.type !== "host.shared_workspace.dependencies.result") throw new Error("unexpected");
+    expect(depsRes.ok).toBe(true);
+    expect(depsRes.path).toBe(reportPath);
+    expect(depsRes.dependencies.map(d => d.name)).toEqual(["style.css", "chart.png"]);
+    expect(depsRes.totalBytes).toBe(Buffer.byteLength("body { color: #111; }") + Buffer.byteLength("png-bytes"));
+
+    // 3. Unknown orbis-message-file: referenceId rejected cleanly on both locate & dependencies
+    const bogusRef = `orbis-message-file:${"0".repeat(64)}`;
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.locate",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-loc-bad",
+      path: bogusRef,
+    }));
+    const locBad = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.locate.result" && msg.requestId === "req-loc-bad"));
+    if (locBad.type !== "host.shared_workspace.locate.result") throw new Error("unexpected");
+    expect(locBad.ok).toBe(false);
+    expect(locBad.error).toBe("目标文件不可用");
+
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.dependencies",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-deps-bad",
+      path: bogusRef,
+    }));
+    const depsBad = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.dependencies.result" && msg.requestId === "req-deps-bad"));
+    if (depsBad.type !== "host.shared_workspace.dependencies.result") throw new Error("unexpected");
+    expect(depsBad.ok).toBe(false);
+    expect(depsBad.error).toBe("目标文件不可用");
+
+    // 4. host.shared_workspace.list forwards sort="modified"
+    device.sendData(JSON.stringify({
+      type: "host.shared_workspace.list",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-list-mod",
+      path: reportsDir,
+      sort: "modified",
+    }));
+    const listRes = RelayToDeviceMessageSchema.parse(await readMatching(device, msg => msg.type === "host.shared_workspace.list.result" && msg.requestId === "req-list-mod"));
+    if (listRes.type !== "host.shared_workspace.list.result") throw new Error("unexpected");
+    expect(listRes.ok).toBe(true);
+    expect(listRes.sort).toBe("modified");
+    expect(listRes.entries.map(e => e.name)).toEqual(["chart.png", "report.html", "style.css"]);
   }, 15_000);
 
   // FILE-PREVIEW-02/03 / SC116, SC118, SC122, SC126: exercise actual E2E envelopes and the existing receiver-driven path.

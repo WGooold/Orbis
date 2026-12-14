@@ -19,6 +19,7 @@ struct ChatNativeTranscriptEnvironment {
         let enabled: Bool
         let keyboardNavigation: Bool
         let botChatIdentity: OrbisBotChatIdentity?
+        let hasOpenWorkspacePath: Bool
     }
 
     struct ReconfigurationKey: Equatable {
@@ -31,6 +32,7 @@ struct ChatNativeTranscriptEnvironment {
     let storeReference: OrbisStore?
     let fileActions: FileTransfers?
     let openFilePreview: ((UUID) -> Void)?
+    let openWorkspacePath: ((String, Bool) -> Void)?
     let downloadFlight: DownloadFlight?
     let sendFlight: MessageSendFlight?
     let visualActivity: ChatVisualActivity?
@@ -55,6 +57,7 @@ struct ChatNativeTranscriptEnvironment {
             .environment(\.orbisStoreReference, storeReference)
             .environment(\.orbisFileActions, fileActions)
             .environment(\.openChatFilePreview, openFilePreview)
+            .environment(\.openWorkspacePath, openWorkspacePath)
             .environment(\.downloadFlight, downloadFlight)
             .environment(\.messageSendFlight, sendFlight)
             .environment(\.chatVisualActivity, visualActivity)
@@ -86,6 +89,7 @@ struct ChatNativeTranscriptEnvironmentReader<Content: View>: View {
     @Environment(\.orbisStoreReference) private var storeReference
     @Environment(\.orbisFileActions) private var fileActions
     @Environment(\.openChatFilePreview) private var openFilePreview
+    @Environment(\.openWorkspacePath) private var openWorkspacePath
     @Environment(\.downloadFlight) private var downloadFlight
     @Environment(\.messageSendFlight) private var sendFlight
     @Environment(\.chatVisualActivity) private var visualActivity
@@ -118,8 +122,10 @@ struct ChatNativeTranscriptEnvironmentReader<Content: View>: View {
                           layoutDirection: layoutDirection, dynamicTypeSize: dynamicTypeSize,
                           displayScale: displayScale, enabled: enabled,
                           keyboardNavigation: keyboardNavigation,
-                          botChatIdentity: botChatIdentity),
+                          botChatIdentity: botChatIdentity,
+                          hasOpenWorkspacePath: openWorkspacePath != nil),
             overlay: overlay, storeReference: storeReference, fileActions: fileActions, openFilePreview: openFilePreview,
+            openWorkspacePath: openWorkspacePath,
             downloadFlight: downloadFlight, sendFlight: sendFlight,
             visualActivity: visualActivity, interactions: interactions, readingInteraction: readingInteraction))
     }

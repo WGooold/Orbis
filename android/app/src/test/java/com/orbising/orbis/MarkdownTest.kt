@@ -206,4 +206,89 @@ class MarkdownTest {
         assertTrue(rendered.getLinkAnnotations(0, rendered.length).isEmpty())
         assertFalse(markdownFileLinkPath("/tmp/file\n.txt") != null)
     }
+
+    @Test
+    fun `markdownFileLinkPath normalizes file urls relative paths unicode and rejects non-local schemes`() {
+        assertEquals("/Users/demo/notes.md", markdownFileLinkPath("file:///Users/demo/notes.md"))
+        assertEquals("/Users/demo/notes.md", markdownFileLinkPath("file:///Users/demo/notes.md#L10-L20"))
+        assertEquals("/Users/demo/notes.md", markdownFileLinkPath("file://localhost/Users/demo/notes.md?raw=1#L5"))
+        assertEquals("/Users/demo/My Report 中文.md", markdownFileLinkPath("file:///Users/demo/My%20Report%20%E4%B8%AD%E6%96%87.md#L3"))
+        assertEquals("/Users/demo/中文 报告.md", markdownFileLinkPath("file:///Users/demo/中文 报告.md#L12-L18"))
+        assertEquals("C:/Users/demo/app.kt", markdownFileLinkPath("file:///C:/Users/demo/app.kt#L10"))
+        assertEquals("C:/Users/demo/app.kt", markdownFileLinkPath("file:///C%3A/Users/demo/app.kt#L10"))
+        assertEquals("/Users/demo/app.kt", markdownFileLinkPath("/Users/demo/app.kt:42:10"))
+        assertEquals("C:\\work\\app.kt", markdownFileLinkPath("C:\\work\\app.kt:42-50"))
+        assertEquals("docs/adr/0051.md", markdownFileLinkPath("docs/adr/0051.md"))
+        assertEquals("./notes.md", markdownFileLinkPath("./notes.md"))
+        assertEquals("../foo/bar.ts", markdownFileLinkPath("../foo/bar.ts#L5"))
+        assertEquals("output/", markdownFileLinkPath("output/"))
+        assertEquals("README.md", markdownFileLinkPath("README.md:10"))
+
+        assertEquals(null, markdownFileLinkPath("http://example.com/a.md"))
+        assertEquals(null, markdownFileLinkPath("https://example.com/a.md"))
+        assertEquals(null, markdownFileLinkPath("mailto:person@example.test"))
+        assertEquals(null, markdownFileLinkPath("tel:+123456"))
+        assertEquals(null, markdownFileLinkPath("tel:12345"))
+        assertEquals(null, markdownFileLinkPath("data:text/html,hello"))
+        assertEquals(null, markdownFileLinkPath("blob:https://example.com/123"))
+        assertEquals(null, markdownFileLinkPath("javascript:alert(1)"))
+        assertEquals(null, markdownFileLinkPath("about:blank"))
+        assertEquals(null, markdownFileLinkPath("sandbox:/mnt/data/report.pdf"))
+        assertEquals(null, markdownFileLinkPath("//example.test/file.txt"))
+        assertEquals(null, markdownFileLinkPath("#section-anchor"))
+        assertEquals(null, markdownFileLinkPath("?query=only"))
+        assertEquals(null, markdownFileLinkPath("file:///tmp/bad%0aline.txt"))
+        assertEquals(null, markdownFileLinkPath("custom+scheme:payload"))
+    }
+
+    @Test
+    fun `extractMessageWorkspaceDirectoryGroups counts non-code links resolves relative paths and sorts top 3`() {
+        val msgRef = "orbis-message-file:" + "b".repeat(64)
+        val md = """
+            Rendered outputs:
+            - [one](file:///Users/demo/project/out/a.png#L1)
+            - [one dup](/Users/demo/project/out/a.png)
+            - ![two](./out/b.png)
+            - [three](out/c.png)
+            - [dir link](out/)
+            - [ref](<$msgRef>)
+
+            Docs:
+            - [doc1](docs/a.md#L10)
+            - [doc2](docs/b.md)
+
+            Extras:
+            - [s1](/Users/demo/project/src/a.kt)
+            - [s2](/Users/demo/project/src/b.kt)
+            - [t1](/Users/demo/project/tests/a.kt)
+            - [t2](/Users/demo/project/tests/b.kt)
+            - [single](/Users/demo/project/solo/only.txt)
+
+            Inline code `[ignored1](/Users/demo/project/code/a.txt)` and `[ignored2](/Users/demo/project/code/b.txt)`.
+
+            ```markdown
+            [fenced1](/Users/demo/project/code/c.txt)
+            [fenced2](/Users/demo/project/code/d.txt)
+            ```
+        """.trimIndent()
+
+        val groups = extractMessageWorkspaceDirectoryGroups(listOf(md), cwd = "/Users/demo/project")
+        assertEquals(
+            listOf(
+                WorkspaceDirectoryGroup("/Users/demo/project/out", "out", 3),
+                WorkspaceDirectoryGroup("/Users/demo/project/docs", "docs", 2),
+                WorkspaceDirectoryGroup("/Users/demo/project/src", "src", 2),
+            ),
+            groups,
+        )
+    }
+
+    @Test
+    fun `extractHtmlImageSources parses quoted and unquoted img tags`() {
+        val html = """<p><img src="./shot 1.png" alt="Preview"><img src='assets/b.jpg' /></p>"""
+        assertEquals(
+            listOf("./shot 1.png" to "Preview", "assets/b.jpg" to ""),
+            extractHtmlImageSources(html),
+        )
+    }
 }

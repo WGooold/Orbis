@@ -1129,21 +1129,68 @@ internal class HostConnection(
     }
 
     private data class SharedWorkspaceThumbTask(val key: String, val path: String)
+    private data class PendingSharedWorkspaceLocate(
+        val reqId: String,
+        val rawPath: String,
+        val openPreviewIfFile: Boolean,
+    )
+    private data class CachedSharedWorkspaceResource(
+        val bytes: ByteArray,
+        val mimeType: String?,
+    )
     private val sharedWorkspaceThumbLock = Any()
     private val sharedWorkspaceThumbActive = HashSet<String>()
     private val sharedWorkspaceThumbQueue = ArrayDeque<SharedWorkspaceThumbTask>()
     private val sharedWorkspaceThumbOrder = java.util.LinkedList<String>()
+    private val sharedWorkspaceResourceCacheLock = Any()
+    private val sharedWorkspaceResourceCache = LinkedHashMap<String, CachedSharedWorkspaceResource>(16, 0.75f, true)
+    private var sharedWorkspaceResourceCacheBytes = 0L
+    private val sharedWorkspaceResourcePending =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<String, (SharedWorkspaceResourceFetchResult) -> Unit>>()
     @Volatile private var sharedWorkspaceRootsReqId: String? = null
     @Volatile private var sharedWorkspaceReadReqId: String? = null
     @Volatile private var sharedWorkspaceMutateReqId: String? = null
+    @Volatile private var sharedWorkspaceLocatePending: PendingSharedWorkspaceLocate? = null
+    @Volatile private var sharedWorkspaceDependenciesReqId: String? = null
 
     private fun resetSharedWorkspacePending(clearActiveThumbs: Boolean) {
         sharedWorkspaceRootsReqId = null
         sharedWorkspaceReadReqId = null
         sharedWorkspaceMutateReqId = null
+        sharedWorkspaceLocatePending = null
+        sharedWorkspaceDependenciesReqId = null
         synchronized(sharedWorkspaceThumbLock) {
             sharedWorkspaceThumbQueue.clear()
             if (clearActiveThumbs) sharedWorkspaceThumbActive.clear()
+        }
+        val keys = sharedWorkspaceResourcePending.keys().toList()
+        for (key in keys) {
+            sharedWorkspaceResourcePending.remove(key)?.second?.invoke(SharedWorkspaceResourceFetchResult.Error(null))
+        }
+    }
+
+    private fun putSharedWorkspaceResourceCache(key: String, bytes: ByteArray, mimeType: String?) {
+        val maxTotalBytes = 16L * 1024L * 1024L
+        if (bytes.size > 8 * 1024 * 1024) return
+        val cachedPaths: Set<String>
+        synchronized(sharedWorkspaceResourceCacheLock) {
+            val prev = sharedWorkspaceResourceCache.remove(key)
+            if (prev != null) sharedWorkspaceResourceCacheBytes -= prev.bytes.size.toLong()
+            sharedWorkspaceResourceCache[key] = CachedSharedWorkspaceResource(bytes, mimeType)
+            sharedWorkspaceResourceCacheBytes += bytes.size.toLong()
+            while (sharedWorkspaceResourceCacheBytes > maxTotalBytes && sharedWorkspaceResourceCache.isNotEmpty()) {
+                val iter = sharedWorkspaceResourceCache.entries.iterator()
+                val oldest = iter.next()
+                sharedWorkspaceResourceCacheBytes -= oldest.value.bytes.size.toLong()
+                iter.remove()
+            }
+            cachedPaths = sharedWorkspaceResourceCache.keys
+                .asSequence()
+                .filter { '\u0000' !in it }
+                .toSet()
+        }
+        if (mutableState.value.sharedWorkspaceCachedPaths != cachedPaths) {
+            updateState { it.copy(sharedWorkspaceCachedPaths = cachedPaths) }
         }
     }
 
@@ -1170,25 +1217,54 @@ internal class HostConnection(
         if (current.sharedWorkspaceLoading || current.sharedWorkspaceLoadingMore || !current.sharedWorkspaceTruncated) return
         val targetPath = current.sharedWorkspaceCurrentPath
         if (targetPath.isBlank()) return
-        listSharedWorkspace(targetPath, current.sharedWorkspaceSearchQuery, current.sharedWorkspaceEntries.size)
+        listSharedWorkspace(targetPath, current.sharedWorkspaceSearchQuery, current.sharedWorkspaceEntries.size, current.sharedWorkspaceSort)
     }
 
-    fun listSharedWorkspace(path: String, query: String = "", offset: Int = 0) {
+    fun setSharedWorkspaceSort(sort: String) {
+        val nextSort = normalizeSharedWorkspaceSort(sort)
+        val current = mutableState.value
+        if (current.sharedWorkspaceSort == nextSort) return
+        updateState { it.copy(sharedWorkspaceSort = nextSort) }
+        if (current.sharedWorkspaceCurrentPath.isNotEmpty()) {
+            listSharedWorkspace(current.sharedWorkspaceCurrentPath, current.sharedWorkspaceSearchQuery, 0, nextSort)
+        }
+    }
+
+    fun toggleSharedWorkspaceSort() {
+        val nextSort = if (mutableState.value.sharedWorkspaceSort == "modified") "name" else "modified"
+        setSharedWorkspaceSort(nextSort)
+    }
+
+    fun listSharedWorkspace(
+        path: String,
+        query: String = "",
+        offset: Int = 0,
+        sort: String = mutableState.value.sharedWorkspaceSort,
+    ) {
         val current = mutableState.value
         if (!current.e2eReady || current.connection != RelayConnection.ONLINE || !current.supportsSharedWorkspace) return
         val trimmedPath = path.trim()
         val trimmedQuery = query.trim()
         val safeOffset = offset.coerceAtLeast(0)
+        val effectiveSort = normalizeSharedWorkspaceSort(sort)
         val reqId = connectionRequestId()
         val owner = generation
         val folderChanged = trimmedPath.isNotEmpty() && current.sharedWorkspaceCurrentPath != trimmedPath
-        val isAppend = safeOffset > 0 && !folderChanged
+        val sortChanged = effectiveSort != current.sharedWorkspaceSort
+        val isAppend = safeOffset > 0 && !folderChanged && !sortChanged
         if (folderChanged) {
             synchronized(sharedWorkspaceThumbLock) { sharedWorkspaceThumbQueue.clear() }
         }
-        val cacheKey = sharedWorkspaceDirCacheKey(trimmedPath)
+        val cacheKey = sharedWorkspaceDirCacheKey(trimmedPath, effectiveSort)
         val cached = if (!isAppend && trimmedQuery.isEmpty() && trimmedPath.isNotEmpty()) current.sharedWorkspaceDirectoryCache[cacheKey] else null
-        val req = buildSharedWorkspaceListPayload(PROTOCOL_VERSION, reqId, trimmedPath, trimmedQuery, if (isAppend) safeOffset else 0)
+        val req = buildSharedWorkspaceListPayload(
+            PROTOCOL_VERSION,
+            reqId,
+            trimmedPath,
+            trimmedQuery,
+            if (isAppend) safeOffset else 0,
+            effectiveSort,
+        )
         updateState { prev ->
             if (isAppend) {
                 prev.copy(
@@ -1197,6 +1273,7 @@ internal class HostConnection(
                     sharedWorkspaceLoadingMore = true,
                     sharedWorkspaceError = null,
                     sharedWorkspaceSearchQuery = trimmedQuery,
+                    sharedWorkspaceSort = effectiveSort,
                 )
             } else {
                 val nextEntries = when {
@@ -1228,6 +1305,7 @@ internal class HostConnection(
                     sharedWorkspaceCurrentPath = if (trimmedPath.isNotEmpty()) trimmedPath else prev.sharedWorkspaceCurrentPath,
                     sharedWorkspaceParentPath = nextParent,
                     sharedWorkspaceSearchQuery = trimmedQuery,
+                    sharedWorkspaceSort = effectiveSort,
                     sharedWorkspaceEntries = nextEntries,
                     sharedWorkspaceTruncated = nextTruncated,
                     sharedWorkspaceTotalEntries = nextTotal,
@@ -1252,13 +1330,26 @@ internal class HostConnection(
         val reqId = connectionRequestId()
         val owner = generation
         sharedWorkspaceReadReqId = reqId
+        if (current.sharedWorkspaceDependenciesPath != path) {
+            sharedWorkspaceDependenciesReqId = null
+        }
         val req = buildSharedWorkspaceReadFilePayload(
             PROTOCOL_VERSION,
             reqId,
             path,
             maxBytes = 1536 * 1024,
         )
-        updateState { it.copy(sharedWorkspacePreviewLoading = true, sharedWorkspaceError = null) }
+        updateState { prev ->
+            val clearDeps = prev.sharedWorkspaceDependenciesPath != path
+            prev.copy(
+                sharedWorkspacePreviewLoading = true,
+                sharedWorkspaceError = null,
+                sharedWorkspaceDependencies = if (clearDeps) emptyList() else prev.sharedWorkspaceDependencies,
+                sharedWorkspaceDependenciesPath = if (clearDeps) null else prev.sharedWorkspaceDependenciesPath,
+                sharedWorkspaceDependenciesLoading = if (clearDeps) false else prev.sharedWorkspaceDependenciesLoading,
+                sharedWorkspaceDependenciesTotalBytes = if (clearDeps) 0L else prev.sharedWorkspaceDependenciesTotalBytes,
+            )
+        }
         if (!relay.sendDeviceMessage(req)) {
             if (sharedWorkspaceReadReqId == reqId) sharedWorkspaceReadReqId = null
             updateState { it.copy(sharedWorkspacePreviewLoading = false, sharedWorkspaceError = L10n.tr("请求响应较慢，点击重试")) }
@@ -1274,6 +1365,117 @@ internal class HostConnection(
                     sharedWorkspaceError = if (st.sharedWorkspacePreviewFile == null) L10n.tr("请求响应较慢，点击重试") else st.sharedWorkspaceError,
                 )
             }
+        }
+    }
+
+    fun fetchSharedWorkspaceResource(
+        path: String,
+        maxBytes: Int = 1536 * 1024,
+        thumbnailMaxPx: Int? = null,
+        onResult: (SharedWorkspaceResourceFetchResult) -> Unit,
+    ) {
+        val trimmed = path.trim()
+        if (trimmed.isEmpty()) {
+            onResult(SharedWorkspaceResourceFetchResult.Error(null))
+            return
+        }
+        val cacheKey = if (thumbnailMaxPx != null) "$trimmed\u0000t:$thumbnailMaxPx" else trimmed
+        val cached = synchronized(sharedWorkspaceResourceCacheLock) { sharedWorkspaceResourceCache[cacheKey] }
+        if (cached != null) {
+            onResult(SharedWorkspaceResourceFetchResult.Loaded(cached.bytes, cached.mimeType))
+            return
+        }
+
+        val current = mutableState.value
+        val completedDownload = current.downloads.values.firstOrNull { dl ->
+            dl.status == "completed" &&
+                dl.sourcePath == trimmed &&
+                !dl.savedLocation.isNullOrBlank() &&
+                (dl.hostId == null || current.hostId == null || dl.hostId == current.hostId)
+        }
+        val savedLocation = completedDownload?.savedLocation
+        if (!savedLocation.isNullOrBlank()) {
+            scope.launch(Dispatchers.IO) {
+                val bytes = readSavedLocationBytes(application, savedLocation)
+                if (bytes != null) {
+                    val mime = completedDownload.artifact?.mimeType?.takeIf { it.isNotBlank() }
+                        ?: guessSharedWorkspaceMimeType(trimmed)
+                    if (bytes.size <= 4 * 1024 * 1024) {
+                        putSharedWorkspaceResourceCache(cacheKey, bytes, mime)
+                    }
+                    onResult(SharedWorkspaceResourceFetchResult.Loaded(bytes, mime))
+                } else {
+                    sendSharedWorkspaceResourceWireFetch(trimmed, cacheKey, maxBytes, thumbnailMaxPx, onResult)
+                }
+            }
+            return
+        }
+
+        sendSharedWorkspaceResourceWireFetch(trimmed, cacheKey, maxBytes, thumbnailMaxPx, onResult)
+    }
+
+    private fun sendSharedWorkspaceResourceWireFetch(
+        trimmedPath: String,
+        cacheKey: String,
+        maxBytes: Int,
+        thumbnailMaxPx: Int?,
+        onResult: (SharedWorkspaceResourceFetchResult) -> Unit,
+    ) {
+        val current = mutableState.value
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE || !current.supportsSharedWorkspace) {
+            onResult(SharedWorkspaceResourceFetchResult.Error(null))
+            return
+        }
+        val reqId = "sw-res-${connectionRequestId()}"
+        val owner = generation
+        sharedWorkspaceResourcePending[reqId] = cacheKey to onResult
+        val req = buildSharedWorkspaceReadFilePayload(
+            PROTOCOL_VERSION,
+            reqId,
+            trimmedPath,
+            maxBytes = maxBytes,
+            thumbnailMaxPx = thumbnailMaxPx,
+        )
+        if (!relay.sendDeviceMessage(req)) {
+            sharedWorkspaceResourcePending.remove(reqId)?.second?.invoke(SharedWorkspaceResourceFetchResult.Error(null))
+            return
+        }
+        scope.launch {
+            delay(15_000L)
+            if (owner != generation) return@launch
+            sharedWorkspaceResourcePending.remove(reqId)?.second?.invoke(
+                SharedWorkspaceResourceFetchResult.Error(L10n.tr("请求响应较慢，点击重试")),
+            )
+        }
+    }
+
+    fun scanSharedWorkspaceDependencies(path: String) {
+        val current = mutableState.value
+        val trimmed = path.trim()
+        if (trimmed.isEmpty() || !current.e2eReady || current.connection != RelayConnection.ONLINE || !current.supportsSharedWorkspace) return
+        val reqId = connectionRequestId()
+        val owner = generation
+        sharedWorkspaceDependenciesReqId = reqId
+        val req = buildSharedWorkspaceDependenciesPayload(PROTOCOL_VERSION, reqId, trimmed)
+        updateState { prev ->
+            val samePath = prev.sharedWorkspaceDependenciesPath == trimmed
+            prev.copy(
+                sharedWorkspaceDependenciesPath = trimmed,
+                sharedWorkspaceDependenciesLoading = true,
+                sharedWorkspaceDependencies = if (samePath) prev.sharedWorkspaceDependencies else emptyList(),
+                sharedWorkspaceDependenciesTotalBytes = if (samePath) prev.sharedWorkspaceDependenciesTotalBytes else 0L,
+            )
+        }
+        if (!relay.sendDeviceMessage(req)) {
+            if (sharedWorkspaceDependenciesReqId == reqId) sharedWorkspaceDependenciesReqId = null
+            updateState { it.copy(sharedWorkspaceDependenciesLoading = false) }
+            return
+        }
+        scope.launch {
+            delay(10_000L)
+            if (owner != generation || sharedWorkspaceDependenciesReqId != reqId) return@launch
+            sharedWorkspaceDependenciesReqId = null
+            updateState { it.copy(sharedWorkspaceDependenciesLoading = false) }
         }
     }
 
@@ -1399,25 +1601,101 @@ internal class HostConnection(
         updateState { it.copy(sharedWorkspaceHighlightedPath = null) }
     }
 
-    fun locateInSharedWorkspace(hostPath: String): Boolean {
-        if (!mutableState.value.supportsSharedWorkspace) return false
+    fun clearSharedWorkspaceLocateNotice() {
+        updateState { it.copy(sharedWorkspaceLocateNotice = null) }
+    }
+
+    fun locateInSharedWorkspace(
+        hostPath: String,
+        cwd: String? = null,
+        openPreviewIfFile: Boolean = true,
+    ): Boolean {
+        val current = mutableState.value
+        if (!current.supportsSharedWorkspace) return false
         val trimmed = hostPath.trim()
         if (trimmed.isEmpty()) return false
-        val parentDir = sharedWorkspaceParentDirectory(trimmed)
-        if (parentDir.isEmpty()) return false
+        if (!current.e2eReady || current.connection != RelayConnection.ONLINE) {
+            updateState { it.copy(sharedWorkspaceError = L10n.tr("无法定位目标路径")) }
+            return false
+        }
+        val reqId = connectionRequestId()
+        val owner = generation
+        sharedWorkspaceLocatePending = PendingSharedWorkspaceLocate(reqId, trimmed, openPreviewIfFile)
+        sharedWorkspaceDependenciesReqId = null
+        val req = buildSharedWorkspaceLocatePayload(
+            PROTOCOL_VERSION,
+            reqId,
+            trimmed,
+            cwd?.trim()?.takeIf { it.isNotEmpty() },
+            current.sharedWorkspaceSort,
+        )
         updateState {
             it.copy(
+                sharedWorkspaceLoading = true,
+                sharedWorkspaceLoadingMore = false,
+                sharedWorkspaceError = null,
+                sharedWorkspaceLocateNotice = null,
                 sharedWorkspacePreviewFile = null,
-                sharedWorkspaceHighlightedPath = trimmed,
+                sharedWorkspacePreviewLoading = openPreviewIfFile,
+                sharedWorkspaceDependencies = emptyList(),
+                sharedWorkspaceDependenciesPath = null,
+                sharedWorkspaceDependenciesLoading = false,
+                sharedWorkspaceDependenciesTotalBytes = 0L,
             )
         }
-        listSharedWorkspace(parentDir)
+        if (!relay.sendDeviceMessage(req)) {
+            if (sharedWorkspaceLocatePending?.reqId == reqId) sharedWorkspaceLocatePending = null
+            updateState {
+                it.copy(
+                    sharedWorkspaceLoading = false,
+                    sharedWorkspacePreviewLoading = false,
+                    sharedWorkspaceError = L10n.tr("无法定位目标路径"),
+                )
+            }
+            return false
+        }
+        scope.launch {
+            delay(10_000L)
+            if (owner != generation || sharedWorkspaceLocatePending?.reqId != reqId) return@launch
+            sharedWorkspaceLocatePending = null
+            // Graceful fallback when talking to an older Host without host.shared_workspace.locate.
+            if (messageFileReferenceId(trimmed) == null && isLegacyDownloadableFilePath(trimmed)) {
+                val parentDir = sharedWorkspaceParentDirectory(trimmed)
+                if (parentDir.isNotEmpty()) {
+                    updateState {
+                        it.copy(
+                            sharedWorkspaceHighlightedPath = trimmed,
+                            sharedWorkspacePreviewLoading = false,
+                        )
+                    }
+                    listSharedWorkspace(parentDir)
+                    return@launch
+                }
+            }
+            updateState {
+                it.copy(
+                    sharedWorkspaceLoading = false,
+                    sharedWorkspacePreviewLoading = false,
+                    sharedWorkspaceError = L10n.tr("无法定位目标路径"),
+                )
+            }
+        }
         return true
     }
 
     fun clearSharedWorkspacePreview() {
         sharedWorkspaceReadReqId = null
-        updateState { it.copy(sharedWorkspacePreviewFile = null, sharedWorkspacePreviewLoading = false) }
+        sharedWorkspaceDependenciesReqId = null
+        updateState {
+            it.copy(
+                sharedWorkspacePreviewFile = null,
+                sharedWorkspacePreviewLoading = false,
+                sharedWorkspaceDependencies = emptyList(),
+                sharedWorkspaceDependenciesPath = null,
+                sharedWorkspaceDependenciesLoading = false,
+                sharedWorkspaceDependenciesTotalBytes = 0L,
+            )
+        }
     }
 
     fun runHostResourceAction(action: JsonObject) {
@@ -1492,12 +1770,12 @@ internal class HostConnection(
         }
         refreshHostBot(target)
     }
-    fun createHostBot(name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null) {
+    fun createHostBot(name: String? = null, templateId: String? = null, soul: String? = null, avatarColor: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, engineKind: String? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         updateState { botRequests.begin(it, reqId) }
-        if (!relay.sendDeviceMessage(buildHostBotCreatePayload(PROTOCOL_VERSION, reqId, name, templateId, soul, avatarColor, avatarId, projectDirs))) {
+        if (!relay.sendDeviceMessage(buildHostBotCreatePayload(PROTOCOL_VERSION, reqId, name, templateId, soul, avatarColor, avatarId, projectDirs, engineKind))) {
             updateState { botRequests.finish(it, reqId) }
         }
     }
@@ -1544,13 +1822,13 @@ internal class HostConnection(
             if (owner == generation) updateState { botRequests.finish(it, reqId, L10n.tr("唤醒 Bot 超时，请重试")) }
         }
     }
-    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null, decisionMode: String? = null, memoryTopics: List<HostBotMemoryTopicPatch>? = null) {
+    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null, decisionMode: String? = null, memoryTopics: List<HostBotMemoryTopicPatch>? = null, engineKind: String? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
         updateState { botRequests.begin(it, reqId) }
-        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions, decisionMode, memoryTopics))) {
+        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions, decisionMode, memoryTopics, engineKind))) {
             updateState { botRequests.finish(it, reqId) }
             return
         }
@@ -3938,6 +4216,32 @@ internal class HostConnection(
                         }
                         "host.shared_workspace.read_file.result" -> {
                             val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
+                            if (reqId != null && reqId.startsWith("sw-res-")) {
+                                val pending = sharedWorkspaceResourcePending.remove(reqId)
+                                if (pending != null) {
+                                    val (cacheKey, callback) = pending
+                                    val parsed = parseSharedWorkspaceFileContent(incomingMessage)
+                                    val result = when {
+                                        parsed == null -> SharedWorkspaceResourceFetchResult.Error(
+                                            (incomingMessage["error"] as? JsonPrimitive)?.contentOrNull,
+                                        )
+                                        parsed.tooLarge -> SharedWorkspaceResourceFetchResult.TooLarge(parsed.sizeBytes)
+                                        else -> {
+                                            val bytes = parsed.decodedBytes()
+                                            if (bytes != null) {
+                                                val mime = parsed.mimeType?.takeIf { it.isNotBlank() }
+                                                    ?: guessSharedWorkspaceMimeType(parsed.name)
+                                                putSharedWorkspaceResourceCache(cacheKey, bytes, mime)
+                                                SharedWorkspaceResourceFetchResult.Loaded(bytes, mime)
+                                            } else {
+                                                SharedWorkspaceResourceFetchResult.Error(null)
+                                            }
+                                        }
+                                    }
+                                    callback(result)
+                                }
+                                continue
+                            }
                             if (reqId != null && reqId.startsWith("sw-thumb:")) {
                                 val thumbKey = reqId.removePrefix("sw-thumb:")
                                 synchronized(sharedWorkspaceThumbLock) { sharedWorkspaceThumbActive.remove(thumbKey) }
@@ -3977,6 +4281,108 @@ internal class HostConnection(
                             } else {
                                 val err = (incomingMessage["error"] as? JsonPrimitive)?.contentOrNull ?: L10n.tr("文件暂无法预览")
                                 updateState { it.copy(sharedWorkspacePreviewLoading = false, sharedWorkspaceError = err) }
+                            }
+                            continue
+                        }
+                        "host.shared_workspace.locate.result" -> {
+                            val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
+                            val pending = sharedWorkspaceLocatePending
+                            if (pending != null && reqId != null && reqId != pending.reqId) continue
+                            if (pending == null || reqId == pending.reqId) sharedWorkspaceLocatePending = null
+                            val parsed = parseSharedWorkspaceLocateResult(incomingMessage)
+                            if (parsed.ok) {
+                                val dirPath = parsed.directoryPath
+                                    ?: (if (parsed.kind == "directory") parsed.resolvedPath else null)
+                                    ?: mutableState.value.sharedWorkspaceCurrentPath
+                                val resultSort = parsed.sort ?: mutableState.value.sharedWorkspaceSort
+                                val isFile = parsed.kind == "file"
+                                val resolvedFile = if (isFile) (parsed.resolvedPath ?: pending?.rawPath) else null
+                                val shouldOpenPreview = isFile &&
+                                    (pending?.openPreviewIfFile != false) &&
+                                    parsed.entry?.previewKind != "none" &&
+                                    !resolvedFile.isNullOrBlank()
+                                updateState { prev ->
+                                    val cache = if (dirPath.isNotEmpty()) {
+                                        val map = LinkedHashMap(prev.sharedWorkspaceDirectoryCache)
+                                        val key = sharedWorkspaceDirCacheKey(dirPath, resultSort)
+                                        map.remove(key)
+                                        map[key] = SharedWorkspaceDirectorySnapshot(
+                                            dirPath,
+                                            parsed.parentPath,
+                                            parsed.entries,
+                                            parsed.truncated,
+                                            parsed.totalEntries,
+                                        )
+                                        while (map.size > 24) map.remove(map.keys.first())
+                                        map
+                                    } else prev.sharedWorkspaceDirectoryCache
+                                    prev.copy(
+                                        sharedWorkspaceListReqId = null,
+                                        listedWorkspacePath = dirPath,
+                                        sharedWorkspaceCurrentPath = dirPath,
+                                        sharedWorkspaceParentPath = parsed.parentPath,
+                                        sharedWorkspaceEntries = parsed.entries,
+                                        sharedWorkspaceTruncated = parsed.truncated,
+                                        sharedWorkspaceTotalEntries = parsed.totalEntries,
+                                        sharedWorkspaceSearchQuery = "",
+                                        sharedWorkspaceSort = resultSort,
+                                        sharedWorkspaceDirectoryCache = cache,
+                                        sharedWorkspaceHighlightedPath = resolvedFile,
+                                        sharedWorkspaceLoading = false,
+                                        sharedWorkspaceLoadingMore = false,
+                                        sharedWorkspaceError = null,
+                                        sharedWorkspaceLocateNotice = null,
+                                        sharedWorkspacePreviewFile = null,
+                                        sharedWorkspacePreviewLoading = shouldOpenPreview,
+                                    )
+                                }
+                                if (shouldOpenPreview && !resolvedFile.isNullOrBlank()) {
+                                    readSharedWorkspaceFile(resolvedFile)
+                                }
+                            } else if (!parsed.directoryPath.isNullOrBlank()) {
+                                updateState {
+                                    it.copy(
+                                        sharedWorkspaceLoading = false,
+                                        sharedWorkspaceLoadingMore = false,
+                                        sharedWorkspacePreviewFile = null,
+                                        sharedWorkspacePreviewLoading = false,
+                                        sharedWorkspaceHighlightedPath = null,
+                                        sharedWorkspaceError = null,
+                                        sharedWorkspaceLocateNotice = L10n.tr("目录不存在，已定位到上一级"),
+                                    )
+                                }
+                                listSharedWorkspace(parsed.directoryPath)
+                            } else {
+                                val err = parsed.error ?: L10n.tr("无法定位目标路径")
+                                updateState {
+                                    it.copy(
+                                        sharedWorkspaceLoading = false,
+                                        sharedWorkspaceLoadingMore = false,
+                                        sharedWorkspacePreviewFile = null,
+                                        sharedWorkspacePreviewLoading = false,
+                                        sharedWorkspaceError = err,
+                                    )
+                                }
+                            }
+                            continue
+                        }
+                        "host.shared_workspace.dependencies.result" -> {
+                            val reqId = (incomingMessage["requestId"] as? JsonPrimitive)?.contentOrNull
+                            val activeDepReq = sharedWorkspaceDependenciesReqId
+                            if (reqId != null && activeDepReq != null && reqId != activeDepReq) continue
+                            if (reqId == activeDepReq) sharedWorkspaceDependenciesReqId = null
+                            val parsed = parseSharedWorkspaceDependenciesResult(incomingMessage)
+                            if (parsed.ok) {
+                                updateState { prev ->
+                                    prev.copy(
+                                        sharedWorkspaceDependencies = parsed.dependencies,
+                                        sharedWorkspaceDependenciesPath = parsed.path,
+                                        sharedWorkspaceDependenciesTotalBytes = parsed.totalBytes,
+                                        sharedWorkspaceDependenciesLoading = false,
+                                    )
+                                }
+                            } else {
+                                updateState { it.copy(sharedWorkspaceDependenciesLoading = false) }
                             }
                             continue
                         }
@@ -4527,6 +4933,7 @@ internal class HostConnection(
                             sharedWorkspaceLoading = if (ready) current.sharedWorkspaceLoading else false,
                             sharedWorkspacePreviewLoading = if (ready) current.sharedWorkspacePreviewLoading else false,
                             sharedWorkspaceMutating = if (ready) current.sharedWorkspaceMutating else false,
+                            sharedWorkspaceDependenciesLoading = if (ready) current.sharedWorkspaceDependenciesLoading else false,
                             hostResourcesLoading = if (ready) current.hostResourcesLoading else false,
                             hostResourceActionBusy = if (ready) current.hostResourceActionBusy else false,
                             hostResourceError = if (ready) current.hostResourceError else null,

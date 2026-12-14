@@ -331,11 +331,137 @@ func orbisBotStatusSummary(_ snap: HostBotSnapshotUi?) -> String {
     if board.personalCount > 0 { return L10n.tr("待确认") }
     if board.runningCount > 0 || board.needsYouCount > 0 { return L10n.tr("进行中") }
     if snap.status == "running" { return L10n.tr("正在思考") }
-    if !snap.modelReady { return L10n.tr("等待配置模型") }
+    if snap.engineKind == "orbis" {
+        if !snap.modelReady { return L10n.tr("等待配置模型") }
+    } else if let unavailableReason = orbisBotEngineUnavailableReason(snap) {
+        return unavailableReason
+    }
     if let extCount = snap.deskDigest?.externalSessions.count, extCount > 0 {
         return L10n.tr("电脑运行会话 {0} 个", "\(extCount)")
     }
     return L10n.tr("空闲")
+}
+
+private struct OrbisBotEngineBadge: View {
+    let kind: String
+    let palette: OrbisPalette
+
+    var body: some View {
+        let tint = palette.agent(kind)
+        AgentEmblem(kind: kind, size: 13, recessed: false)
+            .frame(width: 20, height: 20)
+            .background(
+                tint.opacity(palette.dark ? 0.18 : 0.11),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .accessibilityLabel(orbisBotEngineDisplayName(kind))
+    }
+}
+
+struct OrbisBotEnginePicker: View {
+    let options: [BotEngineOptionUi]
+    @Binding var selectedKind: String
+    var disabled: Bool = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+
+    private var resolvedOptions: [BotEngineOptionUi] {
+        options.isEmpty ? defaultBotEngineOptions : options
+    }
+
+    private var selectedOption: BotEngineOptionUi? {
+        resolvedOptions.first(where: { $0.kind == selectedKind })
+    }
+
+    private var selectedLabel: String {
+        selectedOption?.label ?? orbisBotEngineDisplayName(selectedKind)
+    }
+
+    private var selectedUnavailableReason: String? {
+        guard let selectedOption, !selectedOption.ready, let reason = selectedOption.reason, !reason.isEmpty else {
+            return nil
+        }
+        return L10n.tr(reason)
+    }
+
+    private func engineColor(_ kind: String, palette: OrbisPalette) -> Color {
+        kind == "orbis" ? palette.accent : palette.agent(kind)
+    }
+
+    private func engineButtons(_ items: [BotEngineOptionUi], palette: OrbisPalette) -> some View {
+        HStack(spacing: 4) {
+            ForEach(items) { option in
+                let chosen = selectedKind == option.kind
+                let available = option.ready
+                let blocked = disabled || (!available && !chosen)
+                OrbisMotionButton {
+                    guard !blocked, selectedKind != option.kind else { return }
+                    OrbisHaptics.selectionChanged()
+                    selectedKind = option.kind
+                } label: {
+                    Group {
+                        if option.kind == "orbis" {
+                            OrbisBotGlyph(filled: true, size: 18)
+                                .foregroundStyle(chosen && available ? palette.accent : palette.faint)
+                        } else {
+                            AgentEmblem(kind: option.kind, size: 20, recessed: false)
+                                .saturation(chosen && available ? 1 : 0)
+                        }
+                    }
+                    .opacity(chosen ? (available ? 1 : 0.6) : (available ? 0.4 : 0.25))
+                    .frame(width: 36, height: 36)
+                    .neuSurface(inset: chosen, radius: 18, intensity: chosen ? 0.4 : 0, concentric: false)
+                    .frame(width: 48, height: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(blocked)
+                .accessibilityLabel(
+                    !available && !(option.reason ?? "").isEmpty
+                        ? "\(option.label)，\(L10n.tr(option.reason!))"
+                        : option.label
+                )
+                .accessibilityIdentifier("orbis-bot-engine-\(option.kind)")
+                .accessibilityAddTraits(chosen ? .isSelected : [])
+            }
+        }
+    }
+
+    var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let selectedUnavailable = selectedOption?.ready == false
+        let nameView = Text(selectedLabel)
+            .font(.orbisLabel(.semibold))
+            .foregroundStyle(selectedUnavailable ? palette.secondary : engineColor(selectedKind, palette: palette))
+            .lineLimit(1)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L10n.tr("驱动底座"))
+                .font(.orbisCaption(.semibold))
+                .foregroundStyle(palette.secondary)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    engineButtons(resolvedOptions, palette: palette)
+                    Spacer(minLength: 4)
+                    nameView
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    engineButtons(Array(resolvedOptions.prefix(5)), palette: palette)
+                    if resolvedOptions.count > 5 {
+                        engineButtons(Array(resolvedOptions.dropFirst(5)), palette: palette)
+                    }
+                    nameView.frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+
+            if let reason = selectedUnavailableReason {
+                Text(reason)
+                    .font(.orbisCaption())
+                    .foregroundStyle(palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
 }
 
 /// Unified overflow menu in the Bot top bar: consolidates Bot Settings, Shared Workspace,
@@ -505,8 +631,16 @@ struct OrbisBotTopBar: View {
         let drawerWarningBadge = otherBotNeedsAttention || updates.availableUpdate != nil
         let drawerActiveBadge = !drawerWarningBadge && normalRunningCount > 0
         let modelPresentation = runtime != nil ? store.chatScreens.header.modelPresentation : nil
+        let engineWarning: Bool = {
+            guard let snap else { return false }
+            if snap.engineKind == "orbis" { return !snap.modelReady }
+            return orbisBotEngineUnavailableReason(snap) != nil
+        }()
         let subtitleModel: String? = {
-            let m = modelPresentation?.model ?? (snap?.modelReady != false ? snap?.modelLabel : nil)
+            let modelAvailable = snap.map {
+                $0.engineKind == "orbis" ? $0.modelReady : (orbisBotEngineUnavailableReason($0) == nil)
+            } ?? true
+            let m = modelPresentation?.model ?? (modelAvailable ? snap?.modelLabel : nil)
             let parts = [m, modelPresentation?.thinking].compactMap { $0 }.filter { !$0.isEmpty }
             return parts.isEmpty ? nil : parts.joined(separator: "  ")
         }()
@@ -570,10 +704,17 @@ struct OrbisBotTopBar: View {
                             .font(.orbisBody(.semibold))
                             .foregroundStyle(palette.text)
                             .lineLimit(1)
-                        HStack(spacing: 5) {
-                            OrbisBotStatusDot(status: effectiveStatus, palette: palette)
-                                .scaleEffect(0.75)
-                                .frame(width: 12, height: 12)
+                        HStack(spacing: 4) {
+                            if let engineKind = snap?.engineKind, engineKind != "orbis" {
+                                AgentEmblem(kind: engineKind, size: 13, recessed: false)
+                                    .fixedSize()
+                                    .accessibilityLabel(orbisBotEngineDisplayName(engineKind))
+                                    .accessibilityIdentifier("orbis-bot-engine-badge")
+                            } else {
+                                OrbisBotStatusDot(status: effectiveStatus, palette: palette)
+                                    .scaleEffect(0.75)
+                                    .frame(width: 12, height: 12)
+                            }
                             Text({
                                 let statusText = orbisBotStatusSummary(snap)
                                 let scope = formatBotProjectScope(snap?.projectDirs ?? [])
@@ -591,8 +732,10 @@ struct OrbisBotTopBar: View {
                             }())
                                 .font(.orbisCaption())
                                 .monospacedDigit()
-                                .foregroundStyle((personal || snap?.modelReady == false) ? palette.warning : palette.secondary)
+                                .foregroundStyle((personal || engineWarning) ? palette.warning : palette.secondary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
+                                .layoutPriority(1)
                         }
                     }
                     .frame(minHeight: 48, alignment: .leading)
@@ -726,10 +869,16 @@ private struct OrbisBotSwitcherSheet: View {
                             HStack(spacing: 12) {
                                 OrbisBotCharacterAvatar(avatarId: item.avatarId, status: itemSt, size: 40, showStatusDot: true, ringColor: palette.base)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name)
-                                        .font(.orbisBody(selected ? .semibold : .medium))
-                                        .foregroundStyle(selected ? palette.accent : palette.text)
-                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text(item.name)
+                                            .font(.orbisBody(selected ? .semibold : .medium))
+                                            .foregroundStyle(selected ? palette.accent : palette.text)
+                                            .lineLimit(1)
+                                        if item.engineKind != "orbis" {
+                                            OrbisBotEngineBadge(kind: item.engineKind, palette: palette)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                        }
+                                    }
                                     Text(itemSummary)
                                         .font(.orbisCaption())
                                         .foregroundStyle(pending > 0 ? palette.warning : palette.secondary)
@@ -961,12 +1110,14 @@ struct OrbisBotProjectDirsSection: View {
 
 struct OrbisBotCreateSheet: View {
     @ObservedObject var store: OrbisStore
+    var onCreated: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @State private var name = ""
     @State private var selectedAvatarId = "rocket"
     @State private var selectedProjectDirs: [String] = []
+    @State private var selectedEngineKind = "orbis"
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
@@ -1009,6 +1160,12 @@ struct OrbisBotCreateSheet: View {
                             .accessibilityIdentifier("orbis-bot-create-name")
                     }
 
+                    OrbisBotEnginePicker(
+                        options: store.botSnapshot?.availableEngines ?? defaultBotEngineOptions,
+                        selectedKind: $selectedEngineKind,
+                        disabled: store.connection != .secured || store.botBusy
+                    )
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text(L10n.tr("头像"))
                             .font(.orbisCaption(.semibold))
@@ -1035,22 +1192,26 @@ struct OrbisBotCreateSheet: View {
                 }
             }
 
+            let createDisabled = store.connection != .secured || store.botBusy || selectedProjectDirs.isEmpty
             Button {
+                guard store.connection == .secured, !store.botBusy, !selectedProjectDirs.isEmpty else { return }
                 store.createHostBot(
                     name: trimmedName.isEmpty ? nil : trimmedName,
                     avatarId: selectedAvatarId,
-                    projectDirs: selectedProjectDirs
+                    projectDirs: selectedProjectDirs,
+                    engineKind: selectedEngineKind
                 )
                 dismiss()
+                onCreated?()
             } label: {
                 Text(L10n.tr("创建项目 Bot"))
                     .font(.orbisLabel(.semibold))
-                    .foregroundStyle(selectedProjectDirs.isEmpty ? palette.secondary : palette.accent)
+                    .foregroundStyle(createDisabled ? palette.secondary : palette.accent)
                     .frame(maxWidth: .infinity, minHeight: 48)
                     .neuSurface(inset: false, radius: OrbisRadius.control)
             }
             .buttonStyle(.plain)
-            .disabled(store.botBusy || selectedProjectDirs.isEmpty)
+            .disabled(createDisabled)
             .accessibilityIdentifier("orbis-bot-create-confirm")
         }
         .padding(16)
@@ -2281,13 +2442,13 @@ struct OrbisBotDrawerView: View {
     let persistent: Bool
     let onClose: () -> Void
     let onSelectBot: (String) -> Void
-    let onCreateBot: (String?, String?, [String]) -> Void
     let onAddHost: () -> Void
     let onUnpair: (HostPairing?) -> Void
     let onOpenRuntime: (RuntimeSummary) -> Void
     let onOpenSessions: () -> Void
     let onOpenProviders: () -> Void
     let onOpenSettings: () -> Void
+    var onBotCreated: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @EnvironmentObject private var overlay: OrbisOverlay
@@ -2359,7 +2520,9 @@ struct OrbisBotDrawerView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbis-bot-drawer")
         .sheet(isPresented: $createSheetOpen) {
-            OrbisBotCreateSheet(store: store)
+            OrbisBotCreateSheet(store: store) {
+                (onBotCreated ?? onClose)()
+            }
         }
     }
 
@@ -2539,11 +2702,17 @@ struct OrbisBotDrawerView: View {
                     animated: selected && itemSt == "running"
                 )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.name)
-                        .font(.orbisBody(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? palette.accent : (item.enabled ? palette.text : palette.secondary))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 6) {
+                        Text(item.name)
+                            .font(.orbisBody(selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? palette.accent : (item.enabled ? palette.text : palette.secondary))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if item.engineKind != "orbis" {
+                            OrbisBotEngineBadge(kind: item.engineKind, palette: palette)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
                     Text(itemSummary)
                         .font(.orbisCaption())
                         .foregroundStyle(item.needsYouCount > 0 ? palette.warning : (!item.enabled ? palette.faint : palette.secondary))
@@ -3010,13 +3179,24 @@ struct OrbisBotWorkspaceView: View {
             L10n.tr("总结最近的工作改动"),
         ]
 
+        let coldBannerMessage: String? = {
+            guard let snap else { return nil }
+            if snap.engineKind == "orbis" {
+                return snap.modelReady ? nil : L10n.tr("未配置模型，工作台与审批功能仍可正常使用")
+            }
+            if let reason = orbisBotEngineUnavailableReason(snap) {
+                return "\(orbisBotEngineDisplayName(snap.engineKind))  \(reason)"
+            }
+            return nil
+        }()
+
         VStack(spacing: 0) {
-            if snap?.modelReady == false {
+            if let coldBannerMessage {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
                         .font(.system(size: 14))
                         .foregroundStyle(palette.warning)
-                    Text(L10n.tr("未配置模型，工作台与审批功能仍可正常使用"))
+                    Text(coldBannerMessage)
                         .font(.orbisCaption())
                         .foregroundStyle(palette.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -3218,13 +3398,22 @@ struct OrbisBotSettingsSheet: View {
     @State private var savedAvatarId: String = "mochi"
     @State private var editedProjectDirs: [String] = []
     @State private var savedProjectDirs: [String] = []
+    @State private var selectedEngineKind: String = "orbis"
+    @State private var savedEngineKind: String = "orbis"
     @State private var loadedBotId: String = ""
     @State private var loadedRevision: Int = -1
     @State private var pendingSaveResultSeq: Int?
     @State private var confirmResetOpen = false
     @State private var confirmDeleteOpen = false
     @State private var confirmDeleteTopic: String?
+    @State private var confirmEngineSwitchOpen = false
+    @State private var confirmDiscardOpen = false
     @State private var showCodexPermissionInfo = false
+
+    private var hasUnsavedChanges: Bool {
+        guard let snap = store.botSnapshot, loadedBotId == snap.botId else { return false }
+        return isDirty(snap)
+    }
 
     private var activeTopicName: String? {
         activeDocKey.hasPrefix("topic:") ? String(activeDocKey.dropFirst(6)) : nil
@@ -3270,8 +3459,14 @@ struct OrbisBotSettingsSheet: View {
             HStack {
                 Text(L10n.tr("Bot 设置")).font(.orbisTitle()).foregroundStyle(palette.text)
                 Spacer()
-                OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) { dismiss() }
-                    .accessibilityIdentifier("orbis-bot-settings-close")
+                OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) {
+                    if hasUnsavedChanges {
+                        confirmDiscardOpen = true
+                    } else {
+                        dismiss()
+                    }
+                }
+                .accessibilityIdentifier("orbis-bot-settings-close")
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
@@ -3305,6 +3500,12 @@ struct OrbisBotSettingsSheet: View {
                             store: store,
                             selectedDirs: $editedProjectDirs,
                             isDefaultBot: snap?.isDefault ?? true
+                        )
+
+                        OrbisBotEnginePicker(
+                            options: snap?.availableEngines ?? defaultBotEngineOptions,
+                            selectedKind: $selectedEngineKind,
+                            disabled: store.connection != .secured || store.botBusy || snap == nil
                         )
                     }
                     .padding(16)
@@ -3403,6 +3604,7 @@ struct OrbisBotSettingsSheet: View {
         }
         .padding(16)
         .background(palette.base.ignoresSafeArea())
+        .interactiveDismissDisabled(hasUnsavedChanges)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("orbis-bot-settings-sheet")
         .orbisBottomSheet(isPresented: $editingPermissions) {
@@ -3420,13 +3622,15 @@ struct OrbisBotSettingsSheet: View {
         }
         .confirmationDialog(L10n.tr("删除 Bot"), isPresented: $confirmDeleteOpen, titleVisibility: .visible) {
             Button(L10n.tr("确认删除"), role: .destructive) {
-                if let id = snap?.botId { store.deleteHostBot(id) }
+                guard store.connection == .secured, let id = snap?.botId else { return }
+                store.deleteHostBot(id)
                 dismiss()
             }
             Button(L10n.tr("取消"), role: .cancel) {}
         }
         .confirmationDialog(snap?.name ?? "Orbis Bot", isPresented: $confirmResetOpen, titleVisibility: .visible) {
             Button(L10n.tr("开启新对话")) {
+                guard store.connection == .secured else { return }
                 store.resetHostBotSession()
                 dismiss()
             }
@@ -3439,7 +3643,7 @@ struct OrbisBotSettingsSheet: View {
             set: { if !$0 { confirmDeleteTopic = nil } }
         ), titleVisibility: .visible) {
             Button(L10n.tr("确认删除"), role: .destructive) {
-                if let topic = confirmDeleteTopic, let snap = store.botSnapshot {
+                if store.connection == .secured, let topic = confirmDeleteTopic, let snap = store.botSnapshot {
                     confirmDeleteTopic = nil
                     activeDocKey = "memory"
                     store.configureHostBot(
@@ -3453,6 +3657,22 @@ struct OrbisBotSettingsSheet: View {
             if let topic = confirmDeleteTopic {
                 Text("memory/\(topic).md")
             }
+        }
+        .confirmationDialog(L10n.tr("切换底座"), isPresented: $confirmEngineSwitchOpen, titleVisibility: .visible) {
+            Button(L10n.tr("确认切换")) {
+                if let currentSnap = store.botSnapshot {
+                    performSave(currentSnap)
+                }
+            }
+            Button(L10n.tr("取消"), role: .cancel) {}
+        } message: {
+            Text(L10n.tr("切换底座将开启新对话，记忆与工作台任务会保留。"))
+        }
+        .confirmationDialog(L10n.tr("放弃更改"), isPresented: $confirmDiscardOpen, titleVisibility: .visible) {
+            Button(L10n.tr("放弃更改"), role: .destructive) {
+                dismiss()
+            }
+            Button(L10n.tr("取消"), role: .cancel) {}
         }
         .onChange(of: snap?.codexWorkerPermissionSettings) { _, _ in
             editingPermissions = false
@@ -3489,6 +3709,7 @@ struct OrbisBotSettingsSheet: View {
                 .padding(.horizontal, 4)
         }
 
+        let actionsDisabled = store.connection != .secured || store.botBusy || snap == nil
         if let snap, !snap.isDefault {
             Button { confirmDeleteOpen = true } label: {
                 Text(L10n.tr("删除 Bot"))
@@ -3498,7 +3719,7 @@ struct OrbisBotSettingsSheet: View {
                     .neuSurface(inset: false, radius: OrbisRadius.control)
             }
             .buttonStyle(.plain)
-            .disabled(store.botBusy)
+            .disabled(actionsDisabled)
         }
 
         HStack(spacing: 12) {
@@ -3510,11 +3731,16 @@ struct OrbisBotSettingsSheet: View {
                     .neuSurface(inset: false, radius: OrbisRadius.control)
             }
             .buttonStyle(.plain)
-            .disabled(store.botBusy || snap == nil)
+            .disabled(actionsDisabled)
             .accessibilityIdentifier("orbis-bot-reset")
 
             Button {
-                if let snap { performSave(snap) }
+                guard let snap else { return }
+                if selectedEngineKind != savedEngineKind {
+                    confirmEngineSwitchOpen = true
+                } else {
+                    performSave(snap)
+                }
             } label: {
                 Text(L10n.tr("保存"))
                     .font(.orbisLabel(.semibold))
@@ -3523,13 +3749,29 @@ struct OrbisBotSettingsSheet: View {
                     .neuSurface(inset: false, radius: OrbisRadius.control)
             }
             .buttonStyle(.plain)
-            .disabled(store.botBusy || snap == nil)
+            .disabled(actionsDisabled)
             .accessibilityIdentifier("orbis-bot-save")
         }
     }
 
+    private func isDirty(_ snap: HostBotSnapshotUi) -> Bool {
+        soulText != savedSoul ||
+            memoryText != savedMemory ||
+            topicNames.contains(where: { isTopicDirty($0) }) ||
+            allowDelegation != savedAllowDelegation ||
+            autoTidyUp != savedAutoTidyUp ||
+            selectedAvatarId != savedAvatarId ||
+            editedProjectDirs != savedProjectDirs ||
+            (!snap.codexWorkerPermissionSettings.isEmpty && workerPermissions != snap.codexWorkerPermissions) ||
+            selectedEngineKind != savedEngineKind
+    }
+
     private func performSave(_ snap: HostBotSnapshotUi) {
-        guard loadedBotId == snap.botId else { return }
+        guard store.connection == .secured, !store.botBusy, loadedBotId == snap.botId else { return }
+        guard isDirty(snap) else {
+            dismiss()
+            return
+        }
         let rev = snap.revision
         let soulPatch = soulText != savedSoul ? soulText : nil
         let memoryPatch = memoryText != savedMemory ? memoryText : nil
@@ -3543,13 +3785,8 @@ struct OrbisBotSettingsSheet: View {
         let avatarPatch = selectedAvatarId != savedAvatarId ? selectedAvatarId : nil
         let dirsPatch = editedProjectDirs != savedProjectDirs ? editedProjectDirs : nil
         let permPatch = !snap.codexWorkerPermissionSettings.isEmpty && workerPermissions != snap.codexWorkerPermissions ? workerPermissions : nil
+        let enginePatch = selectedEngineKind != savedEngineKind ? selectedEngineKind : nil
 
-        if soulPatch == nil && memoryPatch == nil && topicPatches.isEmpty &&
-           delegationPatch == nil && tidyPatch == nil && avatarPatch == nil &&
-           dirsPatch == nil && permPatch == nil {
-            dismiss()
-            return
-        }
         pendingSaveResultSeq = store.botResultSequence
         store.configureHostBot(
             expectedRevision: rev,
@@ -3560,7 +3797,8 @@ struct OrbisBotSettingsSheet: View {
             autoTidyUp: tidyPatch,
             avatarId: avatarPatch,
             projectDirs: dirsPatch,
-            codexWorkerPermissions: permPatch
+            codexWorkerPermissions: permPatch,
+            engineKind: enginePatch
         )
     }
 
@@ -3585,7 +3823,7 @@ struct OrbisBotSettingsSheet: View {
                             .foregroundStyle(palette.error)
                     }
                     .buttonStyle(.plain)
-                    .disabled(store.botBusy || snap == nil)
+                    .disabled(store.connection != .secured || store.botBusy || snap == nil)
                     .accessibilityIdentifier("orbis-bot-delete-topic")
                 }
             }
@@ -3675,6 +3913,7 @@ struct OrbisBotSettingsSheet: View {
         let nextSavedTopics = Dictionary(uniqueKeysWithValues: snap.memoryTopics.map { ($0.topic, $0.content) })
         let nextAvatarId = resolvedBotAvatarId(snap.avatarId)
         let nextPerms = snap.codexWorkerPermissions
+        let nextEngineKind = snap.engineKind
 
         if isInitial {
             allowDelegation = snap.allowApprovalDelegation
@@ -3686,6 +3925,7 @@ struct OrbisBotSettingsSheet: View {
             draftTopics = nextSavedTopics
             selectedAvatarId = nextAvatarId
             editedProjectDirs = snap.projectDirs
+            selectedEngineKind = nextEngineKind
             if botSwitched || (activeTopicName != nil && nextSavedTopics[activeTopicName!] == nil) {
                 activeDocKey = "soul"
             }
@@ -3698,6 +3938,7 @@ struct OrbisBotSettingsSheet: View {
             if memoryText == savedMemory { memoryText = snap.memory }
             if selectedAvatarId == savedAvatarId { selectedAvatarId = nextAvatarId }
             if editedProjectDirs == savedProjectDirs { editedProjectDirs = snap.projectDirs }
+            if selectedEngineKind == savedEngineKind { selectedEngineKind = nextEngineKind }
             var mergedTopics: [String: String] = [:]
             for topic in nextTopicNames {
                 let prevDraft = draftTopics[topic]
@@ -3720,6 +3961,7 @@ struct OrbisBotSettingsSheet: View {
         savedTopics = nextSavedTopics
         savedAvatarId = nextAvatarId
         savedProjectDirs = snap.projectDirs
+        savedEngineKind = nextEngineKind
         loadedBotId = snap.botId
         loadedRevision = snap.revision
     }

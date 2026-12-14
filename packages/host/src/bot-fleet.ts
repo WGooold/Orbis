@@ -5,6 +5,7 @@ import {
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
   isBotRuntimeId,
+  type BotEngineKind,
   type BotSummary,
   type BotTemplate,
   type BotThinkingLevel,
@@ -79,6 +80,7 @@ export class BotFleetManager {
   #registry: PersistedBotRegistry = { version: 1, bots: [] };
   #askHandler: BotFleetAskHandler | undefined;
   readonly #askDepth = new AsyncLocalStorage<number>();
+  readonly #activeAskEdges = new Map<string, Map<string, number>>();
 
   constructor(
     stateDir: string,
@@ -212,6 +214,7 @@ export class BotFleetManager {
       homeDir: snap.homeDir,
       modelLabel: snap.modelLabel ?? null,
       modelReady: snap.modelReady,
+      engineKind: snap.engineKind ?? "orbis",
       thinkingLevel: snap.thinkingLevel,
       decisionMode: snap.decisionMode,
       allowApprovalDelegation: snap.allowApprovalDelegation,
@@ -326,6 +329,7 @@ export class BotFleetManager {
     avatarColor?: string | null;
     avatarId?: string | null;
     modelId?: string | null;
+    engineKind?: BotEngineKind;
     thinkingLevel?: BotThinkingLevel;
     allowApprovalDelegation?: boolean;
     projectDirs?: readonly string[];
@@ -367,6 +371,7 @@ export class BotFleetManager {
       avatarId,
       ...(initialSoul ? { soul: initialSoul } : {}),
       ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+      ...(input.engineKind !== undefined ? { engineKind: input.engineKind } : {}),
       ...(input.thinkingLevel !== undefined ? { thinkingLevel: input.thinkingLevel } : {}),
       allowApprovalDelegation:
         input.allowApprovalDelegation ?? tpl?.defaultAllowApprovalDelegation ?? false,
@@ -531,6 +536,18 @@ export class BotFleetManager {
     return manager.handleLoopbackRpc(body);
   }
 
+  async handleMcpRequest(
+    input: { botId: string; mcpToken: string; body: unknown },
+    signal?: AbortSignal,
+  ): Promise<{ status: number; body?: unknown }> {
+    await this.#ensureLoaded();
+    const manager = await this.resolveManager(input.botId);
+    if (!manager) {
+      return { status: 404, body: { error: "unknown_bot" } };
+    }
+    return manager.handleMcpRequest({ mcpToken: input.mcpToken, body: input.body }, signal);
+  }
+
   /**
    * Peer Bot delegation invoked by `ask_bot` tool.
    * Enforces max recursion depth (2) and blocks self-calls or disabled targets.
@@ -563,13 +580,18 @@ export class BotFleetManager {
     if (currentDepth >= 2) {
       return { ok: false, botId: target.id, botName: target.name, error: "已达到多 Bot 协作调用深度上限" };
     }
+    if (this.#hasAskPath(target.id, fromBotId)) {
+      return { ok: false, botId: target.id, botName: target.name, error: "检测到循环委派调用，已阻止回环" };
+    }
     const handler: BotFleetAskHandler =
       this.#askHandler ??
       (async ({ fromBotId: senderId, targetBotId, prompt: delegatedPrompt }) => {
         const targetManager = await this.getManager(targetBotId);
         await targetManager.ensureHome();
         const cfg = await targetManager.readIdentityConfig();
-        await targetManager.coreEngine.setThinkingLevel(cfg.thinkingLevel);
+        if (cfg.engineKind === "orbis") {
+          await targetManager.coreEngine.setThinkingLevel(cfg.thinkingLevel);
+        }
         const res = await targetManager.promptFromBackground(
           `[来自协作 Bot「${senderId}」的委派请求]\n${delegatedPrompt}`,
         );
@@ -579,16 +601,58 @@ export class BotFleetManager {
         return { ok: true, reply: res.text };
       });
     const nextDepth = currentDepth + 1;
-    const res = await this.#askDepth.run(nextDepth, () =>
-      handler({
-        fromBotId,
-        targetBotId: target.id,
-        targetBotName: target.name,
-        prompt,
-        depth: nextDepth,
-      }),
-    );
-    return { ...res, botId: target.id, botName: target.name };
+    this.#pushAskEdge(fromBotId, target.id);
+    try {
+      const res = await this.#askDepth.run(nextDepth, () =>
+        handler({
+          fromBotId,
+          targetBotId: target.id,
+          targetBotName: target.name,
+          prompt,
+          depth: nextDepth,
+        }),
+      );
+      return { ...res, botId: target.id, botName: target.name };
+    } finally {
+      this.#popAskEdge(fromBotId, target.id);
+    }
+  }
+
+  #hasAskPath(start: string, goal: string): boolean {
+    if (start === goal) return true;
+    const visited = new Set<string>([start]);
+    const queue: string[] = [start];
+    while (queue.length > 0) {
+      const node = queue.shift()!;
+      const neighbors = this.#activeAskEdges.get(node);
+      if (!neighbors) continue;
+      for (const next of neighbors.keys()) {
+        if (next === goal) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  }
+
+  #pushAskEdge(from: string, to: string): void {
+    let edges = this.#activeAskEdges.get(from);
+    if (!edges) {
+      edges = new Map();
+      this.#activeAskEdges.set(from, edges);
+    }
+    edges.set(to, (edges.get(to) ?? 0) + 1);
+  }
+
+  #popAskEdge(from: string, to: string): void {
+    const edges = this.#activeAskEdges.get(from);
+    if (!edges) return;
+    const count = (edges.get(to) ?? 1) - 1;
+    if (count <= 0) edges.delete(to);
+    else edges.set(to, count);
+    if (edges.size === 0) this.#activeAskEdges.delete(from);
   }
 
   #normalizeBotId(botId?: string | null): string {

@@ -535,6 +535,8 @@ void HostController::finishBridge(int code) {
     m_nextBridgeFrame = 0;
     m_agentVersionRequirements.clear();
     ++m_agyBridgeGeneration; m_agySetup.clear(); m_agyVaultPath.clear(); emit agySetupChanged();
+    m_codexAccounts.clear(); m_claudeAccounts.clear(); m_accountSwitching = false; emit accountsChanged();
+    m_claudeLogin.clear(); emit claudeLoginChanged();
     m_agentEnablement.clear(); m_agentChoices.clear(); m_agentReview.reset(); m_agentInFlight.reset(); m_agentWriteId = -1; m_agentChoiceRecheck = false; m_agentReadPending = false;
     emit agentEnablementChanged();
     m_agentExtensions.clear(); emit agentExtensionsChanged();
@@ -592,14 +594,15 @@ bool HostController::configureBridge() {
     return true;
 }
 static bool isProviderBackgroundRequest(const QString &method) {
-    return method == "provider.check" || method == "provider.models";
+    return method == "provider.check" || method == "provider.models" || method == "provider.accounts.state"
+        || method == "provider.claude.login.start" || method == "provider.claude.login.cancel";
 }
 /**
  * HOST-LANE-01: requests the bridge runs beside connection commands (desktop-command-lanes.ts). They do
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("github.star.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read";
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -702,7 +705,7 @@ int HostController::command(const QString &method, const QJsonObject &params, Ca
     if (m_bridge.state() != QProcess::Running) { setMessage("Host 核心尚未就绪"); return -1; }
     int id = m_nextId++;
     m_pending.insert(id, std::move(done)); m_methods.insert(id, method);
-    if (method != "openclaw.save" && method != "hermes.remote.save" && !method.startsWith("agy.setup.")) m_requestParams.insert(id, params);
+    if (method != "openclaw.save" && method != "hermes.remote.save" && !method.startsWith("agy.setup.") && !method.startsWith("agy.accounts.")) m_requestParams.insert(id, params);
     if (!isBackgroundRequest(method)) ++m_busy;
     const auto activity = activityFor(method, params);
     if (!activity.first.isEmpty() || !activity.second.isEmpty()) { m_activity.insert(id, activity); m_activityOrder.append(id); }
@@ -793,7 +796,17 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 emit resourcesChanged();
             } else if (method.startsWith("openclaw.config.")) m_openClawNativeFeedback = line.value("error").toString();
             else if (method == "selectAgentEntry") emit agentEntryFinished(params.value("kind").toString(), line.value("error").toString());
-            else setMessage(line.value("error").toString());
+            else if (method == "provider.accounts.state" || method == "agy.accounts.list") {
+                // Background account catalog reads fail quietly against older bridges or fixtures.
+            } else if (method == "provider.accounts.select" || method == "agy.accounts.select") {
+                m_accountSwitching = false;
+                emit accountsChanged();
+                setMessage(line.value("error").toString());
+            } else if (method == "provider.claude.login.start") {
+                m_claudeLogin.insert("inProgress", false);
+                m_claudeLogin.insert("error", line.value("error").toString());
+                emit claudeLoginChanged();
+            } else setMessage(line.value("error").toString());
             if (method == "start" && line.value("error").toString().startsWith("Relay 认证失败：unauthorized ")) invalidateActivation();
         }
         else if (callback) callback(line.value("result"));
@@ -834,7 +847,41 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 emit agySetupChanged();
             }
         }
-        else if (event == "providersChanged" && line.value("kind").toString() == m_providerKind) loadProviders(m_providerKind);
+        else if (event == "claudeLoginUrl") {
+            const QUrl url(line.value("authorizationUrl").toString(), QUrl::StrictMode);
+            static const QStringList kClaudeHosts{QStringLiteral("claude.ai"), QStringLiteral("claude.com"), QStringLiteral("console.anthropic.com")};
+            if (url.isValid() && url.scheme() == "https" && kClaudeHosts.contains(url.host()) && url.userInfo().isEmpty()) {
+                m_claudeLogin.insert("authorizationUrl", url.toString(QUrl::FullyEncoded));
+                m_claudeLogin.remove("error");
+                emit claudeLoginChanged();
+                QDesktopServices::openUrl(url);
+            }
+        }
+        else if (event == "claudeLoginFinished") {
+            const bool ok = line.value("ok").toBool();
+            m_claudeLogin.insert("inProgress", false);
+            m_claudeLogin.remove("authorizationUrl");
+            if (ok) {
+                m_claudeLogin.remove("error");
+                if (line.value("accounts").isObject()) {
+                    m_claudeAccounts = line.value("accounts").toObject().toVariantMap();
+                    emit accountsChanged();
+                }
+                if (line.value("providers").isArray() && m_providerKind == "claude") {
+                    setProviders(line.value("providers").toArray().toVariantList());
+                }
+                setMessage("Claude 账号已添加并切换");
+            } else {
+                const auto err = line.value("error").toString();
+                if (!err.contains("已取消")) m_claudeLogin.insert("error", err);
+            }
+            emit claudeLoginChanged();
+        }
+        else if (event == "providersChanged") {
+            const auto changedKind = line.value("kind").toString();
+            if (changedKind == m_providerKind) loadProviders(m_providerKind);
+            if (changedKind == "codex" || changedKind == "claude" || changedKind == "agy") loadAccounts(changedKind);
+        }
         else if (event == "agentInstall") {
             const auto kind = line.value("kind").toString();
             const auto stage = line.value("stage").toString();
@@ -1502,9 +1549,12 @@ void HostController::finishAgySetup(const QJsonObject &info, const QString &veri
         m_agySetup.remove("loginCancelling");
     }
     if (info.contains("installed")) m_agySetup.insert("installed", info.value("installed").toBool());
+    if (info.contains("accounts") && info.value("accounts").isArray()) m_agySetup.insert("accounts", info.value("accounts").toArray().toVariantList());
+    if (info.contains("activeAccountId")) m_agySetup.insert("activeAccountId", info.value("activeAccountId").toString());
     m_agySetup.insert("busy", false);
     m_agySetup.insert("verification", verification);
     emit agySetupChanged();
+    emit accountsChanged();
 }
 
 void HostController::persistAgyAuth(const QJsonObject &config) {
@@ -1891,6 +1941,7 @@ void HostController::loadProviders(const QString &kind) {
         if (m_providerKind == kind) setProviderPresets(value.toArray().toVariantList());
     });
     if (kind == "pi") command("provider.piDefault", {}, [this](const QJsonValue &value) { m_piDefaultProvider = value.toString(); emit changed(); });
+    if (kind == "codex" || kind == "claude") loadAccounts(kind);
 }
 void HostController::reorderProviders(const QVariantList &ids) {
     const auto kind = m_providerKind;
@@ -1966,7 +2017,273 @@ void HostController::fetchProviderModels(const QVariantMap &draft) {
     command("provider.models", QJsonObject::fromVariantMap(draft), [this, generation](const QJsonValue &value) { if (generation == m_draftGeneration) emit providerModelsReady(value.toArray().toVariantList()); });
 }
 void HostController::oauthAccount(const QString &operation, const QString &id) {
-    command("provider.oauth", {{"operation", operation}, {"accountId", id}}, [this, operation](const QJsonValue &value) { emit oauthAccountResult(operation, value.toVariant()); });
+    command("provider.oauth", {{"operation", operation}, {"accountId", id}}, [this, operation](const QJsonValue &value) {
+        emit oauthAccountResult(operation, value.toVariant());
+        if (operation == "import" || operation == "default" || operation == "remove"
+            || (operation == "poll" && value.isObject() && !value.toObject().value("pending").toBool(true))) {
+            loadAccounts("codex");
+            if (m_providerKind == "codex") loadProviders("codex");
+        }
+    });
+}
+void HostController::copyText(const QString &text) {
+    if (auto *clipboard = QApplication::clipboard()) clipboard->setText(text);
+}
+void HostController::loadAccounts(const QString &kind) {
+    if (!m_bridgeReady) return;
+    if (kind == "agy") {
+        command("agy.accounts.list", {}, [this](const QJsonValue &value) {
+            if (!value.isObject()) return;
+            const auto obj = value.toObject();
+            if (obj.value("accounts").isArray()) m_agySetup.insert("accounts", obj.value("accounts").toArray().toVariantList());
+            if (obj.contains("activeAccountId")) m_agySetup.insert("activeAccountId", obj.value("activeAccountId").toString());
+            emit agySetupChanged();
+            emit accountsChanged();
+        });
+        return;
+    }
+    if (kind != "codex" && kind != "claude") return;
+    command("provider.accounts.state", {{"kind", kind}}, [this, kind](const QJsonValue &value) {
+        if (!value.isObject()) return;
+        if (kind == "codex") m_codexAccounts = value.toObject().toVariantMap();
+        else m_claudeAccounts = value.toObject().toVariantMap();
+        emit accountsChanged();
+    });
+}
+void HostController::selectAccount(const QString &kind, const QString &accountId) {
+    if (!m_bridgeReady || m_accountSwitching) return;
+    if (kind == "agy") { selectAgyAccount(accountId); return; }
+    if (kind != "codex" && kind != "claude") return;
+    m_accountSwitching = true;
+    emit accountsChanged();
+    QJsonObject params{{"kind", kind}};
+    if (!accountId.isEmpty()) params.insert("accountId", accountId);
+    const auto id = command("provider.accounts.select", params, [this, kind](const QJsonValue &value) {
+        m_accountSwitching = false;
+        const auto obj = value.toObject();
+        if (obj.value("accounts").isObject()) {
+            if (kind == "codex") m_codexAccounts = obj.value("accounts").toObject().toVariantMap();
+            else m_claudeAccounts = obj.value("accounts").toObject().toVariantMap();
+        }
+        if (obj.value("providers").isArray() && m_providerKind == kind) {
+            setProviders(obj.value("providers").toArray().toVariantList());
+        }
+        emit accountsChanged();
+        setMessage(kind == "codex" ? "已切换 Codex 账号" : "已切换 Claude 账号");
+    });
+    if (id < 0) { m_accountSwitching = false; emit accountsChanged(); }
+}
+void HostController::renameAccount(const QString &kind, const QString &accountId, const QString &displayName) {
+    if (!m_bridgeReady || accountId.isEmpty()) return;
+    if (kind == "agy") { renameAgyAccount(accountId, displayName); return; }
+    if (kind != "codex" && kind != "claude") return;
+    command("provider.accounts.rename", {{"kind", kind}, {"accountId", accountId}, {"displayName", displayName}}, [this, kind](const QJsonValue &value) {
+        const auto obj = value.toObject();
+        if (obj.value("accounts").isObject()) {
+            if (kind == "codex") m_codexAccounts = obj.value("accounts").toObject().toVariantMap();
+            else m_claudeAccounts = obj.value("accounts").toObject().toVariantMap();
+        }
+        if (obj.value("providers").isArray() && m_providerKind == kind) {
+            setProviders(obj.value("providers").toArray().toVariantList());
+        }
+        emit accountsChanged();
+    });
+}
+void HostController::removeAccount(const QString &kind, const QString &accountId) {
+    if (!m_bridgeReady || accountId.isEmpty()) return;
+    if (kind == "agy") { removeAgyAccount(accountId); return; }
+    if (kind != "codex" && kind != "claude") return;
+    command("provider.accounts.remove", {{"kind", kind}, {"accountId", accountId}}, [this, kind](const QJsonValue &value) {
+        const auto obj = value.toObject();
+        if (obj.value("accounts").isObject()) {
+            if (kind == "codex") m_codexAccounts = obj.value("accounts").toObject().toVariantMap();
+            else m_claudeAccounts = obj.value("accounts").toObject().toVariantMap();
+        }
+        if (obj.value("providers").isArray() && m_providerKind == kind) {
+            setProviders(obj.value("providers").toArray().toVariantList());
+        }
+        emit accountsChanged();
+    });
+}
+void HostController::startClaudeLogin(const QString &targetId) {
+    if (!m_bridgeReady || m_claudeLogin.value("inProgress").toBool()) return;
+    m_claudeLogin = QVariantMap{{"inProgress", true}, {"targetId", targetId}};
+    emit claudeLoginChanged();
+    QJsonObject params;
+    if (!targetId.isEmpty()) params.insert("targetId", targetId);
+    const auto id = command("provider.claude.login.start", params, [this](const QJsonValue &) {});
+    if (id < 0) { m_claudeLogin.insert("inProgress", false); emit claudeLoginChanged(); }
+}
+void HostController::cancelClaudeLogin() {
+    if (!m_bridgeReady || !m_claudeLogin.value("inProgress").toBool()) return;
+    command("provider.claude.login.cancel", {}, [this](const QJsonValue &) {
+        m_claudeLogin.insert("inProgress", false);
+        m_claudeLogin.remove("authorizationUrl");
+        emit claudeLoginChanged();
+    });
+}
+void HostController::startAgyAccountLogin(const QString &method, const QString &project, const QString &location, const QString &targetId, const QString &label) {
+    if (!canEditAgySetup() || m_agySetup.value("loginInProgress").toBool()) return;
+    if (!agyGoogleMethod(method) || (method == "oauth-business" && (project.trimmed().isEmpty() || location.trimmed().isEmpty()))) {
+        finishAgySetup({}, "invalid"); return;
+    }
+    m_agySetup.insert("loginInProgress", true);
+    m_agySetup.insert("loginMode", method);
+    beginAgySetup();
+    QJsonObject params{{"auth", agyAuthSettings(method, project, location)}, {"addAccount", true}};
+    if (!targetId.isEmpty()) params.insert("targetId", targetId);
+    if (!label.trimmed().isEmpty()) params.insert("label", label.trimmed());
+    const auto id = command("agy.setup.login.start", params, [this, method](const QJsonValue &result) {
+        const auto info = result.toObject();
+        if (m_agySetup.value("loginCancelling").toBool()) { finishAgySetup({}, "cancelled"); return; }
+        if (info.contains("errorCode")) { finishAgySetup({}, info.value("errorCode").toString()); return; }
+        const QUrl url(info.value("authorizationUrl").toString(), QUrl::StrictMode);
+        if (method == "oauth-personal") {
+            if (url.isValid() && url.scheme() == "https" && url.host() == "accounts.google.com" && url.userInfo().isEmpty()) {
+                finishAgySetup(info, "loginRequired");
+            } else {
+                finishAgySetup({}, "loginStartFailed");
+            }
+        } else if (!result.isObject() && m_agySetup.value("verification").toString() != "loginRequired") {
+            finishAgySetup({}, "loginStartFailed");
+        } else {
+            finishAgyLogin(result);
+        }
+    });
+    if (id < 0) finishAgySetup({}, "loginStartFailed");
+}
+void HostController::saveAgyAccountCredential(const QString &key, const QString &authMethod, const QString &project, const QString &location, const QString &label, const QString &accountId) {
+    if (!canEditAgySetup() || m_agySetup.value("loginInProgress").toBool()) return;
+    const auto method = authMethod.isEmpty() ? QStringLiteral("gemini-api-key") : authMethod;
+    const auto candidate = normalizedAgyKey(key);
+    if ((method != "gemini-api-key" && method != "agent-platform") || (!key.isEmpty() && candidate.isEmpty()) ||
+        (candidate.isEmpty() && (method == "gemini-api-key" || project.trimmed().isEmpty() || location.trimmed().isEmpty()))) {
+        finishAgySetup({}, "invalid"); return;
+    }
+    const auto auth = agyAuthSettings(method, project, location, candidate);
+    const auto targetId = accountId.trimmed().isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : accountId.trimmed();
+    beginAgySetup();
+    const auto id = command("agy.setup.verify", {{"auth", auth}}, [this, auth, candidate, targetId, label](const QJsonValue &result) {
+        const auto obj = result.toObject();
+        const auto checked = obj.value("verification").toString();
+        if (checked != "verified") {
+            static const QStringList kCandidateStates{
+                QStringLiteral("invalid"), QStringLiteral("profileBusy"),
+                QStringLiteral("cliMissing"), QStringLiteral("cliIncompatible")
+            };
+            const auto reason = checked == "rejected" ? QStringLiteral("candidateRejected")
+                : kCandidateStates.contains(checked) ? checked
+                : obj.value("errorCode").toString(QStringLiteral("unavailable"));
+            finishAgySetup({}, reason);
+            return;
+        }
+        auto applyAccount = [this, auth, targetId, label] {
+            QJsonObject params{{"auth", auth}, {"accountId", targetId}, {"addAccount", true}};
+            if (!label.trimmed().isEmpty()) params.insert("label", label.trimmed());
+            const auto applyId = command("agy.setup.apply", params, [this, auth](const QJsonValue &res) {
+                const auto resObj = res.toObject();
+                if (!res.isObject() || resObj.contains("errorCode")) { finishAgySetup({}, resObj.value("errorCode").toString(QStringLiteral("applyError"))); return; }
+                persistAgyAuth(auth);
+                finishAgySetup(resObj, "verified");
+            });
+            if (applyId < 0) finishAgySetup({}, "applyError");
+        };
+        if (candidate.isEmpty()) { applyAccount(); return; }
+        const auto path = m_agyVaultPath;
+        if (path.isEmpty()) { finishAgySetup({}, "vaultError"); return; }
+        const auto generation = m_agyBridgeGeneration;
+        auto *watcher = new QFutureWatcher<bool>(this);
+        connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher, generation, applyAccount] {
+            const bool saved = watcher->result();
+            watcher->deleteLater();
+            if (generation != m_agyBridgeGeneration || !m_bridgeReady || m_exiting) return;
+            if (!saved) { finishAgySetup({}, "vaultError"); return; }
+            applyAccount();
+        });
+        watcher->setFuture(QtConcurrent::run(&m_agyVaultPool, [path, targetId, candidate, testVault = m_agyVaultForTest]() -> bool {
+            if (testVault) return testVault(AgyVaultAction::Save, path, candidate).has_value();
+            QString err;
+            auto data = CredentialStore::load(path, &err, CredentialStore::Scope::Agy);
+            if (!err.isEmpty()) return false;
+            auto accounts = data.value("accounts").toObject();
+            accounts.insert(targetId, candidate);
+            data.insert("accounts", accounts);
+            if (targetId == "default" || !data.contains("key")) data.insert("key", candidate);
+            return CredentialStore::save(path, data, nullptr, CredentialStore::Scope::Agy);
+        }));
+    });
+    if (id < 0) finishAgySetup({}, "unavailable");
+}
+void HostController::selectAgyAccount(const QString &accountId) {
+    if (!m_bridgeReady || m_accountSwitching || accountId.trimmed().isEmpty()) return;
+    m_accountSwitching = true;
+    emit accountsChanged();
+    const auto doSelect = [this, accountId] {
+        const auto id = command("agy.accounts.select", {{"accountId", accountId}}, [this](const QJsonValue &value) {
+            m_accountSwitching = false;
+            if (value.isObject()) {
+                const auto obj = value.toObject();
+                persistAgyAuth(obj);
+                finishAgySetup(obj, "verified");
+                setMessage("已切换 Antigravity 账号");
+            } else {
+                emit accountsChanged();
+            }
+        });
+        if (id < 0) { m_accountSwitching = false; emit accountsChanged(); }
+    };
+    // Check if the target account uses a vault API key and hydrate it into Host memory before switching.
+    bool needsVaultKey = false;
+    for (const auto &entry : m_agySetup.value("accounts").toList()) {
+        const auto map = entry.toMap();
+        if (map.value("id").toString() == accountId && map.value("hasVaultKey").toBool()) needsVaultKey = true;
+    }
+    if (!needsVaultKey || m_agyVaultPath.isEmpty()) { doSelect(); return; }
+    const auto path = m_agyVaultPath;
+    const auto generation = m_agyBridgeGeneration;
+    auto *watcher = new QFutureWatcher<QString>(this);
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, generation, accountId, doSelect] {
+        const auto key = watcher->result();
+        watcher->deleteLater();
+        if (generation != m_agyBridgeGeneration || !m_bridgeReady || m_exiting) { m_accountSwitching = false; emit accountsChanged(); return; }
+        if (key.isEmpty()) { doSelect(); return; }
+        command("agy.accounts.setKey", {{"accountId", accountId}, {"apiKey", key}}, [doSelect](const QJsonValue &) { doSelect(); });
+    });
+    watcher->setFuture(QtConcurrent::run(&m_agyVaultPool, [path, accountId, testVault = m_agyVaultForTest]() -> QString {
+        if (testVault) return testVault(AgyVaultAction::Load, path, {}).value_or(QString());
+        const auto data = CredentialStore::load(path, nullptr, CredentialStore::Scope::Agy);
+        const auto accounts = data.value("accounts").toObject();
+        const auto specific = normalizedAgyKey(accounts.value(accountId).toString());
+        if (!specific.isEmpty()) return specific;
+        return accountId == "default" ? normalizedAgyKey(data.value("key").toString()) : QString();
+    }));
+}
+void HostController::renameAgyAccount(const QString &accountId, const QString &label) {
+    if (!m_bridgeReady || accountId.trimmed().isEmpty() || label.trimmed().isEmpty()) return;
+    command("agy.accounts.rename", {{"accountId", accountId}, {"label", label.trimmed()}}, [this](const QJsonValue &value) {
+        if (value.isObject()) finishAgySetup(value.toObject(), m_agySetup.value("verification").toString());
+    });
+}
+void HostController::removeAgyAccount(const QString &accountId) {
+    if (!m_bridgeReady || accountId.trimmed().isEmpty()) return;
+    command("agy.accounts.remove", {{"accountId", accountId}}, [this, accountId](const QJsonValue &value) {
+        const auto obj = value.toObject();
+        if (!obj.isEmpty()) {
+            finishAgySetup(obj, obj.value("source").toString() == "none" ? QStringLiteral("removed") : m_agySetup.value("verification").toString());
+            if (obj.value("removedHasVaultKey").toBool() && !m_agyVaultPath.isEmpty()) {
+                const auto path = m_agyVaultPath;
+                m_agyVaultPool.start([path, accountId] {
+                    auto data = CredentialStore::load(path, nullptr, CredentialStore::Scope::Agy);
+                    auto accounts = data.value("accounts").toObject();
+                    accounts.remove(accountId);
+                    data.insert("accounts", accounts);
+                    if (accountId == "default") data.remove("key");
+                    if (accounts.isEmpty() && !data.contains("key")) CredentialStore::clear(path, nullptr, CredentialStore::Scope::Agy);
+                    else CredentialStore::save(path, data, nullptr, CredentialStore::Scope::Agy);
+                });
+            }
+        }
+    });
 }
 void HostController::openProvider(const QString &id) {
     if (!m_bridgeReady || busy()) return;
@@ -2196,6 +2513,10 @@ void HostController::applyHostBot(const QJsonObject &snapshot, bool forceSwitch)
             m_hostBot.insert(QStringLiteral("availableModels"), snapshot.value("availableModels").toVariant());
             touched = true;
         }
+        if (snapshot.contains("availableEngines")) {
+            m_hostBot.insert(QStringLiteral("availableEngines"), snapshot.value("availableEngines").toVariant());
+            touched = true;
+        }
         if (m_hostBot.value("modelId").toString().trimmed().isEmpty()) {
             if (snapshot.contains("modelReady")) {
                 m_hostBot.insert(QStringLiteral("modelReady"), snapshot.value("modelReady").toVariant());
@@ -2257,15 +2578,27 @@ void HostController::selectBot(const QString &botId) {
             optimistic.insert(QStringLiteral("items"), QVariantList{});
             optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.insert(QStringLiteral("settledRecords"), QVariantList{});
-            optimistic.insert(QStringLiteral("collabGroups"), QVariantList{});
             optimistic.remove(QStringLiteral("deskDigest"));
             optimistic.remove(QStringLiteral("supportedThinkingLevels"));
             optimistic.remove(QStringLiteral("modelId"));
-            optimistic.insert(QStringLiteral("modelLabel"), matchedSummary.value(QStringLiteral("modelLabel")));
-            optimistic.insert(QStringLiteral("thinkingLevel"), matchedSummary.value(QStringLiteral("thinkingLevel")));
+            optimistic.remove(QStringLiteral("modelReady"));
+            optimistic.insert(QStringLiteral("modelReady"), true);
+            const QString summaryModelLabel = matchedSummary.value(QStringLiteral("modelLabel")).toString().trimmed();
+            if (!summaryModelLabel.isEmpty()) {
+                optimistic.insert(QStringLiteral("modelLabel"), summaryModelLabel);
+            } else {
+                optimistic.remove(QStringLiteral("modelLabel"));
+            }
+            const QString summaryThinking = matchedSummary.value(QStringLiteral("thinkingLevel")).toString().trimmed();
+            if (!summaryThinking.isEmpty()) {
+                optimistic.insert(QStringLiteral("thinkingLevel"), summaryThinking);
+            } else {
+                optimistic.remove(QStringLiteral("thinkingLevel"));
+            }
             optimistic.remove(QStringLiteral("codexWorkerPermissionSettings"));
             optimistic.remove(QStringLiteral("soul"));
             optimistic.remove(QStringLiteral("memory"));
+            optimistic.remove(QStringLiteral("memoryTopics"));
         }
         if (!optimistic.isEmpty()) {
             optimistic.insert(QStringLiteral("botId"), target);
@@ -2274,6 +2607,8 @@ void HostController::selectBot(const QString &botId) {
                 optimistic.insert(QStringLiteral("templates"), m_hostBot.value(QStringLiteral("templates")));
             if (m_hostBot.contains(QStringLiteral("availableModels")))
                 optimistic.insert(QStringLiteral("availableModels"), m_hostBot.value(QStringLiteral("availableModels")));
+            if (m_hostBot.contains(QStringLiteral("availableEngines")))
+                optimistic.insert(QStringLiteral("availableEngines"), m_hostBot.value(QStringLiteral("availableEngines")));
             if (m_hostBot.contains(QStringLiteral("knownDirectories")))
                 optimistic.insert(QStringLiteral("knownDirectories"), m_hostBot.value(QStringLiteral("knownDirectories")));
             if (!matchedSummary.isEmpty()) {
@@ -2292,6 +2627,8 @@ void HostController::selectBot(const QString &botId) {
                 if (matchedSummary.contains(QStringLiteral("decisionMode"))) optimistic.insert(QStringLiteral("decisionMode"), matchedSummary.value(QStringLiteral("decisionMode")));
                 if (matchedSummary.contains(QStringLiteral("allowApprovalDelegation"))) optimistic.insert(QStringLiteral("allowApprovalDelegation"), matchedSummary.value(QStringLiteral("allowApprovalDelegation")));
                 if (matchedSummary.contains(QStringLiteral("projectDirs"))) optimistic.insert(QStringLiteral("projectDirs"), matchedSummary.value(QStringLiteral("projectDirs")));
+                const QString summaryEngine = matchedSummary.value(QStringLiteral("engineKind")).toString().trimmed();
+                optimistic.insert(QStringLiteral("engineKind"), summaryEngine.isEmpty() ? QStringLiteral("orbis") : summaryEngine);
             }
             if (m_hostBot != optimistic) {
                 m_hostBot = optimistic;
@@ -2301,7 +2638,7 @@ void HostController::selectBot(const QString &botId) {
     }
     loadBot(target);
 }
-void HostController::createBot(const QString &name, const QString &templateId, const QString &soul, const QString &avatarColor, const QString &avatarId, const QVariantList &projectDirs) {
+void HostController::createBot(const QString &name, const QString &templateId, const QString &soul, const QString &avatarColor, const QString &avatarId, const QVariantList &projectDirs, const QString &engineKind) {
     if (!m_bridgeReady) return;
     QJsonObject params;
     if (!name.trimmed().isEmpty()) params.insert("name", name.trimmed());
@@ -2317,6 +2654,7 @@ void HostController::createBot(const QString &name, const QString &templateId, c
         }
         if (!dirsArr.isEmpty()) params.insert("projectDirs", dirsArr);
     }
+    if (!engineKind.trimmed().isEmpty()) params.insert("engineKind", engineKind.trimmed());
     command("bot.create", params, [this](const QJsonValue &value) {
         const auto res = value.toObject();
         applyHostBot(res.contains("snapshot") ? res.value("snapshot").toObject() : res, true);

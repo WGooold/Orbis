@@ -28,7 +28,7 @@ input.on("line", line => {
   try {
     const parsed = JSON.parse(line) as { id?: number; method?: string };
     const method = Number.isSafeInteger(parsed.id) ? parsed.method : undefined;
-    if (method === "shutdown") runtime.cancelAgySetup();
+    if (method === "shutdown") { runtime.cancelAgySetup(); void runtime.cancelClaudeLogin().catch(() => {}); }
     if (method === "shutdown" || method === "cancelInstall") { installCancellation += 1; runtime.cancelInstall(); }
     // Cancellation must bypass the serialized queue; a native browser sign-in may be waiting on the user.
     if (method === "agy.setup.login.cancel") {
@@ -37,6 +37,14 @@ input.on("line", line => {
       void runtime.cancelAgyLogin().then(
         () => output({ id, result: {} }),
         err => output({ id, error: "Antigravity CLI 设置失败", code: classifyAgySetupError(method, err) }),
+      );
+      return;
+    }
+    if (method === "provider.claude.login.cancel") {
+      const { id } = parsed;
+      void runtime.cancelClaudeLogin().then(
+        () => output({ id, result: {} }),
+        err => output({ id, error: err instanceof Error ? err.message : String(err) }),
       );
       return;
     }
@@ -105,11 +113,24 @@ input.on("line", line => {
         }
         case "agent.enablement.writeBatch": result = await runtime.setAgentEnablementBatch(p); break;
         case "agy.setup.verify": result = await runtime.checkAgyCredential(Object.hasOwn(p, "auth") ? p.auth : p.key); break;
-        case "agy.setup.apply": result = await runtime.applyAgyCredential(Object.hasOwn(p, "auth") ? p.auth : p.key); break;
-        case "agy.setup.login.start": result = await runtime.startAgyLogin(p.auth); break;
+        case "agy.setup.apply": result = await runtime.applyAgyCredential(Object.hasOwn(p, "auth") ? p.auth : p.key, {
+          ...(typeof p.accountId === "string" && p.accountId ? { accountId: p.accountId } : {}),
+          ...(typeof p.label === "string" && p.label ? { label: p.label } : {}),
+          ...(p.addAccount === true ? { addAccount: true } : {}),
+        }); break;
+        case "agy.setup.login.start": result = await runtime.startAgyLogin(p.auth, {
+          ...(p.addAccount === true ? { addAccount: true } : {}),
+          ...(typeof p.targetId === "string" && p.targetId ? { targetId: p.targetId } : {}),
+          ...(typeof p.label === "string" && p.label ? { label: p.label } : {}),
+        }); break;
         case "agy.setup.login.complete": result = await runtime.completeAgyLogin(p.code); break;
         case "agy.setup.logout": result = await runtime.logoutAgyGoogle(); break;
         case "agy.setup.retry": result = await runtime.retryAgyCredential(); break;
+        case "agy.accounts.list": result = await runtime.listAgyAccounts(); break;
+        case "agy.accounts.select": result = await runtime.selectAgyAccount(String(p.accountId ?? "")); break;
+        case "agy.accounts.rename": result = await runtime.renameAgyAccount(String(p.accountId ?? ""), String(p.label ?? "")); break;
+        case "agy.accounts.remove": result = await runtime.removeAgyAccount(String(p.accountId ?? "")); break;
+        case "agy.accounts.setKey": result = await runtime.hydrateAgyAccountKey(String(p.accountId ?? ""), String(p.apiKey ?? "")); break;
         case "openclaw.save": result = await runtime.saveOpenClaw(p.url, p.token, p.access, p.clearToken, p.auth); break;
         case "openclaw.config.read": result = await runtime.readOpenClawNativeSettings(); break;
         case "openclaw.config.apply": result = await runtime.applyOpenClawNativeSettings(p.ticket, p.changes); break;
@@ -151,7 +172,12 @@ input.on("line", line => {
         case "provider.subscription": result = await runtime.querySubscription(String(p.kind), String(p.id)); break;
         case "provider.saveUsage": await runtime.saveProviderUsage(String(p.kind), String(p.id), p.script); break;
         case "provider.usageTemplate": result = await runtime.providerUsageTemplate(String(p.kind), String(p.id), String(p.template), String(p.baseUrl ?? "")); break;
-        case "provider.oauth": result = await runtime.oauth(String(p.operation), String(p.accountId ?? "")); break;
+        case "provider.oauth": result = await runtime.oauth(String(p.operation), String(p.accountId ?? ""), typeof p.displayName === "string" ? p.displayName : ""); break;
+        case "provider.accounts.state": result = await runtime.accountsState(String(p.kind)); break;
+        case "provider.accounts.select": result = await runtime.selectAccount(String(p.kind), typeof p.accountId === "string" && p.accountId ? p.accountId : null); break;
+        case "provider.accounts.rename": result = await runtime.renameAccount(String(p.kind), String(p.accountId ?? ""), String(p.displayName ?? "")); break;
+        case "provider.accounts.remove": result = await runtime.removeAccount(String(p.kind), String(p.accountId ?? "")); break;
+        case "provider.claude.login.start": result = await runtime.startClaudeLogin(typeof p.targetId === "string" && p.targetId ? p.targetId : undefined); break;
         case "provider.open": await runtime.openProvider(String(p.kind), String(p.id), typeof p.cwd === "string" ? p.cwd : undefined); break;
         case "provider.save": result = await runtime.mutateProvider(String(p.kind), "save", p); break;
         case "provider.switch": result = await runtime.mutateProvider(String(p.kind), "switch", p); break;

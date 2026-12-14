@@ -73,6 +73,10 @@ export default function piRemoteControl(pi: ExtensionAPI): void {
   // A native catalog probe loads provider extensions but must not publish a
   // second ordinary runtime to this Host.
   if (process.env.ORBIS_CONFIGURATION_PROBE === "1") return;
+  // When Host launches headless Pi as an Orbis Bot foreman engine, the classic
+  // bridge extension must exit immediately without opening a duplicate loopback
+  // connection while keeping user provider extensions and OAuth logins active.
+  if (process.env.ORBIS_BOT_FOREMAN === "1") return;
   // 幂等守卫：已有活跃实例（manifest + `-e` 叠加、或双注册）时本次求值直接让位。
   // no-op 的实例不注册任何 handler，不会干扰活跃实例的生命周期。
   if ((globalThis as GlobalScope)[ACTIVE_INSTANCE] === true) {
