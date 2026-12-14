@@ -381,6 +381,7 @@ public:
     Q_INVOKABLE void clearCompletedBotItems();
     Q_INVOKABLE void watchBotSession(const QString &runtimeId, bool watch = true);
     Q_INVOKABLE void respondBotAction(const QString &itemId, const QString &actionRequestId, const QString &decision, const QString &optionId = {}, const QString &note = {});
+    Q_INVOKABLE void respondBotDecision(const QString &decisionId, const QString &action, const QVariantList &optionIds = {}, const QString &note = {});
     Q_INVOKABLE void controlBot(const QString &action, const QString &itemId = {}, const QString &memoryEntry = {}, bool force = false, const QString &groupId = {}, const QString &nodeId = {});
     Q_INVOKABLE void readBotItemPreview(const QString &itemId, int generation);
     Q_INVOKABLE void openBotPath(const QString &path);

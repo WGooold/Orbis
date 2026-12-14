@@ -1891,6 +1891,22 @@ internal class HostConnection(
             relay.sendDeviceMessage(buildHostBotRespondPayload(PROTOCOL_VERSION, connectionRequestId(), itemId, actionRequestId, decision, optionId, note, selectedBotId))
         }
     }
+    fun respondHostBotDecision(decisionId: String, action: String, optionIds: List<String>? = null, note: String? = null) {
+        val c = mutableState.value
+        if (c.e2eReady && c.supportsHostBot && decisionId.isNotBlank()) {
+            relay.sendDeviceMessage(
+                buildHostBotDecisionRespondPayload(
+                    v = PROTOCOL_VERSION,
+                    reqId = "bot-dec-${connectionRequestId()}",
+                    decisionId = decisionId,
+                    action = action,
+                    optionIds = optionIds,
+                    note = note,
+                    botId = selectedBotId,
+                ),
+            )
+        }
+    }
     fun closeWorkbenchCards(request: WorkbenchCloseRequest): Boolean {
         val owner = generation
         val id = request.requestId

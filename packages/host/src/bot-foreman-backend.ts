@@ -1334,7 +1334,7 @@ export class BotForemanBackend {
           nextItem.internalPrompt,
         );
       } else {
-        void session.manager.drainPendingNotices();
+        void session.manager.drainPendingNotices({ cancelled: status === "cancelled" });
       }
     });
   }

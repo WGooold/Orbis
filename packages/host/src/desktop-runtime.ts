@@ -3211,6 +3211,26 @@ export class DesktopRuntime {
     });
   }
 
+  respondBotDecision(input: Record<string, unknown>) {
+    const decisionId = typeof input.decisionId === "string" ? input.decisionId.trim() : "";
+    const action = typeof input.action === "string" ? input.action.trim() : "";
+    if (!decisionId) throw new BotError("缺少决策卡片标识");
+    if (action !== "select" && action !== "custom" && action !== "dismiss") {
+      throw new BotError("不支持的决策卡片操作");
+    }
+    const optionIds = Array.isArray(input.optionIds)
+      ? input.optionIds.filter((v): v is string => typeof v === "string" && v.trim().length > 0).map((v) => v.trim())
+      : undefined;
+    const note = typeof input.note === "string" ? input.note : undefined;
+    return this.#bot.respondAsyncDecision({
+      ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
+      decisionId,
+      action,
+      ...(optionIds && optionIds.length > 0 ? { optionIds } : {}),
+      ...(note !== undefined ? { note } : {}),
+    });
+  }
+
   controlBot(input: Record<string, unknown>) {
     const action = typeof input.action === "string" ? input.action : "refresh_desk";
     return this.#bot.handleControl({

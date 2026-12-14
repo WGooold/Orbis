@@ -65,6 +65,31 @@ data class BotPendingActionUi(
     val createdAt: Long = 0L,
 )
 
+data class BotAsyncDecisionOptionUi(
+    val id: String,
+    val label: String,
+    val description: String? = null,
+    val recommended: Boolean = false,
+    val tone: String? = null,
+)
+
+data class BotAsyncDecisionUi(
+    val decisionId: String,
+    val title: String,
+    val prompt: String = "",
+    val options: List<BotAsyncDecisionOptionUi> = emptyList(),
+    val selectionMode: String = "single",
+    val allowCustomInput: Boolean = true,
+    val defaultHint: String? = null,
+    val relatedItemId: String? = null,
+    val replaceKey: String? = null,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val expiresAt: Long? = null,
+) {
+    val isMultiSelect: Boolean get() = selectionMode == "multi"
+}
+
 data class BotDeskSessionUi(
     val runtimeId: String,
     val sessionId: String? = null,
@@ -257,6 +282,7 @@ data class BotSummaryUi(
     val homeDir: String? = null,
     val runningCount: Int = 0,
     val needsYouCount: Int = 0,
+    val asyncDecisionCount: Int = 0,
     val isDefault: Boolean = false,
     val decisionMode: String? = null,
     val projectDirs: List<String> = emptyList(),
@@ -301,6 +327,7 @@ data class HostBotSnapshotUi(
     val deskDigest: BotDeskDigestUi? = null,
     val settledRecords: List<BotSettledRecordUi> = emptyList(),
     val collabGroups: List<BotCollabGroupUi> = emptyList(),
+    val asyncDecisions: List<BotAsyncDecisionUi> = emptyList(),
     val botId: String = "default",
     val specialty: String? = null,
     val avatarColor: String? = null,
@@ -518,6 +545,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         deskDigest = parseBotDeskDigest(obj["deskDigest"] as? JsonObject),
         settledRecords = settled,
         collabGroups = parseBotCollabGroups(obj["collabGroups"] as? JsonArray),
+        asyncDecisions = parseBotAsyncDecisions(obj["asyncDecisions"] as? JsonArray),
         botId = explicitBotId ?: "default",
         specialty = obj["specialty"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         avatarColor = obj["avatarColor"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
@@ -594,6 +622,47 @@ private fun parseBotTemplates(arr: JsonArray?): List<BotTemplateUi> {
     }
 }
 
+internal fun parseBotAsyncDecisions(arr: JsonArray?): List<BotAsyncDecisionUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val row = el as? JsonObject ?: return@mapNotNull null
+        val decisionId = row["decisionId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val title = row["title"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val options = (row["options"] as? JsonArray).orEmpty().mapNotNull { optEl ->
+            val opt = optEl as? JsonObject ?: return@mapNotNull null
+            val id = opt["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            val label = opt["label"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            BotAsyncDecisionOptionUi(
+                id = id,
+                label = label,
+                description = opt["description"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+                recommended = opt["recommended"]?.jsonPrimitive?.booleanOrNull ?: false,
+                tone = opt["tone"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            )
+        }
+        if (options.isEmpty()) return@mapNotNull null
+        val mode = if (row["selectionMode"]?.jsonPrimitive?.contentOrNull == "multi") "multi" else "single"
+        BotAsyncDecisionUi(
+            decisionId = decisionId,
+            title = title,
+            prompt = row["prompt"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim().orEmpty(),
+            options = options,
+            selectionMode = mode,
+            allowCustomInput = row["allowCustomInput"]?.jsonPrimitive?.booleanOrNull ?: true,
+            defaultHint = row["defaultHint"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            relatedItemId = row["relatedItemId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            replaceKey = row["replaceKey"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            createdAt = row["createdAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            updatedAt = row["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,
+            expiresAt = row["expiresAt"]?.jsonPrimitive?.longOrNull,
+        )
+    }
+}
+
 internal fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
     if (arr == null) return emptyList()
     return arr.mapNotNull { el ->
@@ -613,6 +682,7 @@ internal fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
             homeDir = o["homeDir"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
             runningCount = o["runningCount"]?.jsonPrimitive?.intOrNull ?: 0,
             needsYouCount = o["needsYouCount"]?.jsonPrimitive?.intOrNull ?: 0,
+            asyncDecisionCount = o["asyncDecisionCount"]?.jsonPrimitive?.intOrNull ?: 0,
             isDefault = o["isDefault"]?.jsonPrimitive?.booleanOrNull ?: (id == "default"),
             decisionMode = decisionModeOf(o),
             projectDirs = (o["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
@@ -928,6 +998,27 @@ internal fun buildHostBotRespondPayload(
     if (!note.isNullOrBlank()) put("note", note)
 }
 
+internal fun buildHostBotDecisionRespondPayload(
+    v: Int,
+    reqId: String,
+    decisionId: String,
+    action: String,
+    optionIds: List<String>? = null,
+    note: String? = null,
+    botId: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.decision.respond")
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    put("decisionId", decisionId)
+    put("action", action)
+    val cleanedIds = optionIds?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+    if (cleanedIds.isNotEmpty()) put("optionIds", JsonArray(cleanedIds.map(::JsonPrimitive)))
+    val trimmedNote = note?.trim().orEmpty()
+    if (trimmedNote.isNotEmpty()) put("note", trimmedNote)
+}
+
 internal fun buildHostBotControlPayload(
     v: Int, reqId: String, action: String,
     itemId: String? = null, groupId: String? = null, nodeId: String? = null,
@@ -1118,6 +1209,7 @@ internal fun projectOptimisticBotSelection(
         items = emptyList(),
         settledRecords = emptyList(),
         collabGroups = emptyList(),
+        asyncDecisions = emptyList(),
         deskDigest = null,
     )
     val optimisticSnap = base.copy(

@@ -3,6 +3,7 @@ import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AgentKind } from "@orbis/protocol";
 import Type from "typebox";
+import type { ProposeAsyncDecisionInput } from "./bot-async-decisions.js";
 import type { BotHistorySearchQuery, BotSessionTarget } from "./bot-history.js";
 
 export const MAX_BOT_ARCHIVE_BATCH = 20;
@@ -54,7 +55,7 @@ export interface BotForemanToolCallbacks {
   stopWorker(args: { itemId: string }): Promise<unknown>;
   cleanupWorktree?(args: { itemId?: string; cwd?: string; force?: boolean; hideFromWorkbench?: boolean }): Promise<unknown>;
 
-  // 3. Approvals & 0-Token waits
+  // 3. Approvals, async decision cards & 0-Token waits
   listApprovals(): Promise<unknown>;
   resolveApproval(args: {
     itemId: string;
@@ -63,6 +64,9 @@ export interface BotForemanToolCallbacks {
     optionId?: string;
     note?: string;
   }): Promise<unknown>;
+  proposeDecision?(args: ProposeAsyncDecisionInput): Promise<unknown>;
+  withdrawDecision?(args: { decisionId?: string; replaceKey?: string; reason?: string }): Promise<unknown>;
+  listDecisions?(args: { includeSettled?: boolean; acknowledge?: boolean }): Promise<unknown>;
   waitCondition(args: {
     label: string;
     afterSeconds?: number;
@@ -614,6 +618,69 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               overwrite: Type.Optional(Type.Boolean()),
             }),
             (args: Parameters<NonNullable<BotForemanToolCallbacks["installSkill"]>>[0]) => cb.installSkill!(args),
+          ),
+        ]
+      : []),
+    ...(cb.proposeDecision
+      ? [
+          makeTool(
+            "propose_decision",
+            "弹出异步决策卡片",
+            "向用户展示一张非阻塞的快捷选择卡片，立即返回不等待，你可以继续推进当前工作；用户随时点选或回复后会自动同步给你。适合施工中提前抛出分支取舍、可选加餐或阶段性下一步建议。绝不用于替代系统权限审批。传相同 replaceKey 可原地更新同一主题旧卡。",
+            Type.Object({
+              title: Type.String({ minLength: 1, maxLength: 200, description: "简短标题（1 行内）" }),
+              prompt: Type.Optional(Type.String({ maxLength: 1024, description: "精炼问题说明（2-3 行内，不写冗长解释）" })),
+              options: Type.Array(
+                Type.Object({
+                  id: Type.Optional(Type.String({ minLength: 1, maxLength: 96, description: "选项稳定标识，如 both / ios_only" })),
+                  label: Type.String({ minLength: 1, maxLength: 160, description: "按钮短文案" }),
+                  description: Type.Optional(Type.String({ maxLength: 256, description: "可选简短补充说明" })),
+                  recommended: Type.Optional(Type.Boolean({ description: "是否高亮为推荐项" })),
+                  tone: Type.Optional(Type.Union([Type.Literal("primary"), Type.Literal("default"), Type.Literal("danger")])),
+                }),
+                { minItems: 1, maxItems: 6 },
+              ),
+              selectionMode: Type.Optional(
+                Type.Union([Type.Literal("single"), Type.Literal("multi")], {
+                  description: "single（单选，一点即提交，默认）或 multi（多选）",
+                }),
+              ),
+              allowCustomInput: Type.Optional(Type.Boolean({ description: "是否允许用户点击补充说明自由回复，默认 true" })),
+              defaultHint: Type.Optional(Type.String({ maxLength: 200, description: "可选默认走向提示，如「默认先按方案 A 推进」" })),
+              relatedItemId: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "可选关联工作台任务 ID" })),
+              replaceKey: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "可选主题去重键；存在同键未处理卡片时原地更新" })),
+              ttlMinutes: Type.Optional(Type.Integer({ minimum: 1, maximum: 10080, description: "可选过期分钟数" })),
+            }),
+            (args: ProposeAsyncDecisionInput) => cb.proposeDecision!(args),
+          ),
+        ]
+      : []),
+    ...(cb.withdrawDecision
+      ? [
+          makeTool(
+            "withdraw_decision",
+            "撤回异步决策卡片",
+            "撤回已过时、不再适用或用户已在聊天里口头答复的异步决策卡片。",
+            Type.Object({
+              decisionId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              replaceKey: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              reason: Type.Optional(Type.String({ maxLength: 256 })),
+            }),
+            (args: { decisionId?: string; replaceKey?: string; reason?: string }) => cb.withdrawDecision!(args),
+          ),
+        ]
+      : []),
+    ...(cb.listDecisions
+      ? [
+          makeTool(
+            "list_decisions",
+            "查看异步决策卡片状态",
+            "查看当前待选与最近已答复的异步决策卡；若在长任务执行中途主动查看到刚收到的用户选择，可传 acknowledge=true 标记本轮已吸收以避免回合结束后重复唤醒。",
+            Type.Object({
+              includeSettled: Type.Optional(Type.Boolean({ description: "是否包含已答复/已关闭的近期记录，默认 true" })),
+              acknowledge: Type.Optional(Type.Boolean({ description: "是否将当前未投递的已答复决策标为本轮已吸收，默认 false" })),
+            }),
+            (args: { includeSettled?: boolean; acknowledge?: boolean }) => cb.listDecisions!(args),
           ),
         ]
       : []),

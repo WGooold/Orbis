@@ -116,6 +116,44 @@ Item {
             dispatchItems.find(it => it.status === "needs_you") || null
     }
     readonly property bool localClaudeWait: !!primaryNeedsYouItem && primaryNeedsYouItem.agentKind === "claude" && !primaryNeedsYouItem.pendingAction
+    readonly property var asyncDecisions: Array.isArray(snapshot.asyncDecisions) ? snapshot.asyncDecisions : []
+    property int activeAsyncDecisionIndex: 0
+    property var selectedAsyncOptionIds: ({})
+    property bool asyncCustomReplyOpen: false
+    readonly property var activeAsyncDecision: {
+        if (!asyncDecisions || asyncDecisions.length === 0) return null
+        const idx = Math.max(0, Math.min(activeAsyncDecisionIndex, asyncDecisions.length - 1))
+        return asyncDecisions[idx]
+    }
+
+    onAsyncDecisionsChanged: {
+        if (!asyncDecisions || asyncDecisions.length === 0) {
+            activeAsyncDecisionIndex = 0
+            selectedAsyncOptionIds = ({})
+            asyncCustomReplyOpen = false
+        } else if (activeAsyncDecisionIndex >= asyncDecisions.length) {
+            activeAsyncDecisionIndex = asyncDecisions.length - 1
+            selectedAsyncOptionIds = ({})
+            asyncCustomReplyOpen = false
+        }
+    }
+
+    function toggleAsyncOption(optId) {
+        const next = Object.assign({}, selectedAsyncOptionIds)
+        if (next[optId]) delete next[optId]
+        else next[optId] = true
+        selectedAsyncOptionIds = next
+    }
+
+    function selectedAsyncIdsList(decision) {
+        if (!decision || !Array.isArray(decision.options)) return []
+        const out = []
+        for (let i = 0; i < decision.options.length; ++i) {
+            const id = String(decision.options[i].id || "")
+            if (id && selectedAsyncOptionIds[id]) out.push(id)
+        }
+        return out
+    }
 
     implicitHeight: studioGrid.implicitHeight
     Layout.fillWidth: true
@@ -1097,6 +1135,229 @@ Item {
                                     root.controller.respondBotAction(it.id, reqId, "select", it.pendingAction.options[0].id, "")
                                 else
                                     root.controller.respondBotAction(it.id, reqId, "approve_once", "", "")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2b. Proactive Non-Blocking Async Decision Cards (BOT-DECISION-01)
+            Item {
+                id: botAsyncDecisionCard
+                objectName: "botAsyncDecisionCard"
+                visible: root.activeAsyncDecision !== null
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                implicitHeight: asyncDecCol.implicitHeight + 36
+
+                Surface {
+                    anchors.fill: parent
+                    anchors.margins: -6
+                    margin: 6
+                    cornerRadius: Theme.radiusMd
+                    shadowScale: 0.45
+                }
+
+                ColumnLayout {
+                    id: asyncDecCol
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 12
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Rectangle {
+                            width: 8
+                            height: 8
+                            radius: 4
+                            color: Theme.accent
+                        }
+
+                        Label {
+                            text: root.activeAsyncDecision ? String(root.activeAsyncDecision.title || "") : ""
+                            color: Theme.ink
+                            font.pixelSize: Theme.body
+                            font.weight: Font.DemiBold
+                            wrapMode: Text.WordWrap
+                            maximumLineCount: 2
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+
+                        ActionButton {
+                            visible: root.asyncDecisions.length > 1
+                            text: "<"
+                            compact: true
+                            pill: true
+                            implicitHeight: 28
+                            onClicked: {
+                                const total = root.asyncDecisions.length
+                                root.activeAsyncDecisionIndex = (root.activeAsyncDecisionIndex - 1 + total) % total
+                                root.selectedAsyncOptionIds = ({})
+                                root.asyncCustomReplyOpen = false
+                            }
+                        }
+
+                        Label {
+                            visible: root.asyncDecisions.length > 1
+                            text: (root.activeAsyncDecisionIndex + 1) + "/" + root.asyncDecisions.length
+                            color: Theme.accent
+                            font.pixelSize: Theme.caption
+                            font.weight: Font.DemiBold
+                            font.features: ({ "tnum": 1 })
+                        }
+
+                        ActionButton {
+                            visible: root.asyncDecisions.length > 1
+                            text: ">"
+                            compact: true
+                            pill: true
+                            implicitHeight: 28
+                            onClicked: {
+                                const total = root.asyncDecisions.length
+                                root.activeAsyncDecisionIndex = (root.activeAsyncDecisionIndex + 1) % total
+                                root.selectedAsyncOptionIds = ({})
+                                root.asyncCustomReplyOpen = false
+                            }
+                        }
+
+                        ActionButton {
+                            objectName: "asyncDecisionDismissBtn"
+                            text: "暂不处理"
+                            compact: true
+                            pill: true
+                            implicitHeight: 30
+                            font.pixelSize: Theme.caption
+                            enabled: !root.busyWrite && root.activeAsyncDecision !== null
+                            onClicked: {
+                                if (!root.activeAsyncDecision) return
+                                root.controller.respondBotDecision(String(root.activeAsyncDecision.decisionId || ""), "dismiss", [], "")
+                            }
+                        }
+                    }
+
+                    Label {
+                        visible: Boolean(root.activeAsyncDecision && root.activeAsyncDecision.prompt)
+                        text: root.activeAsyncDecision ? String(root.activeAsyncDecision.prompt || "") : ""
+                        color: Theme.inkMuted
+                        font.pixelSize: Theme.label
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        Layout.fillWidth: true
+                    }
+
+                    Label {
+                        visible: Boolean(root.activeAsyncDecision && root.activeAsyncDecision.defaultHint)
+                        text: root.activeAsyncDecision ? String(root.activeAsyncDecision.defaultHint || "") : ""
+                        color: Theme.accent
+                        font.pixelSize: Theme.caption
+                        textFormat: Text.PlainText
+                        elide: Text.ElideRight
+                        Layout.fillWidth: true
+                    }
+
+                    Flow {
+                        visible: !root.asyncCustomReplyOpen && root.activeAsyncDecision !== null
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Repeater {
+                            model: root.activeAsyncDecision && Array.isArray(root.activeAsyncDecision.options)
+                                ? root.activeAsyncDecision.options
+                                : []
+                            delegate: ActionButton {
+                                required property var modelData
+                                readonly property bool isMulti: Boolean(root.activeAsyncDecision && root.activeAsyncDecision.selectionMode === "multi")
+                                readonly property bool isPicked: Boolean(root.selectedAsyncOptionIds[String(modelData.id || "")])
+                                text: (isMulti ? (isPicked ? "✓ " : "") : "") + String(modelData.label || "")
+                                primary: isMulti ? isPicked : (modelData.recommended === true || modelData.tone === "primary")
+                                danger: modelData.tone === "danger"
+                                compact: true
+                                pill: true
+                                implicitHeight: 38
+                                font.pixelSize: Theme.label
+                                enabled: !root.busyWrite && root.activeAsyncDecision !== null
+                                onClicked: {
+                                    const dec = root.activeAsyncDecision
+                                    if (!dec) return
+                                    const optId = String(modelData.id || "")
+                                    if (isMulti) {
+                                        root.toggleAsyncOption(optId)
+                                    } else {
+                                        root.controller.respondBotDecision(String(dec.decisionId || ""), "select", [optId], "")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        visible: root.asyncCustomReplyOpen
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        TextField {
+                            id: asyncDecisionCustomField
+                            Layout.fillWidth: true
+                            placeholderText: "输入补充说明"
+                            onAccepted: asyncDecisionSendBtn.clicked()
+                        }
+
+                        ActionButton {
+                            id: asyncDecisionSendBtn
+                            text: "发送"
+                            primary: true
+                            compact: true
+                            pill: true
+                            implicitHeight: 38
+                            enabled: !root.busyWrite && asyncDecisionCustomField.text.trim().length > 0 && root.activeAsyncDecision !== null
+                            onClicked: {
+                                const dec = root.activeAsyncDecision
+                                const txt = asyncDecisionCustomField.text.trim()
+                                if (!dec || !txt) return
+                                root.controller.respondBotDecision(String(dec.decisionId || ""), "custom", [], txt)
+                                asyncDecisionCustomField.text = ""
+                                root.asyncCustomReplyOpen = false
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        visible: root.activeAsyncDecision !== null && (root.activeAsyncDecision.selectionMode === "multi" || root.activeAsyncDecision.allowCustomInput !== false)
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        ActionButton {
+                            visible: root.activeAsyncDecision !== null && root.activeAsyncDecision.allowCustomInput !== false
+                            text: root.asyncCustomReplyOpen ? "返回选项" : "补充说明"
+                            compact: true
+                            pill: true
+                            implicitHeight: 32
+                            font.pixelSize: Theme.caption
+                            onClicked: {
+                                root.asyncCustomReplyOpen = !root.asyncCustomReplyOpen
+                                if (!root.asyncCustomReplyOpen) asyncDecisionCustomField.text = ""
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        ActionButton {
+                            visible: !root.asyncCustomReplyOpen && root.activeAsyncDecision !== null && root.activeAsyncDecision.selectionMode === "multi"
+                            text: "确认选择"
+                            primary: true
+                            compact: true
+                            pill: true
+                            implicitHeight: 36
+                            enabled: !root.busyWrite && root.selectedAsyncIdsList(root.activeAsyncDecision).length > 0
+                            onClicked: {
+                                const dec = root.activeAsyncDecision
+                                const ids = root.selectedAsyncIdsList(dec)
+                                if (!dec || ids.length === 0) return
+                                root.controller.respondBotDecision(String(dec.decisionId || ""), "select", ids, "")
+                                root.selectedAsyncOptionIds = ({})
                             }
                         }
                     }

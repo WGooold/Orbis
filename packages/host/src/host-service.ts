@@ -4496,7 +4496,7 @@ export class HostService {
   async #handleHostBot(
     deviceId: string,
     message: Extract<DeviceE2ePayload, {
-      type: "host.bot.read" | "host.bot.create" | "host.bot.delete" | "host.bot.open" | "host.bot.configure" | "host.bot.item.dismiss" | "host.bot.reset" | "host.bot.watch" | "host.bot.respond" | "host.bot.control";
+      type: "host.bot.read" | "host.bot.create" | "host.bot.delete" | "host.bot.open" | "host.bot.configure" | "host.bot.item.dismiss" | "host.bot.reset" | "host.bot.watch" | "host.bot.respond" | "host.bot.decision.respond" | "host.bot.control";
     }>,
   ): Promise<void> {
     const manager = this.#options.botManager;
@@ -4601,6 +4601,16 @@ export class HostService {
           actionRequestId: message.actionRequestId,
           decision: message.decision,
           ...(message.optionId !== undefined ? { optionId: message.optionId } : {}),
+          ...(message.note !== undefined ? { note: message.note } : {}),
+        }));
+        return;
+      }
+      if (message.type === "host.bot.decision.respond") {
+        sendResult(await manager.respondAsyncDecision({
+          ...(targetBotId ? { botId: targetBotId } : {}),
+          decisionId: message.decisionId,
+          action: message.action,
+          ...(message.optionIds !== undefined ? { optionIds: message.optionIds } : {}),
           ...(message.note !== undefined ? { note: message.note } : {}),
         }));
         return;
@@ -5069,6 +5079,7 @@ export class HostService {
       message.type === "host.bot.reset" ||
       message.type === "host.bot.watch" ||
       message.type === "host.bot.respond" ||
+      message.type === "host.bot.decision.respond" ||
       message.type === "host.bot.control"
     ) {
       void this.#handleHostBot(deviceId, message);

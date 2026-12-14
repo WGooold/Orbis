@@ -848,6 +848,7 @@ private final class PreviewTransport: OrbisTransport {
     ]
     private var extensionDrifted = true
     private var closedWorkbenchItems: Set<String> = []
+    private var resolvedAsyncDecisionIds: Set<String> = []
     private var closedWorkbenchRecords: Set<String> = []
     private var botRevision = 1
     private var botActiveId = "default"
@@ -1470,6 +1471,46 @@ private final class PreviewTransport: OrbisTransport {
                 ["kind": "pi", "label": "Pi", "ready": false, "reason": "未安装"],
             ]
             snapshot["knownDirectories"] = ["/Projects/orbis", "/Projects/api-server", "/Projects/web-app"]
+        }
+        if ProcessInfo.processInfo.arguments.contains("--preview-bot-async-decisions") {
+            snapshot["status"] = "running"
+            snapshot["runningCount"] = 1
+            snapshot["needsYouCount"] = 0
+            snapshot["items"] = []
+            snapshot["collabGroups"] = []
+            let cards: [[String: Any]] = [
+                [
+                    "decisionId": "dec-scope",
+                    "title": "是否同步修改 Android 端",
+                    "prompt": "我先排查并修复 iOS 端核心逻辑，你顺手定一下要不要同步改 Android 端",
+                    "selectionMode": "single",
+                    "allowCustomInput": true,
+                    "defaultHint": "默认先修 iOS 端",
+                    "createdAt": 1793232000000,
+                    "updatedAt": 1793232000000,
+                    "options": [
+                        ["id": "both", "label": "双端一起改", "recommended": true, "tone": "primary"],
+                        ["id": "ios_only", "label": "先只改 iOS"],
+                    ],
+                ],
+                [
+                    "decisionId": "dec-extras",
+                    "title": "顺带收尾加餐项",
+                    "prompt": "核心改动跑起来了，下面几项要顺带一起做吗",
+                    "selectionMode": "multi",
+                    "allowCustomInput": true,
+                    "createdAt": 1793232010000,
+                    "updatedAt": 1793232010000,
+                    "options": [
+                        ["id": "unit", "label": "补单元测试", "description": "覆盖状态机与多端边界用例", "recommended": true, "tone": "primary"],
+                        ["id": "doc", "label": "更新说明文档", "description": "同步协议与交互细节"],
+                    ],
+                ],
+            ]
+            snapshot["asyncDecisions"] = cards.filter {
+                guard let id = $0["decisionId"] as? String else { return false }
+                return !resolvedAsyncDecisionIds.contains(id)
+            }
         }
         return snapshot
     }
@@ -2342,6 +2383,21 @@ private final class PreviewTransport: OrbisTransport {
             botRevision += 1
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
                       "status": "applied", "snapshot": previewBotSnapshot()], "ctl")
+        } else if object["type"] as? String == "host.bot.decision.respond",
+                  let decisionId = object["decisionId"] as? String {
+            resolvedAsyncDecisionIds.insert(decisionId)
+            botRevision += 1
+            let action = object["action"] as? String ?? "select"
+            var reply: [String: Any] = [
+                "type": "host.bot.result",
+                "requestId": object["requestId"]!,
+                "status": "applied",
+                "snapshot": previewBotSnapshot(),
+            ]
+            if action != "dismiss" {
+                reply["message"] = "已收到选择，将在当前步骤后生效"
+            }
+            receive?(reply, "ctl")
         } else if ["host.bot.watch", "host.bot.respond", "host.bot.control"].contains(object["type"] as? String ?? "") {
             botRevision += 1
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,

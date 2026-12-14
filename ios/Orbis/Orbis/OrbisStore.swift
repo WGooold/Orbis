@@ -4991,6 +4991,9 @@ final class HostConnection: ObservableObject {
                 botError = errMessage?.isEmpty == false ? errMessage : L10n.tr("Bot 配置已在其他端更新，请重试")
             } else {
                 botError = nil
+                if reqId.hasPrefix("host-bot-dec:"), let note = errMessage, !note.isEmpty {
+                    setActionFeedback(note)
+                }
             }
             botLastResultStatus = status
             botResultSequence &+= 1
@@ -7048,6 +7051,21 @@ final class HostConnection: ObservableObject {
     func respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = nil, note: String? = nil) {
         guard connection == .secured, supportsHostBot, !itemId.isEmpty, !actionRequestId.isEmpty else { return }
         _ = transport.send(buildHostBotRespondMessage(protocolVersion: orbisProtocolVersion, requestId: "host-bot-rsp:" + UUID().uuidString, itemId: itemId, actionRequestId: actionRequestId, decision: decision, optionId: optionId, note: note, botId: selectedBotId))
+    }
+
+    func respondHostBotDecision(decisionId: String, action: String, optionIds: [String]? = nil, note: String? = nil) {
+        guard connection == .secured, supportsHostBot, !decisionId.isEmpty else { return }
+        _ = transport.send(
+            buildHostBotDecisionRespondMessage(
+                protocolVersion: orbisProtocolVersion,
+                requestId: "host-bot-dec:" + UUID().uuidString,
+                decisionId: decisionId,
+                action: action,
+                optionIds: optionIds,
+                note: note,
+                botId: selectedBotId
+            )
+        )
     }
 
     func controlHostBot(

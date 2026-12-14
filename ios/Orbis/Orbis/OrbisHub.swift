@@ -474,6 +474,9 @@ final class OrbisStore: ObservableObject {
     func respondHostBotAction(itemId: String, actionRequestId: String, decision: String, optionId: String? = nil, note: String? = nil) {
         activeConnection.respondHostBotAction(itemId: itemId, actionRequestId: actionRequestId, decision: decision, optionId: optionId, note: note)
     }
+    func respondHostBotDecision(decisionId: String, action: String, optionIds: [String]? = nil, note: String? = nil) {
+        activeConnection.respondHostBotDecision(decisionId: decisionId, action: action, optionIds: optionIds, note: note)
+    }
     func controlHostBot(action: String, itemId: String? = nil, groupId: String? = nil, nodeId: String? = nil, memoryEntry: String? = nil, force: Bool? = nil, agentKind: String? = nil) {
         activeConnection.controlHostBot(action: action, itemId: itemId, groupId: groupId, nodeId: nodeId, memoryEntry: memoryEntry, force: force, agentKind: agentKind)
     }

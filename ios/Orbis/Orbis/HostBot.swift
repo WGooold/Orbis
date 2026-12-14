@@ -63,6 +63,32 @@ struct BotPendingActionUi: Equatable {
     let createdAt: Int64
 }
 
+struct BotAsyncDecisionOptionUi: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let description: String?
+    let recommended: Bool
+    let tone: String?
+}
+
+struct BotAsyncDecisionUi: Equatable, Identifiable {
+    var id: String { decisionId }
+    let decisionId: String
+    let title: String
+    let prompt: String
+    let options: [BotAsyncDecisionOptionUi]
+    let selectionMode: String
+    let allowCustomInput: Bool
+    let defaultHint: String?
+    let relatedItemId: String?
+    let replaceKey: String?
+    let createdAt: Int64
+    let updatedAt: Int64
+    let expiresAt: Int64?
+
+    var isMultiSelect: Bool { selectionMode == "multi" }
+}
+
 struct BotDeskSessionUi: Equatable, Identifiable {
     var id: String { runtimeId }
     let runtimeId: String
@@ -370,6 +396,7 @@ struct BotSummaryUi: Equatable, Identifiable {
     var homeDir: String? = nil
     let runningCount: Int
     let needsYouCount: Int
+    var asyncDecisionCount: Int = 0
     let isDefault: Bool
     var decisionMode: String? = nil
     var projectDirs: [String] = []
@@ -616,6 +643,7 @@ struct HostBotSnapshotUi: Equatable {
     var deskDigest: BotDeskDigestUi? = nil
     var settledRecords: [BotSettledRecordUi] = []
     var collabGroups: [BotCollabGroupUi] = []
+    var asyncDecisions: [BotAsyncDecisionUi] = []
     var botId: String = "default"
     var specialty: String? = nil
     var avatarColor: String? = nil
@@ -804,6 +832,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         deskDigest: parseBotDeskDigest(raw["deskDigest"] as? [String: Any]),
         settledRecords: settled,
         collabGroups: parseBotCollabGroups(raw["collabGroups"] as? [[String: Any]]),
+        asyncDecisions: parseBotAsyncDecisions(raw["asyncDecisions"] as? [[String: Any]]),
         botId: explicitBotId ?? "default",
         specialty: raw["specialty"] as? String,
         avatarColor: raw["avatarColor"] as? String,
@@ -824,6 +853,48 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         engineKind: parseBotEngineKind(raw["engineKind"]),
         availableEngines: parseBotEngineOptions(raw["availableEngines"] as? [[String: Any]])
     )
+}
+
+private func parseBotAsyncDecisions(_ raw: [[String: Any]]?) -> [BotAsyncDecisionUi] {
+    guard let raw else { return [] }
+    return raw.compactMap { row in
+        guard let decisionId = (row["decisionId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !decisionId.isEmpty,
+              let title = (row["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
+            return nil
+        }
+        let rawOptions = row["options"] as? [[String: Any]] ?? []
+        let options: [BotAsyncDecisionOptionUi] = rawOptions.compactMap { opt in
+            guard let id = (opt["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+                  let label = (opt["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else {
+                return nil
+            }
+            let desc = (opt["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return BotAsyncDecisionOptionUi(
+                id: id,
+                label: label,
+                description: desc?.isEmpty == false ? desc : nil,
+                recommended: opt["recommended"] as? Bool ?? false,
+                tone: opt["tone"] as? String
+            )
+        }
+        guard !options.isEmpty else { return nil }
+        let mode = (row["selectionMode"] as? String) == "multi" ? "multi" : "single"
+        let hint = (row["defaultHint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BotAsyncDecisionUi(
+            decisionId: decisionId,
+            title: title,
+            prompt: (row["prompt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            options: options,
+            selectionMode: mode,
+            allowCustomInput: row["allowCustomInput"] as? Bool ?? true,
+            defaultHint: hint?.isEmpty == false ? hint : nil,
+            relatedItemId: (row["relatedItemId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            replaceKey: (row["replaceKey"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            createdAt: asInt64Bot(row["createdAt"]) ?? 0,
+            updatedAt: asInt64Bot(row["updatedAt"]) ?? 0,
+            expiresAt: asInt64Bot(row["expiresAt"])
+        )
+    }
 }
 
 private func parseBotModelOptions(_ raw: [[String: Any]]?) -> [BotModelOptionUi] {
@@ -872,6 +943,7 @@ func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
             homeDir: row["homeDir"] as? String,
             runningCount: (row["runningCount"] as? NSNumber)?.intValue ?? 0,
             needsYouCount: (row["needsYouCount"] as? NSNumber)?.intValue ?? 0,
+            asyncDecisionCount: (row["asyncDecisionCount"] as? NSNumber)?.intValue ?? 0,
             isDefault: row["isDefault"] as? Bool ?? (id == "default"),
             decisionMode: parseDecisionMode(row["decisionMode"]),
             projectDirs: (row["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
@@ -1135,6 +1207,31 @@ func buildHostBotRespondMessage(
     return m
 }
 
+func buildHostBotDecisionRespondMessage(
+    protocolVersion: Int,
+    requestId: String,
+    decisionId: String,
+    action: String,
+    optionIds: [String]? = nil,
+    note: String? = nil,
+    botId: String? = nil
+) -> [String: Any] {
+    var m: [String: Any] = [
+        "type": "host.bot.decision.respond",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+        "decisionId": decisionId,
+        "action": action,
+    ]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    if let optionIds, !optionIds.isEmpty { m["optionIds"] = optionIds }
+    if let note {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { m["note"] = trimmed }
+    }
+    return m
+}
+
 func buildHostBotControlMessage(
     protocolVersion: Int,
     requestId: String,
@@ -1350,6 +1447,7 @@ func projectOptimisticBotSnapshot(
         deskDigest: cached?.deskDigest,
         settledRecords: cached?.settledRecords ?? [],
         collabGroups: cached?.collabGroups ?? [],
+        asyncDecisions: cached?.asyncDecisions ?? [],
         botId: target,
         specialty: summary?.specialty ?? cached?.specialty,
         avatarColor: summary?.avatarColor ?? cached?.avatarColor,
