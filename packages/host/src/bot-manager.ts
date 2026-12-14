@@ -493,6 +493,7 @@ export class BotManager {
   readonly #coreEngine: BotCoreEngine;
   readonly #orbisAdapter: OrbisCoreEngineAdapter;
   #activeAdapter: BotEngineAdapter;
+  #engineSessionGeneration = 0;
   #activeEngineKind: BotEngineKind = "orbis";
   #activeAdapterBuiltWithoutHost = false;
   #ensuringAdapter: Promise<BotEngineAdapter> | null = null;
@@ -635,6 +636,7 @@ export class BotManager {
   get coreEngine(): BotCoreEngine { return this.#coreEngine; }
   get engineKind(): BotEngineKind { return this.#activeEngineKind; }
   get engineAdapter(): BotEngineAdapter { return this.#activeAdapter; }
+  get engineSessionGeneration(): number { return this.#engineSessionGeneration; }
 
   async ensureEngineAdapter(): Promise<BotEngineAdapter> {
     if (this.#disposed) {
@@ -815,11 +817,15 @@ export class BotManager {
     return ownerTurn !== undefined ? this.#ownerTurn.run(ownerTurn, run) : run();
   }
 
-  async recordExternalEngineSession(engineSessionId: string): Promise<void> {
+  async recordExternalEngineSession(engineSessionId: string, adapter = this.#activeAdapter): Promise<void> {
+    // Capture before the first await: reset may reuse this exact adapter.
+    const generation = this.#engineSessionGeneration;
+    const current = () => !this.#disposed && generation === this.#engineSessionGeneration && adapter === this.#activeAdapter;
     const trimmed = engineSessionId.trim().slice(0, 256);
     if (!trimmed || isBotRuntimeId(trimmed)) return;
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     await this.#queueLedgerWrite(async () => {
+      if (!current()) return;
       const prev = ledger.engineSessionId;
       if (prev === trimmed) return;
       if (prev && !isBotRuntimeId(prev)) {
@@ -830,9 +836,12 @@ export class BotManager {
           await this.#saveInternalState(internal);
         }
       }
+      if (!current()) return;
       await this.#commitLedger(ledger, { engineSessionId: trimmed }, undefined, undefined, { preserveRevision: true });
     });
-    this.#callbacks?.onExternalEngineSessionBound?.(this.#botId, this.#activeEngineKind, trimmed);
+    if (current()) {
+      this.#callbacks?.onExternalEngineSessionBound?.(this.#botId, adapter.kind, trimmed);
+    }
   }
 
   async updateEnginePreferences(patch: {
@@ -1236,7 +1245,7 @@ export class BotManager {
   }
 
   async isEnabled(): Promise<boolean> {
-    return (await this.#loadLedger()).enabled;
+    return (await this.#loadLedger()).enabled && !this.#disposed;
   }
 
   async readIdentityConfig(): Promise<{
@@ -4616,6 +4625,7 @@ export class BotManager {
       await this.#commitLedger(ledger, changes);
     }
     if (engineKindChanged) {
+      this.#engineSessionGeneration++;
       this.#activeAdapter = this.#buildAdapterFor(nextEngineKind!, ledger);
       this.#activeEngineKind = nextEngineKind!;
       this.#activeAdapterBuiltWithoutHost = nextEngineKind! !== "orbis" && this.#callbacks === undefined;
@@ -4627,24 +4637,26 @@ export class BotManager {
   async resetSession(): Promise<{ status: HostBotResultStatus; snapshot: HostBotSnapshot }> {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     await this.ensureEngineAdapter();
-    this.#conversation++;
-    this.#deliveredBaseline = null;
-    if (ledger.suggestions) delete ledger.suggestions.pending;
-    ledger.notices = [];
-    if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) {
-      const retiredSet = new Set(internal.retiredBotSessionIds);
-      if (!retiredSet.has(ledger.engineSessionId)) {
-        retiredSet.add(ledger.engineSessionId);
-        internal.retiredBotSessionIds = [...retiredSet].slice(-MAX_RETIRED_IDS);
+    // Clear the binding on the same queue as session_bound. A write already
+    // in flight finishes first; one queued with the old generation is ignored.
+    await this.#queueLedgerWrite(async () => {
+      const previous = ledger.engineSessionId;
+      if (previous && !isBotRuntimeId(previous) && !internal.retiredBotSessionIds.includes(previous)) {
+        internal.retiredBotSessionIds = [...internal.retiredBotSessionIds, previous].slice(-MAX_RETIRED_IDS);
         await this.#saveInternalState(internal);
       }
-    }
-    ledger.engineSessionId = null;
+      const id = ledger.enabled ? this.runtimeId : null;
+      await this.#commitLedger(ledger, {
+        engineSessionId: null, runtimeId: id, sessionId: id, notices: [],
+        ...(ledger.suggestions ? { suggestions: { seen: ledger.suggestions.seen } } : {}),
+      });
+      this.#engineSessionGeneration++;
+      this.#conversation++;
+      this.#deliveredBaseline = null;
+    });
+    // The backend may itself read/write the ledger or start a fresh probe.
     if (this.#callbacks?.resetForemanSession) await this.#callbacks.resetForemanSession(this.#botId);
     else await this.#activeAdapter.resetSession();
-    ledger.runtimeId = ledger.enabled ? this.runtimeId : null;
-    ledger.sessionId = ledger.enabled ? this.runtimeId : null;
-    await this.#saveLedger(ledger);
     const snapshot = await this.read();
     this.#notify(snapshot);
     return { status: "applied", snapshot };

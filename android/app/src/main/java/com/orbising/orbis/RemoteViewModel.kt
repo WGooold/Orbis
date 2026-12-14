@@ -694,6 +694,9 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     internal fun closeSessionFromChat(hostId: String, runtimeId: String, plan: RuntimeClosePlan?, confirmed: Boolean): Boolean =
         activeHostId.value == hostId && connectionFor(hostId)?.closeRuntimes(setOf(runtimeId), plan, confirmed, fromChat = true)?.contains(runtimeId) == true
 
+    internal fun updateBotPermissions(target: BotPermissionTarget, settingId: String, value: String): String? =
+        active()?.takeIf { it.hostId == target.hostId }?.updatePermissions(settingId, value, target)
+
     fun updatePermissions(settingId: String, value: String): String? =
         active()?.updatePermissions(settingId, value)
 

@@ -81,7 +81,12 @@ describe("BotFleetManager (ADR-0107 Pure Pi Core Multi-Bot)", () => {
 
     // Persistence across fresh BotFleetManager instance
     const fleet2 = new BotFleetManager(stateDir);
-    await fleet2.warmup();
+    // Foreman warmup and a phone request can arrive while registry I/O is still pending.
+    const [, online, reviewer] = await Promise.all([
+      fleet2.warmup(), fleet2.listManagers(), fleet2.resolveManager("reviewer"),
+    ]);
+    expect(online.map(manager => manager.botId)).toEqual(["default", "reviewer"]);
+    expect(reviewer?.runtimeId).toBe("orbis-bot:reviewer");
     const restoredList = await fleet2.listSummaries();
     expect(restoredList.map((b) => b.id)).toEqual(["default", "reviewer"]);
     const restoredReviewer = await fleet2.read("reviewer");

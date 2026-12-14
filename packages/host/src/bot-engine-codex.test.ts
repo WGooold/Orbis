@@ -84,7 +84,9 @@ class FakeCodexProcess extends EventEmitter {
 }
 
 interface MockServerBehavior {
+  initializeError?: string;
   modelList?: unknown;
+  deferModelList?: boolean;
   modelListError?: string;
   threadStartId?: string;
   threadStartModel?: string;
@@ -164,6 +166,10 @@ function createMockSpawn(
       queueMicrotask(() => {
         switch (method) {
           case "initialize":
+            if (behavior.initializeError) {
+              self.sendFrame({ id, error: { code: -32000, message: behavior.initializeError } });
+              return;
+            }
             self.sendFrame({
               id,
               result: {
@@ -173,6 +179,7 @@ function createMockSpawn(
             return;
 
           case "model/list":
+            if (behavior.deferModelList) return;
             if (behavior.modelListError) {
               self.sendFrame({ id, error: { code: -32000, message: behavior.modelListError } });
             } else {
@@ -308,7 +315,8 @@ describe("CodexBotEngineAdapter", () => {
     }
   });
 
-  it("lazy-boots only on first prompt and reports capabilities / unavailable CLI without spawning", async () => {
+  // The pre-turn catalog must not start a thread, attach MCP or race duplicate probes.
+  it("loads the cold model list once without opening a Codex thread and tolerates missing CLI", async () => {
     const dirs = await makeDirs();
     const { spawns, spawnProcess } = createMockSpawn(() => ({}));
 
@@ -318,7 +326,18 @@ describe("CodexBotEngineAdapter", () => {
     expect(adapter.getEngineSessionId()).toBeNull();
     expect(await adapter.readPersistedTranscript()).toEqual([]);
 
-    const caps = await adapter.getCapabilities();
+    expect(adapter.getCachedCapabilities().models).toBeUndefined();
+    expect(spawns).toHaveLength(0);
+    const [caps, concurrent] = await Promise.all([adapter.getCapabilities(), adapter.getCapabilities()]);
+    expect(concurrent).toEqual(caps);
+    expect(caps.models?.map(m => m.value)).toEqual(["gpt-5.3-codex", "gpt-5.4"]);
+    expect(caps.currentModel).toBe("gpt-5.3-codex");
+    expect(caps.thinkingLevels?.map(m => m.value)).toEqual(["low", "medium", "high"]);
+    expect(caps.currentThinking).toBe("medium");
+    expect(adapter.getEngineSessionId()).toBeNull();
+    expect(spawns[0]!.proc.receivedFrames.map(f => f.method)).toEqual(["initialize", "initialized", "model/list"]);
+    expect(spawns[0]!.proc.killed).toBe(true);
+    expect(await adapter.getCapabilities()).toEqual(caps);
     expect(caps.ready).toBe(true);
     expect(caps.currentPermissionMode).toBe("workspace-write");
     expect(caps.permissionModes?.map((m) => [m.value, m.label])).toEqual([
@@ -326,7 +345,7 @@ describe("CodexBotEngineAdapter", () => {
       ["read-only", "只读"],
       ["full-access", "完全访问"],
     ]);
-    expect(spawns).toHaveLength(0);
+    expect(spawns).toHaveLength(1);
 
     const missingAdapter = createAdapter(dirs, {
       spawnProcess,
@@ -337,7 +356,71 @@ describe("CodexBotEngineAdapter", () => {
     const missingCaps = await missingAdapter.getCapabilities();
     expect(missingCaps.ready).toBe(false);
     expect(missingCaps.unavailableReason).toContain("未找到 Codex CLI");
-    expect(spawns).toHaveLength(0);
+    expect(spawns).toHaveLength(1);
+  });
+
+  // A disposable menu server can fail even though the resolved CLI and the
+  // actual thread launch are healthy. Retry the catalog without blocking send.
+  it("does not mark a discovered Codex CLI unavailable on catalog spawn or initialize failure", async () => {
+    const { spawns, spawnProcess } = createMockSpawn(index => index === 0 ? { initializeError: "probe refused" } : {});
+    let failSpawn = true;
+    const adapter = createAdapter(await makeDirs(), { spawnProcess: (...args) => {
+      if (failSpawn) { failSpawn = false; throw new Error("probe spawn failed"); }
+      return spawnProcess(...args);
+    } });
+    for (const failure of ["spawn", "initialize"]) {
+      const caps = await adapter.getCapabilities();
+      expect(caps.ready, failure).toBe(true);
+      expect(caps.unavailableReason).toBeUndefined();
+      expect(caps.models).toBeUndefined();
+    }
+    expect(spawns[0]!.proc.killed).toBe(true);
+    expect(await adapter.prompt("First")).toBe("Done.");
+    expect(adapter.getCachedCapabilities().models).toHaveLength(2);
+  });
+
+  // Neither the speculative catalog nor the real server's optional model/list
+  // may hold the first turn hostage until the 30-second RPC timeout.
+  it("preempts a stalled catalog and publishes a late model list after the first turn", async () => {
+    const { spawns, spawnProcess } = createMockSpawn(() => ({ deferModelList: true }));
+    const adapter = createAdapter(await makeDirs(), { spawnProcess });
+    const events: BotEngineEvent[] = [];
+    adapter.subscribe(event => events.push(event));
+    const probe = adapter.getCapabilities();
+    await vi.waitFor(() => expect(spawns[0]?.proc.receivedFrames.at(-1)?.method).toBe("model/list"));
+    expect(await adapter.prompt("First")).toBe("Done.");
+    await probe;
+    expect(spawns).toHaveLength(2);
+    const [menu, foreground] = spawns.map(s => s.proc);
+    expect(menu!.stdin.writableEnded).toBe(true);
+    expect(foreground!.killed).toBe(false);
+    expect(adapter.getEngineSessionId()).toBe("thr_new_2");
+    expect(adapter.getCachedCapabilities().models).toBeUndefined();
+    const list = foreground!.receivedFrames.find(f => f.method === "model/list")!;
+    foreground!.sendFrame({ id: list.id, result: DEFAULT_MODEL_LIST });
+    await vi.waitFor(() => expect(events.some(e => e.type === "capabilities_changed" && e.capabilities.models?.length === 2)).toBe(true));
+    expect(adapter.getCachedCapabilities().ready).toBe(true);
+    await vi.waitFor(() => expect(menu!.killed).toBe(true));
+  });
+
+  // CLI discovery can fail after the menu was populated. A later read must
+  // clear that transient failure without discarding or re-probing the list.
+  it("recovers CLI readiness with a cached model list", async () => {
+    const { spawns, spawnProcess } = createMockSpawn(() => ({}));
+    let available = true;
+    const resolveCli = vi.fn(async () => {
+      if (!available) throw new Error("missing CLI");
+      return { command: "/usr/local/bin/codex", prefixArgs: [] };
+    });
+    const adapter = createAdapter(await makeDirs(), { spawnProcess, resolveCli });
+    const before = await adapter.getCapabilities();
+    available = false;
+    await expect(adapter.prompt("First")).rejects.toThrow("missing CLI");
+    expect(adapter.getCachedCapabilities().ready).toBe(false);
+    available = true;
+    expect(await adapter.getCapabilities()).toEqual(before);
+    expect(resolveCli).toHaveBeenCalledTimes(3);
+    expect(spawns).toHaveLength(1);
   });
 
   it("spawns stdio codex app-server with isolated MCP overrides, sanitized env, and completes handshake", async () => {
