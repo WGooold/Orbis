@@ -142,6 +142,7 @@ import {
   MAX_BOT_ARCHIVE_BATCH,
   type BotForemanToolCallbacks,
 } from "./bot-tools.js";
+import { buildBotTopologyGroups, type TopologyRelation } from "./bot-topology.js";
 import { ExtensionError, ExtensionManager } from "./extension-manager.js";
 import { isDirectory } from "./extension-targets.js";
 import type { ProviderManager } from "./provider-manager.js";
@@ -240,6 +241,8 @@ type PersistedItemMeta = {
   pendingWorkerPrompt?: string | PendingWorkerLaunch;
   neverStarted?: boolean;
   readOnly?: boolean;
+  relatedItemIds?: string[];
+  relation?: TopologyRelation;
   stopped?: boolean;
   binding?: WorkerBinding;
   workerToken: string;
@@ -3443,6 +3446,8 @@ export class BotManager {
     cwd?: string;
     readOnly?: boolean;
     attachments?: string[];
+    relatedItemIds?: string[];
+    relation?: TopologyRelation;
   }): Promise<unknown> {
     const cb = this.#callbacks;
     if (!cb) throw new BotError("电脑端服务未就绪");
@@ -3515,6 +3520,13 @@ export class BotManager {
         : args.prompt;
     const title = (args.title.trim() || args.prompt.slice(0, 40) || basename(repoPath)).slice(0, 256);
 
+    const relatedItemIds = Array.isArray(args.relatedItemIds)
+      ? [...new Set(args.relatedItemIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter((id) => id.length > 0 && id !== itemId))].slice(0, 8)
+      : [];
+    const relation = args.relation === "review" || args.relation === "followup" || args.relation === "compare"
+      ? args.relation
+      : undefined;
+
     const item = await this.#launchWorkerItem(ledger, internal, {
       id: itemId,
       ...(owner ? { conversation: owner.conversation } : {}),
@@ -3524,6 +3536,8 @@ export class BotManager {
       explicitCwd,
       agentKind,
       readOnly,
+      ...(relatedItemIds.length > 0 ? { relatedItemIds } : {}),
+      ...(relation ? { relation } : {}),
       ...(launch ? { launch } : {}),
       ...(configuration ? { configuration } : {}),
       prompt: promptBody,
@@ -4798,6 +4812,12 @@ export class BotManager {
           ? "全部工作区"
           : (extractSoulSpecialty(soul) ?? "全部工作区");
     const canonicalTarget = ledger.enabled ? this.runtimeId : null;
+    const visibleItems = items.slice(0, MAX_ITEMS).map((i) => ({
+      ...i,
+      ...(this.#waitingHint(i) ? { activitySummary: WORKER_WAIT_HINT } : {}),
+      origin: i.origin ?? "dispatched",
+      round: i.round ?? 1,
+    }));
     return {
       botId: this.#botId,
       specialty: computedSpecialty,
@@ -4826,12 +4846,7 @@ export class BotManager {
       memoryTopics,
       runningCount,
       needsYouCount,
-      items: items.slice(0, MAX_ITEMS).map((i) => ({
-        ...i,
-        ...(this.#waitingHint(i) ? { activitySummary: WORKER_WAIT_HINT } : {}),
-        origin: i.origin ?? "dispatched",
-        round: i.round ?? 1,
-      })),
+      items: visibleItems,
       managedRuntimeIds: [...runtimeIds].slice(0, MAX_MANAGED_IDS),
       managedSessionIds: [...sessionIds].slice(0, MAX_MANAGED_IDS),
       modelId: ledger.modelId ?? null,
@@ -4843,7 +4858,7 @@ export class BotManager {
       ...thinkingSnapshot,
       deskDigest: { generatedAt: now, gitReady: true, externalSessions, recentWorkspaces },
       settledRecords: visibleSettledRecords.slice(-64),
-      collabGroups: [],
+      collabGroups: buildBotTopologyGroups(visibleItems, internal.itemMeta, 16),
       asyncDecisions: ledger.enabled ? toWireAsyncDecisions(ledger.asyncDecisions ?? [], now) : [],
       projectDirs: [...boundDirs],
       knownDirectories,
@@ -5368,6 +5383,8 @@ export class BotManager {
       explicitCwd: string | null;
       agentKind: AgentKind;
       readOnly?: boolean;
+      relatedItemIds?: string[];
+      relation?: TopologyRelation;
       configuration?: WorkerSelection;
       launch?: { permissions: Record<string, string>; binding: string };
       prompt: string;
@@ -5513,6 +5530,8 @@ export class BotManager {
             workerToken,
             taskPrompt: spec.prompt.slice(0, MAX_WORKER_PROMPT_CHARS),
             ...(spec.readOnly ? { readOnly: true } : {}),
+            ...(spec.relatedItemIds?.length ? { relatedItemIds: spec.relatedItemIds } : {}),
+            ...(spec.relation ? { relation: spec.relation } : {}),
             ...(promptCommandId ? { claudePrompt: { commandId: promptCommandId, localWait: !!activated.localWait } } : {}),
             ...(blocked ? { pendingWorkerPrompt: pending, neverStarted: true } : spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
           };

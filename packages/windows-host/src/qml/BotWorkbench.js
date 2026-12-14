@@ -65,7 +65,7 @@ function project(items, groups, delegating) {
         pending: entries.filter(it => it.status === "needs_you" || it.status === "draft").length,
         completed: entries.filter(it => !isActive(it)).length,
         // The Host bulk action operates on *all* items, not just the visible cards.
-        canClear: !hasSettledMember && standalone.some(it => !isActive(it))
+        canClear: standalone.some(it => !isActive(it)) || cards.some(c => !isActive(c) && String(c.group.groupId || "").startsWith("dispatch:"))
     }
 }
 

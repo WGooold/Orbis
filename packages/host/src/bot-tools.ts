@@ -45,6 +45,8 @@ export interface BotForemanToolCallbacks {
     cwd?: string;
     readOnly?: boolean;
     attachments?: string[];
+    relatedItemIds?: string[];
+    relation?: "review" | "followup" | "compare";
   }): Promise<unknown>;
   retryWorkerConfiguration?(args: WorkerSelection & { itemId: string; agentKind?: AgentKind }): Promise<unknown>;
   sendToWorker(args: {
@@ -351,6 +353,17 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         cwd: Type.Optional(Type.String({ minLength: 1, description: "仅当复用已有工作树或指定目录且不新建工作树时填写（如派只读审查员进入实现工人的工作树）；新建隔离工作树时请勿填 cwd，只传 repoPath 与 branch" })),
         readOnly: Type.Optional(Type.Boolean({ description: "是否为只读调研/审查任务（Codex 会启用只读沙箱，且默认不新建写分支）" })),
         attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
+        relatedItemIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
+          maxItems: 8,
+          description: "可选：仅用于工作台拓扑图归组显示，填写本任务关联的前序/对比任务 itemId（如被审查的实现任务 ID）",
+        })),
+        relation: Type.Optional(Type.Union([
+          Type.Literal("review"),
+          Type.Literal("followup"),
+          Type.Literal("compare"),
+        ], {
+          description: "可选：与 relatedItemIds 的协作关系（review 审查 / followup 接力 / compare 方案对比）",
+        })),
       }),
       (args: Parameters<BotForemanToolCallbacks["dispatchWorker"]>[0]) => cb.dispatchWorker(args),
     ),
