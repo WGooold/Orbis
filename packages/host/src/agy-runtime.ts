@@ -101,6 +101,12 @@ function* textParts(previous: ChatMessage | undefined, { role, type, text }: Tex
   }
 }
 
+function agyPromptText(text: string, attachments?: readonly string[]): string {
+  return attachments === undefined || attachments.length === 0
+    ? text
+    : `${text}\n\n附件路径：\n${attachments.join("\n")}`;
+}
+
 export class AgyRuntime implements AgentBackend {
   readonly kind = AGY_KIND;
   readonly archivedCatalogSupported = false;
@@ -748,10 +754,12 @@ export class AgyRuntime implements AgentBackend {
 
   async #prompt(session: Active, client: AgyConnection, userId: string, command: Prompt, commandId?: string, queued?: Queued, binding?: WorkerBinding, accepted?: (ok: boolean) => void): Promise<void> {
     const startedAt = Date.now();
+    // Keep turn.user and the ACP prompt identical so live display, persisted entries and session/load replay agree.
+    const promptText = agyPromptText(command.text, command.attachments);
     const turn: Turn = { id: randomUUID(), startedAt, stops: new Set(), commands: new Set(commandId === undefined ? [] : [commandId]),
       ...(queued ? { queued } : {}),
-      projectedBytes: session.bytes + Buffer.byteLength(command.text), sent: false, stopping: false, overflow: false, tools: new Map(),
-      user: { messageId: userId, role: "user", content: [{ type: "text", text: command.text }], timestamp: startedAt },
+      projectedBytes: session.bytes + Buffer.byteLength(promptText), sent: false, stopping: false, overflow: false, tools: new Map(),
+      user: { messageId: userId, role: "user", content: [{ type: "text", text: promptText }], timestamp: startedAt },
       persistedMessages: [] };
     session.turn = turn;
     session.tasks.setTurnRunning(true);
@@ -774,9 +782,8 @@ export class AgyRuntime implements AgentBackend {
       if (client.connected === false) throw new Error("Antigravity CLI 已离线");
       turn.sent = true;
       // Orbis has already staged these as Host paths. Do not read the local file or add unnegotiated ACP client FS tools.
-      const text = command.attachments?.length ? `${command.text}\n\nAttachments (local paths): ${JSON.stringify(command.attachments)}` : command.text;
       // Like DSH ACP, the response ends the whole turn, not just admission. A quiet tool can run for hours.
-      const pending = client.request("session/prompt", { sessionId: session.nativeId, prompt: [{ type: "text", text }] }, 0);
+      const pending = client.request("session/prompt", { sessionId: session.nativeId, prompt: [{ type: "text", text: promptText }] }, 0);
       if (queued) {
         // The turn now owns this input on ACP. Publish its live bubble before retiring the queue row.
         session.source.flushPending();

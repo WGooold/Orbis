@@ -3,6 +3,7 @@ package com.orbising.orbis
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.net.Uri
@@ -48,6 +49,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
@@ -65,9 +67,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -88,14 +92,19 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 
 internal class FilePreviewActions(
     val preview: ChatFilePreview,
     val session: String,
     val open: (ChatFilePreview.Key) -> Unit,
+    val thumbnails: ChatImageThumbnails? = null,
+    val openFullScreen: ((ChatFilePreview.Key, ByteArray?) -> Unit)? = null,
+    val openThumbnail: ((ChatFilePreview.Key, ByteArray) -> Unit)? = null,
 )
 internal val LocalFilePreviewActions = staticCompositionLocalOf<FilePreviewActions?> { null }
 
@@ -115,9 +124,189 @@ internal fun ChatFilePreviewHost(actions: FilePreviewActions?, content: @Composa
         onBack = { fullScreenId?.let { preview?.setFullScreen(it, false) } },
         underlay = { CompositionLocalProvider(LocalFilePreviewActions provides actions) { content() } },
     ) {
-        val selection = preview?.selection?.value?.takeIf { it.id == fullScreenId }
+        val currentSelection by remember(preview, fullScreenId) {
+            preview?.selection?.map { state -> state?.takeIf { it.id == fullScreenId } }?.distinctUntilChanged() ?: flowOf(null)
+        }.collectAsState(initial = preview?.selection?.value?.takeIf { it.id == fullScreenId })
+        val selection = currentSelection
         if (preview != null && selection != null) FilePreviewPage(selection.key.name, onBack = { preview.setFullScreen(selection.id, false) }) {
-            if (active) PreviewReader(preview, selection, fullScreen = true, modifier = Modifier.fillMaxSize().testTag("chat-file-preview-reader"))
+            if (active) FullScreenPreviewBody(preview, selection, Modifier.fillMaxSize().testTag("chat-file-preview-reader"))
+        }
+    }
+}
+
+@Composable
+private fun FullScreenPreviewBody(preview: ChatFilePreview, selection: ChatFilePreview.Selection, modifier: Modifier) {
+    val thumbBitmap by produceState<Bitmap?>(null, selection.id, selection.thumbnail) {
+        val bytes = selection.thumbnail
+        value = if (bytes == null) null else withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size) }.getOrNull()
+        }
+    }
+    val colors = MaterialTheme.colorScheme
+    Box(modifier, contentAlignment = Alignment.Center) {
+        when {
+            selection.thumbnailOnly -> {
+                val bmp = thumbBitmap
+                if (bmp != null) PreviewRaster(bmp, fullScreen = true)
+                else CircularProgressIndicator()
+            }
+            selection.phase == ChatFilePreview.Phase.READY -> PreviewReader(preview, selection, fullScreen = true, Modifier.fillMaxSize())
+            selection.phase == ChatFilePreview.Phase.LOADING -> {
+                val bmp = thumbBitmap
+                if (bmp != null) {
+                    Image(bmp.asImageBitmap(), contentDescription = null, contentScale = ContentScale.Fit, modifier = Modifier.fillMaxSize())
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(colors.surface.copy(alpha = 0.88f))
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                ) {
+                    CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.5.dp)
+                    selection.progress?.takeIf { it.total > 0 }?.let { progress ->
+                        Text("${formatByteCount(progress.received.toLong())} / ${formatByteCount(progress.total.toLong())}",
+                            style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    }
+                }
+            }
+            else -> {
+                val bmp = thumbBitmap
+                if (bmp != null) {
+                    PreviewRaster(bmp, fullScreen = true)
+                } else {
+                    val format = FilePreviewFormat.fromName(selection.key.name)
+                    Text(
+                        format?.let { selection.phase.label(it) } ?: L10n.tr("此文件无法预览"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.onSurfaceVariant,
+                        modifier = Modifier.padding(24.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * CHAT-IMAGE-THUMB-01: renders a Host-generated bounded thumbnail inline for both user image
+ * attachments and assistant output images. Tapping opens the full-screen viewer; corner icon
+ * downloads the original file. Degrades to [ChatFilePreviewCard] / [fallback] on older Hosts or failures.
+ */
+@Composable
+internal fun ChatImageThumbnailCard(
+    block: String,
+    source: ChatFilePreview.Source,
+    name: String,
+    isUser: Boolean,
+    allowsPreview: Boolean = true,
+    allowsThumbnail: Boolean = true,
+    downloading: Boolean = false,
+    downloadTag: String = "message-file-reference",
+    onDownload: () -> Unit,
+    fallback: @Composable () -> Unit,
+) {
+    val actions = LocalFilePreviewActions.current
+    val thumbnails = actions?.thumbnails
+    if (actions == null || thumbnails == null || !allowsPreview || !allowsThumbnail || LocalStreamingText.current || !ChatFilePreview.isThumbnailImage(name)) {
+        ChatFilePreviewCard(block, source, name, allowsPreview, downloading, downloadTag, onDownload, fallback)
+        return
+    }
+    val available by thumbnails.available.collectAsState()
+    val entry by remember(thumbnails, source) {
+        thumbnails.entries.map { it[source.identity] }.distinctUntilChanged()
+    }.collectAsState(initial = thumbnails.state(source))
+
+    LaunchedEffect(available, source) {
+        if (available) thumbnails.request(source)
+    }
+    DisposableEffect(thumbnails, source) {
+        onDispose { thumbnails.cancelQueued(source) }
+    }
+
+    if (!available || entry is ChatImageThumbnails.EntryState.Failed || entry is ChatImageThumbnails.EntryState.Skipped) {
+        ChatFilePreviewCard(block, source, name, allowsPreview, downloading, downloadTag, onDownload, fallback)
+        return
+    }
+
+    val readyThumb = (entry as? ChatImageThumbnails.EntryState.Ready)?.thumbnail
+    val bitmap by produceState<Bitmap?>(null, readyThumb?.sha256) {
+        value = if (readyThumb == null) null else withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeByteArray(readyThumb.data, 0, readyThumb.data.size) }.getOrNull()
+        }
+    }
+
+    val maxW = if (isUser) 180f else 210f
+    val minW = 96f
+    val minH = 80f
+    val maxH = 180f
+    val (cardW, cardH) = if (readyThumb != null && readyThumb.width > 0 && readyThumb.height > 0) {
+        val ratio = readyThumb.width.toFloat() / readyThumb.height.toFloat()
+        var w = maxW
+        var h = w / ratio
+        if (h > maxH) { h = maxH; w = h * ratio }
+        if (h < minH) { h = minH; w = minOf(maxW, h * ratio) }
+        w.coerceIn(minW, maxW) to h.coerceIn(minH, maxH)
+    } else {
+        (if (isUser) 140f else 160f) to 116f
+    }
+
+    val active = LocalPageActive.current
+    val colors = MaterialTheme.colorScheme
+    val shape = RemoteUi.ControlShape
+    val key = remember(actions.session, block, source, name) { ChatFilePreview.Key(actions.session, block, source, name) }
+    val format = FilePreviewFormat.fromName(name)
+
+    Box(
+        modifier = Modifier
+            .width(cardW.dp)
+            .height(cardH.dp)
+            .clip(shape)
+            .background(colors.surfaceVariant)
+            .border(1.dp, colors.outlineVariant, shape)
+            .clickable(enabled = active, role = Role.Button, onClickLabel = L10n.tr("预览 {0}", name)) {
+                val thumbBytes = readyThumb?.data
+                if (format != null && actions.preview.offersPreview(name) && actions.openFullScreen != null) {
+                    actions.openFullScreen.invoke(key, thumbBytes)
+                } else if (thumbBytes != null && actions.openThumbnail != null) {
+                    actions.openThumbnail.invoke(key, thumbBytes)
+                } else {
+                    onDownload()
+                }
+            }
+            .testTag("chat-image-thumbnail"),
+        contentAlignment = Alignment.Center,
+    ) {
+        val bmp = bitmap
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().previewReveal(true),
+            )
+        } else {
+            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        }
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(6.dp)
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(colors.surface.copy(alpha = 0.84f))
+                .clickable(enabled = active && !downloading, role = Role.Button, onClickLabel = L10n.tr("下载原文件")) {
+                    onDownload()
+                }
+                .testTag(downloadTag),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (downloading) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp)
+            } else {
+                Icon(OrbisSymbols.Download, contentDescription = L10n.tr("下载原文件"), tint = colors.onSurface, modifier = Modifier.size(16.dp))
+            }
         }
     }
 }

@@ -60,4 +60,33 @@ struct UnifiedChatCardTests {
         let packed = ChatMessage(messageId: "packed", role: "assistant", content: original.flatMap(\.content), timestamp: 0, isError: nil)
         #expect(signature(before) == signature(chatRows([packed])))
     }
+
+    // CHAT-IMAGE-THUMB-01: output file references and artifacts stay attached to their message's card
+    // instead of triggering prose splits (which would also reset the 4-thumbnail per-message cap).
+    @Test func outputReferencesAndArtifactsDoNotSplitAssistantCard() {
+        func outputImage(_ index: Int) -> ChatContent {
+            ChatContent(type: "render", text: "out-\(index).png", toolName: nil, artifact: nil,
+                        renderKind: "file_reference",
+                        file: MessageFileReference(fileName: "out-\(index).png",
+                                                   referenceId: "orbis-message-file:" + String(repeating: String(format: "%x", index), count: 64),
+                                                   line: nil, endLine: nil),
+                        purpose: "output")
+        }
+        let artifact = RemoteArtifact(artifactId: UUID().uuidString.lowercased(), fileName: "art.png", mimeType: "image/png", size: 512, sha256: nil, path: nil)
+        let message = ChatMessage(
+            messageId: "out-batch", role: "assistant",
+            content: [
+                ChatContent(type: "text", text: "生成了 6 张图", toolName: nil, artifact: nil),
+                outputImage(1), outputImage(2), outputImage(3),
+                ChatContent(type: "artifact", text: nil, toolName: nil, artifact: artifact),
+                outputImage(5), outputImage(6),
+            ],
+            timestamp: 1, isError: nil
+        )
+        let rows = chatRows([message])
+        #expect(rows.count == 1)
+        #expect(rows[0].messages.count == 1)
+        #expect(rows[0].messages[0].content.count == 7)
+        #expect(ChatImageThumbnails.inlineThumbnailIndices(in: rows[0].messages[0]) == [1, 2, 3, 4])
+    }
 }

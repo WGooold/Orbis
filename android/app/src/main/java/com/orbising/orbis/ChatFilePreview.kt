@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
+import java.util.Base64
 import java.util.UUID
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
@@ -44,7 +45,13 @@ internal class ChatFilePreview(
     companion object {
         const val FEATURE = "file.preview-web-v1"
         const val NATIVE_FEATURE = "file.preview-v2"
+        const val THUMBNAIL_FEATURE = "file.thumbnail-v1"
         const val RANGE_BYTES = 128 * 1024
+
+        fun isThumbnailImage(name: String): Boolean = when (name.substringAfterLast('.', "").lowercase()) {
+            "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif" -> true
+            else -> false
+        }
         /** Requested but undelivered bytes for the open preview; the chat's own sync traffic narrows it. */
         const val WINDOW_BYTES = 4 * RANGE_BYTES
         const val INTERACTIVE_WINDOW_BYTES = RANGE_BYTES
@@ -92,7 +99,10 @@ internal class ChatFilePreview(
         val document: ByteArray? = null, val fullScreen: Boolean = false, val progress: Progress? = null,
         val entry: WebResource? = null,
         /** The inline card shows this still image of the rendered page instead of a live WebView. */
-        val snapshot: Bitmap? = null)
+        val snapshot: Bitmap? = null,
+        /** Optional Host-generated thumbnail shown while full image loads or for thumbnail-only formats. */
+        val thumbnail: ByteArray? = null,
+        val thumbnailOnly: Boolean = false)
 
     private class Range(val id: String, val length: Int, val sentAt: Long, val retries: Int)
     private class Fetch(var transfer: String?, val resource: String?, val known: WebResource?, val issued: Long) {
@@ -176,23 +186,35 @@ internal class ChatFilePreview(
             current.phase in setOf(Phase.LOADING, Phase.READY)) failLocked(Phase.UNAVAILABLE)
     }
 
-    fun open(key: Key) {
-        val format = FilePreviewFormat.fromName(key.name) ?: return
-        if ((key.source.reference == null) == (key.source.artifactId == null)) return
-        locked {
+    fun open(key: Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null): String? {
+        val format = FilePreviewFormat.fromName(key.name) ?: return null
+        if ((key.source.reference == null) == (key.source.artifactId == null)) return null
+        return locked {
             stopLocked()
             val id = UUID.randomUUID().toString()
-            if (!offersPreview(key.name)) { mutable.value = Selection(key, id, Phase.UNAVAILABLE); return@locked }
+            if (!offersPreview(key.name)) {
+                mutable.value = Selection(key, id, Phase.UNAVAILABLE, fullScreen = fullScreen, thumbnail = thumbnail)
+                return@locked id
+            }
             val opened = Active(id, key, format, now())
             active = opened
-            mutable.value = Selection(key, id)
+            mutable.value = Selection(key, id, fullScreen = fullScreen, thumbnail = thumbnail)
             val fetch = Fetch(if (format.web) UUID.randomUUID().toString() else null, null,
                 if (format.web) cache[cacheKey(opened, null)] else null, now())
             issueLocked(opened, fetch)
             if (automaticTick) timer = scope.launch(Dispatchers.Default) {
                 while (isActive) { delay(100); tick() }
             }
+            id
         }
+    }
+
+    /** CHAT-IMAGE-THUMB-01: open a full-screen viewer backed solely by a verified Host thumbnail. */
+    fun openThumbnail(key: Key, data: ByteArray): String = locked {
+        stopLocked()
+        val id = UUID.randomUUID().toString()
+        mutable.value = Selection(key, id, Phase.READY, fullScreen = true, thumbnail = data, thumbnailOnly = true)
+        id
     }
 
     fun close(key: Key? = null) = locked {
@@ -306,7 +328,11 @@ internal class ChatFilePreview(
 
     private fun Effects.failLocked(phase: Phase) {
         stopLocked()
-        mutable.value = mutable.value?.copy(phase = phase, document = null, entry = null, snapshot = null, fullScreen = false, progress = null)
+        val current = mutable.value ?: return
+        mutable.value = current.copy(
+            phase = phase, document = null, entry = null, snapshot = null,
+            fullScreen = current.fullScreen && current.thumbnail != null, progress = null,
+        )
     }
 
     private fun Effects.stopLocked() {
@@ -547,7 +573,7 @@ internal class ChatFilePreview(
             } else {
                 active = null
                 mutable.value = current.copy(phase = Phase.READY, document = result.body, progress = null,
-                    fullScreen = opened.format == FilePreviewFormat.MP4)
+                    fullScreen = current.fullScreen || opened.format == FilePreviewFormat.MP4)
             }
             return
         }
@@ -570,6 +596,317 @@ internal fun announcesFilePreview(ready: JsonObject?, deviceId: String, feature:
 
 internal fun nativeFilePreviewCommand(payload: JsonObject) = (payload["command"] as? JsonObject)?.containsKey("previewFormat") == true
 internal fun webFilePreviewCommand(payload: JsonObject) = (payload["command"] as? JsonObject)?.containsKey("web") == true
+internal fun imageThumbnailCommand(payload: JsonObject) = payload["type"] == JsonPrimitive("file.thumbnail.read")
+
+/**
+ * CHAT-IMAGE-THUMB-01: bounded viewport-driven loader for Host-generated chat image thumbnails.
+ * Mirrors iOS `ChatImageThumbnails`: max 2 concurrent requests, LIFO viewport queue,
+ * off-thread base64 + SHA-256 verification, and bounded LRU cache.
+ */
+internal class ChatImageThumbnails(
+    private val scope: CoroutineScope,
+    private val send: (JsonObject) -> Boolean,
+    private val enableTimeouts: Boolean = true,
+) {
+    companion object {
+        const val FEATURE = ChatFilePreview.THUMBNAIL_FEATURE
+        const val DEFAULT_MAX_PX = 240
+        const val MAX_PX = 320
+        const val MAX_BYTES = 48 * 1024
+        const val MAX_PER_MESSAGE = 4
+        const val MAX_CONCURRENT = 2
+        const val MAX_QUEUED = 12
+        const val MAX_CACHE_ENTRIES = 48
+        const val MAX_CACHE_BYTES = 2 * 1024 * 1024
+        const val REQUEST_TIMEOUT_MS = 12_000L
+
+        /**
+         * Returns the content block indices eligible for inline thumbnail loading in one message.
+         * Excess image blocks beyond [limit] render as compact file/path rows without fetching thumbnails.
+         */
+        fun inlineThumbnailIndices(message: ChatMessage, limit: Int = MAX_PER_MESSAGE): Set<Int> {
+            if (limit <= 0) return emptySet()
+            val indices = HashSet<Int>()
+            for ((index, block) in message.content.withIndex()) {
+                if (indices.size >= limit) break
+                when (block.type) {
+                    "render" -> {
+                        if (block.messageFileAction() == null) continue
+                        val allowsPreview = (message.role == "assistant" && block.purpose == "output") ||
+                            (message.role == "user" && block.renderKind == "file_reference")
+                        if (!allowsPreview) continue
+                        val fileName = block.file?.fileName ?: block.messageRenderLabel()
+                        if (ChatFilePreview.isThumbnailImage(fileName)) indices.add(index)
+                    }
+                    "artifact" -> {
+                        val fileName = block.artifact?.fileName ?: continue
+                        if (ChatFilePreview.isThumbnailImage(fileName)) indices.add(index)
+                    }
+                }
+            }
+            return indices
+        }
+    }
+
+    class Thumbnail(
+        val data: ByteArray,
+        val width: Int,
+        val height: Int,
+        val originalSizeBytes: Long?,
+        val sha256: String,
+    ) {
+        override fun equals(other: Any?): Boolean =
+            other is Thumbnail && sha256 == other.sha256 && width == other.width && height == other.height && data.size == other.data.size
+        override fun hashCode(): Int = sha256.hashCode()
+    }
+
+    sealed interface EntryState {
+        data object Loading : EntryState
+        data class Ready(val thumbnail: Thumbnail) : EntryState
+        data object Skipped : EntryState
+        data object Failed : EntryState
+    }
+
+    private class QueuedItem(val key: String, val source: ChatFilePreview.Source, val maxPx: Int)
+    private class InFlightItem(val key: String, val generation: Int, var timeoutJob: Job? = null)
+
+    private val lock = Any()
+    private val cache = LinkedHashMap<String, Thumbnail>(32, 0.75f, true)
+    private var cacheBytes = 0
+    private val queue = ArrayDeque<QueuedItem>()
+    private val inFlight = HashMap<String, InFlightItem>() // requestId -> item
+    private val activeKeys = HashSet<String>()
+    private var generation = 0
+    private val entriesMutable = MutableStateFlow<Map<String, EntryState>>(emptyMap())
+    private val availableMutable = MutableStateFlow(false)
+
+    val entries = entriesMutable.asStateFlow()
+    val available = availableMutable.asStateFlow()
+
+    fun state(source: ChatFilePreview.Source): EntryState? = synchronized(lock) {
+        cache[source.identity]?.let { EntryState.Ready(it) } ?: entriesMutable.value[source.identity]
+    }
+
+    fun authenticated(supportsThumbnail: Boolean) {
+        val sends = ArrayList<Pair<JsonObject, Pair<String, InFlightItem>>>()
+        synchronized(lock) {
+            availableMutable.value = supportsThumbnail
+            if (!supportsThumbnail) clearPendingLocked() else pumpLocked(sends)
+        }
+        dispatchSends(sends)
+    }
+
+    fun resetConnection() {
+        synchronized(lock) {
+            generation++
+            clearPendingLocked()
+            availableMutable.value = false
+            val current = entriesMutable.value
+            if (current.values.any { it is EntryState.Loading }) {
+                entriesMutable.value = current.filterValues { it !is EntryState.Loading }
+            }
+        }
+    }
+
+    fun request(source: ChatFilePreview.Source, maxPx: Int = DEFAULT_MAX_PX) {
+        if ((source.reference == null) == (source.artifactId == null)) return
+        val sends = ArrayList<Pair<JsonObject, Pair<String, InFlightItem>>>()
+        synchronized(lock) {
+            if (!availableMutable.value) return
+            val key = source.identity
+            cache[key]?.let { hit ->
+                if (entriesMutable.value[key] != EntryState.Ready(hit)) {
+                    entriesMutable.value = entriesMutable.value + (key to EntryState.Ready(hit))
+                }
+                return
+            }
+            if (key in activeKeys) return
+            val existing = entriesMutable.value[key]
+            if (existing is EntryState.Failed || existing is EntryState.Skipped) return
+            queue.removeAll { it.key == key }
+            queue.addLast(QueuedItem(key, source, maxPx.coerceIn(64, MAX_PX)))
+            var next = entriesMutable.value
+            if (queue.size > MAX_QUEUED) {
+                val dropped = queue.removeFirst()
+                if (next[dropped.key] is EntryState.Loading) {
+                    next = next + (dropped.key to EntryState.Skipped)
+                }
+            }
+            entriesMutable.value = next + (key to EntryState.Loading)
+            pumpLocked(sends)
+        }
+        dispatchSends(sends)
+    }
+
+    fun cancelQueued(source: ChatFilePreview.Source) {
+        synchronized(lock) {
+            val key = source.identity
+            val removed = queue.removeAll { it.key == key }
+            val state = entriesMutable.value[key]
+            if ((removed && key !in activeKeys && state is EntryState.Loading) || state is EntryState.Skipped) {
+                entriesMutable.value = entriesMutable.value - key
+            }
+        }
+    }
+
+    fun retry(source: ChatFilePreview.Source, maxPx: Int = DEFAULT_MAX_PX) {
+        synchronized(lock) {
+            val state = entriesMutable.value[source.identity]
+            if (state is EntryState.Failed || state is EntryState.Skipped) {
+                entriesMutable.value = entriesMutable.value - source.identity
+            }
+        }
+        request(source, maxPx)
+    }
+
+    fun consume(reply: JsonObject): Boolean {
+        val type = (reply["type"] as? JsonPrimitive)?.contentOrNull ?: return false
+        if (type == "protocol.error") {
+            val requestId = (reply["requestId"] as? JsonPrimitive)?.contentOrNull ?: return false
+            if (!requestId.startsWith("thumb:")) return false
+            val sends = ArrayList<Pair<JsonObject, Pair<String, InFlightItem>>>()
+            synchronized(lock) {
+                val item = inFlight.remove(requestId) ?: return true
+                item.timeoutJob?.cancel()
+                activeKeys.remove(item.key)
+                if (item.generation == generation) {
+                    entriesMutable.value = entriesMutable.value + (item.key to EntryState.Failed)
+                }
+                pumpLocked(sends)
+            }
+            dispatchSends(sends)
+            return true
+        }
+        if (type != "file.thumbnail.result") return false
+        val requestId = (reply["requestId"] as? JsonPrimitive)?.contentOrNull ?: return true
+        val sends = ArrayList<Pair<JsonObject, Pair<String, InFlightItem>>>()
+        val item: InFlightItem
+        synchronized(lock) {
+            item = inFlight.remove(requestId) ?: return true
+            item.timeoutJob?.cancel()
+            activeKeys.remove(item.key)
+            pumpLocked(sends)
+        }
+        dispatchSends(sends)
+
+        val ok = (reply["ok"] as? JsonPrimitive)?.booleanOrNull == true
+        val dataStr = (reply["data"] as? JsonPrimitive)?.contentOrNull
+        val expectedSha = (reply["sha256"] as? JsonPrimitive)?.contentOrNull
+        val width = (reply["width"] as? JsonPrimitive)?.intOrNull
+        val height = (reply["height"] as? JsonPrimitive)?.intOrNull
+        val sizeBytes = (reply["sizeBytes"] as? JsonPrimitive)?.intOrNull
+        val originalSize = (reply["originalSizeBytes"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull()
+        val valid = supportedProtocolVersion(reply["protocolVersion"]) != null && ok &&
+            dataStr != null && expectedSha != null && digestPattern.matches(expectedSha) &&
+            width != null && width in 1..4096 && height != null && height in 1..4096 &&
+            sizeBytes != null && sizeBytes in 1..MAX_BYTES
+        if (!valid) {
+            failIfCurrent(item)
+            return true
+        }
+        scope.launch(Dispatchers.Default) {
+            val decoded = runCatching { Base64.getDecoder().decode(dataStr!!) }.getOrNull()
+            val verified = decoded != null && decoded.size == sizeBytes && decoded.size <= MAX_BYTES &&
+                MessageDigest.getInstance("SHA-256").digest(decoded).joinToString("") { "%02x".format(it) } == expectedSha
+            if (!verified) {
+                failIfCurrent(item)
+                return@launch
+            }
+            val thumb = Thumbnail(decoded!!, width!!, height!!, originalSize, expectedSha!!)
+            synchronized(lock) {
+                rememberLocked(item.key, thumb)
+                if (item.generation == generation) {
+                    entriesMutable.value = entriesMutable.value + (item.key to EntryState.Ready(thumb))
+                }
+            }
+        }
+        return true
+    }
+
+    private fun failIfCurrent(item: InFlightItem) {
+        synchronized(lock) {
+            if (item.generation == generation) {
+                entriesMutable.value = entriesMutable.value + (item.key to EntryState.Failed)
+            }
+        }
+    }
+
+    private fun rememberLocked(key: String, thumb: Thumbnail) {
+        cache.remove(key)?.let { cacheBytes -= it.data.size }
+        cache[key] = thumb
+        cacheBytes += thumb.data.size
+        val it = cache.entries.iterator()
+        while ((cache.size > MAX_CACHE_ENTRIES || cacheBytes > MAX_CACHE_BYTES) && it.hasNext()) {
+            cacheBytes -= it.next().value.data.size
+            it.remove()
+        }
+    }
+
+    private fun clearPendingLocked() {
+        for (item in inFlight.values) item.timeoutJob?.cancel()
+        inFlight.clear()
+        activeKeys.clear()
+        queue.clear()
+    }
+
+    private fun pumpLocked(sends: MutableList<Pair<JsonObject, Pair<String, InFlightItem>>>) {
+        if (!availableMutable.value) return
+        while (inFlight.size < MAX_CONCURRENT && queue.isNotEmpty()) {
+            val item = queue.removeLast()
+            if (cache.containsKey(item.key) || item.key in activeKeys) continue
+            val requestId = "thumb:${UUID.randomUUID()}"
+            val payload = buildJsonObject {
+                put("type", "file.thumbnail.read")
+                put("protocolVersion", PROTOCOL_VERSION)
+                put("requestId", requestId)
+                item.source.reference?.let { put("referenceId", it) }
+                item.source.artifactId?.let { put("artifactId", it) }
+                put("maxPx", item.maxPx)
+            }
+            val entry = InFlightItem(item.key, generation)
+            activeKeys.add(item.key)
+            inFlight[requestId] = entry
+            sends += payload to (requestId to entry)
+        }
+    }
+
+    private fun dispatchSends(sends: List<Pair<JsonObject, Pair<String, InFlightItem>>>) {
+        val followUps = ArrayList<Pair<JsonObject, Pair<String, InFlightItem>>>()
+        for ((payload, meta) in sends) {
+            val (requestId, entry) = meta
+            if (!send(payload)) {
+                synchronized(lock) {
+                    if (inFlight.remove(requestId) === entry) {
+                        activeKeys.remove(entry.key)
+                        if (entry.generation == generation) {
+                            entriesMutable.value = entriesMutable.value + (entry.key to EntryState.Failed)
+                        }
+                        pumpLocked(followUps)
+                    }
+                }
+            } else if (enableTimeouts) {
+                val job = scope.launch(Dispatchers.Default) {
+                    delay(REQUEST_TIMEOUT_MS)
+                    val nextSends = ArrayList<Pair<JsonObject, Pair<String, InFlightItem>>>()
+                    synchronized(lock) {
+                        if (inFlight.remove(requestId) === entry) {
+                            activeKeys.remove(entry.key)
+                            if (entry.generation == generation) {
+                                entriesMutable.value = entriesMutable.value + (entry.key to EntryState.Failed)
+                            }
+                            pumpLocked(nextSends)
+                        }
+                    }
+                    if (nextSends.isNotEmpty()) dispatchSends(nextSends)
+                }
+                synchronized(lock) {
+                    if (inFlight[requestId] === entry) entry.timeoutJob = job else job.cancel()
+                }
+            }
+        }
+        if (followUps.isNotEmpty()) dispatchSends(followUps)
+    }
+}
 
 internal enum class FilePreviewFormat(val wire: String, val budget: Int) {
     HTML("html", ChatFilePreview.WEB_ENTRY_BYTES), SVG("svg", ChatFilePreview.WEB_ENTRY_BYTES), JPEG("jpeg", 8 * 1024 * 1024),

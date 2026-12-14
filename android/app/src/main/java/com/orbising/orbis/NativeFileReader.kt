@@ -317,7 +317,7 @@ internal fun NativeFileReader(source: NativeReaderSource, format: FilePreviewFor
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PreviewRaster(bitmap: Bitmap, fullScreen: Boolean) {
+internal fun PreviewRaster(bitmap: Bitmap, fullScreen: Boolean) {
     var scale by remember(bitmap) { mutableFloatStateOf(1f) }
     var pan by remember(bitmap) { mutableStateOf(Offset.Zero) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }

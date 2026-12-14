@@ -286,4 +286,135 @@ struct ChatFilePreviewTests {
         try await settle(preview)
         #expect(preview.current?.phase == .ready && preview.current?.fullScreen == true && preview.current?.document == bytes)
     }
+
+    // CHAT-IMAGE-THUMB-01: bounded LIFO thumbnail queue, digest verification, caching, and full-screen handoff.
+    @Test func chatImageThumbnailsGateCapabilityVerifyDigestAndRespectConcurrency() async throws {
+        let thumbs = ChatImageThumbnails(enableTimeouts: false)
+        var sent: [[String: Any]] = []
+        thumbs.send = { sent.append($0); return true }
+        let refA = ChatFilePreview.Source.reference("orbis-message-file:" + String(repeating: "a", count: 64))
+        let refB = ChatFilePreview.Source.reference("orbis-message-file:" + String(repeating: "b", count: 64))
+        let refC = ChatFilePreview.Source.reference("orbis-message-file:" + String(repeating: "c", count: 64))
+        let artD = ChatFilePreview.Source.artifact(UUID().uuidString.lowercased())
+
+        // Without capability from Host, no thumbnail request is ever emitted.
+        thumbs.authenticated(host: "host-1", supportsThumbnail: false)
+        thumbs.request(refA)
+        #expect(sent.isEmpty)
+
+        thumbs.authenticated(host: "host-1", supportsThumbnail: true)
+        thumbs.request(refA)
+        thumbs.request(refB)
+        thumbs.request(refC)
+        thumbs.request(artD)
+        // Concurrency cap is 2: refA and refB are in flight; refC and artD wait in queue.
+        #expect(sent.count == 2)
+        // Cancel queued refC (simulating scrolling out of viewport) before any slot frees up.
+        thumbs.cancelQueued(refC)
+        #expect(thumbs.state(for: refC) == nil)
+
+        // Reply with a valid digest for refA; slot frees up and pops artD (refC was cancelled).
+        let bytesA = Data([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+        let reqA = try #require(sent[0]["requestId"] as? String)
+        #expect(thumbs.consume([
+            "type": "file.thumbnail.result", "protocolVersion": orbisProtocolVersion, "requestId": reqA,
+            "ok": true, "mimeType": "image/jpeg", "width": 320, "height": 200,
+            "originalSizeBytes": 204_800, "sizeBytes": bytesA.count,
+            "sha256": digest(bytesA), "data": bytesA.base64EncodedString(),
+        ]))
+        #expect(sent.count == 3)
+        #expect(sent[2]["artifactId"] != nil)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while thumbs.state(for: refA) == .loading && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        if case .ready(let thumb) = thumbs.state(for: refA) {
+            #expect(thumb.width == 320 && thumb.height == 200 && thumb.data == bytesA)
+        } else {
+            Issue.record("expected verified thumbnail for refA")
+        }
+
+        // Tampered digest for refB is rejected.
+        let reqB = try #require(sent[1]["requestId"] as? String)
+        #expect(thumbs.consume([
+            "type": "file.thumbnail.result", "protocolVersion": orbisProtocolVersion, "requestId": reqB,
+            "ok": true, "mimeType": "image/jpeg", "width": 100, "height": 100,
+            "sizeBytes": bytesA.count, "sha256": String(repeating: "0", count: 64), "data": bytesA.base64EncodedString(),
+        ]))
+        while thumbs.state(for: refB) == .loading && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(thumbs.state(for: refB) == .failed)
+
+        // Re-requesting cached refA sends nothing over the wire.
+        let countBeforeCacheHit = sent.count
+        thumbs.request(refA)
+        #expect(sent.count == countBeforeCacheHit)
+
+        // Thumbnail-only full-screen viewer opens immediately for non-v2 image types (e.g., HEIC/WebP).
+        let peer = Peer()
+        let webpKey = peer.key("photo.webp", block: "img")
+        let viewerId = peer.preview.openThumbnail(webpKey, data: bytesA)
+        #expect(peer.preview.current?.id == viewerId)
+        #expect(peer.preview.current?.fullScreen == true)
+        #expect(peer.preview.current?.thumbnailOnly == true)
+        #expect(peer.preview.current?.thumbnail == bytesA)
+    }
+
+    // CHAT-IMAGE-THUMB-01: enforce per-message inline thumbnail cap (4) and clean queue overflow degradation.
+    @Test func chatImageThumbnailsCapPerMessageAndDegradeQueueOverflow() throws {
+        func imageRef(_ index: Int, purpose: String? = nil) -> ChatContent {
+            let hex = String(repeating: String(format: "%x", index % 16), count: 64)
+            return ChatContent(type: "render", text: "img-\(index).png", toolName: nil, artifact: nil,
+                               renderKind: "file_reference",
+                               file: MessageFileReference(fileName: "img-\(index).png", referenceId: "orbis-message-file:" + hex, line: nil, endLine: nil),
+                               purpose: purpose)
+        }
+        let pdfRef = ChatContent(type: "render", text: "notes.pdf", toolName: nil, artifact: nil,
+                                 renderKind: "file_reference",
+                                 file: MessageFileReference(fileName: "notes.pdf", referenceId: "orbis-message-file:" + String(repeating: "f", count: 64), line: nil, endLine: nil),
+                                 purpose: nil)
+        let userMessage = ChatMessage(
+            messageId: "u-many", role: "user",
+            content: [
+                ChatContent(type: "text", text: "批量发图", toolName: nil, artifact: nil),
+                imageRef(1), pdfRef, imageRef(2), imageRef(3), imageRef(4), imageRef(5), imageRef(6),
+            ],
+            timestamp: 1, isError: nil
+        )
+        // Non-image PDF does not consume budget; first 4 images qualify and 5th/6th stay as file rows.
+        #expect(ChatImageThumbnails.inlineThumbnailIndices(in: userMessage) == [1, 3, 4, 5])
+
+        let artifact = RemoteArtifact(artifactId: UUID().uuidString.lowercased(), fileName: "art.webp", mimeType: "image/webp", size: 1024, sha256: nil, path: nil)
+        let assistantMessage = ChatMessage(
+            messageId: "a-many", role: "assistant",
+            content: [
+                imageRef(1, purpose: "output"), imageRef(2, purpose: "source"),
+                imageRef(3, purpose: "output"), imageRef(4, purpose: "output"),
+                ChatContent(type: "artifact", text: nil, toolName: nil, artifact: artifact),
+                imageRef(5, purpose: "output"),
+            ],
+            timestamp: 2, isError: nil
+        )
+        // Assistant `source` citations are excluded; 3 output refs + 1 image artifact = 4, 5th image excluded.
+        #expect(ChatImageThumbnails.inlineThumbnailIndices(in: assistantMessage) == [0, 2, 3, 4])
+
+        // Queue overflow transitions evicted requests to `.skipped` (degrading cleanly instead of spinning).
+        let thumbs = ChatImageThumbnails(enableTimeouts: false)
+        var sent: [[String: Any]] = []
+        thumbs.send = { sent.append($0); return true }
+        thumbs.authenticated(host: "host-1", supportsThumbnail: true)
+        let total = ChatImageThumbnails.maxConcurrent + ChatImageThumbnails.maxQueued + 2
+        let sources = (0..<total).map { i in
+            ChatFilePreview.Source.reference("orbis-message-file:" + String(format: "%064x", i + 1))
+        }
+        for source in sources { thumbs.request(source) }
+        #expect(sent.count == ChatImageThumbnails.maxConcurrent)
+        #expect(thumbs.state(for: sources[2]) == .skipped)
+        #expect(thumbs.state(for: sources[3]) == .skipped)
+        // Leaving viewport clears `.skipped` so scrolling back later can load cleanly.
+        thumbs.cancelQueued(sources[2])
+        #expect(thumbs.state(for: sources[2]) == nil)
+    }
 }

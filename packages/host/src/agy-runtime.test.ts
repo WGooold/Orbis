@@ -770,4 +770,34 @@ describe("AGY-22 subagent task inventory projection", () => {
       await rm(brainDir, { recursive: true, force: true });
     }
   });
+
+  // CHAT-IMAGE-THUMB-01: AGY live/committed user messages must carry the same attachment paths sent to ACP.
+  it("keeps live, committed and ACP user prompts identical when attachments are present", async () => {
+    const { runtime, client, events, update, finish } = setup();
+    await runtime.start();
+    try {
+      await runtime.activate({ type: "new", cwd: process.cwd() });
+      const attachment = join(process.cwd(), ".orbis-uploads", "a".repeat(64), "shot.png");
+      expect(runtime.dispatchCommand("agy:fresh", "send-att", {
+        type: "user_message",
+        messageId: "msg-att",
+        text: "帮我看这张图",
+        attachments: [attachment],
+      })).toBe("handled");
+      const expectedText = `帮我看这张图\n\n附件路径：\n${attachment}`;
+      await vi.waitFor(() => {
+        const promptCall = vi.mocked(client.request).mock.calls.find(([method]) => method === "session/prompt");
+        expect(promptCall?.[1]).toEqual({ sessionId: "fresh", prompt: [{ type: "text", text: expectedText }] });
+      });
+      update("fresh", "agent_message_chunk", "看到了");
+      finish({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(events).toContainEqual(expect.objectContaining({ commandId: "send-att", status: "success" })));
+      const finishedUser = events.find(
+        (e): e is Extract<RuntimeEvent, { type: "message.finished" }> => e.type === "message.finished" && e.message.role === "user",
+      );
+      expect(finishedUser?.message.content).toEqual([{ type: "text", text: expectedText }]);
+    } finally {
+      await runtime.stop();
+    }
+  });
 });

@@ -151,11 +151,18 @@ internal class HostConnection(
     val hostId: String get() = pairing.hostId
     private val relay = RelayClient()
     val browserPreview = ChatFilePreview(scope, hostId, relay::sendFilePreviewControl, ::filePreviewPressure)
+    val imageThumbnails = ChatImageThumbnails(scope, relay::sendFilePreviewControl)
 
-    fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key) {
+    fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null) {
         val state = mutableState.value
         if (state.selectedRuntimeId == runtimeId && state.runtimes[runtimeId]?.sessionId == sessionId &&
-            state.runtimes[runtimeId] != null && state.selectedOfflineSessionId == null) browserPreview.open(key)
+            state.runtimes[runtimeId] != null && state.selectedOfflineSessionId == null) browserPreview.open(key, fullScreen = fullScreen, thumbnail = thumbnail)
+    }
+
+    fun openThumbnailPreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, data: ByteArray) {
+        val state = mutableState.value
+        if (state.selectedRuntimeId == runtimeId && state.runtimes[runtimeId]?.sessionId == sessionId &&
+            state.runtimes[runtimeId] != null && state.selectedOfflineSessionId == null) browserPreview.openThumbnail(key, data)
     }
 
     private fun filePreviewPressure(): Boolean = mutableState.value.let { state ->
@@ -2308,6 +2315,7 @@ internal class HostConnection(
     fun shutdown() {
         synchronized(downloadBrowserWriteLock) { shouldConnect = false }
         browserPreview.resetConnection()
+        imageThumbnails.resetConnection()
         closeToolDetail()
         closeChangeViewer()
         startupJob?.cancel()
@@ -3834,6 +3842,7 @@ internal class HostConnection(
         relayEventJob?.cancel()
         val currentGeneration = ++generation
         browserPreview.resetConnection()
+        imageThumbnails.resetConnection()
         val filteredReady = java.util.concurrent.atomic.AtomicReference<String?>(null)
         var stopReconnectOnClose = false
         // Relay closes immediately after protocol.error; the async reducer may run after onClosed.
@@ -3875,6 +3884,7 @@ internal class HostConnection(
                 var incomingMessage = runCatching { messageJson.parseToJsonElement(payload).jsonObject }.getOrNull()
                 if (interactiveChannel != null && incomingMessage != null && consumeExternalImport(incomingMessage)) continue
                 if (interactiveChannel == "ctl" && currentGeneration == generation && incomingMessage != null && browserPreview.consume(incomingMessage)) continue
+                if (interactiveChannel != null && currentGeneration == generation && incomingMessage != null && imageThumbnails.consume(incomingMessage)) continue
                 if (interactiveChannel != null && incomingMessage != null && currentGeneration == generation &&
                     supportedProtocolVersion(incomingMessage["protocolVersion"]) != null) {
                     when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
@@ -3882,6 +3892,7 @@ internal class HostConnection(
                             if (interactiveChannel == "ctl" && incomingMessage["deviceId"] == JsonPrimitive(credential.deviceId)) {
                                 browserPreview.authenticated(announcesFilePreview(incomingMessage, credential.deviceId),
                                     announcesFilePreview(incomingMessage, credential.deviceId, ChatFilePreview.NATIVE_FEATURE))
+                                imageThumbnails.authenticated(announcesFilePreview(incomingMessage, credential.deviceId, ChatImageThumbnails.FEATURE))
                             }
                         }
                         "host.resources.snapshot" -> {
@@ -4499,6 +4510,7 @@ internal class HostConnection(
                     if (ready) handshakeStalled = false else {
                         expectedMessageDisplayVersion = null
                         browserPreview.resetConnection()
+                        imageThumbnails.resetConnection()
                         resetSharedWorkspacePending(clearActiveThumbs = true)
                     }
                     updateState { current ->
@@ -4580,6 +4592,7 @@ internal class HostConnection(
                 lanes.close()
                 if (currentGeneration != generation) return@closed
                 browserPreview.resetConnection()
+                imageThumbnails.resetConnection()
                 if (protocolVersionMismatch.get() || reason == "protocol_version_mismatch") {
                     pairingAwaitingAccept = false
                     shouldConnect = false

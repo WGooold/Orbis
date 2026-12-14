@@ -207,6 +207,13 @@ export class HostDownloadService {
 
   get activeDownloads(): number { return this.#pulls.size; }
 
+  /** Resolve a registered artifact UUID to its local disk path for thumbnail or preview reads. */
+  resolveArtifactPath(artifactId: string): { path: string; fileName: string } | undefined {
+    const known = this.#index.get(artifactId);
+    if (!known?.path) return undefined;
+    return { path: known.path, fileName: known.fileName };
+  }
+
   /** 从盘上恢复索引：Host 重启后，老会话里的 artifact 仍然能下载。 */
   async load(): Promise<void> {
     try {

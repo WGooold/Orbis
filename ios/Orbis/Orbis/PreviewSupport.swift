@@ -778,6 +778,9 @@ private final class PreviewTransport: OrbisTransport {
     private var sentMessages: [[String: Any]] = []
     /// `--preview-launch-slow` 启动成功后上线的 Runtime → Session。
     private var launchedSessions: [String: String] = [:]
+    /// `--preview-chat-image-thumbnails` 全屏预览传输缓存与校验状态。
+    private var previewImageTransfers: [String: Data] = [:]
+    private var chatImageThumbnailsFixture: Bool { ProcessInfo.processInfo.arguments.contains("--preview-chat-image-thumbnails") }
     /// `--preview-launch-slow`：启动页上已有等待中的消息时为 true。
     var launchGate: (() -> Bool)?
     /// `--preview-close=drop`：模拟断线与重连（同一配对、同一连接代次的回调）。
@@ -1407,6 +1410,10 @@ private final class PreviewTransport: OrbisTransport {
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-host-resources") {
                 negotiatedFeatures.append(hostResourcesFeature)
+            }
+            if chatImageThumbnailsFixture {
+                ready["deviceId"] = "preview-device"
+                negotiatedFeatures += [ChatFilePreview.nativeFeature, ChatImageThumbnails.feature]
             }
             if !negotiatedFeatures.isEmpty {
                 ready["hostFeatures"] = negotiatedFeatures
@@ -2062,6 +2069,33 @@ private final class PreviewTransport: OrbisTransport {
                           "path": filePath, "name": name, "mimeType": "text/plain", "previewKind": "text",
                           "sizeBytes": text.utf8.count, "modifiedAtMs": nowMs - 720_000, "encoding": "utf8", "content": text], "ctl")
             }
+        } else if object["type"] as? String == "file.thumbnail.read", chatImageThumbnailsFixture {
+            let requestId = object["requestId"] as? String ?? "thumb:preview"
+            let key = (object["referenceId"] as? String) ?? (object["artifactId"] as? String) ?? ""
+            let maxPx = min(ChatImageThumbnails.maxPx, max(64, (object["maxPx"] as? NSNumber)?.intValue ?? ChatImageThumbnails.defaultMaxPx))
+            if key == Self.thumbRefHuge {
+                receive?(["type": "file.thumbnail.result", "protocolVersion": orbisProtocolVersion, "requestId": requestId,
+                          "ok": false, "reason": "too_large", "originalSizeBytes": 20_000_000], "bulk")
+                return
+            }
+            // Excess 5th+ images must never be requested; abort preview fixture if one ever slips through.
+            if key == Self.thumbRefUser5 || key == Self.thumbRefOut5 {
+                fatalError("Unexpected thumbnail request for excess capped image: \(key)")
+            }
+            let spec = Self.previewThumbnailSpec(for: key)
+            let data = Self.renderPreviewCardImage(width: min(maxPx, spec.width), height: min(maxPx, spec.height),
+                                                   title: spec.title, subtitle: spec.subtitle, accent: spec.color, jpeg: true)
+            let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            receive?(["type": "file.thumbnail.result", "protocolVersion": orbisProtocolVersion, "requestId": requestId,
+                      "ok": true, "mimeType": "image/jpeg", "width": min(maxPx, spec.width), "height": min(maxPx, spec.height),
+                      "originalSizeBytes": 420_000, "sizeBytes": data.count, "sha256": sha,
+                      "data": data.base64EncodedString()], "bulk")
+        } else if object["type"] as? String == "artifact.read", chatImageThumbnailsFixture,
+                  let transferId = object["transferId"] as? String,
+                  let body = previewImageTransfers[transferId.lowercased()] {
+            if let encoded = try? ArtifactChunk(runtimeId: "preview-host", transferId: transferId, offset: 0, bytes: body).encoded() {
+                receive?(["type": "_artifact.chunk", "data": encoded], "bulk")
+            }
         } else if object["type"] as? String == "host.shared_workspace.rename", ProcessInfo.processInfo.arguments.contains("--preview-shared-workspace") {
             let oldPath = object["path"] as? String ?? "/Projects/orbis/spec.md"
             let parent = (oldPath as NSString).deletingLastPathComponent
@@ -2220,6 +2254,30 @@ private final class PreviewTransport: OrbisTransport {
                                     "live": ["complete": true, "messages": [], "tools": []]], runtimeId: runtime)
                     }
                 }
+            } else if (type == "file.download" || type == "artifact.download"), chatImageThumbnailsFixture {
+                let commandId = object["commandId"] as? String ?? ""
+                let transferId = UUID().uuidString.lowercased()
+                let ref = command["path"] as? String
+                let artifactId = command["artifactId"] as? String
+                let key = ref ?? artifactId ?? ""
+                let spec = Self.previewThumbnailSpec(for: key)
+                let fullPng = Self.renderPreviewCardImage(width: 720, height: 480, title: spec.title + " · 原图",
+                                                          subtitle: "Full-res verified preview", accent: spec.color, jpeg: false)
+                previewImageTransfers[transferId] = fullPng
+                let sha = SHA256.hash(data: fullPng).map { String(format: "%02x", $0) }.joined()
+                var reply: [String: Any] = [
+                    "type": "file.preview.started", "protocolVersion": orbisProtocolVersion, "runtimeId": "preview-host",
+                    "commandId": commandId, "transferId": transferId,
+                    "format": (command["previewFormat"] as? String) ?? "png",
+                    "size": fullPng.count, "sha256": sha,
+                ]
+                if let ref {
+                    reply["referenceId"] = ref
+                    reply["artifactId"] = UUID().uuidString.lowercased()
+                } else if let artifactId {
+                    reply["artifactId"] = artifactId
+                }
+                receive?(reply, "ctl")
             } else if type == "slash.execute" {
                 // `--preview-close=slow` confirms /quit after a delay; `fail` rejects it (ADR-0049 §5).
                 let close = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--preview-close=") }.map { String($0.dropFirst(16)) }
@@ -2363,6 +2421,49 @@ private final class PreviewTransport: OrbisTransport {
         }
     }
     private var messages: [[String: Any]] {
+        if chatImageThumbnailsFixture {
+            func refBlock(_ name: String, _ id: String, purpose: String? = nil) -> [String: Any] {
+                var block: [String: Any] = [
+                    "type": "render", "renderKind": "file_reference", "text": name,
+                    "file": ["fileName": name, "referenceId": id],
+                ]
+                if let purpose { block["purpose"] = purpose }
+                return block
+            }
+            return [
+                [
+                    "messageId": "thumb-user-batch", "role": "user", "timestamp": 1793232000000,
+                    "content": [
+                        ["type": "text", "text": "发了 5 张截图和 1 份 PDF，前 4 张看缩略图，第 5 张不加载缩略图："],
+                        refBlock("user-1.png", Self.thumbRefUser1),
+                        refBlock("notes.pdf", Self.thumbRefPdf),
+                        refBlock("user-2.jpg", Self.thumbRefUser2),
+                        refBlock("user-3.webp", Self.thumbRefUser3),
+                        refBlock("user-4.png", Self.thumbRefUser4),
+                        refBlock("user-5.png", Self.thumbRefUser5),
+                    ],
+                ],
+                [
+                    "messageId": "thumb-assistant-batch", "role": "assistant", "timestamp": 1793232000001,
+                    "content": [
+                        ["type": "text", "text": "已输出 5 张效果图（前 4 张展示缩略图，第 5 张保留紧凑文件行）：\n- `outputs/out-1.png` ~ `outputs/out-5.png`"],
+                        refBlock("out-1.png", Self.thumbRefOut1, purpose: "output"),
+                        refBlock("out-2.jpg", Self.thumbRefOut2, purpose: "output"),
+                        refBlock("out-3.webp", Self.thumbRefOut3, purpose: "output"),
+                        ["type": "artifact", "artifact": ["artifactId": Self.thumbArtOut4, "fileName": "out-4.png",
+                                                          "mimeType": "image/png", "size": 312_000, "sha256": String(repeating: "4", count: 64)]],
+                        refBlock("out-5.png", Self.thumbRefOut5, purpose: "output"),
+                    ],
+                ],
+                [
+                    "messageId": "thumb-user-huge", "role": "user", "timestamp": 1793232000002,
+                    "content": [
+                        ["type": "text", "text": "这张超大图超过 16 MiB 上限，应自动降级为普通文件卡片："],
+                        refBlock("huge.png", Self.thumbRefHuge),
+                    ],
+                ],
+            ]
+        }
         if screen == "changes" {
             // Five steps make two cards. An older Host anchored the summary on the first step
             // (node-2); it follows the card holding that step, not the turn's last card.
@@ -2469,6 +2570,57 @@ private final class PreviewTransport: OrbisTransport {
                 "content": [["type": "artifact", "artifact": ["artifactId": "3f2504e0-4f89-11d3-9a0c-0305e82c3301", "fileName": "report.pdf",
                                                               "mimeType": "application/pdf", "size": 1024, "sha256": String(repeating: "a", count: 64)]]]]] : [])
     }
+    private static let thumbRefUser1 = "orbis-message-file:" + String(repeating: "1", count: 64)
+    private static let thumbRefUser2 = "orbis-message-file:" + String(repeating: "2", count: 64)
+    private static let thumbRefUser3 = "orbis-message-file:" + String(repeating: "3", count: 64)
+    private static let thumbRefUser4 = "orbis-message-file:" + String(repeating: "4", count: 64)
+    private static let thumbRefUser5 = "orbis-message-file:" + String(repeating: "5", count: 64)
+    private static let thumbRefPdf   = "orbis-message-file:" + String(repeating: "f", count: 64)
+    private static let thumbRefOut1  = "orbis-message-file:" + String(repeating: "a", count: 64)
+    private static let thumbRefOut2  = "orbis-message-file:" + String(repeating: "b", count: 64)
+    private static let thumbRefOut3  = "orbis-message-file:" + String(repeating: "c", count: 64)
+    private static let thumbArtOut4  = "11111111-2222-4333-8444-555555555554"
+    private static let thumbRefOut5  = "orbis-message-file:" + String(repeating: "e", count: 64)
+    private static let thumbRefHuge  = "orbis-message-file:" + String(repeating: "9", count: 64)
+
+    private static func previewThumbnailSpec(for key: String) -> (width: Int, height: Int, title: String, subtitle: String, color: UIColor) {
+        switch key {
+        case thumbRefUser1: (240, 160, "USER 1", "PNG 16:10", UIColor(red: 0.16, green: 0.56, blue: 0.54, alpha: 1))
+        case thumbRefUser2: (160, 220, "USER 2", "JPG Portrait", UIColor(red: 0.84, green: 0.36, blue: 0.28, alpha: 1))
+        case thumbRefUser3: (200, 200, "USER 3", "WebP Square", UIColor(red: 0.45, green: 0.32, blue: 0.78, alpha: 1))
+        case thumbRefUser4: (240, 150, "USER 4", "PNG Landscape", UIColor(red: 0.20, green: 0.46, blue: 0.86, alpha: 1))
+        case thumbRefOut1:  (240, 160, "OUT 1", "Assistant PNG", UIColor(red: 0.18, green: 0.62, blue: 0.40, alpha: 1))
+        case thumbRefOut2:  (160, 220, "OUT 2", "Assistant JPG", UIColor(red: 0.86, green: 0.54, blue: 0.16, alpha: 1))
+        case thumbRefOut3:  (200, 200, "OUT 3", "Assistant WebP", UIColor(red: 0.30, green: 0.36, blue: 0.76, alpha: 1))
+        case thumbArtOut4:  (240, 150, "OUT 4", "Artifact PNG", UIColor(red: 0.26, green: 0.34, blue: 0.44, alpha: 1))
+        default:            (240, 160, "IMAGE", "Preview", UIColor(red: 0.25, green: 0.50, blue: 0.80, alpha: 1))
+        }
+    }
+
+    private static func renderPreviewCardImage(width: Int, height: Int, title: String, subtitle: String, accent: UIColor, jpeg: Bool) -> Data {
+        let size = CGSize(width: width, height: height)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let image = renderer.image { ctx in
+            accent.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            UIColor.white.withAlphaComponent(0.16).setFill()
+            UIBezierPath(roundedRect: CGRect(x: 12, y: 12, width: size.width - 24, height: size.height - 24), cornerRadius: 16).fill()
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.boldSystemFont(ofSize: max(16, size.width * 0.11)),
+                .foregroundColor: UIColor.white,
+            ]
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: max(11, size.width * 0.065), weight: .medium),
+                .foregroundColor: UIColor.white.withAlphaComponent(0.9),
+            ]
+            (title as NSString).draw(at: CGPoint(x: 22, y: size.height * 0.32), withAttributes: titleAttrs)
+            (subtitle as NSString).draw(at: CGPoint(x: 22, y: size.height * 0.58), withAttributes: subAttrs)
+        }
+        return (jpeg ? image.jpegData(compressionQuality: 0.72) : image.pngData()) ?? Data()
+    }
+
     private var treeOptions: [[String: Any]] {
         let labels = ["对齐 iOS 与 Android 的体验", "梳理页面和交互", "输入和滚动也要一致", "保留阅读位置与会话草稿"]
         return (1...4).map { index -> [String: Any] in

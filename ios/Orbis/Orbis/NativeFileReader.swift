@@ -260,7 +260,7 @@ private struct PDFPreviewPages: View {
     }
 }
 
-private struct PreviewZoomImage: UIViewRepresentable {
+struct PreviewZoomImage: UIViewRepresentable {
     let image: CGImage
     func makeUIView(context: Context) -> PreviewZoomScroll {
         PreviewZoomScroll(frame: .zero)
@@ -269,7 +269,7 @@ private struct PreviewZoomImage: UIViewRepresentable {
 }
 
 /// FILE-PREVIEW-05: fits the reader, pinches up to 4x, and double-tap toggles 2.5x at the tapped point.
-private final class PreviewZoomScroll: UIScrollView, UIScrollViewDelegate {
+final class PreviewZoomScroll: UIScrollView, UIScrollViewDelegate {
     private let artwork = UIImageView()
     private var current: CGImage?
     private var fitted: CGSize = .zero

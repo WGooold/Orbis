@@ -841,12 +841,13 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         for (index, block) in message.content.enumerated() {
             let tool = message.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
             if !tool && block.artifact == nil && (block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) { continue }
+            let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             let knownStart = starts.contains(partId(message, index)) && (!pending.isEmpty || start < index)
-            if knownStart || !tool && (hasTools || block.type == "thinking" && hasText || proseCount >= chatCardProseLimit) {
+            if knownStart || !tool && (hasTools || block.type == "thinking" && hasText || (!attachment && proseCount >= chatCardProseLimit)) {
                 if start < index { append(message, start, index) }
                 flush(); start = index
             }
-            if tool { hasTools = true } else { proseCount += 1 }
+            if tool { hasTools = true } else if !attachment { proseCount += 1 }
             if block.type == "text" && !tool && block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { hasText = true }
         }
         append(message, start, message.content.count)

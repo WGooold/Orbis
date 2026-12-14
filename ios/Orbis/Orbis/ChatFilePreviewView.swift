@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import WebKit
 
@@ -226,7 +227,7 @@ struct ChatFilePreviewPage: View {
         VStack(spacing: 0) {
             OrbisPageHeader(title: selection?.key.name ?? L10n.tr("预览"), back: back) { EmptyView() }
             if let selection, scenePhase == .active, activity.isTop {
-                ChatFileReader(preview: preview, selection: selection, fullScreen: true)
+                ChatFilePreviewPageBody(preview: preview, selection: selection)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .accessibilityIdentifier("chat-file-preview-reader")
             }
@@ -242,6 +243,225 @@ struct ChatFilePreviewPage: View {
     private func returnToCardIfEnded() {
         // A renderer failure leaves the selection (and the download button) on the card.
         if activity.isTop, preview.current?.id != id || preview.current?.fullScreen != true { back() }
+    }
+}
+
+private struct ChatFilePreviewPageBody: View {
+    let preview: ChatFilePreview
+    let selection: ChatFilePreview.Selection
+    @Environment(\.colorScheme) private var scheme
+    @State private var fallbackImage: CGImage?
+
+    var body: some View {
+        let p = OrbisPalette(scheme)
+        ZStack {
+            if selection.thumbnailOnly {
+                if let fallbackImage {
+                    PreviewZoomImage(image: fallbackImage)
+                } else {
+                    ProgressView().accessibilityLabel(L10n.tr("正在加载预览"))
+                }
+            } else if selection.phase == .ready {
+                ChatFileReader(preview: preview, selection: selection, fullScreen: true)
+            } else if selection.phase == .loading {
+                ZStack {
+                    if let fallbackImage {
+                        Image(decorative: fallbackImage, scale: 1).resizable().scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        if let progress = selection.progress, progress.total > 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: Int64(progress.received), countStyle: .file) + " / " +
+                                 ByteCountFormatter.string(fromByteCount: Int64(progress.total), countStyle: .file))
+                                .font(.orbisCaption(mono: true)).foregroundStyle(p.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            } else if case .failed(let failure) = selection.phase {
+                if let fallbackImage {
+                    PreviewZoomImage(image: fallbackImage)
+                } else {
+                    VStack(spacing: 10) {
+                        Image(systemName: failure.symbol).font(.title3).foregroundStyle(p.faint)
+                        Text(failure.label(ChatFilePreview.Format(fileName: selection.key.name)))
+                            .font(.orbisLabel()).foregroundStyle(p.secondary).multilineTextAlignment(.center)
+                    }.padding(24)
+                }
+            }
+        }
+        .task(id: selection.id) {
+            guard let data = selection.thumbnail else { fallbackImage = nil; return }
+            let decoded = await decodeChatThumbnailImage(data, maxPixelSize: 1024)
+            if !Task.isCancelled { fallbackImage = decoded }
+        }
+    }
+}
+
+private func decodeChatThumbnailImage(_ data: Data, maxPixelSize: Int = 512) async -> CGImage? {
+    await Task.detached(priority: .utility) {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ] as CFDictionary)
+    }.value
+}
+
+/// CHAT-IMAGE-THUMB-01: renders a Host-generated bounded thumbnail inline for both user image
+/// attachments and assistant output images. Tapping opens the full-screen viewer; trailing
+/// corner icon saves the original file. Degrades to the standard file card on older Hosts or failures.
+struct ChatImageThumbnailCard: View {
+    let preview: ChatFilePreview
+    let thumbnails: ChatImageThumbnails
+    let key: ChatFilePreview.Key
+    let label: String
+    let isUser: Bool
+    let downloadIdentifier: String
+    let canOpen: () -> Bool
+    let download: () -> Void
+    @Environment(\.openChatFilePreview) private var showPage
+    @Environment(\.orbisReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+    @State private var available = false
+    @State private var entry: ChatImageThumbnails.EntryState?
+    @State private var image: CGImage?
+    @State private var decodedSha: String?
+
+    private var format: ChatFilePreview.Format? { .init(fileName: key.name) }
+
+    var body: some View {
+        Group {
+            if available, entry != .failed, entry != .skipped {
+                thumbnailSurface
+            } else if format != nil {
+                ChatFilePreviewCard(preview: preview, key: key, label: label, downloadIdentifier: downloadIdentifier,
+                                    canOpen: canOpen, download: download)
+            } else {
+                OrbisMotionButton(action: download) {
+                    HStack(spacing: 8) {
+                        OrbisActionSymbol(systemName: "arrow.down.doc")
+                        FileNameText(name: label)
+                    }.font(.orbisLabel()).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).padding(.horizontal, 12)
+                }.buttonStyle(NeuButtonStyle()).accessibilityIdentifier(downloadIdentifier)
+            }
+        }
+        .onReceive(thumbnails.availability) { next in
+            available = next
+            if next { thumbnails.request(key.source) }
+        }
+        .onReceive(thumbnails.publisher(for: key.source)) { next in
+            entry = next
+            if case .ready(let thumb) = next {
+                if decodedSha != thumb.sha256 {
+                    let targetSha = thumb.sha256
+                    let data = thumb.data
+                    Task {
+                        let decoded = await decodeChatThumbnailImage(data, maxPixelSize: 512)
+                        if !Task.isCancelled {
+                            image = decoded
+                            decodedSha = targetSha
+                        }
+                    }
+                }
+            } else if next == nil {
+                image = nil
+                decodedSha = nil
+            }
+        }
+        .onAppear {
+            available = thumbnails.isAvailable
+            entry = thumbnails.state(for: key.source)
+            if available { thumbnails.request(key.source) }
+        }
+        .onDisappear {
+            thumbnails.cancelQueued(key.source)
+        }
+    }
+
+    private var thumbnailDimensions: CGSize {
+        let maxW: CGFloat = isUser ? 180 : 210
+        let minW: CGFloat = 96
+        let minH: CGFloat = 80
+        let maxH: CGFloat = 180
+        guard case .ready(let thumb) = entry, thumb.width > 0, thumb.height > 0 else {
+            return CGSize(width: isUser ? 140 : 160, height: 116)
+        }
+        let ratio = CGFloat(thumb.width) / CGFloat(thumb.height)
+        var width = maxW
+        var height = width / ratio
+        if height > maxH {
+            height = maxH
+            width = height * ratio
+        }
+        if height < minH {
+            height = minH
+            width = min(maxW, height * ratio)
+        }
+        width = max(minW, min(maxW, width))
+        return CGSize(width: width.rounded(), height: height.rounded())
+    }
+
+    private var thumbnailSurface: some View {
+        let p = OrbisPalette(scheme)
+        let size = thumbnailDimensions
+        let shape = RoundedRectangle(cornerRadius: OrbisRadius.control, style: .continuous)
+        return ZStack {
+            p.well
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .transition(.opacity)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityLabel(L10n.tr("正在加载预览"))
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(p.outline, lineWidth: 1))
+        .animation(reduceMotion ? nil : InteractionMotion.panel, value: image != nil)
+        .contentShape(shape)
+        .onTapGesture { openImage() }
+        .overlay(alignment: .bottomTrailing) {
+            Button(action: download) {
+                Image(systemName: "arrow.down.to.line")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.text)
+                    .frame(width: 30, height: 30)
+                    .background(.regularMaterial, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(6)
+            .accessibilityLabel(L10n.tr("下载原文件"))
+            .accessibilityIdentifier(downloadIdentifier)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.tr("预览 {0}", label))
+        .accessibilityIdentifier("chat-image-thumbnail")
+    }
+
+    private func openImage() {
+        guard canOpen(), let showPage else { return }
+        let thumbData: Data? = if case .ready(let thumb) = entry { thumb.data } else { nil }
+        if format != nil, preview.offersPreview(key.name) {
+            if let id = preview.open(key, fullScreen: true, thumbnail: thumbData) {
+                showPage(id)
+            }
+        } else if let thumbData {
+            let id = preview.openThumbnail(key, data: thumbData)
+            showPage(id)
+        } else {
+            download()
+        }
     }
 }
 

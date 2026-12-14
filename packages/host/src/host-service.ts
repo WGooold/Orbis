@@ -14,7 +14,7 @@ import { assertWorkerSelection, resolveWorkerCatalog, workerSelection, type Work
 import { homedir, hostname } from "node:os";
 import { constants, realpathSync } from "node:fs";
 import { access, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, normalize, sep } from "node:path";
+import { basename, isAbsolute, join, normalize, sep } from "node:path";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { createProcessToolContentStore, type ToolContentStore } from "@orbis/runtime-bridge";
@@ -90,6 +90,7 @@ import {
   HOST_FEATURE_IMPORT_TARGET,
   HOST_FEATURE_WEB_PREVIEW,
   HOST_FEATURE_NATIVE_FILE_PREVIEW,
+  HOST_FEATURE_IMAGE_THUMBNAIL,
   HOST_FEATURE_SESSION_SPAWN_AUTO,
   HOST_FEATURE_RESOURCES,
   HOST_FEATURE_SHARED_WORKSPACE,
@@ -142,6 +143,7 @@ import { AgentStateSubscriptions } from "./agent-state-subscriptions.js";
 import { AgentConversationState } from "./agent-conversation-state.js";
 import { DeviceMessageRendering } from "./device-message-rendering.js";
 import { MessageFileReferences } from "./message-file-references.js";
+import { ImageThumbnailService } from "./image-thumbnail.js";
 import { DeviceViewFacts } from "./device-view-facts.js";
 import { RuntimeCommandLifecycle } from "./runtime-command-lifecycle.js";
 import {
@@ -266,6 +268,7 @@ export function channelForDeviceMessage(message: {
       .concat(message.unchanged ?? []);
     if (domains.length > 0 && domains.every(domain => domain === "execution")) return "ctl";
   }
+  if (message.type === "file.thumbnail.result") return "bulk";
   if (message.type === "agent.state.snapshot" || message.type === "agent.state.range.page" || message.type === "session.catalog.page" || message.type === "diagnostics.page" || message.type === "transport.fields.page" || message.type === "host.shared_workspace.list.result" || message.type === "host.shared_workspace.read_file.result") return "msg";
   if (message.type !== "runtime.event") return "ctl";
   const eventType = message.event?.type ?? "";
@@ -396,6 +399,7 @@ export type HostServiceOptions = {
   agentEnablement?: AgentEnablementController;
   extensionManager?: ExtensionManager;
   sharedWorkspaceManager?: SharedWorkspaceManager;
+  imageThumbnails?: ImageThumbnailService;
   botManager?: BotManager | BotFleetManager;
   prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
   hermes?: HermesHostOptions;
@@ -503,6 +507,8 @@ export class HostService {
   #unsubscribeEnablement: (() => void) | undefined;
   #unsubscribeExtensions: (() => void) | undefined;
   readonly #sharedWorkspaceManager = new SharedWorkspaceManager();
+  readonly #imageThumbnails = new ImageThumbnailService();
+  readonly #thumbnailInFlight = new Map<string, number>();
   #hermes: HermesHostConnection | undefined;
   #kimi: Partial<Record<KimiKind, KimiRuntime>> = {};
   /** Keep the per-backend announcement ledger aligned when a viewer detaches. */
@@ -2522,6 +2528,7 @@ export class HostService {
         HOST_FEATURE_IMPORT_TARGET,
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
+        HOST_FEATURE_IMAGE_THUMBNAIL,
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
@@ -5055,6 +5062,10 @@ export class HostService {
       void this.#uploads.handleCancel(deviceId, message.uploadId);
       return;
     }
+    if (message.type === "file.thumbnail.read") {
+      this.#handleThumbnailRead(deviceId, message);
+      return;
+    }
     if (message.type === "session.activate" || message.type === "session.archive") {
       // LAUNCH-QUEUE-01: a resume and an archive of the same session stay ordered with its file moves,
       // including the gap before a spawned Pi registers. A new session shares no resource with other work.
@@ -5243,6 +5254,80 @@ export class HostService {
       return;
     }
     this.#routeRuntimeCommand(deviceId, message);
+  }
+
+  /** CHAT-IMAGE-THUMB-01: resolve a Host-issued handle and return a bounded thumbnail on the bulk lane. */
+  #handleThumbnailRead(
+    deviceId: string,
+    message: { requestId: string; referenceId?: string | undefined; artifactId?: string | undefined; maxPx: number },
+  ): void {
+    const authenticatedLink = this.#links.get(deviceId);
+    const epoch = this.#deviceViewEpochs.get(deviceId);
+    const activeCount = this.#thumbnailInFlight.get(deviceId) ?? 0;
+    const sendResult = (payload: Record<string, unknown>) => {
+      if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
+      this.#sendToDevice(deviceId, { type: "file.thumbnail.result", protocolVersion: PROTOCOL_VERSION, requestId: message.requestId, ...payload } as RelayToDeviceMessage);
+    };
+    if (activeCount >= 4) {
+      sendResult({ ok: false, reason: "busy" });
+      return;
+    }
+    this.#thumbnailInFlight.set(deviceId, activeCount + 1);
+    const thumbnails = this.#options.imageThumbnails ?? this.#imageThumbnails;
+    void (async () => {
+      let targetPath: string | undefined;
+      let fileName: string | undefined;
+      let identity: string | undefined;
+      if (message.referenceId !== undefined) {
+        try {
+          const resolved = await this.#messageFileReferences.resolveIdentity(message.referenceId, deviceId);
+          targetPath = resolved.path;
+          fileName = basename(resolved.path);
+          identity = resolved.identity;
+        } catch {
+          sendResult({ ok: false, reason: "unavailable" });
+          return;
+        }
+      } else if (message.artifactId !== undefined) {
+        const artifact = this.#downloads.resolveArtifactPath(message.artifactId);
+        if (!artifact) {
+          sendResult({ ok: false, reason: "unavailable" });
+          return;
+        }
+        targetPath = artifact.path;
+        fileName = artifact.fileName;
+      }
+      if (!targetPath || !fileName) {
+        sendResult({ ok: false, reason: "unavailable" });
+        return;
+      }
+      const result = await thumbnails.generate(targetPath, fileName, message.maxPx, identity);
+      if (result.ok) {
+        sendResult({
+          ok: true,
+          mimeType: result.mimeType,
+          width: result.width,
+          height: result.height,
+          originalSizeBytes: result.originalSizeBytes,
+          sizeBytes: result.sizeBytes,
+          sha256: result.sha256,
+          data: result.data,
+        });
+      } else {
+        sendResult({
+          ok: false,
+          reason: result.reason,
+          ...(result.originalSizeBytes === undefined ? {} : { originalSizeBytes: result.originalSizeBytes }),
+        });
+      }
+    })().catch(error => {
+      this.#options.onDeviceError?.(deviceId, error);
+      sendResult({ ok: false, reason: "unavailable" });
+    }).finally(() => {
+      const remaining = (this.#thumbnailInFlight.get(deviceId) ?? 1) - 1;
+      if (remaining <= 0) this.#thumbnailInFlight.delete(deviceId);
+      else this.#thumbnailInFlight.set(deviceId, remaining);
+    });
   }
 
   /** Read only the directory registered by the target runtime; the phone cannot supply a path. */

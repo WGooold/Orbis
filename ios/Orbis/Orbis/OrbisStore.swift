@@ -1680,6 +1680,7 @@ final class HostConnection: ObservableObject {
         catch { recordConnectionEvent(String(describing: error)); connectionFeedback(.pairing) }
         transfers.send = { [weak self] in self?.transport.send($0) ?? false }
         transfers.browserPreview.send = { [weak self] in self?.transport.sendFilePreviewControl($0) ?? false }
+        transfers.thumbnails.send = { [weak self] in self?.transport.sendFilePreviewControl($0) ?? false }
         transfers.canUploadImport = { [weak self] target, runtimeId in
             guard let self else { return false }
             return self.importConnection(target) && self.externalImportRuntime(target)?.runtimeId == runtimeId
@@ -4421,6 +4422,7 @@ final class HostConnection: ObservableObject {
         }
         if consumeExternalImport(message, type: type) || consumeExternalLaunch(message, type: type) { return }
         if channel == "ctl", transfers.browserPreview.consume(message) { return }
+        if transfers.thumbnails.consume(message) { return }
         if type == "protocol.error", connectionFatalProtocolCodes.contains(message["code"] as? String ?? "") {
             recordConnectionEvent("protocol.error.fatal: " + String(describing: message))
             connectionFeedback(FeedbackText.protocolCondition(message["code"] as? String) ?? .version)
@@ -4506,6 +4508,7 @@ final class HostConnection: ObservableObject {
             if channel == "ctl", let host = selectedHost, message["deviceId"] as? String == host.relay.deviceId {
                 transfers.browserPreview.authenticated(host: host.hostId, supportsWeb: features.contains(ChatFilePreview.webFeature),
                     supportsNative: features.contains(ChatFilePreview.nativeFeature))
+                transfers.thumbnails.authenticated(host: host.hostId, supportsThumbnail: features.contains(ChatImageThumbnails.feature))
             }
             let supportsRender = features.contains(messageRenderFeature)
             let admittedOpenClaw = features.contains("agent.openclaw") && (message["deviceFeatures"] as? [String])?.contains("agent.openclaw") == true

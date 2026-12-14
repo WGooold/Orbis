@@ -102,4 +102,93 @@ describe("MSG-RENDER-01 device message rendering", () => {
     expect(render({ type: "session.entry.result", requestId: "r", entryId: "m1", entry }, true))
       .toMatchObject({ entry: { data: { message: live.message } } });
   });
+
+  // CHAT-IMAGE-THUMB-01: staged user uploads project into render file_reference blocks while arbitrary paths stay text.
+  it("projects staged user uploads across Codex/Claude/DSH, legacy AGY, and Pi without leaking raw paths", () => {
+    const render = renderer();
+    const shaA = "a".repeat(64);
+    const shaB = "b".repeat(64);
+    const uploadA = join(cwd, ".orbis-uploads", shaA, "screen.png");
+    const uploadB = join(cwd, ".orbis-uploads", shaB, "notes.pdf");
+
+    const standardUser: ChatMessage = {
+      messageId: "u1", role: "user", timestamp: 2,
+      content: [{ type: "text", text: `看看这两张\n\n附件路径：\n${uploadA}\n${uploadB}` }],
+    };
+    const projectedStandard = render({ type: "message.finished", message: standardUser }, true, false, false);
+    expect(projectedStandard).toMatchObject({
+      type: "message.finished",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: "看看这两张" },
+          { type: "render", renderKind: "file_reference", text: "screen.png", file: { fileName: "screen.png", referenceId: expect.stringMatching(/^orbis-message-file:[a-f0-9]{64}$/) } },
+          { type: "render", renderKind: "file_reference", text: "notes.pdf", file: { fileName: "notes.pdf", referenceId: expect.stringMatching(/^orbis-message-file:[a-f0-9]{64}$/) } },
+        ],
+      },
+    });
+    expect(JSON.stringify(projectedStandard)).not.toContain(uploadA);
+    // Legacy client without rich rendering keeps original plain text.
+    expect(render({ type: "message.finished", message: standardUser }, false, false, false)).toEqual({
+      type: "message.finished", message: standardUser,
+    });
+
+    // Legacy AGY JSON array suffix format.
+    const legacyAgyUser: ChatMessage = {
+      messageId: "u2", role: "user", timestamp: 3,
+      content: [{ type: "text", text: `帮我看下\n\nAttachments (local paths): ${JSON.stringify([uploadA])}` }],
+    };
+    expect(render({ type: "message.finished", message: legacyAgyUser }, true, false, false)).toMatchObject({
+      message: {
+        content: [
+          { type: "text", text: "帮我看下" },
+          { type: "render", renderKind: "file_reference", text: "screen.png", file: { fileName: "screen.png" } },
+        ],
+      },
+    });
+
+    // Pi separate `[附件] <path>` part format.
+    const piUser: ChatMessage = {
+      messageId: "u3", role: "user", timestamp: 4,
+      content: [{ type: "text", text: "看图" }, { type: "text", text: `[附件] ${uploadA}` }],
+    };
+    expect(render({ type: "message.finished", message: piUser }, true, false, false)).toMatchObject({
+      message: {
+        content: [
+          { type: "text", text: "看图" },
+          { type: "render", renderKind: "file_reference", text: "screen.png", file: { fileName: "screen.png" } },
+        ],
+      },
+    });
+
+    // Live (unfinished) user message in session.patch is also projected immediately without raw paths.
+    const livePatch = RuntimeEventSchema.parse({
+      type: "session.patch", sessionId: "session", source: { epoch: "a", seq: 2, ready: true }, baseSeq: 1, seq: 2,
+      checkpointId: "a:2", head: { leafId: null }, headCompleteness: "complete",
+      live: { complete: true, tools: [], turn: null, messages: [{ message: standardUser, finished: false, contentComplete: false }] },
+    });
+    expect(render(livePatch, true, false, false)).toMatchObject({
+      live: { messages: [{ message: { content: [{ type: "text", text: "看看这两张" }, { type: "render", text: "screen.png" }, { type: "render", text: "notes.pdf" }] } }] },
+    });
+
+    // Arbitrary paths outside `.orbis-uploads/<sha256>/` are never promoted to file references.
+    const unsafeUser: ChatMessage = {
+      messageId: "u4", role: "user", timestamp: 5,
+      content: [{ type: "text", text: `check\n\n附件路径：\n${join(cwd, "secret.png")}` }],
+    };
+    expect(render({ type: "message.finished", message: unsafeUser }, true, false, false)).toEqual({
+      type: "message.finished", message: unsafeUser,
+    });
+
+    // Assistant output images in additional raster formats (webp/gif) also emit file_reference cards.
+    const webpReply = render({ type: "message.finished", message: assistant("![动图](preview/demo.webp)") }, true, false, false);
+    expect(webpReply).toMatchObject({
+      message: {
+        content: [
+          { type: "text", text: "![动图](preview/demo.webp)" },
+          { type: "render", renderKind: "file_reference", purpose: "output", text: "demo.webp", file: { fileName: "demo.webp" } },
+        ],
+      },
+    });
+  });
 });
