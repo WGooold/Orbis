@@ -216,6 +216,10 @@ class MemoryPhone {
     this.#seal("data", Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...payload }), "utf8"));
   }
 
+  drain(): Record<string, unknown>[] {
+    return this.#msgQueue.splice(0);
+  }
+
   async nextBotTurn(runtimeId: string) {
     const message = RelayToDeviceMessageSchema.parse(await this.waitFor(m =>
       m.type === "runtime.event" && m.runtimeId === runtimeId &&
@@ -2203,7 +2207,262 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         expect(err.code).toBe("session_not_found");
       }
     } finally {
-      bot.dispose();
+      await bot.dispose();
+    }
+  });
+
+  // 回归测试：无幽灵在线工人会话——收起释放、session.activate 恢复自动取消隐藏回工作台、超范围或已淘汰旧工人在线时不再标为 botRole: worker 而在普通列表可见。
+  it("auto-unhides dismissed worker on session.activate resume and exposes out-of-scope or retired online workers to ordinary devices", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-no-orphan-e2e-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "state");
+    const repoA = join(root, "repo-a");
+    const repoB = join(root, "repo-b");
+    await mkdir(repoA, { recursive: true });
+    await mkdir(repoB, { recursive: true });
+    await mkdir(join(stateDir, "bot"), { recursive: true });
+    await writeFile(
+      join(stateDir, "bot", "internal-state.json"),
+      JSON.stringify({
+        version: 2,
+        forgotten: [],
+        itemMeta: {},
+        waits: [],
+        retiredBotSessionIds: ["agy:retired-worker-old"],
+        retiredBotRuntimeIds: ["agy:retired-worker-old"],
+        retiredEngineSessionIds: ["agy:foreman-retired"],
+        retiredEngineRuntimeIds: [],
+        lastTidyUpAt: null,
+        lastLookAroundAt: null,
+        consecutiveTidyUpFailures: 0,
+        consecutiveLookAroundFailures: 0,
+      }),
+      "utf8",
+    );
+
+    const faux = fauxProvider({ provider: "faux-bot", models: [{ id: "m1", name: "M1" }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const modelResolver = new BotModelResolver({ modelsFactory: () => models, preferredModelId: "faux-bot/m1" });
+    const bot = new BotManager(stateDir, { modelResolver, autoReleaseMs: 0 });
+    await bot.configure({ projectDirs: [repoA] });
+
+    let nextSession = 0;
+    const createdSessions: Array<{ sessionId: string; cwd: string; title: string }> = [
+      { sessionId: "retired-worker-old", cwd: repoA, title: "Old Retired Worker" },
+      { sessionId: "foreman-retired", cwd: repoA, title: "Retired Foreman" },
+    ];
+    const closes: string[] = [];
+    const client: AcpConnection = {
+      supportsClose: true,
+      onNotification: undefined,
+      onExit: undefined,
+      onRequest: undefined,
+      stop: vi.fn(async () => {}),
+      notify: vi.fn(),
+      request: async (method, params) => {
+        if (method === "session/new") {
+          nextSession += 1;
+          const sessionId = `worker-${nextSession}`;
+          const sessionCwd = String(params.cwd ?? repoA);
+          createdSessions.push({ sessionId, cwd: sessionCwd, title: `Worker ${nextSession}` });
+          return { sessionId, configOptions: [] };
+        }
+        if (method === "session/load") return { configOptions: [] };
+        if (method === "session/close") {
+          closes.push(String(params.sessionId));
+          return {};
+        }
+        if (method === "session/list") {
+          return {
+            sessions: createdSessions.map((s) => ({
+              sessionId: s.sessionId,
+              cwd: s.cwd,
+              title: s.title,
+              updatedAt: "2026-12-14T17:00:00Z",
+            })),
+          };
+        }
+        if (method === "session/prompt") {
+          client.onNotification?.("session/update", {
+            sessionId: String(params.sessionId),
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } },
+          });
+          return { stopReason: "end_turn" };
+        }
+        throw new Error(method);
+      },
+    };
+
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const pskBot = randomBytes(32);
+    const pskOrdinary = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "bot-phone",
+          devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+          pskRoot: toBase64Url(pskBot),
+          label: "Bot Phone",
+          createdAt: 1,
+          revoked: false,
+        },
+        {
+          deviceId: "plain-phone",
+          devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+          pskRoot: toBase64Url(pskOrdinary),
+          label: "Ordinary Phone",
+          createdAt: 2,
+          revoked: false,
+        },
+      ],
+    });
+
+    let agyRuntime: AgyRuntime | undefined;
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      sessionsRoot: join(stateDir, "sessions"),
+      openClaw: false,
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      botManager: bot,
+      agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {}),
+      agyCredentialConfigured: () => true,
+      createAgyRuntime: () => (agyRuntime = new AgyRuntime(async () => client)),
+    });
+    await activeHost.start();
+
+    const botPhone = new MemoryPhone("bot-phone", identity.hostId, pskBot);
+    await botPhone.openHandshake();
+    await botPhone.waitFor((m) => m.type === "device.ready");
+    botPhone.send({ type: "device.features", features: [DEVICE_FEATURE_AGY, HOST_FEATURE_BOT] });
+    await botPhone.waitFor(
+      (m) =>
+        m.type === "device.ready" &&
+        Array.isArray(m["deviceFeatures"]) &&
+        (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT),
+    );
+
+    const plainPhone = new MemoryPhone("plain-phone", identity.hostId, pskOrdinary);
+    await plainPhone.openHandshake();
+    await plainPhone.waitFor((m) => m.type === "device.ready");
+    plainPhone.send({ type: "device.features", features: [DEVICE_FEATURE_AGY] });
+    await plainPhone.waitFor(
+      (m) =>
+        m.type === "device.ready" &&
+        Array.isArray(m["deviceFeatures"]) &&
+        (m["deviceFeatures"] as string[]).includes(DEVICE_FEATURE_AGY),
+    );
+
+    const callTool = async (name: string, args: Parameters<typeof fauxToolCall>[1]) => {
+      let feedback = "";
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall(name, args)]),
+        (context) => {
+          feedback = JSON.stringify(context.messages.at(-1));
+          return fauxAssistantMessage([fauxText("ok")]);
+        },
+      ]);
+      await bot.open({ prompt: name });
+      await vi.waitFor(() => expect(feedback.length).toBeGreaterThan(0), { timeout: 5_000 });
+      return feedback;
+    };
+
+    try {
+      // 1. Dispatch worker-1 & worker-2; both finish idle (autoReleaseMs = 0 keeps them online)
+      await callTool("dispatch_worker", { title: "Worker One", prompt: "task 1", repoPath: repoA, agentKind: "agy" });
+      await callTool("dispatch_worker", { title: "Worker Two", prompt: "task 2", repoPath: repoA, agentKind: "agy" });
+      await vi.waitFor(async () => {
+        const snap = await bot.read();
+        expect(snap.items).toHaveLength(2);
+        expect(snap.items.every((i) => i.status === "completed" && i.runtimeId !== null)).toBe(true);
+      }, { timeout: 5_000 });
+
+      const item1 = (await bot.read()).items.find((i) => i.sessionId === "agy:worker-1")!;
+      const item2 = (await bot.read()).items.find((i) => i.sessionId === "agy:worker-2")!;
+
+      // Ordinary phone does NOT see active workbench workers or Bot foreman
+      const plainBefore = plainPhone.drain();
+      expect(plainBefore.some((m) => m.type === "runtime.online" && (m.runtime as { runtimeId?: string }).runtimeId === "agy:worker-1")).toBe(false);
+      expect(plainBefore.some((m) => m.type === "runtime.online" && (m.runtime as { runtimeId?: string }).runtimeId === "agy:worker-2")).toBe(false);
+      expect(plainBefore.some((m) => m.type === "runtime.online" && (m.runtime as { runtimeId?: string }).runtimeId === "orbis-bot")).toBe(false);
+
+      // 2. Dismiss worker-1 -> closes runtime immediately (no archive) and hides card
+      const dismissed = await bot.dismissItem({ itemId: item1.id });
+      expect(dismissed.status).toBe("applied");
+      expect(closes).toContain("worker-1");
+      expect(dismissed.snapshot.items.map((i) => i.id)).toEqual([item2.id]);
+
+      // 3. Reopen dismissed worker-1 via session.activate -> auto-unhides and returns to workbench with live runtimeId
+      botPhone.send({
+        type: "session.activate",
+        requestId: "resume-hidden-worker-1",
+        target: { type: "resume", sessionId: "agy:worker-1", agentKind: "agy" },
+      });
+      const activated = await botPhone.waitFor(
+        (m) => m.type === "session.activated" && m.requestId === "resume-hidden-worker-1",
+      );
+      expect(activated.sessionId).toBe("agy:worker-1");
+
+      await vi.waitFor(async () => {
+        const snap = await bot.read();
+        const restored = snap.items.find((i) => i.id === item1.id);
+        expect(restored).toBeDefined();
+        expect(restored?.runtimeId).toBe("agy:worker-1");
+        expect(restored?.status).toBe("completed");
+      }, { timeout: 5_000 });
+
+      // 4. Shrink projectDirs to repoB while worker-1 & worker-2 are still online -> both lose botRole: "worker" and appear on ordinary phone
+      plainPhone.drain();
+      botPhone.drain();
+      const scopedOut = await bot.configure({ projectDirs: [repoB] });
+      expect(scopedOut.status).toBe("applied");
+      expect(scopedOut.snapshot.managedRuntimeIds).not.toContain("agy:worker-1");
+      expect(scopedOut.snapshot.managedSessionIds).not.toContain("agy:worker-1");
+
+      const plainSeesWorker1 = await plainPhone.waitFor(
+        (m) => m.type === "runtime.online" && (m.runtime as { runtimeId?: string }).runtimeId === "agy:worker-1",
+      );
+      expect((plainSeesWorker1.runtime as { botRole?: string }).botRole).toBeUndefined();
+      // Bot foreman remains hidden from ordinary phone
+      const plainAfterScope = plainPhone.drain();
+      expect(plainAfterScope.some((m) => m.type === "runtime.online" && (m.runtime as { runtimeId?: string }).runtimeId === "orbis-bot")).toBe(false);
+
+      // Restore projectDirs to repoA -> worker-2 regains botRole: "worker" while retired-worker-old (not in ledger.items) stays excluded from managed sets
+      await bot.configure({ projectDirs: [repoA] });
+      const snapAfterRestore = await bot.read();
+      expect(snapAfterRestore.managedRuntimeIds).toContain("agy:worker-2");
+      expect(snapAfterRestore.managedRuntimeIds).not.toContain("agy:retired-worker-old");
+      expect(snapAfterRestore.managedSessionIds).not.toContain("agy:retired-worker-old");
+      expect(snapAfterRestore.managedSessionIds).toContain("agy:foreman-retired");
+
+      // Offline session.list STILL filters out retired-worker-old and foreman-retired
+      plainPhone.send({ type: "session.list", requestId: "list-after-retire" });
+      const listRes = await plainPhone.waitFor(
+        (m) => m.type === "session.list.result" && m.requestId === "list-after-retire",
+      );
+      const listedIds = (listRes.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId);
+      expect(listedIds).not.toContain("agy:retired-worker-old");
+      expect(listedIds).not.toContain("agy:foreman-retired");
+
+      // Reopen retired-worker-old -> comes online WITHOUT botRole: "worker" and is visible on ordinary phone
+      plainPhone.drain();
+      botPhone.drain();
+      await agyRuntime!.activate({ type: "resume", sessionId: "agy:retired-worker-old" }, { deviceId: "plain-phone", legacyCodexSpawn: false });
+      const retiredOnlinePlain = await plainPhone.waitFor(
+        (m) => m.type === "runtime.online" && (m.runtime as { runtimeId?: string }).runtimeId === "agy:retired-worker-old",
+      );
+      expect((retiredOnlinePlain.runtime as { botRole?: string }).botRole).toBeUndefined();
+      const retiredOnlineBot = await botPhone.waitFor(
+        (m) => m.type === "runtime.online" && (m.runtime as { runtimeId?: string }).runtimeId === "agy:retired-worker-old",
+      );
+      expect((retiredOnlineBot.runtime as { botRole?: string }).botRole).toBeUndefined();
+    } finally {
+      await bot.dispose();
     }
   });
 });

@@ -278,6 +278,7 @@ type PersistedBotInternalState = {
   retiredBotSessionIds: string[];
   retiredBotRuntimeIds: string[];
   retiredEngineSessionIds: string[];
+  retiredEngineRuntimeIds: string[];
   lastTidyUpAt: number | null;
   lastLookAroundAt: number | null;
   consecutiveTidyUpFailures: number;
@@ -1539,17 +1540,34 @@ export class BotManager {
     return changed;
   }
 
+  #isWorkbenchWorkerItem(ledger: PersistedBotLedger, item: BotDispatchItem): boolean {
+    if (!ledger.enabled || item.origin === "watched") return false;
+    if (this.#isPathWithinProjectScope(item.repoPath, ledger) && this.#isPathWithinProjectScope(item.cwd, ledger)) {
+      return true;
+    }
+    return item.status === "failed" && !item.branch && !this.#isItemHiddenOnWorkbench(ledger, item);
+  }
+
   async ownedTargetSet(includeWatches = false): Promise<{
     homeDir: string;
     runtimeIds: string[];
     sessionIds: string[];
     engineSessionIds: string[];
+    engineRuntimeIds: string[];
+    activeWorkerRuntimeIds: string[];
+    activeWorkerSessionIds: string[];
   }> {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     const runtimeIds = new Set<string>([this.runtimeId]);
     const sessionIds = new Set<string>([this.runtimeId]);
     const engineSessionIds = new Set<string>();
-    if (ledger.runtimeId) runtimeIds.add(ledger.runtimeId);
+    const engineRuntimeIds = new Set<string>([this.runtimeId]);
+    const activeWorkerRuntimeIds = new Set<string>();
+    const activeWorkerSessionIds = new Set<string>();
+    if (ledger.runtimeId) {
+      runtimeIds.add(ledger.runtimeId);
+      engineRuntimeIds.add(ledger.runtimeId);
+    }
     if (ledger.sessionId) sessionIds.add(ledger.sessionId);
     if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) {
       sessionIds.add(ledger.engineSessionId);
@@ -1558,12 +1576,25 @@ export class BotManager {
     for (const rid of internal.retiredBotRuntimeIds) if (rid) runtimeIds.add(rid);
     for (const sid of internal.retiredBotSessionIds) if (sid) sessionIds.add(sid);
     for (const sid of internal.retiredEngineSessionIds) {
-      if (sid && !isBotRuntimeId(sid)) engineSessionIds.add(sid);
+      if (sid && !isBotRuntimeId(sid)) {
+        sessionIds.add(sid);
+        engineSessionIds.add(sid);
+      }
+    }
+    for (const rid of internal.retiredEngineRuntimeIds) {
+      if (rid) {
+        runtimeIds.add(rid);
+        engineRuntimeIds.add(rid);
+      }
     }
     for (const item of includeWatches ? [...ledger.items, ...this.#pendingWatches.keys()] : ledger.items) {
       if (includeWatches || item.origin !== "watched") {
         if (item.runtimeId) runtimeIds.add(item.runtimeId);
         if (item.sessionId) sessionIds.add(item.sessionId);
+      }
+      if (this.#isWorkbenchWorkerItem(ledger, item)) {
+        if (item.runtimeId) activeWorkerRuntimeIds.add(item.runtimeId);
+        if (item.sessionId) activeWorkerSessionIds.add(item.sessionId);
       }
     }
     return {
@@ -1571,6 +1602,9 @@ export class BotManager {
       runtimeIds: [...runtimeIds],
       sessionIds: [...sessionIds],
       engineSessionIds: [...engineSessionIds],
+      engineRuntimeIds: [...engineRuntimeIds],
+      activeWorkerRuntimeIds: [...activeWorkerRuntimeIds],
+      activeWorkerSessionIds: [...activeWorkerSessionIds],
     };
   }
 
@@ -1579,6 +1613,9 @@ export class BotManager {
     runtimeIds: string[];
     sessionIds: string[];
     engineSessionIds: string[];
+    engineRuntimeIds: string[];
+    activeWorkerRuntimeIds: string[];
+    activeWorkerSessionIds: string[];
   }> {
     const owned = await this.ownedTargetSet(includeWatches);
     return {
@@ -1586,6 +1623,9 @@ export class BotManager {
       runtimeIds: owned.runtimeIds,
       sessionIds: owned.sessionIds,
       engineSessionIds: owned.engineSessionIds,
+      engineRuntimeIds: owned.engineRuntimeIds,
+      activeWorkerRuntimeIds: owned.activeWorkerRuntimeIds,
+      activeWorkerSessionIds: owned.activeWorkerSessionIds,
     };
   }
 
@@ -1987,6 +2027,73 @@ export class BotManager {
     return true;
   }
 
+  async #hideWorkbenchItem(
+    ledger: PersistedBotLedger,
+    internal: PersistedBotInternalState,
+    item: BotDispatchItem,
+    now: number,
+  ): Promise<{ hidden: boolean; skippedActive: boolean; internalDirty: boolean }> {
+    if (!this.#isItemWorkbenchTerminal(item)) {
+      return { hidden: false, skippedActive: true, internalDirty: false };
+    }
+    const hidden = this.#ensureWorkbenchHidden(ledger);
+    if (item.id in hidden.items) {
+      return { hidden: false, skippedActive: false, internalDirty: false };
+    }
+    let internalDirty = false;
+    const meta = internal.itemMeta[item.id];
+    if (item.origin !== "watched") {
+      if (item.runtimeId) {
+        const cb = this.#callbacks;
+        const runtimeId = item.runtimeId;
+        const rtStatus = cb?.runtimeStatus(runtimeId, item.sessionId) ?? "offline";
+        if (rtStatus === "running" || rtStatus === "needs_you") {
+          return { hidden: false, skippedActive: true, internalDirty: false };
+        }
+        this.#cancelAutoRelease(item.id);
+        if (rtStatus === "offline") {
+          item.runtimeId = null;
+          item.updatedAt = now;
+          if (meta?.autoReleaseAt) {
+            delete meta.autoReleaseAt;
+            internalDirty = true;
+          }
+        } else if (cb?.closeRuntime) {
+          const closed = await cb
+            .closeRuntime({
+              runtimeId,
+              agentKind: item.agentKind,
+              sessionId: item.sessionId,
+            })
+            .catch(() => false);
+          if (!closed && cb.runtimeStatus(runtimeId, item.sessionId) !== "offline") {
+            return { hidden: false, skippedActive: false, internalDirty: false };
+          }
+          item.runtimeId = null;
+          item.updatedAt = now;
+          if (meta?.autoReleaseAt) {
+            delete meta.autoReleaseAt;
+            internalDirty = true;
+          }
+        } else if (meta?.autoReleaseAt) {
+          delete meta.autoReleaseAt;
+          internalDirty = true;
+        }
+      } else {
+        this.#cancelAutoRelease(item.id);
+        if (meta?.autoReleaseAt) {
+          delete meta.autoReleaseAt;
+          internalDirty = true;
+        }
+      }
+    }
+    return {
+      hidden: this.#hideFinishedItem(hidden, item, now),
+      skippedActive: false,
+      internalDirty,
+    };
+  }
+
   #isItemHiddenOnWorkbench(ledger: PersistedBotLedger, item: BotDispatchItem): boolean {
     if (!this.#isItemWorkbenchTerminal(item)) return false;
     return Boolean(ledger.workbenchHidden?.items[item.id]);
@@ -2221,9 +2328,13 @@ export class BotManager {
       const rawRetiredEngineSessions = Array.isArray(raw.retiredEngineSessionIds)
         ? raw.retiredEngineSessionIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
         : [];
+      const rawRetiredEngineRuntimes = Array.isArray(raw.retiredEngineRuntimeIds)
+        ? raw.retiredEngineRuntimeIds.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : [];
       const retiredBotSessionIds = [...new Set([...rawRetiredSessions, ...this.#migratedLegacySessionIds])].slice(-MAX_RETIRED_IDS);
       const retiredBotRuntimeIds = [...new Set([...rawRetiredRuntimes, ...this.#migratedLegacyRuntimeIds])].slice(-MAX_RETIRED_IDS);
-      const retiredEngineSessionIds = [...new Set(rawRetiredEngineSessions)].slice(-MAX_RETIRED_IDS);
+      const retiredEngineSessionIds = [...new Set([...rawRetiredEngineSessions, ...this.#migratedLegacySessionIds])].slice(-MAX_RETIRED_IDS);
+      const retiredEngineRuntimeIds = [...new Set([...rawRetiredEngineRuntimes, ...this.#migratedLegacyRuntimeIds])].slice(-MAX_RETIRED_IDS);
       const migrated = raw.version !== 2 || this.#migratedLegacyRuntimeIds.size > 0 || this.#migratedLegacySessionIds.size > 0;
       this.#internalCache = {
         version: 2,
@@ -2233,6 +2344,7 @@ export class BotManager {
         retiredBotSessionIds,
         retiredBotRuntimeIds,
         retiredEngineSessionIds,
+        retiredEngineRuntimeIds,
         lastTidyUpAt: typeof raw.lastTidyUpAt === "number" ? raw.lastTidyUpAt : null,
         lastLookAroundAt: typeof raw.lastLookAroundAt === "number" ? raw.lastLookAroundAt : null,
         consecutiveTidyUpFailures: typeof raw.consecutiveTidyUpFailures === "number" ? raw.consecutiveTidyUpFailures : 0,
@@ -2251,7 +2363,8 @@ export class BotManager {
         waits: [],
         retiredBotSessionIds: [...this.#migratedLegacySessionIds].slice(-MAX_RETIRED_IDS),
         retiredBotRuntimeIds: [...this.#migratedLegacyRuntimeIds].slice(-MAX_RETIRED_IDS),
-        retiredEngineSessionIds: [],
+        retiredEngineSessionIds: [...this.#migratedLegacySessionIds].slice(-MAX_RETIRED_IDS),
+        retiredEngineRuntimeIds: [...this.#migratedLegacyRuntimeIds].slice(-MAX_RETIRED_IDS),
         lastTidyUpAt: null,
         lastLookAroundAt: null,
         consecutiveTidyUpFailures: 0,
@@ -2903,25 +3016,28 @@ export class BotManager {
     itemIds?: string[];
     includeSettled?: boolean;
   }) {
-    const ledger = await this.#loadLedgerWithWatches();
+    const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
     const hidden = this.#ensureWorkbenchHidden(ledger);
     const now = Date.now();
     const hiddenItemIds: string[] = [];
     const restoredItemIds: string[] = [];
     const skippedActiveIds: string[] = [];
+    let internalDirty = false;
 
     const scopedItems = ledger.items.filter(i => this.#canChangeWorkbenchVisibility(ledger, i));
 
-    const hideItem = (item: BotDispatchItem) => {
-      if (!this.#isItemWorkbenchTerminal(item)) {
+    const hideItem = async (item: BotDispatchItem) => {
+      const res = await this.#hideWorkbenchItem(ledger, internal, item, now);
+      if (res.internalDirty) internalDirty = true;
+      if (res.skippedActive) {
         if (!skippedActiveIds.includes(item.id)) skippedActiveIds.push(item.id);
         return;
       }
-      if (this.#hideFinishedItem(hidden, item, now)) hiddenItemIds.push(item.id);
+      if (res.hidden) hiddenItemIds.push(item.id);
     };
 
     if (args.action === "clear_finished") {
-      for (const item of scopedItems) hideItem(item);
+      for (const item of scopedItems) await hideItem(item);
       if (args.includeSettled) {
         hidden.settled ??= {};
         for (const r of ledger.settledRecords ?? []) {
@@ -2935,7 +3051,7 @@ export class BotManager {
       for (const id of new Set((args.itemIds ?? []).map(s => s.trim()).filter(Boolean))) {
         const item = scopedItems.find(i => i.id === id);
         if (item) {
-          hideItem(item);
+          await hideItem(item);
         } else if (args.includeSettled && ledger.settledRecords?.some(r => r.id === id)) {
           hidden.settled ??= {};
           if (!(id in hidden.settled)) {
@@ -2969,8 +3085,11 @@ export class BotManager {
 
     const changed = hiddenItemIds.length > 0 || restoredItemIds.length > 0;
     if (changed) {
-      await this.#saveLedger(ledger);
+      if (internalDirty) await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+      else await this.#saveLedger(ledger);
       this.#notify(await this.read());
+    } else if (internalDirty) {
+      await this.#saveInternalState(internal);
     }
     return {
       ok: true,
@@ -4151,15 +4270,15 @@ export class BotManager {
     if (ledger.runtimeId) runtimeIds.add(ledger.runtimeId);
     if (ledger.sessionId) sessionIds.add(ledger.sessionId);
     if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) sessionIds.add(ledger.engineSessionId);
-    for (const id of internal.retiredBotRuntimeIds) if (id) runtimeIds.add(id);
-    for (const id of internal.retiredBotSessionIds) if (id) sessionIds.add(id);
+    for (const id of internal.retiredEngineRuntimeIds) if (id) runtimeIds.add(id);
+    for (const id of internal.retiredEngineSessionIds) if (id && !isBotRuntimeId(id)) sessionIds.add(id);
     const dispatchedRuntimeIds = new Set<string>();
     const dispatchedSessionIds = new Set<string>();
     const watchedRuntimeIds = new Set<string>();
     for (const item of allItems) {
       if (item.origin === "watched") {
         if (item.runtimeId) watchedRuntimeIds.add(item.runtimeId);
-      } else {
+      } else if (this.#isWorkbenchWorkerItem(ledger, item)) {
         if (item.runtimeId) { runtimeIds.add(item.runtimeId); dispatchedRuntimeIds.add(item.runtimeId); }
         if (item.sessionId) { sessionIds.add(item.sessionId); dispatchedSessionIds.add(item.sessionId); }
       }
@@ -4170,14 +4289,14 @@ export class BotManager {
     let recentWorkspaces: NonNullable<HostBotSnapshot["deskDigest"]>["recentWorkspaces"] = [];
     const scopedRepos = knownDirectories.filter((d) => this.#isPathWithinProjectScope(d, ledger));
     if (cb) {
-      const retiredRt = new Set(internal.retiredBotRuntimeIds);
-      const retiredSess = new Set(internal.retiredBotSessionIds);
-      if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) retiredSess.add(ledger.engineSessionId);
+      const hiddenEngineRt = new Set(internal.retiredEngineRuntimeIds);
+      const hiddenEngineSess = new Set(internal.retiredEngineSessionIds);
+      if (ledger.engineSessionId && !isBotRuntimeId(ledger.engineSessionId)) hiddenEngineSess.add(ledger.engineSessionId);
       externalSessions = liveSessions
         .filter((s) =>
           Boolean(s.runtimeId) && !isBotRuntimeId(s.runtimeId!) && !isBotRuntimeId(s.sessionId) &&
           !this.#isInsideBotHome(s.cwd) && this.#isPathWithinProjectScope(s.cwd, ledger) &&
-          !retiredRt.has(s.runtimeId!) && !retiredSess.has(s.sessionId) &&
+          !hiddenEngineRt.has(s.runtimeId!) && !hiddenEngineSess.has(s.sessionId) &&
           !dispatchedRuntimeIds.has(s.runtimeId!) && !dispatchedSessionIds.has(s.sessionId),
         )
         .slice(0, 64)
@@ -4640,7 +4759,7 @@ export class BotManager {
     }
     const targetId = input.itemId?.trim();
     if (!targetId) return { status: "unchanged", snapshot: await this.read() };
-    const ledger = await this.#loadLedgerWithWatches();
+    const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
     const item = ledger.items.find(i => i.id === targetId);
     if (!item || !this.#canManageItem(ledger, item)) return { status: "unchanged", snapshot: await this.read() };
     if (item.origin === "watched" && !this.#isItemWorkbenchTerminal(item)) {
@@ -4650,10 +4769,13 @@ export class BotManager {
       this.#notify(snapshot);
       return { status: "applied", snapshot };
     }
-    if (!this.#hideFinishedItem(this.#ensureWorkbenchHidden(ledger), item, Date.now())) {
+    const res = await this.#hideWorkbenchItem(ledger, internal, item, Date.now());
+    if (!res.hidden) {
+      if (res.internalDirty) await this.#saveInternalState(internal);
       return { status: "unchanged", snapshot: await this.read() };
     }
-    await this.#saveLedger(ledger);
+    if (res.internalDirty) await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+    else await this.#saveLedger(ledger);
     const snapshot = await this.read();
     this.#notify(snapshot);
     return { status: "applied", snapshot };
@@ -5457,16 +5579,39 @@ export class BotManager {
       if (update.turnId && meta.previousTurns?.includes(update.turnId)) return;
       if (meta.interrupted && meta.awaitingTurnStart && update.turnCompleted) return;
 
-      // Auto-reactivate & auto-unhide on genuine new activity (never revive an explicitly stopped worker).
+      // Auto-unhide & rebind when a finished/hidden worker comes back online; only flip status on genuine new activity.
       if (item.status === "completed" || item.status === "failed") {
-        if (meta.stopped && item.origin !== "watched") return;
-        const hasNewTurn = Boolean(update.turnStarted && update.turnId && meta.turnId !== update.turnId && !meta.previousTurns?.includes(update.turnId));
-        const hasNewApproval = Boolean(item.origin === "watched" && update.pendingPrompt);
-        if (!hasNewTurn && !hasNewApproval) return;
-        if (item.origin !== "watched" && item.status === "failed") return;
-        item.round = Math.min(99, (item.round ?? 1) + 1);
-        item.status = hasNewApproval && !hasNewTurn ? "needs_you" : "running";
-        this.#unhideWorkbenchItem(ledger, item.id);
+        const isOnlineEvent = update.status !== "offline" && update.status !== "error" &&
+          (update.online === true || update.status === "idle" || update.status === "running");
+        const rebound = isOnlineEvent && (item.runtimeId !== update.runtimeId || (!item.sessionId && Boolean(update.sessionId)));
+        const shouldUnhideOnline = item.origin === "watched"
+          ? Boolean(update.online && rebound)
+          : isOnlineEvent;
+        const unhidden = shouldUnhideOnline && this.#unhideWorkbenchItem(ledger, item.id);
+        if (rebound) {
+          this.#cancelEdges(item);
+          item.runtimeId = update.runtimeId;
+          if (update.sessionId) item.sessionId = update.sessionId;
+        }
+        const canReactivate = !(meta.stopped && item.origin !== "watched") && !(item.origin !== "watched" && item.status === "failed");
+        const hasNewTurn = canReactivate && Boolean(update.turnStarted && update.turnId && meta.turnId !== update.turnId && !meta.previousTurns?.includes(update.turnId));
+        const hasNewApproval = canReactivate && Boolean(item.origin === "watched" && update.pendingPrompt);
+        if (hasNewTurn || hasNewApproval) {
+          this.#cancelAutoRelease(item.id);
+          delete meta.autoReleaseAt;
+          item.round = Math.min(99, (item.round ?? 1) + 1);
+          item.status = hasNewApproval && !hasNewTurn ? "needs_you" : "running";
+          this.#unhideWorkbenchItem(ledger, item.id);
+        } else {
+          if (rebound || unhidden) {
+            if (item.origin !== "watched" && item.runtimeId && this.#autoReleaseMs > 0 && !this.#autoReleaseTimers.has(item.id)) {
+              meta.autoReleaseAt = Date.now() + this.#autoReleaseMs;
+              this.#scheduleAutoRelease(item.id, this.#autoReleaseMs);
+            }
+            await this.#commitEvent(ledger, internal, item);
+          }
+          return;
+        }
       }
       if (item.status !== "running" && item.status !== "needs_you") return;
 

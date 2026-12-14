@@ -1220,7 +1220,7 @@ describe("Bot headless worker runtime retirement and auto-release", () => {
       expect(closeCalls).toEqual([{ runtimeId: item2.runtimeId!, sessionId: item2.sessionId, archive: true }]);
       expect(statuses.get(item2.runtimeId!)).toBe("offline");
 
-      // 4) dismissItem / clearCompleted 仅非破坏性地移出工作台展示，保留原会话（无论派发或外部 watched）
+      // 4) dismissItem / clearCompleted 隐藏已结束派工任务时同步释放空闲 runtime（不传 archive），外部 watched 不关闭原进程
       const item3 = await dispatchSameRepo("任务三");
       const item4 = await dispatchSameRepo("任务四");
       const watchedRes = await manager.watchExternalSession({ runtimeId: externalWatch.runtimeId, watch: true });
@@ -1231,8 +1231,8 @@ describe("Bot headless worker runtime retirement and auto-release", () => {
       const dismissedOne = await manager.dismissItem({ itemId: item3.id });
       expect(dismissedOne.status).toBe("applied");
       expect(dismissedOne.snapshot.items.find((i) => i.id === item3.id)).toBeUndefined();
-      expect(closeCalls).toEqual([]);
-      expect(statuses.get(item3.runtimeId!)).toBe("idle");
+      expect(closeCalls).toEqual([{ runtimeId: item3.runtimeId!, sessionId: item3.sessionId }]);
+      expect(statuses.get(item3.runtimeId!)).toBe("offline");
 
       closeCalls.length = 0;
       const dismissedWatch = await manager.dismissItem({ itemId: watchedItem.id });
@@ -1243,8 +1243,8 @@ describe("Bot headless worker runtime retirement and auto-release", () => {
       const cleared = await manager.dismissItem({ clearCompleted: true });
       expect(cleared.status).toBe("applied");
       expect(cleared.snapshot.items.find((i) => i.id === item4.id)).toBeUndefined();
-      expect(closeCalls).toEqual([]);
-      expect(statuses.get(item4.runtimeId!)).toBe("idle");
+      expect(closeCalls).toEqual([{ runtimeId: item4.runtimeId!, sessionId: item4.sessionId }]);
+      expect(statuses.get(item4.runtimeId!)).toBe("offline");
     } finally {
       manager.dispose();
     }
@@ -1610,6 +1610,232 @@ it("supports model/thinking binding, independent readOnly review in a writer's w
     const forcedClean = await invoke("cleanup_worktree", { itemId: String(writer.itemId), force: true });
     expect(forcedClean.ok).toBe(true);
     await expect(stat(String(writer.cwd))).rejects.toThrow();
+  } finally {
+    await bot.dispose();
+  }
+});
+
+// 回归测试：收起/清理已结束工作台任务同步释放空闲 runtime、运行/待审批时拒绝隐藏、重开已隐藏工人自动回到工作台、淘汰/超范围工人退出 active 集合。
+it("releases idle runtime on hide/dismiss, refuses hiding active runtime, auto-unhides on reopen, and excludes retired/out-of-scope workers from managed sets", async () => {
+  const root = await makeTempDir("orbis-bot-no-orphan-");
+  const stateDir = join(root, "state");
+  const repoA = join(root, "repo-a");
+  const repoB = join(root, "repo-b");
+  await initGitRepo(repoA);
+  await initGitRepo(repoB);
+
+  const { faux, resolver } = makeFauxResolver();
+  const statuses = new Map<string, BotStatus>();
+  const closeCalls: Array<{ runtimeId: string; sessionId: string | null; archive?: boolean }> = [];
+  let seq = 0;
+
+  const extWatch = {
+    agentKind: "codex" as const,
+    sessionId: "ext-watch-s1",
+    runtimeId: "codex:ext-watch-s1",
+    title: "外部会话",
+    cwd: repoA,
+    status: "idle",
+  };
+  statuses.set(extWatch.runtimeId, "idle");
+
+  const bot = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 60_000 });
+  bot.attachHost({
+    availableAgents: () => ["codex"],
+    dispatchableAgents: () => ["codex"],
+    listSessions: async () =>
+      [...statuses.entries()]
+        .filter(([, st]) => st !== "offline")
+        .map(([runtimeId, status]) =>
+          runtimeId === extWatch.runtimeId
+            ? { ...extWatch, status }
+            : {
+                agentKind: "codex" as const,
+                sessionId: runtimeId.replace(/^codex:/, ""),
+                runtimeId,
+                title: runtimeId,
+                cwd: repoA,
+                status,
+              },
+        ),
+    listKnownDirectories: async () => [repoA, repoB],
+    activateSession: async ({ target }) => {
+      seq += 1;
+      const sessionId = `w-${seq}`;
+      const runtimeId = `${target.agentKind}:${sessionId}`;
+      statuses.set(runtimeId, "running");
+      return { agentKind: target.agentKind, sessionId, runtimeId };
+    },
+    sendPrompt: async () => true,
+    stopRuntime: async () => true,
+    closeRuntime: async ({ runtimeId, sessionId, archive }) => {
+      closeCalls.push({ runtimeId, sessionId, ...(archive !== undefined ? { archive } : {}) });
+      if (runtimeId) statuses.set(runtimeId, "offline");
+      return true;
+    },
+    runtimeStatus: (rid) => (rid ? (statuses.get(rid) ?? "offline") : "offline"),
+  });
+
+  const callTool = async (toolName: string, args: Parameters<typeof fauxToolCall>[1]) => {
+    let out: Record<string, unknown> = {};
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall(toolName, args)]),
+      (ctx) => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult" && last.content[0]?.type === "text") {
+          out = JSON.parse(last.content[0].text) as Record<string, unknown>;
+        }
+        return fauxAssistantMessage([fauxText("ok")]);
+      },
+    ]);
+    await bot.open({ prompt: toolName });
+    return out;
+  };
+
+  try {
+    await bot.configure({ projectDirs: [repoA] });
+
+    // 1. Dispatch worker A (completed, idle) and worker B (completed, but runtime still running/needs_you)
+    const wA = await callTool("dispatch_worker", { title: "任务A", repoPath: repoA, cwd: repoA, agentKind: "codex", prompt: "do A" });
+    const wB = await callTool("dispatch_worker", { title: "任务B", repoPath: repoA, cwd: repoA, agentKind: "codex", prompt: "do B" });
+    const wC = await callTool("dispatch_worker", { title: "任务C", repoPath: repoA, cwd: repoA, agentKind: "codex", prompt: "do C" });
+    const idA = String(wA.itemId);
+    const idB = String(wB.itemId);
+    const idC = String(wC.itemId);
+    const rtA = String(wA.runtimeId);
+    const rtB = String(wB.runtimeId);
+    const rtC = String(wC.runtimeId);
+    const sessA = rtA.replace(/^codex:/, "");
+    const sessC = rtC.replace(/^codex:/, "");
+
+    statuses.set(rtA, "idle");
+    await bot.observeRuntimeUpdate({ runtimeId: rtA, status: "idle", turnCompleted: true, lastAssistantSummary: "A done" });
+    statuses.set(rtB, "idle");
+    await bot.observeRuntimeUpdate({ runtimeId: rtB, status: "idle", turnCompleted: true, lastAssistantSummary: "B done" });
+    // Now simulate worker B's runtime actively running / waiting for interaction again
+    statuses.set(rtB, "running");
+
+    // 1a. Refuses hiding worker B while runtime is running or needs_you
+    closeCalls.length = 0;
+    const refusedRunning = await bot.dismissItem({ itemId: idB });
+    expect(refusedRunning.status).toBe("unchanged");
+    expect(refusedRunning.snapshot.items.some((i) => i.id === idB)).toBe(true);
+    expect(closeCalls).toEqual([]);
+
+    statuses.set(rtB, "needs_you");
+    const hideViaTool = await callTool("manage_workbench", { action: "hide", itemIds: [idB] });
+    expect(hideViaTool.skippedActiveIds).toEqual([idB]);
+    expect(hideViaTool.hiddenItemIds).toEqual([]);
+    expect((await bot.read()).items.some((i) => i.id === idB)).toBe(true);
+    expect(closeCalls).toEqual([]);
+
+    // 1b. Dismissing idle completed worker A closes runtime without archive, sets runtimeId = null, clears autoReleaseAt
+    const internalBeforeDismiss = JSON.parse(await readFile(join(stateDir, "bot", "internal-state.json"), "utf8")) as {
+      itemMeta: Record<string, { autoReleaseAt?: number }>;
+    };
+    expect(typeof internalBeforeDismiss.itemMeta[idA]?.autoReleaseAt).toBe("number");
+
+    const dismissedA = await bot.dismissItem({ itemId: idA });
+    expect(dismissedA.status).toBe("applied");
+    expect(dismissedA.snapshot.items.some((i) => i.id === idA)).toBe(false);
+    expect(closeCalls).toEqual([{ runtimeId: rtA, sessionId: sessA }]);
+    expect(statuses.get(rtA)).toBe("offline");
+
+    const ledgerAfterDismiss = JSON.parse(await readFile(join(stateDir, "orbis-bot.json"), "utf8")) as {
+      items: Array<{ id: string; runtimeId: string | null }>;
+      workbenchHidden?: { items: Record<string, number> };
+    };
+    expect(ledgerAfterDismiss.items.find((i) => i.id === idA)?.runtimeId).toBeNull();
+    expect(ledgerAfterDismiss.workbenchHidden?.items[idA]).toBeDefined();
+    const internalAfterDismiss = JSON.parse(await readFile(join(stateDir, "bot", "internal-state.json"), "utf8")) as {
+      itemMeta: Record<string, { autoReleaseAt?: number }>;
+    };
+    expect(internalAfterDismiss.itemMeta[idA]?.autoReleaseAt).toBeUndefined();
+
+    // 1c. External watched session is never closed on dismiss/clear_finished
+    const watched = await bot.watchExternalSession({ runtimeId: extWatch.runtimeId, watch: true });
+    const watchedId = watched.snapshot.items.find((i) => i.origin === "watched")!.id;
+    await bot.observeRuntimeUpdate({ runtimeId: extWatch.runtimeId, status: "idle", turnCompleted: true, lastAssistantSummary: "ext done" });
+    closeCalls.length = 0;
+    const dismissWatched = await bot.dismissItem({ itemId: watchedId });
+    expect(dismissWatched.status).toBe("applied");
+    expect(closeCalls).toEqual([]);
+    expect(statuses.get(extWatch.runtimeId)).toBe("idle");
+
+    // 2. Reopening hidden worker A (and a stopped+hidden worker C) automatically unhides them and restores runtimeId
+    const reopenedRtA = "codex:reopened-w-1";
+    statuses.set(reopenedRtA, "idle");
+    await bot.observeRuntimeUpdate({
+      online: true,
+      runtimeId: reopenedRtA,
+      sessionId: sessA,
+      agentKind: "codex",
+      cwd: repoA,
+      status: "idle",
+    });
+    const snapReopenedA = await bot.read();
+    const restoredA = snapReopenedA.items.find((i) => i.id === idA);
+    expect(restoredA).toBeDefined();
+    expect(restoredA?.runtimeId).toBe(reopenedRtA);
+    expect(restoredA?.status).toBe("completed");
+
+    // Stop worker C, dismiss it (hidden + stopped), then reopen it
+    await bot.handleControl({ action: "stop_worker", itemId: idC });
+    const dismissC = await bot.dismissItem({ itemId: idC });
+    expect(dismissC.status).toBe("applied");
+    expect(dismissC.snapshot.items.some((i) => i.id === idC)).toBe(false);
+
+    const reopenedRtC = "codex:reopened-w-3";
+    statuses.set(reopenedRtC, "idle");
+    await bot.observeRuntimeUpdate({
+      online: true,
+      runtimeId: reopenedRtC,
+      sessionId: sessC,
+      agentKind: "codex",
+      cwd: repoA,
+      status: "idle",
+    });
+    const restoredC = (await bot.read()).items.find((i) => i.id === idC);
+    expect(restoredC).toBeDefined();
+    expect(restoredC?.runtimeId).toBe(reopenedRtC);
+    expect(restoredC?.status).toBe("failed");
+
+    // 3. Retired worker (trimmed out of ledger.items into retiredBot*Ids) & out-of-scope worker leave activeWorker/managed sets
+    //    while remaining in ownedTargetSet().sessionIds for offline catalog filtering & archive protection
+    await bot.dispose();
+    const persistedInternal = JSON.parse(await readFile(join(stateDir, "bot", "internal-state.json"), "utf8")) as {
+      retiredBotSessionIds?: string[];
+      retiredBotRuntimeIds?: string[];
+    };
+    persistedInternal.retiredBotSessionIds = [...new Set([...(persistedInternal.retiredBotSessionIds ?? []), "retired-worker-s9"])];
+    persistedInternal.retiredBotRuntimeIds = [...new Set([...(persistedInternal.retiredBotRuntimeIds ?? []), "codex:retired-worker-s9"])];
+    await writeFile(join(stateDir, "bot", "internal-state.json"), `${JSON.stringify(persistedInternal, null, 2)}\n`, "utf8");
+
+    const botReloaded = new BotManager(stateDir, { modelResolver: resolver, autoReleaseMs: 60_000 });
+    try {
+      const snapReloaded = await botReloaded.read();
+      expect(snapReloaded.managedRuntimeIds).not.toContain("codex:retired-worker-s9");
+      expect(snapReloaded.managedSessionIds).not.toContain("retired-worker-s9");
+      expect(snapReloaded.managedRuntimeIds).toContain(reopenedRtA);
+      expect(snapReloaded.managedSessionIds).toContain(sessA);
+
+      const ownedReloaded = await botReloaded.ownedTargetSet();
+      expect(ownedReloaded.sessionIds).toContain("retired-worker-s9");
+      expect(ownedReloaded.runtimeIds).toContain("codex:retired-worker-s9");
+      expect(ownedReloaded.activeWorkerSessionIds).not.toContain("retired-worker-s9");
+      expect(ownedReloaded.activeWorkerRuntimeIds).not.toContain("codex:retired-worker-s9");
+
+      // Narrow projectDirs to repoB -> worker B (in repoA) leaves activeWorker/managed sets
+      const narrowed = await botReloaded.configure({ projectDirs: [repoB] });
+      expect(narrowed.status).toBe("applied");
+      expect(narrowed.snapshot.managedRuntimeIds).not.toContain(rtB);
+      expect(narrowed.snapshot.managedSessionIds).not.toContain(rtB.replace(/^codex:/, ""));
+      const ownedAfterNarrow = await botReloaded.ownedTargetSet();
+      expect(ownedAfterNarrow.sessionIds).toContain(rtB.replace(/^codex:/, ""));
+      expect(ownedAfterNarrow.activeWorkerRuntimeIds).not.toContain(rtB);
+    } finally {
+      await botReloaded.dispose();
+    }
   } finally {
     await bot.dispose();
   }
