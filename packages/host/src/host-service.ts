@@ -2702,7 +2702,7 @@ export class HostService {
       },
       onAuthenticationError: error => this.#options.onRelayAuthenticationError?.(error),
       ...(this.#options.reconnect === undefined ? {} : { reconnect: this.#options.reconnect }),
-      onStateChange: (state) => {
+      onStateChange: (state, disconnect) => {
         this.#liveActivities.setConnected(state === "connected");
         if (state === "connected") {
           // 重连后必须把出口重新挂回去：`detach` 连出口一起摘掉，而出口只在链路**第一次**
@@ -2718,7 +2718,8 @@ export class HostService {
         }
         this.#options.onStateChange?.(state);
         this.recordDiagnostic({ scope: "host", agentKind: null, sessionId: null, category: "transport",
-          severity: state === "connected" ? "info" : "warning", message: `Relay connection: ${state}` });
+          severity: state === "connected" ? "info" : "warning", message: `Relay connection: ${state}`,
+          ...(disconnect ? { detail: { cause: disconnect.cause, closeCode: String(disconnect.closeCode) } } : {}) });
         this.refreshHostFacts();
       },
       onProtocolError: (code, message, transferId, targetDeviceId) => {
