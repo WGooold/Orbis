@@ -832,12 +832,9 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
     try {
       faux.setResponses([
         fauxAssistantMessage([
-          { type: "thinking", thinking: "checking read-only command" },
-          fauxText("ALLOW_ONCE"),
-        ]),
-        fauxAssistantMessage([fauxText("```json\n{\"kind\":\"detail\",\"choice\":0}\n```")]),
+          { type: "thinking", thinking: "checking an isolated response" },
+          fauxText("```json\n{\"kind\":\"detail\",\"choice\":0}\n```")]),
       ]);
-      expect(await engine.reviewReadOnly("/bin/pwd", AbortSignal.timeout(5000))).toBe(true);
       expect(await engine.reviewJson("sys", { q: 1 }, AbortSignal.timeout(5000))).toEqual({ kind: "detail", choice: 0 });
     } finally {
       await engine.close();

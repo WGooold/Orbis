@@ -91,8 +91,6 @@ export interface AgentBackend {
   isReady(): boolean;
   /** Only a live, native Codex Apps approval may supply this policy key. */
   mcpAlways?(runtimeId: string, requestId: string): import("./codex-interactions.js").CodexMcpAlways | undefined;
-  /** Optional native proof for a specific pending, non-standing permission. */
-  delegableRead?(runtimeId: string, requestId: string): { operation: string; cwd: string; once: string } | undefined;
   /** 该 runtimeId 是否归本后端（命令路由的归属判定，一次命中）。 */
   ownsRuntime(runtimeId: string): boolean;
   /** Reconcile a backend-owned notification inventory without issuing a chat command. */

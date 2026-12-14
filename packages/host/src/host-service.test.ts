@@ -72,6 +72,7 @@ import { type RelayServer } from "@orbis/relay";
 import { createBusinessRelayServer as createRelayServer, relayBusinessHostOptions } from "./fixtures/relay-business-transport.js";
 
 import type { HermesGatewayRpcClient } from "./hermes-gateway-rpc.js";
+import { BotManager } from "./bot-manager.js";
 import { HostService, channelForDeviceMessage } from "./host-service.js";
 import { HostRelayClient } from "./relay-client.js";
 import * as pushRelayConfig from "./config.js";
@@ -815,6 +816,39 @@ describe("host end-to-end over relay", () => {
   let runtime: TestRuntime | undefined;
   let stateDir: string | undefined;
   let proxy: TcpProxy | undefined;
+
+  it("forwards native Bot approval choices and resolves default approve/deny against the live menu", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-bot-approval-"));
+    relay = await startRelay(stateDir);
+    const bot = new BotManager(stateDir);
+    const attach = vi.spyOn(bot, "attachHost");
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      stateDir, botManager: bot, reconnect: false, lan: false });
+    await host.start();
+    const callbacks = attach.mock.calls[0]![0]!;
+    const { url, token } = host.loopback!.descriptor!;
+    const runtimeId = "pi-bot-approval";
+    runtime = await TestRuntime.connect({ url, token, metadata: { runtimeId, sessionId: "native", name: "fixture", cwd: stateDir, status: "running" } });
+    await runtime.next();
+    let seq = 0;
+    const submit = async (decision: "approve" | "deny", values?: string[], optionId?: string) => {
+      const key = { runtimeId, requestId: `approval-${++seq}`, extensionId: "ask" };
+      runtime!.publish(seq, { type: "interaction.requested", request: { ...key, title: "Proceed?", expiresAt: Date.now() + 60_000,
+        ...(values ? { kind: "select" as const, options: values.map(value => ({ value, label: value })) } : { kind: "confirm" as const }) } });
+      await vi.waitFor(async () => expect(await callbacks.listApprovals!({ runtimeId })).toContainEqual(expect.objectContaining(key)));
+      expect(await callbacks.respondApproval!({ ...key, decision, reason: "test", ...(optionId ? { optionId } : {}) })).toMatchObject({ ok: true });
+      return (await runtime!.next()).command;
+    };
+    expect(await submit("approve")).toMatchObject({ response: { kind: "confirm", value: true } });
+    expect(await submit("deny")).toMatchObject({ response: { kind: "confirm", value: false } });
+    const choices = ["reject_once", "allow_always", "allow_once"];
+    expect(await submit("approve", choices)).toMatchObject({ response: { kind: "select", value: "allow_once" } });
+    expect(await submit("approve", choices, "allow_always")).toMatchObject({ response: { kind: "select", value: "allow_always" } });
+    expect(await submit("deny", choices)).toMatchObject({ response: { kind: "select", value: "reject_once" } });
+    expect(await submit("deny", ["accept"])).toMatchObject({ response: { kind: "cancel" } });
+    expect(await submit("approve", ["reject", "other", "accept"])).toMatchObject({ response: { kind: "select", value: "accept" } });
+    expect(await submit("approve", ["deny", "other"])).toMatchObject({ response: { kind: "select", value: "other" } });
+  });
 
   it("persists Android version reports received only through the encrypted device channel", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-android-version-e2e-"));

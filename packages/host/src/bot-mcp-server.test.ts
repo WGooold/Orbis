@@ -443,7 +443,6 @@ describe("bot-mcp-server", () => {
       resumeSession: noop,
       workerLaunchOptions: noop,
       workerSettings: noop,
-      confirmWorkerChange: noop,
       dispatchWorker: noop,
       retryWorkerConfiguration: noop,
       sendToWorker: noop,

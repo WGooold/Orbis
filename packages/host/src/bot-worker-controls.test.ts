@@ -22,7 +22,7 @@ function fixture(agentKind: AgentKind = "codex") {
   const ack = (id: string, status: "success" | "pending" | "failure" | "unconfirmed" = "success", runtime = "rt") =>
     lane.observe(runtime, { type: "command.result", commandId: id, status, ok: status === "success" || status === "pending" });
   const port: WorkerPort = { read: () => ({ live, menu }), send: (id, command) => { calls.push({ id, command }); ack(id, "pending"); return true; } };
-  const run = (request: Omit<WorkerSettings, "itemId">, auth?: string) => lane.run(target, { itemId, ...request }, port, auth);
+  const run = (request: Omit<WorkerSettings, "itemId">) => lane.run(target, { itemId, ...request }, port);
   return { target, lane, live, menu, calls, ack, port, run };
 }
 
@@ -30,10 +30,7 @@ describe("Bot worker settings – native receipt plus readback", () => {
   it.each(["codex", "codexDesktop"] as const)("%s never changes this turn or accepts a pending/foreign receipt", async kind => {
     const f = fixture(kind);
     const request = { permission };
-    const proposal = await f.run(request);
-    expect(proposal.status).toBe("needs_confirmation");
-    expect(f.calls).toHaveLength(0);
-    const result = f.run(request, proposal.confirmationKey);
+    const result = f.run(request);
     const [{ id, command }] = f.calls as [typeof f.calls[number]];
     expect(command).toEqual({ type: "permissions.update", ...permission });
     expect((await f.run({ thinking: "high" })).status).toBe("failed");
@@ -45,15 +42,11 @@ describe("Bot worker settings – native receipt plus readback", () => {
     expect(f.calls).toHaveLength(1);
   });
 
-  it("interrupts only the authorized current turn and waits for both interrupted receipt and idle", async () => {
+  it("interrupts a watched current turn directly and waits for both interrupted receipt and idle", async () => {
     const f = fixture();
     const req = { permission, timing: "immediate" } as const;
-    const first = await f.run(req);
-    expect(first.status).toBe("needs_interrupt");
-    f.live.currentTurnConfiguration = { turnId: "other" };
-    const fresh = await f.run(req, first.confirmationKey);
-    expect(f.calls).toEqual([]);
-    const result = f.run(req, fresh.confirmationKey);
+    f.target.watched = true;
+    const result = f.run(req);
     expect(f.calls[0]?.command).toEqual({ type: "stop" });
     f.ack(f.calls[0]!.id);
     await Promise.resolve();
@@ -70,7 +63,7 @@ describe("Bot worker settings – native receipt plus readback", () => {
   it("does not treat a bare stop acknowledgement or idle as an interrupted receipt", async () => {
     const f = fixture();
     const req = { permission, timing: "immediate" } as const;
-    const result = f.run(req, (await f.run(req)).confirmationKey);
+    const result = f.run(req);
     f.live.status = "idle";
     f.live.currentTurnConfiguration = null;
     f.lane.observe("rt", { type: "command.result", commandId: f.calls[0]!.id, ok: true });
@@ -82,23 +75,28 @@ describe("Bot worker settings – native receipt plus readback", () => {
   it("never resumes a stopped task after an uncertain stop or stale connection", async () => {
     const f = fixture();
     const req = { permission, timing: "immediate" } as const;
-    const { confirmationKey } = await f.run(req);
-    const result = f.run(req, confirmationKey);
+    const result = f.run(req);
     f.lane.invalidate("rt");
     f.ack(f.calls[0]!.id);
     expect((await result).status).toBe("unconfirmed");
-    expect((await f.run(req, confirmationKey)).status).toBe("needs_interrupt");
-    f.target.watched = true;
-    expect((await f.run(req)).status).toBe("unsupported");
     expect(f.calls).toHaveLength(1);
+  });
+
+  it("accepts native Codex approval options without filtering the menu again", async () => {
+    const f = fixture();
+    const request = { permission: { settingId: "approvals", value: "never" } };
+    const result = f.run(request);
+    expect(f.calls[0]?.command).toEqual({ type: "permissions.update", ...request.permission });
+    f.live.permissionManagement!.settings.find(s => s.id === "approvals")!.currentValue = "never";
+    f.ack(f.calls[0]!.id);
+    expect(await result).toMatchObject({ ok: true, status: "next_turn" });
   });
 
   it("uses AGY's immediate approval path without stopping; selections require idle", async () => {
     const f = fixture("agy");
     Object.assign(f.live, agyPermissionMetadata("ask"));
     const req = { permission: { settingId: "agy-tool-approval", value: "auto-edit" }, timing: "immediate" } as const;
-    const { confirmationKey } = await f.run(req);
-    const result = f.run(req, confirmationKey);
+    const result = f.run(req);
     Object.assign(f.live, agyPermissionMetadata("auto-edit"));
     f.ack(f.calls[0]!.id);
     expect(await result).toMatchObject({ status: "confirmed", interrupted: false });
@@ -114,7 +112,7 @@ describe("Bot worker settings – native receipt plus readback", () => {
     f.live.permissionManagement = dshPermissionManagement(facts, options, true)!;
     expect((await f.run(req)).status).toBe("unsupported");
     f.live.permissionManagement = dshPermissionManagement(facts, options, false)!;
-    const result = f.run(req, (await f.run(req)).confirmationKey);
+    const result = f.run(req);
     f.ack(f.calls[0]!.id);
     expect((await result).status).toBe("timing_unconfirmed");
   });
@@ -143,7 +141,7 @@ describe("Bot worker settings – native receipt plus readback", () => {
     expect(f.calls).toHaveLength(1);
   });
 
-  it("preserves a supported prior effort, but stops on stale menus, owner changes or unknown options", async () => {
+  it("preserves a supported prior effort, but stops on stale menus or unknown options", async () => {
     const f = fixture("opencode");
     const result = f.run({ model: "two" });
     f.live.modelSelection = { model: "two" };
@@ -155,7 +153,7 @@ describe("Bot worker settings – native receipt plus readback", () => {
     f.port.read = () => ({ live: f.live });
     expect((await f.run({ thinking: "high" })).status).toBe("unconfirmed");
     const g = fixture();
-    const req = { permission: { settingId: "approvals", value: "never" } };
+    const req = { permission: { settingId: "approvals", value: "missing" } };
     expect((await g.run(req)).status).toBe("unsupported");
     g.port.catalog = async () => ({ binding: "native", defaults: {}, permissions: [], models: [
       { value: "two", label: "two", thinking: [{ value: "high", label: "High" }] }] });

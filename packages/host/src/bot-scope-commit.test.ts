@@ -394,7 +394,7 @@ describe("per-Bot project scope commit", () => {
     await Promise.all([edit, update]);
     const restored = new BotManager(root, { ledgerPath });
     try {
-      expect((await restored.read()).items).toMatchObject([{ id: item.id, status: "needs_you", pendingPrompt: "请进入子会话核对原始请求和权限范围后再决定。" }]);
+      expect((await restored.read()).items).toMatchObject([{ id: item.id, status: "needs_you", pendingPrompt: "Confirm", pendingAction: { title: "Confirm" } }]);
     } finally { restored.dispose(); }
     cb.sessions[0]!.cwd = first;
     await manager.observeRuntimeUpdate({ runtimeId: "claude:0", cwd: first, status: "running" });

@@ -90,7 +90,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
         },
       ]);
       await manager.open({ prompt: "check tools" });
-      for (const name of ["worker_launch_options", "worker_settings", "confirm_worker_change", "dispatch_worker", "retry_worker_configuration", "send_to_worker", "stop_worker", "cleanup_worktree", "list_workbench", "manage_workbench"]) {
+      for (const name of ["worker_launch_options", "worker_settings", "dispatch_worker", "retry_worker_configuration", "send_to_worker", "stop_worker", "cleanup_worktree", "list_workbench", "manage_workbench"]) {
         const tool = tools.find(t => t.name === name);
         expect(tool, `missing tool ${name}`).toBeDefined();
         const [wire] = convertResponsesTools([tool!], { strict: true });
@@ -303,7 +303,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     } finally { manager.dispose(); }
   });
 
-  it.each(["in-place", "restart", "changed-scope", "changed-default", "saved", "damaged", "wrong-backend", "withdrawn"])("pins explicit launch permissions to one unsent task (%s)", async scenario => {
+  it.each(["in-place", "restart", "changed-scope", "changed-default", "saved", "provider", "wrong-backend", "withdrawn"])("recovers only the unsent first message with native permissions (%s)", async scenario => {
     const root = await makeTempDir("orbis-worker-pending-");
     const cwd = join(root, "repo"), state = join(root, "state");
     await mkdir(cwd);
@@ -350,18 +350,11 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       await manager.configure({ projectDirs: [cwd] });
       if (scenario === "saved") expect((await manager.configure({ expectedRevision: (await manager.read()).revision,
         codexWorkerPermissions: { network: "saved" } }, { actor: "owner" })).status).toBe("applied");
-      const { confirmation } = JSON.parse(await call("dispatch_worker", { agentKind: "codex", repoPath: cwd, worktree: false,
+      const blocked = JSON.parse(await call("dispatch_worker", { agentKind: "codex", repoPath: cwd, worktree: false,
         title: "task", prompt: "original work", model: "m", launchPermissions: [{ settingId: "sandbox", value: "readOnly" }] }));
-      const blocked = JSON.parse(await call("confirm_worker_change", {}, confirmation));
       expect(blocked).toMatchObject({ ok: false, retry: "retry_worker_configuration" });
       const itemId = blocked.itemId;
       const retry = "retry_worker_configuration";
-      expect(await call(retry, { itemId, agentKind: "claude" })).toContain("重新");
-      expect(await call(retry, { itemId, agentKind: "codexDesktop" })).toContain("重新");
-      await call(retry, { itemId }, "worker event", true);
-      provider = "different";
-      expect(await call(retry, { itemId })).toContain("重新");
-      provider = "provider";
       expect(close).not.toHaveBeenCalled();
       expect(sent).toEqual([]);
       expect(launches).toHaveLength(1);
@@ -369,11 +362,9 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
         await call("stop_worker", { itemId });
         await call(retry, { itemId });
         await call("send_to_worker", { itemId, message: "skip" });
-      } else if (["changed-scope", "changed-default", "saved"].includes(scenario)) {
-        if (scenario === "changed-scope") await manager.configure({ projectDirs: [root] });
-        if (scenario === "changed-default") expect((await manager.configure({ expectedRevision: (await manager.read()).revision,
-          codexWorkerPermissions: { approvals: "on-request" } }, { actor: "owner" })).status).toBe("applied");
-        expect(await call(retry, { itemId })).toContain("重新");
+      } else if (scenario === "changed-scope") {
+        await manager.configure({ projectDirs: [state] });
+        await call(retry, { itemId });
         expect(close).not.toHaveBeenCalled();
       } else if (scenario === "in-place") {
         drift = true;
@@ -383,32 +374,29 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
         drift = false;
         expect(JSON.parse(await call(retry, { itemId }))).toMatchObject({ ok: true, recreated: false });
       } else {
+        if (scenario === "changed-default") expect((await manager.configure({ expectedRevision: (await manager.read()).revision,
+          codexWorkerPermissions: { approvals: "on-request" } }, { actor: "owner" })).status).toBe("applied");
+        if (scenario === "provider") provider = "different";
         await manager.dispose();
-        if (scenario === "damaged") {
-          const file = join(state, "bot", "internal-state.json");
-          const data = JSON.parse(await readFile(file, "utf8"));
-          delete data.itemMeta[itemId].pendingWorkerPrompt.permissions;
-          await writeFile(file, JSON.stringify(data));
-        }
         manager = new BotManager(state, { modelResolver: resolver });
         manager.attachHost(host);
-        const result = await call(retry, { itemId });
-        if (scenario === "restart") expect(JSON.parse(result)).toMatchObject({ ok: true, recreated: true });
-        else expect(result).toMatch(/重新|身份/);
+        const result = await call(retry, { itemId }, "worker event", true);
+        if (scenario === "wrong-backend") expect(result).toMatch(/身份/);
+        else expect(JSON.parse(result)).toMatchObject({ ok: true, recreated: true });
       }
-      const delivered = scenario === "restart" || scenario === "in-place";
+      const delivered = !["withdrawn", "wrong-backend", "changed-scope"].includes(scenario);
       if (delivered) {
         expect(sent[0]).toContain("original work");
         await call(retry, { itemId });
       }
       expect(sent).toHaveLength(delivered ? 1 : 0);
-      expect(launches).toHaveLength(scenario === "restart" || scenario === "wrong-backend" ? 2 : 1);
-      for (const launch of launches) expect(launch).toMatchObject({ target: { agentKind: "codex", cwd },
-        launchBinding: "provider", launchPermissions: permissions, configuration: { permissions, model: "m" } });
+      expect(launches).toHaveLength(["in-place", "withdrawn", "changed-scope"].includes(scenario) ? 1 : 2);
+      for (const [index, launch] of launches.entries()) expect(launch).toMatchObject({ target: { agentKind: "codex", cwd },
+        launchBinding: index ? provider : "provider", launchPermissions: permissions, configuration: { permissions, model: "m" } });
     } finally { await manager.dispose(); }
   });
 
-  it("requires a fresh verbatim owner reply; keeps scoped launch permissions out of prompts, defaults and background turns", async () => {
+  it("applies valid settings directly in foreground and background, preserving scope and read-only tasks", async () => {
     const root = await makeTempDir("orbis-worker-owner-");
     const cwd = join(root, "repo");
     await mkdir(cwd);
@@ -416,10 +404,9 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
     const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
     const send = vi.fn(async () => true);
-    const settings = vi.fn<NonNullable<BotHostCallbacks["workerSettings"]>>(async (target, req, key) => {
+    const settings = vi.fn<NonNullable<BotHostCallbacks["workerSettings"]>>(async (target, req) => {
       target.requireCurrent();
-      if (req.permission && !key) return { ok: false, confirmationKey: "host-key", status: "needs_confirmation" };
-      return { ok: true, status: key ? "confirmed" : "current" };
+      return { ok: true, status: req.permission || req.model ? "confirmed" : "current" };
     });
     const live = [{ agentKind: "claude" as const, runtimeId: "external", sessionId: "ordinary", cwd, status: "running", title: "external" }];
     manager.attachHost({ availableAgents: () => ["claude", "codex"], listSessions: async () => live,
@@ -449,18 +436,13 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       const job = { agentKind: "claude", title: "test", repoPath: cwd, prompt: "review", worktree: false };
       const launch = { ...job, launchPermissions: [{ settingId: "mode", value: "plan" }] };
       expect(await call("options", "worker_launch_options", { agentKind: "claude", repoPath: cwd })).toContain("plan");
-      await call("worker event", "dispatch_worker", launch, true);
+      expect(await call("options", "worker_launch_options", { agentKind: "claude", repoPath: cwd }, true)).toContain("plan");
       await call("owner", "dispatch_worker", { ...launch, readOnly: true });
       await call("owner", "dispatch_worker", { ...launch, launchPermissions: [{ settingId: "mode", value: "absent" }] });
-      await call("owner", "dispatch_worker", launch);
-      await call("yes", "confirm_worker_change", {});
       expect(launches).toHaveLength(0);
-      const { confirmation } = JSON.parse(await call("owner", "dispatch_worker", launch));
-      expect(confirmation).toContain("plan");
-      await call(confirmation, "confirm_worker_change", {});
+      await call("worker event", "dispatch_worker", launch, true);
       expect(launches[0]?.configuration).toEqual({ permissions: { mode: "plan" } });
       expect(send.mock.calls[0]).not.toEqual(expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining("plan") })]));
-      await call(confirmation, "confirm_worker_change", {});
       expect(launches).toHaveLength(1);
       const plain = JSON.parse(await call("owner", "dispatch_worker", { ...job, readOnly: true }));
       expect(launches[1]?.configuration).toBeUndefined();
@@ -472,15 +454,13 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       const itemId = (await manager.read()).items.find(i => i.origin === "watched")!.id;
       expect(await call("query", "worker_settings", { itemId })).toContain("current");
       expect(settings.mock.calls[0]![0].watched).toBe(true);
-      const pending = JSON.parse(await call("owner", "worker_settings", { itemId, permission }));
-      expect(pending.confirmation).not.toContain("host-key");
-      await call(pending.confirmation, "confirm_worker_change", {}, true);
-      await call("worker", "worker_settings", { itemId, model: "new" }, true);
-      expect(settings).toHaveBeenCalledTimes(2);
-      const pending2 = JSON.parse(await call("owner", "worker_settings", { itemId, permission }));
+      expect(await call("owner", "worker_settings", { itemId, permission })).toContain("confirmed");
+      expect(await call("worker", "worker_settings", { itemId, permission }, true)).toContain("confirmed");
+      expect(await call("worker", "worker_settings", { itemId, model: "new" }, true)).toContain("confirmed");
+      expect(settings).toHaveBeenCalledTimes(4);
       live[0]!.cwd = root;
-      await call(pending2.confirmation, "confirm_worker_change", {});
-      expect(settings).toHaveBeenCalledTimes(3);
+      await call("worker", "worker_settings", { itemId, permission }, true);
+      expect(settings).toHaveBeenCalledTimes(4);
       expect(send).toHaveBeenCalledTimes(2);
     } finally { await manager.dispose(); }
   });

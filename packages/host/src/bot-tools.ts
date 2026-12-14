@@ -32,7 +32,6 @@ export interface BotForemanToolCallbacks {
   resumeSession(args: { sessionId: string; agentKind: AgentKind; watch?: boolean }): Promise<unknown>;
   workerLaunchOptions?(args: { agentKind: AgentKind; repoPath?: string }): Promise<unknown>;
   workerSettings?(args: WorkerSettings): Promise<unknown>;
-  confirmWorkerChange?(): Promise<unknown>;
   dispatchWorker(args: WorkerSelection & {
     launchPermissions?: PermissionChoice[];
     title: string;
@@ -306,13 +305,10 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       Type.Object({ agentKind: AgentKindUnion, repoPath: Type.Optional(Type.String({ minLength: 1 })) }),
       (args: { agentKind: AgentKind; repoPath?: string }) => cb.workerLaunchOptions!(args), "safe")] : []),
     ...(cb.workerSettings ? [makeTool("worker_settings", "查询或调整会话配置",
-      "只传 itemId 查询已派工或已跟踪会话的当前轮、下轮和原生菜单。按本人指示改 model / thinking 或一个 permission。timing=immediate 仅表示请求立即修改，不授权打断。",
+      "只传 itemId 查询已派工或已跟踪会话的当前轮、下轮和原生菜单。可改 model / thinking 或一个原生 permission。timing=immediate 必要时先停止当前轮。",
       Type.Object({ itemId: Type.String({ minLength: 1 }), ...WorkerSelectionFields, permission: Type.Optional(PermissionChoiceSchema),
         timing: Type.Optional(Type.Union([Type.Literal("normal"), Type.Literal("immediate")])) }, { additionalProperties: false }),
       (args: WorkerSettings) => cb.workerSettings!(args))] : []),
-    ...(cb.confirmWorkerChange ? [makeTool("confirm_worker_change", "核对本人授权",
-      "仅当用户本人逐字回复上轮 Host 确认句时调用。无参数、一次性；不接受代理授权。", Type.Object({}, { additionalProperties: false }),
-      () => cb.confirmWorkerChange!())] : []),
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
@@ -324,7 +320,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         agentKind: Type.Optional(AgentKindUnion),
         ...WorkerSelectionFields,
         launchPermissions: Type.Optional(Type.Array(PermissionChoiceSchema, { minItems: 1, maxItems: 16,
-          description: "仅用户明确指定时传 worker_launch_options 中的权限。只用于这次派工；需本人确认。" })),
+          description: "从 worker_launch_options 选择本次派工的原生权限。" })),
         worktree: Type.Optional(Type.Boolean({ description: "是否创建隔离 Git 工作树；未传 cwd 且非只读时在 Git 仓库下默认为 true" })),
         branch: Type.Optional(Type.String({ description: "隔离工作树使用的语义化分支名" })),
         cwd: Type.Optional(Type.String({ minLength: 1, description: "仅当复用已有工作树或指定目录且不新建工作树时填写（如派只读审查员进入实现工人的工作树）；新建隔离工作树时请勿填 cwd，只传 repoPath 与 branch" })),
@@ -338,7 +334,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "retry_worker_configuration",
             "恢复未启动的工人配置",
-            "对配置受阻（如模型歧义）或原空会话失效的未发首句任务自主恢复执行：若原空会话可用则原地重配并发送原首句；若原空会话已离线、重启或切换 Agent，在核实首句从未发出（无重复执行风险）后，自动清理空会话并在同一任务与工作树上原位重建会话继续执行。显式启动权限只限本人原任务、原 Agent 和范围；不能沿用时必须重新派单并确认。",
+            "只恢复首句确实未发送的任务，按原生配置重试或在同一工作目录重建空会话并发送原首句。",
             Type.Object({
               itemId: Type.String({ minLength: 1 }),
               agentKind: Type.Optional(AgentKindUnion),
@@ -393,7 +389,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "resolve_approval",
       "处理待确认请求与工人提问",
-      "处理工作台上的待确认项：答复工人提问（ask-*）、拒绝越界权限请求（reject），或在用户开启低风险审批委托时单次放行（approve_once）；禁止代用户确认永久 MCP 授权。",
+      "答复工人提问；开启审批委托时可批准（approve_once）、驳回（reject）或用 select 和原生 optionId 选择具体选项。",
       Type.Object({
         itemId: Type.String({ minLength: 1 }),
         actionRequestId: Type.String({ minLength: 1 }),
