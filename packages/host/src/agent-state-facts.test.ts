@@ -38,6 +38,25 @@ const read = <T>(registry: AgentStateRegistry, domain: StateDomain, sessionId = 
   registry.read<T>(scope(sessionId, agentKind), domain);
 
 describe("AgentStateFacts 运行 / 模型 / 上下文", () => {
+  // An empty foreman selection revokes the old engine. An ordinary adapter's
+  // partial metadata must keep the last known value under ADR-0032 instead.
+  it("clears model, provider and permissions only for authoritative foreman metadata", () => {
+    const registry = new AgentStateRegistry();
+    const facts = new AgentStateFacts({ registry, hostId: HOST, kindOf: () => "pi" });
+    for (const id of ["orbis-bot", "orbis-bot:reviewer", "pi:ordinary"]) {
+      const foreman = id !== "pi:ordinary";
+      const route = { sessionId: id, ...(foreman ? { botRole: "foreman" as const } : {}) };
+      facts.observe(id, metadata({ ...route, model: { provider: "agy", id: "neon" }, thinkingLevel: "high",
+        permissions: { sandbox: "unknown", approvalPolicy: "ask" } }, id));
+      facts.observe(id, metadata(route, id));
+      for (const domain of ["model", "providerBinding", "permissions"] as const) {
+        const state = read(registry, domain, id, "pi");
+        if (foreman) expect(state).toMatchObject({ availability: "ready", completeness: "complete", value: null });
+        else expect(state).toMatchObject({ availability: "unknown", value: expect.any(Object) });
+      }
+    }
+  });
+
   // BOT-ARCHIVE-01: losing the live runtime must not make a queue, approval or child safe to archive.
   it("keeps outstanding work as a session-specific archive veto across disconnects", () => {
     for (const event of [queued("q"), queued("u", "unconfirmed"),

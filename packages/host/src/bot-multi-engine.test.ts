@@ -404,6 +404,221 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     }
   });
 
+  // A native binding can arrive just before reset enqueues its ledger write,
+  // yet finish loading the ledger after reset. The adapter identity is unchanged.
+  it("discards a queued old binding across same-engine reset and accepts the next session", async () => {
+    const { fleet, stateDir, boundSessions } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const adapter = manager.engineAdapter as MockExternalEngineAdapter;
+    const ledgerId = async () => JSON.parse(await readFile(join(stateDir, "bots", "reviewer", "orbis-bot.json"), "utf8")).engineSessionId;
+    await manager.recordExternalEngineSession("agy:first", adapter);
+    let pending: Promise<void> | undefined;
+    vi.spyOn(manager, "ensureEngineAdapter").mockImplementationOnce(() => {
+      queueMicrotask(() => { pending = manager.recordExternalEngineSession("agy:obsolete", adapter); });
+      return Promise.resolve(adapter);
+    });
+    await manager.resetSession();
+    expect(pending).toBeDefined();
+    await pending;
+    expect(manager.engineAdapter).toBe(adapter);
+    expect(await ledgerId()).toBeNull();
+    expect(boundSessions.map(s => s.engineSessionId)).toEqual(["agy:first"]);
+    adapter.emit({ type: "session_bound", engineSessionId: "agy:new" });
+    await vi.waitFor(() => expect(boundSessions.map(s => s.engineSessionId)).toEqual(["agy:first", "agy:new"]));
+    expect(await ledgerId()).toBe("agy:new");
+  });
+
+  // A failed native reset must not leave the reused adapter permanently muted.
+  it("keeps capability events subscribed if the same adapter fails to reset", async () => {
+    const { fleet, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const adapter = manager.engineAdapter as MockExternalEngineAdapter;
+    vi.spyOn(adapter, "resetSession").mockRejectedValueOnce(new Error("transcript cleanup failed"));
+    await expect(manager.resetSession()).rejects.toThrow("transcript cleanup failed");
+    collector.metadata.length = 0;
+    adapter.emit({ type: "capabilities_changed", capabilities: adapter.getCachedCapabilities() });
+    expect(collector.metadata.map(m => m.runtimeId)).toEqual([manager.runtimeId]);
+  });
+
+  // Cold reset must cancel a blocked restore, then serialize new subscriptions
+  // behind native cleanup. No stale session should ever be announced.
+  it("replaces an in-flight cold restore without publishing pre-reset history", async () => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const { botId, runtimeId, engineAdapter } = manager;
+    await backend.takeBotOffline(botId);
+    collector.metadata.length = 0;
+    collector.events.length = 0;
+    let releaseRead!: () => void, releaseReset!: () => void;
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+    const resetGate = new Promise<void>(resolve => { releaseReset = resolve; });
+    const read = vi.spyOn(engineAdapter, "readPersistedTranscript").mockImplementationOnce(async () => {
+      await readGate;
+      return [{ role: "assistant", text: "obsolete history", timestamp: 1 }];
+    });
+    const reset = vi.spyOn(engineAdapter, "resetSession").mockImplementationOnce(() => resetGate);
+    const old = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    const clearing = manager.resetSession();
+    await vi.waitFor(() => expect(reset).toHaveBeenCalledTimes(1));
+    const subscriber = backend.ensureBotOnline(botId);
+    releaseRead();
+    expect(await old).toBeNull();
+    expect(collector.metadata.filter(m => m.runtimeId === runtimeId)).toEqual([]);
+    expect(collector.events.filter(e => e.runtimeId === runtimeId)).toEqual([]);
+    expect(read).toHaveBeenCalledTimes(1);
+    releaseReset();
+    await clearing;
+    expect(await subscriber).toEqual({ runtimeId, sessionId: runtimeId });
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(collector.metadata.filter(m => m.runtimeId === runtimeId)).toHaveLength(1);
+  });
+
+  // Refresh may be loading an adapter's transcript when a newer switch wins.
+  // The late read must not repopulate the new session even on the same route.
+  it("drops an old metadata restore when another engine resets the runtime", async () => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    const { botId, runtimeId } = manager;
+    vi.spyOn(backend, "resetBotSession").mockResolvedValueOnce(undefined);
+    await manager.configure({ engineKind: "agy" });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const read = vi.spyOn(manager.engineAdapter, "readPersistedTranscript").mockImplementationOnce(async () => {
+      await gate;
+      return [{ role: "assistant", text: "wrong engine", timestamp: 1 }];
+    });
+    const refreshing = backend.refreshBotMetadata(botId);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+    await manager.configure({ engineKind: "codex" });
+    release();
+    await refreshing;
+    backend.dispatchCommand(runtimeId, "verify-clean", {
+      type: "session.sync", sessionId: runtimeId, syncId: "clean", range: "preview",
+    });
+    const snapshot = await collector.waitForEvent<Extract<RuntimeEvent, { type: "session.snapshot" }>>(
+      row => row.runtimeId === runtimeId && row.event.type === "session.snapshot" && row.event.syncId === "clean",
+    );
+    expect(snapshot.entries).toEqual([]);
+  });
+
+  // Claude fills its catalog cache without emitting a second native event. A
+  // permission change during the read must not permanently suppress the menus.
+  it("publishes a slow Claude catalog after a faster permission update", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const { fleet, collector } = await createMultiEngineHarness({
+      adapterOverrides: () => ({ models: [], thinkingLevels: [] }),
+      onAdapterCreated: adapter => {
+        const cached = adapter.getCachedCapabilities.bind(adapter);
+        vi.spyOn(adapter, "getCapabilities").mockImplementation(async () => {
+          await gate;
+          vi.spyOn(adapter, "getCachedCapabilities").mockImplementation(() => ({
+            ...cached(), models: [{ value: "opus", label: "Opus" }, { value: "sonnet", label: "Sonnet" }],
+            thinkingLevels: [{ value: "low", label: "Low" }, { value: "high", label: "High" }],
+          }));
+          return adapter.getCachedCapabilities();
+        });
+      },
+    });
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "claude" });
+    const adapter = manager.engineAdapter as MockExternalEngineAdapter;
+    expect(adapter.getCapabilities).toHaveBeenCalled();
+    collector.events.length = 0;
+    await adapter.setPermissionMode("acceptEdits");
+    const menu = (loaded: boolean) => collector.waitForEvent<Extract<RuntimeEvent, { type: "runtime.capabilities" }>>(
+      row => row.runtimeId === manager.runtimeId && row.event.type === "runtime.capabilities" &&
+        row.event.capabilities.commands.some(c => c.name === "model") === loaded,
+    );
+    expect((await menu(false)).capabilities.commands.map(c => c.name)).toContain("permission");
+    release();
+    expect((await menu(true)).capabilities.commands.map(c => c.name)).toEqual(expect.arrayContaining(["model", "thinking", "permission"]));
+    expect(adapter.getCachedCapabilities().currentPermissionMode).toBe("acceptEdits");
+  });
+
+  // A state subscription may be the first reader of a cold secondary Bot.
+  // Invalidation must work even when there is no #active session to remove.
+  it.each(["disable", "delete", "stop"])("does not resurrect a cold Bot after %s during restore", async action => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    await backend.takeBotOffline(manager.botId);
+    const { runtimeId, botId } = manager;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const restore = vi.spyOn(manager.engineAdapter, "readPersistedTranscript").mockImplementationOnce(async () => {
+      await gate;
+      return [];
+    });
+    collector.metadata.length = 0;
+    collector.events.length = 0;
+    const pending = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(restore).toHaveBeenCalledTimes(1));
+    if (action === "disable") await manager.configure({ enabled: false });
+    else if (action === "delete") await fleet.delete(botId);
+    else await backend.stop();
+    release();
+    expect(await pending).toBeNull();
+    expect(backend.directoryEntries().some(r => r.runtimeId === runtimeId)).toBe(false);
+    expect(collector.metadata.some(r => r.runtimeId === runtimeId)).toBe(false);
+    expect(collector.events.some(e => e.runtimeId === runtimeId)).toBe(false);
+  });
+
+  // A cancelled read's finally must not remove the replacement activation.
+  it("shares only the new online generation after offline and recovers secondary permissions", async () => {
+    const { fleet, backend, collector } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await manager.configure({ engineKind: "agy" });
+    const { botId, runtimeId } = manager;
+    await backend.takeBotOffline(botId);
+    collector.metadata.length = 0;
+    const releases: Array<() => void> = [];
+    const restore = vi.spyOn(manager.engineAdapter, "readPersistedTranscript").mockImplementation(() =>
+      new Promise(resolve => releases.push(() => resolve([]))));
+    const old = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    await backend.takeBotOffline(botId);
+    const fresh = backend.ensureBotOnline(botId);
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    releases[0]!();
+    expect(await old).toBeNull();
+    const concurrent = backend.ensureBotOnline(botId);
+    releases[1]!();
+    for (const result of await Promise.all([fresh, concurrent])) expect(result).toEqual({ runtimeId, sessionId: runtimeId });
+    expect(restore).toHaveBeenCalledTimes(2);
+    expect(collector.metadata.filter(r => r.runtimeId === runtimeId)).toHaveLength(1);
+    expect(backend.directoryEntries().find(r => r.runtimeId === runtimeId)?.permissionManagement).toBeDefined();
+  });
+
+  // No previous active session is required to publish controls. A late native
+  // binding from the old adapter must not overwrite the next engine's ledger.
+  it("brings a cold secondary foreman online on switch and ignores obsolete bindings", async () => {
+    const { fleet, backend, boundSessions } = await createMultiEngineHarness();
+    await fleet.create({ name: "Reviewer" });
+    const manager = await fleet.getManager("reviewer");
+    await backend.takeBotOffline(manager.botId);
+    expect(backend.runtimeStatus(manager.runtimeId)).toBe("offline");
+    await manager.configure({ engineKind: "agy" });
+    expect(backend.directoryEntries().find(r => r.runtimeId === manager.runtimeId)?.permissionManagement).toBeDefined();
+    const previous = manager.engineAdapter;
+    await manager.configure({ engineKind: "codex" });
+    await manager.recordExternalEngineSession("agy:late", previous);
+    expect(boundSessions).toEqual([]);
+    expect(manager.engineKind).toBe("codex");
+    expect(fleet.defaultManager.engineKind).toBe("orbis");
+  });
+
   it("switches engines (orbis -> claude -> codex), retires old engineSessionId, resets chat entries, and preserves soul/memory/projectDirs/items", async () => {
     const stateDir = await makeTempDir("orbis-switch-engine-");
     const projectDir = join(stateDir, "project");

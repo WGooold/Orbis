@@ -2025,6 +2025,16 @@ export class HostService {
       ...(request.agentKind === undefined ? {} : { agentKind: request.agentKind }),
       ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
     };
+    // A Bot snapshot may reach the phone before directory warmup. Join the
+    // exact foreman's activation before resolving its first live subscription.
+    if (request.scope === "agent" && request.runtimeId && this.#deviceHasBot(deviceId) &&
+        (request.sessionId === undefined || request.sessionId === request.runtimeId) &&
+        isBotRuntimeId(request.runtimeId) && !this.#agentFacts.scopeOf(request.runtimeId)) {
+      const botId = parseBotIdFromRuntimeId(request.runtimeId);
+      if (botId && botRuntimeId(botId) === request.runtimeId) {
+        await this.#botBackend?.ensureBotOnline(botId).catch(() => null);
+      }
+    }
     const scope = this.#resolveAgentStateScope(deviceId, request);
     if (scope?.kind === "host" && (request.domains === undefined || request.domains.includes("catalog"))) await this.readHostRange();
     if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId) || view !== this.#agentView(deviceId)) return;

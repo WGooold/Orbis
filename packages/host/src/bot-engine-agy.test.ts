@@ -209,7 +209,53 @@ describe("AgyBotEngineAdapter", () => {
   });
 
   // Constructing the adapter and reading capabilities must remain lazy without waking AGY.
-  it("lazy-boots on first prompt, registers initial hidden session via peek, and exposes pre-boot capabilities", async () => {
+  // ACP may call back before the attachment promise yields a handle. A reset
+  // in that gap must isolate the new session from all three old callbacks.
+  it("rejects callbacks from an unresolved AGY attach across reset", async () => {
+    const dirs = await createDirs();
+    const fake = createFakeAgyRuntime();
+    const open = fake.runtime.openExternalSession.bind(fake.runtime);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    fake.runtime.openExternalSession = async input => {
+      const handle = await open(input);
+      if (fake.openCalls.length === 1) await gate;
+      return handle;
+    };
+    const adapter = new AgyBotEngineAdapter({
+      botId: "reviewer", botHome: dirs.botHome, stateDir: dirs.stateDir, mcpToken: "token",
+      resolveCwd: () => dirs.cwd, buildSystemPrompt: async () => "Foreman",
+      ensureAgyRuntime: async () => fake.runtime, peekAgyRuntime: () => fake.runtime,
+    });
+    const first = adapter.getCapabilities();
+    await vi.waitFor(() => expect(fake.sessions).toHaveLength(1));
+    await adapter.resetSession();
+    const current = await adapter.getCapabilities();
+    expect(adapter.getEngineSessionId()).toBe("agy:sess-2");
+    const events: BotEngineEvent[] = [];
+    adapter.subscribe(event => events.push(event));
+    const stale = fake.sessions[0]!;
+    stale.emitUpdate({ sessionUpdate: "config_option_update", configOptions: [{
+      type: "select", id: "model", category: "model", currentValue: "old", options: [{ value: "old", name: "Old" }],
+    }] });
+    expect(await stale.sendRequest("session/request_permission", {
+      toolCall: { toolCallId: "old", title: "mcp__orbis-bot__dispatch_worker", kind: "other" },
+      options: [{ optionId: "allow", kind: "allow_once", name: "Allow" }],
+    })).toEqual({ outcome: { outcome: "cancelled" } });
+    fake.openCalls[0]!.callbacks.onDisconnect?.("late disconnect");
+    release();
+    await first;
+    expect(stale.closeSpy).toHaveBeenCalledTimes(1);
+    expect(fake.sessions[1]!.closeSpy).not.toHaveBeenCalled();
+    expect(adapter.getCachedCapabilities()).toEqual(current);
+    expect(adapter.getEngineSessionId()).toBe("agy:sess-2");
+    expect(events).toEqual([]);
+    await adapter.close();
+  });
+
+  // Fleet summaries must stay passive. Concurrent menu reads should warm exactly
+  // one hidden attachment and learn both selectors without a user prompt.
+  it("warms the saved AGY session once on capability demand, not on a cached read", async () => {
     const dirs = await createDirs();
     const fake = createFakeAgyRuntime({ ready: true });
     const ensureAgyRuntime = vi.fn(async () => fake.runtime);
@@ -234,8 +280,18 @@ describe("AgyBotEngineAdapter", () => {
     expect(fake.openCalls).toHaveLength(0);
     expect(fake.hiddenSessionIds).toEqual(["agy:saved-42"]);
 
-    const caps = await adapter.getCapabilities();
+    expect(adapter.getCachedCapabilities().currentModel).toBeNull();
     expect(ensureAgyRuntime).not.toHaveBeenCalled();
+    const [caps, concurrent] = await Promise.all([adapter.getCapabilities(), adapter.getCapabilities()]);
+    expect(concurrent).toEqual(caps);
+    expect(ensureAgyRuntime).toHaveBeenCalledTimes(1);
+    expect(fake.openCalls).toHaveLength(1);
+    expect(fake.openCalls[0]?.sessionId).toBe("agy:saved-42");
+    expect(caps.currentModel).toBe("gemini-2.5-pro");
+    expect(caps.currentThinking).toBe("medium");
+    expect(caps.models).toHaveLength(2);
+    expect(caps.thinkingLevels).toHaveLength(3);
+    expect(await adapter.readPersistedTranscript()).toEqual([]);
     expect(caps.ready).toBe(true);
     expect(caps.currentPermissionMode).toBe("auto-edit");
     expect(caps.permissionModes).toEqual([

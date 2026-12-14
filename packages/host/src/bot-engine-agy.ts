@@ -358,6 +358,18 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
   }
 
   async getCapabilities(): Promise<BotEngineCapabilities> {
+    // ACP exposes its catalog only on attachment. Share the hidden Bot session
+    // with the first prompt; never create a throwaway conversation or send text.
+    if (!this.#closed && !this.#handle) {
+      const generation = this.#sessionGeneration;
+      try {
+        await this.#ensureSession();
+      } catch (error) {
+        if (!this.#closed && generation === this.#sessionGeneration) {
+          this.#lastError = error instanceof Error ? error.message : String(error);
+        }
+      }
+    }
     if (this.#handle && !this.#configOptions.model && !this.#configOptions.thinking) {
       this.#configOptions = this.#handle.configOptions ?? this.#configOptions;
     }
@@ -757,8 +769,8 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
 
   async #ensureSession(): Promise<AgyExternalSessionHandle> {
     if (this.#closed) throw new Error("engine_closed");
-    if (this.#handle) return this.#handle;
     if (this.#openingSession) return this.#openingSession;
+    if (this.#handle) return this.#handle;
 
     const openTask = this.#openSession();
     this.#openingSession = openTask;
@@ -797,13 +809,16 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
     const openAttempt = async (sessionId?: string): Promise<AgyExternalSessionHandle> => {
       let boundHandle: AgyExternalSessionHandle | null = null;
       let stale = false;
+      // ACP can invoke callbacks before openExternalSession returns its handle.
+      const obsolete = () => this.#closed || this.#sessionGeneration !== generation ||
+        stale || (boundHandle !== null && this.#handle !== boundHandle);
       const callbacks: AgyExternalSessionCallbacks = {
         onUpdate: (update) => {
-          if (stale || (boundHandle !== null && this.#handle !== boundHandle)) return;
+          if (obsolete()) return;
           this.#handleUpdate(update);
         },
         onRequest: (method, params) => {
-          if (stale || (boundHandle !== null && this.#handle !== boundHandle)) {
+          if (obsolete()) {
             return Promise.resolve(
               method === "session/request_permission" ? cancelPermissionResult() : { action: "cancel" },
             );
@@ -811,7 +826,7 @@ export class AgyBotEngineAdapter implements BotEngineAdapter {
           return this.#handleRequest(method, params);
         },
         onDisconnect: (reason) => {
-          if (stale || (boundHandle !== null && this.#handle !== boundHandle)) return;
+          if (obsolete()) return;
           this.#handleDisconnect(reason);
         },
       };

@@ -76,7 +76,7 @@ export class BotFleetManager {
   #callbacks: BotHostCallbacks | undefined;
   #providers: ProviderManager | undefined;
   #extensions: ExtensionManager | undefined;
-  #loaded = false;
+  #loading: Promise<void> | undefined;
   #registry: PersistedBotRegistry = { version: 1, bots: [] };
   #askHandler: BotFleetAskHandler | undefined;
   readonly #askDepth = new AsyncLocalStorage<number>();
@@ -784,9 +784,13 @@ export class BotFleetManager {
     }
   }
 
-  async #ensureLoaded(): Promise<void> {
-    if (this.#loaded) return;
-    this.#loaded = true;
+  #ensureLoaded(): Promise<void> {
+    // Warmup, foreground reads and runtime activation may race at startup.
+    // None may observe the constructor's default-only directory mid-read.
+    return this.#loading ??= this.#loadRegistry();
+  }
+
+  async #loadRegistry(): Promise<void> {
     try {
       const raw = JSON.parse(await readFile(this.#registryPath, "utf8")) as Partial<PersistedBotRegistry>;
       const entries = Array.isArray(raw.bots) ? raw.bots : [];

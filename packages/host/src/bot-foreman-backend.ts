@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename, extname, isAbsolute } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
   BotThinkingLevelSchema,
@@ -28,6 +29,7 @@ import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import type {
   BotEngineAdapter,
+  BotEngineCapabilities,
   BotEngineEvent,
   BotEngineInteractionReply,
   BotEngineInteractionRequest,
@@ -99,6 +101,8 @@ type ActiveBotSession = {
   pendingInteractions: Map<string, PendingEngineInteraction>;
   remoteResolvedInteractions: Set<string>;
   run: ActiveRun | undefined;
+  capabilityRevision: number;
+  lastCapabilities?: BotEngineCapabilities;
   unsubscribeEngine: () => void;
 };
 
@@ -244,6 +248,7 @@ export class BotForemanBackend {
   readonly kind = "pi" as const;
   readonly #options: BotForemanBackendOptions;
   readonly #active = new Map<string, ActiveBotSession>();
+  readonly #onlineGeneration = new Map<string, number>();
   readonly #ensuring = new Map<string, Promise<{ runtimeId: string; sessionId: string } | null>>();
   #sink: (event: RuntimeEvent, runtimeId: string) => void = () => {};
   #stopped = false;
@@ -371,7 +376,11 @@ export class BotForemanBackend {
     );
   }
 
-  async ensureBotOnline(botId?: string | null): Promise<{ runtimeId: string; sessionId: string } | null> {
+  ensureBotOnline(botId?: string | null): Promise<{ runtimeId: string; sessionId: string } | null> {
+    return this.#activateBot(botId, false);
+  }
+
+  async #activateBot(botId: string | null | undefined, reset: boolean): Promise<{ runtimeId: string; sessionId: string } | null> {
     if (this.#stopped) return null;
     const normalizedId = botId?.trim() || ORBIS_DEFAULT_BOT_ID;
     const runtimeId = botRuntimeId(normalizedId);
@@ -382,19 +391,36 @@ export class BotForemanBackend {
     const pending = this.#ensuring.get(runtimeId);
     if (pending) return pending;
 
+    const activation = this.#onlineGeneration.get(runtimeId);
+    const current = () => !this.#stopped && this.#onlineGeneration.get(runtimeId) === activation;
     const work = (async (): Promise<{ runtimeId: string; sessionId: string } | null> => {
       const manager = await this.#options.resolveBotManager(normalizedId);
-      if (!manager) return null;
+      if (!manager || !current()) return null;
+      const generation = manager.engineSessionGeneration;
+      const valid = () => current() && manager.engineSessionGeneration === generation;
+      // A cold reset owns the activation slot throughout cleanup. Neither a
+      // concurrent subscription nor an old restore can announce pre-reset data.
+      if (reset) {
+        const adapter = await manager.ensureEngineAdapter();
+        if (!valid() || manager.engineAdapter !== adapter) return null;
+        await adapter.resetSession();
+        if (!valid()) return null;
+      }
       const config = await manager.readIdentityConfig();
-      if (!config.enabled) return null;
+      if (!config.enabled || !valid()) return null;
       await manager.ensureHome();
 
       const adapter = await manager.ensureEngineAdapter();
+      if (!valid()) return null;
       if (config.engineKind === "orbis") {
         await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
         await manager.coreEngine.probeModel().catch(() => null);
       }
       const restored = await adapter.readPersistedTranscript();
+      // A cold state read can overlap disable, delete, switch or Host shutdown.
+      // Keep the final check and publication synchronous after the last await.
+      if (!(await manager.isEnabled()) || !valid() || manager.engineAdapter !== adapter ||
+          manager.engineKind !== config.engineKind) return null;
       const entries = this.#buildRestoredEntries(normalizedId, manager, restored);
 
       const source = new RecoverableSessionSource(runtimeId, (event) => this.#sink(event, runtimeId), {
@@ -423,10 +449,11 @@ export class BotForemanBackend {
         pendingInteractions: new Map(),
         remoteResolvedInteractions: new Set(),
         run: undefined,
+        capabilityRevision: 0,
         unsubscribeEngine: () => {},
       };
 
-      session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+      this.#subscribeEngine(session);
       this.#active.set(runtimeId, session);
       source.transaction(() => {
         source.reconcile(entries, entries.at(-1)?.entryId ?? null);
@@ -436,7 +463,7 @@ export class BotForemanBackend {
       this.announce(runtimeId);
       return { runtimeId, sessionId: runtimeId };
     })().finally(() => {
-      this.#ensuring.delete(runtimeId);
+      if (this.#ensuring.get(runtimeId) === work) this.#ensuring.delete(runtimeId);
     });
 
     this.#ensuring.set(runtimeId, work);
@@ -460,10 +487,15 @@ export class BotForemanBackend {
 
   async refreshBotMetadata(botId: string): Promise<void> {
     const runtimeId = botRuntimeId(botId);
+    const activation = this.#onlineGeneration.get(runtimeId);
     const session = this.#active.get(runtimeId);
     const manager = session?.manager ?? (await this.#options.resolveBotManager(botId));
     if (!manager) return;
+    const generation = manager.engineSessionGeneration;
+    const current = () => !this.#stopped && this.#onlineGeneration.get(runtimeId) === activation &&
+      manager.engineSessionGeneration === generation && this.#active.get(runtimeId) === session;
     const config = await manager.readIdentityConfig();
+    if (!current()) return;
     if (!config.enabled) {
       await this.takeBotOffline(botId, "bot_disabled");
       return;
@@ -473,14 +505,18 @@ export class BotForemanBackend {
       return;
     }
     const adapter = await manager.ensureEngineAdapter();
+    const ownsAdapter = () => current() && manager.engineAdapter === adapter && manager.engineKind === config.engineKind;
+    if (!ownsAdapter()) return;
     if (session.adapter !== adapter || session.engineKind !== config.engineKind) {
       session.unsubscribeEngine();
       session.pendingInteractions.clear();
       session.remoteResolvedInteractions.clear();
       session.adapter = adapter;
       session.engineKind = config.engineKind;
-      session.unsubscribeEngine = adapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+      this.#subscribeEngine(session);
       const restored = await adapter.readPersistedTranscript();
+      // The same runtime can now belong to a different engine or reset session.
+      if (!ownsAdapter() || session.adapter !== adapter) return;
       session.entries = this.#buildRestoredEntries(session.botId, manager, restored);
       session.source.transaction(() => {
         session.source.reconcile(session.entries, session.entries.at(-1)?.entryId ?? null);
@@ -493,6 +529,7 @@ export class BotForemanBackend {
       await manager.coreEngine.setThinkingLevel(config.thinkingLevel);
       await manager.coreEngine.probeModel().catch(() => null);
     }
+    if (!ownsAdapter() || session.adapter !== adapter) return;
     session.botName = config.name;
     session.selectedModel =
       config.engineKind === "orbis"
@@ -519,56 +556,74 @@ export class BotForemanBackend {
 
   async resetBotSession(botId: string): Promise<void> {
     const runtimeId = botRuntimeId(botId);
+    this.#invalidateActivation(runtimeId);
     const session = this.#active.get(runtimeId);
-    const manager = session?.manager ?? (await this.#options.resolveBotManager(botId));
-    if (session) {
-      this.#declineQueue(session);
-      const activeRun = session.run;
-      if (activeRun) {
-        activeRun.stopping = true;
-        await session.adapter.abort().catch(() => undefined);
-        if (session.run === activeRun) {
-          this.#finishRun(session, "cancelled");
-        }
-      }
-      session.pendingInteractions.clear();
-      session.remoteResolvedInteractions.clear();
+    if (!session) {
+      await this.#activateBot(botId, true);
+      return;
     }
-    const nextAdapter = manager ? await manager.ensureEngineAdapter() : undefined;
-    if (session && manager && nextAdapter) {
-      if (session.adapter !== nextAdapter || session.engineKind !== manager.engineKind) {
-        session.unsubscribeEngine();
+    const { manager } = session;
+    const activation = this.#onlineGeneration.get(runtimeId);
+    const generation = manager.engineSessionGeneration;
+    const current = () => !this.#stopped && this.#onlineGeneration.get(runtimeId) === activation &&
+      this.#active.get(runtimeId) === session && manager.engineSessionGeneration === generation;
+    this.#declineQueue(session);
+    const activeRun = session.run;
+    if (activeRun) {
+      activeRun.stopping = true;
+      await session.adapter.abort().catch(() => undefined);
+      if (session.run === activeRun) {
+        this.#finishRun(session, "cancelled");
+      }
+    }
+    session.pendingInteractions.clear();
+    session.remoteResolvedInteractions.clear();
+    const nextAdapter = await manager.ensureEngineAdapter();
+    if (!current() || manager.engineAdapter !== nextAdapter) return;
+    session.capabilityRevision++;
+    session.unsubscribeEngine();
+    try {
+      await nextAdapter.resetSession();
+    } finally {
+      // The ledger generation already changed. Even if transcript cleanup
+      // fails, a still-live adapter must be able to announce future changes.
+      if (current() && manager.engineAdapter === nextAdapter) {
         session.adapter = nextAdapter;
         session.engineKind = manager.engineKind;
-        session.unsubscribeEngine = nextAdapter.subscribe((ev) => this.#handleEngineEvent(session, ev));
+        this.#subscribeEngine(session);
       }
     }
-    await nextAdapter?.resetSession();
-    if (session && manager) {
-      const config = await manager.readIdentityConfig();
-      session.botName = config.name;
-      session.engineKind = config.engineKind;
-      session.selectedModel =
-        config.engineKind === "orbis"
-          ? (config.modelId ?? "auto")
-          : (session.adapter.getCachedCapabilities().currentModel ?? "");
-      session.projectDirs = config.projectDirs;
-      session.entries = [];
-      session.receipts.clear();
-      session.deliveries.clear();
-      session.source.transaction(() => {
-        session.source.reconcile([], null);
-        session.source.setAvailability(true, true);
-      });
-      session.source.flushPending();
-      this.#send(session, { type: "interaction.snapshot", requests: [] });
-      this.#publishMetadata(session);
-      void this.#emitCapabilities(session);
-    }
+    const config = await manager.readIdentityConfig();
+    if (!current() || manager.engineAdapter !== nextAdapter) return;
+    if (!config.enabled) return this.takeBotOffline(botId, "bot_disabled");
+    session.botName = config.name;
+    session.engineKind = config.engineKind;
+    session.selectedModel =
+      config.engineKind === "orbis"
+        ? (config.modelId ?? "auto")
+        : (session.adapter.getCachedCapabilities().currentModel ?? "");
+    session.projectDirs = config.projectDirs;
+    session.entries = [];
+    session.receipts.clear();
+    session.deliveries.clear();
+    session.source.transaction(() => {
+      session.source.reconcile([], null);
+      session.source.setAvailability(true, true);
+    });
+    session.source.flushPending();
+    this.#send(session, { type: "interaction.snapshot", requests: [] });
+    this.#publishMetadata(session);
+    void this.#emitCapabilities(session);
+  }
+
+  #invalidateActivation(runtimeId: string): void {
+    this.#onlineGeneration.set(runtimeId, (this.#onlineGeneration.get(runtimeId) ?? 0) + 1);
+    this.#ensuring.delete(runtimeId);
   }
 
   async takeBotOffline(botId: string, reason = "bot_offline"): Promise<void> {
     const runtimeId = botRuntimeId(botId);
+    this.#invalidateActivation(runtimeId);
     const session = this.#active.get(runtimeId);
     if (!session) return;
     session.unsubscribeEngine();
@@ -656,6 +711,7 @@ export class BotForemanBackend {
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    for (const runtimeId of this.#ensuring.keys()) this.#invalidateActivation(runtimeId);
     const ids = [...this.#active.values()].map((s) => s.botId);
     for (const botId of ids) {
       await this.takeBotOffline(botId, "host_stopping");
@@ -1104,17 +1160,30 @@ export class BotForemanBackend {
     this.#send(session, started);
   }
 
+  #subscribeEngine(session: ActiveBotSession): void {
+    const { manager, adapter } = session;
+    const generation = manager.engineSessionGeneration;
+    delete session.lastCapabilities;
+    session.unsubscribeEngine = adapter.subscribe((event) => {
+      if (manager.engineSessionGeneration !== generation || session.adapter !== adapter ||
+          this.#stopped || this.#active.get(session.runtimeId) !== session) return;
+      this.#handleEngineEvent(session, event);
+    });
+  }
+
   #handleEngineEvent(session: ActiveBotSession, event: BotEngineEvent): void {
     if (event.type === "session_bound") {
-      void session.manager.recordExternalEngineSession(event.engineSessionId).catch(() => undefined);
+      void session.manager.recordExternalEngineSession(event.engineSessionId, session.adapter).catch(() => undefined);
       return;
     }
     if (event.type === "capabilities_changed") {
+      session.lastCapabilities = event.capabilities;
       if (session.engineKind !== "orbis") {
-        session.selectedModel = event.capabilities.currentModel ?? session.selectedModel;
+        session.selectedModel = event.capabilities.currentModel ?? "";
       }
       this.#publishMetadata(session);
-      void this.#emitCapabilities(session);
+      this.#options.onBotStateChanged?.(session.botId);
+      void this.#emitCapabilities(session, false);
       return;
     }
     if (event.type === "interaction_request") {
@@ -1369,15 +1438,31 @@ export class BotForemanBackend {
     }
   }
 
-  async #emitCapabilities(session: ActiveBotSession): Promise<void> {
+  async #emitCapabilities(session: ActiveBotSession, probe = true): Promise<void> {
     const adapter = session.adapter;
-    const [caps, installedSkills] = await Promise.all([
-      adapter.getCapabilities().catch(() => adapter.getCachedCapabilities()),
-      session.manager.listInstalledSkills(),
-    ]);
-    if (this.#stopped || this.#active.get(session.runtimeId) !== session || session.adapter !== adapter) {
-      return;
+    const revision = ++session.capabilityRevision;
+    const generation = session.manager.engineSessionGeneration;
+    const current = () => !this.#stopped && this.#active.get(session.runtimeId) === session &&
+      session.manager.engineSessionGeneration === generation && session.manager.engineAdapter === adapter &&
+      session.adapter === adapter;
+    if (probe) {
+      const before = adapter.getCachedCapabilities();
+      // Do not block the permission menu on a native probe. Some adapters fill
+      // their cache without emitting capabilities_changed (notably Claude/Pi).
+      void adapter.getCapabilities().then(() => {
+        // A permission change supersedes a pending menu render, not a catalog
+        // probe for this same engine. Merge using the latest complete cache.
+        if (!current()) return;
+        const capabilities = adapter.getCachedCapabilities();
+        if (isDeepStrictEqual(before, capabilities) || isDeepStrictEqual(session.lastCapabilities, capabilities)) return;
+        this.#handleEngineEvent(session, { type: "capabilities_changed", capabilities });
+      }).catch(() => undefined);
     }
+    const installedSkills = await session.manager.listInstalledSkills().catch(() => []);
+    if (!current() || session.capabilityRevision !== revision) return;
+    // Read the latest cache *after* async I/O: a selection or probe may have
+    // completed in the meantime, even with the very same adapter instance.
+    const caps = adapter.getCachedCapabilities();
     const commands: RuntimeSlashCommand[] = [];
     const modelOptions = (caps.models ?? [])
       .filter((opt) => opt.value.length > 0 && opt.label.length > 0)
@@ -1553,7 +1638,9 @@ export class BotForemanBackend {
   }
 
   #publishMetadata(session: ActiveBotSession): void {
-    this.onMetadataChange?.(this.#metadata(session));
+    if (!this.#stopped && this.#active.get(session.runtimeId) === session) {
+      this.onMetadataChange?.(this.#metadata(session));
+    }
   }
 
   #send(session: ActiveBotSession, event: RuntimeEvent): void {

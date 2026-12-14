@@ -33,6 +33,7 @@ import { ClaudeBackend, PiBackend } from "./agent-backend.js";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
 import { createBackgroundRunPower } from "./bot-power.js";
 import { BotFleetManager } from "./bot-fleet.js";
+import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { BotManager } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import type { CodexAppServer } from "./codex-daemon.js";
@@ -1506,6 +1507,132 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const firstUserMsg = (entries[0]!["data"] as Record<string, unknown>)["message"] as Record<string, unknown>;
     const firstUserContent = (firstUserMsg["content"] as Array<Record<string, unknown>>)[0]!;
     expect(firstUserContent["text"]).toBe("帮我巡检一下当前电脑工作台");
+  });
+
+  // Both foremen keep their identity across an engine change. Only the selected Bot's live
+  // subscription should acquire the new controls; reopening must read the same facts.
+  it("publishes external engine controls to default and secondary Bot subscribers before the first prompt", async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), "orbis-engine-switch-"));
+    tempDirs.push(stateDir);
+    const { resolver } = makeFauxResolver();
+    const fleet = new BotFleetManager(stateDir, { modelResolver: resolver });
+    let opened = 0;
+    const client: AcpConnection = { supportsClose: true, onNotification: undefined, onExit: undefined, onRequest: undefined,
+      stop: vi.fn(async () => {}), notify: vi.fn(), request: async method => {
+        if (method === "session/list") return { sessions: [] };
+        if (method === "session/close") return {};
+        if (method !== "session/new") throw new Error(method);
+        return { sessionId: `bot-${++opened}`, configOptions: [
+          { id: "m", category: "model", type: "select", currentValue: "neon",
+            options: [{ value: "neon", name: "Neon" }, { value: "other", name: "Other" }] },
+          { id: "t", category: "thought_level", type: "select", currentValue: "small",
+            options: [{ value: "large", name: "High" }, { value: "small", name: "Low" }] },
+        ] };
+      } };
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "dev-1",
+          devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+          pskRoot: toBase64Url(psk),
+          label: "Phone",
+          createdAt: 1,
+          revoked: false,
+        },
+      ],
+    });
+
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      botManager: fleet,
+      agentEnablement: new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {}),
+      agyCredentialConfigured: () => true, createAgyRuntime: () => new AgyRuntime(async () => client),
+    });
+    await activeHost.start();
+
+    const phone = new MemoryPhone("dev-1", identity.hostId, psk);
+    await phone.openHandshake();
+    await phone.waitFor((m) => m.type === "device.ready");
+    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    await phone.waitFor(
+      (m) =>
+        m.type === "device.ready" &&
+        Array.isArray(m["deviceFeatures"]) &&
+        (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT),
+    );
+
+    // Simulate a directory that has not attached the secondary runtime yet.
+    // The first subscription must activate reviewer, not route to default.
+    const delayed = vi.spyOn(BotForemanBackend.prototype, "ensureBotOnline").mockResolvedValue(null);
+    try {
+      phone.send({ type: "host.bot.create", requestId: "create", name: "Reviewer", engineKind: "agy" });
+      expect(await phone.waitFor(m => m.requestId === "create")).toMatchObject({ status: "applied", snapshot: { botId: "reviewer" } });
+      // A persisted external engine must expose permission management on the
+      // very first state read, even if directory warmup never reached this Bot.
+      expect((await fleet.read("reviewer")).engineKind).toBe("agy");
+      expect(opened).toBe(0);
+    } finally {
+      delayed.mockRestore();
+    }
+    for (const botId of ["reviewer", "default"]) {
+      const runtimeId = botId === "default" ? "orbis-bot" : "orbis-bot:reviewer";
+      const subscribe = (requestId: string) => phone.send({ type: "agent.state.request", scope: "agent", subscribe: true,
+        runtimeId, sessionId: runtimeId, requestId, stateFormat: "compact-v2", known: [],
+        domains: ["identity", "execution", "interactions", "capabilities", "delivery", "model", "context", "permissions"] });
+      const configure = async (engineKind: "orbis" | "agy") => {
+        const expectedRevision = (await fleet.read(botId)).revision;
+        phone.send({ type: "host.bot.configure", botId, expectedRevision, engineKind, requestId: `switch-${botId}-${engineKind}` });
+      };
+      const facts = new Map<string, unknown>();
+      const collect = (requestId: string, done: () => boolean) => phone.waitFor(m => {
+        if (m.requestId !== requestId || m.type !== "agent.state.snapshot") return false;
+        expect([m.runtimeId, m.sessionId]).toEqual([runtimeId, runtimeId]);
+        for (const row of m.domains as { domain: string; availability: string; value: unknown }[]) {
+          if (row.availability === "ready") facts.set(row.domain, row.value);
+        }
+        return done();
+      });
+      subscribe(botId);
+      if (botId === "reviewer") {
+        await collect(botId, () => !!facts.get("permissions") && (facts.get("model") as { provider?: string })?.provider === "agy");
+        expect(facts.get("permissions")).toMatchObject({ management: { settings: [{ id: "mode", currentValue: "ask" }] } });
+        expect(fleet.defaultManager.engineKind).toBe("orbis");
+        await configure("orbis");
+        await collect(botId, () => facts.get("permissions") === null);
+      } else {
+        await collect(botId, () => facts.has("permissions") && facts.has("model"));
+      }
+      expect(facts.get("permissions")).toBeNull();
+      await configure("agy");
+      await collect(botId, () => !!facts.get("permissions") && (facts.get("model") as { provider?: string })?.provider === "agy");
+      expect(facts.get("model")).toMatchObject({ id: "neon", thinkingLevel: "small" });
+      expect(facts.get("permissions")).toMatchObject({ management: { settings: [{ id: "mode", currentValue: "ask" }] } });
+      expect(await phone.waitFor(m => m.type === "host.bot.snapshot" &&
+        (m.snapshot as { botId: string }).botId === botId && (m.snapshot as { modelLabel: string }).modelLabel === "Neon"))
+        .toMatchObject({ snapshot: { botId, engineKind: "agy", runtimeId } });
+
+      // A fresh compact baseline, without any cached version, must expose all three menus.
+      facts.clear();
+      const reopened = `read-${botId}`;
+      subscribe(reopened);
+      await collect(reopened, () => facts.has("capabilities") && facts.has("permissions") && facts.has("model"));
+      expect(facts.get("capabilities")).toMatchObject({ model: { name: "model" }, thinking: { name: "thinking" }, permission: { name: "permission" } });
+      expect(facts.get("permissions")).toMatchObject({ approvalPolicy: "ask" });
+      expect(facts.get("model")).toMatchObject({ provider: "agy", thinkingLevel: "small" });
+      await configure("orbis");
+      await collect(reopened, () => facts.get("permissions") === null);
+      expect((await fleet.read(botId)).engineKind).toBe("orbis");
+    }
+    expect(opened).toBe(3);
   });
 
   it("supports multi-bot E2EE creation, independent Pi Core runtimes (orbis-bot:<id>), and clean runtime.offline on delete", async () => {

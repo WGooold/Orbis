@@ -506,7 +506,15 @@ export class AgentStateFacts {
     if (touched.has("identity")) commitValue("identity", { source, availability: "ready", completeness: "complete", value: { ...metadata, hostId: this.#hostId, agentKind: session.agentKind, sessionId: session.sessionId } });
     if (touched.has("availability")) commitValue("availability", { source, availability: "ready", completeness: "complete", value: { connected: true, runtimeId: session.runtimeId, reason: null } });
     if (touched.has("workspaceRef")) commitValue("workspaceRef", { source, availability: metadata?.cwd ? "ready" : "unknown", completeness: "complete", value: metadata?.cwd ? { workspaceId: createHash("sha256").update(metadata.cwd).digest("hex"), cwd: metadata.cwd } : null });
-    if (touched.has("providerBinding")) commitValue("providerBinding", { source, availability: metadata?.model ? "ready" : "unknown", completeness: "complete", value: metadata?.model ? { provider: metadata.model.provider, modelId: metadata.model.id } : null });
+    // A foreman supplies the complete engine selection, even when its first native
+    // catalog is pending. The same runtime/session may have just changed engines.
+    // Only an explicit ready + complete null revokes the previous projection (ADR-0032).
+    const absentSelection = metadata?.botRole === "foreman"
+      ? { source, availability: "ready", completeness: "complete", value: null } as const
+      : { source, availability: "unknown", completeness: "unknown", value: null } as const;
+    if (touched.has("providerBinding")) commitValue("providerBinding", metadata?.model
+      ? { source, availability: "ready", completeness: "complete", value: { provider: metadata.model.provider, modelId: metadata.model.id } }
+      : { ...absentSelection, completeness: "complete" });
 
     if (touched.has("execution")) {
       const execution: AgentExecutionState = {
@@ -524,7 +532,7 @@ export class AgentStateFacts {
     if (touched.has("model")) {
       const model = metadata?.model;
       commitValue("model", model === undefined
-        ? { source, availability: "unknown", completeness: "unknown", value: null }
+        ? absentSelection
         : {
           source, availability: "ready", completeness: "complete",
           value: {
@@ -551,7 +559,7 @@ export class AgentStateFacts {
     if (touched.has("permissions")) {
       const permissions = permissionsValue(metadata);
       commitValue("permissions", permissions === null
-        ? { source, availability: "unknown", completeness: "unknown", value: null }
+        ? absentSelection
         : { source, availability: "ready", completeness: "complete", value: permissions });
     }
 

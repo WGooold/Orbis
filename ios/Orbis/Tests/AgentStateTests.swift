@@ -31,7 +31,7 @@ struct AgentStateTests {
         func receive(_ domains: [[String: Any]], epoch: String = "epoch", unchanged: [String] = [], request: [String: Any]? = nil) {
             let read = request ?? self.request
             var payload: [String: Any] = ["type": "agent.state.snapshot", "scope": "agent", "requestId": read["requestId"]!,
-                "runtimeId": "runtime", "sessionId": "session", "agentKind": read["agentKind"] ?? "pi", "modelEpoch": epoch,
+                "runtimeId": read["runtimeId"] ?? "runtime", "sessionId": read["sessionId"] ?? "session", "agentKind": read["agentKind"] ?? "pi", "modelEpoch": epoch,
                 "domains": domains, "missing": [], "truncated": false, "unchanged": unchanged]
             payload["stateFormat"] = read["stateFormat"]
             state.consume(payload)
@@ -45,6 +45,25 @@ struct AgentStateTests {
     private func question(_ id: String = "question") -> [String: Any] {
         ["requestId": id, "extensionId": "extension", "kind": "select", "title": "Choose", "expiresAt": 9999999999999,
          "options": [["value": "yes", "label": "Yes"]]]
+    }
+
+    // Foremen retain controls without a mounted page; complete null is a reset,
+    // not a transient unknown carrying forward the old engine's selections.
+    @Test func botControlsSurviveChatReleaseAndClearOnEngineReset() {
+        let h = Harness()
+        for id in ["orbis-bot", "orbis-bot:reviewer"] {
+            h.runtime = RuntimeSummary(runtimeId: id, name: "Bot", cwd: "/bot", status: "idle", sessionId: id, agentKind: "pi")
+            let lease = h.state.retainInterest(runtime: h.runtime, domains: AgentState.chatDomains)!
+            h.state.releaseInterest(lease, currentRuntime: h.runtime)
+            #expect(h.request["runtimeId"] as? String == id && h.request["sessionId"] as? String == id)
+            #expect(Set(h.request["domains"] as? [String] ?? []) == AgentState.homeDomains.union(["model", "permissions"]))
+            h.receive([domain("model", ["provider": "agy", "id": "neon", "thinkingLevel": "high"]),
+                       domain("permissions", ["management": ["summary": "Ask", "details": "Detail", "tone": "restricted", "settings": []] as [String: Any]])])
+            #expect(h.runtime.permissionManagement?.summary == "Ask")
+            #expect(h.runtime.thinkingLevel == "high")
+            h.receive([domain("model", NSNull(), revision: 2), domain("permissions", NSNull(), revision: 2)])
+            #expect(h.runtime.permissionManagement == nil && h.runtime.model == nil && h.runtime.thinkingLevel == nil)
+        }
     }
 
     // FT-G03: verify the actual request lifecycle, not just the domain set helper.
