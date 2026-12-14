@@ -83,6 +83,7 @@ type ActiveRun = {
 type PendingEngineInteraction = {
   request: BotEngineInteractionRequest;
   expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 type ActiveBotSession = {
@@ -115,6 +116,8 @@ export interface BotForemanBackendOptions {
   resolveBotManager: (botId: string) => Promise<BotManager | null>;
   listBotManagers: () => Promise<readonly BotManager[]>;
   onBotStateChanged?: (botId: string) => void;
+  /** Override pending interaction expiry window (defaults to 10 minutes). */
+  interactionTtlMs?: number;
 }
 
 const IMAGE_MIME_BY_EXT: Record<string, string> = {
@@ -294,6 +297,7 @@ export class BotForemanBackend {
     if (!runtimeId) return "offline";
     const session = this.#active.get(runtimeId);
     if (!session) return "offline";
+    this.#pruneExpiredInteractions(session);
     if (session.pendingInteractions.size > 0) return "needs_you";
     return session.run ? "running" : "idle";
   }
@@ -306,12 +310,8 @@ export class BotForemanBackend {
   syncNotifications(runtimeId: string): void {
     const session = this.#active.get(runtimeId);
     if (session) {
-      this.#send(session, {
-        type: "interaction.snapshot",
-        requests: [...session.pendingInteractions.values()].map((item) =>
-          toWireInteractionRequest(session.runtimeId, item),
-        ),
-      });
+      this.#pruneExpiredInteractions(session);
+      this.#sendInteractionSnapshot(session);
     }
   }
 
@@ -324,6 +324,7 @@ export class BotForemanBackend {
           ? [this.#active.get(runtimeId)!]
           : [];
     for (const session of targets) {
+      this.#pruneExpiredInteractions(session);
       void this.#emitCapabilities(session);
       this.#send(session, {
         type: "delivery.snapshot",
@@ -336,12 +337,7 @@ export class BotForemanBackend {
         })),
         complete: true,
       });
-      this.#send(session, {
-        type: "interaction.snapshot",
-        requests: [...session.pendingInteractions.values()].map((item) =>
-          toWireInteractionRequest(session.runtimeId, item),
-        ),
-      });
+      this.#sendInteractionSnapshot(session);
     }
   }
 
@@ -532,8 +528,7 @@ export class BotForemanBackend {
     if (!ownsAdapter()) return;
     if (session.adapter !== adapter || session.engineKind !== config.engineKind) {
       session.unsubscribeEngine();
-      session.pendingInteractions.clear();
-      session.remoteResolvedInteractions.clear();
+      this.#clearPendingInteractions(session);
       session.adapter = adapter;
       session.engineKind = config.engineKind;
       this.#subscribeEngine(session);
@@ -599,8 +594,7 @@ export class BotForemanBackend {
         this.#finishRun(session, "cancelled");
       }
     }
-    session.pendingInteractions.clear();
-    session.remoteResolvedInteractions.clear();
+    this.#clearPendingInteractions(session);
     const nextAdapter = await manager.ensureEngineAdapter();
     if (!current() || manager.engineAdapter !== nextAdapter) return;
     session.capabilityRevision++;
@@ -650,8 +644,7 @@ export class BotForemanBackend {
     const session = this.#active.get(runtimeId);
     if (!session) return;
     session.unsubscribeEngine();
-    session.pendingInteractions.clear();
-    session.remoteResolvedInteractions.clear();
+    this.#clearPendingInteractions(session);
     this.#declineQueue(session);
     const activeRun = session.run;
     if (activeRun) {
@@ -844,6 +837,7 @@ export class BotForemanBackend {
       }
 
       case "interaction.respond": {
+        this.#pruneExpiredInteractions(session);
         const pending = session.pendingInteractions.get(command.requestId);
         if (!pending || !session.adapter.respondInteraction) {
           this.#result(session, commandId, "failure", "interaction_not_found");
@@ -859,15 +853,10 @@ export class BotForemanBackend {
               this.#result(session, commandId, "failure", "interaction_not_found");
               return;
             }
-            if (session.pendingInteractions.delete(command.requestId)) {
+            if (this.#removePendingInteraction(session, command.requestId)) {
               session.remoteResolvedInteractions.delete(command.requestId);
               this.#send(session, { type: "interaction.resolved", requestId: command.requestId, source: "remote" });
-              this.#send(session, {
-                type: "interaction.snapshot",
-                requests: [...session.pendingInteractions.values()].map((item) =>
-                  toWireInteractionRequest(session.runtimeId, item),
-                ),
-              });
+              this.#sendInteractionSnapshot(session);
               this.#publishMetadata(session);
               this.#options.onBotStateChanged?.(session.botId);
             }
@@ -992,6 +981,7 @@ export class BotForemanBackend {
   }
 
   #handleUserMessage(session: ActiveBotSession, commandId: string, command: PromptCommand): void {
+    this.#pruneExpiredInteractions(session);
     if (!command.text.trim()) {
       this.#result(session, commandId, "failure", "empty_message");
       return;
@@ -1214,11 +1204,7 @@ export class BotForemanBackend {
       return;
     }
     if (event.type === "interaction_request") {
-      const entry: PendingEngineInteraction = {
-        request: event.request,
-        expiresAt: Date.now() + DEFAULT_INTERACTION_TTL_MS,
-      };
-      session.pendingInteractions.set(event.request.requestId, entry);
+      const entry = this.#schedulePendingInteraction(session, event.request);
       this.#send(session, {
         type: "interaction.requested",
         request: toWireInteractionRequest(session.runtimeId, entry),
@@ -1228,16 +1214,11 @@ export class BotForemanBackend {
       return;
     }
     if (event.type === "interaction_resolved") {
-      const existed = session.pendingInteractions.delete(event.requestId);
+      const existed = this.#removePendingInteraction(session, event.requestId);
       const source = session.remoteResolvedInteractions.delete(event.requestId) ? "remote" : "local";
       if (existed) {
         this.#send(session, { type: "interaction.resolved", requestId: event.requestId, source });
-        this.#send(session, {
-          type: "interaction.snapshot",
-          requests: [...session.pendingInteractions.values()].map((item) =>
-            toWireInteractionRequest(session.runtimeId, item),
-          ),
-        });
+        this.#sendInteractionSnapshot(session);
         this.#publishMetadata(session);
         this.#options.onBotStateChanged?.(session.botId);
       }
@@ -1698,6 +1679,76 @@ export class BotForemanBackend {
       steerSupported: true,
       botRole: "foreman",
     };
+  }
+
+  #schedulePendingInteraction(
+    session: ActiveBotSession,
+    request: BotEngineInteractionRequest,
+  ): PendingEngineInteraction {
+    this.#removePendingInteraction(session, request.requestId);
+    const rawTtl = this.#options.interactionTtlMs;
+    const ttlMs =
+      typeof rawTtl === "number" && Number.isFinite(rawTtl) && rawTtl > 0
+        ? Math.floor(rawTtl)
+        : DEFAULT_INTERACTION_TTL_MS;
+    const expiresAt = Date.now() + ttlMs;
+    const timer = setTimeout(() => {
+      this.#expireInteraction(session, request.requestId);
+    }, ttlMs);
+    timer.unref?.();
+    const entry: PendingEngineInteraction = { request, expiresAt, timer };
+    session.pendingInteractions.set(request.requestId, entry);
+    return entry;
+  }
+
+  #removePendingInteraction(session: ActiveBotSession, requestId: string): boolean {
+    const existing = session.pendingInteractions.get(requestId);
+    if (!existing) return false;
+    clearTimeout(existing.timer);
+    session.pendingInteractions.delete(requestId);
+    return true;
+  }
+
+  #clearPendingInteractions(session: ActiveBotSession): void {
+    for (const entry of session.pendingInteractions.values()) {
+      clearTimeout(entry.timer);
+    }
+    session.pendingInteractions.clear();
+    session.remoteResolvedInteractions.clear();
+  }
+
+  #expireInteraction(session: ActiveBotSession, requestId: string): void {
+    if (this.#stopped || this.#active.get(session.runtimeId) !== session) return;
+    if (!this.#removePendingInteraction(session, requestId)) return;
+    session.remoteResolvedInteractions.delete(requestId);
+    const adapter = session.adapter;
+    this.#send(session, { type: "interaction.cancelled", requestId, reason: "timeout" });
+    this.#sendInteractionSnapshot(session);
+    this.#publishMetadata(session);
+    this.#options.onBotStateChanged?.(session.botId);
+    void adapter.respondInteraction?.(requestId, { decision: "cancel" }).catch(() => undefined);
+  }
+
+  #pruneExpiredInteractions(session: ActiveBotSession, now = Date.now()): void {
+    if (session.pendingInteractions.size === 0) return;
+    const expiredIds: string[] = [];
+    for (const [requestId, entry] of session.pendingInteractions) {
+      if (entry.expiresAt <= now) {
+        expiredIds.push(requestId);
+      }
+    }
+    for (const requestId of expiredIds) {
+      this.#expireInteraction(session, requestId);
+    }
+  }
+
+  #sendInteractionSnapshot(session: ActiveBotSession): void {
+    this.#send(session, {
+      type: "interaction.snapshot",
+      requests: [...session.pendingInteractions.values()].map((item) =>
+        toWireInteractionRequest(session.runtimeId, item),
+      ),
+    });
   }
 
   #publishMetadata(session: ActiveBotSession): void {

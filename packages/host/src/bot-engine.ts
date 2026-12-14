@@ -126,18 +126,10 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "toggle_skill",
 ]);
 
-const ORBIS_MCP_UNAMBIGUOUS_PREFIXES = [
-  "mcp__orbis_bot__",
-  "mcp__orbis-bot__",
-  "orbis_bot__",
-  "orbis-bot__",
-  "orbis_bot/",
-  "orbis-bot/",
-  "orbis_bot:",
-  "orbis-bot:",
-  "orbis_bot.",
-  "orbis-bot.",
-] as const;
+const ORBIS_MCP_SERVER_NAME_RE = /^orbis[-_]bot(?:[-_][0-9a-f]{6,64})?$/i;
+
+const ORBIS_MCP_DELIMITED_RE =
+  /^(?:mcp__)?orbis[-_]bot(?:[-_][0-9a-f]{6,64})?(?:__|[:/.])(.+)$/i;
 
 const ORBIS_MCP_TOOL_PREFIXES = [
   "mcp_orbis_bot_",
@@ -146,24 +138,41 @@ const ORBIS_MCP_TOOL_PREFIXES = [
   "orbis-bot_",
 ] as const;
 
+const AGY_MCP_FINGERPRINT_PREFIX_RE = /^[0-9a-f]{6,64}[-_](.+)$/i;
+
+/**
+ * Recognizes Orbis's own MCP server name across Claude/Codex (`orbis_bot`),
+ * AGY raw (`orbis-bot`), and AGY's fingerprinted ACP assignment (`orbis-bot_<hex>`).
+ */
+export function isOrbisBotMcpServerName(serverName: string): boolean {
+  const trimmed = serverName.trim();
+  return trimmed.length > 0 && ORBIS_MCP_SERVER_NAME_RE.test(trimmed);
+}
+
 /**
  * Recognizes Orbis's own foreman MCP tools across Claude (`mcp__orbis_bot__*` / `mcp__orbis-bot__*`),
- * Codex (`orbis_bot` server or `mcp__orbis_bot__*`), and AGY (`orbis-bot` / `orbis_bot` prefixes)
+ * Codex (`orbis_bot` server or `mcp__orbis_bot__*`), and AGY (`orbis-bot` / `orbis_bot` prefixes,
+ * including AGY's fingerprinted server assignments such as `mcp_orbis-bot_<hex>_<tool>`)
  * so engine adapters can auto-approve Orbis MCP tools while still forwarding shell/file/third-party
  * tool approvals (including bare unprefixed names) to the user.
  */
 export function isOrbisBotMcpToolName(toolName: string): boolean {
   const trimmed = toolName.trim();
   if (!trimmed) return false;
+  if (isOrbisBotMcpServerName(trimmed)) return true;
+  const delimitedMatch = ORBIS_MCP_DELIMITED_RE.exec(trimmed);
+  if (delimitedMatch && delimitedMatch[1]!.trim().length > 0) {
+    return true;
+  }
   const lower = trimmed.toLowerCase();
-  if (lower === "orbis_bot" || lower === "orbis-bot") return true;
-  for (const prefix of ORBIS_MCP_UNAMBIGUOUS_PREFIXES) {
-    if (lower.startsWith(prefix) && lower.length > prefix.length) {
+  for (const prefix of ORBIS_MCP_TOOL_PREFIXES) {
+    if (!lower.startsWith(prefix)) continue;
+    const remainder = trimmed.slice(prefix.length);
+    if (BOT_FOREMAN_TOOL_NAMES.has(remainder)) {
       return true;
     }
-  }
-  for (const prefix of ORBIS_MCP_TOOL_PREFIXES) {
-    if (lower.startsWith(prefix) && BOT_FOREMAN_TOOL_NAMES.has(trimmed.slice(prefix.length))) {
+    const fpMatch = AGY_MCP_FINGERPRINT_PREFIX_RE.exec(remainder);
+    if (fpMatch && BOT_FOREMAN_TOOL_NAMES.has(fpMatch[1]!)) {
       return true;
     }
   }

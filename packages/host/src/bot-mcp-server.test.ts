@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BOT_FOREMAN_TOOL_NAMES,
   BotEngineTranscriptStore,
+  isOrbisBotMcpServerName,
   isOrbisBotMcpToolName,
 } from "./bot-engine.js";
 import {
@@ -496,6 +497,20 @@ describe("bot-mcp-server", () => {
     expect(isOrbisBotMcpToolName("orbis-bot_dispatch_worker")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp_orbis_bot_read_session")).toBe(true);
     expect(isOrbisBotMcpToolName("orbis_bot_ask_bot")).toBe(true);
+
+    // AGY ACP assigns fingerprinted server names (`orbis-bot_<hex>`) and `mcp_<server>_<tool>` names
+    expect(isOrbisBotMcpServerName("orbis-bot")).toBe(true);
+    expect(isOrbisBotMcpServerName("orbis_bot")).toBe(true);
+    expect(isOrbisBotMcpServerName("orbis-bot_1a2b3c4d")).toBe(true);
+    expect(isOrbisBotMcpServerName("orbis_bot_deadbeefcafebabe")).toBe(true);
+    expect(isOrbisBotMcpServerName("github_1a2b3c4d")).toBe(false);
+    expect(isOrbisBotMcpServerName("orbis-bot_nothex")).toBe(false);
+    expect(isOrbisBotMcpToolName("mcp_orbis-bot_1a2b3c4d_look_around")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp_orbis_bot_deadbeef1234_dispatch_worker")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis-bot_1a2b3c4d__memory_show")).toBe(true);
+    expect(isOrbisBotMcpToolName("orbis-bot_1a2b3c4d:list_workspaces")).toBe(true);
+    expect(isOrbisBotMcpToolName("orbis-bot_1a2b3c4d_unrelated_tool")).toBe(false);
+    expect(isOrbisBotMcpToolName("mcp_github_1a2b3c4d_look_around")).toBe(false);
 
     // Bare unprefixed tool names must NEVER match (prevents untrusted third-party tool auto-approval)
     expect(isOrbisBotMcpToolName("dispatch_worker")).toBe(false);
