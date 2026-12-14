@@ -2621,6 +2621,190 @@ struct OrbisSkeleton: View {
     }
 }
 
+/// Layout-matched neumorphic loading skeleton for chat transcripts (Bot & regular).
+struct OrbisChatLoadingSkeleton: View {
+    var statusText: String? = nil
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+
+    var body: some View {
+        let p = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        VStack(alignment: .leading, spacing: 18) {
+            if let statusText, !statusText.isEmpty {
+                HStack(spacing: 8) {
+                    OrbisStatusDot(tone: p.accent, working: true)
+                    Text(statusText)
+                        .font(.orbisCaption(.medium))
+                        .foregroundStyle(p.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .center)
+                .padding(.bottom, 4)
+            }
+            // Assistant bubble placeholder
+            VStack(alignment: .leading, spacing: 10) {
+                OrbisSkeleton(height: 14, radius: 6)
+                OrbisSkeleton(width: 220, height: 14, radius: 6)
+                OrbisSkeleton(width: 150, height: 12, radius: 5)
+            }
+            .padding(16)
+            .frame(maxWidth: 320, alignment: .leading)
+            .neuSurface(inset: false, radius: 20, intensity: 0.35)
+
+            // User bubble placeholder
+            HStack {
+                Spacer(minLength: 48)
+                VStack(alignment: .leading, spacing: 8) {
+                    OrbisSkeleton(width: 180, height: 14, radius: 6)
+                    OrbisSkeleton(width: 110, height: 12, radius: 5)
+                }
+                .padding(14)
+                .neuSurface(inset: true, radius: 18, intensity: 0.35)
+            }
+
+            // Second assistant bubble placeholder
+            VStack(alignment: .leading, spacing: 10) {
+                OrbisSkeleton(height: 14, radius: 6)
+                OrbisSkeleton(width: 250, height: 14, radius: 6)
+                OrbisSkeleton(width: 190, height: 14, radius: 6)
+                OrbisSkeleton(width: 120, height: 12, radius: 5)
+            }
+            .padding(16)
+            .frame(maxWidth: 340, alignment: .leading)
+            .neuSurface(inset: false, radius: 20, intensity: 0.35)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 20)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(statusText ?? L10n.tr("正在加载会话…"))
+    }
+}
+
+/// Layout-matched loading skeleton for Bot live workbench.
+struct OrbisWorkbenchLoadingSkeleton: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                OrbisSkeleton(width: 76, height: 26, radius: 13)
+                OrbisSkeleton(width: 88, height: 26, radius: 13)
+                OrbisSkeleton(width: 72, height: 26, radius: 13)
+            }
+            ForEach(0..<2, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        OrbisSkeleton(width: 32, height: 32, radius: 10)
+                        VStack(alignment: .leading, spacing: 6) {
+                            OrbisSkeleton(width: 160, height: 14, radius: 5)
+                            OrbisSkeleton(width: 110, height: 11, radius: 4)
+                        }
+                    }
+                    OrbisSkeleton(height: 12, radius: 5)
+                    OrbisSkeleton(width: 210, height: 12, radius: 5)
+                }
+                .padding(16)
+                .neuSurface(inset: true, radius: 20, intensity: 0.38)
+            }
+        }
+        .padding(.vertical, 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.tr("读取中…"))
+    }
+}
+
+/// Layout-matched loading skeleton for Resource Manager.
+struct OrbisResourceLoadingSkeleton: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+
+    var body: some View {
+        let p = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 8) {
+                OrbisStatusDot(tone: p.accent, working: true)
+                Text(L10n.tr("正在读取电脑资源占用…"))
+                    .font(.orbisCaption(.medium))
+                    .foregroundStyle(p.secondary)
+            }
+            HStack(spacing: 12) {
+                ForEach(0..<2, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: 10) {
+                        OrbisSkeleton(width: 64, height: 12, radius: 4)
+                        OrbisSkeleton(width: 96, height: 22, radius: 6)
+                        OrbisSkeleton(height: 28, radius: 8)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .neuSurface(inset: true, radius: 18, intensity: 0.38)
+                }
+            }
+            VStack(spacing: 10) {
+                ForEach(0..<3, id: \.self) { _ in
+                    HStack(spacing: 12) {
+                        OrbisSkeleton(width: 36, height: 36, radius: 10)
+                        VStack(alignment: .leading, spacing: 6) {
+                            OrbisSkeleton(width: 150, height: 14, radius: 5)
+                            OrbisSkeleton(width: 100, height: 11, radius: 4)
+                        }
+                        Spacer(minLength: 8)
+                        OrbisSkeleton(width: 52, height: 14, radius: 5)
+                    }
+                    .padding(14)
+                    .neuSurface(inset: true, radius: 16, intensity: 0.35)
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.tr("正在读取电脑资源占用…"))
+    }
+}
+
+/// Compact loading skeleton for Session Directory / Drawer.
+struct OrbisDirectoryLoadingSkeleton: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(0..<3, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        OrbisSkeleton(width: 24, height: 24, radius: 7)
+                        OrbisSkeleton(width: 130, height: 14, radius: 5)
+                        Spacer(minLength: 8)
+                        OrbisSkeleton(width: 28, height: 12, radius: 4)
+                    }
+                    OrbisSkeleton(width: 200, height: 12, radius: 4)
+                        .padding(.leading, 34)
+                }
+                .padding(12)
+                .neuSurface(inset: true, radius: 14, intensity: 0.35)
+            }
+        }
+        .padding(.top, 8)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.tr("正在加载会话…"))
+    }
+}
+
+/// Compact loading skeleton for History Branch Tree and list sheets.
+struct OrbisListLoadingSkeleton: View {
+    var rows: Int = 3
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(0..<rows, id: \.self) { idx in
+                VStack(alignment: .leading, spacing: 8) {
+                    OrbisSkeleton(width: idx == 1 ? 180 : 220, height: 14, radius: 5)
+                    OrbisSkeleton(width: idx == 0 ? 140 : 110, height: 11, radius: 4)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .neuSurface(inset: true, radius: 16, intensity: 0.35)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(L10n.tr("读取中…"))
+    }
+}
+
 private final class OrbisWindowBackdropController: UIViewController {
     var targetColor: UIColor = .clear { didSet { applyIfNeeded() } }
 

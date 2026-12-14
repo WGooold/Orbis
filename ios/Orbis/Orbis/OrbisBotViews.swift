@@ -1809,7 +1809,10 @@ struct OrbisBotLiveWorkbench: View {
                                          onInspectCollabGroup: { activeCollabGroupId = $0 })
                         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                     VStack(alignment: .leading, spacing: 12) {
-                        if board.hintCount == 0 && external.isEmpty {
+                        if (snap == nil || (snap?.revision == 0 && board.hintCount == 0 && external.isEmpty)) && store.connection != .offline && (store.botError?.isEmpty != false) {
+                            OrbisWorkbenchLoadingSkeleton()
+                                .accessibilityIdentifier("orbis-bot-workbench-loading")
+                        } else if board.hintCount == 0 && external.isEmpty {
                             VStack(spacing: 14) {
                                 ZStack {
                                     Image(systemName: "square.grid.2x2")
@@ -3399,53 +3402,73 @@ struct OrbisBotWorkspaceView: View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
         let actions = store.chatScreens.actions
-        if let rt = activeBotRuntime, actions.isCurrent, actions.runtimeId == rt.runtimeId,
-           actions.sessionId == rt.sessionId,
-           let chat = ChatView(model: store.chatScreens, onBack: {}, onHistory: onHistory,
-                               onDownloads: onDownloads, onReturnToNewSession: {},
-                               customTopBar: AnyView(header(runtime: rt, palette: palette))) {
-            chat
-                .environment(\.orbisIsBotMainChat, true)
-                .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
-                .environment(\.orbisBotFormationCoordinator, formationCoordinator)
-                .environment(\.openChatFilePreview, onOpenFilePreview)
-                .environment(\.orbisVisible, visualActive && page != .workbench)
-                .id(actions.target.pageIdentity)
-        } else {
-            // No ChatView yet: the Host still owns downloads and the shared workspace.
-            let owner = store.activeConnection
-            let key = owner.botOpeningDraftKey
-            VStack(spacing: 0) {
-                header(runtime: nil, palette: palette)
-                coldShell(palette: palette, snap: snap)
+        let readyChat: (RuntimeSummary, ChatView)? = {
+            guard let rt = activeBotRuntime, actions.isCurrent,
+                  actions.runtimeId == rt.runtimeId, actions.sessionId == rt.sessionId,
+                  let chat = ChatView(model: store.chatScreens, onBack: {}, onHistory: onHistory,
+                                      onDownloads: onDownloads, onReturnToNewSession: {},
+                                      customTopBar: AnyView(header(runtime: rt, palette: palette))) else {
+                return nil
             }
-            .background(palette.base.ignoresSafeArea())
-            .environment(\.sharedWorkspacePresentation, coldWorkspace)
-            .orbisBottomSheet(isPresented: $coldWorkspace.isOpen) {
-                if let key, owner.supportsSharedWorkspace, owner.connection == .secured {
-                    SharedWorkspaceSheetView(
-                        connection: owner, agentKind: nil, agentTitleOverride: snap?.name ?? "Orbis Bot",
-                        runtimeStatus: snap?.status ?? "idle", sessionCwds: snap?.projectDirs ?? [],
-                        fullScreen: $coldWorkspace.fullScreen,
-                        onQuickAsk: owner.supportsHostBot && !owner.botBusy && snap?.enabled != false ? { text in
-                            guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
-                            sendColdPrompt(text)
-                        } : nil,
-                        onInsertReference: { path in
-                            guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
-                            coldInput = ComputerPathMention.appendingReference(path, to: coldInput)
-                            owner.editBotOpeningDraft(coldInput, key: key)
-                        }, onClose: { coldWorkspace.isOpen = false }
-                    )
-                    .orbisSheet([.medium, .large])
+            return (rt, chat)
+        }()
+        let phase = resolveBotChatPresentationPhase(
+            hasReadyChat: readyChat != nil,
+            hasActiveRuntime: activeBotRuntime != nil,
+            connected: store.connection == .secured,
+            supportsHostBot: store.supportsHostBot,
+            botSnapshot: snap,
+            botBusy: store.botBusy,
+            botError: store.botError
+        )
+        Group {
+            if phase == .activeChat, let (rt, chat) = readyChat {
+                chat
+                    .environment(\.orbisIsBotMainChat, true)
+                    .environment(\.orbisBotChatIdentity, resolveBotChatIdentity(runtimeId: rt.runtimeId, runtime: rt, snapshot: snap, forceBot: true))
+                    .environment(\.orbisBotFormationCoordinator, formationCoordinator)
+                    .environment(\.openChatFilePreview, onOpenFilePreview)
+                    .environment(\.orbisVisible, visualActive && page != .workbench)
+                    .id(actions.target.pageIdentity)
+                    .transition(.opacity)
+            } else {
+                // No ChatView yet: the Host still owns downloads and the shared workspace.
+                let owner = store.activeConnection
+                let key = owner.botOpeningDraftKey
+                VStack(spacing: 0) {
+                    header(runtime: activeBotRuntime, palette: palette)
+                    coldShell(palette: palette, snap: snap, phase: phase)
+                }
+                .background(palette.base.ignoresSafeArea())
+                .transition(.opacity)
+                .environment(\.sharedWorkspacePresentation, coldWorkspace)
+                .orbisBottomSheet(isPresented: $coldWorkspace.isOpen) {
+                    if let key, owner.supportsSharedWorkspace, owner.connection == .secured {
+                        SharedWorkspaceSheetView(
+                            connection: owner, agentKind: nil, agentTitleOverride: snap?.name ?? "Orbis Bot",
+                            runtimeStatus: snap?.status ?? "idle", sessionCwds: snap?.projectDirs ?? [],
+                            fullScreen: $coldWorkspace.fullScreen,
+                            onQuickAsk: owner.supportsHostBot && !owner.botBusy && snap?.enabled != false ? { text in
+                                guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
+                                sendColdPrompt(text)
+                            } : nil,
+                            onInsertReference: { path in
+                                guard store.activeConnection === owner, owner.botOpeningDraftKey == key else { return }
+                                coldInput = ComputerPathMention.appendingReference(path, to: coldInput)
+                                owner.editBotOpeningDraft(coldInput, key: key)
+                            }, onClose: { coldWorkspace.isOpen = false }
+                        )
+                        .orbisSheet([.medium, .large])
+                    }
+                }
+                .onDisappear { coldWorkspace.isOpen = false }
+                .onChange(of: key) { _, _ in coldWorkspace.isOpen = false }
+                .onChange(of: owner.supportsSharedWorkspace && owner.connection == .secured) { _, ready in
+                    if !ready { coldWorkspace.isOpen = false }
                 }
             }
-            .onDisappear { coldWorkspace.isOpen = false }
-            .onChange(of: key) { _, _ in coldWorkspace.isOpen = false }
-            .onChange(of: owner.supportsSharedWorkspace && owner.connection == .secured) { _, ready in
-                if !ready { coldWorkspace.isOpen = false }
-            }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: phase)
     }
 
     private func navigate(_ destination: BotWorkspacePage) {
@@ -3597,11 +3620,13 @@ struct OrbisBotWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?) -> some View {
-        let autoWakePending = store.connection == .secured && snap?.enabled == true &&
-            (snap?.sessionId?.isEmpty == false) && activeBotRuntime == nil &&
-            store.botError == nil && autoWokenSessionId != snap?.sessionId
-        let waking = store.botBusy || autoWakePending
+    private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?, phase: BotChatPresentationPhase) -> some View {
+        let waking = phase == .loading
+        let loadingStatusText: String = {
+            if store.connection != .secured { return L10n.tr("正在连接电脑…") }
+            if activeBotRuntime != nil { return L10n.tr("正在加载会话…") }
+            return L10n.tr("正在连接 {0}…", snap?.name ?? "Orbis Bot")
+        }()
         let trimmed = coldInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let owner = store.activeConnection
         let key = owner.botOpeningDraftKey
@@ -3613,7 +3638,7 @@ struct OrbisBotWorkspaceView: View {
         ]
 
         let coldBannerMessage: String? = {
-            guard let snap else { return nil }
+            guard !waking, let snap else { return nil }
             if snap.engineKind == "orbis" {
                 return snap.modelReady ? nil : L10n.tr("未配置模型，工作台与审批功能仍可正常使用")
             }
@@ -3643,12 +3668,8 @@ struct OrbisBotWorkspaceView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     if waking {
-                        OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "running", size: 72, showStatusDot: true, ringColor: palette.base, animated: true)
-                        ProgressView().tint(palette.accent)
-                        Text(L10n.tr("正在连接 {0}…", snap?.name ?? "Orbis Bot"))
-                            .font(.orbisBody(.semibold))
-                            .foregroundStyle(palette.text)
-                            .multilineTextAlignment(.center)
+                        OrbisChatLoadingSkeleton(statusText: loadingStatusText)
+                            .accessibilityIdentifier("orbis-bot-loading-skeleton")
                     } else if let err = store.botError, !err.isEmpty {
                         OrbisBotCharacterAvatar(avatarId: snap?.avatarId, status: "failed", size: 72, showStatusDot: true, ringColor: palette.base)
                         Text(err)

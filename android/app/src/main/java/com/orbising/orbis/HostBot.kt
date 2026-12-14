@@ -45,7 +45,41 @@ internal fun resolveEffectiveBotMode(
     appMode: OrbisAppMode,
     supportsHostBot: Boolean,
     botSnapshot: HostBotSnapshotUi?,
-): Boolean = supportsHostBot && botSnapshot?.enabled != false && appMode == OrbisAppMode.Bot
+    capabilitiesKnown: Boolean = true,
+): Boolean = (supportsHostBot || !capabilitiesKnown) && botSnapshot?.enabled != false && appMode == OrbisAppMode.Bot
+
+internal enum class BotChatPresentationPhase {
+    ActiveChat,
+    Loading,
+    Error,
+    ColdEmpty,
+}
+
+/**
+ * Prevents the Bot page from flashing the default welcome/cold shell while
+ * connecting, fetching the initial snapshot, waking an existing session, or
+ * binding the active Bot runtime to ChatScreen.
+ */
+internal fun resolveBotChatPresentationPhase(
+    hasReadyChat: Boolean,
+    hasActiveRuntime: Boolean,
+    connected: Boolean,
+    supportsHostBot: Boolean,
+    botSnapshot: HostBotSnapshotUi?,
+    botBusy: Boolean,
+    botError: String?,
+): BotChatPresentationPhase {
+    if (hasReadyChat) return BotChatPresentationPhase.ActiveChat
+    if (hasActiveRuntime) return BotChatPresentationPhase.Loading
+    if (botBusy) return BotChatPresentationPhase.Loading
+    if (!botError.isNullOrBlank()) return BotChatPresentationPhase.Error
+    if (!connected) return BotChatPresentationPhase.Loading
+    if (supportsHostBot && botSnapshot == null) return BotChatPresentationPhase.Loading
+    if (botSnapshot?.enabled == true && !botSnapshot.sessionId.isNullOrBlank()) {
+        return BotChatPresentationPhase.Loading
+    }
+    return BotChatPresentationPhase.ColdEmpty
+}
 
 data class BotPendingActionOptionUi(
     val id: String,

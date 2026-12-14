@@ -365,8 +365,13 @@ internal fun RemoteApp(
     openBotWorkbench: Boolean = false,
 ) {
     val appContext = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(appContext) { OrbisAppModeState.ensureLoaded(appContext) }
-    val effectiveBotMode = resolveEffectiveBotMode(OrbisAppModeState.current, state.supportsHostBot, state.botSnapshot)
+    remember(appContext) { OrbisAppModeState.ensureLoaded(appContext) }
+    val effectiveBotMode = resolveEffectiveBotMode(
+        appMode = OrbisAppModeState.current,
+        supportsHostBot = state.supportsHostBot,
+        botSnapshot = state.botSnapshot,
+        capabilitiesKnown = state.e2eReady || state.supportsHostBot,
+    )
     val botTabAvailable = effectiveBotMode
     val actionHaptic = rememberActionHaptic()
     val permanentDirectory = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
@@ -397,7 +402,7 @@ internal fun RemoteApp(
     var sessionsOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var providersOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOverlayOpen by rememberSaveable { mutableStateOf(false) }
-    var homeTab by rememberSaveable { mutableStateOf(HomeTab.Chat) }
+    var homeTab by rememberSaveable { mutableStateOf(if (effectiveBotMode) HomeTab.Bot else HomeTab.Chat) }
     // The inline draft owns visibility separately from an optional directory shortcut preset.
     var newSessionOpen by rememberSaveable { mutableStateOf(false) }
     var newSessionCwd by rememberSaveable { mutableStateOf<String?>(null) }
@@ -2239,15 +2244,15 @@ internal fun ChatScreen(
         conversation.messages.isEmpty() && sourceRead?.phase?.active != true }?.error
     val refreshTasksPending = sourceRead?.phase?.active == true
     val displayReadPending = refreshTasksPending || firstRead?.phase?.active == true
-    val awaitingInitialBotSync = isBotMainChat && chatItems.isEmpty() && !conversation.hasLiveSnapshot &&
-        (displayReadPending || runtimeId in state.sessionSyncRequests || !state.e2eReady)
-    var showBotSyncPlaceholder by remember(runtimeId) { mutableStateOf(false) }
-    LaunchedEffect(runtimeId, awaitingInitialBotSync) {
-        if (!awaitingInitialBotSync) {
-            showBotSyncPlaceholder = false
+    val awaitingInitialChatSync = chatItems.isEmpty() && !conversation.hasLiveSnapshot && firstReadError == null &&
+        (displayReadPending || runtimeId in state.sessionSyncRequests || !state.e2eReady || (state.e2eReady && runtime != null))
+    var showChatSyncPlaceholder by remember(runtimeId) { mutableStateOf(false) }
+    LaunchedEffect(runtimeId, awaitingInitialChatSync) {
+        if (!awaitingInitialChatSync) {
+            showChatSyncPlaceholder = false
         } else {
-            delay(180)
-            showBotSyncPlaceholder = true
+            delay(160)
+            showChatSyncPlaceholder = true
         }
     }
     val historyState = state.sessionHistory[runtimeId]
@@ -3676,7 +3681,13 @@ internal fun ChatScreen(
                         }
                     }
                 }
-                if (isBotMainChat && chatItems.isEmpty() && (!awaitingInitialBotSync || showBotSyncPlaceholder)) {
+                if (chatItems.isEmpty() && awaitingInitialChatSync && showChatSyncPlaceholder) {
+                    item(key = "chat-sync-skeleton") {
+                        ChatTranscriptSkeleton(
+                            statusText = if (isBotMainChat) L10n.tr("正在同步对话…") else L10n.tr("正在加载会话…"),
+                        )
+                    }
+                } else if (isBotMainChat && chatItems.isEmpty() && !awaitingInitialChatSync) {
                     item(key = "bot-calm-empty") {
                         val botIdentity = LocalBotChatIdentity.current
                         Column(
@@ -3697,8 +3708,7 @@ internal fun ChatScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                if (displayReadPending && !conversation.hasLiveSnapshot) L10n.tr("正在同步对话…")
-                                else L10n.tr("随时待命，直接交代任务即可"),
+                                L10n.tr("随时待命，直接交代任务即可"),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

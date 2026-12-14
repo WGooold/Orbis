@@ -2494,7 +2494,16 @@ internal fun OrbisBotLiveWorkbench(
             },
         )
         HorizontalDivider(thickness = 1.dp, color = palette.hairline)
-        if (board.hintCount == 0 && unwatchedExternals.isEmpty() && cards.records.isEmpty()) {
+        if ((snap == null || (snap.revision == 0 && board.hintCount == 0 && unwatchedExternals.isEmpty())) && state.connection != RelayConnection.OFFLINE && state.botError.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            ) {
+                BotWorkbenchSkeleton()
+            }
+        } else if (board.hintCount == 0 && unwatchedExternals.isEmpty() && cards.records.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -2545,7 +2554,9 @@ internal fun OrbisBotLiveWorkbench(
                 OrbisBotDecisionDock(state, onRespond, onOpenItem, onControlCollab, ::setCanvasGroup)
             }
             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (board.hintCount == 0 && unwatchedExternals.isEmpty()) {
+                if (snap == null && state.connection != RelayConnection.OFFLINE && state.botError.isNullOrBlank()) {
+                    BotWorkbenchSkeleton()
+                } else if (board.hintCount == 0 && unwatchedExternals.isEmpty()) {
                     Column(
                         Modifier.fillMaxWidth().padding(vertical = 72.dp).testTag("orbis-bot-workbench-empty"),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -3895,30 +3906,48 @@ internal fun OrbisBotWorkspaceScreen(
             },
         ) { onOpenWorkbench ->
             val botChipScrollState = rememberScrollState()
+            val phase = resolveBotChatPresentationPhase(
+                hasReadyChat = effectiveBotRuntime != null,
+                hasActiveRuntime = effectiveBotRuntime != null,
+                connected = state.e2eReady,
+                supportsHostBot = state.supportsHostBot,
+                botSnapshot = snap,
+                botBusy = state.botBusy,
+                botError = state.botError,
+            )
 
-            if (effectiveBotRuntime != null) {
-                // Runtime selection ownership lives in MainActivity (resolveBotTabRuntimeSelection) so blocking overlays
-                // and worker sessions can clear or switch selectedRuntimeId without underlay ping-pong sync storms.
-                OrbisBotTheme {
-                    ChatScreen(
-                        state = state,
-                        model = model,
-                        firstDraftSend = firstDraftSend,
-                        onFirstDraftSend = onFirstDraftSend,
-                        onAbandonLaunch = onAbandonLaunch,
-                        isBotMainChat = true,
-                        overrideRuntimeId = effectiveBotRuntime.runtimeId,
-                        botChipScrollState = botChipScrollState,
-                        onOpenBotSettings = onOpenBotSettings,
-                        onOpenBotDrawer = onOpenDrawer,
-                        showBotDrawerButton = showDrawerButton,
-                        onOpenWorkbench = onOpenWorkbench,
-                    )
+            AnimatedContent(
+                targetState = (phase == BotChatPresentationPhase.ActiveChat && effectiveBotRuntime != null) to snap?.botId,
+                transitionSpec = {
+                    fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn))) togetherWith
+                        fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut)))
+                },
+                label = "orbis-bot-chat-phase",
+            ) { (showActiveChat, _) ->
+                val activeRt = effectiveBotRuntime
+                if (showActiveChat && activeRt != null) {
+                    // Runtime selection ownership lives in MainActivity (resolveBotTabRuntimeSelection) so blocking overlays
+                    // and worker sessions can clear or switch selectedRuntimeId without underlay ping-pong sync storms.
+                    OrbisBotTheme {
+                        ChatScreen(
+                            state = state,
+                            model = model,
+                            firstDraftSend = firstDraftSend,
+                            onFirstDraftSend = onFirstDraftSend,
+                            onAbandonLaunch = onAbandonLaunch,
+                            isBotMainChat = true,
+                            overrideRuntimeId = activeRt.runtimeId,
+                            botChipScrollState = botChipScrollState,
+                            onOpenBotSettings = onOpenBotSettings,
+                            onOpenBotDrawer = onOpenDrawer,
+                            showBotDrawerButton = showDrawerButton,
+                            onOpenWorkbench = onOpenWorkbench,
+                        )
+                    }
+                } else {
+                    OrbisBotColdChat(state, model, activeBotRuntime, phase, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton, onOpenDownloads)
                 }
-                return@BotWorkspacePages
             }
-
-            OrbisBotColdChat(state, model, activeBotRuntime, autoWokenSessionKey, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton, onOpenDownloads)
         }
     }
 }
@@ -3928,7 +3957,7 @@ private fun OrbisBotColdChat(
     state: RemoteState,
     model: RemoteViewModel,
     activeBotRuntime: RuntimeSummary?,
-    autoWokenSessionKey: String?,
+    phase: BotChatPresentationPhase,
     onOpenBotSettings: () -> Unit,
     onOpenWorkbench: () -> Unit,
     onOpenDrawer: (() -> Unit)?,
@@ -3951,9 +3980,12 @@ private fun OrbisBotColdChat(
             draft = directiveInput.takeIf { overrideText == null })
     }
 
-    val autoWakePending = state.e2eReady && snap?.enabled == true && !snap.sessionId.isNullOrBlank() &&
-        activeBotRuntime == null && state.botError == null && autoWokenSessionKey != snap.sessionId
-    val waking = state.botBusy || autoWakePending
+    val waking = phase == BotChatPresentationPhase.Loading
+    val loadingStatusText = when {
+        !state.e2eReady -> L10n.tr("正在连接电脑…")
+        activeBotRuntime != null -> L10n.tr("正在加载会话…")
+        else -> L10n.tr("正在启动 Bot…")
+    }
     val canCompose = owner != null && state.supportsHostBot && snap?.enabled != false && !state.botBusy
     val canSend = canCompose && state.e2eReady
     val canSendDirective = canSend && directiveInput.isNotBlank()
@@ -4079,6 +4111,16 @@ private fun OrbisBotColdChat(
                 }
             },
         ) { innerPadding ->
+            if (waking) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .testTag("orbis-bot-loading-skeleton"),
+                ) {
+                    ChatTranscriptSkeleton(statusText = loadingStatusText)
+                }
+            } else {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -4197,6 +4239,7 @@ private fun OrbisBotColdChat(
                         }
                     }
                 }
+            }
             }
         }
     }

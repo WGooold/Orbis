@@ -611,6 +611,42 @@ class HostBotTest {
         assertTrue(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = true, botSnapshot = parsed))
         assertFalse(resolveEffectiveBotMode(OrbisAppMode.Classic, supportsHostBot = true, botSnapshot = parsed))
         assertFalse(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = false, botSnapshot = parsed))
+        assertTrue(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = false, botSnapshot = null, capabilitiesKnown = false))
+        assertFalse(resolveEffectiveBotMode(OrbisAppMode.Bot, supportsHostBot = false, botSnapshot = null, capabilitiesKnown = true))
+
+        assertEquals(
+            BotChatPresentationPhase.ActiveChat,
+            resolveBotChatPresentationPhase(hasReadyChat = true, hasActiveRuntime = true, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = true, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = false, supportsHostBot = false, botSnapshot = null, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = null, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Loading,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = null),
+        )
+        assertEquals(
+            BotChatPresentationPhase.Error,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = parsed, botBusy = false, botError = "wake failed"),
+        )
+        val freshEmptySnap = HostBotSnapshotUi(
+            revision = 1, enabled = true, name = "Orbis Bot", availableAgents = listOf("pi"),
+            homeDir = "/tmp", worktreeRoot = null, sessionId = null, runtimeId = null,
+            status = "idle", soul = "", memory = "", runningCount = 0, needsYouCount = 0, items = emptyList(),
+        )
+        assertEquals(
+            BotChatPresentationPhase.ColdEmpty,
+            resolveBotChatPresentationPhase(hasReadyChat = false, hasActiveRuntime = false, connected = true, supportsHostBot = true, botSnapshot = freshEmptySnap, botBusy = false, botError = null),
+        )
 
         val rtBot = RuntimeSummary(runtimeId = "rt-bot", name = "Bot", cwd = "/tmp/bot/home", status = "idle", sessionId = "s-bot", agentKind = "pi")
         val rtWorker = RuntimeSummary(runtimeId = "rt-worker-1", name = "Worker", cwd = "/repo/wt/item-1", status = "running", sessionId = "s-worker-1", agentKind = "codex")

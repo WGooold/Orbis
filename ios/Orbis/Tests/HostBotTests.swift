@@ -356,6 +356,19 @@ struct HostBotTests {
         #expect(resolveEffectiveBotMode(storedMode: nil, supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "classic", supportsHostBot: true, botSnapshot: snap) == false)
         #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: true, botSnapshot: snap) == true)
+        #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: false, botSnapshot: nil, capabilitiesKnown: false) == true)
+        #expect(resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: false, botSnapshot: nil, capabilitiesKnown: true) == false)
+
+        // Loading phase resolution never flashes the default welcome page while connecting,
+        // waiting for the snapshot, waking an existing session, or binding ChatView.
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: true, hasActiveRuntime: true, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: nil) == .activeChat)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: true, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: false, supportsHostBot: false, botSnapshot: nil, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: nil, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: nil) == .loading)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: snap, botBusy: false, botError: "wake failed") == .error)
+        let freshEmptySnap = HostBotSnapshotUi(revision: 1, enabled: true, name: "Orbis Bot", availableAgents: ["pi"], homeDir: "/tmp", worktreeRoot: nil, sessionId: nil, runtimeId: nil, status: "idle", soul: "", memory: "", runningCount: 0, needsYouCount: 0, items: [])
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true, supportsHostBot: true, botSnapshot: freshEmptySnap, botBusy: false, botError: nil) == .coldEmpty)
 
         let legacyV1Ready: [String: Any] = [
             "type": "device.ready",

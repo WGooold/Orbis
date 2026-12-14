@@ -89,11 +89,12 @@ class BotChatParityInstrumentedTest {
                 }
             }
             val input = compose.onNodeWithTag("orbis-bot-cold-input")
-            val download = compose.onNodeWithContentDescription(L10n.tr("打开下载"))
+            val menu = compose.onNodeWithTag("bot-session-actions")
             input.performTextInput("cold draft")
             compose.onNodeWithTag("orbis-bot-cold-send").assertIsNotEnabled()
-            compose.onNodeWithTag("bot-session-actions").assertDoesNotExist()
-            download.assertIsDisplayed().performClick()
+            menu.assertIsDisplayed().performClick()
+            compose.onNodeWithText(L10n.tr("会话历史")).assertDoesNotExist()
+            compose.onNodeWithTag("chat-downloads").assertIsDisplayed().performClick()
             compose.runOnIdle {
                 org.junit.Assert.assertEquals(1, downloads)
                 model.selectHostBot("other")
@@ -107,7 +108,8 @@ class BotChatParityInstrumentedTest {
             }
             input.assertTextContains("cold draft")
             compose.runOnIdle { state.value = state.value.copy(hostId = null) }
-            download.assertDoesNotExist()
+            menu.assertIsDisplayed().performClick()
+            compose.onNodeWithTag("chat-downloads").assertDoesNotExist()
         } finally {
             compose.runOnIdle { owner.clear() }
             server.shutdown()
