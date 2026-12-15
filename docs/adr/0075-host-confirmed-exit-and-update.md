@@ -23,7 +23,7 @@ Status: accepted（已实现；macOS 自动验证完成；Windows 验证、发�
 | HOST-EXIT-07 | Host 退出和更新保留由 Host 打开的 DeepSeek Desktop 及其后代。独立启动记录在创建进程前发布，初始快照、后续扫描与逐次终止均核对同一归属边界；Desktop 后端尚未就绪不改变归属。 |
 | HOST-UPDATE-01 | 应用内 Host 更新先确认中断影响，再下载和校验；成功收尾后才打开安装包。重复点击只执行一次；下载、校验、收尾或启动安装包失败均保持可见失败状态。下载期间仍可请求退出。 |
 | HOST-UPDATE-02 | 旧版 Windows 安装器通过 `--prepare-update` 请求已有 Host 展示确认的兼容入口继续保留。应用内已收尾的更新传递专用参数，避免二次确认，并在安装完成后重新打开 Host。 |
-| HOST-UPDATE-03 | Windows 安装器自行显示停止后台确认，再以 `--prepare-update-confirmed` 请求收尾。Host 未运行时仅执行收尾，不创建页面、托盘或核心；失败也不拉起核心。运行中的新版 Host 经独立本地端点接受已确认的请求；不支持此入口的旧版本回退到安装器内的手动关闭确认。取消、收尾失败或静默安装未获确认均暂停覆盖。 |
+| HOST-UPDATE-03 | Windows 安装器用包内的只读检查确认目标目录相关进程和 Orbis 管理的本地 DeepSeek Web 是否仍在运行；确认无占用就直接覆盖，不启动旧 Host，也不依赖旧版运行文件。仍有后台运行时，交互安装先确认中断影响，再向支持此入口的旧安装请求 `--prepare-update-confirmed`。收尾后重新检查；进程仍在运行就列出进程名和 PID，要求手动关闭后重试。检查失败、取消或静默安装仍有进程时不覆盖；应用内已收尾参数也不能跳过检查。安装器不自动强制关闭占用文件的其他进程。 |
 | HOST-UPDATE-04 | QUIC 打包将 Go 缓存复制出的 LICENSE 设为可写，保留许可内容。Windows 安装器可覆盖旧包中的只读文件，卸载也可移除这些文件。 |
 | HOST-LIVE-01 | 运行中的 Host 不再要求先手动暂停：常规设置中的启动参数（电脑名称、中继、预启动开关、DSH 启动链接）、Agent 安装 / 批量更新和 DSH Server 重启由 Host 自行暂停、执行并恢复连接；终端接入开关与登录启动仍即时生效。操作按钮写明“并重新连接”，有在线会话时确认页显示会暂时断开的会话数。 |
 | HOST-LIVE-02 | 退出期间完成的变更不再自动恢复连接。启动入口在改写运行意图前核对退出状态；收尾失败后，原先暂停的 Host 保持可由用户重新启动。 |
@@ -38,7 +38,7 @@ Host 更新的哈希与文件提交移到后台线程，使用独立临时目录
 
 回归见 [HostExitTest](../../packages/windows-host/src/tests/HostExitTest.cpp)、[HostLiveChangeTest](../../packages/windows-host/src/tests/HostLiveChangeTest.cpp)、[agent-download-plan.test.ts](../../packages/host/src/agent-download-plan.test.ts) 与 [本机验证记录](../../.artifacts/host-download-progress-20261124/)。未安装或发布。
 
-本次不改变 Relay / App 线协议或自动更新 Agent 的语义。Agent 安装的暂停由 HOST-LIVE-01 自动处理，安装确认继续适用。系统强制结束、应用崩溃、独立终端生命周期和完整安装事务回滚不属于本次已验证保证；安装器的文件占用检测继续保留。
+本次不改变 Relay / App 线协议或自动更新 Agent 的语义。Agent 安装的暂停由 HOST-LIVE-01 自动处理，安装确认继续适用。系统强制结束、应用崩溃、独立终端生命周期和完整安装事务回滚不属于本次已验证保证；Windows 安装器不通过 Restart Manager 自动关闭应用；未被进程检查识别的文件占用仍由安装器按文件复制错误处理。
 
 ## 实现
 
@@ -46,7 +46,7 @@ Host 更新的哈希与文件提交移到后台线程，使用独立临时目录
 - [main.cpp](../../packages/windows-host/src/main.cpp)、[ExitGuard](../../packages/windows-host/src/ExitGuard.h)：托盘 / 原生退出保护、单实例安装器请求及应答。
 - [Main.qml](../../packages/windows-host/src/qml/Main.qml)：退出、应用内更新、外部安装器确认和收尾进度。
 - [desktop-shutdown.ts](../../packages/host/src/desktop-shutdown.ts)、[owned-processes.ts](../../packages/host/src/owned-processes.ts)：独立收尾协议、旧记录识别、进程树与身份核验。
-- [OrbisHost.iss](../../packages/windows-host/installer/OrbisHost.iss)：安装前请求与应用内更新后的重新启动。
+- [OrbisHost.iss](../../packages/windows-host/installer/OrbisHost.iss)：安装前请求与应用内更新后的重新启动。 进程检查由安装包内置的 [inspect-installation.ps1](../../packages/windows-host/installer/inspect-installation.ps1) 执行，不加载旧安装的任何代码。
 
 2026-11-17，HOST-UPDATE-03 / 04 定向验证：`InstallerUpdateTest.cpp` 执行真实 Host 入口，覆盖无运行实例的成功 / 失败、已有实例的已确认请求和旧端点不被激活；原退出回归继续通过。`scripts/build-host-quic.test.mjs` 使用只读缓存夹具核对打包 LICENSE 的内容、可写属性与原缓存不变。证据：[原生最终结果](../../.artifacts/windows-installer-fix-20261117/native-results-fixed/)、[首轮失败](../../.artifacts/windows-installer-fix-20261117/native-results/)、[验证状态](../../.artifacts/windows-installer-fix-20261117/verification.json)。Windows 安装器只读覆盖 / 卸载用例加入 `windows-host-build.yml`，本轮尚未执行 Windows 打包与实机安装；用户验收待完成。
 
@@ -84,7 +84,7 @@ Host 更新的哈希与文件提交移到后台线程，使用独立临时目录
 
 原设计假设 Codex 桌面桥接停止后需要用户重新打开桌面端，重新拉起只作为偶发情况按失败处理。现场 Codex 桌面端在桥接退出后约 1 秒内重新拉起新的桥接并写入端点记录，收尾核对报“后台已重新启动”，Host 恢复运行并重启核心；只要 Codex 桌面端开着，退出基本必然失败，而停止桥接本身只会中断桌面端任务。现场进程时间线：桥接 10:49:57 由 ChatGPT 重新拉起，Host 核心 10:49:58 由收尾失败路径重启。
 
-桥接在 Windows 上使用暂存到 `%LOCALAPPDATA%\Orbis\wrapper` 的 launcher 与 node，实现脚本从安装目录只读一次，运行时不含原生模块，因此不占用 Host 安装目录；macOS 不受文件占用影响。更新收尾因此同样不处理桥接，安装器的文件占用检测继续保留。旧版 Host 迁移时安装器的手动关闭提示不变。
+桥接在 Windows 上使用暂存到 `%LOCALAPPDATA%\Orbis\wrapper` 的 launcher 与 node，实现脚本从安装目录只读一次，运行时不含原生模块，因此不占用 Host 安装目录；macOS 不受文件占用影响。更新收尾因此同样不处理桥接，Windows 安装器不通过 Restart Manager 自动关闭应用；未被进程检查识别的文件占用仍由安装器按文件复制错误处理。旧版 Host 不支持收尾入口且仍有后台运行时，安装器列出检测到的进程，要求手动关闭后重试。
 
 实现：[desktop-shutdown.ts](../../packages/host/src/desktop-shutdown.ts) 不再采集 Codex 端点记录；[main.cpp](../../packages/windows-host/src/main.cpp) 收尾失败时显示窗口；[Main.qml](../../packages/windows-host/src/qml/Main.qml) 三处确认文案去掉 Codex 桌面桥接。另修正 [codex-desktop-wrapper.ts](../../packages/host/src/codex-desktop-wrapper.ts) 定期重发比较时漏掉末尾换行、导致每 5 秒重写端点文件的问题。
 
@@ -133,7 +133,7 @@ Codex 桌面端开着时的真实退出、重新打开 Host 后重新接入，**
 1. **工具链与全部自动回归**：`npx vitest run --maxWorkers=2`、类型检查、原生 CTest，以及 `scripts/windows/windows-host-build.ps1 -Package -InnoCompiler <ISCC.exe>`。不得跳过 Windows 专属 DSH 重启测试；确认打包包含新增两个 JS 模块，Inno 编译成功。
 2. **退出各入口与取消**：托盘退出、应用原生 Quit（平台提供时）、无托盘关闭窗口分别显示提示。取消、Esc 不断开手机、不结束任务；重复操作只出现一个有效收尾流程。关闭普通窗口仍隐藏到托盘。确认后必须观察主窗口、托盘图标和 Host EXE 进程全部退出，不能只以后台进程已清理为通过；运行 `HostExitTest::approvedWindowClose` 的两组场景。
 3. **真实进程树与文件占用**：核心运行时、DSH npm / pnpm / cmd / PowerShell 启动器以及嵌套子进程全部纳入对应归属核对；正常、忽略退出、核心命令队列卡住分别验证。确认后所属进程退出、监听端口释放、安装目录 EXE / DLL 可替换；无关 Node、外部终端、显式外部 DSH 及 Codex 桌面桥接仍运行，且桥接运行时安装目录同样可替换。额外核对 PowerShell 无监听结果被当作空集合、CIM / 端口查询权限错误被当作失败，不能错误放行或在空端口时阻塞安装。
-4. **旧端兼容与同版正对照**：执行时从官网取得最近已发布安装包并记录版本、哈希与架构。用其真实旧 DSH 记录并保持 Codex 桌面端运行，升级到新版，再以新版 → 新版重复同样场景。旧 Host 不认识 `--prepare-update` 时会拒绝该参数；安装器显示手动关闭确认，由用户关闭旧 Host、DSH Web 与 Codex 桌面端。取消不得写安装目录；继续时仍由文件占用检测阻止带占用覆盖。此首轮迁移为手动路径，不能写成自动清理旧 Host 已验收。
+4. **旧端兼容与同版正对照**：执行时从官网取得最近已发布安装包并记录版本、哈希与架构。用其真实旧 DSH 记录并保持 Codex 桌面端运行，升级到新版，再以新版 → 新版重复同样场景。旧 Host 不支持 `--prepare-update-confirmed` 且检测到后台占用时，安装器列出相关进程，由用户退出这些进程后重试，不要求退出未占用的 Codex 桌面端。取消不得写安装目录；复查通过才可覆盖。将手动关闭和自动收尾分开验收。
 5. **应用内更新**：在有活动任务时确认 / 取消，校验后停止后台，再进入安装；成功只重启一次 Host。验证激活、配对、供应商配置及历史保留，Codex Desktop 全程保持运行，新版 Host 启动后重新接入桥接。断网、HTTP 失败、错误 SHA、磁盘写入失败、后台重生、收尾拒绝及安装器启动失败均不能被报告成更新成功。
 6. **直接运行安装器**：Host 已开、仅托盘、未开但有旧后台三种状态；`--prepare-update` 的单实例应答和安装器等待均可完成。拒绝 / Esc 返回非零并暂停安装；确认且核验成功才允许覆盖。测试 `--prepare-update` 超时、IPC 断开及重复安装请求，不得留下第二个 Host。
 7. **路径、身份与回退**：含空格 / 中文的用户与安装目录、盘符大小写和正反斜杠、已失效 PID、同名无关进程、另一隔离 Host 实例。只处理确认归属的进程；识别不足时暂停并提示。随后安装已验证的上一可用包并检查重新连接，保留回退包及相关证据。

@@ -302,7 +302,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
 #ifdef Q_OS_MACOS
         return launchMacDmgBundleUpdater(path, resolveWritableMacBundlePath(QCoreApplication::applicationFilePath()), QCoreApplication::applicationPid());
 #else
-        return QProcess::startDetached(path, {"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1"});
+        return QProcess::startDetached(path, {"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCLOSEAPPLICATIONS", "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1"});
 #endif
     };
     m_exitDeadline.setSingleShot(true);

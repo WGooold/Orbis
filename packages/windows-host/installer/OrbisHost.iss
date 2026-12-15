@@ -23,10 +23,11 @@ SolidCompression=yes
 WizardStyle=modern
 SetupIconFile=..\src\assets\orbis.ico
 UninstallDisplayIcon={app}\OrbisHost.exe
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 
 [Files]
+Source: "inspect-installation.ps1"; Flags: dontcopy
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly uninsremovereadonly
 
 [Tasks]
@@ -56,35 +57,80 @@ begin
     Result := CompareText(Trim(String(SupportedHash)), GetSHA256OfFile(InstalledHost)) = 0;
 end;
 
+var
+  InspectionExtracted: Boolean;
+
+function InspectInstallation(var Details: String): Integer;
+var
+  AppDir, ReportPath, Params: String;
+  Report: AnsiString;
+begin
+  Result := 11;
+  Details := '';
+  try
+    if not InspectionExtracted then begin
+      ExtractTemporaryFile('inspect-installation.ps1');
+      InspectionExtracted := True;
+    end;
+    AppDir := ExpandConstant('{app}');
+    ReportPath := ExpandConstant('{tmp}\orbis-installation-inspection.txt');
+    DeleteFile(ReportPath);
+    { A trailing dot avoids escaping the closing quote for a drive root. }
+    Params := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+      ExpandConstant('{tmp}\inspect-installation.ps1') + '" -InstallDir "' + AddBackslash(AppDir) +
+      '." -ReportPath "' + ReportPath + '"';
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE,
+      ewWaitUntilTerminated, Result) then Result := 11;
+    if (Result <> 0) and LoadStringFromFile(ReportPath, Report) then Details := Trim(UTF8Decode(Report));
+  except
+    Log('Orbis installation inspection could not run.');
+    Result := 11;
+  end;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ExitCode: Integer;
-  InstalledHost: String;
+  ExitCode, Inspection: Integer;
+  InstalledHost, Details: String;
 begin
   Result := '';
-  if ExpandConstant('{param:ORBISHOSTCLOSED|0}') = '1' then Exit;
   InstalledHost := ExpandConstant('{app}\OrbisHost.exe');
-  if not FileExists(InstalledHost) then Exit;
-  { HOST-UPDATE-03: setup owns confirmation; cleanup never opens a Host page. }
+  if not FileExists(InstalledHost) and not DirExists(ExpandConstant('{app}\runtime')) then Exit;
+
+  { ADR-0075 HOST-UPDATE-03: a verified idle install can be repaired without executing old code. }
+  Inspection := InspectInstallation(Details);
+  if Inspection = 0 then begin
+    Log('Orbis installation is idle; continuing without old Host cleanup.');
+    Exit;
+  end;
+  if Inspection <> 10 then begin
+    Result := '无法确认旧安装的后台是否已退出，未覆盖文件。' + #13#10 + Details;
+    Exit;
+  end;
+  if WizardSilent or (ExpandConstant('{param:ORBISHOSTCLOSED|0}') = '1') then begin
+    Result := '仍有后台运行，未覆盖文件。请关闭以下进程后重试：' + #13#10 + Details;
+    Exit;
+  end;
   if SuppressibleMsgBox('停止后台并安装新版 Host？' + #13#10 + #13#10 +
-    '手机连接将断开，Orbis 管理的相关后台将停止，正在执行的任务可能中断。',
+    '手机连接将断开，Orbis 管理的相关后台将停止，正在执行的任务可能中断。' + #13#10 + Details,
     mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then begin
     Result := '安装已取消。';
     Exit;
   end;
   ExitCode := 1;
-  if SupportsInstallerCleanup(InstalledHost) then begin
-    if not Exec(InstalledHost, '--prepare-update-confirmed', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then begin
-      Result := '无法启动后台收尾流程，请关闭相关应用后重试。';
-      Exit;
-    end;
+  try
+    if SupportsInstallerCleanup(InstalledHost) then
+      if not Exec(InstalledHost, '--prepare-update-confirmed', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) then
+        ExitCode := -1;
+  except
+    ExitCode := -1;
   end;
-  if ExitCode = 1 then begin
-    { Older executables or running instances cannot accept setup-owned confirmation. }
-    if SuppressibleMsgBox('旧版 Host 不支持安装器自动收尾。请先退出 Host、DeepSeek Web 和 Codex Desktop，相关任务会中断。确认全部关闭后继续安装？', mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES then
-      Result := '安装已取消。';
-  end else if ExitCode <> 0 then
-    Result := '后台收尾未完成，安装已暂停。请关闭相关应用后重试。';
+  Log(Format('Old Host cleanup returned %d; rechecking running processes.', [ExitCode]));
+  Inspection := InspectInstallation(Details);
+  if Inspection = 10 then
+    Result := '仍有后台运行，未覆盖文件。请关闭以下进程后重试：' + #13#10 + Details
+  else if Inspection <> 0 then
+    Result := '无法确认剩余后台是否已退出，未覆盖文件。' + #13#10 + Details;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
