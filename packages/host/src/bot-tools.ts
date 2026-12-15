@@ -1,3 +1,4 @@
+import { BOT_DECISION_RULE } from "./bot-preamble.js";
 import type { PermissionChoice, WorkerSettings } from "./bot-worker-controls.js";
 import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -339,7 +340,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
-      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。凡涉及多文件实现、独立分支开发、并行分工、跨模型写审/方案对比、长耗时构建测试，或用户指定外部 Agent 时，优先调用本工具而非在主工作区硬改或使用底座自带子代理。传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查；按用户语义传 agentKind/model/thinking（最高档传 highest，未指定省略，不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。",
+      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。单点小改、修改业务代码/配置/文档、修 Bug、深查代码库、跨文件阅读、构建或测试均必须派工，不在主工作区动手或使用底座自带子代理。传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查；按用户语义传 agentKind/model/thinking（最高档传 highest，未指定省略，不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         prompt: Type.String({ minLength: 1 }),
@@ -656,7 +657,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "propose_decision",
             "弹出异步决策卡片",
-            "向用户展示一张非阻塞的快捷选择卡片，立即返回不等待，你可以继续推进当前工作；用户随时点选或回复后会自动同步给你。适合施工中提前抛出分支取舍、可选加餐或阶段性下一步建议。绝不用于替代系统权限审批。传相同 replaceKey 可原地更新同一主题旧卡。",
+            "向用户展示一张非阻塞的快捷选择卡片，立即返回不等待，你可以继续推进当前工作；用户随时点选或回复后会自动同步给你。" + BOT_DECISION_RULE + "传相同 replaceKey 可原地更新同一主题旧卡。",
             Type.Object({
               title: Type.String({ minLength: 1, maxLength: 200, description: "简短标题（1 行内）" }),
               prompt: Type.Optional(Type.String({ maxLength: 1024, description: "精炼问题说明（2-3 行内，不写冗长解释）" })),

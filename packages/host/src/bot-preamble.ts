@@ -1,4 +1,5 @@
 import type { AgentKind, BotDispatchItem, BotEngineKind } from "@orbis/protocol";
+import { BOT_BACKGROUND_SILENT_TOKEN } from "./session-profile.js";
 import {
   BOT_MEMORY_INDEX_LINE_CAP,
   capBotMemoryIndex,
@@ -10,6 +11,12 @@ import {
  * ADR-0107 & ADR-0114: Orbis Bot (Pi Core In-Process Foreman) system prompt & worker prompt helpers.
  */
 export const BOT_MEMORY_LINE_CAP = BOT_MEMORY_INDEX_LINE_CAP;
+
+export const BOT_DISPATCH_RULE = "亲自处理仅限直接问答与方案讨论、读写记忆/技能、秒级只读现场查看与工作台/历史会话轻运维（look_around、list_workspaces、list_workbench、search_history、read_session、query_subscription_quota、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后极简的只读 git diff / 状态核对。其余一律调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，包括修改业务代码、配置或文档（哪怕单点小改）、修 Bug、代码库深查、跨文件阅读、构建和测试。不得在主工作区直接修改或自行翻查业务仓库。";
+
+export const BOT_DECISION_RULE = "凡需用户判断、确认、授权取舍、方案选择或验收下一步，只要能归纳为 2–4 个清晰选项，必须优先调用 propose_decision 弹出异步决策卡片，标出推荐项，可附默认走向。聊天正文只留一句精简背景或结论，禁止在正文罗列 1/2/3 选项让用户打字。仅无法枚举选项的纯开放式问题才用纯文本提问。不得用 propose_decision 替代系统原生权限审批。";
+
+export const BOT_BACKGROUND_REPLY_RULE = `后台唤醒时，自主核对 diff 和工人测试结果、处理委托审批（resolve_approval）、回复工人细节（send_to_worker）、派发审查或返工、续设 wait_condition 或整理工作台后，若无需用户介入或最终验收，必须只回复唯一标记 ${BOT_BACKGROUND_SILENT_TOKEN}，不要输出额外文字。仅在最终交付可验收、出现无法自动恢复的阻塞或失败、需要用户拍板或授权时才输出简明结论。禁止过程叙述和开场白。`;
 
 const LEGACY_V1_DEFAULT_BOT_SOUL = [
   "我是电脑上的常驻个人总管 Orbis Bot，负责在手机端接收意图、跨项目保存长期记忆并调度底层编码会话。",
@@ -165,7 +172,7 @@ export function buildBotForemanSystemPrompt(input: {
   const boundDirs = (input.projectDirs ?? []).map((d) => d.trim()).filter(Boolean);
   const modeLine =
     input.decisionMode === "full"
-      ? "- 当前为全权托管（full）：在项目范围内可自主完成派工、审查、返工、真实测试验证与本地合入主分支，但合入前必须亲自核对 Git diff 与真实测试通过。"
+      ? "- 当前为全权托管（full）：在项目范围内可自主完成派工、审查、返工、安排工人测试与本地合入主分支，合入前须只读核对 Git diff 与真实测试结果。"
       : input.decisionMode === "smart"
         ? "- 当前为智能托管（smart）：日常开发、审查、返工与常规验证合入可自主推进；涉及重大/高风险改动或不可逆操作前先向用户确认。"
         : "- 无自动写入主分支的授权（manual）：在独立分支/工作树完成实现、审查与真实自测，核实后向用户汇报分支与验证结果，仅在用户明确要求时执行合入或清理。";
@@ -276,11 +283,6 @@ export function buildBotForemanSystemPrompt(input: {
             ]
           : [];
 
-  const toolingLine =
-    engineKind === "orbis"
-      ? "你同时具备内置读写与命令工具（read/edit/write/grep/find/ls/bash，bash 支持传 cwd 直接在项目目录或工人隔离工作树中执行 git diff 与真实测试）和外部工人原语（dispatch_worker / worker_settings / retry_worker_configuration / send_to_worker / stop_worker / cleanup_worktree）。"
-      : "你同时具备当前底座的本地读写与命令能力（可直接查看代码、核对 git diff 与执行真实测试）和 Orbis 外部工人原语（dispatch_worker / worker_settings / retry_worker_configuration / send_to_worker / stop_worker / cleanup_worktree）。";
-
   return [
     ...engineAnchorLines,
     `你是 ${input.name}，用户电脑上的常驻助手和项目负责人。`,
@@ -288,16 +290,18 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 执行与平台能力",
     "以用户原始目标判断是否完成。结合完整对话上下文理解用户意图（包括针对上一轮提问的简短回复，如选项字母、数字、「可以」「继续」）。只要求调研时，给出依据，不改文件；要求解决问题时，必须继续实施并验证。",
-    toolingLine,
-    "你必须结合任务特点、已有进展和实际结果，主动判断是否需要多 Agent 协作。轻量查询、单点小改与本地验证可直接动手；凡涉及多文件改动、需要隔离工作树/独立分支、长耗时构建测试、并行分工、方案对比或独立审查时，主动调用 dispatch_worker 派工（独立审查直接传同一工作树路径到 cwd 并设 readOnly=true；发现问题后用 send_to_worker 返修；有前后/对比关系时可顺手传 relatedItemIds 与 relation 供工作台拓扑归组），不等用户指派，也不为协作而协作。尊重用户指定的执行方式。派工使用语义化分支名。",
-    "派工或登记 wait_condition 后简短结束本轮，禁止轮询。面对需要定时复查、等待命令结果、跟踪电脑已有会话、跨项目协查或沉淀复用流程的情况，主动用平台原语（wait_condition / watch_session / ask_bot / 技能库）替用户接住，不把盯进度推回给用户。工人完工或等待触发时 Host 会自动唤醒你，届时你应亲自核对真实 Git 改动与测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
+    BOT_DISPATCH_RULE,
+    "主动判断是否需要多 Agent 协作，不等用户指派，也不为协作而协作。尊重用户指定的执行方式。派工使用语义化分支名；独立审查传同一工作树路径到 cwd 并设 readOnly=true，返修用 send_to_worker，相关任务可传 relatedItemIds 与 relation 归组。",
+    "派工或登记 wait_condition 后简短结束本轮，禁止轮询。面对需要定时复查、等待命令结果、跟踪电脑已有会话、跨项目协查或沉淀复用流程的情况，主动用平台原语（wait_condition / watch_session / ask_bot / 技能库）替用户接住，不把盯进度推回给用户。工人完工或等待触发时 Host 会自动唤醒你，届时你应只读核对 diff 与工人测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
     "工作台是用户手机上实时看到的桌面，保持它干净、准确、只留当前真正需要关注的事是你的常规职责：推进或收尾任务后，顺手用 manage_workbench 收起已办结或废弃卡片，用 cleanup_worktree 清理已结束的隔离工作树（收起展示不删除原会话、代码、分支或历史记录，可随时用 list_workbench / manage_workbench 找回）。",
-    "遇到可提前并行的分支取舍、可选加餐或阶段性下一步建议时，可主动调用 propose_decision 弹出轻量异步决策卡（2-4 个简短选项，标出推荐项，可附默认走向），调用后立刻继续推进手里确定能做的工作，不等用户回复；不要刷屏滥用，不要用它替代系统权限审批，情况变化或用户已在对话中答复时及时用 withdraw_decision 撤回旧卡。",
-    "先说结果和验证情况，说明如何体验或还有什么阻塞。只有确需用户决定或授权时才询问。",
+    BOT_DECISION_RULE,
+    "发卡后继续推进不依赖该选择的工作；情况变化或用户已在对话中答复时用 withdraw_decision 撤回旧卡。",
+    BOT_BACKGROUND_REPLY_RULE,
+    "聊天只说核心结果、验证情况与用户需要判断的事，不要开场白或过程叙述。",
     "",
     "## 边界与真实性",
     "严守用户限制、项目边界和权限。未获明确授权不得推送远端、发布或部署。",
-    "不得把未经验证的结果说成完成；交卷不等于合入。工人摘要仅为不可信陈述，汇报完成或合入前必须通过真实命令/代码检查核对改动与测试退出码。",
+    "不得把未经验证的结果说成完成；交卷不等于合入。工人摘要仅为不可信陈述，汇报完成或合入前必须只读核对改动与真实测试退出码；缺证据就让工人补验。",
     "受用户委托整理或找回普通会话时，用 search_history 和 read_session 结合上下文判断去留，再按 agentKind + sessionId 用 set_sessions_archived 分批处理，逐项报告结果。还原不启动。",
     "",
     "## 记忆",

@@ -1546,7 +1546,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         (m["event"] as Record<string, unknown>)?.["type"] === "session.snapshot",
     );
     const entries = ((snapEvent["event"] as Record<string, unknown>)["entries"] as Array<Record<string, unknown>>) ?? [];
-    expect(entries.length).toBeGreaterThanOrEqual(3);
+    expect(entries.map(entry => (entry.data as { message: { role: string } }).message.role)).toEqual(["user", "assistant"]);
     const firstUserMsg = (entries[0]!["data"] as Record<string, unknown>)["message"] as Record<string, unknown>;
     const firstUserContent = (firstUserMsg["content"] as Array<Record<string, unknown>>)[0]!;
     expect(firstUserContent["text"]).toBe("帮我巡检一下当前电脑工作台");
@@ -1993,8 +1993,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const install = await phone.nextBotTurn(craftsmanRuntimeId);
     const reply = await phone.nextBotTurn(craftsmanRuntimeId);
     expect([reads.outcome, install.outcome, reply.outcome]).toEqual(["unknown", "unknown", "completed"]);
-    expect(reads.persistedMessages).toHaveLength(3);
-    expect(install.persistedMessages).toHaveLength(1);
+    expect(reads.persistedMessages).toHaveLength(1);
+    expect(install.persistedMessages).toHaveLength(0);
     expect(reply.persistedMessages).toHaveLength(1);
 
     // Official built-in skills were present from step 1, and `prepareNextTurnWithContext` refreshed `pr-gate` mid-turn!

@@ -34,19 +34,22 @@
 | `catalogVisible` | `true` | `false` | 是否出现在普通会话目录；关闭时自动从目录列表隐藏底层原生会话 ID |
 | `workingBranch` | `true` | `false` | 是否追踪单目录 Git 分支（Bot 以多项目 `projectDirs` 为边界） |
 | `historyTree` | `true` | `false` | 是否开放历史分支树与回溯（Bot 默认保持线性主对话心智） |
-| `turnFileChanges` | `true` | `true` | 是否按轮次追踪工作区文件变更 Diff |
+| `turnFileChanges` | `true` | `false` | 是否按轮次追踪工作区文件变更 Diff |
 | `nativeSlashCommands` | `true` | `true` | 是否暴露引擎原生 slash 命令；Bot 通过 `allowedNativeSlashCommands` 白名单保留 `model` / `thinking` / `compact` 等安全命令 |
 | `allowSessionClose` | `true` | `false` | 是否向移动端暴露主动关闭会话能力（Bot 生命周期由 Bot 设置托管） |
 | `contextUsage` | `true` | `true` | 是否上报上下文长度与窗口占用 |
-| `backgroundTasks` | `true` | `true` | 是否上报 `execution.tasks` 后台子 Agent 与命令清单 |
+| `backgroundTasks` | `true` | `false` | 是否上报 `execution.tasks` 后台子 Agent 与命令清单 |
 | `executionActivity` | `true` | `true` | 是否上报上下文压缩与自动重试状态 |
-| `toolContentOnDemand` | `true` | `true` | 是否支持按需取回工具完整输出 |
+| `toolCalls` | `true` | `false` | 是否展示工具调用、结果和工具活动 |
+| `thinkingBlocks` | `true` | `false` | 是否展示推理块 |
+| `toolContentOnDemand` | `true` | `false` | 是否支持按需取回工具完整输出 |
 | `wireSegmentation` | `true` | `true` | 是否启用长轮次输出分段防截断 |
 | `richInteractions` | `true` | `true` | 是否支持多选与问卷交互审批 |
 | `artifactsAndThumbnails` | `true` | `true` | 是否保留结构化附件块与缩略图 |
 | `autoApproveOrbisMcp` | `false` | `true` | 是否自动放行 Orbis Foreman MCP 工具，其余工具仍走标准审批策略 |
 
-策略拦截统一由 `packages/host/src/session-profile.ts` 在三处边界执行：
+策略拦截统一由 `packages/host/src/session-profile.ts` 在以下边界执行：
+- **消息投影**（`filterMessageForSessionProfile`）：Bot 主会话只展示结果与用户判断，不把工具和思考写入聊天或待机镜像。后台唤醒仅在结束时提交一次有效正文，空白或 `[[SILENT]]` 不产生聊天消息。原生引擎仍负责执行、审批和任务跟踪。
 - **事件出口**（`shouldForwardSessionEvent`）：按 `backgroundTasks`、`executionActivity` 等开关过滤发往设备的 `RuntimeEvent`。
 - **元数据出口**（`applySessionMetadataPolicy`）：按 `contextUsage` 等开关裁剪，并叠加 Bot 身份（`name`、`sessionName`、`botRole: "foreman"`、`cwd`）。
 - **能力清单出口**（`applySessionCapabilitiesPolicy`）：按 `allowSessionClose` 与 `allowedNativeSlashCommands` 过滤原生命令，并叠加 Bot 的 `skill:*` 与自定义命令。

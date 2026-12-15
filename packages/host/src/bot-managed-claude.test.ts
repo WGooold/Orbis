@@ -155,14 +155,14 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
     await managed.close();
   });
 
-  // Full Claude stream-json flow: segmentation, contextUsage, compaction activity, ToolContentStore reads, MCP auto-approve, AskUserQuestion questionnaire.
-  it("delivers segmentation, contextUsage, compaction activity, tool content on demand, and AskUserQuestion questionnaires", async () => {
+  // Full Claude stream-json flow: segmentation, contextUsage, compaction activity, hidden tool output, MCP auto-approve, AskUserQuestion questionnaire.
+  it("delivers segmentation, contextUsage, compaction activity, hidden tool calls, and AskUserQuestion questionnaires", async () => {
     const { botHome, stateDir, configDir, cwd } = await makeDirs();
     const toolStore = await ToolContentStore.create({
       directory: join(stateDir, "tool-store"),
       producerId: "test-claude-bot",
     });
-    const hugeReply = "C".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.75));
+    let hugeReply = "C".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.75));
     const fullToolOutput = "FULL_TOOL_OUTPUT_LINE\n".repeat(40);
     const events: RuntimeEvent[] = [];
     const metas: RuntimeMetadata[] = [];
@@ -189,6 +189,14 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
       if (frame.type === "user") {
         proc.emitFrame({ type: "system", subtype: "init", session_id: "claude-sess-1", model: "claude-sonnet-4-6", permissionMode: "default" });
         // 1. Compaction status activity
+        proc.emitFrame({ type: "stream_event", session_id: "claude-sess-1",
+          event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "private-noise" } } });
+        if (hugeReply === "[[SILENT]]") {
+          proc.emitFrame({ type: "stream_event", session_id: "claude-sess-1",
+            event: { type: "content_block_delta", delta: { type: "text_delta", text: hugeReply } } });
+          proc.emitFrame({ type: "result", session_id: "claude-sess-1", is_error: false, result: hugeReply });
+          return;
+        }
         proc.emitFrame({ type: "system", subtype: "status", status: "compacting" });
         proc.emitFrame({ type: "system", subtype: "compact_boundary" });
         // 2. Auto-approve Orbis MCP tool
@@ -353,6 +361,8 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
       ).toBe(true);
 
       // Wire segmentation split huge reply into >= 2 assistant entries.
+      expect(events.some(e => e.type === "tool.activity" || e.type === "execution.tasks")).toBe(false);
+      expect(JSON.stringify(events)).not.toContain("private-noise");
       events.length = 0;
       managed.dispatchCommand("sync-live", {
         type: "session.sync",
@@ -366,23 +376,20 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
       if (snap?.type === "session.snapshot") {
         const assistantEntries = snap.entries.filter((e) => (e.data.message as ChatMessage | undefined)?.role === "assistant");
         expect(assistantEntries.length).toBeGreaterThanOrEqual(2);
-        // ToolContentReader reads full tool output on demand!
+        // Tool output is private even when a content store is attached.
         const toolEntry = snap.entries.find((e) => (e.data.message as ChatMessage | undefined)?.role === "tool");
-        const toolSummary = (toolEntry?.data.message as ChatMessage | undefined)?.toolSummary;
-        expect(toolSummary?.contents?.some((c) => c.part === "output")).toBe(true);
-        const page = await managed.toolContents.read("dev-1", {
-          type: "session.tool.content.read",
-          requestId: "tc-req-1",
-          viewerId: "viewer-1",
-          offset: 0,
-          runtimeId: "orbis-bot:alpha",
-          locator: { projectionVersion: 1, tool: toolSummary!.tool, part: "output" },
-          read: null,
-          maxBytes: 4096,
-        });
-        expect(page.text).toContain("FULL_TOOL_OUTPUT_LINE");
+        expect(toolEntry).toBeUndefined();
+        expect(assistantEntries.flatMap(e => (e.data.message as ChatMessage).content).some(b => b.type === "thinking")).toBe(false);
       }
 
+
+      events.length = 0;
+      hugeReply = "[[SILENT]]";
+      const background = await managed.submitPrompt({ messageId: "bg-silent", displayText: "", promptText: "[后台事件：等待条件满足]", silentUserBubble: true });
+      expect(background).toMatchObject({ ok: true, text: "" });
+      expect(events.filter(e => e.type.startsWith("message.") || e.type === "execution.tasks")).toEqual([]);
+      expect(events.filter(e => e.type === "turn.finished").at(-1)).toMatchObject({ persistedMessages: [] });
+      expect(JSON.stringify(events)).not.toContain("[[SILENT]]");
       await managed.resetSession();
       expect(managed.getEngineSessionId()).toBeNull();
     } finally {

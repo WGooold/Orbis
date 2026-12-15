@@ -143,14 +143,14 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
     await managed.close();
   });
 
-  // Full Pi RPC flow: segmentation, contextUsage, compaction + retry activity, ToolContentStore reads, native steer, /compact, extension UI.
-  it("delivers segmentation, contextUsage, compaction/retry activity, tool content on demand, steer, and /compact", async () => {
+  // Full Pi RPC flow: segmentation, contextUsage, compaction + retry activity, hidden tool output, native steer, /compact, extension UI.
+  it("delivers segmentation, contextUsage, compaction/retry activity, hidden tool calls, steer, and /compact", async () => {
     const { botHome, stateDir, cwd } = await makeDirs();
     const toolStore = await ToolContentStore.create({
       directory: join(stateDir, "tool-store"),
       producerId: "test-pi-bot",
     });
-    const hugeReply = "P".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.75));
+    let hugeReply = "P".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.75));
     const fullToolOutput = "PI_TOOL_RESULT_ROW\n".repeat(30);
     const events: RuntimeEvent[] = [];
     const metas: RuntimeMetadata[] = [];
@@ -202,7 +202,7 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
         proc.emitFrame({ type: "auto_retry_end", success: true });
         proc.emitFrame({ type: "tool_execution_start", toolName: "bash", toolCallId: "pt-1", args: { command: "ls -la" } });
         proc.emitFrame({ type: "tool_execution_end", toolName: "bash", toolCallId: "pt-1", isError: false, result: { content: [{ type: "text", text: fullToolOutput }] } });
-        proc.emitFrame({ type: "extension_ui_request", id: "ui-1", method: "confirm", title: "Approve action?" });
+        proc.emitFrame({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "private-noise" } });
         finishTurnFn = () => {
           proc.emitFrame({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: hugeReply } });
           proc.emitFrame({
@@ -211,6 +211,8 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
           });
           proc.emitFrame({ type: "agent_settled" });
         };
+        if (hugeReply === "[[SILENT]]") finishTurnFn();
+        else proc.emitFrame({ type: "extension_ui_request", id: "ui-1", method: "confirm", title: "Approve action?" });
       }
     });
 
@@ -282,7 +284,9 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
       expect(managed.dispatchCommand("compact-1", { type: "slash.execute", name: "compact", args: "" })).toBe("handled");
       await vi.waitFor(() => expect(proc.received.some((m) => m.type === "compact")).toBe(true));
 
-      // Wire segmentation + ToolContentStore on-demand read.
+      // Wire segmentation without tool or reasoning entries.
+      expect(events.some(e => e.type === "tool.activity" || e.type === "execution.tasks")).toBe(false);
+      expect(JSON.stringify(events)).not.toContain("private-noise");
       events.length = 0;
       managed.dispatchCommand("sync-live", {
         type: "session.sync",
@@ -296,20 +300,18 @@ describe("BotManagedPiSession (ADR-0115 Phase 4)", () => {
         const assistantEntries = snap.entries.filter((e) => (e.data.message as ChatMessage | undefined)?.role === "assistant");
         expect(assistantEntries.length).toBeGreaterThanOrEqual(2);
         const toolEntry = snap.entries.find((e) => (e.data.message as ChatMessage | undefined)?.role === "tool");
-        const toolSummary = (toolEntry?.data.message as ChatMessage | undefined)?.toolSummary;
-        const page = await managed.toolContents.read("dev-1", {
-          type: "session.tool.content.read",
-          requestId: "pi-tc-1",
-          viewerId: "viewer-1",
-          offset: 0,
-          runtimeId: "orbis-bot:alpha",
-          locator: { projectionVersion: 1, tool: toolSummary!.tool, part: "output" },
-          read: null,
-          maxBytes: 4096,
-        });
-        expect(page.text).toContain("PI_TOOL_RESULT_ROW");
+        expect(toolEntry).toBeUndefined();
+        expect(assistantEntries.flatMap(e => (e.data.message as ChatMessage).content).some(b => b.type === "thinking")).toBe(false);
       }
 
+
+      events.length = 0;
+      hugeReply = "[[SILENT]]";
+      const background = await managed.submitPrompt({ messageId: "bg-silent", displayText: "", promptText: "[后台事件：等待条件满足]", silentUserBubble: true });
+      expect(background).toMatchObject({ ok: true, text: "" });
+      expect(events.filter(e => e.type.startsWith("message.") || e.type === "execution.tasks")).toEqual([]);
+      expect(events.filter(e => e.type === "turn.finished").at(-1)).toMatchObject({ persistedMessages: [] });
+      expect(JSON.stringify(events)).not.toContain("[[SILENT]]");
       await managed.resetSession();
       expect(managed.getEngineSessionId()).toBeNull();
     } finally {

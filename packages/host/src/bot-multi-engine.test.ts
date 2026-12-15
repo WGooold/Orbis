@@ -979,7 +979,7 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     expect(archiveCalls).toHaveLength(1);
   });
 
-  it("streams deltas/tools, handles /model /thinking /permission and permissions.update, and bridges native interactions in BotForemanBackend", async () => {
+  it("streams text without tool noise, handles /model /thinking /permission and permissions.update, and bridges native interactions in BotForemanBackend", async () => {
     const { stateDir, fleet, backend, collector, adapters } = await createMultiEngineHarness();
 
     const created = await fleet.create({
@@ -1091,7 +1091,7 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
           event.contentType === "thinking" &&
           event.delta === "planning step",
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       collector.events.some(
         ({ runtimeId, event }) =>
@@ -1116,7 +1116,7 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     const syncedMessages = streamSync.entries.map(
       (entry) => entry.data.message as { role?: string; toolSummary?: { toolName?: string; phase?: string } } | undefined,
     );
-    expect(syncedMessages.some((m) => m?.role === "tool" && m.toolSummary?.toolName === "bash" && m.toolSummary?.phase === "finished")).toBe(true);
+    expect(syncedMessages.some(m => m?.role === "tool" || m?.toolSummary)).toBe(false);
     expect(syncedMessages.some((m) => m?.role === "assistant")).toBe(true);
 
     // 3. Slash commands /model, /thinking, /permission + permissions.update update preferences without bumping revision.
@@ -1909,7 +1909,8 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
       ),
     );
     expect(liveMessages.filter((m) => m.role === "user")).toHaveLength(1);
-    expect(liveMessages.filter((m) => m.role === "tool")).toHaveLength(1);
+    expect(liveMessages.filter((m) => m.role === "tool")).toHaveLength(0);
+    expect(liveMessages.some(m => m.content.some(b => b.type === "thinking"))).toBe(false);
     expect(
       liveMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "text").map((b) => b.text).join(""),
     ).toBe(`${longText}正文尾`);
@@ -1957,7 +1958,7 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     }
     expect(
       restoredMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "thinking").map((b) => b.text).join(""),
-    ).toBe(hugeThinking);
+    ).toBe("");
     expect(
       restoredMessages.filter((m) => m.role === "assistant").flatMap((m) => m.content).filter((b) => b.type === "text").map((b) => b.text).join(""),
     ).toBe(hugeText);

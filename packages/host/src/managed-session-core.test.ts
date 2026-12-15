@@ -1,3 +1,7 @@
+import { testDirectory } from "../../../scripts/test-fixtures/temp-directory.js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ToolContentStore } from "@orbis/runtime-bridge";
 import { describe, expect, it, vi } from "vitest";
 import {
   RuntimeEventSchema,
@@ -8,9 +12,10 @@ import {
   type RuntimeMetadata,
 } from "@orbis/protocol";
 import { ManagedSessionCore, type ManagedSessionTurnDriver } from "./managed-session-core.js";
-import { BOT_FOREMAN_SESSION_FEATURES, type ManagedSessionTurnOutcome, type SessionProfile } from "./session-profile.js";
+import { BOT_FOREMAN_SESSION_FEATURES, createStandardSessionProfile, type ManagedSessionTurnOutcome, type SessionProfile } from "./session-profile.js";
 
 function createTestCore(overrides: {
+  profile?: SessionProfile;
   readTranscript?: () => Promise<Array<{ role: "user" | "assistant"; text: string; timestamp: number }>>;
   appendTranscript?: (records: Array<{ role: "user" | "assistant"; text: string; timestamp: number }>) => Promise<void>;
   clearTranscript?: () => Promise<void>;
@@ -23,7 +28,7 @@ function createTestCore(overrides: {
 }) {
   const events: RuntimeEvent[] = [];
   const metas: RuntimeMetadata[] = [];
-  const profile: SessionProfile = {
+  const profile: SessionProfile = overrides.profile ?? {
     role: "bot_foreman",
     publicRuntimeId: "orbis-bot:test",
     features: BOT_FOREMAN_SESSION_FEATURES,
@@ -254,11 +259,81 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
     }
   });
 
+  it("keeps one Bot reply across tools and commits background results only at settlement", async () => {
+    const appendTranscript = vi.fn(async () => {});
+    const { core, events } = createTestCore({
+      appendTranscript,
+      executeTurn: async ({ promptText }, driver) => {
+        driver.appendThinking("private");
+        driver.appendText(promptText === "chat" ? "第一段" : "[[SIL");
+        driver.beginTool("tool", "read");
+        driver.finishTool("tool", "read", "private", false);
+        if (promptText !== "chat") driver.turnBoundary();
+        driver.appendText(promptText === "chat" ? "第二段" : "ENT]]");
+        return { ok: true, outcome: "completed", text: promptText === "chat" ? "第一段\n\n第二段" : "[[SILENT]]" };
+      },
+    });
+    try {
+      await core.submitPrompt({ displayText: "chat", promptText: "chat" });
+      expect(core.entries().map(e => e.data.message)).toMatchObject([
+        { role: "user" }, { role: "assistant", content: [{ type: "text", text: "第一段\n\n第二段" }] },
+      ]);
+      expect(JSON.stringify(events)).not.toContain("private");
+      events.length = 0;
+      appendTranscript.mockClear();
+      const outcome = await core.submitPrompt({ displayText: "", promptText: "wake", silentUserBubble: true });
+      expect(outcome.text).toBe("");
+      expect(events.some(e => e.type.startsWith("message."))).toBe(false);
+      expect(events.find(e => e.type === "turn.finished")).toMatchObject({ persistedMessages: [] });
+      expect(core.entries()).toHaveLength(2);
+      expect(appendTranscript).not.toHaveBeenCalled();
+    } finally {
+      await core.close();
+    }
+  });
+
+  it.each([true, false])("preserves background tool paragraphs and respects wireSegmentation=%s", async wireSegmentation => {
+    const tail = "核验🧭".repeat(1100);
+    const expected = `第一段\n\n${tail}`;
+    const appendTranscript = vi.fn(async () => {});
+    const { core, events } = createTestCore({
+      profile: { role: "bot_foreman", features: { ...BOT_FOREMAN_SESSION_FEATURES, wireSegmentation } },
+      appendTranscript,
+      executeTurn: async (_request, driver) => {
+        driver.appendText("第一段");
+        driver.beginTool("t", "read");
+        driver.finishTool("t", "read", "ok", false);
+        driver.turnBoundary();
+        driver.appendText(tail);
+        return { ok: true, outcome: "completed", text: `第一段${tail}` };
+      },
+    });
+    try {
+      const outcome = await core.submitPrompt({ displayText: "", promptText: "wake", silentUserBubble: true });
+      expect(outcome.text).toBe(expected);
+      const pieces = core.entries().map(entry => (entry.data.message as ChatMessage).content[0])
+        .map(block => block?.type === "text" ? block.text : "");
+      expect(pieces.join("")).toBe(expected);
+      if (wireSegmentation) {
+        expect(pieces.length).toBeGreaterThan(1);
+        for (const part of pieces) expect(Buffer.byteLength(part)).toBeLessThanOrEqual(WIRE_LIVE_LIMIT_BYTES / 2);
+      } else expect(pieces).toHaveLength(1);
+      expect(events.some(e => e.type === "message.started" || e.type === "message.delta")).toBe(false);
+      expect(events.filter(e => e.type === "message.finished")).toHaveLength(pieces.length);
+      expect(events.find(e => e.type === "turn.finished")?.persistedMessages).toHaveLength(pieces.length);
+      expect(appendTranscript).toHaveBeenCalledWith([expect.objectContaining({ role: "assistant", text: expected })]);
+    } finally {
+      await core.close();
+    }
+  });
+
   // P0-3 + P1-7 + P1-8 + UTF-8: contextUsage clamping, tool order preservation, finished non-regression, detachHost cleanup, multibyte segmentation.
   it("clamps contextUsage, preserves tool order without regressing finished tools, cleans interactions on detachHost, and segments multibyte UTF-8 cleanly", async () => {
     const hugeCjk = "中文测试😀".repeat(Math.ceil((WIRE_LIVE_LIMIT_BYTES * 0.7) / Buffer.byteLength("中文测试😀")));
     const { core, events } = createTestCore({
+      profile: createStandardSessionProfile(),
       executeTurn: async (_req, driver) => {
+        driver.appendThinking("ordinary reasoning");
         driver.beginTool("tc-1", "bash", { command: "echo 1" });
         driver.beginTool("tc-2", "read", { path: "a.ts" });
         // Re-entering beginTool on tc-1 preserves order=0; finishing tc-1 then re-calling beginTool must NOT regress it.
@@ -271,6 +346,9 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
       },
     });
 
+    const directory = await testDirectory(join(tmpdir(), "orbis-standard-tool-"));
+    const store = await ToolContentStore.create({ directory, producerId: "standard" });
+    core.setToolContentStore(store, "host-local");
     try {
       await core.hydrate();
       // Context usage > 100% clamps cleanly to 100 and passes RuntimeMetadataSchema;
@@ -294,7 +372,13 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
       expect(toolEntries[0]!.toolSummary?.order).toBe(0);
       expect(toolEntries[0]!.toolSummary?.phase).toBe("finished");
       expect(toolEntries[1]!.toolSummary?.order).toBe(1);
-
+    expect(core.entries().some(e => (e.data.message as ChatMessage).content.some(b => b.type === "thinking"))).toBe(true);
+    const page = await core.toolContents.read("dev-1", {
+      type: "session.tool.content.read", requestId: "standard-read", viewerId: "viewer-1", offset: 0,
+      runtimeId: "orbis-bot:test", locator: { projectionVersion: 1, tool: toolEntries[0]!.toolSummary!.tool, part: "output" },
+      read: null, maxBytes: 4096,
+    });
+    expect(page.text).toBe("ok");
       // Verify multibyte UTF-8 wire segmentation emitted >= 2 segments with zero U+FFFD corruption.
       const assistantEntries = core
         .entries()
@@ -319,6 +403,7 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
       expect(events.length).toBeGreaterThan(0);
     } finally {
       await core.close();
+      await store.dispose();
     }
   });
 });

@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
-import type { RuntimeEvent, RuntimeMetadata, RuntimeSlashCommand } from "@orbis/protocol";
+import type { ChatMessage, RuntimeEvent, RuntimeMetadata, RuntimeSlashCommand } from "@orbis/protocol";
 import {
   BOT_FOREMAN_SESSION_FEATURES,
   STANDARD_SESSION_FEATURES,
   applySessionCapabilitiesPolicy,
   applySessionMetadataPolicy,
   createStandardSessionProfile,
+  filterMessageForSessionProfile,
+  normalizeBackgroundAssistantText,
   resolveSessionFeatures,
   shouldForwardSessionEvent,
   type SessionProfile,
@@ -31,6 +33,7 @@ describe("SessionProfile policy filters (ADR-0115)", () => {
   it("preserves standard session metadata, commands, and events unchanged", () => {
     const profile = createStandardSessionProfile();
     expect(profile.features).toEqual(STANDARD_SESSION_FEATURES);
+    expect(profile.features).toMatchObject({ toolCalls: true, thinkingBlocks: true, toolContentOnDemand: true, backgroundTasks: true, turnFileChanges: true });
     const meta = sampleMetadata();
     expect(applySessionMetadataPolicy(meta, profile)).toEqual(meta);
 
@@ -77,7 +80,9 @@ describe("SessionProfile policy filters (ADR-0115)", () => {
     expect(filteredMeta.runtimeId).toBe("orbis-bot:alpha");
     expect(filteredMeta.botRole).toBe("foreman");
     expect(filteredMeta.contextUsage).toEqual({ tokens: 1200, contextWindow: 128_000, percent: 0.9375 });
-    expect(profile.features.workingBranch).toBe(false);
+    expect(profile.features).toMatchObject({ workingBranch: false, toolCalls: false, thinkingBlocks: false, toolContentOnDemand: false,
+      backgroundTasks: false, turnFileChanges: false, executionActivity: true, richInteractions: true, contextUsage: true,
+      wireSegmentation: true, artifactsAndThumbnails: true, autoApproveOrbisMcp: true });
 
     const commands: RuntimeSlashCommand[] = [
       { name: "model", source: "builtin" },
@@ -89,6 +94,24 @@ describe("SessionProfile policy filters (ADR-0115)", () => {
     ];
     const filteredCmds = applySessionCapabilitiesPolicy(commands, profile);
     expect(filteredCmds.map((c) => c.name)).toEqual(["model", "thinking", "compact", "skill:daily"]);
+  });
+
+  it("filters private Bot blocks without modifying ordinary sessions or the original message", () => {
+    const bot: SessionProfile = { role: "bot_foreman", features: BOT_FOREMAN_SESSION_FEATURES };
+    const standard = createStandardSessionProfile();
+    const raw: ChatMessage = { messageId: "a", role: "assistant", timestamp: 1, content: [
+      { type: "thinking", text: "private" }, { type: "tool_call", toolCallId: "t", toolName: "read" },
+      { type: "text", text: "[[SILENT]] 交付" },
+    ] };
+    expect(filterMessageForSessionProfile(raw, bot)?.content).toEqual([{ type: "text", text: "交付" }]);
+    expect(filterMessageForSessionProfile({ ...raw, role: "tool" }, bot)).toBeNull();
+    expect(filterMessageForSessionProfile(raw, standard)).toBe(raw);
+    expect(raw.content).toHaveLength(3);
+    expect(normalizeBackgroundAssistantText("  [[SILENT]] \n")).toBeNull();
+    expect(normalizeBackgroundAssistantText("  ")).toBeNull();
+    const event = { type: "tool.activity" } as RuntimeEvent;
+    expect(shouldForwardSessionEvent(event, standard)).toBe(true);
+    expect(shouldForwardSessionEvent(event, bot)).toBe(false);
   });
 
   // Explicit feature overrides suppress contextUsage, backgroundTasks, and executionActivity when toggled off.

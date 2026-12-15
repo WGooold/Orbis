@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { SESSION_SYNC_PAGE_BYTES, SESSION_SYNC_WRAPPER_BYTES, RuntimeEventSchema, type AgentExecutionState, type AgentSessionSummary, type RuntimeEvent, type SessionSyncRequest, type ToolContentReadRequest } from "@orbis/protocol";
 import { ToolContentStore } from "@orbis/runtime-bridge";
 
+import { BOT_FOREMAN_SESSION_FEATURES } from "./session-profile.js";
 import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry } from "./agent-state-registry.js";
 import { CODEX_RUNTIME_ID, CodexRequestError, type CodexAppServer, type CodexServerRequest } from "./codex-daemon.js";
@@ -27,6 +28,7 @@ function makeHarness(options?: {
   modelListFails?: boolean;
   skillsList?: unknown;
   mcpServerStatusList?: unknown;
+  profile?: CodexRuntimeOptions["profile"];
   initialTurns?: unknown[];
   threadRead?: unknown;
   initialHistoryError?: Error;
@@ -103,6 +105,7 @@ function makeHarness(options?: {
   const rolloutRoot = testDirectorySync(join(tmpdir(), "orbis-codex-rollout-"));
   const runtime = new CodexRuntime({
     server,
+    ...(options?.profile && { profile: options.profile }),
     ...(options?.headless === undefined ? {} : { headless: options.headless }),
     onEvent: (event) => events.push(event),
     rolloutRoot,
@@ -181,6 +184,67 @@ function syncHistory(h: ReturnType<typeof makeHarness>, options: Partial<Session
   h.runtime.dispatchCommand(command.sessionId.startsWith("codex-desktop:") ? command.sessionId : `codex:${command.sessionId}`, "sync-command", command);
   return h.events.slice(start).find((event) => event.type === "session.snapshot");
 }
+
+it("omits Bot tool, checklist and reasoning rows during streaming and native history reconciliation", async () => {
+  const profile = { role: "bot_foreman", features: BOT_FOREMAN_SESSION_FEATURES } as const;
+  const route = { threadId: "th-1", turnId: "foreman" };
+  const items = [
+    { type: "reasoning", id: "thinking", summary: ["private"] },
+    { type: "commandExecution", id: "cmd", command: "private" },
+    { type: "fileChange", id: "edit", changes: [] },
+    { type: "mcpToolCall", id: "mcp", tool: "private" },
+    { type: "webSearch", id: "search", query: "private" },
+    { type: "enteredReviewMode", id: "review-in", review: "private" },
+    { type: "exitedReviewMode", id: "review-out", review: "private" },
+    { type: "agentMessage", id: "answer", text: "done" },
+  ];
+  const h = makeHarness({ profile });
+  await activate(h);
+  h.notify("turn/started", { threadId: route.threadId, turn: { id: route.turnId } });
+  h.notify("turn/plan/updated", { ...route, plan: [{ step: "private", status: "pending" }] });
+  for (const item of items) {
+    h.notify("item/started", { ...route, item });
+    h.notify("item/completed", { ...route, item });
+  }
+  h.notify("turn/completed", { threadId: route.threadId, turn: { id: route.turnId, status: "completed" } });
+  expect(h.events.filter(e => e.type === "message.finished").map(e => e.message.messageId)).toEqual(["answer"]);
+  expect(h.events.some(e => e.type === "execution.tasks" || e.type === "tool.activity")).toBe(false);
+  expect(JSON.stringify(h.events)).not.toContain("private");
+  const replay = makeHarness({ profile, initialTurns: [{ id: route.turnId, status: "completed", items: [
+    ...items, { type: "agentMessage", id: "silent", text: " [[SILENT]] " },
+  ] }] });
+  await activate(replay);
+  for (const harness of [h, replay]) {
+    expect(syncHistory(harness)?.entries.map(e => e.entryId)).toEqual(["answer"]);
+  }
+});
+
+it("joins Codex background replies without blank lines from silent or empty items", async () => {
+  const h = makeHarness({ profile: { role: "bot_foreman", features: BOT_FOREMAN_SESSION_FEATURES } });
+  h.runtime.markStarted();
+  try {
+    const opening = h.runtime.openManagedSession({ cwd: h.rolloutRoot });
+    await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("thread/start", expect.anything()));
+    h.resolveNext({ thread: { id: "th-1", cwd: h.rolloutRoot, turns: [] } });
+    const session = await opening;
+    const pending = session.submitPrompt({ displayText: "", promptText: "wake", silentUserBubble: true });
+    await vi.waitFor(() => expect(h.requests).toHaveBeenCalledWith("turn/start", expect.anything()));
+    const route = { threadId: "th-1", turnId: "wake-1" };
+    h.resolveNext({ turn: { id: route.turnId } });
+    h.notify("turn/started", { threadId: route.threadId, turn: { id: route.turnId } });
+    for (const [i, text] of [" 第一段 ", "[[SILENT]]", "  ", "第二段"].entries()) {
+      h.notify("item/completed", { ...route, item: { id: `reply-${i}`, type: "agentMessage", text } });
+    }
+    expect(session.entries()).toHaveLength(0);
+    h.notify("turn/completed", { threadId: route.threadId, turn: { id: route.turnId, status: "completed" } });
+    expect((await pending).text).toBe("第一段\n\n第二段");
+    expect(session.entries().map(e => e.data.message)).toMatchObject([
+      { role: "assistant", content: [{ type: "text", text: "第一段\n\n第二段" }] },
+    ]);
+  } finally {
+    await h.runtime.stop();
+  }
+});
 
 // MSG-RENDER-01: final plan text replaces deltas; review entry is a control event.
 it("keeps Codex plans and final reviews in the live and persisted conversation", async () => {

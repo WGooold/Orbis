@@ -88,7 +88,7 @@ describe("shared Bot prompt", () => {
       allowApprovalDelegation: true, availableAgents: ["codex"], skills: [{ directory: "project-docs", name: "Project Docs" }],
       soul: "回答请简短", memory: "习惯使用 TypeScript", receipts: [{ id: "r1", title: "构建", summary: "通过" }],
     });
-    for (const text of ["严禁越界读写或派工：/src/app", "已开启审批委托", "resolve_approval", "optionId", "launchPermissions", "worker_settings", "retry_worker_configuration", "全权托管（full）", "亲自核对 Git diff 与真实测试通过", "交卷不等于合入",
+    for (const text of ["严禁越界读写或派工：/src/app", "已开启审批委托", "resolve_approval", "optionId", "launchPermissions", "worker_settings", "retry_worker_configuration", "全权托管（full）", "只读核对 Git diff 与真实测试结果", "交卷不等于合入",
       "回答请简短", "习惯使用 TypeScript", "project-docs", "read_skill", "codex", "r1 构建：通过", "禁令不得软化"]) {
       expect(prompt).toContain(text);
     }
@@ -97,7 +97,12 @@ describe("shared Bot prompt", () => {
 
   it("adapts tool naming and role anchoring for external bot engines without leaking Pi-only built-in tool names", () => {
     const orbisPrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "orbis" });
-    expect(orbisPrompt).toContain("read/edit/write/grep/find/ls/bash");
+    for (const text of ["亲自处理仅限", "哪怕单点小改", "隔离 Git Worktree", "构建和测试", "[[SILENT]]", "必须优先调用 propose_decision", "2–4 个清晰选项", "不得用 propose_decision 替代系统原生权限审批"]) {
+      expect(orbisPrompt).toContain(text);
+    }
+    expect(orbisPrompt).toContain("search_history、read_session、query_subscription_quota");
+    expect(orbisPrompt).toContain("用 search_history 和 read_session 结合上下文判断去留");
+    expect(orbisPrompt).not.toContain("单点小改与本地验证可直接动手");
     expect(orbisPrompt).not.toContain("mcp__orbis_bot__");
 
     const claudePrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "claude" });
