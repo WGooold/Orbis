@@ -1173,6 +1173,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         }, 10);
         return {};
       }
+      if (method === "thread/loaded/list") return { data: [...native.keys()] };
       if (method === "turn/start") {
         turns.push({ ...native.get(threadId), ...params });
         return { turn: { id: `turn-${threadId}` } };
