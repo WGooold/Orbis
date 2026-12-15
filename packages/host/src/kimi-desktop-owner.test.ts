@@ -1,11 +1,11 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { findWindowsKimiDesktop } from "./kimi-desktop-owner.js";
 
 it.runIf(process.platform === "win32")("prefers the registered Kimi EXE and checks the Start menu for a missing or stale entry", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "orbis-kimi-desktop-"));
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "orbis-kimi-desktop-")));
   try {
     const exe = join(dir, "Kimi Code.exe");
     await writeFile(exe, "");
