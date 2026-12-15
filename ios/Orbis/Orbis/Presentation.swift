@@ -882,6 +882,15 @@ func assistantCardContent(_ messages: [ChatMessage]) -> (prose: [ChatMessage], t
     return (prose, tools)
 }
 
+func assistantCardWorkspaceDirectoryGroups(prose: [ChatMessage], streamingMessageIds: Set<String>, cwd: String) -> [WorkspaceDirectoryGroup] {
+    guard !prose.contains(where: { streamingMessageIds.contains($0.messageId) }) else { return [] }
+    let markdownTexts = prose.filter { $0.role == "assistant" }.flatMap(\.content).compactMap { block -> String? in
+        guard !["thinking", "tool_call", "toolCall", "artifact", "render"].contains(block.type) else { return nil }
+        return block.text
+    }
+    return extractMessageWorkspaceDirectoryGroups(markdownTexts: markdownTexts, cwd: cwd)
+}
+
 /// 宿主在运行中的回合里不会下发只含工具调用的 live 消息，而是放进工具清单（与 Android materializeToolPayload 一致）。
 /// 这里把还没出现在消息里的工具还原成助手消息，并和 live 消息按 order 排序，使工具卡片落在对应的回复气泡里。
 func materializeLiveTools(_ messages: [ChatMessage], tools: [ToolSummary], liveOrders: [String: Int64]) -> [ChatMessage] {

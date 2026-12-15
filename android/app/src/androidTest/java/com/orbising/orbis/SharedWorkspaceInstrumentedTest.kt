@@ -42,6 +42,34 @@ class SharedWorkspaceInstrumentedTest {
     @get:Rule
     val compose = createAndroidComposeRule<ComponentActivity>()
 
+    @Test
+    fun splitReplyShowsOneWorkspaceDirectoryBelowToolsAfterStreaming() {
+        val messages = listOf(
+            ChatMessage("first", "assistant", listOf(RemoteContent("text", "[a](src/a.ts) [b](src/b.ts)")), 1),
+            ChatMessage("second", "assistant", listOf(RemoteContent("text", "[b](src/b.ts) [c](src/c.ts)")), 2),
+            ChatMessage("tools", "assistant", listOf(
+                RemoteContent("tool_call", toolCallId = "one"), RemoteContent("tool_call", toolCallId = "two"),
+            ), 3),
+        )
+        val streaming = mutableStateOf(setOf("second", "tools"))
+        var opened: Pair<String, Boolean>? = null
+        compose.setContent {
+            OrbisTheme {
+                AssistantTurnCard("r", messages, null, 0, emptyMap(), emptyMap(), emptyMap(), {}, {},
+                    streamingMessageIds = streaming.value, workspaceCwd = "/repo",
+                    openInWorkspace = { path, preview -> opened = path to preview })
+            }
+        }
+        compose.onNodeWithText("src").assertDoesNotExist()
+        compose.runOnIdle { streaming.value = setOf("tools") }
+        val tools = compose.onNodeWithTag("chat-tool-group").fetchSemanticsNode().boundsInRoot
+        val directory = compose.onNodeWithText("src").assertIsDisplayed()
+        assertTrue(directory.fetchSemanticsNode().boundsInRoot.top >= tools.bottom)
+        compose.onNodeWithText(L10n.tr("{0} 个文件", 3)).assertIsDisplayed()
+        directory.performClick()
+        compose.runOnIdle { assertEquals("/repo/src" to false, opened) }
+    }
+
     private data class WorkspaceFixtureData(
         val roots: List<SharedWorkspaceRootUi>,
         val entriesByPath: MutableMap<String, List<SharedWorkspaceEntryUi>>,

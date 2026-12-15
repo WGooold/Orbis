@@ -5463,13 +5463,18 @@ internal fun AssistantTurnCard(
                         downloadArtifact = downloadArtifact,
                         downloadFile = downloadFile,
                         openInWorkspace = openInWorkspace,
-                        workspaceCwd = workspaceCwd,
                     )
                     }
                 }
             }
             if (content.tools.isNotEmpty()) ChatToolGroup(runtimeId, content.tools, toolActivities, toolResults,
                 downloads, downloadArtifact, downloadFile, openInWorkspace)
+            if (openInWorkspace != null) {
+                val groups = remember(content.prose, streamingMessageIds, workspaceCwd) {
+                    assistantCardWorkspaceDirectoryGroups(content.prose, streamingMessageIds, workspaceCwd)
+                }
+                if (groups.isNotEmpty()) WorkspaceDirectoryCards(groups) { openInWorkspace(it, false) }
+            }
             turnTiming?.let { TurnDurationLabel(it, nowMs) }
             fileChanges()
         }
@@ -5529,7 +5534,6 @@ private fun AssistantTurnMessage(
     downloadArtifact: (RemoteArtifact) -> Unit,
     downloadFile: (String) -> Unit,
     openInWorkspace: ((String, Boolean) -> Unit)? = null,
-    workspaceCwd: String = "",
 ) {
     if (message.isError == true) {
         NeumorphSurface(
@@ -5542,11 +5546,11 @@ private fun AssistantTurnMessage(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(L10n.tr("回复异常"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
-                MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile, openInWorkspace, workspaceCwd)
+                MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile, openInWorkspace)
             }
         }
     } else {
-        MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile, openInWorkspace, workspaceCwd)
+        MessageBlocks(runtimeId, message, toolActivities, toolResults, downloads, downloadArtifact, downloadFile, openInWorkspace)
     }
 }
 
@@ -5561,7 +5565,6 @@ private fun MessageBlocks(
     downloadArtifact: (RemoteArtifact) -> Unit,
     downloadFile: (String) -> Unit,
     openInWorkspace: ((String, Boolean) -> Unit)? = null,
-    workspaceCwd: String = "",
 ) {
     val thumbnailIndices = remember(message.messageId, message.content) {
         ChatImageThumbnails.inlineThumbnailIndices(message)
@@ -5636,57 +5639,49 @@ private fun MessageBlocks(
             }
             }
         }
-        if (message.role == "assistant" && !LocalStreamingText.current && openInWorkspace != null) {
-            val textBlocks = remember(message.messageId, message.content) {
-                message.content
-                    .filter { contentPresentation(message.role, it.type) == ContentPresentation.MESSAGE && !it.text.isNullOrBlank() }
-                    .mapNotNull { it.text }
-            }
-            val directoryGroups = remember(message.messageId, textBlocks, workspaceCwd) {
-                extractMessageWorkspaceDirectoryGroups(textBlocks, workspaceCwd)
-            }
-            if (directoryGroups.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    directoryGroups.forEach { group ->
-                        NeumorphSurface(
-                            shape = RemoteUi.ControlShape,
-                            shadowScale = 0.45f,
-                            onClick = { openInWorkspace(group.directoryPath, false) },
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                Icon(
-                                    OrbisSymbols.FolderFill,
-                                    contentDescription = L10n.tr("在工作区查看"),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = group.displayName,
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                Text(
-                                    text = L10n.tr("{0} 个文件", group.fileCount),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                )
-                                Icon(
-                                    OrbisSymbols.ChevronRight,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                        }
-                    }
+    }
+}
+
+@Composable
+private fun WorkspaceDirectoryCards(groups: List<WorkspaceDirectoryGroup>, onOpen: (String) -> Unit) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        groups.forEach { group ->
+            NeumorphSurface(
+                shape = RemoteUi.ControlShape,
+                shadowScale = 0.45f,
+                onClick = { onOpen(group.directoryPath) },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        OrbisSymbols.FolderFill,
+                        contentDescription = L10n.tr("在工作区查看"),
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = group.displayName,
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Text(
+                        text = L10n.tr("{0} 个文件", group.fileCount),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                    Icon(
+                        OrbisSymbols.ChevronRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
             }
         }

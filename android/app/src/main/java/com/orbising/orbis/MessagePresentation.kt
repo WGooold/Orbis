@@ -191,6 +191,21 @@ internal fun assistantCardContent(messages: List<ChatMessage>): AssistantCardCon
     return AssistantCardContent(prose, tools)
 }
 
+internal fun assistantCardWorkspaceDirectoryGroups(
+    prose: List<ChatMessage>,
+    streamingMessageIds: Set<String>,
+    cwd: String,
+): List<WorkspaceDirectoryGroup> {
+    if (prose.any { it.messageId in streamingMessageIds }) return emptyList()
+    val markdownTexts = prose.filter { it.role == "assistant" }.flatMap { it.content }.mapNotNull { block ->
+        when (block.type) {
+            "thinking", "tool_call", "toolCall", "artifact", "render" -> null
+            else -> block.text
+        }
+    }
+    return extractMessageWorkspaceDirectoryGroups(markdownTexts, cwd)
+}
+
 /**
  * messageId → 该消息所在列表行的下标。滚动锚定（历史翻页/刷新回位）以消息 ID 记忆
  * 视口，恢复时必须换算回「列表行」下标——分组后行数少于消息数。

@@ -7,6 +7,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MessagePresentationTest {
+    @Test fun workspaceDirectoriesGroupSplitRepliesOnlyAfterAllProseFinishes() {
+        fun part(id: String, text: String) = ChatMessage(id, "assistant", listOf(RemoteContent("text", text)), 1)
+        val messages = listOf(
+            part("first", "[a](src/a.ts#L1) [b](src/b.ts) [one](docs/one.md) 底层真"),
+            part("second", "实上下文 [a again](/repo/src/a.ts#L2) [c](src/c.ts) [two](docs/two.md)"),
+        )
+        val turn = buildChatListItems(messages).single() as ChatListItem.AssistantTurn
+        val prose = assistantCardContent(turn.messages).prose
+        assertTrue(assistantCardWorkspaceDirectoryGroups(prose, setOf("second"), "/repo").isEmpty())
+        assertTrue(assistantCardWorkspaceDirectoryGroups(prose, setOf("first"), "/repo").isEmpty())
+        assertEquals(
+            listOf(WorkspaceDirectoryGroup("/repo/src", "src", 3), WorkspaceDirectoryGroup("/repo/docs", "docs", 2)),
+            assistantCardWorkspaceDirectoryGroups(prose, emptySet(), "/repo"),
+        )
+    }
+
+    @Test fun workspaceDirectoriesIgnoreNonProseAndNonAssistantLinks() {
+        val links = "[one](src/a.ts) [two](src/b.ts)"
+        val blocks = listOf("thinking", "tool_call", "toolCall", "artifact", "render").map { RemoteContent(it, links) }
+        val messages = listOf(
+            ChatMessage("a", "assistant", blocks, 1),
+            ChatMessage("u", "user", listOf(RemoteContent("text", links)), 2),
+            ChatMessage("t", "tool", listOf(RemoteContent("text", links)), 3),
+        )
+        assertTrue(assistantCardWorkspaceDirectoryGroups(messages, emptySet(), "/repo").isEmpty())
+    }
+
     @Test fun boundedProseCardsKeepStableRowsWhenHistoryIsPrepended() {
         fun text(index: Int) = ChatMessage("m$index", "assistant", listOf(RemoteContent("text", "message $index")), 1)
         val messages = (0 until 13).map(::text)

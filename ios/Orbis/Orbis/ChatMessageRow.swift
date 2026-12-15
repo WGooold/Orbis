@@ -78,6 +78,7 @@ struct ChatMessageRow: View, Equatable {
     @Environment(\.orbisAppearance) private var visualStyle
     @Environment(\.chatTranscriptInteractionState) private var interactions
     @Environment(\.orbisBotChatIdentity) private var botChatIdentity
+    @Environment(\.openWorkspacePath) private var openWorkspacePath
     @State private var localFileChanges = TurnChangeSummaryState()
     // This row also renders in an independent UIHostingConfiguration. New
     // environment dependencies must be forwarded by ChatNativeTranscriptEnvironment.
@@ -145,6 +146,7 @@ struct ChatMessageRow: View, Equatable {
                             MessageContentView(message: message, toolResults: toolResults, streaming: streamingMessageIds.contains(message.messageId), readContext: readContext)
                         }
                         if !content.tools.isEmpty { ChatToolGroup(calls: content.tools, results: toolResults, prepared: toolText, readContext: readContext) }
+                        workspaceDirectoryCards(content.prose)
                     }
                     if row.isUser && !uploads.isEmpty { PendingAttachments(tasks: uploads) }
                     if !row.isUser, let changes {
@@ -168,6 +170,47 @@ struct ChatMessageRow: View, Equatable {
             .modifier(TurnChangeSummaryLoader(changes: changes, anchors: changeAnchors, state: fileChanges))
             .environment(\.chatTranscriptRowInteraction, rowInteraction)
     }
+    @ViewBuilder private func workspaceDirectoryCards(_ prose: [ChatMessage]) -> some View {
+        if let openWorkspacePath {
+            let cwd = readContext?.runtime?.cwd ?? readContext?.connection.botSnapshot?.projectDirs.first ?? ""
+            let groups = assistantCardWorkspaceDirectoryGroups(prose: prose, streamingMessageIds: streamingMessageIds, cwd: cwd)
+            if !groups.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(groups) { group in
+                            Button {
+                                openWorkspacePath(group.directoryPath, false)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(OrbisPalette(scheme).accent)
+                                    Text(group.displayName)
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(OrbisPalette(scheme).text)
+                                        .lineLimit(1)
+                                    Text(L10n.tr("{0} 个文件", group.fileCount))
+                                        .font(.orbisCaption().monospacedDigit())
+                                        .foregroundStyle(OrbisPalette(scheme).secondary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(OrbisPalette(scheme).faint)
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 38)
+                            }
+                            .buttonStyle(NeuButtonStyle(radius: 12))
+                            .accessibilityLabel(L10n.tr("在工作区查看") + " " + group.displayName)
+                            .accessibilityIdentifier("message-workspace-group")
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
     private var messageRewind: (() -> Void)? {
         guard pending == nil, let rewindOption else { return nil }
         return { onRewind(rewindOption) }
@@ -441,48 +484,6 @@ private struct MessageContentView: View {
                     if let text = content.text, !text.isEmpty {
                         if message.role == "user" { Text(text).font(.orbisBody()).textSelection(.disabled) }
                         else { MarkdownMessage(text: text, streaming: streaming) }
-                    }
-                }
-            }
-            if !streaming && message.role == "assistant", let openWorkspacePath {
-                let markdownTexts = message.content.compactMap { block -> String? in
-                    guard !["thinking", "tool_call", "toolCall", "artifact", "render"].contains(block.type) else { return nil }
-                    return block.text
-                }
-                let sessionCwd = readContext?.runtime?.cwd ?? readContext?.connection.botSnapshot?.projectDirs.first ?? ""
-                let groups = extractMessageWorkspaceDirectoryGroups(markdownTexts: markdownTexts, cwd: sessionCwd)
-                if !groups.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(groups) { group in
-                                Button {
-                                    openWorkspacePath(group.directoryPath, false)
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "folder.fill")
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(OrbisPalette(scheme).accent)
-                                        Text(group.displayName)
-                                            .font(.orbisLabel(.semibold))
-                                            .foregroundStyle(OrbisPalette(scheme).text)
-                                            .lineLimit(1)
-                                        Text(L10n.tr("{0} 个文件", group.fileCount))
-                                            .font(.orbisCaption().monospacedDigit())
-                                            .foregroundStyle(OrbisPalette(scheme).secondary)
-                                            .lineLimit(1)
-                                        Image(systemName: "chevron.right")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .foregroundStyle(OrbisPalette(scheme).faint)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 38)
-                                }
-                                .buttonStyle(NeuButtonStyle(radius: 12))
-                                .accessibilityLabel(L10n.tr("在工作区查看") + " " + group.displayName)
-                                .accessibilityIdentifier("message-workspace-group")
-                            }
-                        }
-                        .padding(.vertical, 2)
                     }
                 }
             }

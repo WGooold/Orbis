@@ -267,6 +267,39 @@ struct SharedWorkspaceTests {
         #expect(sharedWorkspaceResolveRelativePath(baseDir: "/Users/demo/docs", relativePath: #"C:\Temp\a.txt"#) == #"C:\Temp\a.txt"#)
     }
 
+    @Test("Workspace directories group split replies only after all prose finishes")
+    func workspaceDirectoriesGroupSplitReplies() throws {
+        func part(_ id: String, _ text: String) -> ChatMessage {
+            ChatMessage(messageId: id, role: "assistant", content: [ChatContent(type: "text", text: text, toolName: nil, artifact: nil)], timestamp: 1, isError: nil)
+        }
+        let rows = chatRows([
+            part("first", "[a](src/a.ts#L1) [b](src/b.ts) [one](docs/one.md) 底层真"),
+            part("second", "实上下文 [a again](/repo/src/a.ts#L2) [c](src/c.ts) [two](docs/two.md)"),
+        ])
+        #expect(rows.count == 1)
+        let row = try #require(rows.first)
+        let prose = assistantCardContent(row.messages).prose
+        #expect(assistantCardWorkspaceDirectoryGroups(prose: prose, streamingMessageIds: ["second"], cwd: "/repo").isEmpty)
+        #expect(assistantCardWorkspaceDirectoryGroups(prose: prose, streamingMessageIds: ["first"], cwd: "/repo").isEmpty)
+        #expect(assistantCardWorkspaceDirectoryGroups(prose: prose, streamingMessageIds: [], cwd: "/repo") == [
+            WorkspaceDirectoryGroup(directoryPath: "/repo/src", displayName: "src", fileCount: 3),
+            WorkspaceDirectoryGroup(directoryPath: "/repo/docs", displayName: "docs", fileCount: 2),
+        ])
+    }
+
+    @Test("Workspace directories ignore non-prose and non-assistant links")
+    func workspaceDirectoriesIgnoreNonProseAndNonAssistantLinks() {
+        func block(_ type: String) -> ChatContent {
+            ChatContent(type: type, text: "[one](src/a.ts) [two](src/b.ts)", toolName: nil, artifact: nil)
+        }
+        let messages = [
+            ChatMessage(messageId: "a", role: "assistant", content: ["thinking", "tool_call", "toolCall", "artifact", "render"].map(block), timestamp: 1, isError: nil),
+            ChatMessage(messageId: "u", role: "user", content: [block("text")], timestamp: 2, isError: nil),
+            ChatMessage(messageId: "t", role: "tool", content: [block("text")], timestamp: 3, isError: nil),
+        ]
+        #expect(assistantCardWorkspaceDirectoryGroups(prose: messages, streamingMessageIds: [], cwd: "/repo").isEmpty)
+    }
+
     @Test("Extracts same-directory file groups from assistant Markdown ignoring code blocks, codespans, directories, and singletons")
     func extractsMessageWorkspaceDirectoryGroups() {
         let md = """
