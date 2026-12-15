@@ -19,6 +19,7 @@ struct ChatScreenSnapshot {
     let transcript: ChatTranscript
     let hasMessages: Bool
     let hasConfirmedBaseline: Bool
+    let hasUnprojectedContent: Bool
     let streaming: Set<String>
     let pending: PendingSendOutbox
     let pendingActions: Set<String>
@@ -65,6 +66,7 @@ struct ChatScreenSnapshot {
         cached = source.isViewingCachedSession; launch = source.launching; isLaunchPage = source.isLaunchPage
         transcript = source.chatTranscript; hasMessages = !source.messages.isEmpty
         hasConfirmedBaseline = !id.isEmpty && source.hasConfirmedBaseline(id)
+        hasUnprojectedContent = !id.isEmpty && transcript.rows.isEmpty && source.hasUnprojectedTranscript(id)
         streaming = source.streamingMessageIds
         var currentPending = PendingSendOutbox()
         for item in source.pendingSends.items where item.sessionId == session { currentPending.add(item) }
@@ -208,6 +210,7 @@ struct ChatTranscriptState: Equatable {
     let transcript: ChatTranscript
     let hasMessages: Bool
     var hasConfirmedBaseline: Bool = false
+    var hasUnprojectedContent: Bool = false
     let canSend: Bool
     let syncing: Bool
     let cached: Bool
@@ -324,7 +327,9 @@ struct NavigationScreenSnapshot: Equatable {
     let error: String?
     let feedback: FeedbackState
     let supportsHostBot: Bool
-    let hostConnected: Bool
+    let pairingInventoryConfirmed: Bool
+    let capabilitiesKnown: Bool
+    let lastConfirmedBotAvailability: Bool?
     let botSnapshot: HostBotSnapshotUi?
     let botBusy: Bool
     var source: HostConnection { target.owner }
@@ -336,7 +341,10 @@ struct NavigationScreenSnapshot: Equatable {
         selectedHostId = store.selectedHostId; selectedRuntimeId = store.selectedRuntimeId
         runtimeIdentity = store.selectedRuntime == nil ? nil : target.identity
         activationRevision = store.activationRevision; pairing = store.isPairing; error = store.errorMessage; feedback = store.feedback
-        supportsHostBot = store.supportsHostBot; hostConnected = store.connection == .secured; botSnapshot = store.botSnapshot; botBusy = store.botBusy
+        pairingInventoryConfirmed = store.pairingInventoryConfirmed
+        capabilitiesKnown = store.activeConnection.homeDirectoryReceived
+        lastConfirmedBotAvailability = store.activeConnection.lastConfirmedBotAvailability
+        supportsHostBot = store.supportsHostBot; botSnapshot = store.botSnapshot; botBusy = store.botBusy
     }
 }
 
@@ -546,7 +554,7 @@ final class ChatScreenModel {
         init(snapshot s: ChatScreenSnapshot, target: ChatActionContext) {
             shell = .init(target: target, kind: s.kind, cached: s.cached)
             header = .init(target: target, kind: s.kind, displayName: s.displayName, connection: s.connection, syncing: s.syncing, modelReady: s.modelReady, executionReady: s.executionReady, modelSaveState: s.modelSaveState, modelSaveFailed: s.modelSaveFailed, runtimeFacts: s.runtime.map(ChatHeaderRuntimeFacts.init))
-            transcript = .init(target: target, kind: s.kind, transcript: s.transcript, hasMessages: s.hasMessages, hasConfirmedBaseline: s.hasConfirmedBaseline, canSend: s.canSend, syncing: s.syncing, cached: s.cached, connection: s.connection, streaming: s.streaming, pending: s.pending, pendingActions: s.pendingActions, uploads: s.uploads, historyRevision: s.historyRevision, historyPageRevision: s.historyPageRevision, historyLoading: s.historyLoading, historyError: s.historyError, hasOlder: s.hasOlder, actionFeedback: s.actionFeedback, rewind: s.rewind, status: s.runtime?.status)
+            transcript = .init(target: target, kind: s.kind, transcript: s.transcript, hasMessages: s.hasMessages, hasConfirmedBaseline: s.hasConfirmedBaseline, hasUnprojectedContent: s.hasUnprojectedContent, canSend: s.canSend, syncing: s.syncing, cached: s.cached, connection: s.connection, streaming: s.streaming, pending: s.pending, pendingActions: s.pendingActions, uploads: s.uploads, historyRevision: s.historyRevision, historyPageRevision: s.historyPageRevision, historyLoading: s.historyLoading, historyError: s.historyError, hasOlder: s.hasOlder, actionFeedback: s.actionFeedback, rewind: s.rewind, status: s.runtime?.status)
             composer = .init(target: target, kind: s.kind, canSend: s.canSend, cached: s.cached, connection: s.connection, draftRevision: s.draftRevision, commands: s.commands, pendingActions: s.pendingActions, attached: s.attached, preparing: s.preparing, contextReady: s.contextReady, cachedSession: s.cachedSession, cachedCodexResumeModes: s.cachedCodexResumeModes, activatingSessionId: s.activatingSessionId, runtime: s.runtime.map(ChatComposerRuntimeFacts.init), workingBranch: s.workingBranch.map(ChatWorkingBranch.init), inputError: s.inputError, menuErrors: s.menuErrors)
             notices = .init(target: target, notice: s.notice, connection: s.connection, launch: s.launch, isLaunchPage: s.isLaunchPage, supported: ["codex", "codexDesktop"].contains(s.runtime?.agentKind ?? ""))
             workspace = .init(target: target, host: s.host, requests: s.requests, responding: s.responding, interactionErrors: s.interactionErrors, interactionText: s.interactionText, interactionPending: s.interactionPending, queue: s.queue, queueCancellations: s.queueCancellations, canSend: s.canSend)

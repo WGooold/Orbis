@@ -602,6 +602,7 @@ internal class HostConnection(
     private val relayStateLock = Mutex()
     /** Pure state publication only; neither decrypting queries nor SQLite writes hold it. */
     private val stateWriterLock = Any()
+    private val botRequests = HostBotRequests()
     @Volatile private var transferFeedbackScope = TransferFeedbackScope()
     private val modelInterestLock = Any()
     private var modelInterests = ModelInterests()
@@ -793,6 +794,7 @@ internal class HostConnection(
                 downloads = restored.downloads + current.downloads,
                 uploads = restored.uploads + current.uploads,
                 lastDownloadBrowserPath = restored.lastDownloadBrowserPath,
+                awaitingInitialRestore = lastSessionToRestore != null,
             ) }
             cacheReady = true
             scheduleSessionCatalogSave()
@@ -807,7 +809,7 @@ internal class HostConnection(
                     historyJobs.filterKeys { mutableState.value.historyReads[it]?.phase?.active != true }.values.toList()
                 }
                 abandoned.forEach(Job::cancel)
-                if (!lastSessionRestorer.settled && current.connection == RelayConnection.ONLINE) {
+                if ((!lastSessionRestorer.settled || current.awaitingInitialRestore) && current.connection == RelayConnection.ONLINE) {
                     maybeRestoreLastSession(current)
                 }
             }
@@ -1708,14 +1710,33 @@ internal class HostConnection(
         }
     }
 
-    private val botRequests = HostBotRequests()
     @Volatile private var selectedBotId: String = "default"
     private val prefetchedBotSnapshotIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     fun clearHostResourceError() { updateState { it.copy(hostResourceError = null) } }
     fun refreshHostBot(botId: String? = null) {
         val c = mutableState.value
         val target = botId?.takeIf { it.isNotBlank() } ?: selectedBotId
-        if (c.e2eReady && c.supportsHostBot) relay.sendDeviceMessage(buildHostBotReadPayload(PROTOCOL_VERSION, connectionRequestId(), target))
+        if (!c.e2eReady || !c.supportsHostBot) return
+        if (c.botSnapshot != null || target != selectedBotId) {
+            relay.sendDeviceMessage(buildHostBotReadPayload(PROTOCOL_VERSION, connectionRequestId(), target))
+            return
+        }
+        val id = "host-bot:read:" + java.util.UUID.randomUUID()
+        var send = false
+        updateState { current ->
+            send = current.e2eReady && current.supportsHostBot && current.botSnapshot == null &&
+                target == selectedBotId && botRequests.beginInitialRead(id)
+            if (send) current.copy(botError = null) else current
+        }
+        if (!send) return
+        if (!relay.sendDeviceMessage(buildHostBotReadPayload(PROTOCOL_VERSION, id, target))) {
+            updateState { botRequests.failInitialRead(it, id, L10n.tr("唤醒 Bot 请求未发送，请重试")) }
+            return
+        }
+        scope.launch {
+            delay(20_000)
+            updateState { botRequests.failInitialRead(it, id, L10n.tr("唤醒 Bot 超时，请重试")) }
+        }
     }
     private fun prefetchFleetBotsIfNeeded() {
         val cur = mutableState.value
@@ -2640,6 +2661,10 @@ internal class HostConnection(
      * 先按 sessionId 找（Pi 进程可能换了 runtimeId），再按 runtimeId 兜底。
      */
     private fun maybeRestoreLastSession(current: RemoteState) {
+        // Neither the relay's online event nor E2E readiness authorizes restoring a
+        // native session over Bot. Keep the record for a confirmed Classic fallback.
+        val mode = OrbisAppModeState.current
+        if (current.prefersBotHome(mode) || (mode == OrbisAppMode.Bot && !current.homeDirectoryReceived)) return
         val saved = lastSessionToRestore
         if (saved != null && current.deviceId != null && current.deviceId != saved.deviceId) {
             // 记录属于另一台电脑（理论上 unpair 已清过），直接作废。
@@ -2650,6 +2675,9 @@ internal class HostConnection(
             is LastSessionRestoreTarget.History -> openCachedSession(target.sessionId, restoringLastSession = true)
             null -> Unit
         }
+        // Selection is synchronous. Wait for one directory pass, not for an absent
+        // runtime that may never come online. Later retries retain normal semantics.
+        if (current.awaitingInitialRestore) updateState { it.copy(awaitingInitialRestore = false) }
     }
 
     /** Runtime is the interaction window; its current session follows its metadata. */
@@ -5284,7 +5312,7 @@ internal class HostConnection(
     }
 
     private fun notifyNewInteractions(previous: RemoteState, next: RemoteState, allowReplyCompletion: Boolean = true) {
-        val effectiveBotMode = resolveEffectiveBotMode(OrbisAppModeState.current, next.supportsHostBot, next.botSnapshot)
+        val effectiveBotMode = next.prefersBotHome(OrbisAppModeState.current)
         val snap = next.botSnapshot
         for (reply in replyCompletionObserver.observe(previous, next, generation, allowReplyCompletion)) {
             if (effectiveBotMode) {
@@ -5488,6 +5516,7 @@ internal class HostConnection(
         synchronized(stateWriterLock) {
             val current = mutableState.value
             var next = transform(current).openAcknowledgedSession().trackSessionReadDemands(current).reconcileHistoryReads(current)
+            if (current.supportsHostBot && (!next.e2eReady || !next.supportsHostBot)) botRequests.cancelInitialRead()
             if (!next.e2eReady && next.pendingWorkbenchCloses.isNotEmpty()) {
                 next = next.copy(pendingWorkbenchCloses = emptyMap()).workbenchCloseFailed(next.pendingWorkbenchCloses.keys.first())
             }

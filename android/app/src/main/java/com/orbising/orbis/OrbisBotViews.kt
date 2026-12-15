@@ -3718,6 +3718,7 @@ internal fun OrbisBotChatDecisionDock(
 @Composable
 internal fun BotWorkspacePages(
     botId: String? = null,
+    startupPending: Boolean = false,
     requestedWorkbench: Boolean?,
     onPageRequestConsumed: () -> Unit,
     onOpenDrawer: (() -> Unit)? = null,
@@ -3812,11 +3813,15 @@ internal fun BotWorkspacePages(
                     AnimatedContent(
                         targetState = botId ?: "default",
                         transitionSpec = {
-                            val fadeOutMs = InteractionMotion.duration(InteractionMotion.FadeOut)
-                            val fadeInMs = InteractionMotion.duration(InteractionMotion.FadeIn)
-                            (fadeIn(tween(fadeInMs, delayMillis = fadeOutMs, easing = InteractionMotion.ReplyEase)) +
-                                scaleIn(tween(fadeInMs, delayMillis = fadeOutMs, easing = InteractionMotion.ReplyEase), initialScale = 0.985f))
-                                .togetherWith(fadeOut(tween(fadeOutMs)))
+                            if (startupPending) {
+                                androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+                            } else {
+                                val fadeOutMs = InteractionMotion.duration(InteractionMotion.FadeOut)
+                                val fadeInMs = InteractionMotion.duration(InteractionMotion.FadeIn)
+                                (fadeIn(tween(fadeInMs, delayMillis = fadeOutMs, easing = InteractionMotion.ReplyEase)) +
+                                    scaleIn(tween(fadeInMs, delayMillis = fadeOutMs, easing = InteractionMotion.ReplyEase), initialScale = 0.985f))
+                                    .togetherWith(fadeOut(tween(fadeOutMs)))
+                            }
                         },
                         label = "bot-switch-fade-through",
                     ) { _ ->
@@ -3845,14 +3850,10 @@ internal fun OrbisBotWorkspaceScreen(
     onOpenExternalSession: ((String) -> Unit)? = null,
     onOpenDrawer: (() -> Unit)? = null,
     showDrawerButton: Boolean = false,
+    onStartupReady: ((ChatPresentationIdentity) -> Unit)? = null,
 ) {
     val snap = state.botSnapshot
     var autoWokenSessionKey by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf<String?>(null) }
-    LaunchedEffect(state.hostId, state.e2eReady, state.supportsHostBot, snap == null) {
-        if (state.e2eReady && state.supportsHostBot && snap == null) {
-            model.refreshHostBot()
-        }
-    }
 
     LaunchedEffect(state.hostId, state.e2eReady, snap?.sessionId, snap?.enabled, activeBotRuntime?.runtimeId, state.botBusy) {
         val (nextKey, shouldWake) = nextBotAutoWokenSessionKey(
@@ -3875,6 +3876,7 @@ internal fun OrbisBotWorkspaceScreen(
     key(state.hostId) {
         BotWorkspacePages(
             botId = snap?.botId,
+            startupPending = onStartupReady != null,
             requestedWorkbench = requestedWorkbench,
             onPageRequestConsumed = onPageRequestConsumed,
             onOpenDrawer = if (showDrawerButton) onOpenDrawer else null,
@@ -3919,14 +3921,10 @@ internal fun OrbisBotWorkspaceScreen(
                 botError = state.botError,
             )
 
-            AnimatedContent(
-                targetState = (phase == BotChatPresentationPhase.ActiveChat && effectiveBotRuntime != null) to snap?.botId,
-                transitionSpec = {
-                    fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn))) togetherWith
-                        fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut)))
-                },
-                label = "orbis-bot-chat-phase",
-            ) { (showActiveChat, _) ->
+            // A Bot snapshot and its first transcript are one destination, not two
+            // pages to cross-fade. Keep identity isolation for actual Bot switches.
+            key(snap?.botId) {
+                val showActiveChat = phase == BotChatPresentationPhase.ActiveChat
                 val activeRt = effectiveBotRuntime
                 if (showActiveChat && activeRt != null) {
                     // Runtime selection ownership lives in MainActivity (resolveBotTabRuntimeSelection) so blocking overlays
@@ -3940,6 +3938,7 @@ internal fun OrbisBotWorkspaceScreen(
                             onAbandonLaunch = onAbandonLaunch,
                             isBotMainChat = true,
                             overrideRuntimeId = activeRt.runtimeId,
+                            onStartupReady = onStartupReady,
                             botChipScrollState = botChipScrollState,
                             onOpenBotSettings = onOpenBotSettings,
                             onOpenBotDrawer = onOpenDrawer,
@@ -4193,7 +4192,7 @@ private fun OrbisBotColdChat(
                         if (state.e2eReady && !waking && activeBotRuntime == null) {
                             NeumorphTextButton(
                                 text = if (!state.botError.isNullOrBlank()) L10n.tr("重试") else L10n.tr("进入对话"),
-                                onClick = { model.openHostBot(null) },
+                                onClick = { if (snap == null) model.refreshHostBot() else model.openHostBot(null) },
                                 enabled = !state.botBusy,
                                 filled = true,
                                 dismissOnClick = false,

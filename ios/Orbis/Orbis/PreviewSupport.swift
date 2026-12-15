@@ -1760,6 +1760,10 @@ private final class PreviewTransport: OrbisTransport {
         }
         state(.secured, nil)
         Task { @MainActor in
+            if ProcessInfo.processInfo.arguments.contains("--preview-bot-startup") {
+                // Secured is intentionally visible to the store before device.ready.
+                try? await Task.sleep(for: .seconds(1))
+            }
             if ProcessInfo.processInfo.arguments.contains("--preview-home-staged") {
                 try? await Task.sleep(nanoseconds: 8_000_000_000)
             }
@@ -1865,7 +1869,9 @@ private final class PreviewTransport: OrbisTransport {
                 ready["deviceFeatures"] = negotiatedFeatures
             }
             receive(ready, "ctl")
-            if ProcessInfo.processInfo.arguments.contains("--preview-host-bot"), !ProcessInfo.processInfo.arguments.contains("--preview-bot-cold-failure") {
+            if ProcessInfo.processInfo.arguments.contains("--preview-host-bot"),
+               !ProcessInfo.processInfo.arguments.contains("--preview-bot-startup"),
+               !ProcessInfo.processInfo.arguments.contains("--preview-bot-cold-failure") {
                 receive(["type": "host.bot.snapshot", "requestId": "preview-bot-init", "snapshot": self.previewBotSnapshot()], "ctl")
             }
             var path: [String: Any] = ["type": "device.path", "path": "relay"]
@@ -2061,6 +2067,9 @@ private final class PreviewTransport: OrbisTransport {
             if ProcessInfo.processInfo.arguments.contains("--preview-home-staged"), object["type"] as? String == "agent.state.request", object["scope"] as? String == "agent" {
                 let delay: UInt64 = object["sessionId"] as? String == "replacement" ? 6 : object["runtimeId"] as? String == "preview-dsh" ? 3 : 1
                 try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            }
+            if ProcessInfo.processInfo.arguments.contains("--preview-bot-startup"), object["type"] as? String == "host.bot.read" {
+                try? await Task.sleep(for: .seconds(1))
             }
             if slowSync, (object["command"] as? [String: Any])?["type"] as? String == "session.sync" {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)

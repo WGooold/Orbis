@@ -3372,6 +3372,7 @@ struct OrbisBotWorkspaceView: View {
     @State private var coldInput = ""
     @State private var coldFormation: BotFormationPreset = .auto
     @State private var formationCoordinator = OrbisBotFormationCoordinator()
+    var onStartupReady: ((ChatPageIdentity) -> Void)? = nil
     var pageCovered = false
     @Binding var page: BotWorkspacePage?
     @Environment(\.orbisReduceMotion) private var reduceMotion
@@ -3409,13 +3410,49 @@ struct OrbisBotWorkspaceView: View {
         }
     }
 
+    private var boundBotRuntime: RuntimeSummary? {
+        let actions = store.chatScreens.actions
+        guard let rt = activeBotRuntime, actions.isCurrent, actions.runtime != nil,
+              actions.runtimeId == rt.runtimeId, actions.sessionId == rt.sessionId else { return nil }
+        return rt
+    }
+
+    private func chatPhase(hasReadyChat: Bool) -> BotChatPresentationPhase {
+        resolveBotChatPresentationPhase(
+            hasReadyChat: hasReadyChat,
+            hasActiveRuntime: activeBotRuntime != nil,
+            connected: store.connection == .secured,
+            supportsHostBot: store.supportsHostBot,
+            botSnapshot: store.botSnapshot,
+            botBusy: store.botBusy,
+            botError: store.botError
+        )
+    }
+
+    private var startupPage: ChatPageIdentity? {
+        guard !store.botBusy else { return nil }
+        let target = store.chatScreens.actions.target
+        switch chatPhase(hasReadyChat: boundBotRuntime != nil) {
+        case .loading: return nil
+        case .error, .coldEmpty: return target.pageIdentity
+        case .activeChat:
+            let transcript = store.chatScreens.transcript
+            guard transcript.target == target, botFirstPageReady(
+                hasRows: !transcript.transcript.rows.isEmpty,
+                hasUnprojectedContent: transcript.hasUnprojectedContent,
+                confirmed: transcript.hasConfirmedBaseline && !transcript.syncing && !transcript.historyLoading,
+                failed: transcript.historyError != nil && !transcript.historyLoading
+            ) else { return nil }
+            return target.pageIdentity
+        }
+    }
+
     @ViewBuilder private var chatPage: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let snap = store.botSnapshot
         let actions = store.chatScreens.actions
         let readyChat: (RuntimeSummary, ChatView)? = {
-            guard let rt = activeBotRuntime, actions.isCurrent,
-                  actions.runtimeId == rt.runtimeId, actions.sessionId == rt.sessionId,
+            guard let rt = boundBotRuntime,
                   let chat = ChatView(model: store.chatScreens, onBack: {}, onHistory: onHistory,
                                       onDownloads: onDownloads, onReturnToNewSession: {},
                                       customTopBar: AnyView(header(runtime: rt, palette: palette))) else {
@@ -3423,15 +3460,7 @@ struct OrbisBotWorkspaceView: View {
             }
             return (rt, chat)
         }()
-        let phase = resolveBotChatPresentationPhase(
-            hasReadyChat: readyChat != nil,
-            hasActiveRuntime: activeBotRuntime != nil,
-            connected: store.connection == .secured,
-            supportsHostBot: store.supportsHostBot,
-            botSnapshot: snap,
-            botBusy: store.botBusy,
-            botError: store.botError
-        )
+        let phase = chatPhase(hasReadyChat: readyChat != nil)
         Group {
             if phase == .activeChat, let (rt, chat) = readyChat {
                 chat
@@ -3441,7 +3470,7 @@ struct OrbisBotWorkspaceView: View {
                     .environment(\.openChatFilePreview, onOpenFilePreview)
                     .environment(\.orbisVisible, visualActive && page != .workbench)
                     .id(actions.target.pageIdentity)
-                    .transition(.opacity)
+                    .transition(.identity)
             } else {
                 // No ChatView yet: the Host still owns downloads and the shared workspace.
                 let owner = store.activeConnection
@@ -3451,7 +3480,7 @@ struct OrbisBotWorkspaceView: View {
                     coldShell(palette: palette, snap: snap, phase: phase)
                 }
                 .background(palette.base.ignoresSafeArea())
-                .transition(.opacity)
+                .transition(.identity)
                 .environment(\.sharedWorkspacePresentation, coldWorkspace)
                 .orbisBottomSheet(isPresented: $coldWorkspace.isOpen) {
                     if let key, owner.supportsSharedWorkspace, owner.connection == .secured {
@@ -3479,7 +3508,6 @@ struct OrbisBotWorkspaceView: View {
                 }
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: phase)
     }
 
     private func navigate(_ destination: BotWorkspacePage) {
@@ -3496,7 +3524,15 @@ struct OrbisBotWorkspaceView: View {
     }
 
     @ViewBuilder private var pages: some View {
-        if UIDevice.current.userInterfaceIdiom == .phone {
+        if let onStartupReady {
+            // ScrollView and its UIKit descendants publish their own accessibility
+            // trees. Don't create either page behind the cover. The workspace's
+            // selection/wake observers below still drive the first projection.
+            Color.clear.accessibilityHidden(true)
+                .onChange(of: startupPage, initial: true) { _, page in
+                    if let page { onStartupReady(page) }
+                }
+        } else if UIDevice.current.userInterfaceIdiom == .phone {
             // Native paging leaves vertical transcript scrolls and nested horizontal content to UIKit.
             GeometryReader { size in
                 ScrollView(.horizontal) {
@@ -3510,7 +3546,7 @@ struct OrbisBotWorkspaceView: View {
                                     .scaleEffect(reduceMotion || phase.isIdentity ? 1 : 0.965)
                                     .opacity(reduceMotion || phase.isIdentity ? 1 : 0.88)
                             }
-                            .animation(reduceMotion ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
+                            .animation(reduceMotion || onStartupReady != nil ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
                         workbench
                             .frame(width: size.size.width, height: size.size.height)
                             .id(BotWorkspacePage.workbench)
@@ -3531,7 +3567,7 @@ struct OrbisBotWorkspaceView: View {
             ZStack {
                 chatPage.opacity(page == .workbench ? 0 : 1).allowsHitTesting(page != .workbench)
                     .accessibilityHidden(page == .workbench)
-                    .animation(reduceMotion ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
+                    .animation(reduceMotion || onStartupReady != nil ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
                 workbench.opacity(page == .workbench ? 1 : 0).allowsHitTesting(page == .workbench)
             }
             .animation(reduceMotion ? nil : .orbisCollapse, value: page)
@@ -3559,15 +3595,13 @@ struct OrbisBotWorkspaceView: View {
             adoptOpeningDraft()
         }
         .onChange(of: store.botBusy) { _, busy in
-            if !busy { adoptOpeningDraft() }
+            if !busy {
+                adoptOpeningDraft()
+                if let sid = snap?.sessionId, !sid.isEmpty { attemptAutoWake(sessionId: sid) }
+            }
         }
         .sheet(isPresented: $settingsOpen) {
             OrbisBotSettingsSheet(store: store)
-        }
-        .task(id: "\(store.selectedHostId ?? "")|\(store.connection == .secured)|\(store.supportsHostBot)") {
-            if store.connection == .secured && store.supportsHostBot && store.botSnapshot == nil {
-                store.refreshHostBot()
-            }
         }
         .onChange(of: snap?.sessionId, initial: true) { _, sid in
             guard let sid, !sid.isEmpty else {
@@ -3595,15 +3629,15 @@ struct OrbisBotWorkspaceView: View {
             }
         }
         .onChange(of: store.selectedRuntimeId) { _, selected in
-            if selected == nil, let rid = activeBotRuntime?.runtimeId {
+            if selected == nil || onStartupReady != nil, let rid = activeBotRuntime?.runtimeId, selected != rid {
                 store.selectRuntime(rid)
             }
         }
     }
 
     private func attemptAutoWake(sessionId: String) {
-        guard store.connection == .secured,
-              store.botSnapshot?.enabled != false,
+        guard store.connection == .secured, store.supportsHostBot,
+              store.botSnapshot?.enabled == true,
               activeBotRuntime == nil,
               !store.botBusy,
               autoWokenSessionId != sessionId else { return }
@@ -3688,7 +3722,7 @@ struct OrbisBotWorkspaceView: View {
                             .foregroundStyle(palette.error)
                             .multilineTextAlignment(.center)
                         Button {
-                            store.openHostBot()
+                            if snap == nil { store.refreshHostBot() } else { store.openHostBot() }
                         } label: {
                             Text(L10n.tr("重试"))
                                 .font(.orbisLabel(.semibold))

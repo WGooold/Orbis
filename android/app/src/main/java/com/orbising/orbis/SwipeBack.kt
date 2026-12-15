@@ -132,6 +132,7 @@ internal fun OrbisPageHost(
     open: Boolean = true,
     contentKey: Any? = null,
     canNavigateBack: Boolean = true,
+    animateEnter: Boolean = true,
     expandFrom: Rect? = null,
     content: @Composable () -> Unit,
 ) {
@@ -147,7 +148,7 @@ internal fun OrbisPageHost(
     }
     BackHandler(enabled = active && open && !canNavigateBack) { }
     SwipeBackLayer(onBack = onBack, open = open, contentKey = contentKey, expandFrom = expandFrom,
-        gestureEnabled = active && canNavigateBack,
+        gestureEnabled = active && canNavigateBack, animateEnter = animateEnter,
         underlay = {
             // Material's retained drawer has its own BackHandler; isolate that callback too.
             CompositionLocalProvider(LocalPageActive provides (active && !open),
@@ -173,6 +174,7 @@ internal fun SwipeBackLayer(
     open: Boolean = true,
     contentKey: Any? = null,
     gestureEnabled: Boolean = true,
+    animateEnter: Boolean = true,
     dragEnabled: Boolean = true,
     expandFrom: Rect? = null,
     /** True when a drag starting at this window point belongs to the page's content. */
@@ -187,7 +189,8 @@ internal fun SwipeBackLayer(
     var width by remember { mutableIntStateOf(0) }
     var dragOffset by remember(open, contentKey) { mutableFloatStateOf(0f) }
     var dragging by remember(open, contentKey) { mutableStateOf(false) }
-    var entering by remember(open, contentKey) { mutableStateOf(open) }
+    // Sample only when opening; removing the startup cover must not replay a push.
+    var entering by remember(open, contentKey) { mutableStateOf(open && animateEnter) }
     var entranceStarted by remember(open, contentKey) { mutableStateOf(false) }
     var returning by remember(open, contentKey) { mutableStateOf(false) }
     var settleJob by remember(open, contentKey) { mutableStateOf<Job?>(null) }

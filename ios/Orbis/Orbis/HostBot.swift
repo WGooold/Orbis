@@ -38,12 +38,38 @@ func resolveEffectiveBotMode(
     storedMode: String?,
     supportsHostBot: Bool,
     botSnapshot: HostBotSnapshotUi?,
-    capabilitiesKnown: Bool = true
+    capabilitiesKnown: Bool = true,
+    lastConfirmedBotAvailability: Bool? = nil
 ) -> Bool {
-    guard botSnapshot?.enabled != false else { return false }
     let mode = OrbisAppMode(rawValue: storedMode ?? "") ?? OrbisAppMode.defaultMode
     guard mode == .bot else { return false }
-    return supportsHostBot || !capabilitiesKnown
+    // A reconnect invalidates permissions, not the visible destination. A positive
+    // directory still needs a snapshot before it can undo a confirmed fallback.
+    if !capabilitiesKnown { return lastConfirmedBotAvailability ?? (botSnapshot?.enabled != false) }
+    guard supportsHostBot else { return false }
+    return botSnapshot?.enabled ?? lastConfirmedBotAvailability ?? true
+}
+
+/// Only the launch surface uses this gate. Reconnects must not cover an already visible page.
+/// A secured transport is not an authenticated device.ready directory (ADR-0064).
+enum AppStartupDestination: Equatable { case loading, pairing, classic, bot }
+
+func resolveAppStartupDestination(
+    paired: Bool?, mode: OrbisAppMode, capabilitiesKnown: Bool, supportsHostBot: Bool,
+    botSnapshot: HostBotSnapshotUi?, botContentReady: Bool
+) -> AppStartupDestination {
+    guard let paired else { return .loading }
+    guard paired else { return .pairing }
+    guard mode == .bot else { return .classic }
+    guard capabilitiesKnown else { return .loading }
+    guard supportsHostBot, botSnapshot?.enabled != false else { return .classic }
+    return botContentReady ? .bot : .loading
+}
+
+/// A non-empty local page is useful immediately. An empty projection is authoritative
+/// only after the source confirmed it and there is no message still awaiting layout.
+func botFirstPageReady(hasRows: Bool, hasUnprojectedContent: Bool, confirmed: Bool, failed: Bool) -> Bool {
+    hasRows || failed || (confirmed && !hasUnprojectedContent)
 }
 
 enum BotChatPresentationPhase: Equatable {
@@ -69,11 +95,8 @@ func resolveBotChatPresentationPhase(
     if hasActiveRuntime { return .loading }
     if botBusy { return .loading }
     if let err = botError, !err.isEmpty { return .error }
-    if !connected { return .loading }
-    if supportsHostBot && botSnapshot == nil { return .loading }
-    if botSnapshot?.enabled == true, let sid = botSnapshot?.sessionId, !sid.isEmpty {
-        return .loading
-    }
+    guard connected, supportsHostBot, let botSnapshot, botSnapshot.enabled else { return .loading }
+    if botSnapshot.sessionId?.isEmpty == false || botSnapshot.runtimeId?.isEmpty == false { return .loading }
     return .coldEmpty
 }
 

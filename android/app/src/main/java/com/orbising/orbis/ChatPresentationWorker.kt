@@ -31,18 +31,21 @@ internal class ChatPresentationRequest(
 }
 
 internal class ChatPresentationProjection(
-    val identity: ChatPresentationIdentity,
+    val input: ChatPresentationRequest,
     val presentation: ConversationPresentation,
     val items: List<ChatListItem>,
     val timings: Map<String, TurnTiming>,
     val turnIds: Map<String, String>,
     val requestTools: Map<String, ToolActivity>,
     val orphanTools: List<ToolActivity>,
-    val inputMessages: List<ChatMessage>,
     questionMessages: List<ChatMessage>,
     excludedQuestions: Set<String>,
     val error: String? = null,
 ) {
+    val identity get() = input.identity
+    // Cached rows may stay visible during refresh, but their error/empty result
+    // cannot settle a newer request, even on the same runtime and branch.
+    fun forInput(request: ChatPresentationRequest) = takeIf { input == request }
     val keys = items.map(ChatListItem::key)
     val arrivalRows = items.map { item -> item.key to when (item) {
         is ChatListItem.UserMessage -> listOf(item.message.messageId)
@@ -125,8 +128,8 @@ internal class ChatPresentationWorker {
         val items = chatViewportItems(grouped, old?.projection?.items.orEmpty())
         val represented = presentation.messages.flatMap { it.content }.mapNotNull(RemoteContent::toolCallId).toSet()
         val next = ChatPresentationProjection(
-            request.identity, presentation, items, byMessage, turns, request.tools,
-            orphanToolActivities(request.tools.values, represented), request.messages, base, request.pending.keys, source?.error,
+            request, presentation, items, byMessage, turns, request.tools,
+            orphanToolActivities(request.tools.values, represented), base, request.pending.keys, source?.error,
         )
         synchronized(lock) {
             val entry = CachedEntry(request, next, grouped)

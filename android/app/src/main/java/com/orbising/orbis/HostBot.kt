@@ -46,7 +46,48 @@ internal fun resolveEffectiveBotMode(
     supportsHostBot: Boolean,
     botSnapshot: HostBotSnapshotUi?,
     capabilitiesKnown: Boolean = true,
-): Boolean = (supportsHostBot || !capabilitiesKnown) && botSnapshot?.enabled != false && appMode == OrbisAppMode.Bot
+    lastConfirmedBotAvailability: Boolean? = null,
+): Boolean = when {
+    appMode != OrbisAppMode.Bot -> false
+    !capabilitiesKnown -> lastConfirmedBotAvailability ?: (botSnapshot?.enabled != false)
+    !supportsHostBot -> false
+    // An admitted directory alone cannot undo a previously confirmed fallback.
+    else -> botSnapshot?.enabled ?: lastConfirmedBotAvailability ?: true
+}
+
+internal fun RemoteState.prefersBotHome(mode: OrbisAppMode) = resolveEffectiveBotMode(
+    mode, supportsHostBot, botSnapshot, homeDirectoryReceived, lastConfirmedBotAvailability,
+)
+
+// Owned by the ViewModel, not a composition or a saved preference. A new process
+// runs the gate again, while an Activity recreation keeps a completed launch.
+internal class AppStartupGate {
+    private val finished = androidx.compose.runtime.mutableStateOf(false)
+    fun pending(paired: Boolean, mode: OrbisAppMode) = !finished.value && paired && mode == OrbisAppMode.Bot
+    fun finish() { finished.value = true }
+}
+
+// Launch only: reconnects must not cover an already visible page. The encrypted
+// transport can be up before the authenticated device.ready directory (ADR-0064).
+internal enum class AppStartupDestination { Loading, Pairing, Classic, Bot }
+
+internal fun resolveAppStartupDestination(
+    paired: Boolean?, mode: OrbisAppMode, capabilitiesKnown: Boolean, supportsHostBot: Boolean,
+    botSnapshot: HostBotSnapshotUi?, botContentReady: Boolean, classicRestorePending: Boolean = false,
+): AppStartupDestination = when {
+    paired == null -> AppStartupDestination.Loading
+    !paired -> AppStartupDestination.Pairing
+    mode != OrbisAppMode.Bot -> AppStartupDestination.Classic
+    !capabilitiesKnown -> AppStartupDestination.Loading
+    !supportsHostBot || botSnapshot?.enabled == false ->
+        if (classicRestorePending) AppStartupDestination.Loading else AppStartupDestination.Classic
+    botContentReady -> AppStartupDestination.Bot
+    else -> AppStartupDestination.Loading
+}
+
+// Never interpret a worker's previous empty projection as a confirmed empty page.
+internal fun botFirstPageReady(hasRows: Boolean, hasUnprojectedContent: Boolean, confirmed: Boolean, failed: Boolean) =
+    hasRows || failed || (confirmed && !hasUnprojectedContent)
 
 internal enum class BotChatPresentationPhase {
     ActiveChat,
@@ -73,9 +114,8 @@ internal fun resolveBotChatPresentationPhase(
     if (hasActiveRuntime) return BotChatPresentationPhase.Loading
     if (botBusy) return BotChatPresentationPhase.Loading
     if (!botError.isNullOrBlank()) return BotChatPresentationPhase.Error
-    if (!connected) return BotChatPresentationPhase.Loading
-    if (supportsHostBot && botSnapshot == null) return BotChatPresentationPhase.Loading
-    if (botSnapshot?.enabled == true && !botSnapshot.sessionId.isNullOrBlank()) {
+    if (!connected || !supportsHostBot || botSnapshot?.enabled != true) return BotChatPresentationPhase.Loading
+    if (!botSnapshot.sessionId.isNullOrBlank() || !botSnapshot.runtimeId.isNullOrBlank()) {
         return BotChatPresentationPhase.Loading
     }
     return BotChatPresentationPhase.ColdEmpty
@@ -786,6 +826,22 @@ internal class HostBotRequests {
     var pendingId: String? = null
         private set
     private var opening: BotOpening? = null
+    // A read cannot take ownership of an open/configuration request or its busy flag.
+    private var initialReadId: String? = null
+
+    fun beginInitialRead(id: String): Boolean {
+        if (initialReadId != null) return false
+        initialReadId = id
+        return true
+    }
+
+    fun cancelInitialRead() { initialReadId = null }
+
+    fun failInitialRead(state: RemoteState, id: String, error: String): RemoteState {
+        if (id != initialReadId) return state
+        cancelInitialRead()
+        return if (state.botSnapshot == null) state.copy(botError = error) else state
+    }
 
     fun begin(state: RemoteState, id: String, wake: BotOpening? = null): RemoteState {
         pendingId = id
@@ -794,13 +850,18 @@ internal class HostBotRequests {
     }
 
     fun reset() {
+        cancelInitialRead()
+        clearOperation()
+    }
+
+    private fun clearOperation() {
         pendingId = null
         opening = null
     }
 
     fun finish(state: RemoteState, id: String, error: String? = null): RemoteState {
         if (id != pendingId) return state
-        reset()
+        clearOperation()
         return state.copy(botBusy = false, botError = error)
     }
 
@@ -815,14 +876,22 @@ internal class HostBotRequests {
         state: RemoteState, message: JsonObject, selectedBotId: String, defaultError: String,
         onOpenResult: (BotOpening) -> Unit,
     ): HostBotWireReduction? {
+        if (initialReadId != null && message.isTrackedBotError() && !message.hasUnsupportedProtocolVersion()) {
+            val id = message.getValue("requestId").jsonPrimitive.content
+            if (id == initialReadId) {
+                val error = (message["message"] as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) ?: defaultError
+                return HostBotWireReduction(failInitialRead(state, id, error), pendingId, null, false)
+            }
+        }
         val step = reduceHostBotWireMessage(state, message, pendingId, defaultError, selectedBotId) ?: return null
+        if (step.nextState.botSnapshot != null) cancelInitialRead()
         val wake = opening
         if (wake != null && step.nextSelectedBotId != null && step.nextSelectedBotId != wake.botId) {
             // A fleet snapshot can also replace a Bot that no longer exists.
             return step.copy(nextState = finish(step.nextState, wake.requestId), nextPendingReqId = null)
         }
         if (pendingId != null && step.nextPendingReqId == null) {
-            reset()
+            clearOperation()
             if (wake != null && wake.botId == selectedBotId && !message.isTrackedBotError()) onOpenResult(wake)
         }
         return step
@@ -1427,6 +1496,8 @@ internal fun reduceHostBotWireMessage(
             HostBotWireReduction(
                 nextState = current.copy(
                     botSnapshot = parsedWithFleet,
+                    lastConfirmedBotAvailability = parsedWithFleet.enabled,
+                    botError = if (current.botSnapshot == null) null else current.botError,
                     botSnapshotsById = updatedCache,
                     runtimes = nextRuntimes,
                 ),
@@ -1511,6 +1582,7 @@ internal fun reduceHostBotWireMessage(
                     botLastResultStatus = status,
                     botResultSequence = current.botResultSequence + 1,
                     botSnapshot = effectiveSnap,
+                    lastConfirmedBotAvailability = effectiveSnap?.enabled ?: current.lastConfirmedBotAvailability,
                     botSnapshotsById = updatedCache,
                     runtimes = nextRuntimes,
                 ),
