@@ -159,7 +159,8 @@ export async function listCodexDesktopProcesses(): Promise<readonly CodexDesktop
  */
 async function runPowerShell(script: string): Promise<{ stdout: string; stderr: string }> {
   try {
-    const { stdout, stderr } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
+    const shell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const { stdout, stderr } = await execute(shell, ["-NoProfile", "-NonInteractive", "-Command", script],
       { windowsHide: true, timeout: 10_000, maxBuffer: 64_000 });
     return { stdout, stderr };
   } catch (error) {

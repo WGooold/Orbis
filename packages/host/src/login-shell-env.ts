@@ -61,8 +61,10 @@ export function mergeWindowsEnvironment(target: NodeJS.ProcessEnv, registered: R
   const expand = (value: string) => value.replace(/%([^%]+)%/gu, (match, key: string) => values.get(key.toLowerCase()) ?? match);
   const entries = [...cliPathDirs(target, "win32"), ...cliPathDirs({ PATH: expand(registered.PATH ?? "") }, "win32")];
   const seen = new Set<string>();
-  target.PATH = entries.filter(entry => { const key = entry.toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true; }).join(";");
+  const path = entries.filter(entry => { const key = entry.toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true; }).join(";");
+  // Windows process.env preserves the original spelling: deleting Path after writing PATH deletes both.
   for (const key of Object.keys(target)) if (key !== "PATH" && key.toLowerCase() === "path") delete target[key];
+  target.PATH = path;
 }
 
 /** Read-only refresh: an already running Host otherwise misses installer registry updates. */

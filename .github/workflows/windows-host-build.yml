@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       installer_checks:
-        description: 'Run silent install, read-only license, and Claude plugin installer checks'
+        description: 'Run installation repair, read-only license, and Claude plugin checks'
         type: boolean
         default: false
 
@@ -158,7 +158,7 @@ jobs:
               Remove-Item Env:ORBIS_CLAUDE_INSTALL_TEST_LOG -ErrorAction SilentlyContinue
             }
           }
-      - name: Verify read-only license upgrade
+      - name: Verify repair of an idle damaged installation
         if: inputs.installer_checks
         shell: pwsh
         timeout-minutes: 8
@@ -186,18 +186,25 @@ jobs:
           while ((Test-Path -LiteralPath $previousInstall) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
           # A silent setup can also wait forever on a locked file. Bound each
           # invocation and surface the installer's own log when it does not return.
-          function Invoke-Setup([string[]]$Arguments, [int]$TimeoutSeconds, [string]$LogPath) {
+          function Invoke-Setup([string[]]$Arguments, [int]$TimeoutSeconds, [string]$LogPath, [string]$ExpectedBlocker) {
             $process = Start-Process -FilePath $setup.FullName -ArgumentList $Arguments -WindowStyle Hidden -PassThru
             if (!$process.WaitForExit($TimeoutSeconds * 1000)) {
               try { $process.Kill($true) } catch { }
               if (Test-Path -LiteralPath $LogPath) { Get-Content -LiteralPath $LogPath -Tail 40 | Write-Output }
               throw "Installer timed out after $TimeoutSeconds s: $LogPath"
             }
-            if ($process.ExitCode -ne 0) {
+            if ($ExpectedBlocker) {
+              if ($process.ExitCode -eq 0 -or !(Select-String -LiteralPath $LogPath -SimpleMatch $ExpectedBlocker -Quiet)) {
+                Get-Content -LiteralPath $LogPath -Tail 40 | Write-Output
+                throw "Installer did not report the expected blocker: $ExpectedBlocker"
+              }
+            } elseif ($process.ExitCode -ne 0) {
               if (Test-Path -LiteralPath $LogPath) { Get-Content -LiteralPath $LogPath -Tail 40 | Write-Output }
               throw "Installer failed: $($process.ExitCode) ($LogPath)"
             }
           }
+          $originalDshHome = $env:DSH_HOME
+          $env:DSH_HOME = Join-Path $smokeDir 'dsh-fixture'
           try {
             $installArgs = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',('/DIR="' + $installDir + '"'))
             $firstLog = Join-Path $smokeDir 'readonly-first.log'
@@ -205,9 +212,31 @@ jobs:
             $expected = (Get-FileHash -LiteralPath $license -Algorithm SHA256).Hash
             # HOST-UPDATE-04: reproduce a notice shipped with Go-cache read-only attributes.
             (Get-Item -LiteralPath $license).IsReadOnly = $true
-            # This fixture has no running Host; native tests separately exercise verified cleanup.
+            $runtime = Join-Path $installDir 'runtime'
+            $protocol = Join-Path $runtime 'node_modules\@orbis\protocol\dist'
+            # This module is re-exported by protocol/index.js and is required at load time.
+            $missing = Join-Path $protocol 'host-resources.js'
+            $expectedModuleHash = (Get-FileHash -LiteralPath $missing -Algorithm SHA256).Hash
+            Remove-Item -LiteralPath $missing
+            $node = Join-Path $runtime 'node\node.exe'
+            $background = Start-Process -FilePath $node -ArgumentList @('-e', 'setInterval(()=>{},1000)') -WindowStyle Hidden -PassThru
+            try {
+              $blockedLog = Join-Path $smokeDir 'repair-blocked.log'
+              Invoke-Setup -Arguments ($installArgs + @('/ORBISHOSTCLOSED=1',('/LOG="' + $blockedLog + '"'))) -TimeoutSeconds 45 -LogPath $blockedLog -ExpectedBlocker "node.exe (PID $($background.Id))"
+              if ($background.HasExited -or (Test-Path -LiteralPath $missing)) { throw 'Blocked setup stopped the process or wrote files' }
+            } finally {
+              if (!$background.HasExited) { $background.Kill(); $background.WaitForExit() }
+            }
+            # Repair must work without /ORBISHOSTCLOSED, even with the old runtime incomplete.
             $upgradeLog = Join-Path $smokeDir 'readonly-upgrade.log'
-            Invoke-Setup -Arguments ($installArgs + @('/ORBISHOSTCLOSED=1',('/LOG="' + $upgradeLog + '"'))) -TimeoutSeconds 240 -LogPath $upgradeLog
+            Invoke-Setup -Arguments ($installArgs + @('/LOG="' + $upgradeLog + '"')) -TimeoutSeconds 240 -LogPath $upgradeLog
+            if (!(Select-String -LiteralPath $upgradeLog -SimpleMatch 'continuing without old Host cleanup' -Quiet)) { throw 'Repair did not take the verified-idle path' }
+            if ((Get-FileHash -LiteralPath $missing -Algorithm SHA256).Hash -ne $expectedModuleHash) { throw 'Repair did not restore the missing runtime module' }
+            Push-Location (Join-Path $runtime 'packages\host\dist')
+            try {
+              & $node --input-type=module -e "await import('./desktop-shutdown.js'); await import('./desktop-runtime.js')"
+              if ($LASTEXITCODE -ne 0) { throw 'Repaired runtime or shutdown module could not load' }
+            } finally { Pop-Location }
             if ((Get-FileHash -LiteralPath $license -Algorithm SHA256).Hash -ne $expected) { throw 'Upgrade changed the license contents' }
             if ((Get-Item -LiteralPath $license).IsReadOnly) { throw 'Upgrade retained the read-only license attribute' }
             (Get-Item -LiteralPath $license).IsReadOnly = $true
@@ -220,6 +249,7 @@ jobs:
               while ((Test-Path -LiteralPath $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
               if (Test-Path -LiteralPath $license) { throw 'Uninstall left the read-only license behind' }
             }
+            $env:DSH_HOME = $originalDshHome
             $env:Path = $originalPath
             Remove-Item Env:ORBIS_CLAUDE_ENTRY -ErrorAction SilentlyContinue
           }

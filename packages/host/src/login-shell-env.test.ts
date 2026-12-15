@@ -19,6 +19,20 @@ describe("login shell environment", () => {
     expect(target.DSH_HOME).toBe("C:\\dsh");
   });
 
+  it("keeps PATH on the first refresh when Windows preserves the inherited Path spelling", () => {
+    // Windows updates an existing variable without changing its original spelling.
+    const target = new Proxy<NodeJS.ProcessEnv>({ Path: "D:\\agy\\bin" }, {
+      set(env, key, value) {
+        return Reflect.set(env, key === "PATH" && Object.hasOwn(env, "Path") ? "Path" : key, value);
+      },
+    });
+    for (let pass = 0; pass < 2; pass++) {
+      mergeWindowsEnvironment(target, { PATH: "D:\\tools;d:\\AGY\\bin" });
+      expect(target.PATH).toBe("D:\\agy\\bin;D:\\tools");
+      expect(Object.keys(target)).toEqual(["PATH"]);
+    }
+  });
+
   it("adopts agent homes and manager context used by native launchers", () => {
     const target: NodeJS.ProcessEnv = { PATH: "/host", CODEX_HOME: "/explicit" };
     mergeLoginEnvironment(target, { PATH: "/tools", CODEX_HOME: "/other", DSH_HOME: "/dsh", PI_MANAGED_INSTALL_ROOT: "/pi/install", FNM_MULTISHELL_PATH: "/fnm/session", HOMEBREW_PREFIX: "/custom/brew", CODEX_INSTALL_DIR: "/custom/codex/bin" });

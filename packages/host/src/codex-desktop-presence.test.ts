@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { detectCodexDesktopPresence, listCodexDesktopProcesses, type CodexDesktopProcess } from "./codex-desktop-presence.js";
 
@@ -46,6 +46,13 @@ describe("Codex desktop presence", () => {
 
   it("reports unsupported platforms as offline", async () => {
     await expect(detectCodexDesktopPresence({ platform: "linux" })).resolves.toMatchObject({ ready: false });
+  });
+
+  it.runIf(process.platform === "win32")("can query Codex Desktop without PATH", async () => {
+    vi.stubEnv("PATH", "");
+    try {
+      await expect(listCodexDesktopProcesses()).resolves.toBeInstanceOf(Array);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   // 真实回归：这条查询脚本曾经用空格拼接多语句，PowerShell 会把语句边界吃掉，

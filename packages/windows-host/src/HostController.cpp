@@ -302,7 +302,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
 #ifdef Q_OS_MACOS
         return launchMacDmgBundleUpdater(path, resolveWritableMacBundlePath(QCoreApplication::applicationFilePath()), QCoreApplication::applicationPid());
 #else
-        return QProcess::startDetached(path, {"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1"});
+        return QProcess::startDetached(path, {"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCLOSEAPPLICATIONS", "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1"});
 #endif
     };
     m_exitDeadline.setSingleShot(true);
@@ -826,6 +826,14 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 line.value("message").toString().startsWith("Relay 认证失败：unauthorized "))) invalidateActivation();
         }
         else if (event == "log") { appendLog(line.value("message").toString()); return; }
+        else if (event == "agyInstallation") {
+            const auto installed = line.value("installed");
+            if (installed.isBool() && m_agySetup.value("installed") != installed.toBool()) {
+                m_agySetup.insert("installed", installed.toBool());
+                emit agySetupChanged();
+            }
+            return;
+        }
         else if (event == "agyLoginUrl") {
             const auto authMethod = line.value("authMethod").toString();
             const QUrl url(line.value("authorizationUrl").toString(), QUrl::StrictMode);

@@ -600,7 +600,20 @@ private slots:
         auto *google = findVisualItem(window->contentItem(), "agyGoogleLogin");
         QTRY_VERIFY(google && google->isVisible() && method && method->isVisible() && install && install->isVisible());
         QCOMPARE(method->property("currentValue").toString(), QString("oauth-personal"));
-        QVERIFY(!google->isEnabled()); // There is no CLI in this fixture.
+        QVERIFY(!google->isEnabled());
+        auto *retry = findVisualItem(window->contentItem(), "agyRetryCredential");
+        QVERIFY(retry);
+        QTRY_VERIFY(retry->isVisible());
+        QTRY_VERIFY(!retry->property("loading").toBool());
+        QVERIFY(retry->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(retry, "clicked"));
+        QVERIFY(controller.m_methods.values().contains("detect"));
+        controller.receiveLine({{"event", "agyInstallation"}, {"installed", true}});
+        QTRY_VERIFY(google->isEnabled());
+        QCOMPARE(controller.agySetup().value("source").toString(), QString("none"));
+        QVERIFY(!controller.agentEnabled("agy"));
+        controller.receiveLine({{"event", "agyInstallation"}, {"installed", false}});
+        QTRY_VERIFY(!google->isEnabled());
         QVERIFY(field && !field->isVisible() && save && !save->isVisible());
         QVERIFY(method->setProperty("currentIndex", 2));
         QVERIFY(QMetaObject::invokeMethod(method, "activated", Q_ARG(int, 2)));
