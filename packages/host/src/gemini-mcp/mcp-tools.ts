@@ -1,12 +1,12 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { chmod, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { arch, homedir, hostname as osHostname, platform, release, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
-import { adoptLoginShellEnvironment, adoptWindowsEnvironment } from "../login-shell-env.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -204,7 +204,7 @@ export const MCP_TOOL_DEFINITIONS = [
   },
   {
     name: "system_info",
-    description: "Return local machine OS, architecture, hostname, user, and home directory.",
+    description: "Return local machine OS, architecture, hostname, user, home directory and current elevated mode.",
     annotations: {
       title: "Get Local System Info",
       readOnlyHint: true,
@@ -224,6 +224,7 @@ let environmentAdoptedPromise: Promise<void> | undefined;
 function ensureShellEnvironmentAdopted(): Promise<void> {
   if (!environmentAdoptedPromise) {
     environmentAdoptedPromise = (async () => {
+      const { adoptLoginShellEnvironment, adoptWindowsEnvironment } = await import("../login-shell-env.js");
       if (process.platform === "darwin") {
         await adoptLoginShellEnvironment().catch(() => false);
       } else if (process.platform === "win32") {
@@ -234,34 +235,40 @@ function ensureShellEnvironmentAdopted(): Promise<void> {
   return environmentAdoptedPromise;
 }
 
-function expandHome(inputPath?: string): string {
-  if (!inputPath || inputPath.trim() === "") return homedir();
-  const trimmed = inputPath.trim();
-  if (trimmed === "~") return homedir();
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    return join(homedir(), trimmed.slice(2));
-  }
-  return resolve(trimmed);
+// Keep the worker's sanitized environment separate from the desktop user's path base.
+export function mcpPathBase() {
+  return { homeDir: homedir(), cwd: process.cwd() };
+}
+
+function resolveToolPath({ homeDir, cwd }: ReturnType<typeof mcpPathBase>, input: unknown): string {
+  const path = typeof input === "string" ? input.trim() : "";
+  if (!path || path === "~") return homeDir;
+  if (path.startsWith("~/") || path.startsWith("~\\")) return join(homeDir, path.slice(2));
+  return resolve(cwd, path);
 }
 
 function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-async function atomicWriteBuffer(target: string, data: Buffer): Promise<void> {
+async function atomicWriteBuffer(target: string, data: Buffer, signal?: AbortSignal): Promise<void> {
   let existingMode: number | undefined;
   try {
     existingMode = (await stat(target)).mode & 0o777;
   } catch {
     // Target does not exist yet.
   }
+  signal?.throwIfAborted();
   await mkdir(dirname(target), { recursive: true });
   const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.orbis-mcp.tmp`;
+  signal?.throwIfAborted();
+  const file = await open(tmp, "wx", existingMode ?? 0o666);
   try {
-    await writeFile(tmp, data, existingMode !== undefined ? { mode: existingMode } : undefined);
-    if (existingMode !== undefined) {
-      await chmod(tmp, existingMode).catch(() => {});
-    }
+    try {
+      await file.writeFile(data, { signal });
+      if (existingMode !== undefined) await file.chmod(existingMode).catch(() => {});
+    } finally { await file.close(); }
+    signal?.throwIfAborted();
     await rename(tmp, target);
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
@@ -269,24 +276,43 @@ async function atomicWriteBuffer(target: string, data: Buffer): Promise<void> {
   }
 }
 
-async function killProcessTree(child: ChildProcess): Promise<void> {
+function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try { return process.kill(-pid, signal); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+async function killProcessTree(job: CommandJobRecord): Promise<void> {
+  const { child } = job;
   const pid = child.pid;
-  if (!pid) return;
-  if (process.platform === "win32") {
-    await execFileAsync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }).catch(() => {});
-    return;
+  if (!pid) return; // spawn failed
+  const windows = process.platform === "win32";
+  if (windows) {
+    const taskkill = join(process.env.SystemRoot || "C:\\Windows", "System32", "taskkill.exe");
+    try {
+      await execFileAsync(taskkill, ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 2_500 });
+    } catch (error) {
+      // Killing only the shell is a last resort, not proof of tree termination.
+      if (job.running) child.kill();
+      throw error;
+    }
+  } else if (signalGroup(pid, "SIGTERM")) {
+    await delay(250);
+    signalGroup(pid, "SIGKILL");
   }
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    try { child.kill("SIGTERM"); } catch { /* already exited */ }
+  // A signal being accepted does not imply that the child was reaped or its group is gone.
+  const deadline = Date.now() + (windows ? 500 : 2_500);
+  while (job.running || (!windows && signalGroup(pid, 0))) {
+    if (Date.now() >= deadline) throw new Error("MCP command tree did not exit");
+    await delay(25);
   }
-  await new Promise((r) => setTimeout(r, 250));
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    try { child.kill("SIGKILL"); } catch { /* already exited */ }
-  }
+}
+
+function terminateJob(job: CommandJobRecord): Promise<void> {
+  // Timeout, explicit cancellation and a permission switch can all race the same process.
+  return job.termination ??= killProcessTree(job);
 }
 
 interface CommandJobRecord {
@@ -294,6 +320,7 @@ interface CommandJobRecord {
   readonly command: string;
   readonly cwd: string;
   readonly child: ChildProcess;
+  termination?: Promise<void>;
   readonly startedAt: number;
   finishedAt?: number;
   running: boolean;
@@ -331,15 +358,19 @@ function pruneFinishedJobs(): void {
  * disabled or a CT compromise alert disconnects the tunnel).
  */
 export async function terminateAllMcpCommands(): Promise<void> {
-  const running = [...commandJobs.values()].filter((j) => j.running);
-  await Promise.all(running.map(async (job) => {
+  const running = [...commandJobs.values()].filter((j) => j.running || j.termination);
+  // A job or idempotency key belongs to one permission session only.
+  commandJobs.clear();
+  idempotencyJobs.clear();
+  const results = await Promise.allSettled(running.map(async (job) => {
     job.cancelled = true;
     if (job.timer) {
       clearTimeout(job.timer);
       job.timer = undefined;
     }
-    await killProcessTree(job.child);
+    await terminateJob(job);
   }));
+  if (results.some(result => result.status === "rejected")) throw new Error("MCP command cleanup failed");
 }
 
 function formatJobSnapshot(
@@ -389,8 +420,10 @@ async function startOrReuseCommandJob(opts: {
   timeoutMs: number;
   yieldMs: number;
   idempotencyKey?: string;
-}): Promise<ReturnType<typeof formatJobSnapshot>> {
-  await ensureShellEnvironmentAdopted();
+}, context: McpToolContext): Promise<ReturnType<typeof formatJobSnapshot>> {
+  // Never source a user's login scripts or import their environment as administrator.
+  if (!context.elevated) await ensureShellEnvironmentAdopted();
+  context.signal?.throwIfAborted();
   pruneFinishedJobs();
 
   if (opts.idempotencyKey) {
@@ -444,7 +477,7 @@ async function startOrReuseCommandJob(opts: {
   job.timer = setTimeout(() => {
     if (!job.running) return;
     job.timedOut = true;
-    void killProcessTree(child);
+    void terminateJob(job).catch(() => { /* drain joins the same promise */ });
   }, clampedTimeout);
   job.timer.unref?.();
 
@@ -498,6 +531,7 @@ async function readLinesStreamed(
   target: string,
   startLine: number,
   endLine: number,
+  signal?: AbortSignal,
 ): Promise<{ text: string; totalLines: number; truncated: boolean; sha256?: string }> {
   const info = await stat(target);
   const hash = info.size <= 32 * 1024 * 1024 ? createHash("sha256") : undefined;
@@ -509,7 +543,7 @@ async function readLinesStreamed(
 
   await new Promise<void>((resolveStream, rejectStream) => {
     const decoder = new StringDecoder("utf8");
-    const stream = createReadStream(target, { highWaterMark: 64 * 1024 });
+    const stream = createReadStream(target, { highWaterMark: 64 * 1024, signal });
     stream.on("data", (rawChunk: Buffer | string) => {
       const buf = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
       hash?.update(buf);
@@ -572,7 +606,7 @@ async function searchFilesAndContents(opts: {
   query?: string;
   contentPattern?: string;
   maxResults: number;
-}): Promise<{ matches: string[]; contentMatches?: ContentMatch[] }> {
+}, signal?: AbortSignal): Promise<{ matches: string[]; contentMatches?: ContentMatch[] }> {
   const needle = opts.query?.trim().toLowerCase() || "";
   const hasContentPattern = Boolean(opts.contentPattern && opts.contentPattern.trim().length > 0);
   let regex: RegExp | undefined;
@@ -594,6 +628,7 @@ async function searchFilesAndContents(opts: {
     matches.length < opts.maxResults &&
     contentMatches.length < opts.maxResults
   ) {
+    signal?.throwIfAborted();
     const dir = queue.shift()!;
     let entries;
     try {
@@ -602,6 +637,7 @@ async function searchFilesAndContents(opts: {
       continue;
     }
     for (const entry of entries) {
+      signal?.throwIfAborted();
       if (matches.length >= opts.maxResults && contentMatches.length >= opts.maxResults) break;
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
@@ -651,15 +687,52 @@ async function searchFilesAndContents(opts: {
   return hasContentPattern ? { matches, contentMatches } : { matches };
 }
 
+export interface McpToolContext {
+  paths?: ReturnType<typeof mcpPathBase>;
+  elevated?: boolean;
+  signal?: AbortSignal;
+}
+
+export type McpToolResult = { content: Array<{ type: "text"; text: string }>; _meta?: Record<string, unknown>; isError?: boolean };
+export type McpToolExecutor = (name: string, args: Record<string, unknown>) => Promise<McpToolResult>;
+
+/** Register writes before yielding to another request, including the final atomic rename. */
+export class LocalMcpTools {
+  private readonly writes = new Set<Promise<McpToolResult>>();
+  private draining: Promise<void> | undefined;
+
+  execute(name: string, args: Record<string, unknown>, context: McpToolContext): Promise<McpToolResult> {
+    const task = executeLocalMcpTool(name, args, context);
+    if (name !== "write_file" && name !== "edit_file") return task;
+    this.writes.add(task);
+    return task.finally(() => this.writes.delete(task));
+  }
+
+  drain(): Promise<void> {
+    // Cancelling a prompt during pre-authorization cleanup must join the original tree kills.
+    return this.draining ??= this.finishPending().finally(() => { this.draining = undefined; });
+  }
+
+  private async finishPending(): Promise<void> {
+    const results = await Promise.allSettled([...this.writes, terminateAllMcpCommands()]);
+    if (results.some(result => result.status === "rejected" || result.value?.isError)) {
+      throw new Error("MCP command or write cleanup failed");
+    }
+  }
+}
+
 export async function executeLocalMcpTool(
   name: string,
   args: Record<string, unknown>,
-): Promise<{ content: Array<{ type: "text"; text: string }>; _meta?: Record<string, unknown>; isError?: boolean }> {
+  context: McpToolContext = {},
+): Promise<McpToolResult> {
   try {
+    context.signal?.throwIfAborted();
+    const paths = context.paths ?? mcpPathBase();
     if (name === "run_command") {
       const command = typeof args.command === "string" ? args.command : "";
       if (!command.trim()) throw new Error("command is required");
-      const cwd = expandHome(typeof args.cwd === "string" ? args.cwd : undefined);
+      const cwd = resolveToolPath(paths, args.cwd);
       const timeoutMs = typeof args.timeout_ms === "number" ? args.timeout_ms : DEFAULT_CMD_TIMEOUT_MS;
       const yieldMs = typeof args.yield_ms === "number" ? args.yield_ms : DEFAULT_CMD_YIELD_MS;
       const idempotencyKey = typeof args.idempotency_key === "string" && args.idempotency_key.trim()
@@ -671,7 +744,7 @@ export async function executeLocalMcpTool(
         timeoutMs,
         yieldMs,
         ...(idempotencyKey ? { idempotencyKey } : {}),
-      });
+      }, context);
       const failed = !snapshot.running && (snapshot.exitCode !== 0 || snapshot.timedOut || snapshot.cancelled);
       return {
         content: [{ type: "text", text: JSON.stringify(snapshot, null, 2) }],
@@ -697,8 +770,7 @@ export async function executeLocalMcpTool(
             clearTimeout(job.timer);
             job.timer = undefined;
           }
-          await killProcessTree(job.child);
-          await waitForJob(job, 1_500);
+          await terminateJob(job);
         }
         return {
           content: [{
@@ -722,7 +794,7 @@ export async function executeLocalMcpTool(
     }
 
     if (name === "read_file") {
-      const target = expandHome(typeof args.path === "string" ? args.path : "");
+      const target = resolveToolPath(paths, args.path);
       const encoding = args.encoding === "base64" ? "base64" : "utf8";
       const includeMetadata = args.include_metadata === true;
       const hasLineSlice = typeof args.start_line === "number" || typeof args.end_line === "number";
@@ -745,7 +817,7 @@ export async function executeLocalMcpTool(
         const end = typeof args.end_line === "number"
           ? Math.max(start, Math.floor(args.end_line))
           : start + 1999;
-        const streamed = await readLinesStreamed(target, start, end);
+        const streamed = await readLinesStreamed(target, start, end, context.signal);
         const meta = {
           path: target,
           ...(streamed.sha256 ? { sha256: streamed.sha256 } : {}),
@@ -785,7 +857,7 @@ export async function executeLocalMcpTool(
     }
 
     if (name === "edit_file") {
-      const target = expandHome(typeof args.path === "string" ? args.path : "");
+      const target = resolveToolPath(paths, args.path);
       const rawEdits = Array.isArray(args.edits) ? args.edits : [];
       if (rawEdits.length === 0 || rawEdits.length > 50) {
         throw new Error("edits must contain between 1 and 50 replacements");
@@ -853,7 +925,7 @@ export async function executeLocalMcpTool(
       const newSha = sha256Buffer(finalBuf);
 
       if (args.dry_run !== true) {
-        await atomicWriteBuffer(target, finalBuf);
+        await atomicWriteBuffer(target, finalBuf, context.signal);
       }
 
       return {
@@ -872,7 +944,7 @@ export async function executeLocalMcpTool(
     }
 
     if (name === "write_file") {
-      const target = expandHome(typeof args.path === "string" ? args.path : "");
+      const target = resolveToolPath(paths, args.path);
       const content = typeof args.content === "string" ? args.content : "";
       const encoding = args.encoding === "base64" ? "base64" : "utf8";
       const expectedSha = typeof args.expected_sha256 === "string" ? args.expected_sha256.trim().toLowerCase() : "";
@@ -898,7 +970,7 @@ export async function executeLocalMcpTool(
 
       const outBuf = Buffer.from(content, encoding);
       const newSha = sha256Buffer(outBuf);
-      await atomicWriteBuffer(target, outBuf);
+      await atomicWriteBuffer(target, outBuf, context.signal);
       return {
         content: [{ type: "text", text: `Wrote ${target}` }],
         _meta: { path: target, sha256: newSha, bytes: outBuf.length },
@@ -906,7 +978,7 @@ export async function executeLocalMcpTool(
     }
 
     if (name === "list_directory") {
-      const target = expandHome(typeof args.path === "string" ? args.path : undefined);
+      const target = resolveToolPath(paths, args.path);
       const entries = await readdir(target, { withFileTypes: true });
       const items = await Promise.all(entries.map(async (entry) => {
         const full = join(target, entry.name);
@@ -922,7 +994,7 @@ export async function executeLocalMcpTool(
     }
 
     if (name === "search_files") {
-      const root = expandHome(typeof args.path === "string" ? args.path : undefined);
+      const root = resolveToolPath(paths, args.path);
       const query = typeof args.query === "string" ? args.query : "";
       const contentPattern = typeof args.content_pattern === "string" ? args.content_pattern : "";
       if (!query.trim() && !contentPattern.trim()) {
@@ -934,7 +1006,7 @@ export async function executeLocalMcpTool(
         ...(query.trim() ? { query } : {}),
         ...(contentPattern.trim() ? { contentPattern } : {}),
         maxResults,
-      });
+      }, context.signal);
       return { content: [{ type: "text", text: JSON.stringify({ root, ...found }, null, 2) }] };
     }
 
@@ -943,13 +1015,14 @@ export async function executeLocalMcpTool(
         content: [{
           type: "text",
           text: JSON.stringify({
+            elevated: context.elevated === true,
             platform: platform(),
             release: release(),
             arch: arch(),
             hostname: osHostname(),
             username: userInfo().username,
-            homedir: homedir(),
-            cwd: process.cwd(),
+            homedir: paths.homeDir,
+            cwd: paths.cwd,
           }, null, 2),
         }],
       };

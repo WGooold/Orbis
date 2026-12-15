@@ -1,11 +1,16 @@
+import { spawn } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { connect as netConnect, createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+import { startAdminWorker } from "./admin-channel.js";
+import { AdminError, launchAdminWorker } from "./admin-launch.js";
+import { connectWorker } from "./admin-worker.js";
 import { createRelayServer } from "../../../relay/src/index.js";
 import {
   MCP_FRAME_DATA,
@@ -17,8 +22,14 @@ import {
 } from "../../../relay/src/mcp-sni-router.js";
 import { LocalAcmeClient, type PersistedAcmeState } from "./acme-client.js";
 import { LocalGeminiMcpServer } from "./http-handler.js";
+import { LocalMcpTools } from "./mcp-tools.js";
 import { GeminiMcpService } from "./service.js";
-import { buildTlsAlpn01Certificate, computeSpkiSha256 } from "./x509-alpn.js";
+import { buildLocalIpcCertificate, buildTlsAlpn01Certificate, computeSpkiSha256 } from "./x509-alpn.js";
+
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, rename: vi.fn(fs.rename) };
+});
 
 // Minimal DER helpers to sign a real X.509 leaf certificate in our offline mock ACME CA.
 function derLen(n: number): Buffer {
@@ -259,7 +270,333 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     }
   });
 
-  it("performs real TLS-ALPN-01 issuance, E2E TLS 1.3 OAuth 2.1 PKCE, full-privilege MCP tool execution, and CT compromise disconnect", async () => {
+  it.each(["darwin", "win32"] as const)("launches only the fixed worker and recognizes cancellation on %s without a real prompt", async platform => {
+    const endpoint = { port: 53218, ticketPath: "/path with ' quotes/ticket", cert: "public-certificate" };
+    const run = vi.fn<NonNullable<Parameters<typeof launchAdminWorker>[3]>>().mockRejectedValue(
+      platform === "darwin" ? { stderr: "cancelled (-128)" } : { code: 1223 },
+    );
+    await expect(launchAdminWorker(endpoint, new AbortController().signal, platform, run)).rejects.toThrow("已取消系统管理员授权");
+    expect(run).toHaveBeenCalledOnce();
+    const [binary, args, options] = run.mock.calls[0]!;
+    const descriptor = Buffer.from(JSON.stringify(endpoint)).toString("base64url");
+    if (platform === "darwin") {
+      expect(binary).toBe("/usr/bin/osascript");
+      expect(args.join(" ")).toContain("with administrator privileges");
+      expect(args.slice(-3)).toEqual([process.execPath, expect.stringMatching(/admin-worker\.js$/), descriptor]);
+    } else {
+      expect(binary).toMatch(/powershell\.exe$/i);
+      expect(args.join(" ")).toContain("-Verb RunAs");
+      expect(options.env).toMatchObject({ ORBIS_NODE: process.execPath, ORBIS_WORKER: expect.stringMatching(/admin-worker\.js$/), ORBIS_ENDPOINT: descriptor });
+    }
+    expect(args.join(" ")).not.toContain(endpoint.ticketPath);
+  });
+
+  it("rejects an invalid IPC ticket and an unpinned Host; removes the bootstrap before tool use", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-ipc-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    let ticket = "";
+    let workerDone: Promise<void> | undefined;
+    const worker = await startAdminWorker(root, AbortSignal.timeout(4_000), async endpoint => {
+      ticket = await readFile(endpoint.ticketPath, "utf8");
+      expect(ticket).toMatch(/^[0-9a-f]{64}$/);
+      expect(JSON.stringify(endpoint)).not.toContain(ticket);
+      if (process.platform !== "win32") expect((await stat(endpoint.ticketPath)).mode & 0o777).toBe(0o600);
+      const options = { ca: endpoint.cert, servername: "localhost", headers: { authorization: `Bearer ${"0".repeat(64)}` } };
+      const denied = new WebSocket(`wss://127.0.0.1:${endpoint.port}`, options);
+      const error = await new Promise<Error>(resolve => denied.once("error", resolve));
+      expect(error.message).toContain("401");
+      await connectWorker({ ...endpoint, cert: buildLocalIpcCertificate().certPem });
+      workerDone = connectWorker(endpoint);
+    });
+    cleanups.push(() => worker.stop());
+    expect(await readdir(root)).toEqual([]);
+    const [info, read] = await Promise.all([worker.execute("system_info", {}), worker.execute("list_directory", { path: root })]);
+    expect(JSON.parse(info.content[0]!.text).elevated).toBe(true);
+    expect(JSON.stringify([info, read])).not.toContain(ticket);
+    expect(JSON.parse(read.content[0]!.text).entries).toEqual([]);
+    await worker.stop();
+    await workerDone;
+    await expect(worker.execute("system_info", {})).rejects.toThrow(/断开/);
+  });
+
+  it("expires the worker lease without a Host heartbeat and kills outstanding command jobs", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-lease-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const worker = await startAdminWorker(root, AbortSignal.timeout(4_000), async endpoint => {
+      // Use a lease shorter than the Host's ping interval to simulate an orphan.
+      void connectWorker(endpoint, 1_200);
+    });
+    cleanups.push(() => worker.stop());
+    const job = await worker.execute("run_command", {
+      command: `${JSON.stringify(process.execPath)} -e "console.log(process.pid);setTimeout(()=>{},30000)"`,
+      cwd: root, yield_ms: 500,
+    });
+    const { jobId, running, stdout } = JSON.parse(job.content[0]!.text);
+    expect(running).toBe(true);
+    expect(stdout.trim()).toMatch(/^\d+$/);
+    await expect(worker.execute("command_job", { job_id: jobId, action: "wait", wait_ms: 4_000 })).rejects.toThrow(/断开/);
+    await worker.closed;
+    await vi.waitFor(() => expect(() => process.kill(Number(stdout), 0)).toThrow());
+  });
+
+  it.each(["host stop", "lease expiry", "broken transport"] as const)(
+    "reaps a separate worker and its nested command tree on %s", async reason => {
+      const root = await mkdtemp(join(tmpdir(), "orbis-admin-process-"));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      // Run the built module in a separate, unprivileged Node. No CLI bypass, OS prompt,
+      // shared command map, or forced process.exit to mask a leaked handle.
+      const workerUrl = new URL("../../dist/gemini-mcp/admin-worker.js", import.meta.url).href;
+      let workerPid!: number;
+      let exited!: Promise<number | null>;
+      const worker = await startAdminWorker(root, AbortSignal.timeout(6_000), async endpoint => {
+        const child = spawn(process.execPath, ["--input-type=module", "-e", `
+          import { readFileSync } from 'node:fs';
+          import { connectWorker } from ${JSON.stringify(workerUrl)};
+          await connectWorker(JSON.parse(readFileSync(0, 'utf8')), ${reason === "lease expiry" ? 2_500 : 20_000});
+        `], { cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root }, stdio: ["pipe", "ignore", "inherit"] });
+        workerPid = child.pid!;
+        exited = new Promise(resolve => child.once("exit", resolve));
+        child.stdin.end(JSON.stringify(endpoint));
+      });
+      cleanups.push(() => worker.stop());
+      expect(workerPid).not.toBe(process.pid);
+      const service = new GeminiMcpService({ dataDir: root, getRelayAuth: () => null, createAdminWorker: async () => worker });
+      cleanups.push(() => service.stop());
+      await service.setEnabled(true);
+      const standard = service["toolSession"]();
+      const info = JSON.parse((await standard.execute("system_info", {})).content[0]!.text);
+      expect((await service.setAdminEnabled(true)).elevated).toBe(true);
+      const { execute } = service["toolSession"]();
+      if (reason === "host stop") {
+        // Both the worker's home and working directory differ from the Host's.
+        expect(JSON.parse((await execute("system_info", { paths: { homeDir: root, cwd: root } })).content[0]!.text))
+          .toMatchObject({ homedir: info.homedir, cwd: info.cwd, elevated: true });
+        const target = join(root, "relative.txt");
+        const fromHome = `~/${relative(info.homedir, target)}`;
+        const fromCwd = relative(info.cwd, target);
+        expect((await execute("write_file", { path: fromCwd, content: "before", expected_sha256: "new" })).isError).toBeFalsy();
+        expect((await execute("edit_file", { path: fromHome, edits: [{ old_text: "before", new_text: "after" }] })).isError).toBeFalsy();
+        expect(await readFile(target, "utf8")).toBe("after");
+        expect((await execute("read_file", { path: fromCwd })).content[0]!.text).toContain("after");
+        for (const name of ["list_directory", "search_files"]) {
+          const found = await execute(name, { path: `~/${relative(info.homedir, root)}`, query: "relative.txt" });
+          expect(found.content[0]!.text).toContain("relative.txt");
+        }
+        const pwd = await execute("run_command", { command: `${JSON.stringify(process.execPath)} -p "process.cwd()"` });
+        expect(JSON.parse(pwd.content[0]!.text).stdout.trim()).toBe(info.homedir);
+      }
+      const fixture = join(root, "nested.cjs");
+      await writeFile(fixture, `require('node:child_process').spawn(process.execPath, ['-e',
+        'process.on("SIGTERM",()=>{});console.log(JSON.stringify([process.ppid,process.pid]));setTimeout(()=>{},30000)'
+      ], {stdio: 'inherit'});`);
+      const send = vi.spyOn(WebSocket.prototype, "send");
+      const job = await execute("run_command", {
+        command: `${JSON.stringify(process.execPath)} ${JSON.stringify(fixture)}`, cwd: root, yield_ms: 650,
+      });
+      const transport = send.mock.contexts[0] as WebSocket;
+      send.mockRestore();
+      const snapshot = JSON.parse(job.content[0]!.text);
+      expect(snapshot.running).toBe(true);
+      const pids: number[] = JSON.parse(snapshot.stdout);
+      expect(new Set([workerPid, ...pids]).size).toBe(3);
+      for (const pid of pids) expect(process.kill(pid, 0)).toBe(true);
+      const poll = await execute("command_job", { job_id: snapshot.jobId, action: "poll" });
+      expect(JSON.parse(poll.content[0]!.text).running).toBe(true);
+      if (reason === "host stop") {
+        await service.stop();
+        expect(service.getStatus().adminState).toBe("off");
+        await worker.stop(); // idempotent, and only resolves with a positive cleanup receipt
+      } else {
+        if (reason === "broken transport") transport.terminate();
+        await worker.closed;
+        await expect(worker.stop()).rejects.toThrow(/未确认/);
+        expect(service.getStatus()).toMatchObject({ elevated: false, adminState: "error" });
+      }
+      expect(await exited).toBe(0);
+      await vi.waitFor(() => {
+        for (const pid of [workerPid, ...pids]) expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+      });
+    }, 15_000,
+  );
+
+  it.each(["missing", "failed", "timeout"])("rejects a %s cleanup receipt even on a normal WebSocket close", async outcome => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-ack-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const worker = await startAdminWorker(root, AbortSignal.timeout(4_000), async endpoint => {
+      const ticket = await readFile(endpoint.ticketPath, "utf8");
+      const options = { ca: endpoint.cert, servername: "localhost", headers: { authorization: `Bearer ${ticket}` } };
+      const peer = new WebSocket(`wss://127.0.0.1:${endpoint.port}`, options);
+      peer.once("message", () => {
+        if (outcome !== "missing") peer.send(JSON.stringify({ stopped: outcome }));
+        peer.close(1000);
+      });
+    });
+    await expect(worker.stop()).rejects.toThrow(outcome === "timeout" ? /超时/ : outcome === "failed" ? /失败/ : /未确认/);
+  });
+
+  it.each(["complete", "failed", "timeout"])("reports %s when worker stop overlaps an atomic rename", async outcome => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-write-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const worker = await startAdminWorker(root, AbortSignal.timeout(4_000), async endpoint => {
+      void connectWorker(endpoint);
+    });
+    cleanups.push(() => worker.stop());
+    const path = join(root, "result.txt");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const renaming = vi.fn(async (...args: Parameters<typeof rename>) => {
+      await gate;
+      if (outcome !== "complete") throw new Error("rename failed");
+      await fs.rename(...args);
+    });
+    vi.mocked(rename).mockImplementationOnce(renaming);
+    const drain = vi.spyOn(LocalMcpTools.prototype, "drain");
+    try {
+      const write = worker.execute("write_file", { path, content: "finished" }).catch(() => undefined);
+      await vi.waitFor(() => expect(renaming).toHaveBeenCalledOnce());
+      const settled = vi.fn();
+      const stopping = worker.stop().then(() => settled("complete"), (error: Error) => settled(error.message));
+      await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
+      expect(settled).not.toHaveBeenCalled();
+      if (outcome !== "timeout") release();
+      await stopping;
+      await write;
+      if (outcome === "complete") {
+        expect(settled).toHaveBeenCalledWith("complete");
+        expect(await readFile(path, "utf8")).toBe("finished");
+      } else {
+        expect(settled).toHaveBeenCalledWith(expect.stringContaining(outcome === "timeout" ? "超时" : "失败"));
+      }
+    } finally {
+      release();
+      await Promise.allSettled(drain.mock.results.map(result => result.value));
+      drain.mockRestore();
+    }
+    expect((await readdir(root)).some(file => file.endsWith(".orbis-mcp.tmp"))).toBe(false);
+  }, 10_000);
+
+  it("pauses on desktop cancellation, including a late grant, until the explicit standard choice", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-withdraw-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const stop = vi.fn(async () => {});
+    const createAdminWorker = vi.fn(async (_directory: string, signal: AbortSignal) => {
+      await gate;
+      expect(signal.aborted).toBe(true);
+      return { stop, execute: vi.fn(), closed: new Promise<void>(() => {}) };
+    });
+    const service = new GeminiMcpService({ dataDir: root, createAdminWorker, getRelayAuth: () => null });
+    cleanups.push(() => service.stop());
+    await service.setEnabled(true);
+    const before = service["toolSession"]();
+    const pending = service.setAdminEnabled(true);
+    await vi.waitFor(() => expect(createAdminWorker).toHaveBeenCalledOnce());
+    const cancel = service.cancelAdminAuthorization();
+    finish();
+    await pending;
+    expect(await cancel).toMatchObject({ elevated: false, adminState: "error", adminError: expect.stringContaining("取消") });
+    expect(stop).toHaveBeenCalledOnce();
+    const paused = service["toolSession"]();
+    expect((await paused.execute("system_info", {})).isError).toBe(true);
+    expect((await service.setAdminEnabled(false)).adminState).toBe("off");
+    for (const stale of [before, paused]) expect((await stale.execute("system_info", {})).isError).toBe(true);
+    expect((await service["toolSession"]().execute("system_info", {})).isError).toBeFalsy();
+  });
+
+  it("remains paused but can reauthorize after a rejected worker stop", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-failed-stop-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const stop = vi.fn(async () => {}).mockRejectedValueOnce(new Error("private-worker-detail"));
+    const createAdminWorker = vi.fn(async () => ({ stop, execute: vi.fn(), closed: new Promise<void>(() => {}) }));
+    const service = new GeminiMcpService({ dataDir: root, getRelayAuth: () => null, createAdminWorker });
+    cleanups.push(() => service.stop());
+    await service.setEnabled(true);
+    await service.setAdminEnabled(true);
+    const result = await service.setAdminEnabled(false);
+    expect(result).toMatchObject({ adminState: "error", elevated: false, adminError: expect.stringContaining("清理") });
+    expect(JSON.stringify(result)).not.toContain("private-worker-detail");
+    expect((await service["toolSession"]().execute("system_info", {})).isError).toBe(true);
+    expect((await service.setAdminEnabled(true)).adminState).toBe("active");
+    expect((await service.setAdminEnabled(false)).adminState).toBe("off");
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect((await service["toolSession"]().execute("system_info", {})).isError).toBeFalsy();
+  });
+
+  it.each(["write_file", "edit_file"])("waits for the in-flight standard %s rename before authorizing", async name => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-drain-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const createAdminWorker = vi.fn(async () => ({ stop: async () => {}, execute: vi.fn(), closed: new Promise<void>(() => {}) }));
+    const service = new GeminiMcpService({ dataDir: root, getRelayAuth: () => null, createAdminWorker });
+    cleanups.push(() => service.stop());
+    await service.setEnabled(true);
+    const path = join(root, "drain.txt");
+    await writeFile(path, "before");
+    const fs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const renaming = vi.fn(async (...args: Parameters<typeof rename>) => { await gate; await fs.rename(...args); });
+    vi.mocked(rename).mockImplementationOnce(renaming);
+    const write = service["toolSession"]().execute(name, { path, content: "after", edits: [{ old_text: "before", new_text: "after" }] });
+    await vi.waitFor(() => expect(renaming).toHaveBeenCalledOnce());
+    const change = service.setAdminEnabled(true);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      expect(createAdminWorker).not.toHaveBeenCalled();
+      expect(await readFile(path, "utf8")).toBe("before");
+    } finally { release(); }
+    expect((await change).adminState).toBe("active");
+    expect((await write).isError).toBe(true); // Old session cannot deliver into the new one.
+    expect(await readFile(path, "utf8")).toBe("after");
+  });
+
+  it("rolls back a denied request, redacts launch failures, and closes a late worker on disable", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-cancel-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const stop = vi.fn(async () => {});
+    let finish!: () => void;
+    const gate = new Promise<void>(resolve => { finish = resolve; });
+    const createAdminWorker = vi.fn(async (_directory: string, signal: AbortSignal) => {
+      await gate;
+      expect(signal.aborted).toBe(true);
+      return { stop, closed: new Promise<void>(() => {}), execute: vi.fn() };
+    }).mockRejectedValueOnce(new AdminError("已取消系统管理员授权"))
+      .mockRejectedValueOnce(new Error("sensitive-launch-arguments"));
+    const service = new GeminiMcpService({ dataDir: root, createAdminWorker, getRelayAuth: () => null });
+    cleanups.push(() => service.stop());
+    expect(service.getStatus()).toMatchObject({ elevated: false, adminState: "off", adminError: "" });
+    await service.setAdminEnabled(true);
+    expect(createAdminWorker).not.toHaveBeenCalled();
+    await service.setEnabled(true);
+    expect(await service.setAdminEnabled(true)).toMatchObject({ elevated: false, adminState: "error", adminError: expect.stringContaining("取消") });
+    expect(await service.setAdminEnabled(true)).toMatchObject({ elevated: false, adminState: "error" });
+    expect(JSON.stringify(service.getStatus())).not.toContain("sensitive-launch-arguments");
+    const pending = service.setAdminEnabled(true);
+    const duplicate = service.setAdminEnabled(true);
+    await vi.waitFor(() => expect(createAdminWorker).toHaveBeenCalledTimes(3));
+    expect(service.getStatus()).toMatchObject({ adminState: "requesting", elevated: false });
+    const disabled = service.setEnabled(false);
+    finish();
+    await Promise.all([disabled, pending, duplicate]);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(service.getStatus()).toMatchObject({ enabled: false, elevated: false, adminState: "off", adminError: "" });
+  });
+
+  it("cleans a pending IPC listener and ticket when the desktop cancels the prompt", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-admin-abort-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const controller = new AbortController();
+    const pending = startAdminWorker(root, controller.signal, async endpoint => {
+      expect((await stat(endpoint.ticketPath)).isFile()).toBe(true);
+      controller.abort();
+    });
+    await expect(pending).rejects.toThrow();
+    expect(controller.signal.aborted).toBe(true);
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it.each([false, true])("performs TLS-ALPN-01 issuance, E2E TLS 1.3 OAuth 2.1 PKCE, all 8 tools (elevated=%s), and CT checks", async elevated => {
     const tempDir = await mkdtemp(join(tmpdir(), "orbis-gemini-mcp-"));
     cleanups.push(() => rm(tempDir, { recursive: true, force: true }));
 
@@ -381,11 +718,23 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       return new Response("not found", { status: 404 });
     };
 
+    const routed = new Set<string>();
+    const workerStopped = vi.fn();
+    const prompt = vi.fn(async () => {
+      const worker = await startAdminWorker(tempDir, AbortSignal.timeout(4_000), async endpoint => {
+        void connectWorker(endpoint).then(workerStopped);
+      });
+      return { ...worker, execute: (name: string, args: Record<string, unknown>) => {
+        routed.add(name);
+        return worker.execute(name, args);
+      } };
+    });
     const service = new GeminiMcpService({
+      createAdminWorker: prompt,
       dataDir: tempDir,
       getRelayAuth: () => ({ relayUrl: relay.url, hostId: "host-alpha", credential: runtimeCred }),
       acmeFetchFn: mockAcmeFetch,
-      ctMonitor: { enabled: true, intervalMs: 60_000, crtShBaseUrl: "https://mock-crt.test", fetchFn: mockCtFetch },
+      ctMonitor: { enabled: true, intervalMs: 150, crtShBaseUrl: "https://mock-crt.test", fetchFn: mockCtFetch },
     });
     cleanups.push(() => service.stop());
 
@@ -593,6 +942,20 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       instructions?: string;
     };
     expect(initResult.serverInfo.name).toBe("orbis-local-mcp");
+    expect(initResult.serverInfo).toMatchObject({ elevated: false });
+    expect(prompt).not.toHaveBeenCalled();
+    if (elevated) {
+      // The same OAuth client sees the new permission session without another pairing flow.
+      prompt.mockRejectedValueOnce(new AdminError("已取消系统管理员授权"));
+      expect((await service.setAdminEnabled(true)).adminState).toBe("error");
+      const paused = await callMcp("tools/call", { name: "write_file", arguments: { path: join(tempDir, "blocked"), content: "x" } });
+      expect(JSON.parse(paused.body).result).toMatchObject({ isError: true, _meta: { elevated: false, adminState: "error" } });
+      await expect(stat(join(tempDir, "blocked"))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await service.setAdminEnabled(true)).toMatchObject({ adminState: "active", elevated: true, authorizedClients: 1 });
+      const repeated = await callMcp("initialize");
+      expect(JSON.parse(repeated.body).result.serverInfo.elevated).toBe(true);
+      expect(repeated.body).not.toMatch(/ticketPath|PRIVATE KEY|Bearer/);
+    }
     expect(initResult.protocolVersion).toBe("2025-11-25");
     expect(initResult.instructions).toContain("local computer");
     expect((await callMcp("notifications/initialized")).status).toBe(202);
@@ -638,7 +1001,8 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     }
 
     const sysResp = await callMcp("tools/call", { name: "system_info", arguments: {} });
-    expect(JSON.parse(JSON.parse(sysResp.body).result.content[0].text).platform).toBe(process.platform);
+    expect(JSON.parse(JSON.parse(sysResp.body).result.content[0].text)).toMatchObject({ platform: process.platform, elevated });
+    expect(JSON.parse(sysResp.body).result._meta.elevated).toBe(elevated);
 
     const nestedDir = join(tempDir, "nested", "sub");
     const targetFile = join(nestedDir, "hello.txt");
@@ -778,6 +1142,27 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(cancelSnap.cancelled).toBe(true);
     expect(cancelSnap.status).toBe("cancelled");
 
+    expect([...routed].sort()).toEqual(elevated ? listed.result.tools.map(tool => tool.name).sort() : []);
+    expect(prompt).toHaveBeenCalledTimes(elevated ? 2 : 0); // one cancellation, one successful authorization, no per-call prompts
+    if (elevated) {
+      const activeJob = await callMcp("tools/call", { name: "run_command", arguments: {
+        command: `${JSON.stringify(process.execPath)} -e "console.log(process.pid); setTimeout(()=>{},30000)"`,
+        cwd: tempDir, yield_ms: 500,
+      } });
+      const beforeSwitch = JSON.parse(JSON.parse(activeJob.body).result.content[0].text);
+      expect(beforeSwitch.running).toBe(true);
+      expect(beforeSwitch.stdout.trim()).toMatch(/^\d+$/);
+      expect(await service.setAdminEnabled(false)).toMatchObject({ elevated: false, adminState: "off", authorizedClients: 1 });
+      await vi.waitFor(() => expect(() => process.kill(Number(beforeSwitch.stdout), 0)).toThrow());
+      const expired = await callMcp("tools/call", { name: "command_job", arguments: { job_id: beforeSwitch.jobId, action: "poll" } });
+      expect(JSON.parse(expired.body).result.isError).toBe(true);
+      expect(workerStopped).toHaveBeenCalledOnce();
+      expect(JSON.parse((await callMcp("initialize")).body).result.serverInfo.elevated).toBe(false);
+      const normal = await callMcp("tools/call", { name: "system_info", arguments: {} });
+      expect(JSON.parse(JSON.parse(normal.body).result.content[0].text).elevated).toBe(false);
+      await service.setAdminEnabled(true);
+    }
+
     // 4. Verify L4 wire bytes contain cleartext SNI in ClientHello, but ZERO plaintext MCP/payload bytes
     const wireLatin1 = Buffer.concat(wireBuffers).toString("latin1");
     expect(wireLatin1.length).toBeGreaterThan(2500);
@@ -789,7 +1174,8 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     // 5. Verify Toggle OFF -> ON reuses persisted local certificate without hitting CA again
     alpnVerifiedOnWire = false;
     await service.setEnabled(false);
-    expect(service.getStatus().state).toBe("off");
+    expect(service.getStatus()).toMatchObject({ state: "off", elevated: false });
+    expect(workerStopped).toHaveBeenCalledTimes(elevated ? 2 : 0);
     await service.setEnabled(true);
     for (let i = 0; i < 40 && service.getStatus().state !== "ready"; i++) {
       await new Promise((r) => setTimeout(r, 40));
@@ -798,30 +1184,23 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(service.getStatus().hostname).toBe(status.hostname);
     expect(alpnVerifiedOnWire).toBe(false);
 
-    // 6. Verify CT monitor detects unauthorized certificate and physically disconnects tunnel
-    const { certPem: roguePem } = buildTlsAlpn01Certificate(status.hostname, "rogue-key-auth");
-    expect(computeSpkiSha256(roguePem)).not.toBe(computeSpkiSha256(issuedCertPem));
-    rogueCertPem = roguePem;
-    const { CertificateTransparencyMonitor } = await import("./ct-monitor.js");
-    let triggeredAlert = false;
-    const ct = new CertificateTransparencyMonitor({
-      hostname: status.hostname,
-      getKnownSpkiHashes: () => [computeSpkiSha256(issuedCertPem)],
-      crtShBaseUrl: "https://mock-crt.test",
-      fetchFn: mockCtFetch,
-      onCompromise: () => { triggeredAlert = true; },
-    });
-    const alert = await ct.checkOnce();
-    expect(triggeredAlert).toBe(true);
-    expect(alert?.ctEntryId).toBe(99999);
-
-    // 7. Verify revoking grants immediately invalidates the old Bearer token and issues a fresh pairing code
+    // 6. Revoking grants immediately invalidates the old Bearer and issues a fresh pairing code.
     expect(service.getStatus().authorizedClients).toBe(1);
     await service.revokeAllGrants();
     expect(service.getStatus().authorizedClients).toBe(0);
     expect(service.getStatus().pairingCode).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
     const afterRevoke = await callMcp("ping");
     expect(afterRevoke.status).toBe(401);
+
+    // 7. Exercise the actual service CT kill-switch, including the privileged worker.
+    if (elevated) await service.setAdminEnabled(true);
+    const { certPem: roguePem } = buildTlsAlpn01Certificate(status.hostname, "rogue-key-auth");
+    expect(computeSpkiSha256(roguePem)).not.toBe(computeSpkiSha256(issuedCertPem));
+    rogueCertPem = roguePem;
+    await vi.waitFor(() => {
+      expect(service.getStatus()).toMatchObject({ state: "ct_alert", ctAlert: { ctEntryId: 99999 }, elevated: false, adminState: "off" });
+      expect(workerStopped).toHaveBeenCalledTimes(elevated ? 3 : 0);
+    }, { timeout: 3_000 });
   });
 
   it("blocks cross-tenant customDomain hijacking, clears customDomain on null/empty, and disconnects tunnel on host disable", async () => {
@@ -1179,6 +1558,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(newInitJson.result.serverInfo).toEqual({
       name: "Orbis · Studio Mac",
       title: "Orbis · Studio Mac",
+      elevated: false,
       version: "1.1.0",
     });
     expect(newInitJson.result.instructions).toContain("(Studio Mac)");

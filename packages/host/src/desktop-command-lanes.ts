@@ -8,7 +8,7 @@
  * - `lifecycle`（start / pair / cancelPair）：彼此有序，不等只读的后台命令。
  * - `background`（detect / state.* / provider.check / provider.models）：只读或自带互斥，彼此有序，不等连接。
  * - `agySetup`：Host 私有的凭据验证／应用串行，与普通 Agent 操作和连接独立。
- * - `geminiMcp`：Gemini 网页端 MCP 开关、配对码重置与撤销独立串行，不等 25 s 的 Agent 检测，也不阻塞中继连接。
+ * - `geminiMcp`：Gemini 网页端 MCP 开关、管理员授权请求（不等待弹窗）、配对码重置与撤销独立串行，不等 25 s 的 Agent 检测，也不阻塞中继连接。
  * - `githubStar`：GitHub CLI 检测与一键点 Star 独立串行，既不等 25 s 的 Agent 检测，也不阻塞中继连接。
  * - `preempt`（stop / shutdown）：用户要立刻停下，不等在途的 start；在途 start 由运行时自己作废并收尾。
  *   shutdown 仍等后台命令写完它们的文件（例如终端 pi 命令、Codex shim）再退出进程。

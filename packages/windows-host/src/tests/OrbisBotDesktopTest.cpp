@@ -195,6 +195,14 @@ private slots:
         auto *geminiCopyBtn = findVisualItem(window->contentItem(), "copyGeminiMcpUrlBtn");
         QVERIFY2(geminiToggleBtn && geminiToggleBtn->isVisible(), "Gemini MCP toggle switch must be visible on page 9");
         QVERIFY(geminiUrlField && !geminiUrlField->isVisible());
+        auto *adminToggle = findVisualItem(window->contentItem(), "toggleGeminiMcpAdminBtn");
+        auto *adminLabel = findVisualItem(window->contentItem(), "geminiMcpAdminStatus");
+        auto *standardBtn = findVisualItem(window->contentItem(), "geminiMcpUseStandardBtn");
+        QVERIFY(adminToggle && adminToggle->isVisible() && !adminToggle->isEnabled());
+        QVERIFY(adminLabel && adminLabel->property("text").toString().contains("未开启"));
+        QVERIFY(standardBtn && !standardBtn->isVisible());
+        QVERIFY(!controller.geminiMcpAdminEnabled());
+        QCOMPARE(controller.geminiMcpAdminState(), QString("off"));
         QCOMPARE(controller.geminiMcpEnabled(), false);
         QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
         QTRY_COMPARE(controller.geminiMcpEnabled(), true);
@@ -243,8 +251,62 @@ private slots:
             QTest::qWait(120);
             QVERIFY(window->grabWindow().save(shotDir + "/desktop-gemini-mcp.png"));
         }
+        // Never request actual system authorization in the desktop regression. Replay status events
+        // from a synthetic worker; the live bridge only receives cancel and standard-mode requests.
+        const auto adminEvent = [&](const QString &state, bool elevated, const QString &error = {}) {
+            controller.receiveLine({{"event", "geminiMcp"}, {"status", QJsonObject{
+                {"enabled", true}, {"state", "ready"}, {"endpointUrl", sampleEndpoint},
+                {"adminState", state}, {"elevated", elevated}, {"adminError", error}, {"authorizedClients", 2}
+            }}});
+        };
+        QTRY_VERIFY(adminToggle->isEnabled());
+        controller.m_geminiMcpAdminRequested = true;
+        adminEvent("requesting", false);
+        QVERIFY(!adminToggle->property("powered").toBool());
+        QVERIFY(adminLabel->property("text").toString().contains("正在请求"));
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          adminToggle->mapToScene(adminToggle->boundingRect().center()).toPoint());
+        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("error"));
+        adminEvent("active", true); // The user cancelled before this grant reached Qt.
+        QCOMPARE(controller.geminiMcpAdminState(), QString("error"));
+        QVERIFY(!adminToggle->property("powered").toBool());
+        QVERIFY(adminLabel->property("text").toString().contains("已暂停"));
+        QVERIFY(adminLabel->property("text").toString().contains("已取消"));
+        QVERIFY(standardBtn->isVisible());
+        QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled", false).toBool());
+        QVERIFY(QMetaObject::invokeMethod(standardBtn, "clicked"));
+        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("off"));
+        controller.m_geminiMcpAdminRequested = true;
+        adminEvent("active", true);
+        QCOMPARE(controller.geminiMcpAuthorizedClients(), 2);
+        QVERIFY(adminToggle->property("powered").toBool());
+        QVERIFY(adminLabel->property("text").toString().contains("已开启"));
+        QVERIFY(controller.m_settings.value("geminiMcpAdminEnabled").toBool());
+        adminEvent("reauthorize", false);
+        QVERIFY(!adminToggle->property("powered").toBool());
+        QVERIFY(adminLabel->property("text").toString().contains("重新授权"));
+        QVERIFY(controller.m_settings.value("geminiMcpAdminEnabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(standardBtn, "clicked"));
+        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("off"));
+        QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
+        adminEvent("active", true);
+        QCOMPARE(controller.geminiMcpAdminState(), QString("off"));
+        QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
+        controller.m_geminiMcpAdminRequested = true;
+        adminEvent("active", true);
+        QVERIFY(QMetaObject::invokeMethod(adminToggle, "clicked"));
+        adminEvent("active", true);
+        QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
+        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("off"));
+        adminEvent("active", true);
+        QVERIFY(!controller.geminiMcpAdminEnabled());
+        QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
+        controller.m_geminiMcpAdminRequested = true;
+        adminEvent("active", true);
         QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
         QTRY_COMPARE(controller.geminiMcpEnabled(), false);
+        QTRY_VERIFY(!controller.geminiMcpAdminEnabled());
+        QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
         QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("off"), 10000);
         QTRY_VERIFY(!geminiUrlField->isVisible());
 
