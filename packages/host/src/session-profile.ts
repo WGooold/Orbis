@@ -37,6 +37,10 @@ export interface SessionFeatureFlags {
   readonly backgroundTasks: boolean;
   /** Whether `execution.activity` (compaction/retry) updates are forwarded. */
   readonly executionActivity: boolean;
+  /** Project tool calls and results into chat and live activity. */
+  readonly toolCalls: boolean;
+  /** Project model reasoning into chat. */
+  readonly thinkingBlocks: boolean;
   /** Whether on-demand full tool output retrieval is enabled. */
   readonly toolContentOnDemand: boolean;
   /** Whether single-turn wire segmentation (anti-truncation) is enabled. */
@@ -59,6 +63,8 @@ export const STANDARD_SESSION_FEATURES: Readonly<SessionFeatureFlags> = Object.f
   contextUsage: true,
   backgroundTasks: true,
   executionActivity: true,
+  toolCalls: true,
+  thinkingBlocks: true,
   toolContentOnDemand: true,
   wireSegmentation: true,
   richInteractions: true,
@@ -70,14 +76,16 @@ export const BOT_FOREMAN_SESSION_FEATURES: Readonly<SessionFeatureFlags> = Objec
   catalogVisible: false,
   workingBranch: false,
   historyTree: false,
-  turnFileChanges: true,
+  turnFileChanges: false,
   nativeSlashCommands: true,
   allowedNativeSlashCommands: Object.freeze(["model", "thinking", "compact"]),
   allowSessionClose: false,
   contextUsage: true,
-  backgroundTasks: true,
+  backgroundTasks: false,
   executionActivity: true,
-  toolContentOnDemand: true,
+  toolCalls: false,
+  thinkingBlocks: false,
+  toolContentOnDemand: false,
   wireSegmentation: true,
   richInteractions: true,
   artifactsAndThumbnails: true,
@@ -154,10 +162,44 @@ export function applySessionCapabilitiesPolicy(
   return profile.capabilitiesOverlay ? profile.capabilitiesOverlay(filtered) : filtered;
 }
 
+export const BOT_BACKGROUND_SILENT_TOKEN = "[[SILENT]]";
+
+export function normalizeBackgroundAssistantText(text: string): string | null {
+  return text.replaceAll(BOT_BACKGROUND_SILENT_TOKEN, "").trim() || null;
+}
+
+/** Native replay may include both private blocks and visible text or attachments. */
+export function filterMessageForSessionProfile(message: ChatMessage, profile: SessionProfile): ChatMessage | null {
+  const { toolCalls, thinkingBlocks } = profile.features;
+  if (!toolCalls && message.role === "tool") return null;
+  if (toolCalls && thinkingBlocks && profile.role !== "bot_foreman") return message;
+
+  const content: ChatMessage["content"] = [];
+  for (const block of message.content) {
+    // Native histories may still use the pre-wire toolCall spelling.
+    if (!toolCalls && ["tool_call", "toolCall"].includes(block.type)) continue;
+    if (!thinkingBlocks && block.type === "thinking") continue;
+    if (profile.role === "bot_foreman" && message.role === "assistant" && block.type === "text") {
+      if (!block.text.trim()) continue;
+      if (block.text.includes(BOT_BACKGROUND_SILENT_TOKEN)) {
+        const text = normalizeBackgroundAssistantText(block.text);
+        if (text) content.push({ ...block, text });
+        continue;
+      }
+    }
+    content.push(block);
+  }
+  if (!content.length && !(toolCalls && message.toolSummary)) return null;
+  const filtered = { ...message, content };
+  if (!toolCalls) delete filtered.toolSummary;
+  return filtered;
+}
+
 export function shouldForwardSessionEvent(
   event: RuntimeEvent,
   profile: SessionProfile,
 ): boolean {
+  if (event.type === "tool.activity" && !profile.features.toolCalls) return false;
   if (event.type === "execution.tasks" && !profile.features.backgroundTasks) return false;
   if (event.type === "execution.activity" && !profile.features.executionActivity) return false;
   if (

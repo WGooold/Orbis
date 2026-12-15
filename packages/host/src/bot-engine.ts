@@ -14,9 +14,12 @@ import {
 import type { ToolContentReader, ToolContentStore } from "@orbis/runtime-bridge";
 import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreStreamEvent, BotCoreTranscriptMessage } from "./bot-core-engine.js";
-import type {
-  ManagedSessionPromptRequest,
-  ManagedSessionTurnOutcome,
+import {
+  BOT_FOREMAN_SESSION_FEATURES,
+  normalizeBackgroundAssistantText,
+  type SessionProfile,
+  type ManagedSessionPromptRequest,
+  type ManagedSessionTurnOutcome,
 } from "./session-profile.js";
 
 export const BOT_ENGINE_LABELS: Readonly<Record<BotEngineKind, string>> = {
@@ -265,11 +268,11 @@ export class BotEngineTranscriptStore {
   async appendMany(messages: readonly BotCoreTranscriptMessage[]): Promise<void> {
     const lines: string[] = [];
     for (const msg of messages) {
-      if (!msg.text && !msg.thinking) continue;
+      const text = msg.role === "assistant" ? normalizeBackgroundAssistantText(msg.text) : msg.text;
+      if (!text) continue;
       const record: BotCoreTranscriptMessage = {
         role: msg.role,
-        text: msg.text,
-        ...(msg.thinking ? { thinking: msg.thinking } : {}),
+        text,
         timestamp: Number.isFinite(msg.timestamp) ? Math.floor(msg.timestamp) : Date.now(),
       };
       lines.push(JSON.stringify(record));
@@ -331,16 +334,15 @@ export class BotEngineTranscriptStore {
         continue;
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-      const obj = parsed as { role?: unknown; text?: unknown; thinking?: unknown; timestamp?: unknown };
+      const obj = parsed as { role?: unknown; text?: unknown; timestamp?: unknown };
       if (obj.role !== "user" && obj.role !== "assistant") continue;
-      const text = typeof obj.text === "string" ? obj.text : "";
-      const thinking = typeof obj.thinking === "string" && obj.thinking.length > 0 ? obj.thinking : undefined;
-      if (!text && !thinking) continue;
+      if (typeof obj.text !== "string") continue;
+      const text = obj.role === "assistant" ? normalizeBackgroundAssistantText(obj.text) : obj.text;
+      if (!text) continue;
       const timestamp = typeof obj.timestamp === "number" && Number.isFinite(obj.timestamp) ? obj.timestamp : Date.now();
       out.push({
         role: obj.role,
         text,
-        ...(thinking !== undefined ? { thinking } : {}),
         timestamp,
       });
     }
@@ -359,10 +361,7 @@ export class BotEngineTranscriptStore {
 const standbyEncoder = new TextEncoder();
 const standbySegmentBuf = new Uint8Array(Math.floor(WIRE_LIVE_LIMIT_BYTES / 2));
 
-function* splitStandbyAssistantBlocks(
-  type: "text" | "thinking",
-  text: string,
-): Generator<ChatMessage["content"]> {
+function* splitStandbyAssistantBlocks(type: "text" | "thinking", text: string): Generator<ChatMessage["content"]> {
   let remaining = text;
   while (remaining.length > 0) {
     const count = standbyEncoder.encodeInto(remaining, standbySegmentBuf).read || 1;
@@ -373,13 +372,14 @@ function* splitStandbyAssistantBlocks(
 
 /**
  * Builds 0-Token standby session entries from persisted Bot transcript + pending notices,
- * segmenting restored assistant thinking/text at <= 4 KiB (`WIRE_LIVE_LIMIT_BYTES / 2`)
+ * segmenting restored assistant text at <= 4 KiB (`WIRE_LIVE_LIMIT_BYTES / 2`)
  * without splitting UTF-8 characters or surrogate pairs (`531f4393` + ADR-0115).
  */
 export function buildSegmentedStandbyEntries(
   botId: string,
   restored: readonly BotCoreTranscriptMessage[],
   initialNotices: readonly ChatMessage[],
+  profile: SessionProfile = { role: "bot_foreman", features: BOT_FOREMAN_SESSION_FEATURES },
 ): RemoteSessionEntry[] {
   const entries: RemoteSessionEntry[] = [];
   const append = (message: ChatMessage) => {
@@ -412,10 +412,8 @@ export function buildSegmentedStandbyEntries(
       });
       continue;
     }
-    for (const [type, raw] of [
-      ["thinking", msg.thinking],
-      ["text", msg.text],
-    ] as const) {
+    const text = profile.role === "bot_foreman" ? normalizeBackgroundAssistantText(msg.text) : msg.text;
+    for (const [type, raw] of [["thinking", profile.features.thinkingBlocks && msg.thinking], ["text", text]] as const) {
       if (!raw) continue;
       for (const content of splitStandbyAssistantBlocks(type, raw)) {
         index += 1;

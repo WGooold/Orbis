@@ -93,8 +93,8 @@ describe("BotManagedOrbisSession (ADR-0115 Phase 4)", () => {
     }
   });
 
-  // Built-in OrbisCore engine delivers segmentation, contextUsage, compaction activity, and ToolContentStore full tool reads.
-  it("delivers wire segmentation, contextUsage, compaction activity, and on-demand tool content reads", async () => {
+  // Built-in OrbisCore engine delivers segmentation, contextUsage, compaction activity, and hidden tool output.
+  it("delivers wire segmentation, contextUsage, compaction activity, and hidden tool calls", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-bot-managed-orbis-"));
     dirs.push(root);
     const toolStore = await ToolContentStore.create({
@@ -102,12 +102,13 @@ describe("BotManagedOrbisSession (ADR-0115 Phase 4)", () => {
       producerId: "test-orbis-bot",
     });
 
-    const hugeReply = "O".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.75));
+    let hugeReply = "O".repeat(Math.floor(WIRE_LIVE_LIMIT_BYTES * 0.75));
     const fullToolOutput = "ORBIS_CORE_TOOL_LINE\n".repeat(30);
     const { engine, modelResolver } = createFakeOrbisCore(async (emit) => {
       emit({ type: "compaction_status", phase: "running" });
       emit({ type: "compaction_status", phase: "idle" });
-      emit({ type: "tool_start", toolName: "bash", toolCallId: "oc-1", args: { command: "git status" } });
+      emit({ type: "thinking_delta", delta: "private-noise" });
+    emit({ type: "tool_start", toolName: "bash", toolCallId: "oc-1", args: { command: "git status" } });
       emit({ type: "tool_end", toolName: "bash", toolCallId: "oc-1", isError: false, resultText: fullToolOutput });
       emit({ type: "text_delta", delta: hugeReply });
       emit({ type: "context_usage", tokens: 32_000, contextWindow: 128_000 });
@@ -149,7 +150,9 @@ describe("BotManagedOrbisSession (ADR-0115 Phase 4)", () => {
       // Compaction execution.activity emitted.
       expect(events.some((e) => e.type === "execution.activity" && e.compaction !== "unavailable" && e.compaction.phase === "running")).toBe(true);
 
-      // Wire segmentation + ToolContentStore on-demand read.
+      // Wire segmentation without tool or reasoning entries.
+      expect(events.some(e => e.type === "tool.activity" || e.type === "execution.tasks")).toBe(false);
+      expect(JSON.stringify(events)).not.toContain("private-noise");
       events.length = 0;
       managed.dispatchCommand("sync-1", {
         type: "session.sync",
@@ -163,19 +166,17 @@ describe("BotManagedOrbisSession (ADR-0115 Phase 4)", () => {
         const assistantEntries = snap.entries.filter((e) => (e.data.message as ChatMessage | undefined)?.role === "assistant");
         expect(assistantEntries.length).toBeGreaterThanOrEqual(2);
         const toolEntry = snap.entries.find((e) => (e.data.message as ChatMessage | undefined)?.role === "tool");
-        const toolSummary = (toolEntry?.data.message as ChatMessage | undefined)?.toolSummary;
-        const page = await managed.toolContents.read("dev-1", {
-          type: "session.tool.content.read",
-          requestId: "oc-tc-1",
-          viewerId: "viewer-1",
-          offset: 0,
-          runtimeId: "orbis-bot",
-          locator: { projectionVersion: 1, tool: toolSummary!.tool, part: "output" },
-          read: null,
-          maxBytes: 4096,
-        });
-        expect(page.text).toContain("ORBIS_CORE_TOOL_LINE");
+        expect(toolEntry).toBeUndefined();
+        expect(assistantEntries.flatMap(e => (e.data.message as ChatMessage).content).some(b => b.type === "thinking")).toBe(false);
       }
+
+      events.length = 0;
+      hugeReply = "[[SILENT]]";
+      const background = await managed.submitPrompt({ messageId: "bg-silent", displayText: "", promptText: "[后台事件：等待条件满足]", silentUserBubble: true });
+      expect(background).toMatchObject({ ok: true, text: "" });
+      expect(events.filter(e => e.type.startsWith("message.") || e.type === "execution.tasks")).toEqual([]);
+      expect(events.filter(e => e.type === "turn.finished").at(-1)).toMatchObject({ persistedMessages: [] });
+      expect(JSON.stringify(events)).not.toContain("[[SILENT]]");
     } finally {
       await managed.close();
       await toolStore.dispose();

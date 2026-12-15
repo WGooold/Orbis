@@ -98,6 +98,8 @@ import {
   applySessionCapabilitiesPolicy,
   applySessionMetadataPolicy,
   createStandardSessionProfile,
+  filterMessageForSessionProfile,
+  normalizeBackgroundAssistantText,
   shouldForwardSessionEvent,
   type ManagedSessionHandle,
   type ManagedSessionPreparedPrompt,
@@ -255,6 +257,7 @@ type ManagedCodexTurn = {
   readonly silentUserBubble: boolean;
   readonly settle: (outcome: ManagedSessionTurnOutcome) => void;
   readonly assistantTexts: string[];
+  lastAssistantId?: string;
   readonly onTurnStart?: (() => void) | undefined;
   readonly prepare?: (() => Promise<ManagedSessionPreparedPrompt>) | undefined;
   releaseScope?: () => void;
@@ -535,7 +538,7 @@ export class CodexRuntime implements AgentBackend {
       sessionId: this.#publicSessionId(thread.id) }, toolCallId }, part };
   }
 
-  #toolCaptureFor(): ToolContentCapture | undefined { return this.#toolCapture; }
+  #toolCaptureFor(): ToolContentCapture | undefined { return this.#profile.features.toolContentOnDemand ? this.#toolCapture : undefined; }
 
   /** Current capture source watermark by tool part; kept separate from its stored content identity. */
   readonly #toolCaptureReadEpochs = new Map<string, { epoch: string; expiresAt: number }>();
@@ -558,7 +561,7 @@ export class CodexRuntime implements AgentBackend {
   // ADR-0045 §1/§4：先采集到有界私有存储，再产生不含原文的 live、事件和历史投影。
   #projectToolItem(thread: ThreadState, item: Record<string, unknown>, phase: ToolSummary["phase"], turnId?: string,
     captureNotification = false): Record<string, unknown> {
-    if (!isToolItem(item) || item.orbisToolSummary !== undefined) return item;
+    if (!this.#profile.features.toolCalls || !isToolItem(item) || item.orbisToolSummary !== undefined) return item;
     this.#noteItem(thread, item);
     const output = this.#toolLocator(thread, String(item.id), "output");
     const final = phase === "finished" || phase === "cancelled";
@@ -591,7 +594,7 @@ export class CodexRuntime implements AgentBackend {
     read: async (owner, request, signal) => {
       const store = this.#toolStore;
       const thread = [...this.#threads.values()].find(value => this.runtimeIdFor(value.id) === request.runtimeId);
-      if (!store || !thread) throw new ToolContentReadError("content_unavailable");
+      if (!this.#profile.features.toolContentOnDemand || !store || !thread) throw new ToolContentReadError("content_unavailable");
       if (request.locator.tool.agent.agentKind !== this.kind || request.locator.tool.agent.sessionId !== this.#publicSessionId(thread.id)) {
         throw new ToolContentReadError("scope_mismatch");
       }
@@ -2452,7 +2455,14 @@ export class CodexRuntime implements AgentBackend {
       const turnId = (turn as { id?: unknown }).id;
       const owner = typeof turnId === "string" && turnId.length > 0 ? turnId : undefined;
       if (owner !== undefined && !thread.turnOrder.includes(owner)) thread.turnOrder.push(owner);
-      const reviewReplies = new Set(items.map(object).filter(item => item.type === "agentMessage").map(extractContentText));
+      const replies = items.map(object).filter(item => item.type === "agentMessage");
+      const reviewReplies = new Set(replies.map(extractContentText));
+      // Native wakeups have a suppressed user prompt. Rebuild their single reply
+      // with the same ID as turn/completed, not one entry per intermediate item.
+      const backgroundReplay = this.#profile.role === "bot_foreman" && !turnRunning && items.some(raw => {
+        const item = object(raw);
+        return item.type === "userMessage" && !this.#itemToMessage(thread, item);
+      });
       for (const item of items) {
         if (item !== null && typeof item === "object") {
           let record = withCodexEntryItemId(item as Record<string, unknown>, owner);
@@ -2471,6 +2481,17 @@ export class CodexRuntime implements AgentBackend {
           const observed = typeof record.id === "string" ? prior.completedItems.get(record.id) : undefined;
           const observedComplete = observed !== undefined;
           if (observed !== undefined) record = observed.item;
+          if (backgroundReplay && isProseStream(record)) {
+            if (record.id !== replies.at(-1)?.id) {
+              this.#completeItem(thread, { id: record.id }, owner);
+              continue;
+            }
+            record = { id: record.id, type: "agentMessage", text: backgroundAssistantText(replies.map(extractContentText)) };
+          }
+          if (this.#hiddenItem(record) || (turnRunning && this.#backgroundTurn(thread) && isProseStream(record))) {
+            this.#completeItem(thread, { id: record.id }, owner);
+            continue;
+          }
           if (record.type === "exitedReviewMode" && (reviewReplies.has(String(record.review)) || turnRunning && !knownCanonical)) {
             if (turnRunning && owner && !reviewReplies.has(String(record.review))) {
               thread.pendingReview = { item: record, turnId: owner };
@@ -2512,6 +2533,7 @@ export class CodexRuntime implements AgentBackend {
     // A finished item can still wait behind an earlier running item. It belongs to
     // the live inventory until that prefix can be committed in native item order.
     for (const { item } of thread.completedItems.values()) {
+      if (this.#hiddenItem(item) || (this.#backgroundTurn(thread) && isProseStream(item))) continue;
       const raw = toolCallMessage(item) ?? this.#itemToMessage(thread, item);
       if (raw !== undefined) {
         const message = withClientMessageId(item, raw);
@@ -4519,6 +4541,7 @@ export class CodexRuntime implements AgentBackend {
         }
         if (data.type === "userMessage") this.#confirmQueuedMessage(thread, data.clientId);
         this.#noteItem(thread, data);
+        if (this.#hiddenItem(data) || (this.#backgroundTurn(thread) && isProseStream(data))) return;
         data = this.#projectToolItem(thread, data, "started", typeof record.turnId === "string" ? record.turnId : undefined, true);
         const raw = toolCallMessage(data) ?? this.#itemToMessage(thread, data);
         if (raw === undefined) return;
@@ -4578,6 +4601,10 @@ export class CodexRuntime implements AgentBackend {
           this.#clearRetryError(thread, record.turnId);
           this.#settleCompactionProgress(thread, record.turnId);
         }
+        if (this.#backgroundTurn(thread)) {
+          this.#noteItem(thread, { id: record.itemId });
+          return;
+        }
         if (!thread.liveMessages.has(record.itemId)) {
           // A first delta can arrive without item/started. Track its native identity too,
           // so ordered completion and a later revert treat it like any other observed item.
@@ -4606,7 +4633,7 @@ export class CodexRuntime implements AgentBackend {
         const item = record.item;
         if (item === null || typeof item !== "object") return;
         let data = withCodexEntryItemId(item as Record<string, unknown>, record.turnId);
-        if (data.type === "exitedReviewMode" && typeof record.turnId === "string" && record.turnId === thread.turnId) {
+        if (this.#profile.features.toolCalls && data.type === "exitedReviewMode" && typeof record.turnId === "string" && record.turnId === thread.turnId) {
           this.#noteItem(thread, data);
           thread.pendingReview = { item: data, turnId: record.turnId };
           return;
@@ -4636,12 +4663,23 @@ export class CodexRuntime implements AgentBackend {
           thread.streamingMessageId = undefined;
         }
         // item 通知自带 turnId（`ItemCompletedNotification` 的 required 字段），条目归属由此确定。
-        this.#completeItem(thread, data, typeof record.turnId === "string" ? record.turnId : undefined);
+        // Keep native ordering even when there is no chat entry. A delayed completion
+        // must not make a buffered background item visible after the turn ends.
+        const background = this.#backgroundTurn(thread);
+        const buffered = background && isProseStream(data);
+        this.#completeItem(thread, buffered ? { id: data.id } : data, typeof record.turnId === "string" ? record.turnId : undefined);
         if (data.type === "userMessage") {
           this.#confirmQueuedMessage(thread, data.clientId);
           if (this.#profile.features.catalogVisible) this.onCatalogChange?.();
         }
         this.#pruneCanonicalLive(thread);
+        if (this.#hiddenItem(data)) return;
+        if (buffered) {
+          if (data.type !== "agentMessage") return;
+          background.assistantTexts.push(extractContentText(data));
+          if (typeof data.id === "string") background.lastAssistantId = data.id;
+          return;
+        }
         const raw = toolCallMessage(data) ?? this.#itemToMessage(thread, data);
         if (raw !== undefined) {
           if (thread.managedTurn && raw.role === "assistant") {
@@ -4696,6 +4734,7 @@ export class CodexRuntime implements AgentBackend {
         return;
       }
       case "turn/plan/updated": {
+        if (!this.#profile.features.toolCalls) return;
         if (typeof record.turnId !== "string" || record.turnId !== thread.turnId || !Array.isArray(record.plan)) return;
         const messageId = `codex-checklist:${record.turnId}`;
         const lines = record.plan.slice(0, 50).flatMap(raw => {
@@ -4784,6 +4823,21 @@ export class CodexRuntime implements AgentBackend {
         }
         thread.approvalItems.clear();
         thread.waitingForApproval = false;
+        const background = this.#backgroundTurn(thread);
+        const completedManaged = thread.managedTurn;
+        let assistantText = completedManaged?.assistantTexts.join("\n\n") ?? "";
+        if (background) {
+          assistantText = completedTurn.status === "completed" ? backgroundAssistantText(background.assistantTexts) : "";
+          if (assistantText && background.lastAssistantId) {
+            const item = { type: "agentMessage", id: background.lastAssistantId, text: assistantText };
+            this.#appendEntry(thread, item, completedTurnId);
+            const message = this.#itemToMessage(thread, item);
+            if (message) {
+              thread.persistedMessageMappings.push({ messageId: message.messageId, entryId: item.id });
+              this.#emit(thread.id, { type: "message.finished", message });
+            }
+          }
+        }
         if (thread.turnId !== undefined && thread.turnStartedAt !== undefined) {
           // 时长以 app-server 的 durationMs（毫秒）为准；拿不到才退回本地时钟差。
           const durationMs = completed?.durationMs !== undefined
@@ -4801,7 +4855,7 @@ export class CodexRuntime implements AgentBackend {
             startedAt: thread.turnStartedAt,
             durationMs,
             ...(reviewAnchor === undefined ? {} : { persistedMessageId: reviewAnchor }),
-            ...(thread.persistedMessageMappings.length === 0
+            ...(!background && thread.persistedMessageMappings.length === 0
               ? {}
               : { persistedMessages: [...thread.persistedMessageMappings] }),
           });
@@ -4812,7 +4866,6 @@ export class CodexRuntime implements AgentBackend {
         thread.stopping = false;
         thread.streamingMessageId = undefined;
         thread.persistedMessageMappings = [];
-        const completedManaged = thread.managedTurn;
         delete thread.managedTurn;
         this.#pruneCanonicalLive(thread);
         this.#touchSource(thread);
@@ -4827,7 +4880,7 @@ export class CodexRuntime implements AgentBackend {
             {
               ok: outcome === "completed",
               outcome,
-              text: completedManaged.assistantTexts.join("\n\n"),
+              text: assistantText,
               ...(outcome === "error" && thread.lastError?.message ? { errorMessage: thread.lastError.message } : {}),
             },
             true,
@@ -5196,6 +5249,7 @@ export class CodexRuntime implements AgentBackend {
       const waiting = thread.completedItems.get(id);
       if ((waiting?.turnId ?? thread.entryTurns.get(id)) !== turnId) continue;
       if (waiting !== undefined) {
+        if (this.#hiddenItem(waiting.item)) continue;
         if (waiting.item.type === "agentMessage") return id;
         fallback ??= (toolCallMessage(waiting.item) ?? itemToMessage(waiting.item))?.role === "assistant" ? id : undefined;
         continue;
@@ -5209,28 +5263,38 @@ export class CodexRuntime implements AgentBackend {
     return fallback;
   }
 
+  #backgroundTurn(thread: ThreadState): ManagedCodexTurn | undefined {
+    return this.#profile.role === "bot_foreman" && thread.managedTurn?.silentUserBubble ? thread.managedTurn : undefined;
+  }
+
+  #hiddenItem(item: Record<string, unknown>): boolean {
+    const { toolCalls, thinkingBlocks } = this.#profile.features;
+    if (item.type === "reasoning") return !thinkingBlocks;
+    return !toolCalls && (isToolItem(item) || item.type === "enteredReviewMode" || item.type === "exitedReviewMode");
+  }
+
   #itemToMessage(thread: ThreadState, item: Record<string, unknown>): ChatMessage | undefined {
-    const raw = itemToMessage(item);
-    if (raw === undefined || raw.role !== "user") return raw;
-    const clientId = itemClientId(item, raw);
-    const tracked = clientId ? thread.managedUserDisplay?.get(clientId) : undefined;
-    if (tracked) {
-      if (tracked.silentUserBubble) return undefined;
-      if (tracked.displayText) {
+    if (this.#hiddenItem(item)) return undefined;
+    let raw = itemToMessage(item);
+    if (!raw) return undefined;
+    if (raw.role === "user") {
+      const clientId = itemClientId(item, raw);
+      const tracked = clientId ? thread.managedUserDisplay?.get(clientId) : undefined;
+      if (tracked?.silentUserBubble) return undefined;
+      if (tracked?.displayText) {
         const nonText = raw.content.filter((part) => part.type !== "text");
-        return { ...raw, content: [{ type: "text", text: tracked.displayText }, ...nonText] };
+        raw = { ...raw, content: [{ type: "text", text: tracked.displayText }, ...nonText] };
       }
     }
-    if (thread.managedCallbacks?.normalizeMessage) {
-      const normalized = thread.managedCallbacks.normalizeMessage(raw);
-      return normalized ?? undefined;
-    }
-    return raw;
+    const normalize = thread.managedCallbacks?.normalizeMessage;
+    const message = normalize ? normalize(raw) : raw;
+    return message ? filterMessageForSessionProfile(message, this.#profile) ?? undefined : undefined;
   }
 
   #appendEntry(thread: ThreadState, item: Record<string, unknown>, turnId?: string): void {
     const entryId = item.id;
     if (typeof entryId !== "string") return;
+    if (this.#hiddenItem(item)) return;
     const regularMessage = this.#itemToMessage(thread, item);
     const tool = toolCallInfo(item);
     const messages = tool === undefined
@@ -5647,7 +5711,7 @@ export class CodexRuntime implements AgentBackend {
     }
     const finalize = () => {
       thread.managedScopeSettling = false;
-      managedTurn.settle(outcome);
+      managedTurn.settle(managedTurn.silentUserBubble && !outcome.ok ? { ...outcome, text: "" } : outcome);
       if (drainAfter && this.#threads.get(thread.id) === thread && !thread.closing) {
         this.#scheduleQueue(thread);
       }
@@ -6263,6 +6327,10 @@ function codexUserContent(item: Record<string, unknown>): RemoteContent[] {
       default: return []; // Skill/mention items bind existing user text.
     }
   });
+}
+
+function backgroundAssistantText(parts: readonly string[]): string {
+  return parts.map(normalizeBackgroundAssistantText).filter(Boolean).join("\n\n");
 }
 
 /** Accept the legacy rollout and app-server v2 text shapes. */

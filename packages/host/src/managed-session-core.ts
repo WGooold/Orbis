@@ -32,6 +32,7 @@ import {
 import {
   applySessionCapabilitiesPolicy,
   applySessionMetadataPolicy,
+  normalizeBackgroundAssistantText,
   shouldForwardSessionEvent,
   type ManagedSessionPromptRequest,
   type ManagedSessionTurnOutcome,
@@ -77,6 +78,8 @@ type ActiveTurnState = {
   userMessage?: ChatMessage;
   assistant?: ChatMessage;
   assistantText: string;
+  background: boolean;
+  separateParagraph?: boolean;
   steered: BotCoreTranscriptMessage[];
   subTurnPersisted: { messageId: string; entryId: string }[];
   hasCommittedSubTurn: boolean;
@@ -273,7 +276,7 @@ export class ManagedSessionCore {
   setToolContentStore(store: ToolContentStore, hostId: string): void {
     this.#toolStore = store;
     this.#toolHostId = hostId;
-    this.#toolCapture ??= new ToolContentCapture(store);
+    if (this.#options.profile().features.toolContentOnDemand) this.#toolCapture ??= new ToolContentCapture(store);
   }
 
   attachHost(callbacks: BotManagedSessionCallbacks): void {
@@ -765,6 +768,7 @@ export class ManagedSessionCore {
       request,
       ...(userMessage ? { userMessage } : {}),
       assistantText: "",
+      background: request.silentUserBubble === true && this.#options.profile().role === "bot_foreman",
       steered: [],
       subTurnPersisted: [],
       hasCommittedSubTurn: false,
@@ -838,6 +842,8 @@ export class ManagedSessionCore {
     const driver: ManagedSessionTurnDriver = {
       appendText: (delta) => {
         if (this.#activeTurn !== turn || turn.epoch !== this.#turnEpoch || !delta) return;
+        if (turn.separateParagraph && (turn.assistant || (turn.background && turn.assistantText)) && !delta.startsWith("\n")) delta = "\n\n" + delta;
+        turn.separateParagraph = false;
         turn.assistantText += delta;
         this.#appendAssistantChunk(turn, "text", delta);
       },
@@ -855,7 +861,7 @@ export class ManagedSessionCore {
       },
       turnBoundary: (endedAt) => {
         if (this.#activeTurn !== turn || turn.epoch !== this.#turnEpoch) return;
-        this.#commitSegment(turn, endedAt);
+        if (!turn.background) this.#commitSegment(turn, endedAt);
       },
       setContextUsage: (usage) => {
         if (turn.epoch !== this.#turnEpoch) return;
@@ -921,7 +927,22 @@ export class ManagedSessionCore {
       return;
     }
 
-    if (
+    if (turn.background) {
+      const silentOutcome = outcome.text.trim().length > 0 && normalizeBackgroundAssistantText(outcome.text) === null;
+      const text = outcome.ok && !silentOutcome ? normalizeBackgroundAssistantText(turn.assistantText || outcome.text) : null;
+      turn.assistantText = text ?? "";
+      outcome = { ...outcome, text: turn.assistantText };
+      if (text) {
+        if (this.#options.profile().features.wireSegmentation) {
+          for (const part of segmentAssistantText(undefined, "text", text)) {
+            if (part.start && turn.assistant) this.#commitMessage(turn, turn.assistant);
+            turn.assistant = { messageId: randomUUID(), role: "assistant", timestamp: Date.now(), content: part.content };
+          }
+        } else {
+          turn.assistant = { messageId: randomUUID(), role: "assistant", timestamp: Date.now(), content: [{ type: "text", text }] };
+        }
+      }
+    } else if (
       outcome.outcome === "completed" &&
       !turn.assistant &&
       turn.subTurnPersisted.length === 0 &&
@@ -932,6 +953,7 @@ export class ManagedSessionCore {
       this.#appendAssistantChunk(turn, "text", outcome.text);
     } else if (
       outcome.outcome === "error" &&
+      !request.silentUserBubble &&
       !turn.assistant &&
       turn.subTurnPersisted.length === 0 &&
       !turn.stopping
@@ -952,7 +974,9 @@ export class ManagedSessionCore {
   }
 
   #appendAssistantChunk(turn: ActiveTurnState, type: "text" | "thinking", delta: string): void {
-    const wireSegEnabled = this.#options.profile().features.wireSegmentation;
+    if (turn.background) return;
+    const { wireSegmentation: wireSegEnabled, thinkingBlocks } = this.#options.profile().features;
+    if (type === "thinking" && !thinkingBlocks) return;
     if (!wireSegEnabled) {
       if (!turn.assistant) {
         turn.assistant = { messageId: randomUUID(), role: "assistant", content: [], timestamp: Date.now() };
@@ -1024,6 +1048,10 @@ export class ManagedSessionCore {
   }
 
   #beginTool(turn: ActiveTurnState, toolCallId: string, toolName: string, args?: Record<string, unknown>): void {
+    if (!this.#options.profile().features.toolCalls) {
+      turn.separateParagraph = !!turn.assistantText && !turn.assistantText.endsWith("\n");
+      return;
+    }
     const prev = turn.tools.get(toolCallId);
     if (prev?.phase === "finished") return;
     if (!prev && turn.assistant) {
@@ -1081,6 +1109,7 @@ export class ManagedSessionCore {
     resultText: string | undefined,
     isError: boolean,
   ): void {
+    if (!this.#options.profile().features.toolCalls) return;
     const prev = turn.tools.get(toolCallId);
     if (prev?.phase === "finished") return;
     if (!prev && turn.assistant) {
@@ -1451,7 +1480,7 @@ export class ManagedSessionCore {
     const task = (async () => {
       const restored = await this.#options.transcript.read();
       const notices = this.#host?.getBotIdentity().notices ?? [];
-      const entries = buildSegmentedStandbyEntries(this.#options.botId, restored, notices);
+      const entries = buildSegmentedStandbyEntries(this.#options.botId, restored, notices, this.#options.profile());
       if (this.#entries.length === 0) {
         this.#entries = entries;
       }

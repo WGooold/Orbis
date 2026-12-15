@@ -555,13 +555,14 @@ describe("bot-mcp-server", () => {
 
     await store.append({ role: "user", text: "Hello", timestamp: 1000 });
     await store.append({ role: "assistant", text: "Hi there", thinking: "pondering", timestamp: 2000 });
+    await store.append({ role: "assistant", text: " [[SILENT]] ", timestamp: 2001 });
     expect(await store.read()).toEqual([
       { role: "user", text: "Hello", timestamp: 1000 },
-      { role: "assistant", text: "Hi there", thinking: "pondering", timestamp: 2000 },
+      { role: "assistant", text: "Hi there", timestamp: 2000 },
     ]);
 
     expect(await store.read({ maxMessages: 1 })).toEqual([
-      { role: "assistant", text: "Hi there", thinking: "pondering", timestamp: 2000 },
+      { role: "assistant", text: "Hi there", timestamp: 2000 },
     ]);
 
     await store.clear();

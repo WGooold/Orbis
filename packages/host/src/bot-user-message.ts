@@ -1,4 +1,5 @@
 import type { ChatMessage } from "@orbis/protocol";
+import { normalizeBackgroundAssistantText } from "./session-profile.js";
 import { withUploadedAttachments } from "./user-attachment-references.js";
 
 const PREAMBLE = /^\[Orbis Bot (?:系统背景|背景已更新)\]\n[\s\S]*?\n\[\/Orbis Bot (?:系统背景|背景已更新)\]\n\n/;
@@ -32,15 +33,15 @@ export function replayedBotUserText(text: string, botHome: string): string {
 }
 
 export function normalizeReplayedBotMessage(message: ChatMessage, botHome: string): ChatMessage | null {
-  if (message.role !== "user") return message;
+  if (message.role !== "user" && message.role !== "assistant") return message;
   const content: ChatMessage["content"] = [];
   for (const block of message.content) {
     if (block.type !== "text") {
       content.push(block);
       continue;
     }
-    const text = replayedBotUserText(block.text, botHome);
-    if (text.startsWith("[后台事件：")) return null;
+    const text = message.role === "assistant" ? normalizeBackgroundAssistantText(block.text) : replayedBotUserText(block.text, botHome);
+    if (message.role === "user" && text?.startsWith("[后台事件：")) return null;
     if (text) content.push({ ...block, text });
   }
   return content.length ? { ...message, content } : null;

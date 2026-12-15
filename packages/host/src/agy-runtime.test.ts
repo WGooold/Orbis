@@ -638,6 +638,59 @@ describe("AGY managed session channel (ADR-0115)", () => {
   });
 
   // Bot managed sessions reuse the full AgyRuntime state machine while staying out of classic catalog & directory.
+  it("separates hidden AGY tools in replay, live and segmented background replies", async () => {
+    const { client, runtime, update } = setup();
+    const events: RuntimeEvent[] = [];
+    const tail = "核验🧭".repeat(1100);
+    let prompts = 0;
+    const emitReply = (sid: string, body: string) => {
+      update(sid, "agent_message_chunk", "第一段");
+      client.onNotification?.("session/update", { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t" } });
+      update(sid, "agent_thought_chunk", "hidden");
+      client.onNotification?.("session/update", { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "t", status: "completed" } });
+      update(sid, "agent_message_chunk", body);
+      update(sid, "agent_message_chunk", "。");
+    };
+    vi.mocked(client.request).mockImplementation(async (method, params) => {
+      if (method === "session/list") return { sessions: [] };
+      if (method === "session/load") {
+        emitReply(String(params.sessionId), "回放");
+        return { configOptions: configuration("mdl-a") };
+      }
+      if (method === "session/prompt") {
+        emitReply(String(params.sessionId), ++prompts === 1 ? "实时" : tail);
+        return { stopReason: "end_turn" };
+      }
+      if (method === "session/close") return {};
+      throw new Error(method);
+    });
+    await runtime.start();
+    try {
+      const handle = await runtime.openManagedSession({
+        cwd: process.cwd(), sessionId: "agy:saved", profile: botProfile(), mcpServers: [],
+        onEvent: e => events.push(e), onMetadataChange: () => {},
+      });
+      expect(handle.entries()[0]?.data.message).toMatchObject({ content: [{ type: "text", text: "第一段\n\n回放。" }] });
+      const live = await handle.submitPrompt({ displayText: "go", promptText: "go" });
+      expect(live.text).toBe("第一段\n\n实时。");
+      expect(handle.entries().at(-1)?.data.message).toMatchObject({ content: [{ type: "text", text: live.text }] });
+      const offset = handle.entries().length;
+      events.length = 0;
+      const background = await handle.submitPrompt({ displayText: "", promptText: "wake", silentUserBubble: true });
+      expect(background.text).toBe(`第一段\n\n${tail}。`);
+      const parts = handle.entries().slice(offset).map(e => (e.data.message as ChatMessage).content[0])
+        .map(b => b?.type === "text" ? b.text : "");
+      expect(parts.length).toBeGreaterThan(1);
+      for (const part of parts) expect(Buffer.byteLength(part)).toBeLessThanOrEqual(WIRE_LIVE_LIMIT_BYTES / 2);
+      expect(parts.join("")).toBe(background.text);
+      expect(events.some(e => e.type === "message.started" || e.type === "message.delta")).toBe(false);
+      expect(events.find(e => e.type === "turn.finished")?.persistedMessages).toHaveLength(parts.length);
+      await handle.close();
+    } finally {
+      await runtime.stop();
+    }
+  });
+
   it("opens managed sessions with publicRuntimeId mapping, mcpServers, replay normalization, and catalog isolation", async () => {
     const { client, runtime, events: classicEvents, update } = setup();
     const onClassicMetadata = vi.fn();
@@ -656,7 +709,9 @@ describe("AGY managed session channel (ADR-0115)", () => {
       if (method === "session/load") {
         const sid = String(params.sessionId);
         update(sid, "user_message_chunk", "[Orbis Bot 系统背景]\nsecret\n[/Orbis Bot 系统背景]\n\nhello bot");
-        update(sid, "agent_message_chunk", "historical reply");
+          update(sid, "agent_thought_chunk", "private replay");
+          client.onNotification?.("session/update", { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t", title: "private replay" } });
+        update(sid, "agent_message_chunk", "[[SILENT]] historical reply");
         client.onNotification?.("session/update", {
           sessionId: sid,
           update: { sessionUpdate: "usage_update", used: 4200, size: 128_000 },
@@ -726,6 +781,8 @@ describe("AGY managed session channel (ADR-0115)", () => {
       expect(client.request).toHaveBeenCalledWith("session/load", { sessionId: "foreman-saved", cwd: process.cwd(), mcpServers: stdioMcp }, 120_000);
       expect(loaded.nativeSessionId).toBe("agy:foreman-saved");
       expect(loaded.entries()).toHaveLength(2);
+      expect(loaded.entries()[1]?.data.message).toMatchObject({ role: "assistant", content: [{ type: "text", text: "historical reply" }] });
+      expect(loadedEvents.some(event => event.type === "execution.tasks" || event.type === "tool.activity")).toBe(false);
       const firstMsg = loaded.entries()[0]?.data.message as ChatMessage;
       expect(firstMsg.content).toEqual([{ type: "text", text: "hello bot" }]);
       expect(loaded.metadata().contextUsage).toEqual({

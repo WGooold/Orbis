@@ -18,6 +18,8 @@ import {
   applySessionCapabilitiesPolicy,
   applySessionMetadataPolicy,
   createStandardSessionProfile,
+  filterMessageForSessionProfile,
+  normalizeBackgroundAssistantText,
   shouldForwardSessionEvent,
   type ManagedSessionHandle,
   type ManagedSessionPreparedPrompt,
@@ -120,6 +122,7 @@ type Turn = {
   tools: Map<string, { summary: ToolSummary; kind: string | undefined; acpTitle?: string | undefined; rawInput?: unknown }>;
   silentUserBubble?: boolean;
   assistantText: string;
+  separateParagraph?: boolean;
   settle?: (outcome: ManagedSessionTurnOutcome) => void;
 };
 type Active = {
@@ -134,7 +137,7 @@ type Active = {
   managed?: ManagedSessionHooks;
 };
 
-type Replay = { messages: ChatMessage[]; tools: Map<string, ChatMessage>; bytes: number; overflow: boolean; options?: AgyOptions; title?: string; context?: RuntimeMetadata["contextUsage"] };
+type Replay = { profile: SessionProfile; separateParagraph?: boolean; messages: ChatMessage[]; tools: Map<string, ChatMessage>; bytes: number; overflow: boolean; options?: AgyOptions; title?: string; context?: RuntimeMetadata["contextUsage"] };
 
 function append(entries: RemoteSessionEntry[], message: ChatMessage): string {
   const entryId = `agy-entry:${entries.length + 1}`;
@@ -332,7 +335,7 @@ export class AgyRuntime implements AgentBackend {
         : { name: server.name, command: server.command, args: [...server.args], env: server.env.map(e => ({ name: e.name, value: e.value })) })
       : [];
 
-    const replay: Replay = { messages: [], tools: new Map(), bytes: 0, overflow: false };
+    const replay: Replay = { profile: options.profile, messages: [], tools: new Map(), bytes: 0, overflow: false };
     let nativeId: string | undefined;
     const requested = typeof options.sessionId === "string" && options.sessionId.length > 0 ? options.sessionId : undefined;
     if (requested !== undefined) {
@@ -405,7 +408,8 @@ export class AgyRuntime implements AgentBackend {
     const entries: RemoteSessionEntry[] = [];
     for (const rawMessage of replay.messages) {
       const normalized = options.normalizeReplayedMessage ? options.normalizeReplayedMessage(rawMessage) : rawMessage;
-      if (normalized) append(entries, normalized);
+      const message = normalized && filterMessageForSessionProfile(normalized, options.profile);
+      if (message) append(entries, message);
     }
     for (const notice of options.initialNotices ?? []) {
       if (!entries.some(e => (e.data.message as ChatMessage | undefined)?.messageId === notice.messageId)) {
@@ -722,7 +726,7 @@ export class AgyRuntime implements AgentBackend {
     requireCurrent();
     let nativeId: string;
     let row: AgentSessionSummary;
-    const replay: Replay = { messages: [], tools: new Map(), bytes: 0, overflow: false };
+    const replay: Replay = { profile: createStandardSessionProfile(), messages: [], tools: new Map(), bytes: 0, overflow: false };
     if (target.type === "resume") {
       const active = this.#active.get(target.sessionId);
       if (active?.closing) throw new ActivationError("spawn_failed", "Antigravity 会话正在关闭");
@@ -1389,7 +1393,17 @@ export class AgyRuntime implements AgentBackend {
         this.#delivery(session, turn.queued, status === "unconfirmed" ? "unconfirmed" : status === "cancelled" ? "cancelled" : "rejected");
       }
     }
-    if (confirmed) this.#commit(session, turn.assistant);
+    if (turn.silentUserBubble && session.profile.role === "bot_foreman") {
+      const text = confirmed ? normalizeBackgroundAssistantText(turn.assistantText) : null;
+      turn.assistantText = text ?? "";
+      if (text) {
+        let segmented: ChatMessage | undefined;
+        for (const { content } of textParts(segmented, { role: "assistant", type: "text", text })) {
+          segmented = { messageId: randomUUID(), role: "assistant", timestamp: Date.now(), content };
+          this.#commit(session, segmented);
+        }
+      }
+    } else if (confirmed) this.#commit(session, turn.assistant);
     session.turn = undefined;
     session.tasks.setTurnRunning(false);
     const finished: RuntimeEvent = { type: "turn.finished", turnId: turn.id, startedAt: turn.startedAt,
@@ -1436,6 +1450,14 @@ export class AgyRuntime implements AgentBackend {
     if (typeof update.toolCallId !== "string" || !update.toolCallId || update.toolCallId.length > 512) return;
     const key = update.toolCallId;
     if (replay && !replay.overflow) {
+      if (!replay.profile.features.toolCalls) {
+        const last = replay.messages.at(-1);
+        if (update.sessionUpdate === "tool_call" && last?.role === "assistant") {
+          const block = last.content.at(-1);
+          replay.separateParagraph = block?.type === "text" && !block.text.endsWith("\n");
+        }
+        return;
+      }
       const previous = replay.tools.get(key);
       if (!previous && (replay.tools.size >= 2_000 || replay.messages.length >= 20_000)) { replay.overflow = true; return; }
       if (!previous && update.sessionUpdate !== "tool_call") return;
@@ -1456,7 +1478,7 @@ export class AgyRuntime implements AgentBackend {
     if (!active || !turn || turn.overflow) return;
     const previous = turn.tools.get(key);
     if ((!previous && (turn.tools.size >= 128 || update.sessionUpdate !== "tool_call")) || previous?.summary.phase === "finished") return;
-    if (!previous && turn.assistant) {
+    if (active.profile.features.toolCalls && !previous && turn.assistant) {
       this.#commit(active, turn.assistant);
       delete turn.assistant;
     }
@@ -1465,6 +1487,10 @@ export class AgyRuntime implements AgentBackend {
     const acpTitle = clippedToolName(update.title) || previous?.acpTitle;
     const rawInput = update.rawInput !== undefined ? update.rawInput : update.input !== undefined ? update.input : update.arguments !== undefined ? update.arguments : previous?.rawInput;
     turn.tools.set(key, { summary, kind, ...(acpTitle ? { acpTitle } : {}), ...(rawInput !== undefined ? { rawInput } : {}) });
+    if (!active.profile.features.toolCalls) {
+      if (!previous) turn.separateParagraph = !!turn.assistantText && !turn.assistantText.endsWith("\n");
+      return;
+    }
     const message: ChatMessage = { messageId: summary.tool.toolCallId, role: "tool", timestamp: Date.now(), content: [], toolSummary: summary };
     if (summary.phase === "finished") this.#commit(active, message);
     else this.#live(active, message);
@@ -1509,8 +1535,13 @@ export class AgyRuntime implements AgentBackend {
       }
       return;
     }
+    if (piece.type === "thinking" && !(replay ?? active)?.profile.features.thinkingBlocks) return;
     if (replay) {
       if (replay.overflow) return;
+      if (piece.type === "text" && replay.separateParagraph) {
+        if (piece.role === "assistant" && !piece.text.startsWith("\n")) piece.text = "\n\n" + piece.text;
+        replay.separateParagraph = false;
+      }
       replay.bytes += Buffer.byteLength(piece.text);
       if (replay.bytes > maxProjectionBytes) { replay.overflow = true; return; }
       for (const { start, content } of textParts(replay.messages.at(-1), piece)) {
@@ -1524,7 +1555,14 @@ export class AgyRuntime implements AgentBackend {
     const session = active;
     const turn = session?.turn;
     if (!session || !turn || piece.role !== "assistant" || turn.overflow) return;
-    if (piece.type === "text") turn.assistantText += piece.text;
+    const background = turn.silentUserBubble && session.profile.role === "bot_foreman";
+    if (piece.type === "text") {
+      if (turn.separateParagraph && (turn.assistant || (background && turn.assistantText)) && !piece.text.startsWith("\n")) {
+        piece.text = "\n\n" + piece.text;
+      }
+      turn.separateParagraph = false;
+      turn.assistantText += piece.text;
+    }
     turn.projectedBytes += Buffer.byteLength(piece.text);
     if (turn.projectedBytes > maxProjectionBytes || session.entries.length >= 20_000) {
       turn.overflow = true;
@@ -1533,6 +1571,7 @@ export class AgyRuntime implements AgentBackend {
       try { this.#client?.notify("session/cancel", { sessionId: session.nativeId }); } catch { /* The close handler settles the pending turn. */ }
       return;
     }
+    if (background) return;
     for (const { start, delta, content } of textParts(turn.assistant, piece)) {
       if (start) {
         if (turn.assistant) this.#commit(session, turn.assistant);

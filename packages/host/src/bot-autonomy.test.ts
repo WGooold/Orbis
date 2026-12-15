@@ -796,6 +796,8 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
     expect(wakeups).toHaveLength(1);
     expect(wakeups[0]).toContain(writerItemId);
     expect(wakeups[0]).toContain(writerCwd);
+    expect(wakeups[0]).toContain("必须只回复唯一标记 [[SILENT]]");
+    expect(wakeups[0]).toContain("必须优先调用 propose_decision");
     expect(bashOutput).toContain("add demo.txt");
     expect(bashOutput).toContain("verified-payload-42");
     expect(reviewerOut.ok).toBe(true);
@@ -956,10 +958,18 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
 
     // Worker finishes -> silent background wakeup runs WITHOUT emitting any fake user bubble
     events.length = 0;
-    faux.setResponses([fauxAssistantMessage([fauxText("已主动核验并汇报结果。")])]);
+    faux.setResponses([fauxAssistantMessage([fauxText(" [[SILENT]] ")])]);
     statuses.set("codex:w1", "idle");
     await manager.observeRuntimeUpdate({ runtimeId: "codex:w1", status: "idle", turnCompleted: true, lastAssistantSummary: "worker done" });
+    await vi.waitFor(() => expect(events.some(e => e.type === "turn.finished")).toBe(true));
+    expect(events.filter(e => e.type.startsWith("message."))).toEqual([]);
+    expect(JSON.stringify(events)).not.toContain("[[SILENT]]");
+
+    events.length = 0;
+    faux.setResponses([fauxAssistantMessage([fauxText("[[SILENT]] 已主动核验并汇报结果。")])]);
+    await backend.submitPrompt(manager.botId, "[后台事件：等待条件满足] 可交付", { silentTrigger: true });
     await vi.waitFor(() => expect(events.some(e => e.type === "message.finished" && e.message?.content?.[0]?.text === "已主动核验并汇报结果。")).toBe(true));
+    expect(events.filter(e => e.type.startsWith("message.")).map(e => e.type)).toEqual(["message.finished"]);
     const wakeupUserBubbles = events.filter(e => e.type === "message.finished" && e.message?.role === "user");
     expect(wakeupUserBubbles).toEqual([]);
 
@@ -973,6 +983,7 @@ describe("ADR-0114 Bot autonomous control & minimal orthogonal primitives", () =
     backend.dispatchCommand("orbis-bot", "sync-restore", { type: "session.sync", sessionId: "orbis-bot", syncId: "s1", range: "preview" });
     const restoredTexts = restoredEntries.map(e => `${e.data?.message?.role}:${e.data?.message?.content?.[0]?.text ?? ""}`);
     expect(restoredTexts.some(t => t.includes("[后台事件："))).toBe(false);
+    expect(restoredTexts.join(" ")).not.toContain("[[SILENT]]");
     expect(restoredTexts.some(t => t === "assistant:已主动核验并汇报结果。")).toBe(true);
     await backend.stop();
 

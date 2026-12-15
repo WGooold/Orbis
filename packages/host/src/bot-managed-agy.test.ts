@@ -536,12 +536,15 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
         sentPrompts.push(promptText);
         const idx = ++callIndex;
         observedScopesDuringPrompt.push(`start:${idx}:${activeScope}`);
+        fixture.emitUpdate(sid, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "private-noise" } });
+        fixture.emitUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "read", title: "private-noise", status: "in_progress" });
+        fixture.emitUpdate(sid, { sessionUpdate: "tool_call_update", toolCallId: "read", status: "completed" });
         if (idx === 1) {
           await bgGate;
           observedScopesDuringPrompt.push(`end:${idx}:${activeScope}`);
-          fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "bg-done" } });
+          fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "[[SILENT]] bg-done" } });
         } else {
-          fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `turn-${idx}-done` } });
+          fixture.emitUpdate(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: idx === 3 ? "[[SILENT]]" : `turn-${idx}-done` } });
         }
         return { stopReason: "end_turn" };
       });
@@ -607,7 +610,14 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
       const [r1, r2, r3] = await Promise.all([bgPromise, ownerPromise, silentQueuedBg]);
       expect(r1.text).toBe("bg-done");
       expect(r2.text).toBe("turn-2-done");
-      expect(r3.text).toBe("turn-3-done");
+      expect(r3.text).toBe("");
+      expect(events.some(e => e.type === "execution.tasks" || e.type === "tool.activity")).toBe(false);
+      expect(JSON.stringify(events)).not.toMatch(/\[\[SILENT\]\]|private-noise/);
+      const results = events.filter(e => e.type === "message.finished" && e.message.role === "assistant");
+      expect(results).toHaveLength(2);
+      expect(results[0]).toMatchObject({ message: { content: [{ type: "text", text: "bg-done" }] } });
+      expect(events.filter(e => e.type === "turn.finished").at(-1)).toMatchObject({ persistedMessages: [] });
+      expect((await managed.readPersistedTranscript()).map(m => m.text)).not.toContain("[[SILENT]]");
 
       expect(observedScopesDuringPrompt).toEqual([
         "start:1:background",

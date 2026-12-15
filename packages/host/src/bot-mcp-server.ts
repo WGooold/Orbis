@@ -1,3 +1,4 @@
+import { BOT_DECISION_RULE, BOT_DISPATCH_RULE } from "./bot-preamble.js";
 import { randomUUID } from "node:crypto";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 
@@ -11,7 +12,9 @@ export interface BotMcpTarget {
 
 export const BOT_MCP_SERVER_INSTRUCTIONS = [
   "Orbis Bot 平台编排服务器：为当前总管提供直连用户手机端工作台的派工、监控、审批、等待与记忆原语。",
-  "凡涉及多文件改动、独立分支/隔离工作树开发、长耗时构建测试、并行分工、方案对比、独立代码审查或用户指定外部 Agent（如 Codex、Claude、AGY、Pi）时，优先调用 dispatch_worker 派工，完工后由 Host 自动唤醒核验；严禁使用底座自带的内置子代理（如 Agent/Task/subagent）替代 dispatch_worker。",
+  BOT_DISPATCH_RULE,
+  "完工后由 Host 自动唤醒核验；严禁使用底座自带的内置子代理（如 Agent/Task/subagent）替代 dispatch_worker。",
+  BOT_DECISION_RULE,
   "需要定时复查、等待命令结果、纳管电脑已有会话、跨 Bot 协作、异步决策卡或整理工作台时，主动调用 wait_condition / watch_session / ask_bot / propose_decision / manage_workbench / cleanup_worktree，禁止 sleep 轮询。",
 ].join("\n");
 

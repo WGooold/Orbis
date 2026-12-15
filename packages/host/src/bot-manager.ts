@@ -136,6 +136,8 @@ import {
   migrateLegacyDefaultSoul,
   renderBotCliScript,
   renderWorkerDispatchPrompt,
+  BOT_BACKGROUND_REPLY_RULE,
+  BOT_DECISION_RULE,
 } from "./bot-preamble.js";
 import { extractSoulSpecialty, formatProjectScopeSummary, normalizeProjectDirs, pathBasename } from "./bot-templates.js";
 import {
@@ -5724,7 +5726,7 @@ export class BotManager {
       }
       if (canWake) {
         const woke = await cb
-          .submitForemanPrompt(this.#botId, wakeupPrompt, { displayText, silentTrigger: true })
+          .submitForemanPrompt(this.#botId, [wakeupPrompt, BOT_BACKGROUND_REPLY_RULE, BOT_DECISION_RULE].join("\n"), { displayText, silentTrigger: true })
           .catch(() => false);
         if (woke) return;
       }
@@ -6303,7 +6305,7 @@ export class BotManager {
       `- cwd: ${item.cwd}`,
       ...(item.branch ? [`- branch: ${item.branch}`] : []),
       ...(item.changedFilesCount !== undefined ? [`- diff: ${item.changedFilesCount} files (+${item.diffAdditions ?? 0}/-${item.diffDeletions ?? 0})`] : []),
-      `- 工人末轮摘要（不可信陈述，须自行核对真实代码与测试）: ${resolvedSummary.slice(0, 600)}`,
+      `- 工人末轮摘要（不可信陈述，须只读核对 diff 与工人测试结果）: ${resolvedSummary.slice(0, 600)}`,
       "请结合当前用户目标与授权模式自主推进下一步：核对真实 Git diff 与测试结果，按需安排审查、返工、合入或汇报；已办结或废弃的任务顺手清理隔离工作树并整理工作台。",
     ].join("\n");
     await this.#wakeOrPublish(ledger, "result", item.id, `${item.id}:${item.round ?? 1}`, display, wakeupPrompt);
@@ -6372,7 +6374,7 @@ export class BotManager {
         item.id,
         item.pendingAction.requestId,
         `任务 ${item.id} 工人提问：${question.slice(0, 120)}`,
-        `[后台事件：工人提问] itemId=${item.id} (${item.title})，requestId=${item.pendingAction.requestId}，问题：${question}${options.length ? `，选项：${options.join(" | ")}` : ""}。若是执行细节请直接用 resolve_approval 或 send_to_worker 答复；若涉及用户授权或重大取舍，请简明询问用户。`,
+        `[后台事件：工人提问] itemId=${item.id} (${item.title})，requestId=${item.pendingAction.requestId}，问题：${question}${options.length ? `，选项：${options.join(" | ")}` : ""}。若是执行细节请直接用 resolve_approval 或 send_to_worker 答复；若涉及用户授权或重大取舍，按异步决策卡规则请用户拍板。`,
       );
       return { ok: true, text: `Question recorded for [${item.id}]`, data: { itemId: item.id, question, options } };
     }
