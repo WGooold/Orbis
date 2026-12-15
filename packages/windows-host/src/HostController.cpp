@@ -360,6 +360,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
     connect(&m_bridge, &QProcess::started, this, [this] {
         command("initialize", {{"claudeIntegrationEnabled", m_automaticIntegrations && claudeIntegrationEnabled()}, {"dshEnabled", dshEnabled()}, {"codexEnabled", m_settings.contains("codexEnabled") && codexEnabled()},
             {"piIntegrationEnabled", m_settings.contains("piIntegrationEnabled") && piIntegrationEnabled()},
+            {"geminiMcpAdminEnabled", geminiMcpEnabled() && m_settings.value("geminiMcpAdminEnabled", false).toBool()},
             {"legacyClaudeEnabled", m_settings.contains("claudeIntegrationEnabled") && claudeIntegrationEnabled()},
             {"legacyKimiEnabled", m_settings.contains("kimiCodeEnabled") ? QJsonValue(m_settings.value("kimiCodeEnabled").toBool()) : QJsonValue(QJsonValue::Null)},
             {"agentEntryOverrides", QJsonObject::fromVariantMap(agentEntryOverrides())},
@@ -544,6 +545,7 @@ void HostController::finishBridge(int code) {
     m_kimiCodeSupported = false;
     m_openCodeTuiTabsSupported = m_openCodeTuiTabsEnabled = false;
     m_bridgeReady = false; m_desiredRunning = false; m_githubStarCheckInFlight = false; m_pending.clear(); m_methods.clear(); m_requestParams.clear(); ++m_draftGeneration; m_busy = 0; setPairing({});
+    applyGeminiMcpStatus({});
     // 在途命令、插件登记和接入状态都属于已经退出的内核。
     m_activity.clear(); m_activityOrder.clear(); m_claudeDetecting = false; m_claudeCliIssue.clear(); m_hermesCli.clear(); m_agents.clear();
     m_preparations.clear();
@@ -1323,6 +1325,7 @@ void HostController::startHost() {
     params.insert("dshEnabled", dshEnabled()); params.insert("piIntegrationEnabled", piIntegrationEnabled());
     params.insert("claudeIntegrationEnabled", claudeIntegrationEnabled());
     params.insert("geminiMcpEnabled", geminiMcpEnabled());
+    params.insert("geminiMcpAdminEnabled", geminiMcpEnabled() && m_settings.value("geminiMcpAdminEnabled", false).toBool());
     if (kimiCodeAvailable() && m_settings.contains("kimiCodeSource")) params.insert("kimiCodeSource", kimiCodeSource());
     command("start", params);
 }
@@ -3076,7 +3079,19 @@ QString HostController::diagnostics() const {
 }
 void HostController::copyDiagnostics() { QApplication::clipboard()->setText(diagnostics()); setMessage("脱敏诊断信息已复制"); }
 void HostController::applyGeminiMcpStatus(const QJsonObject &status) {
+    const auto adminState = status.value("adminState").toString(QStringLiteral("off"));
+    // A saved reminder is not consent. Ignore a queued grant after cancellation/disable.
+    if ((adminState == "active" || adminState == "requesting") && (!m_geminiMcpAdminRequested || !geminiMcpEnabled())) return;
+    if (status.isEmpty() || adminState == "error" || adminState == "reauthorize") m_geminiMcpAdminRequested = false;
     m_geminiMcpState = status.value("state").toString(QStringLiteral("off"));
+    m_geminiMcpAdminState = adminState;
+    m_geminiMcpAdminError = status.value("adminError").toString();
+    m_geminiMcpElevated = status.value("elevated").toBool() && m_geminiMcpAdminState == "active";
+    // Remember only a successful authorization. Stop/exit expires the grant but keeps the reminder.
+    if (m_geminiMcpElevated && geminiMcpEnabled() && !m_settings.value("geminiMcpAdminEnabled", false).toBool()) {
+        m_settings.setValue("geminiMcpAdminEnabled", true);
+        m_settings.sync();
+    }
     m_geminiMcpUrl = status.value("endpointUrl").toString();
     m_geminiMcpError = status.value("error").toString();
     m_geminiMcpPairingCode = status.value("pairingCode").toString();
@@ -3087,10 +3102,36 @@ void HostController::applyGeminiMcpStatus(const QJsonObject &status) {
 void HostController::setGeminiMcpEnabled(bool enabled) {
     if (m_qaMode) return;
     m_settings.setValue("geminiMcpEnabled", enabled);
+    if (!enabled) {
+        m_geminiMcpAdminRequested = false;
+        m_settings.setValue("geminiMcpAdminEnabled", false);
+    }
     m_settings.sync();
     emit changed();
     if (!m_bridgeReady) return;
     command("geminiMcp.setEnabled", {{"enabled", enabled}}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyGeminiMcpStatus(result.toObject());
+    });
+}
+void HostController::setGeminiMcpAdminEnabled(bool enabled) {
+    if (m_qaMode || !m_bridgeReady || !geminiMcpEnabled()) return;
+    if (enabled && (m_geminiMcpState != "ready" || m_geminiMcpAdminState == "requesting" || m_geminiMcpElevated)) return;
+    if (!enabled && m_geminiMcpAdminState == "requesting") return cancelGeminiMcpAdminAuthorization();
+    m_geminiMcpAdminRequested = enabled;
+    if (!enabled) {
+        m_settings.setValue("geminiMcpAdminEnabled", false);
+        m_settings.sync();
+    }
+    command("geminiMcp.setAdminEnabled", {{"enabled", enabled}}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyGeminiMcpStatus(result.toObject());
+    });
+}
+void HostController::cancelGeminiMcpAdminAuthorization() {
+    if (m_qaMode || !m_bridgeReady || !geminiMcpEnabled() || m_geminiMcpAdminState != "requesting") return;
+    m_geminiMcpAdminRequested = false;
+    m_settings.setValue("geminiMcpAdminEnabled", false);
+    m_settings.sync();
+    command("geminiMcp.cancelAdminAuthorization", {}, [this](const QJsonValue &result) {
         if (result.isObject()) applyGeminiMcpStatus(result.toObject());
     });
 }

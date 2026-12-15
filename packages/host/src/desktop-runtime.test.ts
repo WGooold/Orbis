@@ -32,6 +32,72 @@ describe("desktop Host lifecycle", () => {
   });
   afterEach(() => { vi.restoreAllMocks(); });
 
+  it("restores the Gemini MCP preference without a prompt and publishes actual worker state, including loss and shutdown", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-desktop-mcp-admin-"));
+    const events: DesktopEvent[] = [];
+    const credential = "orbis_host_" + "A".repeat(43);
+    const relay = await createRelayServer({ runtimeCredentials: [credential] });
+    let disconnect!: () => void;
+    const stop = vi.fn(async () => disconnect());
+    const createWorker = vi.fn(async () => ({
+      execute: vi.fn(), stop, closed: new Promise<void>(resolve => { disconnect = resolve; }),
+    }));
+    const runtime = new DesktopRuntime(event => events.push(event), root,
+      { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") }, undefined, undefined, createWorker);
+    try {
+      expect(runtime.geminiMcpStatus()).toMatchObject({ enabled: false, elevated: false, adminState: "off" });
+      const settings = { geminiMcpAdminEnabled: true, piIntegrationEnabled: false, claudeIntegrationEnabled: false };
+      expect(await runtime.initialize(settings)).toMatchObject({ geminiMcp: { elevated: false, adminState: "reauthorize" } });
+      await runtime.start({ ...settings, geminiMcpEnabled: true, relayUrl: relay.url, credential, lanPort: 0, codexEnabled: false, dshEnabled: false });
+      await vi.waitFor(() => expect(runtime.geminiMcpStatus()).toMatchObject({ enabled: true, elevated: false, adminState: "reauthorize" }));
+      expect(createWorker).not.toHaveBeenCalled();
+      expect(await runtime.setGeminiMcpAdminEnabled(true)).toMatchObject({ adminState: "requesting", elevated: false });
+      await vi.waitFor(() => expect(runtime.geminiMcpStatus().elevated).toBe(true));
+      expect(createWorker).toHaveBeenCalledOnce();
+      disconnect();
+      await vi.waitFor(() => expect(runtime.geminiMcpStatus()).toMatchObject({ adminState: "error", elevated: false, adminError: expect.stringContaining("断开") }));
+      expect((await runtime.setGeminiMcpAdminEnabled(false)).adminState).toBe("off");
+      await runtime.setGeminiMcpAdminEnabled(true);
+      await vi.waitFor(() => expect(runtime.geminiMcpStatus().elevated).toBe(true));
+      await runtime.stop();
+      expect(stop).toHaveBeenCalledOnce();
+      expect(runtime.geminiMcpStatus()).toMatchObject({ enabled: false, elevated: false, adminState: "off" });
+      const statusEvents = events.filter(event => event.event === "geminiMcp");
+      expect(statusEvents).toEqual(expect.arrayContaining([expect.objectContaining({ status: expect.objectContaining({ adminState: "active", elevated: true }) })]));
+      expect(JSON.stringify(statusEvents)).not.toContain(credential);
+      expect(JSON.stringify(statusEvents)).not.toMatch(/ticketPath|PRIVATE KEY/);
+    } finally { await runtime.close(); await relay.close(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("does not hold the desktop command lane while waiting for authorization and aborts it on exit", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-desktop-mcp-exit-"));
+    const aborted = vi.fn();
+    const createWorker = vi.fn((_root: string, signal: AbortSignal) => new Promise<never>((_resolve, reject) => {
+      signal.addEventListener("abort", () => { aborted(); reject(new Error("cancelled")); }, { once: true });
+    }));
+    const runtime = new DesktopRuntime(() => {}, root, undefined, undefined, undefined, createWorker);
+    try {
+      await runtime.setGeminiMcpEnabled(true);
+      expect((await runtime.setGeminiMcpAdminEnabled(true)).adminState).toBe("requesting");
+      await vi.waitFor(() => expect(createWorker).toHaveBeenCalledOnce());
+      expect(await runtime.cancelGeminiMcpAdminAuthorization()).toMatchObject({
+        enabled: true, elevated: false, adminState: "error", adminError: expect.stringContaining("取消"),
+      });
+      expect(aborted).toHaveBeenCalledOnce();
+      expect((await runtime.setGeminiMcpAdminEnabled(false)).adminState).toBe("off");
+      expect((await runtime.setGeminiMcpAdminEnabled(true)).adminState).toBe("requesting");
+      await vi.waitFor(() => expect(createWorker).toHaveBeenCalledTimes(2));
+      runtime.shutdownGeminiMcp(); // EOF arrives before the bridge can drain other lanes.
+      expect(aborted).toHaveBeenCalledTimes(2);
+      await runtime.setGeminiMcpEnabled(true);
+      await runtime.setGeminiMcpAdminEnabled(true);
+      await runtime.close();
+      expect(createWorker).toHaveBeenCalledTimes(2);
+      expect(aborted).toHaveBeenCalledTimes(2);
+      expect(runtime.geminiMcpStatus()).toMatchObject({ enabled: false, elevated: false, adminState: "off" });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   // HOST-AGENT-06: the desktop writer works before connecting and retains the explicit off choice.
   it("persists desktop Agent settings while paused and publishes only the Host revision", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-desktop-agent-enablement-"));

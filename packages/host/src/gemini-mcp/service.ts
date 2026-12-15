@@ -6,7 +6,9 @@ import { LocalAcmeClient, type AcmeExternalBinding } from "./acme-client.js";
 import { CertificateTransparencyMonitor, type CtAlertEvent } from "./ct-monitor.js";
 import { LocalGeminiMcpServer, type AuthorizedMcpClient } from "./http-handler.js";
 export type { AuthorizedMcpClient };
-import { terminateAllMcpCommands } from "./mcp-tools.js";
+import { startAdminWorker, type AdminWorker, type AdminWorkerFactory } from "./admin-channel.js";
+import { AdminError } from "./admin-launch.js";
+import { LocalMcpTools, type McpToolExecutor, type McpToolResult } from "./mcp-tools.js";
 import {
   decodeTunnelFrame,
   encodeTunnelFrame,
@@ -21,6 +23,9 @@ export type GeminiMcpState = "off" | "connecting" | "issuing_cert" | "ready" | "
 
 export interface GeminiMcpStatus {
   enabled: boolean;
+  elevated: boolean;
+  adminState: "off" | "requesting" | "active" | "error" | "reauthorize" | "stopping";
+  adminError: string;
   state: GeminiMcpState;
   hostname: string;
   endpointUrl: string;
@@ -34,6 +39,7 @@ export interface GeminiMcpStatus {
 export interface GeminiMcpServiceOptions {
   /** Directory to persist ACME account/cert and OAuth grants (e.g. ~/.orbis/gemini-mcp). */
   dataDir: string;
+  createAdminWorker?: AdminWorkerFactory;
   /** Optional display name of this computer (shown in MCP serverInfo & OAuth consent page). */
   getHostName?: () => string | undefined;
   /** Provides current Relay URL, optional dedicated MCP Relay URL, hostId, and Host credential. */
@@ -72,8 +78,17 @@ export class GeminiMcpService {
   private readonly options: GeminiMcpServiceOptions;
   private readonly mcpServer: LocalGeminiMcpServer;
 
+  private worker: AdminWorker | undefined;
+  private readonly localTools = new LocalMcpTools();
+  private toolLifetime = new AbortController();
+  private authorizing: Promise<void> | undefined;
+  private stopping: Promise<void> | undefined;
+  private generation = 0;
   private status: GeminiMcpStatus = {
     enabled: false,
+    elevated: false,
+    adminState: "off",
+    adminError: "",
     state: "off",
     hostname: "",
     endpointUrl: "",
@@ -108,6 +123,7 @@ export class GeminiMcpService {
       getOrigin: () => this.status.endpointUrl.replace(/\/mcp$/, "") || "https://localhost",
       ...(options.getHostName ? { getHostName: options.getHostName } : {}),
       stateFile: join(options.dataDir, "grants.json"),
+      toolSession: this.toolSession,
       onStateChange: (authState) => {
         this.updateStatus({
           pairingCode: authState.pairingCode,
@@ -147,15 +163,125 @@ export class GeminiMcpService {
     this.options.onStatusChange?.(this.getStatus());
   }
 
+  private readonly toolSession = () => {
+    const { signal } = this.toolLifetime;
+    const worker = this.worker;
+    const execute: McpToolExecutor = async (name, args) => {
+      const fail = (text: string): McpToolResult => ({
+        isError: true, content: [{ type: "text", text }],
+        _meta: { elevated: this.status.elevated, adminState: this.status.adminState },
+      });
+      if (signal.aborted || !this.status.enabled || this.status.state === "ct_alert") return fail("MCP permission session ended");
+      if (!worker && this.status.adminState !== "off") {
+        return fail("MCP tools paused. Authorize administrator access or select standard permissions on the desktop.");
+      }
+      try {
+        const result = await (worker ? worker.execute(name, args) : this.localTools.execute(name, args, { signal }));
+        if (signal.aborted) return fail("MCP permission session ended");
+        return { ...result, _meta: { ...result._meta, elevated: !!worker } };
+      } catch {
+        // Never retry (especially a write or shell command) on the other side of a mode switch.
+        return fail("MCP executor unavailable. Check administrator authorization on the desktop.");
+      }
+    };
+    return { elevated: !!worker, execute };
+  };
+
+  /** A saved preference can only request a reminder, never an authorization dialog. */
+  restoreAdminPreference(): void {
+    if (this.status.adminState === "off" && !this.status.enabled) {
+      this.updateStatus({ adminState: "reauthorize" });
+    }
+  }
+
+  async cancelAdminAuthorization(): Promise<GeminiMcpStatus> {
+    // A grant may have raced the click. Revoke it too, without ever opening the standard route.
+    if (this.status.enabled) await this.endToolSession("已取消系统管理员授权");
+    return this.getStatus();
+  }
+
+  async setAdminEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
+    if (!enabled) {
+      if (this.status.adminState === "requesting") return this.cancelAdminAuthorization();
+      if (this.status.adminState !== "off") await this.endToolSession();
+    } else if (!this.status.enabled || this.status.state === "ct_alert") {
+      this.updateStatus({ adminState: "error", adminError: "请先开启 Gemini MCP 并确认连接安全" });
+    } else if (!this.worker && !this.authorizing && !this.stopping) {
+      this.toolLifetime.abort();
+      this.toolLifetime = new AbortController();
+      this.updateStatus({ adminState: "requesting", elevated: false, adminError: "" });
+      this.authorizing = this.authorize(this.toolLifetime.signal).finally(() => { this.authorizing = undefined; });
+    }
+    // A late worker's failed stop is reported by the concurrent endToolSession.
+    await this.authorizing?.catch(() => this.stopping);
+    await this.stopping;
+    return this.getStatus();
+  }
+
+  private async authorize(signal: AbortSignal): Promise<void> {
+    let worker: AdminWorker | undefined;
+    try {
+      await this.localTools.drain().catch(() => { throw new AdminError("无法确认普通权限命令或文件写入已清理"); });
+      signal.throwIfAborted();
+      worker = await (this.options.createAdminWorker ?? startAdminWorker)(this.options.dataDir, signal);
+      if (signal.aborted) {
+        // The factory returned after cancellation. Join this cleanup in endToolSession too.
+        await worker.stop();
+        return;
+      }
+      this.worker = worker;
+      void worker.closed.then(() => {
+        if (this.worker !== worker) return;
+        this.worker = undefined;
+        this.toolLifetime.abort();
+        this.updateStatus({ elevated: false, adminState: "error", adminError: "管理员执行器已断开，未确认清理完成，请重新授权" });
+      });
+      this.updateStatus({ elevated: true, adminState: "active" });
+    } catch (error) {
+      if (signal.aborted && worker) throw error;
+      if (!signal.aborted) this.updateStatus({
+        elevated: false, adminState: "error",
+        adminError: error instanceof AdminError ? error.message : "无法启动本机管理员执行器，请重试",
+      });
+    }
+  }
+
+  /** Invalidate the old route synchronously, then join both local and privileged cleanup. */
+  private endToolSession(pauseReason = ""): Promise<void> {
+    if (this.stopping) return this.stopping;
+    const worker = this.worker;
+    this.worker = undefined;
+    this.toolLifetime.abort();
+    if (pauseReason || this.status.adminState !== "off") {
+      this.updateStatus({ elevated: false, adminState: "stopping", adminError: "" });
+    }
+    this.stopping = (async () => {
+      let error = "";
+      try {
+        // One failed stop must neither skip the other drains nor reopen normal permissions.
+        const results = await Promise.allSettled([
+          this.authorizing, this.localTools.drain(), Promise.resolve().then(() => worker?.stop()),
+        ]);
+        const failed = results.find(result => result.status === "rejected");
+        if (failed) error = failed.reason instanceof AdminError ? failed.reason.message : "无法确认命令或文件写入已清理，请检查后重试";
+      } finally {
+        this.toolLifetime = new AbortController();
+        this.stopping = undefined;
+        if (!error && this.status.enabled) error = pauseReason;
+        this.updateStatus({ adminState: error ? "error" : "off", elevated: false, adminError: error });
+      }
+    })();
+    return this.stopping;
+  }
+
   async setEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
     if (!enabled) {
-      if (!this.status.enabled && this.status.state === "off") {
-        return this.getStatus();
-      }
       await this.stop();
       return this.getStatus();
     }
+    const generation = this.generation;
     await this.mcpServer.ensureLoadedAndReady();
+    if (generation !== this.generation) return this.getStatus();
     if (
       this.status.enabled &&
       (this.status.state === "connecting" || this.status.state === "issuing_cert" || this.status.state === "ready") &&
@@ -173,6 +299,8 @@ export class GeminiMcpService {
   }
 
   async stop(): Promise<void> {
+    this.generation++;
+    if (!this.status.enabled && this.status.adminState === "off") return this.stopping;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -184,11 +312,12 @@ export class GeminiMcpService {
     this.ctMonitor?.stop();
     this.ctMonitor = undefined;
     this.teardownStreams();
-    await terminateAllMcpCommands().catch(() => {});
+    const stopped = this.endToolSession();
     if (this.ws) {
       const sock = this.ws;
       this.ws = undefined;
       sock.removeAllListeners();
+      sock.on("error", () => {});
       if (sock.readyState === WebSocket.OPEN || sock.readyState === WebSocket.CONNECTING) {
         sock.close(1000, "disabled");
       }
@@ -206,6 +335,7 @@ export class GeminiMcpService {
     }
     this.pendingEabResolvers = [];
     this.updateStatus({ enabled: false, state: "off", error: "" });
+    await stopped;
   }
 
   private teardownStreams(): void {
@@ -489,11 +619,12 @@ export class GeminiMcpService {
       this.reconnectTimer = undefined;
     }
     this.teardownStreams();
-    await terminateAllMcpCommands().catch(() => {});
+    const stopped = this.endToolSession();
     if (this.ws) {
       const sock = this.ws;
       this.ws = undefined;
       sock.close(4008, "ct_alert");
     }
+    await stopped;
   }
 }

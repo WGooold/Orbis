@@ -87,6 +87,9 @@ class HostController : public QObject {
     Q_PROPERTY(bool openCodeTuiTabsEnabled READ openCodeTuiTabsEnabled NOTIFY changed)
     Q_PROPERTY(bool claudeIntegrationEnabled READ claudeIntegrationEnabled NOTIFY changed)
     Q_PROPERTY(bool geminiMcpEnabled READ geminiMcpEnabled NOTIFY changed)
+    Q_PROPERTY(bool geminiMcpAdminEnabled READ geminiMcpAdminEnabled NOTIFY changed)
+    Q_PROPERTY(QString geminiMcpAdminState READ geminiMcpAdminState NOTIFY changed)
+    Q_PROPERTY(QString geminiMcpAdminError READ geminiMcpAdminError NOTIFY changed)
     Q_PROPERTY(QString geminiMcpState READ geminiMcpState NOTIFY changed)
     Q_PROPERTY(QString geminiMcpUrl READ geminiMcpUrl NOTIFY changed)
     Q_PROPERTY(QString geminiMcpError READ geminiMcpError NOTIFY changed)
@@ -223,6 +226,10 @@ public:
     bool openCodeTuiTabsEnabled() const { return m_openCodeTuiTabsEnabled; }
     bool claudeIntegrationEnabled() const { return m_settings.value("claudeIntegrationEnabled", true).toBool(); }
     bool geminiMcpEnabled() const { return m_settings.value("geminiMcpEnabled", false).toBool(); }
+    // The latch reflects a live worker, never a saved preference.
+    bool geminiMcpAdminEnabled() const { return m_geminiMcpElevated; }
+    QString geminiMcpAdminState() const { return m_geminiMcpAdminState; }
+    QString geminiMcpAdminError() const { return m_geminiMcpAdminError; }
     QString geminiMcpState() const { return m_geminiMcpState; }
     QString geminiMcpUrl() const { return m_geminiMcpUrl; }
     QString geminiMcpError() const { return m_geminiMcpError; }
@@ -398,6 +405,8 @@ public:
     Q_INVOKABLE void exportDiagnostics();
     Q_INVOKABLE void copyDiagnostics();
     Q_INVOKABLE void setGeminiMcpEnabled(bool enabled);
+    Q_INVOKABLE void setGeminiMcpAdminEnabled(bool enabled);
+    Q_INVOKABLE void cancelGeminiMcpAdminAuthorization();
     Q_INVOKABLE void copyGeminiMcpUrl();
     Q_INVOKABLE void copyGeminiMcpPairingCode();
     Q_INVOKABLE void regenerateGeminiMcpPairingCode();
@@ -673,6 +682,9 @@ private:
     qint64 m_pairExpires = 0;
     bool m_bridgeReady = false, m_shutdown = false, m_desiredRunning = false, m_resumePending = false;
     void applyGeminiMcpStatus(const QJsonObject &status);
+    bool m_geminiMcpAdminRequested = false;
+    bool m_geminiMcpElevated = false;
+    QString m_geminiMcpAdminState = QStringLiteral("off"), m_geminiMcpAdminError;
     QString m_geminiMcpState = QStringLiteral("off"), m_geminiMcpUrl, m_geminiMcpError, m_geminiMcpPairingCode;
     int m_geminiMcpAuthorizedClients = 0;
     QVariantList m_geminiMcpClients;

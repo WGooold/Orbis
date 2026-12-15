@@ -5092,9 +5092,56 @@ ApplicationWindow {
                                     }
                                 }
 
-                                Rectangle {
-                                    visible: host.geminiMcpEnabled
-                                    Layout.fillWidth: true; height: 1; color: Theme.hairline
+                                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 16
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 5
+                                        Label {
+                                            text: "管理员权限"
+                                            color: Theme.ink; font.pixelSize: Theme.label; font.weight: Font.DemiBold
+                                        }
+                                        Label {
+                                            id: adminStatus
+                                            objectName: "geminiMcpAdminStatus"
+                                            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                            font.pixelSize: 12
+                                            color: host.geminiMcpAdminError ? Theme.danger : host.geminiMcpAdminEnabled ? Theme.success : Theme.inkMuted
+                                            text: host.geminiMcpAdminEnabled ? "已开启（管理员） · 仅本次运行有效"
+                                                : host.geminiMcpAdminState === "requesting" ? "正在请求系统授权，远程工具已暂停"
+                                                : host.geminiMcpAdminState === "stopping" ? "正在关闭管理员权限…"
+                                                : host.geminiMcpAdminState === "reauthorize" ? "远程工具已暂停，请打开开关重新授权"
+                                                : host.geminiMcpAdminError ? host.geminiMcpAdminError + " · 远程工具已暂停"
+                                                : host.geminiMcpState === "ready" ? "未开启 · 使用普通权限" : "未开启 · 连接就绪后可授权"
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                                            text: "开启后，所有已授权客户端都能以管理员身份执行命令和修改文件，不再逐次询问。切换权限会停止运行中的命令。"
+                                            color: Theme.inkMuted; font.pixelSize: 12
+                                        }
+                                    }
+                                    ActionButton {
+                                        objectName: "geminiMcpUseStandardBtn"
+                                        visible: host.geminiMcpEnabled && (host.geminiMcpAdminState === "error" || host.geminiMcpAdminState === "reauthorize")
+                                        text: "使用普通权限"
+                                        enabled: host.bridgeReady && !host.busy
+                                        onClicked: host.setGeminiMcpAdminEnabled(false)
+                                    }
+                                    AgentLatch {
+                                        objectName: "toggleGeminiMcpAdminBtn"
+                                        Accessible.name: "管理员权限"
+                                        Accessible.description: adminStatus.text
+                                        ToolTip.text: change ? "取消授权" : powered ? "关闭管理员权限" : "请求管理员授权"
+                                        powered: host.geminiMcpAdminEnabled
+                                        change: host.geminiMcpAdminState === "requesting" ? ({ target: true, withdrawable: true }) : null
+                                        enabled: host.bridgeReady && !host.busy && host.geminiMcpEnabled && host.geminiMcpAdminState !== "stopping"
+                                            && (powered || !!change || host.geminiMcpState === "ready")
+                                        onClicked: {
+                                            if (change) host.cancelGeminiMcpAdminAuthorization()
+                                            else host.setGeminiMcpAdminEnabled(!powered)
+                                        }
+                                    }
                                 }
 
                                 RowLayout {

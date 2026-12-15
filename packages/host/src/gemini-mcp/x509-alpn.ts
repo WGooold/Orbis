@@ -164,10 +164,18 @@ export function buildTlsAlpn01Certificate(
   hostname: string,
   keyAuthorization: string,
 ): { certPem: string; keyPem: string } {
+  return buildSelfSignedCertificate(hostname, createHash("sha256").update(keyAuthorization, "utf8").digest());
+}
+
+/** Ephemeral Host identity for one local admin channel. Never reuse the public MCP endpoint key. */
+export function buildLocalIpcCertificate(): { certPem: string; keyPem: string } {
+  return buildSelfSignedCertificate("localhost");
+}
+
+function buildSelfSignedCertificate(hostname: string, keyAuthDigest?: Buffer) {
   const asciiHost = normalizeAsciiHostname(hostname);
   const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const spkiDer = publicKey.export({ type: "spki", format: "der" }) as Buffer;
-  const keyAuthDigest = createHash("sha256").update(keyAuthorization, "utf8").digest();
 
   const serial = randomBytes(16);
   serial[0] = serial[0]! & 0x7f;
@@ -181,7 +189,7 @@ export function buildTlsAlpn01Certificate(
   const name = buildName(asciiHost);
   const extensions = derSeq(
     buildSanExtension(asciiHost),
-    buildAcmeIdentifierExtension(keyAuthDigest),
+    ...(keyAuthDigest ? [buildAcmeIdentifierExtension(keyAuthDigest)] : []),
   );
 
   const tbsCertificate = derSeq(

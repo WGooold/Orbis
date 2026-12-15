@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
-import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
+import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS, type McpToolExecutor } from "./mcp-tools.js";
 
 export interface AuthorizedMcpClient {
   id: string;
@@ -22,6 +22,7 @@ export interface LocalMcpServerOptions {
   getOrigin: () => string;
   getHostName?: () => string | undefined;
   stateFile: string;
+  toolSession?: () => { elevated: boolean; execute: McpToolExecutor };
   onStateChange?: (state: LocalMcpAuthState) => void;
 }
 
@@ -337,6 +338,7 @@ function renderConsentPage(opts: {
   clientName: string;
   callbackHost: string;
   isGoogleHost: boolean;
+  elevated: boolean;
   hasActivePairingCode: boolean;
   approvalId?: string;
   csrfToken?: string;
@@ -392,6 +394,7 @@ function renderConsentPage(opts: {
   <div class="card">
     <h1>${safeHostName ? `授权连接到 ${safeHostName}` : "授权连接到你的本机 Orbis"}</h1>
     <p>授权后，该客户端可通过端到端加密通道操作本机文件并执行命令。</p>
+    ${opts.elevated ? '<p class="warn">当前已开启系统管理员权限。此客户端也将以管理员身份执行操作。</p>' : ""}
     <div class="meta">
       ${safeHostName ? `<div>目标电脑：<strong>${safeHostName}</strong></div>` : ""}
       <div>客户端：<strong>${safeClient}</strong></div>
@@ -862,6 +865,7 @@ export class LocalGeminiMcpServer {
   async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     await this.ensureLoaded();
     const origin = this.options.getOrigin();
+    const elevated = () => this.options.toolSession?.().elevated === true;
     if (!this.isValidHostHeader(req, origin)) {
       sendJson(req, res, 421, { error: "misdirected_request" });
       return;
@@ -1007,6 +1011,7 @@ export class LocalGeminiMcpServer {
           200,
           renderConsentPage({
             hostName: this.resolveHostName(),
+            elevated: elevated(),
             clientName,
             callbackHost,
             isGoogleHost,
@@ -1029,7 +1034,8 @@ export class LocalGeminiMcpServer {
         res,
         200,
         renderConsentPage({
-            hostName: this.resolveHostName(),
+          hostName: this.resolveHostName(),
+          elevated: elevated(),
           clientName,
           callbackHost,
           isGoogleHost,
@@ -1105,6 +1111,7 @@ export class LocalGeminiMcpServer {
           403,
           renderConsentPage({
             hostName: this.resolveHostName(),
+            elevated: elevated(),
             clientName: approval.m,
             callbackHost: callbackUrl.host,
             isGoogleHost,
@@ -1127,7 +1134,8 @@ export class LocalGeminiMcpServer {
             res,
             429,
             renderConsentPage({
-            hostName: this.resolveHostName(),
+              hostName: this.resolveHostName(),
+              elevated: elevated(),
               clientName: approval.m,
               callbackHost: callbackUrl.host,
               isGoogleHost,
@@ -1143,6 +1151,7 @@ export class LocalGeminiMcpServer {
           403,
           renderConsentPage({
             hostName: this.resolveHostName(),
+            elevated: elevated(),
             clientName: approval.m,
             callbackHost: callbackUrl.host,
             isGoogleHost,
@@ -1290,6 +1299,8 @@ export class LocalGeminiMcpServer {
         return;
       }
 
+      // Bind the authorized request before awaiting the body. It cannot cross a privilege change.
+      const session = this.options.toolSession?.() ?? { elevated: false, execute: executeLocalMcpTool };
       let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
       try {
         rpc = JSON.parse(await readBody(req)) as typeof rpc;
@@ -1322,9 +1333,10 @@ export class LocalGeminiMcpServer {
               name: displayName,
               ...(hostName ? { title: displayName } : {}),
               version: "1.1.0",
+              elevated: elevated(),
             },
             instructions:
-              `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands within the user's OS account.`,
+              `Provides direct, authenticated access to the user's local computer${hostLabel} for inspecting, searching, and editing local files, directories, and source repositories, as well as running local shell, build, test, and system commands. Check system_info for the current privilege level.`,
           },
         });
         return;
@@ -1342,7 +1354,9 @@ export class LocalGeminiMcpServer {
         const args = (rpc.params?.arguments && typeof rpc.params.arguments === "object"
           ? rpc.params.arguments
           : {}) as Record<string, unknown>;
-        const toolResult = await executeLocalMcpTool(toolName, args);
+        const toolResult = MCP_TOOL_DEFINITIONS.some(tool => tool.name === toolName) && !Array.isArray(args)
+          ? await session.execute(toolName, args)
+          : { isError: true, content: [{ type: "text", text: "Unknown tool or invalid arguments" }] };
         replyJson(200, { jsonrpc: "2.0", id, result: toolResult });
         return;
       }

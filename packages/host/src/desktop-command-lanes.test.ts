@@ -19,7 +19,7 @@ const settle = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0
 describe("desktop command lanes", () => {
   it("classifies only read-only probes as background, Agent installs on their own lane, and connection commands as lifecycle", () => {
     expect(["detect", "state.read", "state.range", "provider.check", "provider.models", "extensions.read", "extensions.mcp.get", "geminiMcp.status"].map(desktopCommandLane)).toEqual(Array(8).fill("background"));
-    expect(["geminiMcp.setEnabled", "geminiMcp.regeneratePairingCode", "geminiMcp.revokeGrants", "geminiMcp.revokeClient"].map(desktopCommandLane)).toEqual(Array(4).fill("geminiMcp"));
+    expect(["geminiMcp.setEnabled", "geminiMcp.setAdminEnabled", "geminiMcp.cancelAdminAuthorization", "geminiMcp.regeneratePairingCode", "geminiMcp.revokeGrants", "geminiMcp.revokeClient"].map(desktopCommandLane)).toEqual(Array(6).fill("geminiMcp"));
     expect(["updateAgent", "installAll", "activateInstallation", "selectAgentEntry", "selectCodexEntry"].map(desktopCommandLane)).toEqual(Array(5).fill("install"));
     expect(["start", "pair", "cancelPair"].map(desktopCommandLane)).toEqual(Array(3).fill("lifecycle"));
     expect(["stop", "shutdown"].map(desktopCommandLane)).toEqual(["preempt", "preempt"]);
@@ -153,6 +153,30 @@ describe("desktop command lanes", () => {
     enable.release(); await settle();
     expect(rotate.started()).toBe(true);
     rotate.release(); detect.release(); await lanes.drain();
+  });
+
+  it("orders Gemini MCP permission changes with disable and shutdown without blocking pause", async () => {
+    const lanes = new DesktopCommandLanes(); const log: string[] = [];
+    const request = gate(log, "request"); const disable = gate(log, "disable");
+    const stop = gate(log, "stop"); const shutdown = gate(log, "shutdown");
+    const cancel = gate(log, "cancel");
+    void lanes.enqueue("geminiMcp.setAdminEnabled", request.task);
+    void lanes.enqueue("geminiMcp.cancelAdminAuthorization", cancel.task);
+    void lanes.enqueue("geminiMcp.setEnabled", disable.task);
+    void lanes.enqueue("stop", stop.task);
+    void lanes.enqueue("shutdown", shutdown.task);
+    await settle();
+    expect(request.started() && stop.started()).toBe(true);
+    expect(cancel.started() || disable.started() || shutdown.started()).toBe(false);
+    request.release(); await settle();
+    expect(cancel.started()).toBe(true);
+    expect(disable.started() || shutdown.started()).toBe(false);
+    cancel.release(); await settle();
+    expect(disable.started()).toBe(true);
+    expect(shutdown.started()).toBe(false);
+    disable.release(); await settle();
+    expect(shutdown.started()).toBe(true);
+    stop.release(); shutdown.release(); await lanes.drain();
   });
 
   it("runs GitHub Star commands immediately without waiting behind detect or blocking start", async () => {

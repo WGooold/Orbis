@@ -103,6 +103,7 @@ import { ProviderUsageCache, type UsageSnapshot } from "./provider-usage-cache.j
 import { usageTemplate } from "./provider-usage-templates.js";
 import { agentCommandForEntry, agentInvocation, agentPowerShellScript, findExternalAgentEntries, isAgentForwarder, resolveAgentPackage } from "./agent-command.js";
 import type { DesktopQaConfiguration } from "./desktop-qa.js";
+import type { AdminWorkerFactory } from "./gemini-mcp/admin-channel.js";
 import { GeminiMcpService, type GeminiMcpStatus } from "./gemini-mcp/service.js";
 
 const execute = promisify(execFile);
@@ -139,6 +140,7 @@ export type DesktopSettings = {
   claudeIntegrationEnabled?: boolean;
   lanPort?: number;
   geminiMcpEnabled?: boolean;
+  geminiMcpAdminEnabled?: boolean;
 };
 export type DesktopEvent = { event: string; [key: string]: unknown };
 type DesktopCliKind = "pi" | "codex" | "dsh" | "claude" | "hermes";
@@ -288,6 +290,7 @@ export class DesktopRuntime {
   readonly #bot: BotFleetManager;
   readonly #tokenUsage: TokenUsageStore;
   readonly #geminiMcp: GeminiMcpService;
+  #geminiMcpShutdown: Promise<void> | undefined;
   #hostId = "";
   #hostName = "";
   #legacyDshEnabled = false;
@@ -298,7 +301,7 @@ export class DesktopRuntime {
   #claudeIntegrationPreference: Pick<DesktopSettings, "claudeIntegrationEnabled"> = {};
 
   constructor(emit: (event: DesktopEvent) => void, stateDir?: string, providerPaths?: ProviderPaths, qa?: DesktopQaConfiguration,
-    private readonly agyCredentialVerifier: typeof verifyAgyConnection = verifyAgyConnection) {
+    private readonly agyCredentialVerifier: typeof verifyAgyConnection = verifyAgyConnection, createAdminWorker?: AdminWorkerFactory) {
     this.#emit = emit;
     this.#qa = qa;
     this.#stateDir = resolveStateDir(stateDir);
@@ -396,6 +399,7 @@ export class DesktopRuntime {
     }, undefined, undefined, profile => this.#providerCurrent(profile.kind));
     this.#geminiMcp = new GeminiMcpService({
       dataDir: join(this.#stateDir, "gemini-mcp"),
+      ...(createAdminWorker ? { createAdminWorker } : {}),
       getHostName: () => this.#hostName || hostname(),
       getRelayAuth: () => {
         const settings = this.#desired;
@@ -434,7 +438,8 @@ export class DesktopRuntime {
     });
   }
 
-  async initialize(settings: Pick<DesktopSettings, "claudeIntegrationEnabled" | "dshEnabled" | "codexEnabled" | "piIntegrationEnabled" | "kimiCodeEnabled" | "agentEntryOverrides"> & { legacyClaudeEnabled?: boolean; agyAuth?: unknown } = {}): Promise<unknown> {
+  async initialize(settings: Pick<DesktopSettings, "geminiMcpAdminEnabled" | "claudeIntegrationEnabled" | "dshEnabled" | "codexEnabled" | "piIntegrationEnabled" | "kimiCodeEnabled" | "agentEntryOverrides"> & { legacyClaudeEnabled?: boolean; agyAuth?: unknown } = {}): Promise<unknown> {
+    if (!this.#qa && settings.geminiMcpAdminEnabled) this.#geminiMcp.restoreAdminPreference();
     this.#legacyDshEnabled ||= settings.dshEnabled === true;
     this.#legacyCodexEnabled ||= settings.codexEnabled === true;
     this.#legacyPiEnabled ||= settings.piIntegrationEnabled === true;
@@ -1374,7 +1379,8 @@ export class DesktopRuntime {
     this.#desired = settings;
     this.#attempt = 0;
     await this.#connect();
-    if (!this.#qa && settings.geminiMcpEnabled === true && this.#desired === settings) {
+    if (!this.#qa && !this.#geminiMcpShutdown && settings.geminiMcpEnabled === true && this.#desired === settings) {
+      if (settings.geminiMcpAdminEnabled) this.#geminiMcp.restoreAdminPreference();
       void this.#geminiMcp.setEnabled(true).catch(error => this.log(`Gemini MCP 启动失败：${error instanceof Error ? error.message : String(error)}`));
     }
   }
@@ -1385,13 +1391,30 @@ export class DesktopRuntime {
 
   async setGeminiMcpEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
     if (this.#qa) return this.#geminiMcp.getStatus();
+    const generation = this.#lifecycleGeneration;
     if (enabled && (!this.#hostId || !this.#hostName)) {
       const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
       this.#hostId = identity.hostId;
       this.#hostName = identity.hostName;
     }
+    if (this.#geminiMcpShutdown || generation !== this.#lifecycleGeneration) return this.#geminiMcp.getStatus();
     if (this.#desired) this.#desired.geminiMcpEnabled = enabled;
     return await this.#geminiMcp.setEnabled(enabled);
+  }
+
+  // A native prompt can outlive a desktop command. Acknowledge "requesting" on the MCP lane;
+  // the terminal result is published by onStatusChange, so disable/stop/shutdown can preempt it.
+  async setGeminiMcpAdminEnabled(enabled: boolean): Promise<GeminiMcpStatus> {
+    if (this.#qa || this.#geminiMcpShutdown) return this.#geminiMcp.getStatus();
+    const change = this.#geminiMcp.setAdminEnabled(enabled);
+    if (!enabled) return change;
+    void change.catch(() => this.log("Gemini MCP 管理员授权失败"));
+    return this.#geminiMcp.getStatus();
+  }
+
+  async cancelGeminiMcpAdminAuthorization(): Promise<GeminiMcpStatus> {
+    if (this.#qa || this.#geminiMcpShutdown) return this.#geminiMcp.getStatus();
+    return this.#geminiMcp.cancelAdminAuthorization();
   }
 
   async regenerateGeminiMcpPairingCode(): Promise<GeminiMcpStatus> {
@@ -2990,7 +3013,7 @@ export class DesktopRuntime {
     this.#lifecycleGeneration += 1;
     this.#desired = undefined;
     if (this.#retry) clearTimeout(this.#retry);
-    await this.#geminiMcp.stop().catch(() => {});
+    await (this.#geminiMcpShutdown ?? this.#geminiMcp.stop()).catch(() => {});
     await this.#dispose();
     this.#emit({ event: "state", state: "stopped" });
   }
@@ -3322,7 +3345,14 @@ export class DesktopRuntime {
     });
   }
 
+  // The Qt pipe can disappear while the bridge is still draining unrelated command lanes.
+  // Revoke immediately, and do not let any queued enable request reopen the channel.
+  shutdownGeminiMcp(): void {
+    this.#geminiMcpShutdown ??= this.#geminiMcp.stop().catch(() => {});
+  }
+
   async close(): Promise<void> {
+    this.shutdownGeminiMcp();
     this.cancelAgySetup();
     await this.#agySetupCleanup;
     this.#agyAuth = { ...DEFAULT_AGY_AUTH };

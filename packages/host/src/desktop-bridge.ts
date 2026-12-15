@@ -28,7 +28,7 @@ input.on("line", line => {
   try {
     const parsed = JSON.parse(line) as { id?: number; method?: string };
     const method = Number.isSafeInteger(parsed.id) ? parsed.method : undefined;
-    if (method === "shutdown") { runtime.cancelAgySetup(); void runtime.cancelClaudeLogin().catch(() => {}); }
+    if (method === "shutdown") { runtime.shutdownGeminiMcp(); runtime.cancelAgySetup(); void runtime.cancelClaudeLogin().catch(() => {}); }
     if (method === "shutdown" || method === "cancelInstall") { installCancellation += 1; runtime.cancelInstall(); }
     // Cancellation must bypass the serialized queue; a native browser sign-in may be waiting on the user.
     if (method === "agy.setup.login.cancel") {
@@ -71,6 +71,7 @@ input.on("line", line => {
       switch (request.method) {
         case "initialize": result = await runtime.initialize({
           claudeIntegrationEnabled: p.claudeIntegrationEnabled !== false,
+          geminiMcpAdminEnabled: p.geminiMcpAdminEnabled === true,
           dshEnabled: p.dshEnabled === true, codexEnabled: p.codexEnabled === true,
           piIntegrationEnabled: p.piIntegrationEnabled === true, legacyClaudeEnabled: p.legacyClaudeEnabled === true,
           ...(typeof p.legacyKimiEnabled === "boolean" ? { kimiCodeEnabled: p.legacyKimiEnabled } : {}),
@@ -211,6 +212,8 @@ input.on("line", line => {
         case "github.star.check": result = await runtime.checkGitHubStar(); break;
         case "github.star.put": result = await runtime.starGitHubRepo(); break;
         case "geminiMcp.status": result = runtime.geminiMcpStatus(); break;
+        case "geminiMcp.setAdminEnabled": result = await runtime.setGeminiMcpAdminEnabled(p.enabled === true); break;
+        case "geminiMcp.cancelAdminAuthorization": result = await runtime.cancelGeminiMcpAdminAuthorization(); break;
         case "geminiMcp.setEnabled": result = await runtime.setGeminiMcpEnabled(p.enabled === true); break;
         case "geminiMcp.regeneratePairingCode": result = await runtime.regenerateGeminiMcpPairingCode(); break;
         case "geminiMcp.revokeGrants": result = await runtime.revokeGeminiMcpGrants(); break;
@@ -232,5 +235,5 @@ input.on("line", line => {
     }
   });
 });
-input.on("close", () => { installCancellation += 1; runtime.cancelInstall(); runtime.cancelAgySetup(); void commands.drain().finally(async () => { await runtime.close(); process.exit(0); }); });
+input.on("close", () => { runtime.shutdownGeminiMcp(); installCancellation += 1; runtime.cancelInstall(); runtime.cancelAgySetup(); void commands.drain().finally(async () => { await runtime.close(); process.exit(0); }); });
 process.on("SIGTERM", () => { installCancellation += 1; void runtime.close().finally(() => process.exit(0)); });
