@@ -26,6 +26,7 @@ import {
   managedIdentityDefaults,
   type ManagedSessionTurnDriver,
 } from "./managed-session-core.js";
+import { replayedBotUserText } from "./bot-user-message.js";
 import {
   BOT_FOREMAN_SESSION_FEATURES,
   type ManagedSessionPromptRequest,
@@ -85,7 +86,7 @@ export class BotManagedOrbisSession implements BotEngineAdapter, BotManagedSessi
       agentKind: "pi",
       profile: () => this.#buildProfile(),
       transcript: {
-        read: () => this.engine.readPersistedTranscript(),
+        read: () => this.readPersistedTranscript(),
       },
       buildMetadata: ({ status, sessionLeafId, contextUsage }) =>
         this.#buildMetadata(status, sessionLeafId, contextUsage),
@@ -200,8 +201,11 @@ export class BotManagedOrbisSession implements BotEngineAdapter, BotManagedSessi
     };
   }
 
-  readPersistedTranscript(): Promise<BotCoreTranscriptMessage[]> {
-    return this.engine.readPersistedTranscript();
+  async readPersistedTranscript(): Promise<BotCoreTranscriptMessage[]> {
+    const messages = await this.engine.readPersistedTranscript();
+    return messages.map(message => message.role === "user"
+      ? { ...message, text: replayedBotUserText(message.text, this.#options.botHome) }
+      : message);
   }
 
   metadata(): RuntimeMetadata {

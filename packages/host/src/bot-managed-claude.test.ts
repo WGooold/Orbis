@@ -111,8 +111,9 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
   it("operates in 0-Token standby mode before first prompt", async () => {
     const { botHome, stateDir, configDir, cwd } = await makeDirs();
     const transcript = new BotEngineTranscriptStore(botHome, "claude");
+    const text = `旧消息\n\n附件路径：\n${join(botHome, ".orbis-uploads", "b".repeat(64), "chart.png")}`;
     await transcript.appendMany([
-      { role: "user", text: "prev question", timestamp: 1000 },
+      { role: "user", text, timestamp: 1000 },
       { role: "assistant", text: "prev reply", timestamp: 1001 },
     ]);
 
@@ -149,6 +150,7 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
     await vi.waitFor(() => expect(events.some((e) => e.type === "session.snapshot")).toBe(true));
     const snap = events.find((e) => e.type === "session.snapshot");
     expect(snap?.type === "session.snapshot" && snap.entries.length).toBe(2);
+    expect(snap?.entries[0]?.data.message).toMatchObject({ role: "user", content: [{ type: "text", text }] });
     expect(spawnProcess).not.toHaveBeenCalled();
     await managed.close();
   });
@@ -450,11 +452,19 @@ describe("BotManagedClaudeSession (ADR-0115 Phase 3)", () => {
 
     try {
       await backend.ensureBotOnline("alpha");
-      backend.dispatchCommand("orbis-bot:alpha", "c1", { type: "user_message", text: "你好", messageId: "u1" });
+      const file = join(botHome, ".orbis-uploads", "a".repeat(64), "brief.pdf");
+      const expected = `你好\n\n附件路径：\n${file}`;
+      backend.dispatchCommand("orbis-bot:alpha", "c1", { type: "user_message", text: "你好", attachments: [file], messageId: "u1" });
       await vi.waitFor(() =>
         expect(events.some((e) => e.type === "turn.finished" && e.outcome === "completed")).toBe(true),
       );
       expect(backend.runtimeStatus("orbis-bot:alpha")).toBe("idle");
+      expect(events.find(e => e.type === "message.finished" && e.message.role === "user"))
+        .toMatchObject({ message: { content: [{ type: "text", text: expected }] } });
+      await vi.waitFor(async () => {
+        const mirror = await manager.engineAdapter.readPersistedTranscript();
+        expect(mirror[0]).toMatchObject({ role: "user", text: expected });
+      });
     } finally {
       await backend.stop();
       await manager.dispose();

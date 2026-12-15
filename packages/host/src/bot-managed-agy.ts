@@ -14,6 +14,7 @@ import {
 import type { CommandDispatch } from "./agent-backend.js";
 import { AGY_APPROVAL_SETTING, agyPermissionMetadata, isAgyApprovalMode, type AgyApprovalMode } from "./agy-permissions.js";
 import type { AgyManagedSessionOptions, AgyMcpServerSpec, AgyRuntime } from "./agy-runtime.js";
+import { normalizeReplayedBotMessage } from "./bot-user-message.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import {
   BOT_FOREMAN_TOOL_NAMES,
@@ -78,9 +79,6 @@ const AGY_BOT_PERMISSION_MODES: readonly BotEngineCapabilityOption[] = [
   { value: "auto-edit", label: "自动允许编辑" },
   { value: "auto-tools", label: "自动允许工具" },
 ];
-
-const PREAMBLE_RE = /^\[Orbis Bot (?:系统背景|背景已更新)\]\n[\s\S]*?\n\[\/Orbis Bot (?:系统背景|背景已更新)\]\n\n/;
-const ATTACHMENT_SUFFIX_RE = /\n\n\[用户附带的本机文件绝对路径（可在 dispatch_worker \/ send_to_worker 的 attachments 参数中透传）：[\s\S]*\]$/;
 
 const CALL_MCP_TOOL_ALLOWED_KEYS = new Set([
   "ServerName",
@@ -240,25 +238,7 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
-function stripBotDecorations(text: string): string {
-  return text.replace(PREAMBLE_RE, "").replace(ATTACHMENT_SUFFIX_RE, "").trim();
-}
-
-export function normalizeReplayedBotAgyMessage(message: ChatMessage): ChatMessage | null {
-  if (message.role !== "user") return message;
-  const nextContent: ChatMessage["content"] = [];
-  for (const block of message.content) {
-    if (block.type === "text") {
-      const cleaned = stripBotDecorations(block.text);
-      if (cleaned.startsWith("[后台事件：")) return null;
-      if (cleaned) nextContent.push({ ...block, text: cleaned });
-    } else {
-      nextContent.push(block);
-    }
-  }
-  if (nextContent.length === 0) return null;
-  return { ...message, content: nextContent };
-}
+export { normalizeReplayedBotMessage as normalizeReplayedBotAgyMessage };
 
 function appendStandbyEntry(entries: RemoteSessionEntry[], message: ChatMessage): string {
   const entryId = message.messageId.startsWith("bot-notice:")
@@ -887,7 +867,7 @@ export class BotManagedAgySession implements BotEngineAdapter, BotManagedSession
       initialThinking: this.#preferredThinking,
       initialApprovalMode: this.#approvalMode,
       initialNotices: identity?.notices,
-      normalizeReplayedMessage: normalizeReplayedBotAgyMessage,
+      normalizeReplayedMessage: (message) => normalizeReplayedBotMessage(message, this.#options.botHome),
       onEvent: (event) => {
         if (this.#closed || this.#sessionGeneration !== generation) return;
         if (event.type === "runtime.capabilities") {

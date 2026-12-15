@@ -9,7 +9,7 @@ import {
 } from "@orbis/protocol";
 import { BotEngineTranscriptStore } from "./bot-engine.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
-import { BotManagedCodexSession } from "./bot-managed-codex.js";
+import { BotManagedCodexSession, normalizeBotCodexMessage } from "./bot-managed-codex.js";
 import { BotManager } from "./bot-manager.js";
 import { CodexAppServer, type CodexAppServerOptions, type CodexTransport } from "./codex-daemon.js";
 
@@ -22,7 +22,7 @@ interface FakeCodexPeer {
   onTurnStart?: (params: Record<string, unknown>, peer: FakeCodexPeer) => void;
 }
 
-function createFakeCodexPeer(cwd: string): FakeCodexPeer {
+function createFakeCodexPeer(cwd: string, turns: unknown[] = []): FakeCodexPeer {
   const sent: Array<Record<string, unknown>> = [];
   const serverOptionsLog: CodexAppServerOptions[] = [];
   let onMessage: ((text: string) => void) | undefined;
@@ -113,7 +113,7 @@ function createFakeCodexPeer(cwd: string): FakeCodexPeer {
               peer.emit({
                 id,
                 result: {
-                  thread: { id: String(params.threadId), cwd, turns: [] },
+                  thread: { id: String(params.threadId), cwd, turns },
                   model: "gpt-5.4",
                   modelProvider: "openai",
                   sandboxPolicy: { type: "workspaceWrite" },
@@ -126,13 +126,13 @@ function createFakeCodexPeer(cwd: string): FakeCodexPeer {
               peer.emit({
                 id,
                 result: {
-                  thread: { id: String(params.threadId), cwd, turns: [] },
+                  thread: { id: String(params.threadId), cwd, turns },
                 },
               });
               return;
             }
             if (method === "thread/turns/list") {
-              peer.emit({ id, result: { data: [] } });
+              peer.emit({ id, result: { data: turns } });
               return;
             }
             if (method === "turn/start") {
@@ -229,6 +229,51 @@ describe("BotManagedCodexSession (ADR-0115 Phase 2)", () => {
       cwd: root,
     };
   }
+
+  it("recovers only this Bot's uploads on native replay, not the memory delta or repeated non-image list", async () => {
+    const { botHome, cwd } = await makeDirs();
+    const image = join(botHome, ".orbis-uploads", "a".repeat(64), "see.png");
+    const file = join(botHome, ".orbis-uploads", "b".repeat(64), "读我 [1].txt");
+    const other = join(cwd, ".orbis-uploads", "a".repeat(64), "other.png");
+    const prefix = "[Orbis Bot 系统背景]\n规则\n[/Orbis Bot 系统背景]\n\n[记忆更新]\n提示\n[/记忆更新]\n\n";
+    const normalize = (paths: string) => normalizeBotCodexMessage({
+      messageId: "u", role: "user", timestamp: 1,
+      content: [{ type: "text", text: `${prefix}分析\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${paths}]` }],
+    }, botHome)?.content;
+    expect(normalize(`${JSON.stringify([image, other, file])}；非图片文件：${JSON.stringify([file])}`))
+      .toEqual([{ type: "text", text: `分析\n\n附件路径：\n${image}\n${file}` }]);
+    expect(normalize("[bad json]")).toEqual([{ type: "text", text: "分析" }]);
+  });
+
+  it("restores uploaded files through Codex thread/resume before the first new user turn", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const file = join(botHome, ".orbis-uploads", "a".repeat(64), "old.pdf");
+    const paths = JSON.stringify([file]);
+    const text = `旧消息\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${paths}；非图片文件：${paths}]`;
+    const peer = createFakeCodexPeer(cwd, [{ id: "previous", status: "completed", items: [
+      { id: "old-user", type: "userMessage", content: [{ type: "text", text }] },
+    ] }]);
+    const managed = new BotManagedCodexSession({
+      botId: "alpha", botHome, stateDir, mcpToken: "tok", initialSessionId: "saved",
+      resolveCwd: () => cwd, buildSystemPrompt: async () => "Foreman", createAppServer: peer.createAppServer,
+    });
+    const events: RuntimeEvent[] = [];
+    managed.attachHost({
+      onEvent: e => events.push(e), onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Bot", homeDir: botHome, hostname: "host", notices: [] }),
+      getSkillCommands: () => [],
+    });
+    try {
+      await managed.submitPrompt({ displayText: "继续", promptText: "继续" });
+      managed.dispatchCommand("sync", { type: "session.sync", sessionId: "orbis-bot:alpha", syncId: "s", range: "preview" });
+      await vi.waitFor(() => {
+        const snap = events.find(e => e.type === "session.snapshot");
+        expect(snap?.entries[0]?.data.message).toMatchObject({ role: "user", content: [{ type: "text", text: `旧消息\n\n附件路径：\n${file}` }] });
+      });
+    } finally {
+      await managed.close();
+    }
+  });
 
   // 0-Token standby hydrates persisted transcript and serves session.sync without spawning Codex CLI.
   it("operates in 0-Token standby mode before first prompt", async () => {
@@ -473,9 +518,11 @@ describe("BotManagedCodexSession (ADR-0115 Phase 2)", () => {
 
     try {
       await backend.ensureBotOnline("alpha");
+      const file = join(botHome, ".orbis-uploads", "a".repeat(64), "brief.pdf");
+      const expected = `总结进展\n\n附件路径：\n${file}`;
       const dispatch = backend.dispatchCommand("orbis-bot:alpha", "cmd-u1", {
         type: "user_message",
-        text: "总结进展",
+        text: "总结进展", attachments: [file],
         messageId: "msg-u1",
       });
       expect(dispatch).toBe("handled");
@@ -485,6 +532,12 @@ describe("BotManagedCodexSession (ADR-0115 Phase 2)", () => {
         ).toBe(true),
       );
       expect(backend.runtimeStatus("orbis-bot:alpha")).toBe("idle");
+      expect(events.find(e => e.type === "message.finished" && e.message.role === "user"))
+        .toMatchObject({ message: { content: [{ type: "text", text: expected }] } });
+      await vi.waitFor(async () => {
+        const mirror = await manager.engineAdapter.readPersistedTranscript();
+        expect(mirror[0]).toMatchObject({ role: "user", text: expected });
+      });
     } finally {
       await backend.stop();
       await manager.dispose();

@@ -105,6 +105,7 @@ import {
   type ManagedSessionTurnOutcome,
   type SessionProfile,
 } from "./session-profile.js";
+import { withUserAttachments } from "./user-attachment-references.js";
 
 /** 审批窗口。手机在 expiresAt 前不响应就按 decline 处理，防止 turn 挂死。 */
 const APPROVAL_TTL_MS = 5 * 60 * 1_000;
@@ -270,16 +271,6 @@ type QueuedTurn = {
   silentUserBubble?: boolean;
   managedTurn?: ManagedCodexTurn;
 };
-
-/**
- * Codex app-server currently accepts text input for a turn. Keep the uploaded
- * files explicit in that text so Codex can inspect the paths on the computer.
- */
-function codexPromptText(text: string, attachments?: readonly string[]): string {
-  return attachments === undefined || attachments.length === 0
-    ? text
-    : `${text}\n\n附件路径：\n${attachments.join("\n")}`;
-}
 
 type PersistedMessageMapping = {
   messageId: string;
@@ -4046,7 +4037,7 @@ export class CodexRuntime implements AgentBackend {
   ): Promise<void> {
     return this.#startTurnWithInput(
       thread,
-      [{ type: "text", text: codexPromptText(text, attachments) }],
+      [{ type: "text", text: withUserAttachments(text, attachments) }],
       clientUserMessageId, checkLaunch,
     );
   }
@@ -5781,7 +5772,7 @@ export class CodexRuntime implements AgentBackend {
           });
         }
         if (!managedTurn.silentUserBubble) {
-          this.#failTurnStart(thread, queued.messageId, queued.text, error);
+          this.#failTurnStart(thread, queued.messageId, managedTurn.displayText || queued.text, error);
         } else {
           this.#publishMetadataEvent(thread);
           this.#scheduleQueue(thread);
@@ -5882,7 +5873,7 @@ export class CodexRuntime implements AgentBackend {
       if (decision.action === "queue") {
         const queued: QueuedTurn = {
           messageId,
-          text: request.displayText || request.promptText,
+          text: request.queueText ?? (request.displayText || request.promptText),
           ...(request.attachments && request.attachments.length > 0 ? { attachments: request.attachments } : {}),
           delivery: decision.delivery,
           silentUserBubble,

@@ -114,7 +114,7 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
     };
   }
 
-  // Replayed AGY user messages strip Bot system preamble, attachment suffix, and silent background triggers.
+  // Local paths outside the Bot upload area are model-only, not chat attachments.
   it("normalizes replayed Bot AGY user messages cleanly", () => {
     const withPreamble: ChatMessage = {
       messageId: "m1",
@@ -127,9 +127,16 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
         },
       ],
     };
-    expect(normalizeReplayedBotAgyMessage(withPreamble)?.content).toEqual([
+    expect(normalizeReplayedBotAgyMessage(withPreamble, tmpdir())?.content).toEqual([
       { type: "text", text: "帮我看下代码" },
     ]);
+
+    const home = join(tmpdir(), "bot");
+    const image = join(home, ".orbis-uploads", "b".repeat(64), "image[2].png");
+    const paths = JSON.stringify([image]);
+    const text = `[Orbis Bot 背景已更新]\n新背景\n[/Orbis Bot 背景已更新]\n\n看图\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${paths}]`;
+    expect(normalizeReplayedBotAgyMessage({ ...withPreamble, content: [{ type: "text", text }] }, home)?.content)
+      .toEqual([{ type: "text", text: `看图\n\n附件路径：\n${image}` }]);
 
     const background: ChatMessage = {
       messageId: "m2",
@@ -137,7 +144,35 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
       timestamp: 2,
       content: [{ type: "text", text: "[Orbis Bot 背景已更新]\n新背景\n[/Orbis Bot 背景已更新]\n\n[后台事件：worker finished]" }],
     };
-    expect(normalizeReplayedBotAgyMessage(background)).toBeNull();
+    expect(normalizeReplayedBotAgyMessage(background, tmpdir())).toBeNull();
+  });
+
+  it("restores the uploaded file from an AGY session/load against botHome rather than the engine cwd", async () => {
+    const { botHome, stateDir, cwd } = await makeDirs();
+    const fixture = createAgyFixture();
+    await fixture.runtime.start();
+    const image = join(botHome, ".orbis-uploads", "a".repeat(64), "replay.png");
+    const text = `看图\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify([image])}]`;
+    fixture.onLoad("saved", () => fixture.emitUpdate("saved", { sessionUpdate: "user_message_chunk", content: { type: "text", text } }));
+    const managed = new BotManagedAgySession({
+      botId: "alpha", botHome, stateDir, mcpToken: "tok", initialSessionId: "saved",
+      resolveCwd: () => cwd, buildSystemPrompt: async () => "Foreman", ensureAgyRuntime: async () => fixture.runtime,
+    });
+    const events: RuntimeEvent[] = [];
+    managed.attachHost({
+      onEvent: e => events.push(e), onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Bot", homeDir: botHome, hostname: "host", notices: [] }),
+      getSkillCommands: () => [],
+    });
+    try {
+      await managed.submitPrompt({ displayText: "继续", promptText: "继续" });
+      managed.dispatchCommand("sync", { type: "session.sync", sessionId: "orbis-bot:alpha", syncId: "s", range: "preview" });
+      const snap = events.find(e => e.type === "session.snapshot");
+      expect(snap?.entries[0]?.data.message).toMatchObject({ role: "user", content: [{ type: "text", text: `看图\n\n附件路径：\n${image}` }] });
+    } finally {
+      await managed.close();
+      await fixture.runtime.stop();
+    }
   });
 
   // 0-Token standby serves persisted transcript & handles permission updates without opening an AGY ACP session.
@@ -371,6 +406,8 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
 
     try {
       const online = await backend.ensureBotOnline("alpha");
+      const file = join(botHome, ".orbis-uploads", "a".repeat(64), "brief.pdf");
+      const expected = `汇报进度\n\n附件路径：\n${file}`;
       expect(online).toEqual({ runtimeId: "orbis-bot:alpha", sessionId: "orbis-bot:alpha" });
       expect(backend.runtimeStatus("orbis-bot:alpha")).toBe("idle");
 
@@ -383,7 +420,7 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
 
       const dispatch = backend.dispatchCommand("orbis-bot:alpha", "cmd-user-1", {
         type: "user_message",
-        text: "汇报进度",
+        text: "汇报进度", attachments: [file],
         messageId: "msg-user-1",
       });
       expect(dispatch).toBe("handled");
@@ -396,6 +433,12 @@ describe("BotManagedAgySession (ADR-0115 Phase 1)", () => {
         ).toBe(true),
       );
 
+      expect(events.find(e => e.type === "message.finished" && e.message.role === "user"))
+        .toMatchObject({ message: { content: [{ type: "text", text: expected }] } });
+      await vi.waitFor(async () => {
+        const mirror = await manager.engineAdapter.readPersistedTranscript();
+        expect(mirror[0]).toMatchObject({ role: "user", text: expected });
+      });
       // Metadata reflects Bot identity + live AGY contextUsage.
       const latestMeta = metas.at(-1);
       expect(latestMeta).toMatchObject({

@@ -1,6 +1,6 @@
 import {
   DISPLAY_PROJECTION_VERSION, LEGACY_DISPLAY_PROJECTION_VERSION, downgradeMessageForLegacy,
-  normalizeCodexMessage, projectDisplayEntries, renderStreamingMarkdown, hasCitationSuffix, hasCodexDirective,
+  isBotRuntimeId, normalizeCodexMessage, projectDisplayEntries, renderStreamingMarkdown, hasCitationSuffix, hasCodexDirective,
   type ChatMessage, type RemoteSessionEntry, type RuntimeEvent,
 } from "@orbis/protocol";
 import { MessageFileReferences, validMessageFilePathText } from "./message-file-references.js";
@@ -53,7 +53,8 @@ export class DeviceMessageRendering {
     if (envelope?.type !== "runtime.event" || !object(envelope.event)) return message;
     const event = envelope.event as RuntimeEvent;
     const runtimeId = String(envelope.runtimeId);
-    const resolve = (path: string) => options.rich ? this.#files.register(path, options.cwd, deviceId, runtimeId) : undefined;
+    const bot = isBotRuntimeId(runtimeId);
+    const resolve = (path: string) => options.rich || bot ? this.#files.register(path, options.cwd, deviceId, runtimeId) : undefined;
     const project = (value: ChatMessage, streaming = false): ChatMessage => {
       const registered = new Map<string, string>();
       const register = (path: string) => {
@@ -62,10 +63,15 @@ export class DeviceMessageRendering {
         return file;
       };
       let normalized = options.codex ? normalizeCodexMessage(value, register, streaming) : value;
-      if (!options.rich) return downgradeMessageForLegacy(normalized);
-      if (value.role === "user") {
-        return options.cwd ? projectUserAttachments(normalized, options.cwd, resolve) : normalized;
+      if (value.role === "user" && options.cwd && (options.rich || bot)) {
+        const projected = projectUserAttachments(normalized, options.cwd, resolve);
+        // Codex echoes model image inputs as unavailable-image placeholders. The upload
+        // cards already represent those images, both live and on native replay.
+        normalized = bot && projected !== normalized
+          ? { ...projected, content: projected.content.filter(block => block.type !== "render" || block.renderKind !== "image") }
+          : projected;
       }
+      if (!options.rich) return downgradeMessageForLegacy(normalized);
       if (streaming || value.role !== "assistant") return normalized;
       const known = new Set(normalized.content.flatMap(block => {
         const key = block.type === "render" && block.purpose === "output" && registered.get(block.file?.referenceId ?? "");
@@ -122,14 +128,22 @@ export class DeviceMessageRendering {
           }),
         };
         const live = event.live && { ...event.live, messages: event.live.messages.map(item => ({ ...item, message: project(item.message, !item.finished) })) };
-        next = { ...event, ...(batch ? { display: batch } : {}), ...(live ? { live } : {}) } as typeof event;
+        // Bot history also sends the original user bubbles alongside the display rows.
+        // Project the device copy only; the recoverable source retains its upload paths.
+        const botEntries = bot && event.entries?.map(entry => {
+          const user = entry.data.message as ChatMessage | undefined;
+          if (user?.role !== "user") return entry;
+          const rendered = project(user);
+          return rendered === user ? entry : { ...entry, data: { ...entry.data, message: rendered } };
+        });
+        next = { ...event, ...(botEntries ? { entries: botEntries } : {}), ...(batch ? { display: batch } : {}), ...(live ? { live } : {}) } as typeof event;
         const variants = this.#history.get(event) ?? new Map<string, RuntimeEvent>();
         variants.set(cacheKey, next); this.#history.set(event, variants);
         break;
       }
       case "session.entry.result": {
         const entry = event.entry;
-        if (entry && (hasSpecialBlock(entry) || (options.cwd && options.rich) || (options.codex && entryContainsDirective(entry)))) {
+        if (entry && (hasSpecialBlock(entry) || (options.cwd && (options.rich || bot)) || (options.codex && entryContainsDirective(entry)))) {
           const original = projectEntry(entry);
           if (original) {
             const rendered = project(original);

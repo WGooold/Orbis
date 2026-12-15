@@ -103,6 +103,41 @@ describe("MSG-RENDER-01 device message rendering", () => {
       .toMatchObject({ entry: { data: { message: live.message } } });
   });
 
+  it("projects Bot upload cards in both history views, replaces Codex image placeholders and downgrades to filenames", () => {
+    const runtimeId = "orbis-bot:reviewer";
+    const image = join(cwd, ".orbis-uploads", "b".repeat(64), "screen.png");
+    const message: ChatMessage = {
+      messageId: "u", role: "user", timestamp: 1, content: [
+        { type: "text", text: `看图\n\n附件路径：\n${image}` },
+        { type: "render", renderKind: "image", text: "图片内容暂不可显示" },
+      ],
+    };
+    const engine = new DeviceMessageRendering(new MessageFileReferences());
+    const project = (event: RuntimeEvent, rich = true) => {
+      const wire = engine.project("phone", { type: "runtime.event", runtimeId, event }, { rich, codex: false, cwd });
+      expect(JSON.stringify(wire)).not.toContain(".orbis-uploads");
+      return RuntimeEventSchema.parse((wire as { event: unknown }).event);
+    };
+    const entry = { entryId: "u", parentId: null, type: "message", timestamp: new Date(1).toISOString(), data: { message } };
+    const history = selectSessionSyncSnapshot([entry], runtimeId, "u", { sessionId: runtimeId, syncId: "s", range: "preview" });
+    const started = project({ type: "message.started", message });
+    if (started.type !== "message.started") throw new Error("missing start");
+    const { content } = started.message;
+    expect(content).toMatchObject([
+      { type: "text", text: "看图" },
+      { type: "render", renderKind: "file_reference", file: { fileName: "screen.png", referenceId: expect.stringMatching(/^orbis-message-file:/) } },
+    ]);
+    expect(project(history)).toMatchObject({
+      display: { entries: [{ message: { content } }] }, entries: [{ data: { message: { content } } }],
+    });
+    expect(project(history, false)).toMatchObject({
+      display: { entries: [{ message: { content: [{ type: "text", text: "看图" }, { type: "text", text: "screen.png" }] } }] },
+    });
+    expect(project({ type: "session.entry.result", requestId: "r", entryId: "u", entry }))
+      .toMatchObject({ entry: { data: { message: { content } } } });
+    expect(history.entries[0]?.data.message).toMatchObject({ content: [{ text: expect.stringContaining(image) }, { renderKind: "image" }] });
+  });
+
   // CHAT-IMAGE-THUMB-01: staged user uploads project into render file_reference blocks while arbitrary paths stay text.
   it("projects staged user uploads across Codex/Claude/DSH, legacy AGY, and Pi without leaking raw paths", () => {
     const render = renderer();

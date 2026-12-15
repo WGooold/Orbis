@@ -25,6 +25,7 @@ import {
   type ManagedSessionTurnOutcome,
   type SessionProfile,
 } from "./session-profile.js";
+import { withUserAttachments } from "./user-attachment-references.js";
 import { localHostname } from "./sessions.js";
 import { ActivationError } from "./spawner.js";
 
@@ -164,12 +165,6 @@ function* textParts(previous: ChatMessage | undefined, { role, type, text }: Tex
     }
     prefix = "";
   }
-}
-
-function agyPromptText(text: string, attachments?: readonly string[]): string {
-  return attachments === undefined || attachments.length === 0
-    ? text
-    : `${text}\n\n附件路径：\n${attachments.join("\n")}`;
 }
 
 export class AgyRuntime implements AgentBackend {
@@ -539,7 +534,7 @@ export class AgyRuntime implements AgentBackend {
         }
         const command: Prompt = {
           type: "user_message",
-          text: request.displayText || request.promptText,
+          text: request.queueText ?? (request.displayText || request.promptText),
           ...(request.messageId ? { messageId: request.messageId } : {}),
           ...(request.attachments && request.attachments.length > 0 ? { attachments: [...request.attachments] } : {}),
           ...(request.delivery ? { delivery: request.delivery } : {}),
@@ -1254,7 +1249,7 @@ export class AgyRuntime implements AgentBackend {
     const startedAt = Date.now();
     // Keep turn.user and the ACP prompt identical for standard sessions; managed sessions may keep
     // clean displayText in turn.user while sending transformed promptParts (preamble + images) to ACP.
-    const promptText = agyPromptText(command.text, command.attachments);
+    const promptText = withUserAttachments(command.text, command.attachments);
     const displayText = managedPrompt ? managedPrompt.displayText : promptText;
     let promptParts: readonly AgyPromptPart[] = managedPrompt ? managedPrompt.promptParts : [{ type: "text", text: promptText }];
     const silentUserBubble = managedPrompt?.silentUserBubble === true;

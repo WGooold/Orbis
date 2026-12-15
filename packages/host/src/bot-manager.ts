@@ -11,6 +11,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
   AgentKindSchema,
@@ -1491,7 +1492,7 @@ export class BotManager {
     });
   }
 
-  async promptFromOwner(text: string, ...args: Parameters<BotCoreEngine["prompt"]>): Promise<{
+  async promptFromOwner(text: string, rawPrompt: string, images?: ImageContent[], displayUserText = text): Promise<{
     ok: boolean;
     text: string;
     outcome: "completed" | "aborted" | "error";
@@ -1510,7 +1511,6 @@ export class BotManager {
         return { ok: false, outcome: "aborted" as const, text: "" };
       }
       const delta = await this.#consumeTurnMemoryDelta(ledger).catch(() => null);
-      const [rawPrompt, images] = args;
       const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
       const ownerTurn: OwnerTurnContext = {
         text,
@@ -1529,7 +1529,7 @@ export class BotManager {
           try {
             const reply = await adapter.prompt(effectivePrompt, {
               ...(images !== undefined ? { images } : {}),
-              displayUserText: text,
+              displayUserText,
               isBackground: false,
             });
             return { ok: true, outcome: "completed" as const, text: reply };

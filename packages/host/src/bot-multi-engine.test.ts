@@ -726,16 +726,21 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
       return "hello from claude";
     };
     await backend.ensureBotOnline(botId);
+    const file = join(fleet.defaultManager.homeDir, ".orbis-uploads", "b".repeat(64), "note.txt");
     expect(
       backend.dispatchCommand(botRt, "cmd-claude-msg", {
         type: "user_message",
         text: "hi claude",
+        attachments: [file],
         messageId: "msg-claude-1",
       }),
     ).toBe("handled");
     await collector.waitForEvent(
       ({ runtimeId, event }) => runtimeId === botRt && event.type === "turn.finished",
     );
+    expect((await claudeAdapter!.readPersistedTranscript())[0]).toMatchObject({
+      role: "user", text: `hi claude\n\n附件路径：\n${file}`,
+    });
     await vi.waitFor(async () => {
       const owned = await fleet.defaultManager.ownedTargetSet();
       expect(owned.sessionIds).toContain("claude-ext-sess-99");

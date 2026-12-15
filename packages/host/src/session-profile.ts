@@ -185,7 +185,9 @@ export interface ManagedSessionPreparedPrompt {
 export interface ManagedSessionPromptRequest {
   readonly commandId?: string | undefined;
   readonly messageId?: string | undefined;
-  /** Clean text shown in the user's chat bubble. */
+  /** Plain queue preview when displayText carries a host-only attachment suffix. */
+  readonly queueText?: string | undefined;
+  /** Canonical user bubble, before device-specific attachment projection. */
   readonly displayText: string;
   /** Full prompt text sent to the underlying model (may include preamble/memory delta/skill expansion). */
   readonly promptText: string;

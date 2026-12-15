@@ -17,6 +17,7 @@ import { ToolContentReadError, type ToolContentReader, type ToolContentStore } f
 import type { CommandDispatch } from "./agent-backend.js";
 import type { AgentCommand } from "./agent-command.js";
 import { CODEX_STARTUP_ARGS, codexWorkspaceApprovalArgs } from "./agent-startup.js";
+import { normalizeReplayedBotMessage } from "./bot-user-message.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import {
   BotEngineTranscriptStore,
@@ -86,33 +87,7 @@ const CODEX_PERMISSION_PRESETS: readonly CodexPermissionPreset[] = [
 ];
 
 const RESUMED_PROMPT_NEEDS_SYNC_SENTINEL = "__resumed_needs_sync__";
-const CODEX_PREAMBLE_RE = /^\[Orbis Bot (?:系统背景|背景已更新)\]\n[\s\S]*?\n\[\/Orbis Bot (?:系统背景|背景已更新)\]\n\n/;
-const CODEX_MEMORY_DELTA_RE = /^\[(?:记忆更新|Orbis Bot 记忆更新)[^\]]*\]\n[\s\S]*?\n\[\/(?:记忆更新|Orbis Bot 记忆更新)[^\]]*\]\n\n/;
-const CODEX_ATTACHMENT_SUFFIX_RE = /\n\n\[用户附带的本机文件绝对路径（可在 dispatch_worker \/ send_to_worker 的 attachments 参数中透传）：[\s\S]*\]$/;
-
-function stripCodexBotDecorations(text: string): string {
-  return text
-    .replace(CODEX_PREAMBLE_RE, "")
-    .replace(CODEX_MEMORY_DELTA_RE, "")
-    .replace(CODEX_ATTACHMENT_SUFFIX_RE, "")
-    .trim();
-}
-
-export function normalizeBotCodexMessage(message: ChatMessage): ChatMessage | null {
-  if (message.role !== "user") return message;
-  const nextContent: ChatMessage["content"] = [];
-  for (const block of message.content) {
-    if (block.type === "text") {
-      const cleaned = stripCodexBotDecorations(block.text);
-      if (cleaned.startsWith("[后台事件：")) return null;
-      if (cleaned) nextContent.push({ ...block, text: cleaned });
-    } else {
-      nextContent.push(block);
-    }
-  }
-  if (nextContent.length === 0) return null;
-  return { ...message, content: nextContent };
-}
+export { normalizeReplayedBotMessage as normalizeBotCodexMessage };
 
 function tryResolveCodexPreset(mode: string | null | undefined): CodexPermissionPreset | undefined {
   const normalized = mode?.trim().toLowerCase();
@@ -906,7 +881,7 @@ export class BotManagedCodexSession implements BotEngineAdapter, BotManagedSessi
         initialSandbox: preset.sandbox,
         initialApprovalPolicy: preset.approvalPolicy,
         initialNotices: identity?.notices,
-        normalizeMessage: normalizeBotCodexMessage,
+        normalizeMessage: (message) => normalizeReplayedBotMessage(message, this.#options.botHome),
         onPreferencesChanged: (prefs) => {
           if (prefs.model !== undefined) this.#preferredModel = prefs.model;
           if (prefs.thinking !== undefined) this.#preferredThinking = prefs.thinking;

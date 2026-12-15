@@ -1,6 +1,6 @@
 import { AgyRuntime } from "./agy-runtime.js";
 import type { AcpConnection } from "./acp-client.js";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -20,6 +20,7 @@ import {
 } from "@orbis/e2e";
 import {
   DEVICE_FEATURE_AGY,
+  DEVICE_FEATURE_MESSAGE_RENDER,
   DEVICE_FEATURE_OPENCODE,
   EnvelopeReassembler,
   HOST_FEATURE_BOT,
@@ -258,6 +259,14 @@ class MemoryPhone {
     }
     throw new Error("Deadline exceeded");
   }
+}
+
+async function stageBotUpload(home: string, name: string, data: Buffer) {
+  const dir = join(home, ".orbis-uploads", createHash("sha256").update(data).digest("hex"));
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, name);
+  await writeFile(path, data);
+  return path;
 }
 
 function makeFauxResolver() {
@@ -1450,7 +1459,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const phone = new MemoryPhone("dev-1", identity.hostId, psk);
     await phone.openHandshake();
     await phone.waitFor((m) => m.type === "device.ready");
-    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT, DEVICE_FEATURE_MESSAGE_RENDER] });
     await phone.waitFor(
       (m) =>
         m.type === "device.ready" &&
@@ -1479,14 +1488,33 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       fauxAssistantMessage([fauxText("当前电脑工作台一切正常，无待审批事项。")]),
     ]);
 
+    // First prompt after activation: references must resolve against the Bot home already.
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+    const home = fleet.defaultManager.homeDir;
+    const attachments = [
+      await stageBotUpload(home, "screen.png", png),
+      await stageBotUpload(home, "notes.pdf", Buffer.from("notes")),
+    ];
     const userPayload = {
       type: "runtime.command",
       runtimeId: "orbis-bot",
       commandId: "cmd-u1",
-      command: { type: "user_message", messageId: "msg-u1", text: "帮我巡检一下当前电脑工作台" },
+      command: { type: "user_message", messageId: "msg-u1", text: "帮我巡检一下当前电脑工作台", attachments },
     };
     phone.send(userPayload);
 
+    const finished = RelayToDeviceMessageSchema.parse(await phone.waitFor(m => {
+      const e = m.event as { type: string; message?: { role: string } } | undefined;
+      return m.runtimeId === "orbis-bot" && e?.type === "message.finished" && e.message?.role === "user";
+    }));
+    if (finished.type !== "runtime.event" || finished.event.type !== "message.finished") throw new Error("missing Bot bubble");
+    const content = finished.event.message.content;
+    expect(content).toMatchObject([
+      { type: "text", text: userPayload.command.text },
+      { type: "render", renderKind: "file_reference", file: { fileName: "screen.png" } },
+      { type: "render", renderKind: "file_reference", file: { fileName: "notes.pdf" } },
+    ]);
+    expect(JSON.stringify(finished)).not.toContain(".orbis-uploads");
     const toolTurn = await phone.nextBotTurn("orbis-bot");
     const replyTurn = await phone.nextBotTurn("orbis-bot");
     expect(toolTurn.outcome).toBe("unknown");
@@ -1522,6 +1550,21 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const firstUserMsg = (entries[0]!["data"] as Record<string, unknown>)["message"] as Record<string, unknown>;
     const firstUserContent = (firstUserMsg["content"] as Array<Record<string, unknown>>)[0]!;
     expect(firstUserContent["text"]).toBe("帮我巡检一下当前电脑工作台");
+    expect(firstUserMsg.content).toEqual(content);
+    expect(JSON.stringify(snapEvent)).not.toContain(".orbis-uploads");
+    phone.send({
+      type: "runtime.command", runtimeId: "orbis-bot", commandId: "read-first",
+      command: { type: "session.entry.request", sessionId: "orbis-bot", requestId: "read-user", entryId: entries[0]!.entryId },
+    });
+    const entry = await phone.waitFor(m => (m.event as { requestId?: string } | undefined)?.requestId === "read-user");
+    expect(entry.event).toMatchObject({ type: "session.entry.result", entry: { data: { message: { content } } } });
+    expect(JSON.stringify(entry)).not.toContain(".orbis-uploads");
+    const image = content[1];
+    if (image?.type !== "render") throw new Error("missing Bot image");
+    phone.send({ type: "file.thumbnail.read", requestId: "bot-thumb", referenceId: image.file?.referenceId, maxPx: 240 });
+    expect(await phone.waitFor(m => m.requestId === "bot-thumb")).toMatchObject({
+      type: "file.thumbnail.result", ok: true, mimeType: "image/png", width: 1, height: 1, data: png.toString("base64"),
+    });
   });
 
   // A failed AGY start used to refresh the Bot's capabilities, which started AGY again
@@ -1731,7 +1774,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const phone = new MemoryPhone("dev-1", identity.hostId, psk);
     await phone.openHandshake();
     await phone.waitFor((m) => m.type === "device.ready");
-    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    phone.send({ type: "device.features", features: [HOST_FEATURE_BOT, DEVICE_FEATURE_MESSAGE_RENDER] });
     await phone.waitFor(
       (m) =>
         m.type === "device.ready" &&
@@ -1766,14 +1809,25 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       type: "host.bot.result", status: "applied", snapshot: { botId: "default", settledRecords: [] },
     });
 
-    // Converse directly with `orbis-bot:reviewer` on Pi Core
+    // The first message must use this secondary Bot's home, not the default Bot's.
+    const file = await stageBotUpload((await fleet.getManager("reviewer")).homeDir, "brief.txt", Buffer.from("brief"));
     faux.setResponses([fauxAssistantMessage([fauxText("我是 Reviewer，运行在独立 Pi Core 会话上。")])]);
     phone.send({
       type: "runtime.command",
       runtimeId: "orbis-bot:reviewer",
       commandId: "cmd-rev-1",
-      command: { type: "user_message", messageId: "m-rev-1", text: "报一下你的身份" },
+      command: { type: "user_message", messageId: "m-rev-1", text: "报一下你的身份", attachments: [file] },
     });
+    const live = await phone.waitFor(m => {
+      const e = m.event as { type: string; live?: { messages: { message: { role: string } }[] } } | undefined;
+      return m.runtimeId === "orbis-bot:reviewer" && e?.type === "session.patch" &&
+        e.live?.messages.some(row => row.message.role === "user") === true;
+    });
+    expect(live.event).toMatchObject({ live: { messages: [{ message: { content: [
+      { type: "text", text: "报一下你的身份" },
+      { type: "render", renderKind: "file_reference", file: { fileName: "brief.txt" } },
+    ] } }] } });
+    expect(JSON.stringify(live)).not.toContain(".orbis-uploads");
     const revTurn = await phone.waitFor(
       (m) =>
         m.type === "runtime.event" &&

@@ -39,6 +39,8 @@ import type {
 } from "./bot-engine.js";
 import type { BotNotice } from "./bot-background-events.js";
 import type { BotManager } from "./bot-manager.js";
+import { botPromptWithAttachments } from "./bot-user-message.js";
+import { withUploadedAttachments } from "./user-attachment-references.js";
 import { localHostname } from "./sessions.js";
 
 type PromptCommand = Extract<RuntimeCommand, { type: "user_message" }>;
@@ -1196,13 +1198,14 @@ export class BotForemanBackend {
   ): Promise<void> {
     const startedAt = Date.now();
     const silentTrigger = this.#silentTriggers.has(command);
+    const displayText = withUploadedAttachments(command.text, command.attachments, session.homeDir);
     const userMessage: ChatMessage | undefined = silentTrigger
       ? undefined
       : {
           messageId: userId,
           ...(command.messageId ? { clientMessageId: command.messageId } : {}),
           role: "user",
-          content: [{ type: "text", text: command.text }],
+          content: [{ type: "text", text: displayText }],
           timestamp: startedAt,
         };
     const run: ActiveRun = {
@@ -1225,13 +1228,9 @@ export class BotForemanBackend {
     let receiptStatus: Receipt["status"] = "success";
     try {
       const { images, nonImagePaths } = await loadImageAttachments(command.attachments);
-      const allPaths = command.attachments ?? [];
       const rawBasePrompt = internalPromptOverride ?? command.text;
       const basePrompt = await session.manager.expandSkillPrompt(rawBasePrompt);
-      const promptWithAttachments =
-        allPaths.length > 0
-          ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`
-          : basePrompt;
+      const promptWithAttachments = botPromptWithAttachments(basePrompt, command.attachments, nonImagePaths);
 
       const config = await session.manager.readIdentityConfig();
       if (run.stopping || this.#stopped || session.run !== run) {
@@ -1261,7 +1260,7 @@ export class BotForemanBackend {
           const attachments = images.length > 0 ? images : undefined;
           const res = this.#backgroundCommands.has(command)
             ? await session.manager.promptFromBackground(promptWithAttachments, attachments)
-            : await session.manager.promptFromOwner(command.text, promptWithAttachments, attachments);
+            : await session.manager.promptFromOwner(command.text, promptWithAttachments, attachments, displayText);
 
           // Auto-mode may have switched providers after an authentication failure.
           if (
@@ -1827,9 +1826,9 @@ export class BotForemanBackend {
     const pending = managed.submitPrompt({
       commandId: params.commandId,
       messageId: params.messageId,
-      displayText: params.displayText,
+      displayText: withUploadedAttachments(params.displayText, params.attachments, session.homeDir),
       promptText: params.rawPrompt,
-      ...(params.attachments && params.attachments.length > 0 ? { attachments: params.attachments } : {}),
+      ...(params.attachments?.length ? { attachments: params.attachments, queueText: params.displayText } : {}),
       ...(params.delivery ? { delivery: params.delivery } : {}),
       silentUserBubble: params.silentUserBubble,
       prepare: async () => {
@@ -1847,15 +1846,10 @@ export class BotForemanBackend {
         if (session.engineKind === "orbis") {
           await session.manager.coreEngine.setThinkingLevel(config.thinkingLevel);
         }
-        const allPaths = params.attachments ?? [];
-        const promptWithAttachments =
-          allPaths.length > 0
-            ? `${basePrompt}\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${JSON.stringify(allPaths)}${nonImagePaths.length > 0 ? `；非图片文件：${JSON.stringify(nonImagePaths)}` : ""}]`
-            : basePrompt;
         const prepared = await session.manager.prepareManagedPrompt({
           isBackground: params.isBackground,
           displayText: params.displayText,
-          rawPrompt: promptWithAttachments,
+          rawPrompt: botPromptWithAttachments(basePrompt, params.attachments, nonImagePaths),
         });
         if (!prepared.ok) {
           return {

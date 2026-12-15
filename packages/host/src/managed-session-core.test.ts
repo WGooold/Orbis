@@ -175,8 +175,12 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
     const executedPrompts: string[] = [];
     const steeredPrompts: string[] = [];
     let allowNativeSteer = true;
+    const attachment = `/tmp/test-bot/.orbis-uploads/${"a".repeat(64)}/chart.png`;
+    const displayText = `steer me\n\n附件路径：\n${attachment}`;
+    const appendTranscript = vi.fn(async () => {});
 
     const { core, events } = createTestCore({
+      appendTranscript,
       executeTurn: async (req, driver) => {
         executedPrompts.push(req.promptText);
         if (req.promptText === "turn-1") {
@@ -200,20 +204,21 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
       const steerOk = await core.submitPrompt({
         commandId: "cmd-steer-1",
         messageId: "m-steer-1",
-        displayText: "steer me",
+        displayText, attachments: [attachment],
         promptText: "steer me",
         delivery: "steer",
         prepare: async () => ({ ok: true, promptText: "PREPARED:steer me" }),
       });
       expect(steerOk).toEqual({ ok: true, outcome: "completed", text: "" });
       expect(steeredPrompts).toEqual(["PREPARED:steer me"]);
-      expect(events.some((e) => e.type === "message.finished" && e.message.clientMessageId === "m-steer-1")).toBe(true);
+      expect(events.find(e => e.type === "message.finished" && e.message.clientMessageId === "m-steer-1"))
+        .toMatchObject({ message: { content: [{ type: "text", text: displayText }] } });
 
       // Duplicate messageId after successful native steer is deduplicated as already_delivered.
       const dupSteer = await core.submitPrompt({
         commandId: "cmd-steer-dup",
         messageId: "m-steer-1",
-        displayText: "steer me",
+        displayText, attachments: [attachment],
         promptText: "steer me",
         delivery: "steer",
       });
@@ -239,6 +244,11 @@ describe("ManagedSessionCore concurrency, lifecycle, and schema invariants", () 
       const fallbackOutcome = await steerFallbackPromise;
       expect(fallbackOutcome).toEqual({ ok: true, outcome: "completed", text: "done:PREPARED:fallback steer" });
       expect(executedPrompts).toEqual(["turn-1", "PREPARED:fallback steer"]);
+      expect(appendTranscript).toHaveBeenNthCalledWith(1, [
+        expect.objectContaining({ role: "user", text: "turn-1" }),
+        expect.objectContaining({ role: "user", text: displayText }),
+        expect.objectContaining({ role: "assistant", text: "done:turn-1" }),
+      ]);
     } finally {
       await core.close();
     }

@@ -8,6 +8,15 @@ const ATTACHMENT_SUFFIX_AGY_LEGACY = "\n\nAttachments (local paths): ";
 const PI_ATTACHMENT_PREFIX = "[附件] ";
 const MAX_ATTACHMENTS_PER_MESSAGE = 32;
 
+export function withUserAttachments(text: string, paths?: readonly string[]): string {
+  return paths?.length ? text + ATTACHMENT_SUFFIX_ZH + paths.join("\n") : text;
+}
+
+/** Bot prompts may also mention local files that aren't mobile uploads. Keep those model-only. */
+export function withUploadedAttachments(text: string, paths: readonly string[] | undefined, cwd: string): string {
+  return withUserAttachments(text, paths?.filter(path => uploadedAttachmentPath(path, cwd)));
+}
+
 type ResolvedRef = { referenceId: string; key: string };
 
 /**

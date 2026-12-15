@@ -71,6 +71,31 @@ async function setup() {
   return { backend, manager, runtimeId, botId: manager.botId, emit, prompt, finishBusy, nextReply, events, send, snapshot, sync, states };
 }
 
+it("keeps queued Bot uploads in the bubble and out of owner text and delivery previews", async () => {
+  const { backend, manager, runtimeId, finishBusy, nextReply, events, snapshot, prompt } = await setup();
+  const prepare = vi.spyOn(manager, "prepareManagedPrompt");
+  const file = join(manager.homeDir, ".orbis-uploads", "a".repeat(64), "report.pdf");
+  const sendFile = (id: string, path = file) => backend.dispatchCommand(runtimeId, id, {
+    type: "user_message", messageId: "files", text: "看附件", attachments: [path], delivery: "followUp",
+  });
+  sendFile("first");
+  sendFile("retry");
+  sendFile("conflict", file + ".txt");
+  expect(events).toContainEqual(expect.objectContaining({ type: "command.result", commandId: "conflict", status: "message_id_conflict" }));
+  expect(snapshot().delivery.items.filter(item => item.queueId === "files")).toMatchObject([{ text: "看附件" }]);
+  finishBusy(completed);
+  (await nextReply())(completed); // A
+  (await nextReply())(completed); // B
+  const finish = await nextReply();
+  expect(prepare.mock.calls.at(-1)?.[0].displayText).toBe("看附件");
+  expect(prompt.mock.calls.at(-1)?.[0]).toContain(`透传）：${JSON.stringify([file])}`);
+  const content = [{ type: "text", text: `看附件\n\n附件路径：\n${file}` }];
+  expect(snapshot().chat.live?.messages.find(row => row.message.clientMessageId === "files")?.message.content).toEqual(content);
+  finish(completed);
+  await vi.waitFor(() => expect(events.filter(e => e.type === "message.finished" && e.message.clientMessageId === "files"))
+    .toMatchObject([{ message: { content } }]));
+});
+
 it("retires only the consumed Bot message while its reply is still blocked, including on resync and replay", async () => {
   const { backend, runtimeId, prompt, finishBusy, nextReply, events, send, sync, states } = await setup();
   expect(sync().waiting).toEqual(["A", "B"]);

@@ -77,6 +77,7 @@ type ActiveTurnState = {
   userMessage?: ChatMessage;
   assistant?: ChatMessage;
   assistantText: string;
+  steered: BotCoreTranscriptMessage[];
   subTurnPersisted: { messageId: string; entryId: string }[];
   hasCommittedSubTurn: boolean;
   delivered: boolean;
@@ -686,6 +687,7 @@ export class ManagedSessionCore {
         };
       }
       if (this.#activeTurn && this.#options.steerInFlight) {
+        const turn = this.#activeTurn;
         const injected = await this.#options.steerInFlight(effectiveRequest);
         if (this.#closed || this.#turnEpoch !== epoch) {
           if (request.commandId && !this.#closed) this.emitCommandResult(request.commandId, "cancelled");
@@ -703,6 +705,9 @@ export class ManagedSessionCore {
               content: [{ type: "text", text: request.displayText || request.promptText }],
               timestamp: Date.now(),
             };
+            const record = { role: "user" as const, text: request.displayText || request.promptText, timestamp: steerMsg.timestamp };
+            if (this.#activeTurn === turn) turn.steered.push(record);
+            else void this.#options.transcript.appendMany?.([record]).catch(() => undefined);
             const entryId = appendEntry(this.#entries, steerMsg);
             this.#emit({ type: "message.finished", message: steerMsg });
             this.#source?.reconcile(this.#entries, entryId, [{ entryId, messageId: steerMsg.messageId }]);
@@ -760,6 +765,7 @@ export class ManagedSessionCore {
       request,
       ...(userMessage ? { userMessage } : {}),
       assistantText: "",
+      steered: [],
       subTurnPersisted: [],
       hasCommittedSubTurn: false,
       delivered: false,
@@ -1278,12 +1284,13 @@ export class ManagedSessionCore {
 
     // Persist concise mirror for 0-Token standby recovery after Host restart.
     const finalText = (outcome.text || turn.assistantText).trim();
-    if (!this.#closed && finalText && this.#options.transcript.appendMany) {
+    if (!this.#closed && (finalText || turn.steered.length) && this.#options.transcript.appendMany) {
       const records: BotCoreTranscriptMessage[] = [];
       if (!turn.request.silentUserBubble && turn.request.displayText.trim()) {
         records.push({ role: "user", text: turn.request.displayText, timestamp: turn.startedAt });
       }
-      records.push({ role: "assistant", text: finalText, timestamp: endedAt });
+      records.push(...turn.steered);
+      if (finalText) records.push({ role: "assistant", text: finalText, timestamp: endedAt });
       void this.#options.transcript.appendMany(records).catch(() => undefined);
     }
 
@@ -1419,7 +1426,7 @@ export class ManagedSessionCore {
     const ev: QueueEvent = {
       type: "message.queued",
       queueId: item.id,
-      text: (item.request.displayText || item.request.promptText).slice(0, 4096),
+      text: (item.request.queueText ?? (item.request.displayText || item.request.promptText)).slice(0, 4096),
       delivery: item.delivery,
       state,
       ...(error ? { error } : {}),

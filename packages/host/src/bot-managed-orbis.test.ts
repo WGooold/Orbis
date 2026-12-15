@@ -66,6 +66,33 @@ describe("BotManagedOrbisSession (ADR-0115 Phase 4)", () => {
     await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
+  it("restores uploads from the built-in engine's native model transcript without replaying context", async () => {
+    const botHome = join(tmpdir(), "bot-home");
+    const file = join(botHome, ".orbis-uploads", "a".repeat(64), "plan.pdf");
+    const { engine, modelResolver } = createFakeOrbisCore(async () => { throw new Error("unexpected prompt"); });
+    const paths = JSON.stringify([file]);
+    vi.mocked(engine.readPersistedTranscript).mockResolvedValue([{
+      role: "user", timestamp: 1,
+      text: `[Orbis Bot 上下文更新]\n记忆\n[上下文更新结束]\n\n看计划\n\n[用户附带的本机文件绝对路径（可在 dispatch_worker / send_to_worker 的 attachments 参数中透传）：${paths}；非图片文件：${paths}]`,
+    }]);
+    const managed = new BotManagedOrbisSession({ botId: "default", botHome, engine, modelResolver });
+    const events: RuntimeEvent[] = [];
+    managed.attachHost({
+      onEvent: ev => events.push(ev), onMetadataChange: () => {},
+      getBotIdentity: () => ({ botName: "Bot", homeDir: botHome, hostname: "host", notices: [] }),
+      getSkillCommands: () => [],
+    });
+    try {
+      await managed.hydrate();
+      managed.dispatchCommand("sync", { type: "session.sync", sessionId: "orbis-bot", syncId: "s", range: "preview" });
+      const snap = events.find(e => e.type === "session.snapshot");
+      expect(snap?.entries[0]?.data.message).toMatchObject({ content: [{ type: "text", text: `看计划\n\n附件路径：\n${file}` }] });
+      expect(engine.prompt).not.toHaveBeenCalled();
+    } finally {
+      await managed.close();
+    }
+  });
+
   // Built-in OrbisCore engine delivers segmentation, contextUsage, compaction activity, and ToolContentStore full tool reads.
   it("delivers wire segmentation, contextUsage, compaction activity, and on-demand tool content reads", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-bot-managed-orbis-"));
