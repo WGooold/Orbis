@@ -3668,9 +3668,14 @@ ApplicationWindow {
                                                 }
                                                 ActionButton {
                                                     objectName: "agyRetryCredential"; text: "重新检测"
-                                                    visible: !agyCard.signingIn && !agyCard.addingAccount && (agyCard.source !== "none" || agyCard.verification !== "")
-                                                    enabled: host.bridgeReady && !agyCard.checking
-                                                    onClicked: host.retryAgySetup()
+                                                    readonly property bool missingCli: host.agySetup.installed === false
+                                                    visible: !agyCard.signingIn && !agyCard.addingAccount && (missingCli || agyCard.source !== "none" || agyCard.verification !== "")
+                                                    loading: missingCli && window.activityKinds.indexOf("agents") >= 0
+                                                    enabled: host.bridgeReady && !agyCard.checking && !loading
+                                                    onClicked: {
+                                                        if (missingCli) host.detectAgents(false)
+                                                        else host.retryAgySetup()
+                                                    }
                                                 }
                                                 ActionButton {
                                                     objectName: "agyRemoveCredential"; text: agyCard.appliedGoogle && agyCard.source === "saved" ? "退出 Google 账号" : "移除凭据"
