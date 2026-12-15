@@ -3718,7 +3718,6 @@ internal fun OrbisBotChatDecisionDock(
 @Composable
 internal fun BotWorkspacePages(
     botId: String? = null,
-    startupPending: Boolean = false,
     requestedWorkbench: Boolean?,
     onPageRequestConsumed: () -> Unit,
     onOpenDrawer: (() -> Unit)? = null,
@@ -3813,7 +3812,7 @@ internal fun BotWorkspacePages(
                     AnimatedContent(
                         targetState = botId ?: "default",
                         transitionSpec = {
-                            if (startupPending) {
+                            if (initialState == "default") {
                                 androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
                             } else {
                                 val fadeOutMs = InteractionMotion.duration(InteractionMotion.FadeOut)
@@ -3850,7 +3849,6 @@ internal fun OrbisBotWorkspaceScreen(
     onOpenExternalSession: ((String) -> Unit)? = null,
     onOpenDrawer: (() -> Unit)? = null,
     showDrawerButton: Boolean = false,
-    onStartupReady: ((ChatPresentationIdentity) -> Unit)? = null,
 ) {
     val snap = state.botSnapshot
     var autoWokenSessionKey by rememberSaveable(state.hostId, snap?.botId) { mutableStateOf<String?>(null) }
@@ -3876,7 +3874,6 @@ internal fun OrbisBotWorkspaceScreen(
     key(state.hostId) {
         BotWorkspacePages(
             botId = snap?.botId,
-            startupPending = onStartupReady != null,
             requestedWorkbench = requestedWorkbench,
             onPageRequestConsumed = onPageRequestConsumed,
             onOpenDrawer = if (showDrawerButton) onOpenDrawer else null,
@@ -3919,6 +3916,7 @@ internal fun OrbisBotWorkspaceScreen(
                 botSnapshot = snap,
                 botBusy = state.botBusy,
                 botError = state.botError,
+                disconnected = state.connection == RelayConnection.OFFLINE,
             )
 
             // A Bot snapshot and its first transcript are one destination, not two
@@ -3938,7 +3936,6 @@ internal fun OrbisBotWorkspaceScreen(
                             onAbandonLaunch = onAbandonLaunch,
                             isBotMainChat = true,
                             overrideRuntimeId = activeRt.runtimeId,
-                            onStartupReady = onStartupReady,
                             botChipScrollState = botChipScrollState,
                             onOpenBotSettings = onOpenBotSettings,
                             onOpenBotDrawer = onOpenDrawer,
@@ -3983,7 +3980,10 @@ private fun OrbisBotColdChat(
     }
 
     val waking = phase == BotChatPresentationPhase.Loading
+    val disconnected = phase == BotChatPresentationPhase.Disconnected
     val loadingStatusText = when {
+        state.connection == RelayConnection.ONLINE && !state.e2eReady ->
+            L10n.tr("正在等待电脑连接：请确认电脑上的 Orbis Host 已打开，APP 会自动重连")
         !state.e2eReady -> L10n.tr("正在连接电脑…")
         activeBotRuntime != null -> L10n.tr("正在加载会话…")
         else -> L10n.tr("正在启动 Bot…")
@@ -4113,7 +4113,47 @@ private fun OrbisBotColdChat(
                 }
             },
         ) { innerPadding ->
-            if (waking) {
+            if (disconnected) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp, vertical = 32.dp)
+                        .testTag("orbis-bot-disconnected"),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    OrbisBotCharacterAvatar(
+                        avatarId = snap?.avatarId,
+                        status = "failed",
+                        size = 64.dp,
+                        showStatusDot = true,
+                        ringColor = palette.material.base,
+                        animated = false,
+                    )
+                    Text(
+                        L10n.tr("电脑未连接，请重新连接"),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.ink,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        L10n.tr("暂时无法连接电脑，请检查网络并确认电脑上的 Orbis Host 已打开"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.muted,
+                        textAlign = TextAlign.Center,
+                    )
+                    NeumorphTextButton(
+                        text = L10n.tr("重新连接"),
+                        onClick = model::retryFeedbackConnection,
+                        filled = true,
+                        dismissOnClick = false,
+                        modifier = Modifier.testTag("orbis-bot-disconnected-retry"),
+                    )
+                }
+            } else if (waking) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

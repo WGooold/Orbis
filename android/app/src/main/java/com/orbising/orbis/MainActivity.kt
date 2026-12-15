@@ -393,8 +393,6 @@ internal fun RemoteApp(
     // already loaded its pairing inventory synchronously, before first composition.
     val appearsPaired = model.hasActiveRelayPairing() || hosts.isNotEmpty() || state.deviceId != null ||
         state.connection != RelayConnection.OFFLINE
-    val startupPending = model.startup.pending(appearsPaired, OrbisAppModeState.current)
-    var readyBotPage by remember { mutableStateOf<ChatPresentationIdentity?>(null) }
     // 添加电脑：已经配对过也能再扫一台；取消只是回主界面，不动已有连接。
     var addingHost by rememberSaveable { mutableStateOf(false) }
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
@@ -450,26 +448,6 @@ internal fun RemoteApp(
     val activeBotRuntime = remember(state.runtimes, state.botSnapshot) {
         resolveEffectiveBotRuntime(state.runtimes, state.botSnapshot)
     }
-    if (startupPending) {
-        val pageReady = activeBotRuntime?.let { rt ->
-            state.ownsBotComposer(rt.runtimeId, rt.sessionId) && readyBotPage == ChatPresentationIdentity(
-                state.hostId, rt.runtimeId, rt.sessionId, state.sessionBranchGenerations[rt.runtimeId] ?: 0,
-            )
-        } ?: (resolveBotChatPresentationPhase(false, false, state.e2eReady, state.supportsHostBot,
-            state.botSnapshot, state.botBusy, state.botError) != BotChatPresentationPhase.Loading)
-        val destination = resolveAppStartupDestination(
-            appearsPaired, OrbisAppModeState.current, state.homeDirectoryReceived, state.supportsHostBot,
-            state.botSnapshot, botContentReady = pageReady && !state.botBusy,
-            classicRestorePending = state.awaitingInitialRestore,
-        )
-        val settled = when (destination) {
-            AppStartupDestination.Loading -> false
-            AppStartupDestination.Pairing -> true
-            AppStartupDestination.Classic -> homeTab != HomeTab.Bot
-            AppStartupDestination.Bot -> homeTab == HomeTab.Bot
-        }
-        if (settled) SideEffect { model.startup.finish() }
-    } else SideEffect { model.startup.finish() }
     fun switchRootTab(nextTab: HomeTab) {
         cancelLaunchIntro()
         viewingBotWorkerOverlay = false
@@ -663,8 +641,7 @@ internal fun RemoteApp(
             }
             Box(Modifier.weight(1f).fillMaxWidth().then(bottomConsumeModifier)) {
                 androidx.compose.animation.AnimatedContent(targetState = homeTab, transitionSpec = {
-                    if (startupPending) androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
-                    else (fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) +
+                    (fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) +
                         androidx.compose.animation.slideInVertically(tween(InteractionMotion.duration(InteractionMotion.FadeIn), delayMillis = InteractionMotion.duration(InteractionMotion.FadeOut))) { 8 })
                         .togetherWith(fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut))))
                         .using(null)
@@ -676,7 +653,6 @@ internal fun RemoteApp(
                             state = state,
                             model = model,
                             activeBotRuntime = activeBotRuntime,
-                            onStartupReady = if (startupPending) { page -> readyBotPage = page } else null,
                             requestedWorkbench = requestedWorkbench,
                             onPageRequestConsumed = { requestedWorkbench = null },
                             firstDraftSend = firstDraftSend,
@@ -770,9 +746,8 @@ internal fun RemoteApp(
         (state.selectedRuntimeId == null || isSelectedAnyBotMainRuntime(state.selectedRuntimeId, activeBotRuntime.runtimeId, state.runtimes, state.botSnapshot)) &&
         state.selectedOfflineSessionId == null &&
         !addingHost && !allDownloadsOpen && !resourcesOpen && !sessionsOverlayOpen && !providersOverlayOpen && !settingsOverlayOpen
-    // Don't even mount a stale Classic page: its exit animation could otherwise
-    // outlive the startup cover when the first Bot page is already cached.
-    val deferRestoredChat = startupPending && effectiveBotMode && !viewingBotWorkerOverlay
+    // Don't mount a stale Classic page over Bot root before device.ready arrives.
+    val deferRestoredChat = !state.homeDirectoryReceived && effectiveBotMode && !viewingBotWorkerOverlay
     val overlayLayers = resolveHomeOverlayLayers(
         launchIntroActive = launchIntro != null,
         addingHost = addingHost,
@@ -811,8 +786,6 @@ internal fun RemoteApp(
             } else null,
         )
         else -> RemoteAppShellFrame(
-            startupPending = startupPending,
-            onContinue = model.startup::finish,
             permanentDirectory = permanentDirectory,
             sidebar = {
                 RemoteAppPermanentDirectory(
@@ -955,7 +928,7 @@ internal fun RemoteApp(
                             },
                             open = topPage != null,
                             contentKey = topPage,
-                            animateEnter = !startupPending,
+                            animateEnter = true,
                             canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
                             expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
                         ) {
@@ -1027,8 +1000,6 @@ internal fun RemoteApp(
 
 @Composable
 private fun RemoteAppShellFrame(
-    startupPending: Boolean,
-    onContinue: () -> Unit,
     permanentDirectory: Boolean,
     sidebar: @Composable () -> Unit,
     main: @Composable () -> Unit,
@@ -1036,24 +1007,10 @@ private fun RemoteAppShellFrame(
     // 所有首页下一级整页共用导航容器；根配对和 sheet 保持独立的呈现方式（M14）。
     // 首页始终留在同一个组合位置，返回后立即可点。
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-        // Keep the subtree composed for runtime binding, history reads and row projection.
-        Row(Modifier.fillMaxSize().then(if (startupPending) Modifier.clearAndSetSemantics {} else Modifier)) {
+        Row(Modifier.fillMaxSize()) {
             if (permanentDirectory) sidebar()
             Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.TopCenter) {
                 main()
-            }
-        }
-        if (startupPending) {
-            var offerExit by remember { mutableStateOf(false) }
-            // Give offline users access to connection controls; never time out into a guessed page.
-            LaunchedEffect(Unit) { delay(8_000); offerExit = true }
-            Box(Modifier.fillMaxSize().testTag("bot-startup").background(MaterialTheme.colorScheme.surface).pointerInput(Unit) {
-                awaitPointerEventScope { while (true) awaitPointerEvent().changes.forEach { it.consume() } }
-            }, contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                if (offerExit) TextButton(onClick = onContinue, modifier = Modifier.offset(y = 56.dp)) {
-                    Text(L10n.tr("继续"))
-                }
             }
         }
     }
@@ -2191,7 +2148,6 @@ internal fun ChatScreen(
     showBotDrawerButton: Boolean = false,
     onOpenWorkbench: () -> Unit = {},
     onBackOverride: (() -> Unit)? = null,
-    onStartupReady: ((ChatPresentationIdentity) -> Unit)? = null,
 ) {
     val runtimeId = overrideRuntimeId ?: state.selectedRuntimeId ?: return
     val actionHaptic = rememberActionHaptic()
@@ -2294,15 +2250,6 @@ internal fun ChatScreen(
     val displayReadPending = refreshTasksPending || firstRead?.phase?.active == true
     val botFirstPageFailed = isBotMainChat && (firstReadError != null || projectionError != null ||
         (!displayReadPending && (conversation.chatSyncError != null || runtimeId in state.sessionSyncFailures)))
-    if (onStartupReady != null && ownsComposer && botFirstPageReady(
-            hasRows = chatItems.isNotEmpty(),
-            hasUnprojectedContent = currentProjection == null,
-            confirmed = conversation.hasLiveSnapshot && conversation.sourceReady && !conversation.isChatSyncing &&
-                !displayReadPending && runtimeId !in state.sessionSyncRequests,
-            failed = botFirstPageFailed,
-        )) {
-        SideEffect { onStartupReady(presentationIdentity) }
-    }
     val awaitingInitialChatSync = chatItems.isEmpty() && !conversation.hasLiveSnapshot && !botFirstPageFailed && firstReadError == null &&
         (displayReadPending || runtimeId in state.sessionSyncRequests || !state.e2eReady || (state.e2eReady && runtime != null))
     var showChatSyncPlaceholder by remember(runtimeId) { mutableStateOf(false) }

@@ -2636,6 +2636,7 @@ struct OrbisChatLoadingSkeleton: View {
                     Text(statusText)
                         .font(.orbisCaption(.medium))
                         .foregroundStyle(p.secondary)
+                        .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.bottom, 4)

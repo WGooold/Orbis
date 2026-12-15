@@ -87,7 +87,6 @@ internal interface SharedWorkspaceTestHarness {
  * [HostPairingStore] — two records with one `hostId` would open two sockets to the same Host.
  */
 class RemoteViewModel(application: Application) : AndroidViewModel(application) {
-    internal val startup = AppStartupGate()
     private val pairings = HostPairingStore(application)
     private val legacyCredentials = CredentialStore(application)
     private val legacyIdentity = E2eIdentityStore(application)

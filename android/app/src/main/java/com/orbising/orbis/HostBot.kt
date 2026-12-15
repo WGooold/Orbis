@@ -59,30 +59,19 @@ internal fun RemoteState.prefersBotHome(mode: OrbisAppMode) = resolveEffectiveBo
     mode, supportsHostBot, botSnapshot, homeDirectoryReceived, lastConfirmedBotAvailability,
 )
 
-// Owned by the ViewModel, not a composition or a saved preference. A new process
-// runs the gate again, while an Activity recreation keeps a completed launch.
-internal class AppStartupGate {
-    private val finished = androidx.compose.runtime.mutableStateOf(false)
-    fun pending(paired: Boolean, mode: OrbisAppMode) = !finished.value && paired && mode == OrbisAppMode.Bot
-    fun finish() { finished.value = true }
-}
-
-// Launch only: reconnects must not cover an already visible page. The encrypted
-// transport can be up before the authenticated device.ready directory (ADR-0064).
+// Launch routing depends only on local persisted state so offline/slow hosts
+// never trap the app behind a full-screen blocker.
 internal enum class AppStartupDestination { Loading, Pairing, Classic, Bot }
 
 internal fun resolveAppStartupDestination(
-    paired: Boolean?, mode: OrbisAppMode, capabilitiesKnown: Boolean, supportsHostBot: Boolean,
-    botSnapshot: HostBotSnapshotUi?, botContentReady: Boolean, classicRestorePending: Boolean = false,
+    paired: Boolean?, mode: OrbisAppMode, capabilitiesKnown: Boolean = false, supportsHostBot: Boolean = false,
+    botSnapshot: HostBotSnapshotUi? = null, botContentReady: Boolean = false, classicRestorePending: Boolean = false,
 ): AppStartupDestination = when {
     paired == null -> AppStartupDestination.Loading
     !paired -> AppStartupDestination.Pairing
     mode != OrbisAppMode.Bot -> AppStartupDestination.Classic
-    !capabilitiesKnown -> AppStartupDestination.Loading
-    !supportsHostBot || botSnapshot?.enabled == false ->
-        if (classicRestorePending) AppStartupDestination.Loading else AppStartupDestination.Classic
-    botContentReady -> AppStartupDestination.Bot
-    else -> AppStartupDestination.Loading
+    capabilitiesKnown && (!supportsHostBot || botSnapshot?.enabled == false) -> AppStartupDestination.Classic
+    else -> AppStartupDestination.Bot
 }
 
 // Never interpret a worker's previous empty projection as a confirmed empty page.
@@ -91,6 +80,7 @@ internal fun botFirstPageReady(hasRows: Boolean, hasUnprojectedContent: Boolean,
 
 internal enum class BotChatPresentationPhase {
     ActiveChat,
+    Disconnected,
     Loading,
     Error,
     ColdEmpty,
@@ -99,7 +89,8 @@ internal enum class BotChatPresentationPhase {
 /**
  * Prevents the Bot page from flashing the default welcome/cold shell while
  * connecting, fetching the initial snapshot, waking an existing session, or
- * binding the active Bot runtime to ChatScreen.
+ * binding the active Bot runtime to ChatScreen. Surfaces [BotChatPresentationPhase.Disconnected]
+ * directly when the host is offline instead of spinning indefinitely.
  */
 internal fun resolveBotChatPresentationPhase(
     hasReadyChat: Boolean,
@@ -109,8 +100,10 @@ internal fun resolveBotChatPresentationPhase(
     botSnapshot: HostBotSnapshotUi?,
     botBusy: Boolean,
     botError: String?,
+    disconnected: Boolean = false,
 ): BotChatPresentationPhase {
     if (hasReadyChat) return BotChatPresentationPhase.ActiveChat
+    if (disconnected && !connected) return BotChatPresentationPhase.Disconnected
     if (hasActiveRuntime) return BotChatPresentationPhase.Loading
     if (botBusy) return BotChatPresentationPhase.Loading
     if (!botError.isNullOrBlank()) return BotChatPresentationPhase.Error

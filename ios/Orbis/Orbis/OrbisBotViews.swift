@@ -3372,7 +3372,6 @@ struct OrbisBotWorkspaceView: View {
     @State private var coldInput = ""
     @State private var coldFormation: BotFormationPreset = .auto
     @State private var formationCoordinator = OrbisBotFormationCoordinator()
-    var onStartupReady: ((ChatPageIdentity) -> Void)? = nil
     var pageCovered = false
     @Binding var page: BotWorkspacePage?
     @Environment(\.orbisReduceMotion) private var reduceMotion
@@ -3425,26 +3424,9 @@ struct OrbisBotWorkspaceView: View {
             supportsHostBot: store.supportsHostBot,
             botSnapshot: store.botSnapshot,
             botBusy: store.botBusy,
-            botError: store.botError
+            botError: store.botError,
+            disconnected: store.connection == .offline || store.connection == .error
         )
-    }
-
-    private var startupPage: ChatPageIdentity? {
-        guard !store.botBusy else { return nil }
-        let target = store.chatScreens.actions.target
-        switch chatPhase(hasReadyChat: boundBotRuntime != nil) {
-        case .loading: return nil
-        case .error, .coldEmpty: return target.pageIdentity
-        case .activeChat:
-            let transcript = store.chatScreens.transcript
-            guard transcript.target == target, botFirstPageReady(
-                hasRows: !transcript.transcript.rows.isEmpty,
-                hasUnprojectedContent: transcript.hasUnprojectedContent,
-                confirmed: transcript.hasConfirmedBaseline && !transcript.syncing && !transcript.historyLoading,
-                failed: transcript.historyError != nil && !transcript.historyLoading
-            ) else { return nil }
-            return target.pageIdentity
-        }
     }
 
     @ViewBuilder private var chatPage: some View {
@@ -3524,15 +3506,7 @@ struct OrbisBotWorkspaceView: View {
     }
 
     @ViewBuilder private var pages: some View {
-        if let onStartupReady {
-            // ScrollView and its UIKit descendants publish their own accessibility
-            // trees. Don't create either page behind the cover. The workspace's
-            // selection/wake observers below still drive the first projection.
-            Color.clear.accessibilityHidden(true)
-                .onChange(of: startupPage, initial: true) { _, page in
-                    if let page { onStartupReady(page) }
-                }
-        } else if UIDevice.current.userInterfaceIdiom == .phone {
+        if UIDevice.current.userInterfaceIdiom == .phone {
             // Native paging leaves vertical transcript scrolls and nested horizontal content to UIKit.
             GeometryReader { size in
                 ScrollView(.horizontal) {
@@ -3546,7 +3520,7 @@ struct OrbisBotWorkspaceView: View {
                                     .scaleEffect(reduceMotion || phase.isIdentity ? 1 : 0.965)
                                     .opacity(reduceMotion || phase.isIdentity ? 1 : 0.88)
                             }
-                            .animation(reduceMotion || onStartupReady != nil ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
+                            .animation(reduceMotion || store.botSnapshot == nil ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
                         workbench
                             .frame(width: size.size.width, height: size.size.height)
                             .id(BotWorkspacePage.workbench)
@@ -3567,7 +3541,7 @@ struct OrbisBotWorkspaceView: View {
             ZStack {
                 chatPage.opacity(page == .workbench ? 0 : 1).allowsHitTesting(page != .workbench)
                     .accessibilityHidden(page == .workbench)
-                    .animation(reduceMotion || onStartupReady != nil ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
+                    .animation(reduceMotion || store.botSnapshot == nil ? nil : InteractionMotion.panel, value: store.botSnapshot?.botId)
                 workbench.opacity(page == .workbench ? 1 : 0).allowsHitTesting(page == .workbench)
             }
             .animation(reduceMotion ? nil : .orbisCollapse, value: page)
@@ -3629,7 +3603,7 @@ struct OrbisBotWorkspaceView: View {
             }
         }
         .onChange(of: store.selectedRuntimeId) { _, selected in
-            if selected == nil || onStartupReady != nil, let rid = activeBotRuntime?.runtimeId, selected != rid {
+            if selected == nil, let rid = activeBotRuntime?.runtimeId, selected != rid {
                 store.selectRuntime(rid)
             }
         }
@@ -3667,7 +3641,11 @@ struct OrbisBotWorkspaceView: View {
     @ViewBuilder
     private func coldShell(palette: OrbisPalette, snap: HostBotSnapshotUi?, phase: BotChatPresentationPhase) -> some View {
         let waking = phase == .loading
+        let disconnected = phase == .disconnected
         let loadingStatusText: String = {
+            if store.connection == .online {
+                return L10n.tr("正在等待电脑连接：请确认电脑上的 Orbis Host 已打开，APP 会自动重连")
+            }
             if store.connection != .secured { return L10n.tr("正在连接电脑…") }
             if activeBotRuntime != nil { return L10n.tr("正在加载会话…") }
             return L10n.tr("正在连接 {0}…", snap?.name ?? "Orbis Bot")
@@ -3683,7 +3661,7 @@ struct OrbisBotWorkspaceView: View {
         ]
 
         let coldBannerMessage: String? = {
-            guard !waking, let snap else { return nil }
+            guard !waking, !disconnected, let snap else { return nil }
             if snap.engineKind == "orbis" {
                 return snap.modelReady ? nil : L10n.tr("未配置模型，工作台与审批功能仍可正常使用")
             }
@@ -3712,7 +3690,34 @@ struct OrbisBotWorkspaceView: View {
 
             ScrollView {
                 VStack(spacing: 14) {
-                    if waking {
+                    if disconnected {
+                        Image(systemName: "wifi.slash")
+                            .font(.system(size: 32, weight: .medium))
+                            .foregroundStyle(store.connection == .error ? palette.error : palette.warning)
+                            .padding(.top, 24)
+                        VStack(spacing: 6) {
+                            Text(L10n.tr("电脑未连接，请重新连接"))
+                                .font(.orbisTitle())
+                                .foregroundStyle(palette.text)
+                                .multilineTextAlignment(.center)
+                            Text(L10n.tr("暂时无法连接电脑，请检查网络并确认电脑上的 Orbis Host 已打开"))
+                                .font(.orbisCaption())
+                                .foregroundStyle(palette.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        Button {
+                            store.reconnectSelectedHost()
+                        } label: {
+                            Text(L10n.tr("重新连接"))
+                                .font(.orbisLabel(.semibold))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 20)
+                                .frame(minHeight: 48)
+                                .neuSurface(inset: false, radius: OrbisRadius.control)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("orbis-bot-disconnected-retry")
+                    } else if waking {
                         OrbisChatLoadingSkeleton(statusText: loadingStatusText)
                             .accessibilityIdentifier("orbis-bot-loading-skeleton")
                     } else if let err = store.botError, !err.isEmpty {

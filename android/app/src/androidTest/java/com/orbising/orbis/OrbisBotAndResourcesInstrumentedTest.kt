@@ -592,7 +592,9 @@ class OrbisBotAndResourcesInstrumentedTest {
 
 
     // BOT-STARTUP-01: exercise the actual composed shell and asynchronous projection, not only
-    // the phase reducer. A restored native selection must stay behind the same launch surface.
+    // Local-first Bot startup never blocks the shell behind a full-screen cover:
+    // the drawer and disconnected/connecting status are immediately interactive on frame 0,
+    // no Classic tab or cold-empty welcome screen flashes, and active chat appears cleanly.
     @Test
     fun botStartupRevealsOnlyTheBoundFirstPage() {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "bot-startup")
@@ -602,44 +604,41 @@ class OrbisBotAndResourcesInstrumentedTest {
         val native = RuntimeSummary("native", "Native", "/repo", "idle", sessionId = "user")
         val snap = sampleBotSnapshot()
         val bot = requireNotNull(resolveEffectiveBotRuntime(emptyMap(), snap))
-        var state by mutableStateOf(RemoteState(hostId = "host", deviceId = "paired"))
+        var state by mutableStateOf(RemoteState(hostId = "host", deviceId = "paired", connection = RelayConnection.OFFLINE))
         try {
             OrbisAppModeState.select(app, OrbisAppMode.Bot)
             compose.setContent { OrbisTheme(darkTheme = false) { RemoteApp(state, emptyList(), null, false, model) } }
             val cover = compose.onNodeWithTag("bot-startup")
             val menu = compose.onNodeWithTag("orbis-bot-drawer-btn")
-            fun loading() {
-                cover.assertIsDisplayed()
-                menu.assertDoesNotExist()
-                compose.onNodeWithTag("home-tab-chat").assertDoesNotExist()
-            }
-            loading()
-            compose.runOnIdle { state = state.copy(e2eReady = true) }
-            loading()
+            cover.assertDoesNotExist()
+            menu.assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-disconnected").assertIsDisplayed()
+            compose.onNodeWithTag("orbis-bot-disconnected-retry").assertIsDisplayed()
+            compose.onNodeWithTag("home-tab-chat").assertDoesNotExist()
+            compose.runOnIdle { state = state.copy(connection = RelayConnection.ONLINE, e2eReady = false) }
+            compose.onNodeWithTag("orbis-bot-loading-skeleton").assertIsDisplayed()
+            menu.assertIsDisplayed()
             compose.runOnIdle {
-                state = state.copy(supportsHostBot = true, runtimes = mapOf(native.runtimeId to native),
+                state = state.copy(e2eReady = true, supportsHostBot = true, runtimes = mapOf(native.runtimeId to native),
                     selectedRuntimeId = native.runtimeId).withReadyHomeFixture()
             }
-            loading()
+            compose.onNodeWithTag("orbis-bot-loading-skeleton").assertIsDisplayed()
+            compose.onNodeWithTag("home-tab-chat").assertDoesNotExist()
             compose.runOnIdle {
                 state = state.copy(botSnapshot = snap, runtimes = state.runtimes + (bot.runtimeId to bot), botBusy = true)
             }
-            loading()
-            compose.runOnIdle {
-                state = state.copy(selectedRuntimeId = bot.runtimeId, botBusy = false,
-                    conversations = mapOf(bot.runtimeId to RuntimeConversation(hasLiveSnapshot = true, isChatSyncing = true)))
-            }
-            loading()
+            compose.onNodeWithTag("orbis-bot-loading-skeleton").assertIsDisplayed()
             compose.runOnIdle {
                 val message = ChatMessage("first", "user", listOf(RemoteContent("text", "Bot first message")), 1)
-                state = state.copy(conversations = mapOf(bot.runtimeId to RuntimeConversation(
-                    messages = listOf(message), hasLiveSnapshot = true)))
+                state = state.copy(selectedRuntimeId = bot.runtimeId, botBusy = false,
+                    conversations = mapOf(bot.runtimeId to RuntimeConversation(
+                        messages = listOf(message), hasLiveSnapshot = true)))
             }
-            compose.waitUntil(5_000) { compose.onAllNodesWithTag("bot-startup").fetchSemanticsNodes().isEmpty() }
             menu.assertIsDisplayed()
             compose.onNodeWithText("Bot first message").assertIsDisplayed()
             compose.runOnIdle { state = state.markReconnecting() }
             cover.assertDoesNotExist()
+            menu.assertIsDisplayed()
         } finally {
             OrbisAppModeState.select(app, OrbisAppMode.DEFAULT)
             owner.clear()

@@ -41,8 +41,7 @@ private struct NavigationRoot: View, Equatable {
     @StateObject private var navigation = OrbisPageStack<AppPage>()
     @State private var homeSelecting = false
     @State private var startupPending = true
-    @State private var readyBotPage: ChatPageIdentity?
-    @State private var offerStartupExit = false
+    @State private var offerStartupRetry = false
     @State private var rootTab: RootTab = .chat
     @State private var botPage: BotWorkspacePage? = .chat
     @State private var pendingBotOpen: BotWorkspaceOpen?
@@ -345,7 +344,7 @@ private struct NavigationRoot: View, Equatable {
         .onChange(of: facts.activationRevision) { _, _ in
             // A recovered native launch may finish before Bot binding. Its ledger
             // still settles, but it must not push a second chat over the Bot root.
-            guard !startupPending || !effectiveBotMode else { return }
+            guard !(effectiveBotMode && !facts.capabilitiesKnown) else { return }
             setDrawer(false); newSessionOpen = false
             if facts.runtime != nil && !(rootTab == .bot && isEmbeddedBotSelection) {
                 navigation.replace(with: navigation.pages.contains(.sessions) ? [.sessions, .chat] : [.chat])
@@ -432,18 +431,17 @@ private struct NavigationRoot: View, Equatable {
         }
     }
 
-    // Keep the workspace coordinator alive for selection and history sync. Mount its
-    // interactive pages only when the same transaction removes the startup cover.
+    // Only hold the launch cover while local pairing inventory (Keychain) is
+    // still unconfirmed. Network/Host handshake never blocks the main shell.
     private var waitingForStartup: Bool {
         guard startupPending else { return false }
         #if DEBUG
-        if hasPreviewOverride && !ProcessInfo.processInfo.arguments.contains("--preview-bot-startup") { return false }
+        if hasPreviewOverride { return false }
         #endif
         let destination = resolveAppStartupDestination(
             paired: facts.pairingInventoryConfirmed ? !facts.pairings.isEmpty : nil,
             mode: OrbisAppModePreference.shared.mode, capabilitiesKnown: facts.capabilitiesKnown,
-            supportsHostBot: facts.supportsHostBot, botSnapshot: facts.botSnapshot,
-            botContentReady: readyBotPage == facts.target.pageIdentity && !facts.botBusy
+            supportsHostBot: facts.supportsHostBot, botSnapshot: facts.botSnapshot
         )
         switch destination {
         case .loading: return true
@@ -457,12 +455,9 @@ private struct NavigationRoot: View, Equatable {
         ZStack {
             OrbisPalette(scheme).base.ignoresSafeArea()
             ProgressView().accessibilityLabel(L10n.tr("正在加载会话…")).accessibilityIdentifier("bot-startup")
-            // A slow/offline host never silently reveals a guessed route. Let the
-            // user reach connection controls without requiring a successful sync.
-            if offerStartupExit || facts.source.connection == .error {
-                Button(facts.pairingInventoryConfirmed ? L10n.tr("继续") : L10n.tr("重试")) {
-                    if facts.pairingInventoryConfirmed { startupPending = false }
-                    else { store.retryPairingInventory() }
+            if offerStartupRetry {
+                Button(L10n.tr("重试")) {
+                    store.retryPairingInventory()
                 }.offset(y: 56)
             }
         }
@@ -470,8 +465,8 @@ private struct NavigationRoot: View, Equatable {
         .accessibilityAddTraits(.isModal)
         .transition(.identity)
         .task {
-            do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            offerStartupExit = true
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            offerStartupRetry = true
         }
     }
 
@@ -594,7 +589,6 @@ private struct NavigationRoot: View, Equatable {
                             onOpenDirectRuntime: { rt in openRuntime(rt) },
                             onOpenDrawer: effectiveBotMode ? { setDrawer(!drawerOpen) } : nil,
                             showDrawerButton: effectiveBotMode && !persistentDirectory,
-                            onStartupReady: waitingForStartup ? { readyBotPage = $0 } : nil,
                             pageCovered: !navigation.pages.isEmpty, page: $botPage
                         )
                     }

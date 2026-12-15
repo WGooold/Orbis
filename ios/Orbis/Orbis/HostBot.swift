@@ -50,20 +50,20 @@ func resolveEffectiveBotMode(
     return botSnapshot?.enabled ?? lastConfirmedBotAvailability ?? true
 }
 
-/// Only the launch surface uses this gate. Reconnects must not cover an already visible page.
-/// A secured transport is not an authenticated device.ready directory (ADR-0064).
+/// Launch routing depends only on local persisted state so offline/slow hosts
+/// never trap the app behind a full-screen blocker. Only an unconfirmed local
+/// pairing inventory (e.g. locked Keychain) holds `.loading`.
 enum AppStartupDestination: Equatable { case loading, pairing, classic, bot }
 
 func resolveAppStartupDestination(
-    paired: Bool?, mode: OrbisAppMode, capabilitiesKnown: Bool, supportsHostBot: Bool,
-    botSnapshot: HostBotSnapshotUi?, botContentReady: Bool
+    paired: Bool?, mode: OrbisAppMode, capabilitiesKnown: Bool = false, supportsHostBot: Bool = false,
+    botSnapshot: HostBotSnapshotUi? = nil, botContentReady: Bool = false
 ) -> AppStartupDestination {
     guard let paired else { return .loading }
     guard paired else { return .pairing }
     guard mode == .bot else { return .classic }
-    guard capabilitiesKnown else { return .loading }
-    guard supportsHostBot, botSnapshot?.enabled != false else { return .classic }
-    return botContentReady ? .bot : .loading
+    if capabilitiesKnown && (!supportsHostBot || botSnapshot?.enabled == false) { return .classic }
+    return .bot
 }
 
 /// A non-empty local page is useful immediately. An empty projection is authoritative
@@ -74,6 +74,7 @@ func botFirstPageReady(hasRows: Bool, hasUnprojectedContent: Bool, confirmed: Bo
 
 enum BotChatPresentationPhase: Equatable {
     case activeChat
+    case disconnected
     case loading
     case error
     case coldEmpty
@@ -81,7 +82,8 @@ enum BotChatPresentationPhase: Equatable {
 
 /// Prevents the Bot page from flashing the default welcome/cold shell while
 /// connecting, fetching the initial snapshot, waking an existing session, or
-/// binding the active Bot runtime to ChatView.
+/// binding the active Bot runtime to ChatView. Surfaces `.disconnected` directly
+/// when the host is offline or unreachable instead of spinning indefinitely.
 func resolveBotChatPresentationPhase(
     hasReadyChat: Bool,
     hasActiveRuntime: Bool,
@@ -89,9 +91,11 @@ func resolveBotChatPresentationPhase(
     supportsHostBot: Bool,
     botSnapshot: HostBotSnapshotUi?,
     botBusy: Bool,
-    botError: String?
+    botError: String?,
+    disconnected: Bool = false
 ) -> BotChatPresentationPhase {
     if hasReadyChat { return .activeChat }
+    if disconnected && !connected { return .disconnected }
     if hasActiveRuntime { return .loading }
     if botBusy { return .loading }
     if let err = botError, !err.isEmpty { return .error }

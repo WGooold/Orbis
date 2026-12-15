@@ -8,40 +8,43 @@ import org.junit.Test
 class BotStartupTest {
     private val snap = HostBotSnapshotUi(runtimeId = "orbis-bot", sessionId = "main")
 
-    // A restored native chat or a provisional runtime is not the selected Bot's first page.
-    @Test fun onlyOneRevealThroughHandshakeWakeSelectionAndProjection() {
-        val frames = mutableListOf<AppStartupDestination>()
-        fun frame(state: RemoteState, paired: Boolean? = true, confirmed: Boolean = false,
-                  pending: Boolean = false, rows: Boolean = false) {
+    // Local-first launch routing never blocks the shell on network handshakes,
+    // while keeping phase != ColdEmpty until connected + confirmed so the welcome
+    // screen never flashes before active chat.
+    @Test fun localFirstLaunchNeverBlocksOnNetworkAndNeverFlashesColdEmpty() {
+        val destinations = mutableListOf<AppStartupDestination>()
+        fun step(state: RemoteState, paired: Boolean? = true): BotChatPresentationPhase {
             val runtime = resolveEffectiveBotRuntime(state.runtimes, state.botSnapshot)
             val bound = runtime != null && state.ownsBotComposer(runtime.runtimeId, runtime.sessionId)
-            val phase = resolveBotChatPresentationPhase(bound, runtime != null, state.e2eReady,
-                state.supportsHostBot, state.botSnapshot, state.botBusy, state.botError)
+            val phase = resolveBotChatPresentationPhase(
+                bound, runtime != null, state.e2eReady, state.supportsHostBot, state.botSnapshot,
+                state.botBusy, state.botError, disconnected = state.connection == RelayConnection.OFFLINE,
+            )
             assertNotEquals(BotChatPresentationPhase.ColdEmpty, phase)
             assertTrue(state.prefersBotHome(OrbisAppMode.Bot))
-            frames += resolveAppStartupDestination(paired, OrbisAppMode.Bot, state.homeDirectoryReceived,
-                state.supportsHostBot, state.botSnapshot, phase == BotChatPresentationPhase.ActiveChat &&
-                    !state.botBusy && botFirstPageReady(rows, pending, confirmed, false))
+            destinations += resolveAppStartupDestination(paired, OrbisAppMode.Bot, state.homeDirectoryReceived,
+                state.supportsHostBot, state.botSnapshot)
+            return phase
         }
-        frame(RemoteState(), paired = null)
-        val secured = RemoteState(e2eReady = true, selectedRuntimeId = "native")
-        frame(secured)
+        assertEquals(BotChatPresentationPhase.Disconnected, step(RemoteState(), paired = null))
+        assertEquals(BotChatPresentationPhase.Disconnected, step(RemoteState(connection = RelayConnection.OFFLINE)))
+        assertEquals(BotChatPresentationPhase.Loading, step(RemoteState(connection = RelayConnection.CONNECTING)))
+        val secured = RemoteState(connection = RelayConnection.ONLINE, e2eReady = true, selectedRuntimeId = "native")
+        assertEquals(BotChatPresentationPhase.Loading, step(secured))
         val admitted = secured.copy(homeDirectoryReceived = true, supportsHostBot = true)
-        frame(admitted)
+        assertEquals(BotChatPresentationPhase.Loading, step(admitted))
         val wire = Json.parseToJsonElement("""{
             "type":"host.bot.snapshot", "requestId":"startup", "snapshot":{
               "revision":1,"enabled":true,"name":"Bot","homeDir":"/tmp","status":"idle",
               "runtimeId":"orbis-bot","sessionId":"main"
             }}""").jsonObject
         val warming = requireNotNull(reduceHostBotWireMessage(admitted, wire, null, "error", "default")).nextState
-        frame(warming)
-        frame(warming.copy(botBusy = true))
+        assertEquals(BotChatPresentationPhase.Loading, step(warming))
+        assertEquals(BotChatPresentationPhase.Loading, step(warming.copy(botBusy = true)))
         val rt = requireNotNull(warming.runtimes["orbis-bot"])
         val bound = warming.copy(selectedRuntimeId = rt.runtimeId)
-        frame(bound)
-        frame(bound, confirmed = true, pending = true)
-        frame(bound, confirmed = true, rows = true)
-        assertEquals(List(7) { AppStartupDestination.Loading } + AppStartupDestination.Bot, frames)
+        assertEquals(BotChatPresentationPhase.ActiveChat, step(bound))
+        assertEquals(listOf(AppStartupDestination.Loading) + List(7) { AppStartupDestination.Bot }, destinations)
     }
 
     @Test fun confirmedFallbacksAndEmptyPage() {
@@ -51,8 +54,11 @@ class BotStartupTest {
         assertEquals(AppStartupDestination.Loading, route(null, OrbisAppMode.Classic))
         assertEquals(AppStartupDestination.Pairing, route(false))
         assertEquals(AppStartupDestination.Classic, route(true, OrbisAppMode.Classic))
+        assertEquals(AppStartupDestination.Bot, route(true, OrbisAppMode.Bot))
         assertEquals(AppStartupDestination.Classic, route(true, known = true))
         assertEquals(AppStartupDestination.Classic, route(true, known = true, supports = true, snapshot = snap.copy(enabled = false)))
+        assertEquals(BotChatPresentationPhase.Disconnected,
+            resolveBotChatPresentationPhase(false, false, false, false, null, false, null, disconnected = true))
         assertEquals(BotChatPresentationPhase.ColdEmpty,
             resolveBotChatPresentationPhase(false, false, true, true, HostBotSnapshotUi(), false, null))
         assertFalse(botFirstPageReady(false, false, false, false))
@@ -116,18 +122,15 @@ class BotStartupTest {
         assertNull(reject(initial, "host-bot:read:4").botError)
     }
 
-    @Test fun classicFallbackWaitsForInitialRestoreAndRecreationDoesNotRearmGate() {
-        val gate = AppStartupGate()
-        assertTrue(gate.pending(true, OrbisAppMode.Bot))
-        fun route(restoring: Boolean) = resolveAppStartupDestination(true, OrbisAppMode.Bot, true,
-            false, null, false, classicRestorePending = restoring)
-        assertEquals(AppStartupDestination.Loading, route(true))
-        assertEquals(AppStartupDestination.Classic, route(false))
-        gate.finish()
-        assertFalse(gate.pending(true, OrbisAppMode.Bot))
-        assertFalse(AppStartupGate().pending(false, OrbisAppMode.Bot))
-        assertFalse(AppStartupGate().pending(true, OrbisAppMode.Classic))
-        assertTrue(AppStartupGate().pending(true, OrbisAppMode.Bot))
+    @Test fun classicFallbackResolvesDirectlyWithoutBlockingCover() {
+        assertEquals(AppStartupDestination.Classic,
+            resolveAppStartupDestination(true, OrbisAppMode.Bot, true, false, null, false))
+        assertEquals(AppStartupDestination.Classic,
+            resolveAppStartupDestination(true, OrbisAppMode.Classic, false, false, null, false))
+        assertEquals(AppStartupDestination.Bot,
+            resolveAppStartupDestination(true, OrbisAppMode.Bot, false, false, null, false))
+        assertEquals(AppStartupDestination.Pairing,
+            resolveAppStartupDestination(false, OrbisAppMode.Bot, false, false, null, false))
     }
 
     @Test fun authenticatedDirectoryAndHostOfflineKeepLastDestinationWithoutGrantingPermissions() {

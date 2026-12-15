@@ -82,7 +82,12 @@ internal fun ChatTranscriptSkeleton(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 NeumorphStatusDot(tint = palette.accent, pulsing = true)
-                Text(statusText, style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                Text(
+                    statusText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.muted,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
             }
         }
         NeumorphSurface(
