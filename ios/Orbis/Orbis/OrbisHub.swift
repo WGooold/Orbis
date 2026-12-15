@@ -98,16 +98,32 @@ final class OrbisStore: ObservableObject {
         }
         emptyConnection = HostConnection(secure: secure, autoConnect: false, preferences: nil,
             transferRoot: root.appendingPathComponent("Unpaired"), isolated: true)
-        for pairing in stored ?? [] {
-            if let index = pairings.firstIndex(where: { $0.hostId == pairing.hostId }) { pairings[index] = pairing }
-            else { pairings.append(pairing) }
-        }
-        for pairing in pairings { install(pairing, connect: autoConnect) }
-        let saved = preferences?.string(forKey: "orbis.selectedHostId")
-        selectedHostId = saved.flatMap { connections[$0] == nil ? nil : $0 } ?? pairings.first?.hostId
+        if let stored { installInventory(stored, connect: autoConnect) }
         setFeedbackForeground(true)
         screenPublicationsReady = true
         refreshScreenPublications()
+    }
+
+    // A locked / unavailable keychain is not a first install. Retry on unlock or user request.
+    func retryPairingInventory() {
+        guard !pairingInventoryConfirmed, let stored = secure.confirmedPairings() else { return }
+        installInventory(stored, connect: true)
+        refreshScreenPublications()
+    }
+
+    private func installInventory(_ stored: [HostPairing], connect: Bool) {
+        var inventory: [HostPairing] = []
+        for pairing in stored {
+            if let index = inventory.firstIndex(where: { $0.hostId == pairing.hostId }) { inventory[index] = pairing }
+            else { inventory.append(pairing) }
+        }
+        for pairing in inventory { install(pairing, connect: connect) }
+        // Changing the owner commits ChatScreenModel synchronously. Its very first
+        // navigation snapshot must already contain the confirmed pairing list.
+        pairingInventoryConfirmed = true
+        pairings = inventory
+        let saved = preferences?.string(forKey: "orbis.selectedHostId")
+        selectedHostId = saved.flatMap { connections[$0] == nil ? nil : $0 } ?? inventory.first?.hostId
     }
 
     private func hubFactsChanged() {

@@ -264,13 +264,19 @@ struct ChatTranscriptView: View, Equatable {
     private func botAwareEmptyState(state: ChatTranscriptState) -> some View {
         let awaitingBaseline = !state.hasConfirmedBaseline && (state.syncing || (state.connection == .secured && !state.cached))
         if let bot = botChatIdentity {
-            BotInitialSyncAwareEmptyView(
-                bot: bot,
-                status: state.status ?? "idle",
-                syncingUnconfirmed: awaitingBaseline,
-                formationCoordinator: botFormationCoordinator,
-                onFocusComposer: { setComposerFocused(true) }
-            )
+            // The existing history error/retry affordance owns a failed first page.
+            // Do not replace it with another skeleton or an empty-session welcome.
+            if state.historyError != nil && !state.historyLoading && !state.hasConfirmedBaseline {
+                Color.clear
+            } else {
+                BotInitialSyncAwareEmptyView(
+                    bot: bot,
+                    status: state.status ?? "idle",
+                    syncingUnconfirmed: awaitingBaseline,
+                    formationCoordinator: botFormationCoordinator,
+                    onFocusComposer: { setComposerFocused(true) }
+                )
+            }
         } else {
             RegularChatInitialSyncAwareEmptyView(syncingUnconfirmed: awaitingBaseline)
         }

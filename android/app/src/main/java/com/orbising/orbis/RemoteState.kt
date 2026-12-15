@@ -571,6 +571,7 @@ data class RemoteState(
     val runtimes: Map<String, RuntimeSummary> = emptyMap(),
     /** Only an authenticated Host directory can establish an empty homepage. */
     val homeDirectoryReceived: Boolean = false,
+    val awaitingInitialRestore: Boolean = false,
     /** In-memory complete cards survive refresh/reconnect; never restored from disk history. */
     val homeSnapshot: List<HomeRuntimeCard>? = null,
     val workingBranches: Map<String, WorkingBranch> = emptyMap(),
@@ -729,6 +730,8 @@ data class RemoteState(
      */
     val e2eReady: Boolean = false,
     val supportsHostBot: Boolean = false,
+    // Per pairing, for navigation only. Never grant capabilities from this hint.
+    val lastConfirmedBotAvailability: Boolean? = null,
     val botSnapshot: HostBotSnapshotUi? = null,
     val botSnapshotsById: Map<String, HostBotSnapshotUi> = emptyMap(),
     val botFolderSave: BotFolderSave? = null,
@@ -2013,6 +2016,12 @@ private fun canAdvanceQueuedMessageState(current: String?, incoming: String): Bo
     else -> false
 }
 
+private fun RemoteState.confirmedBotAvailability(): Boolean? = when {
+    !homeDirectoryReceived -> lastConfirmedBotAvailability
+    !supportsHostBot -> false
+    else -> botSnapshot?.enabled ?: lastConfirmedBotAvailability
+}
+
 internal fun RemoteState.markReconnecting(): RemoteState {
     // A response command may be in flight when the phone disappears. Its outcome is
     // unknown, so keep the request and let the next interaction.snapshot reconcile it.
@@ -2027,6 +2036,11 @@ internal fun RemoteState.markReconnecting(): RemoteState {
     }
     return copy(
         connection = RelayConnection.RECONNECTING,
+        lastConfirmedBotAvailability = confirmedBotAvailability(),
+        // Keep a visible Bot chat, but revisions are scoped to one connection.
+        botSnapshotsById = emptyMap(),
+        botError = null,
+        supportsHostBot = false,
         homeDirectoryReceived = false,
         kimiCodeSupported = false,
         kimiCodeDesktopSupported = false,
@@ -2279,6 +2293,7 @@ class RelayReducer(
                 val runtimes = message["runtimes"]?.let {
                     json.decodeFromJsonElement<List<RuntimeSummary>>(it)
                 }.orEmpty().map { it.withNamespacedAgentKind().withKimiIdentity() }.associateBy(RuntimeSummary::runtimeId)
+                val botAdmitted = readyAdmitsHostBot(message)
                 val managedAgentView = readyAdmitsAgentEnablement(message)
                 val openClawNegotiated = readyAdmitsOpenClaw(message)
                 val agyNegotiated = readyAdmitsAgy(message)
@@ -2374,6 +2389,9 @@ class RelayReducer(
                     deviceId = message.string("deviceId"),
                     notificationEpoch = message.string("notificationEpoch") ?: state.notificationEpoch,
                     homeDirectoryReceived = true,
+                    supportsHostBot = botAdmitted,
+                    lastConfirmedBotAvailability = if (botAdmitted) state.lastConfirmedBotAvailability else false,
+                    botSnapshot = state.botSnapshot.takeIf { botAdmitted },
                     sessionConfigurationSupported = message["sessionConfiguration"]?.jsonPrimitive?.intOrNull == 1,
                     kimiCodeSupported = kimiCodeSupported,
                     kimiCodeDesktopSupported = kimiCodeDesktopSupported,
@@ -2586,6 +2604,10 @@ class RelayReducer(
                     agentEnablementAvailable = false, agentEnablementRevision = null, agentEnablementRows = emptyList(),
                     agentDial = state.agentDial.disconnected(),
                     agentExtensions = state.agentExtensions.disconnected(),
+                    lastConfirmedBotAvailability = state.confirmedBotAvailability(),
+                    botSnapshotsById = emptyMap(),
+                    botError = null,
+                    supportsHostBot = false,
                     homeDirectoryReceived = false,
                     kimiCodeSupported = false,
                     kimiCodeDesktopSupported = false,

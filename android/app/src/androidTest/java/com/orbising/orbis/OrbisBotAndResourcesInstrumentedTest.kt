@@ -591,6 +591,62 @@ class OrbisBotAndResourcesInstrumentedTest {
     }
 
 
+    // BOT-STARTUP-01: exercise the actual composed shell and asynchronous projection, not only
+    // the phase reducer. A restored native selection must stay behind the same launch surface.
+    @Test
+    fun botStartupRevealsOnlyTheBoundFirstPage() {
+        val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "bot-startup")
+        val owner = ViewModelStore()
+        val model = RemoteViewModel(app)
+        owner.put("bot-startup", model)
+        val native = RuntimeSummary("native", "Native", "/repo", "idle", sessionId = "user")
+        val snap = sampleBotSnapshot()
+        val bot = requireNotNull(resolveEffectiveBotRuntime(emptyMap(), snap))
+        var state by mutableStateOf(RemoteState(hostId = "host", deviceId = "paired"))
+        try {
+            OrbisAppModeState.select(app, OrbisAppMode.Bot)
+            compose.setContent { OrbisTheme(darkTheme = false) { RemoteApp(state, emptyList(), null, false, model) } }
+            val cover = compose.onNodeWithTag("bot-startup")
+            val menu = compose.onNodeWithTag("orbis-bot-drawer-btn")
+            fun loading() {
+                cover.assertIsDisplayed()
+                menu.assertDoesNotExist()
+                compose.onNodeWithTag("home-tab-chat").assertDoesNotExist()
+            }
+            loading()
+            compose.runOnIdle { state = state.copy(e2eReady = true) }
+            loading()
+            compose.runOnIdle {
+                state = state.copy(supportsHostBot = true, runtimes = mapOf(native.runtimeId to native),
+                    selectedRuntimeId = native.runtimeId).withReadyHomeFixture()
+            }
+            loading()
+            compose.runOnIdle {
+                state = state.copy(botSnapshot = snap, runtimes = state.runtimes + (bot.runtimeId to bot), botBusy = true)
+            }
+            loading()
+            compose.runOnIdle {
+                state = state.copy(selectedRuntimeId = bot.runtimeId, botBusy = false,
+                    conversations = mapOf(bot.runtimeId to RuntimeConversation(hasLiveSnapshot = true, isChatSyncing = true)))
+            }
+            loading()
+            compose.runOnIdle {
+                val message = ChatMessage("first", "user", listOf(RemoteContent("text", "Bot first message")), 1)
+                state = state.copy(conversations = mapOf(bot.runtimeId to RuntimeConversation(
+                    messages = listOf(message), hasLiveSnapshot = true)))
+            }
+            compose.waitUntil(5_000) { compose.onAllNodesWithTag("bot-startup").fetchSemanticsNodes().isEmpty() }
+            menu.assertIsDisplayed()
+            compose.onNodeWithText("Bot first message").assertIsDisplayed()
+            compose.runOnIdle { state = state.markReconnecting() }
+            cover.assertDoesNotExist()
+        } finally {
+            OrbisAppModeState.select(app, OrbisAppMode.DEFAULT)
+            owner.clear()
+            app.dispose()
+        }
+    }
+
     @Test
     fun multiBotCreateSwitchNoChatOverlayAndSessionIsolationEndToEnd() {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "multibot-e2e")
@@ -702,6 +758,7 @@ class OrbisBotAndResourcesInstrumentedTest {
                 e2eReady = true,
                 supportsHostBot = true,
                 selectedRuntimeId = "pi:default-bot",
+                conversations = mapOf("pi:default-bot" to RuntimeConversation(hasLiveSnapshot = true)),
                 botSnapshot = snapDefault,
                 runtimes = mapOf(defaultBotRt.runtimeId to defaultBotRt, userCodexRt.runtimeId to userCodexRt),
                 sessions = mapOf(
@@ -1041,6 +1098,7 @@ class OrbisBotAndResourcesInstrumentedTest {
                 path = "relay",
                 supportsHostBot = true,
                 selectedRuntimeId = "pi:default-bot",
+                conversations = mapOf("pi:default-bot" to RuntimeConversation(hasLiveSnapshot = true)),
                 botSnapshot = snap,
                 runtimes = allRuntimes,
                 sessions = allRuntimes.values.associate { rt ->

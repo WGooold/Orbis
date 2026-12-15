@@ -186,6 +186,7 @@ class BotMultiEngineInstrumentedTest {
             path = "relay",
             supportsHostBot = true,
             selectedRuntimeId = "orbis-bot",
+            conversations = mapOf("orbis-bot" to RuntimeConversation(hasLiveSnapshot = true)),
             botSnapshot = snap,
             runtimes = mapOf("orbis-bot" to botRuntime),
             capabilities = mapOf("orbis-bot" to caps),

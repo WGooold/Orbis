@@ -770,6 +770,22 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(first.exists && discover.exists)
     }
 
+    // BOT-STARTUP-01: secured -> directory -> read -> delayed message projection.
+    func testBotStartupHidesIntermediateScreens() {
+        let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-bot-startup", "--preview-slow-sync"])
+        defer { app.terminate() }
+        let cover = app.descendants(matching: .any)["bot-startup"].firstMatch
+        let composer = app.descendants(matching: .any)["chat-composer"].firstMatch
+        XCTAssertTrue(cover.waitForExistence(timeout: 3))
+        XCTAssertFalse(composer.exists)
+        XCTAssertFalse(cover.waitForNonExistence(timeout: 2))
+        XCTAssertFalse(app.buttons["bot-chat-menu"].exists)
+        XCTAssertTrue(cover.waitForNonExistence(timeout: 12))
+        XCTAssertTrue(composer.waitForExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["bot-chat-menu"].isHittable)
+        XCTAssertFalse(app.staticTexts["正在同步对话…"].exists)
+    }
+
     func testBotChatHistoryDownloadsAndWorkspaceKeepDraft() {
         let app = launch("home", arguments: ["--preview-reset-design", "--preview-host-bot", "--preview-shared-workspace", "--preview-reduce-motion"])
         defer { app.terminate() }

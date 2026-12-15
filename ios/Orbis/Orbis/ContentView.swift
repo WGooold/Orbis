@@ -40,6 +40,9 @@ private struct NavigationRoot: View, Equatable {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @StateObject private var navigation = OrbisPageStack<AppPage>()
     @State private var homeSelecting = false
+    @State private var startupPending = true
+    @State private var readyBotPage: ChatPageIdentity?
+    @State private var offerStartupExit = false
     @State private var rootTab: RootTab = .chat
     @State private var botPage: BotWorkspacePage? = .chat
     @State private var pendingBotOpen: BotWorkspaceOpen?
@@ -75,7 +78,8 @@ private struct NavigationRoot: View, Equatable {
                storedMode: OrbisAppModePreference.shared.mode.rawValue,
                supportsHostBot: nav.supportsHostBot,
                botSnapshot: nav.botSnapshot,
-               capabilitiesKnown: nav.hostConnected || nav.supportsHostBot
+               capabilitiesKnown: nav.capabilitiesKnown,
+               lastConfirmedBotAvailability: nav.lastConfirmedBotAvailability
            ) {
             _rootTab = State(initialValue: .bot)
             _displayedRoot = State(initialValue: .bot)
@@ -112,7 +116,12 @@ private struct NavigationRoot: View, Equatable {
     // CI compilers' limits while preserving the view tree and modifier order.
     private var rootSurface: some View {
         ZStack {
-            if facts.pairings.isEmpty {
+            if !facts.pairingInventoryConfirmed {
+                Color.clear
+                    .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                        store.retryPairingInventory()
+                    }
+            } else if facts.pairings.isEmpty {
                 PairingEntryView(onCancel: nil, onCode: store.pair)
                     .frame(maxWidth: 720)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -334,6 +343,9 @@ private struct NavigationRoot: View, Equatable {
             if open { LiveActivityCoordinator.shared.cancelQueuedOpen() }
         }
         .onChange(of: facts.activationRevision) { _, _ in
+            // A recovered native launch may finish before Bot binding. Its ledger
+            // still settles, but it must not push a second chat over the Bot root.
+            guard !startupPending || !effectiveBotMode else { return }
             setDrawer(false); newSessionOpen = false
             if facts.runtime != nil && !(rootTab == .bot && isEmbeddedBotSelection) {
                 navigation.replace(with: navigation.pages.contains(.sessions) ? [.sessions, .chat] : [.chat])
@@ -420,10 +432,54 @@ private struct NavigationRoot: View, Equatable {
         }
     }
 
+    // Keep the workspace coordinator alive for selection and history sync. Mount its
+    // interactive pages only when the same transaction removes the startup cover.
+    private var waitingForStartup: Bool {
+        guard startupPending else { return false }
+        #if DEBUG
+        if hasPreviewOverride && !ProcessInfo.processInfo.arguments.contains("--preview-bot-startup") { return false }
+        #endif
+        let destination = resolveAppStartupDestination(
+            paired: facts.pairingInventoryConfirmed ? !facts.pairings.isEmpty : nil,
+            mode: OrbisAppModePreference.shared.mode, capabilitiesKnown: facts.capabilitiesKnown,
+            supportsHostBot: facts.supportsHostBot, botSnapshot: facts.botSnapshot,
+            botContentReady: readyBotPage == facts.target.pageIdentity && !facts.botBusy
+        )
+        switch destination {
+        case .loading: return true
+        case .pairing: return false
+        case .classic: return displayedRoot == .bot || rootTab == .bot
+        case .bot: return displayedRoot != .bot || rootTab != .bot
+        }
+    }
+
+    private var startupCover: some View {
+        ZStack {
+            OrbisPalette(scheme).base.ignoresSafeArea()
+            ProgressView().accessibilityLabel(L10n.tr("正在加载会话…")).accessibilityIdentifier("bot-startup")
+            // A slow/offline host never silently reveals a guessed route. Let the
+            // user reach connection controls without requiring a successful sync.
+            if offerStartupExit || facts.source.connection == .error {
+                Button(facts.pairingInventoryConfirmed ? L10n.tr("继续") : L10n.tr("重试")) {
+                    if facts.pairingInventoryConfirmed { startupPending = false }
+                    else { store.retryPairingInventory() }
+                }.offset(y: 56)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .transition(.identity)
+        .task {
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            offerStartupExit = true
+        }
+    }
+
     var body: some View {
         #if DEBUG
         let _ = ChatUpdateProbe.shared.rendered(.navigation)
         #endif
+        let waiting = waitingForStartup
         rootWithSceneUpdates
         .overlay {
             if facts.pairing {
@@ -442,6 +498,12 @@ private struct NavigationRoot: View, Equatable {
         .background { AppUpdateOverlayBridge(overlay: overlay, suppress: facts.pairing) }
         .orbisOverlayHost(overlay)
         .modifier(OrbisInputModality())
+        .allowsHitTesting(!waiting)
+        .orbisAccessibilitySubtree(hidden: waiting)
+        .overlay { if waiting { startupCover } }
+        .onChange(of: waiting, initial: true) { _, waiting in
+            if !waiting { startupPending = false }
+        }
         #if DEBUG
         .overlay(alignment: .topLeading) { if ChatEntryProbe.enabled { ChatEntryReport() } }
         .overlay(alignment: .bottomLeading) { if PageReturnProbe.enabled { PageReturnReport() } }
@@ -477,7 +539,8 @@ private struct NavigationRoot: View, Equatable {
             storedMode: OrbisAppModePreference.shared.mode.rawValue,
             supportsHostBot: facts.supportsHostBot,
             botSnapshot: facts.botSnapshot,
-            capabilitiesKnown: facts.hostConnected || facts.supportsHostBot
+            capabilitiesKnown: facts.capabilitiesKnown,
+            lastConfirmedBotAvailability: facts.lastConfirmedBotAvailability
         )
     }
 
@@ -531,6 +594,7 @@ private struct NavigationRoot: View, Equatable {
                             onOpenDirectRuntime: { rt in openRuntime(rt) },
                             onOpenDrawer: effectiveBotMode ? { setDrawer(!drawerOpen) } : nil,
                             showDrawerButton: effectiveBotMode && !persistentDirectory,
+                            onStartupReady: waitingForStartup ? { readyBotPage = $0 } : nil,
                             pageCovered: !navigation.pages.isEmpty, page: $botPage
                         )
                     }
@@ -669,7 +733,7 @@ private struct NavigationRoot: View, Equatable {
         overlay.dismissMenu(); setDrawer(false)
         rootTransition += 1
         let token = rootTransition
-        if reduceMotion || usesSystemVerticalBar { displayedRoot = next; rootOpacity = 1; rootOffset = 0; return }
+        if startupPending || reduceMotion || usesSystemVerticalBar { displayedRoot = next; rootOpacity = 1; rootOffset = 0; return }
         withAnimation(.timingCurve(0.4, 0, 1, 1, duration: 0.09)) { rootOpacity = 0 }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
             guard token == rootTransition else { return }

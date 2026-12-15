@@ -1354,6 +1354,26 @@ struct StoreTests {
         #expect(store.selectedHostId == nil); #expect(store.connection == .offline)
     }
 
+    @Test func botStartupReleasesAfterFilteredTranscriptCommit() async throws {
+        let (store, transport) = setup()
+        await transport.ready([runtime("a")])
+        let sync = try #require(transport.syncCommands.last)
+        var checkpoint = snapshot(sync, text: "result")
+        var result = message("result", text: "done")
+        result["role"] = "tool"; result["toolCallId"] = "missing"; result["toolName"] = "read"
+        checkpoint["display"] = ["entries": [["message": result]]]
+        await transport.event(checkpoint)
+        let page = store.chatScreens.transcript
+        #expect(store.messages.map(\.messageId) == ["result"])
+        #expect(page.transcript.rows.isEmpty)
+        #expect(page.hasConfirmedBaseline)
+        #expect(!page.hasUnprojectedContent)
+        #expect(store.activeConnection.hasUnprojectedTranscript("other"))
+        #expect(botFirstPageReady(hasRows: !page.transcript.rows.isEmpty,
+            hasUnprojectedContent: page.hasUnprojectedContent,
+            confirmed: page.hasConfirmedBaseline && !page.syncing && !page.historyLoading, failed: false))
+    }
+
     @Test func olderHistoryPrependsWithoutReplacingLiveMessagesOrAdvancingSource() async throws {
         let (store, transport) = setup(); await transport.ready([runtime("a")])
         let initial = try #require(transport.syncCommands.last)

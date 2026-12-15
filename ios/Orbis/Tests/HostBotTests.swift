@@ -204,7 +204,9 @@ struct HostBotTests {
         )]
         func deviceIdentity() throws -> DeviceIdentity { .generate() }
         func savePairings(_ pairings: [HostPairing]) throws { hosts = pairings }
-        func pairings() -> [HostPairing] { hosts }
+        var readable = true
+        func pairings() -> [HostPairing] { readable ? hosts : [] }
+        func confirmedPairings() -> [HostPairing]? { readable ? hosts : nil }
     }
 
     @MainActor
@@ -231,6 +233,127 @@ struct HostBotTests {
             receive?(object, channel)
             await drain?()
         }
+    }
+
+    @Test("BOT-STARTUP-01: keychain retry and secured/filtered ready do not authorize intermediate destinations")
+    @MainActor
+    func startupWaitsForAuthenticatedDirectoryAndTranscript() async throws {
+        let secure = Storage(), transport = Transport()
+        secure.readable = false
+        let store = OrbisStore(secure: secure, transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        #expect(!store.chatScreens.navigation.pairingInventoryConfirmed)
+        store.retryPairingInventory()
+        #expect(!store.chatScreens.navigation.pairingInventoryConfirmed)
+        secure.readable = true
+        store.retryPairingInventory()
+        #expect(store.chatScreens.navigation.pairings.count == 1)
+        #expect(store.chatScreens.navigation.pairingInventoryConfirmed)
+        transport.state?(.secured, nil)
+        await store.waitForPendingEvents()
+        #expect(!store.chatScreens.navigation.capabilitiesKnown)
+        var ready: [String: Any] = ["type": "device.ready", "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", hostBotFeature], "dshDesktop": NSNull(), "runtimes": []]
+        await transport.emit(ready)
+        #expect(!store.chatScreens.navigation.capabilitiesKnown)
+        #expect(transport.sent.contains { $0["type"] as? String == "device.features" })
+        ready["deviceFeatures"] = [hostBotFeature]
+        await transport.emit(ready)
+        #expect(store.chatScreens.navigation.capabilitiesKnown)
+        #expect(store.chatScreens.navigation.supportsHostBot)
+        #expect(store.botSnapshot == nil)
+        await transport.emit(["type": "host.bot.snapshot", "requestId": "first", "snapshot": Self.makeSnapshotRaw()])
+        let rt = try #require(resolveEffectiveBotRuntime(runtimes: store.runtimes, snapshot: store.botSnapshot))
+        store.selectRuntime(rt.runtimeId)
+        #expect(store.chatScreens.transcript.transcript.rows.isEmpty)
+        #expect(!store.chatScreens.transcript.hasConfirmedBaseline)
+        await transport.emit(["type": "runtime.event", "runtimeId": rt.runtimeId, "sequence": 1,
+            "event": ["type": "message.finished", "message": ["messageId": "first", "role": "assistant",
+                "timestamp": 1000, "content": [["type": "text", "text": "first Bot row"]]]]])
+        #expect(!store.chatScreens.transcript.transcript.rows.isEmpty)
+        #expect(store.chatScreens.transcript.target.runtimeId == rt.runtimeId)
+    }
+
+    @Test("Bot fallback survives reconnect until a new authoritative snapshot")
+    @MainActor
+    func startupRetainsConfirmedDestination() async {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        func showsBot() -> Bool {
+            let nav = store.chatScreens.navigation
+            return resolveEffectiveBotMode(storedMode: "bot", supportsHostBot: nav.supportsHostBot,
+                botSnapshot: nav.botSnapshot, capabilitiesKnown: nav.capabilitiesKnown,
+                lastConfirmedBotAvailability: nav.lastConfirmedBotAvailability)
+        }
+        let unsupported: [String: Any] = ["type": "device.ready", "protocolVersion": orbisProtocolVersion,
+                                         "dshDesktop": NSNull(), "runtimes": []]
+        var supported = unsupported
+        supported["hostFeatures"] = ["device.features", hostBotFeature]
+        supported["deviceFeatures"] = [hostBotFeature]
+        transport.state?(.secured, nil)
+        await store.waitForPendingEvents()
+        #expect(showsBot())
+        await transport.emit(unsupported)
+        #expect(!showsBot())
+        for enabled in [false, true] {
+            transport.state?(.offline, nil)
+            await store.waitForPendingEvents()
+            #expect(!showsBot())
+            #expect(!store.supportsHostBot)
+            transport.state?(.secured, nil)
+            await store.waitForPendingEvents()
+            #expect(!showsBot())
+            await transport.emit(supported)
+            #expect(store.supportsHostBot)
+            #expect(!showsBot())
+            var raw = Self.makeSnapshotRaw()
+            raw["enabled"] = enabled
+            await transport.emit(["type": "host.bot.snapshot", "snapshot": raw])
+            #expect(showsBot() == enabled)
+        }
+        transport.state?(.offline, nil)
+        await store.waitForPendingEvents()
+        #expect(showsBot())
+        #expect(!store.supportsHostBot)
+    }
+
+    @Test("Initial read send failure, retry, protocol rejection and late replies are request scoped")
+    @MainActor
+    func startupReadRetry() async throws {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        transport.state?(.secured, nil)
+        await store.waitForPendingEvents()
+        transport.sendSucceeds = false
+        await transport.emit(["type": "device.ready", "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", hostBotFeature], "deviceFeatures": [hostBotFeature],
+            "dshDesktop": NSNull(), "runtimes": []])
+        func reads() -> [String] {
+            transport.sent.filter { $0["type"] as? String == "host.bot.read" }.compactMap { $0["requestId"] as? String }
+        }
+        let first = try #require(reads().last)
+        #expect(resolveBotChatPresentationPhase(hasReadyChat: false, hasActiveRuntime: false, connected: true,
+            supportsHostBot: store.supportsHostBot, botSnapshot: store.botSnapshot, botBusy: store.botBusy,
+            botError: store.botError) == .error)
+        transport.sendSucceeds = true
+        store.refreshHostBot(); store.refreshHostBot()
+        #expect(reads().count == 2)
+        let second = try #require(reads().last)
+        await transport.emit(["type": "protocol.error", "requestId": first, "message": "late", "code": "bot_operation_failed"])
+        #expect(store.botError == nil)
+        await transport.emit(["type": "protocol.error", "requestId": second, "message": "denied", "code": "bot_operation_failed"])
+        #expect(store.botError == "denied")
+        store.refreshHostBot()
+        let third = try #require(reads().last)
+        #expect(third != second)
+        #expect(store.botError == nil)
+        await transport.emit(["type": "host.bot.snapshot", "requestId": third, "snapshot": Self.makeSnapshotRaw()])
+        await transport.emit(["type": "protocol.error", "requestId": third, "message": "late", "code": "bot_operation_failed"])
+        #expect(store.botSnapshot != nil)
+        #expect(store.botError == nil)
+        #expect(!transport.sent.contains { $0["type"] as? String == "host.bot.open" })
     }
 
     private static func makeSnapshotRaw(sessionId: String? = "s-bot-active", runtimeId: String? = "rt-bot-active") -> [String: Any] {
