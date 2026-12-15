@@ -183,6 +183,18 @@ async function terminalWorkspace(cwd: string | undefined): Promise<string> {
   return cwd;
 }
 
+function awaitWithSignal(work: Promise<unknown>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    void work.then(
+      () => { signal.removeEventListener("abort", onAbort); resolve(); },
+      () => { signal.removeEventListener("abort", onAbort); resolve(); },
+    );
+  });
+}
+
 type AgyLoginAttempt = {
   auth: AgyAuthConfig;
   abort: AbortController;
@@ -218,6 +230,8 @@ export class DesktopRuntime {
   #service: HostService | undefined;
   #agyAuth: AgyAuthConfig = { ...DEFAULT_AGY_AUTH };
   #agyVerified = false;
+  #agyCliInstalled: boolean | undefined;
+  #agyVerification: Promise<void> | undefined;
   #agyActiveAccountId: string | null = null;
   readonly #agyApiKeys = new Map<string, string>();
   readonly #agyAccounts: AgyAccountManager;
@@ -512,6 +526,15 @@ export class DesktopRuntime {
     };
   }
 
+  async #refreshAgyInstalled(): Promise<boolean> {
+    const installed = !this.#qa && await findAgy();
+    if (this.#agyCliInstalled !== installed) {
+      this.#agyCliInstalled = installed;
+      this.#service?.notifyAgyAvailabilityChanged();
+    }
+    return installed;
+  }
+
   async agySetupInfo() {
     const accounts = this.#qa ? [] : await this.#agyAccounts.adoptLegacy(this.#agyAuth, this.#agyVerified).catch(() => []);
     if (!this.#qa && accounts.length > 0 && !this.#agyEnvironmentKey()) {
@@ -527,7 +550,7 @@ export class DesktopRuntime {
     const source = this.#qa ? "unsupported" : this.#agyEnvironmentKey() ? "environment" : this.#agyVerified ? "saved" : "none";
     return {
       source, authMethod, gcpProject, gcpLocation, requiredVersion: AGY_VERSION,
-      installed: !this.#qa && await findAgy(),
+      installed: await this.#refreshAgyInstalled(),
       accounts,
       activeAccountId: this.#agyActiveAccountId,
     };
@@ -574,10 +597,13 @@ export class DesktopRuntime {
         this.#agyActiveAccountId = null;
       }
     }
+    const wasConfigured = this.#agyHasCredential();
     this.#agyAuth = auth;
     this.#agyVerified = value !== null;
     if (previous.authMethod !== auth.authMethod || previous.apiKey !== auth.apiKey ||
         previous.gcpProject !== auth.gcpProject || previous.gcpLocation !== auth.gcpLocation) await this.#service?.refreshAgyConnection();
+    else if (this.#agyVerified) void this.#service?.retryAgyConnection();
+    if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
     return this.agySetupInfo();
@@ -654,9 +680,11 @@ export class DesktopRuntime {
 
   async #finishAgyLogin(auth: AgyAuthConfig, signal: AbortSignal, reconnect = false) {
     signal.throwIfAborted();
+    const wasConfigured = this.#agyHasCredential();
     this.#agyAuth = auth;
     this.#agyVerified = true;
     if (reconnect) await this.#service?.refreshAgyConnection();
+    if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
     return { ...(await this.agySetupInfo()), verification: "verified" };
@@ -717,7 +745,9 @@ export class DesktopRuntime {
       await this.#agyAccounts.remove(this.#agyActiveAccountId).catch(() => {});
       this.#agyActiveAccountId = null;
     }
+    const wasConfigured = this.#agyHasCredential();
     this.#agyVerified = false;
+    if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
     return this.agySetupInfo();
@@ -753,9 +783,11 @@ export class DesktopRuntime {
         throw new ProviderError("此账号的 API Key 尚未加载，请在电脑端重新验证");
       }
     }
+    const wasConfigured = this.#agyHasCredential();
     await this.#syncAgyFromActiveAccount(result.accounts);
     this.#agyVerified = true;
     await this.#service?.refreshAgyConnection();
+    if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
     this.#emit({ event: "providersChanged", kind: "agy" });
@@ -777,10 +809,12 @@ export class DesktopRuntime {
     const removed = await this.#agyAccounts.remove(accountId);
     this.#agyApiKeys.delete(accountId);
     if (removed.activeChanged) {
+      const wasConfigured = this.#agyHasCredential();
       this.#agyActiveAccountId = null;
       this.#agyVerified = false;
       this.#agyAuth = { ...DEFAULT_AGY_AUTH };
       await this.#service?.refreshAgyConnection();
+      if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     }
     this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
@@ -791,14 +825,32 @@ export class DesktopRuntime {
   async retryAgyCredential() {
     if (this.#qa || this.#agyLogin) throw new Error("Antigravity CLI 设置不可用");
     const auth = this.#agyAuthConfig();
-    const live = agyUsesGoogle(auth.authMethod) ? await this.#service?.retryAgyConnection() : undefined;
-    const verification = live === undefined
-      ? await this.agyCredentialVerifier(auth, { signal: this.#agySetupAbort.signal, stateDir: this.#stateDir, instanceId: this.#agyInstanceId() })
-      : live ? "verified" : "unavailable";
+    const google = agyUsesGoogle(auth.authMethod);
+    const live = google ? await this.#service?.retryAgyConnection() : undefined;
+    let verification: Awaited<ReturnType<typeof verifyAgyConnection>>;
+    if (live !== undefined) {
+      verification = live ? "verified" : "unavailable";
+    } else {
+      const verify = this.agyCredentialVerifier(auth, {
+        signal: this.#agySetupAbort.signal,
+        stateDir: this.#stateDir,
+        instanceId: this.#agyInstanceId(),
+      });
+      if (google) {
+        const gate = verify.then(() => undefined, () => undefined);
+        this.#agyVerification = gate;
+        try { verification = await verify; }
+        finally { if (this.#agyVerification === gate) this.#agyVerification = undefined; }
+      } else {
+        verification = await verify;
+      }
+    }
     this.#agySetupAbort.signal.throwIfAborted();
-    if (agyUsesGoogle(auth.authMethod)) this.#agyVerified = verification === "verified";
-    if (verification === "verified" && !agyUsesGoogle(auth.authMethod)) void this.#service?.retryAgyConnection();
+    const wasConfigured = this.#agyHasCredential();
+    if (google) this.#agyVerified = verification === "verified";
+    if (verification === "verified" && live !== true) void this.#service?.retryAgyConnection();
     else if (verification === "rejected") await this.#service?.refreshAgyConnection();
+    if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     await this.#service?.refreshProviderFacts();
     return { ...(await this.agySetupInfo()), verification };
   }
@@ -1476,6 +1528,7 @@ export class DesktopRuntime {
       const service = await HostService.create({
         ...(!this.#qa ? {
           agyCredentialConfigured: () => this.#agyHasCredential(),
+          agyCliAvailable: () => this.#agyCliInstalled !== false,
           agyCredentialVerified: () => this.#agyVerified,
           agyAuthenticationMethod: () => this.#agyAuthenticationMethod(),
           agyListProviders: () => this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified),
@@ -1485,7 +1538,13 @@ export class DesktopRuntime {
           },
           agySubscriptionSupported: () => this.#agySubscriptionSupported(),
           queryAgySubscription: () => queryAgySubscriptionQuota(this.#stateDir, this.#agyAuthConfig(), undefined, Date.now(), this.#agyInstanceId()),
-          createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() }), hostId, agySubmissionFence(this.#stateDir)),
+          createAgyRuntime: (hostId: string) => new AgyRuntime(async signal => {
+            while (this.#agyVerification) {
+              await awaitWithSignal(this.#agyVerification, signal);
+              signal.throwIfAborted();
+            }
+            return openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() });
+          }, hostId, agySubmissionFence(this.#stateDir)),
         } : {}),
         ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
@@ -3267,6 +3326,8 @@ export class DesktopRuntime {
     await this.#agySetupCleanup;
     this.#agyAuth = { ...DEFAULT_AGY_AUTH };
     this.#agyVerified = false;
+    this.#agyCliInstalled = undefined;
+    this.#agyVerification = undefined;
     this.#dshDesktopOpenAbort?.abort();
     this.#claudeIntegrationAbort?.abort();
     this.cancelInstall();

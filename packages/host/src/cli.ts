@@ -32,7 +32,7 @@ import { HostService } from "./host-service.js";
 import { BotManager } from "./bot-manager.js";
 import { createLocalKimiRuntime } from "./kimi-runtime.js";
 import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
-import { openAgyProfile } from "./agy-client.js";
+import { findAgy, openAgyProfile } from "./agy-client.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
@@ -188,11 +188,17 @@ async function runHostUntilShutdown(
   };
 
   try {
+    const agyEnabled = agyLocallyAllowed() && sessionsRoot === undefined;
+    const agyInstalled = agyEnabled ? await findAgy() : false;
     service = await HostService.create({
       spawner,
       agentEnablement: enablement,
       botManager: new BotManager(stateDir),
-      ...(agyLocallyAllowed() && sessionsRoot === undefined ? { agyCredentialConfigured: () => agyEnvironmentKey() !== undefined, createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(stateDir, signal, { key: agyEnvironmentKey() }), hostId, agySubmissionFence(stateDir)) } : {}),
+      ...(agyEnabled ? {
+        agyCredentialConfigured: () => agyEnvironmentKey() !== undefined,
+        agyCliAvailable: () => agyInstalled,
+        createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(stateDir, signal, { key: agyEnvironmentKey() }), hostId, agySubmissionFence(stateDir)),
+      } : {}),
       createKimiCodeRuntime: async (kind: KimiKind) => {
         const source = kind === KIMI_DESKTOP_KIND ? "desktop" : "web";
         if (source === "desktop" && !profile.launchDesktopAgents) throw new Error("当前平台不支持 Kimi Code 桌面接入");

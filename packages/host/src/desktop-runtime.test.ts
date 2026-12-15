@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -163,6 +163,131 @@ if (process.argv.includes('--login')) {
       await expect(readFile(join(profile.directory, "fixture-signed-in"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
       await expect(readFile(profile.lock)).rejects.toMatchObject({ code: "ENOENT" });
     } finally { await runtime.close(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  // Startup race: HostController triggers retryAgyCredential() and start() concurrently on boot.
+  // Google OAuth verification must serialize with openAgyProfile() so AGY neither self-locks nor stays offline.
+  it.skipIf(process.platform === "win32")("serializes concurrent startup Google credential verification with managed AGY connection", async () => {
+    vi.stubEnv("ORBIS_AGY_ENABLED", undefined);
+    const root = await mkdtemp(join(tmpdir(), "orbis-desktop-agy-startup-race-"));
+    const cli = join(root, "agy-fixture");
+    const profile = agyProfile(root, "oauth-personal");
+    await mkdir(profile.geminiDir, { recursive: true });
+    await writeFile(join(profile.geminiDir, "fixture-signed-in"), "ok");
+    await writeFile(join(root, "agent-enablement.json"), JSON.stringify({ version: 1, revision: 1, choices: { agy: true } }));
+    await writeFile(cli, `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const stdin = require('node:readline').createInterface({ input: process.stdin });
+const marker = path.join(process.env.GEMINI_HOME, 'fixture-signed-in');
+stdin.on('line', line => {
+  const { id, method } = JSON.parse(line);
+  const send = result => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  if (method === 'initialize') send({ protocolVersion: 1, agentInfo: { version: '1.5.17' },
+    agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } }, authMethods: [{ id: 'oauth-personal' }] });
+  else if (method === 'session/list' && fs.existsSync(marker)) setTimeout(() => send({ sessions: [] }), 250);
+  else console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'authentication required' } }));
+});
+`, { mode: 0o700 });
+    vi.stubEnv("ORBIS_AGY_ENTRY", cli);
+    const credential = "orbis_host_" + "A".repeat(43);
+    const relay = await createRelayServer({ runtimeCredentials: [credential] });
+    const runtime = new DesktopRuntime(() => {}, root, { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") });
+    try {
+      await runtime.initialize({ agyAuth: { authMethod: "oauth-personal" } });
+      // Start retryAgyCredential() first so it acquires owner.lock before HostService creates #agy,
+      // then start Host concurrently just like HostController on boot.
+      const verifyPromise = runtime.retryAgyCredential();
+      const startPromise = runtime.start({
+        relayUrl: relay.url, credential, lanPort: 0, codexEnabled: false, dshEnabled: false,
+        piIntegrationEnabled: false, claudeIntegrationEnabled: false,
+      });
+      const [verifyResult] = await Promise.all([verifyPromise, startPromise]);
+      expect(verifyResult).toMatchObject({ source: "saved", authMethod: "oauth-personal", verification: "verified", installed: true });
+      await vi.waitFor(async () => {
+        const state = await runtime.readState(["backends", "providers"]);
+        const backends = state?.domains.find(d => d.domain === "backends")?.value as {
+          backends: Array<{ kind: string; ready: boolean; launchable: boolean; reason: string | null }>;
+          agents: string[];
+          launchableAgents: string[];
+        } | undefined;
+        expect(backends?.agents).toContain("agy");
+        expect(backends?.launchableAgents).toContain("agy");
+        expect(backends?.backends).toContainEqual(expect.objectContaining({ kind: "agy", ready: true, launchable: true, reason: null }));
+      }, { timeout: 10_000 });
+    } finally {
+      await runtime.close();
+      await relay.close();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // Non-Google ADC startup: initialize() already carries the saved project/location while #agyVerified is false.
+  // Applying the verified ADC auth with unchanged config fields must still refresh launchability and reconnect AGY.
+  it.skipIf(process.platform === "win32")("reconnects and publishes AGY launchability when applyAgyCredential verifies unchanged ADC settings", async () => {
+    vi.stubEnv("ORBIS_AGY_ENABLED", undefined);
+    const root = await mkdtemp(join(tmpdir(), "orbis-desktop-agy-adc-"));
+    const cli = join(root, "agy-fixture");
+    const allowFile = join(root, "allow-adc");
+    await writeFile(join(root, "agent-enablement.json"), JSON.stringify({ version: 1, revision: 1, choices: { agy: true } }));
+    await writeFile(cli, `#!${process.execPath}
+const fs = require('node:fs');
+const stdin = require('node:readline').createInterface({ input: process.stdin });
+stdin.on('line', line => {
+  const { id, method } = JSON.parse(line);
+  const send = result => console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  if (method === 'initialize') send({ protocolVersion: 1, agentInfo: { version: '1.5.17' },
+    agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } }, authMethods: [{ id: 'agent-platform' }] });
+  else if (method === 'authenticate') {
+    if (fs.existsSync(${JSON.stringify(allowFile)})) send({});
+    else console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: 'adc not ready yet' } }));
+  } else if (method === 'session/list') send({ sessions: [] });
+  else console.log(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'unknown' } }));
+});
+`, { mode: 0o700 });
+    vi.stubEnv("ORBIS_AGY_ENTRY", cli);
+    const credential = "orbis_host_" + "A".repeat(43);
+    const relay = await createRelayServer({ runtimeCredentials: [credential] });
+    const adcAuth = { authMethod: "agent-platform", apiKey: "", gcpProject: "fixture-proj", gcpLocation: "us-central1" } as const;
+    const runtime = new DesktopRuntime(() => {}, root, { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") });
+    try {
+      await runtime.initialize({ agyAuth: adcAuth });
+      await runtime.start({
+        relayUrl: relay.url, credential, lanPort: 0, codexEnabled: false, dshEnabled: false,
+        piIntegrationEnabled: false, claudeIntegrationEnabled: false,
+      });
+      // Initial start fails before ADC is verified, and AGY is not advertised as launchable yet.
+      await vi.waitFor(async () => {
+        const state = await runtime.readState(["backends"]);
+        const backends = state?.domains.find(d => d.domain === "backends")?.value as {
+          backends: Array<{ kind: string; ready: boolean; launchable: boolean }>;
+          launchableAgents: string[];
+        } | undefined;
+        expect(backends?.backends).toContainEqual(expect.objectContaining({ kind: "agy", ready: false, launchable: false }));
+        expect(backends?.launchableAgents).not.toContain("agy");
+      }, { timeout: 10_000 });
+
+      // Once ADC passes verification and applyAgyCredential runs with identical fields, AGY becomes launchable and connects.
+      await writeFile(allowFile, "ok");
+      await runtime.applyAgyCredential(adcAuth);
+      await vi.waitFor(async () => {
+        const state = await runtime.readState(["backends"]);
+        const backends = state?.domains.find(d => d.domain === "backends")?.value as {
+          backends: Array<{ kind: string; ready: boolean; launchable: boolean }>;
+          agents: string[];
+          launchableAgents: string[];
+        } | undefined;
+        expect(backends?.launchableAgents).toContain("agy");
+        expect(backends?.agents).toContain("agy");
+        expect(backends?.backends).toContainEqual(expect.objectContaining({ kind: "agy", ready: true, launchable: true }));
+      }, { timeout: 10_000 });
+    } finally {
+      await runtime.close();
+      await relay.close();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   // CODEX-DESKTOP-MAC-RECOVERY-01: the Qt status event follows a wrapper result produced after launch,

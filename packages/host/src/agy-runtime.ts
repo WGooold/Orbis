@@ -9,7 +9,7 @@ import {
 import { AcpResponseError, AcpUnconfirmedError, record, type AcpRequest, type JsonObject } from "./acp-client.js";
 import type { AgentActivateContext, AgentActivateTarget, AgentBackend, BackendActivation, CommandDispatch } from "./agent-backend.js";
 import { AgyAgentTasks, agyChildIdFromToolCallId } from "./agy-agent-tasks.js";
-import type { AgyConnection } from "./agy-client.js";
+import { AgyProfileLockedError, type AgyConnection } from "./agy-client.js";
 import type { AgySubmissionFence } from "./agy-submission-fence.js";
 import { AgyApprovals, cancelAgyPermission } from "./agy-approval.js";
 import { AGY_APPROVAL_SETTING, agyPermissionMetadata, isAgyApprovalMode, type AgyApprovalMode } from "./agy-permissions.js";
@@ -189,6 +189,7 @@ export class AgyRuntime implements AgentBackend {
   #connectedAt = 0;
   #openingPid: number | undefined;
   #reason = "Antigravity CLI 未连接";
+  #profileLocked = false;
   #catalogComplete = false;
   readonly #recentReceipts = new Map<string, Map<string, Receipt>>();
   #lastCatalog = new Map<string, AgentSessionSummary>();
@@ -208,6 +209,7 @@ export class AgyRuntime implements AgentBackend {
   get catalogComplete(): boolean { return this.#catalogComplete; }
   get pid(): number | undefined { return this.#client?.pid ?? this.#openingPid; }
   get isStarting(): boolean { return this.#opening !== undefined && !this.#stopping; }
+  get profileLocked(): boolean { return this.#profileLocked && !this.#client && !this.#stopping; }
   get reason(): string { return this.#opening ? "starting" : this.#reason; }
   isReady(): boolean { return this.#client !== undefined && !this.#stopping; }
   ownsRuntime(id: string): boolean {
@@ -229,6 +231,7 @@ export class AgyRuntime implements AgentBackend {
 
   async #open(): Promise<void> {
     let client: AgyConnection | undefined;
+    this.#profileLocked = false;
     try {
       await this.#cleanup;
       if (this.#stopping) return;
@@ -254,6 +257,7 @@ export class AgyRuntime implements AgentBackend {
       this.#reason = "";
     } catch (error) {
       await client?.stop().catch(() => {});
+      this.#profileLocked = error instanceof AgyProfileLockedError;
       this.#reason = error instanceof AcpResponseError ? "Antigravity CLI 未确认认证或会话目录"
         : error instanceof Error ? error.message.slice(0, 256) : "Antigravity CLI 不可用";
     } finally {
@@ -277,6 +281,7 @@ export class AgyRuntime implements AgentBackend {
 
   #disconnect(disconnectReason?: string): void {
     this.#client = undefined;
+    this.#profileLocked = false;
     this.#reason = "Antigravity CLI 已断开";
     const externalReason = disconnectReason || this.#reason;
     this.#catalogComplete = false;

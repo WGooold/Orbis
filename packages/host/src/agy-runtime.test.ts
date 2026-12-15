@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { RuntimeEventSchema, WIRE_LIVE_LIMIT_BYTES, type ChatMessage, type RuntimeEvent, type RuntimeMetadata } from "@orbis/protocol";
 import { AcpUnconfirmedError, record, type AcpConnection, type JsonObject } from "./acp-client.js";
-import type { AgyConnection } from "./agy-client.js";
+import { AgyProfileLockedError, type AgyConnection } from "./agy-client.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
 import { AgyRuntime, type AgyMcpServerSpec } from "./agy-runtime.js";
 import { BOT_FOREMAN_SESSION_FEATURES, resolveSessionFeatures, type SessionProfile } from "./session-profile.js";
@@ -1163,6 +1163,30 @@ describe("AGY-22 subagent task inventory projection", () => {
         (e): e is Extract<RuntimeEvent, { type: "message.finished" }> => e.type === "message.finished" && e.message.role === "user",
       );
       expect(finishedUser?.message.content).toEqual([{ type: "text", text: expectedText }]);
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it("tracks profileLocked only when connect fails with AgyProfileLockedError and clears it on retry", async () => {
+    const { client } = setup();
+    const connect = vi.fn<() => Promise<AgyConnection>>()
+      .mockRejectedValueOnce(new AgyProfileLockedError())
+      .mockRejectedValueOnce(new Error("generic failure"))
+      .mockResolvedValueOnce(client);
+    const runtime = new AgyRuntime(connect);
+    try {
+      await runtime.start();
+      expect(runtime.isReady()).toBe(false);
+      expect(runtime.profileLocked).toBe(true);
+
+      await runtime.start();
+      expect(runtime.isReady()).toBe(false);
+      expect(runtime.profileLocked).toBe(false);
+
+      await runtime.start();
+      expect(runtime.isReady()).toBe(true);
+      expect(runtime.profileLocked).toBe(false);
     } finally {
       await runtime.stop();
     }

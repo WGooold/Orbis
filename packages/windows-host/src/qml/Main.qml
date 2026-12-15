@@ -157,7 +157,8 @@ ApplicationWindow {
          .concat((host.agentEnablement.agents || []).filter(function(agent) {
             return agent.enabled && ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes"].indexOf(agent.kind) < 0
          }).map(function(agent) {
-            return {kind: agent.kind, name: agent.label, installed: window.backendFor(agent.kind)?.ready === true, broken: false, passive: true}
+            const backend = window.backendFor(agent.kind)
+            return {kind: agent.kind, name: agent.label, installed: backend?.ready === true || backend?.launchable === true, broken: false, passive: true}
          })).filter(row => window.agentEnabled(row.kind)).sort((a, b) => window.agentRows.findIndex(row => row.kind === a.kind) - window.agentRows.findIndex(row => row.kind === b.kind))
     }
     // HOST-PERF-03: a status snapshot can change values without changing which rows
@@ -252,7 +253,6 @@ ApplicationWindow {
         if (kind === "hermes" && (host.hermesRemote.host || host.hermesRemote.invalid)) return false
         if (kind === "openclaw" && (host.openClaw.invalid || !(host.openClaw.url || "").startsWith("ws://127.0.0.1:"))) return false
         const backend = window.backendFor(kind)
-        if (kind === "agy") return backend !== undefined && backend.ready !== true
         return backend?.launchable === true && backend.ready !== true
     }
     function startingAgent(kind) {
@@ -3517,7 +3517,8 @@ ApplicationWindow {
                                                 : agyCard.backend?.ready === true ? "ACP 已连接"
                                                 : agyCard.backend?.reason === "starting" ? "正在连接"
                                                 : host.agySetup.installed !== true ? "未找到 CLI"
-                                                : !window.agentEnabled("agy") ? "未启用" : ""
+                                                : !window.agentEnabled("agy") ? "未启用"
+                                                : agyCard.backend?.launchable === true ? "可启动" : ""
                                             statusColor: agyCard.checking ? Theme.accent : agyCard.backend?.ready === true ? Theme.success : Theme.inkMuted
                                             onAccountSelected: function(accountId) { host.selectAgyAccount(accountId) }
                                             onAddRequested: {
@@ -3727,7 +3728,7 @@ ApplicationWindow {
                                                 objectName: "agyConnectionStatus"
                                                 text: agyCard.backend?.ready === true ? "已连接" : agyCard.backend?.reason === "starting" ? "正在连接"
                                                     : host.agySetup.installed !== true ? "未找到 CLI" : !window.agentEnabled("agy") ? "未启用"
-                                                    : !host.desiredRunning ? "Host 已暂停" : "等待接入"
+                                                    : !host.desiredRunning ? "Host 已暂停" : agyCard.backend?.launchable === true ? "可启动" : "等待接入"
                                                 color: agyCard.backend?.ready === true ? Theme.success : Theme.inkMuted
                                             }
                                             ActionButton {

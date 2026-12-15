@@ -348,6 +348,7 @@ export type HostServiceOptions = {
   opencodeConnection?: OpenCodeServiceConnection | false;
   createAgyRuntime?: (hostId: string) => AgyRuntime;
   agyCredentialConfigured?: () => boolean;
+  agyCliAvailable?: () => boolean;
   agyCredentialVerified?: () => boolean;
   agyAuthenticationMethod?: () => "managed_account" | "native_oauth" | "api_key" | "none" | "unknown";
   agyListProviders?: () => Promise<ProviderSummary[]>;
@@ -1343,12 +1344,27 @@ export class HostService {
     return this.#providerFactsClosing ? Promise.resolve() : this.#managedAgents.restart(AGY_KIND);
   }
 
+  /** Recompute AGY launchability/backend facts and notify negotiated phones after Host-local setup changes. */
+  notifyAgyAvailabilityChanged(): void {
+    if (this.#providerFactsClosing || this.#serviceClosed) return;
+    this.#broadcastDeviceReady(AGY_KIND);
+  }
+
   async retryAgyConnection(): Promise<boolean | undefined> {
     const runtime = this.#agy;
     const lease = this.#managedAgents.lease(AGY_KIND);
     if (this.#providerFactsClosing || !lease?.isCurrent() || !runtime) return undefined;
+    clearTimeout(this.#agyRetry); this.#agyRetry = undefined;
     await runtime.start();
     return lease.isCurrent() && this.#agy === runtime && runtime.isReady();
+  }
+
+  #agyLaunchable(): boolean {
+    return this.#options.createAgyRuntime !== undefined
+      && this.#agy !== undefined
+      && !this.#disabledSources.has(AGY_KIND)
+      && this.#options.agyCredentialConfigured?.() !== false
+      && this.#options.agyCliAvailable?.() !== false;
   }
 
   #startManagedAgy(lease: AgentLifecycleLease, autoStart = true): void {
@@ -1384,6 +1400,7 @@ export class HostService {
       this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
     };
     let connected = false;
+    let lockRetries = 0;
     runtime.onReadyChange = () => {
       if (!current()) return;
       this.#invalidateCatalog();
@@ -1391,32 +1408,44 @@ export class HostService {
       // An AGY Bot's capability probe can start AGY itself. Don't let a failed
       // start or disconnect trigger another start through the Bot refresh.
       if (runtime.isReady()) {
+        clearTimeout(this.#agyRetry); this.#agyRetry = undefined;
         connected = true;
+        lockRetries = 0;
         void this.#botBackend?.refreshAllBots();
         return;
       }
-      // One transport-only reconnect after losing a previously verified backend.
-      // Never reload a turn or repeat a create/send; explicit actions can retry readiness.
+      if (runtime.isStarting) return;
+      // One transport-only reconnect after losing a previously verified backend, or bounded
+      // recovery after transient profile-lock contention. Never reload a turn or repeat a send.
       if (connected) {
         connected = false;
+        clearTimeout(this.#agyRetry);
+        this.#agyRetry = setTimeout(() => { if (current()) void runtime.start(); }, 1_000);
+        this.#agyRetry.unref();
+      } else if (runtime.profileLocked && lockRetries < 2) {
+        lockRetries += 1;
+        clearTimeout(this.#agyRetry);
         this.#agyRetry = setTimeout(() => { if (current()) void runtime.start(); }, 1_000);
         this.#agyRetry.unref();
       }
     };
     if (autoStart) void runtime.start();
+    else this.#broadcastDeviceReady(AGY_KIND);
   }
 
   async #suspendManagedAgy(): Promise<boolean> {
     const active = Boolean(this.#agy && (this.#agy.isReady() || this.#agy.isStarting || this.#agy.pid !== undefined));
     const lease = this.#managedAgents.lease(AGY_KIND);
-    await this.#stopManagedAgy();
+    await this.#stopManagedAgy(false);
     if (lease?.isCurrent() && !this.#disabledSources.has(AGY_KIND)) {
       this.#startManagedAgy(lease, false);
+    } else {
+      this.#broadcastDeviceReady(AGY_KIND);
     }
     return active;
   }
 
-  async #stopManagedAgy(): Promise<void> {
+  async #stopManagedAgy(broadcast = true): Promise<void> {
     clearTimeout(this.#agyRetry); this.#agyRetry = undefined;
     const runtime = this.#agy;
     this.#agy = undefined;
@@ -1430,12 +1459,13 @@ export class HostService {
     }
     await runtime.stop();
     this.#invalidateCatalog();
-    this.#broadcastDeviceReady(AGY_KIND);
+    if (broadcast) this.#broadcastDeviceReady(AGY_KIND);
   }
 
   async #ensureAgyReady(current: () => boolean): Promise<void> {
     if (!current()) throw new AgentLaunchRevoked();
     const runtime = this.#agy;
+    clearTimeout(this.#agyRetry); this.#agyRetry = undefined;
     if (runtime) {
       const botOwned = await this.#seedBotOwnedTargets().catch(() => undefined);
       for (const sid of botOwned?.engineSessionIds ?? this.#botEngineSessions) {
@@ -2575,6 +2605,7 @@ export class HostService {
     if (this.#openClawStart?.local && (this.#openClawStart.installed || this.#openClawStart.startup.starting && this.#options.openClawLauncher) && !agents.includes(OPENCLAW_KIND)) agents.push(OPENCLAW_KIND);
     // A Desktop whose version cannot be attached is not offered as launchable (DSH-DESKTOP-01).
     if (this.#hermes?.installed && !agents.includes("hermes")) agents.push("hermes");
+    if (this.#agyLaunchable() && !agents.includes(AGY_KIND)) agents.push(AGY_KIND);
     const desktop = this.#dshDesktopSnapshot()?.state;
     if ((this.#managedPolicy ? this.#managedDshLaunchable.has("dshDesktop") : this.#options.dshDesktopLaunchable === true) && !agents.includes("dshDesktop")
       && desktop !== "unsupported" && desktop !== "notInstalled" && desktop !== "incompatible") agents.push("dshDesktop");
@@ -4112,6 +4143,7 @@ export class HostService {
           this.#options.createAgyRuntime !== undefined
           && !this.#disabledSources.has(AGY_KIND)
           && this.#options.agyCredentialConfigured?.() !== false
+          && this.#options.agyCliAvailable?.() !== false
           && !agents.includes(AGY_KIND)
         ) {
           agents.push(AGY_KIND);

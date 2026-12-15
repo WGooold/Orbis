@@ -80,6 +80,7 @@ import type { ActivePathChange } from "./device-link.js";
 import { CodexAppServer } from "./codex-daemon.js";
 import { CodexRuntime } from "./codex-runtime.js";
 import { codexHistoryId } from "./codex-history-catalog.js";
+import { AgyProfileLockedError } from "./agy-client.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import type { AcpConnection } from "./acp-client.js";
 import { KimiRuntime } from "./kimi-runtime.js";
@@ -4981,6 +4982,130 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     send("runtime.command", { commandId: "permission-hidden", runtimeId: id,
       command: { type: "permissions.update", settingId: permissionSetting, value: "auto-tools" } });
     expect(await wait(message => message.commandId === "permission-hidden")).toMatchObject({ type: "protocol.error", code: "agent_feature_required" });
+  });
+
+  // AGY on-demand launch projection: expose AGY in launchableAgents when enabled, configured and CLI-available
+  // even while the ACP backend is stopped/suspended, and start it via #ensureAgyReady() on phone launch or resume.
+  it("projects launchable AGY while stopped or suspended and starts it on demand from phone launch and resume", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-agy-ondemand-"));
+    relay = await startRelayLocal(stateDir);
+    const cwd = join(stateDir, "agy-workspace"); await mkdir(cwd);
+    const id = "agy:native";
+    let configured = false;
+    let cliAvailable = false;
+    let allowConnect = false;
+    let connectCalls = 0;
+    const makeClient = (): AcpConnection => ({
+      onExit: undefined, onRequest: undefined, onNotification: undefined,
+      notify: vi.fn(), stop: vi.fn(async () => {}),
+      request: vi.fn(async (method) => {
+        if (method === "session/list") return { sessions: [{ sessionId: "native", cwd, title: "Saved AGY" }] };
+        if (method === "session/new") return { sessionId: "native" };
+        if (method === "session/load") return { configOptions: [] };
+        throw new Error(method);
+      }),
+    });
+    const enablement = new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {});
+    host = await HostService.create({
+      relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
+      sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, agentEnablement: enablement,
+      agyCredentialConfigured: () => configured,
+      agyCliAvailable: () => cliAvailable,
+      createAgyRuntime: () => new AgyRuntime(async () => {
+        connectCalls += 1;
+        if (!allowConnect) throw new Error("AGY not started yet");
+        return makeClient();
+      }),
+    });
+    await host.start();
+    await vi.waitFor(() => expect(connectCalls).toBe(1));
+    const opened = await host.openPairingWindow();
+    const connected = await TestDevice.connect({
+      relayUrl: relay.url, relayHttpBase: relay.url.replace(/^ws/u, "http"),
+      qrText: encodePairingQrText(opened.payload), deviceName: "AGY on-demand phone",
+    });
+    device = connected.device;
+    const pskRoot = await device.pair(opened.payload);
+    await device.openChannel("relay", pskRoot, opened.payload.hostId, opened.payload.hostId);
+    const send = (type: string, params: object) => sendRequest(device!, { type, protocolVersion: PROTOCOL_VERSION, ...params });
+    const wait = async (predicate: (message: Record<string, unknown>) => boolean) => {
+      for (let i = 0; i < 100; i++) {
+        const message = await device!.receiveMessage() as Record<string, unknown>;
+        if (predicate(message)) return message;
+      }
+      throw new Error("AGY on-demand fixture did not receive expected message");
+    };
+    await wait(message => message.type === "device.ready");
+    send("device.features", { features: [DEVICE_FEATURE_AGY, AGENT_ENABLEMENT_FEATURE] });
+    const unconfiguredReady = await wait(message => message.type === "device.ready" && (message.deviceFeatures as string[] | undefined)?.includes(DEVICE_FEATURE_AGY) === true);
+    expect(unconfiguredReady.agents).not.toContain("agy");
+    expect(unconfiguredReady.launchableAgents).not.toContain("agy");
+
+    // Credential alone without installed CLI must still stay non-launchable.
+    configured = true;
+    host.notifyAgyAvailabilityChanged();
+    const noCliReady = await wait(message => message.type === "device.ready");
+    expect(noCliReady.agents).not.toContain("agy");
+    expect(noCliReady.launchableAgents).not.toContain("agy");
+
+    // Once CLI is available and credential is configured, AGY is launchable even though not yet connected.
+    cliAvailable = true;
+    host.notifyAgyAvailabilityChanged();
+    const launchableReady = await wait(message => message.type === "device.ready" && (message.launchableAgents as string[]).includes("agy"));
+    expect(launchableReady.agents).not.toContain("agy");
+    expect(launchableReady.launchableAgents).toContain("agy");
+    const backendFacts = host.readHostState(["backends"]).domains[0]?.value as { backends: Array<{ kind: string; ready: boolean; launchable: boolean }> };
+    expect(backendFacts.backends).toContainEqual(expect.objectContaining({ kind: "agy", ready: false, launchable: true }));
+
+    // Phone triggers launch -> #ensureAgyReady() starts the backend on demand.
+    allowConnect = true;
+    send("session.launch", { requestId: "launch-cold", launchId: "agy-cold-launch", agentKind: "agy", cwd, binding: "agy-acp-v1:isolated", revision: 0, values: {}, spawnMode: "headless" });
+    expect(await wait(message => message.requestId === "launch-cold" && message.phase === "ready")).toMatchObject({ sessionId: id, spawnMode: "headless" });
+    expect(connectCalls).toBe(2);
+
+    // Suspending service:agy stops the background process but keeps AGY launchable for subsequent phone requests.
+    const suspended = await host.executeResourceAction("suspend-agy", { kind: "terminate_service", serviceId: "service:agy" });
+    expect(suspended.ok).toBe(true);
+    const suspendedReady = await wait(message => message.type === "device.ready" && !(message.agents as string[]).includes("agy"));
+    expect(suspendedReady.agents).not.toContain("agy");
+    expect(suspendedReady.launchableAgents).toContain("agy");
+
+    // Resuming an AGY session while suspended starts the backend again via #ensureAgyReady().
+    send("session.activate", { requestId: "resume-suspended", target: { type: "resume", sessionId: id, agentKind: "agy" } });
+    expect(await wait(message => message.requestId === "resume-suspended")).toMatchObject({ type: "session.activated", agentKind: "agy", sessionId: id });
+    expect(connectCalls).toBe(3);
+  });
+
+  // Startup contention on owner.lock should retry automatically instead of leaving AGY permanently offline.
+  it("retries managed AGY startup after a transient AgyProfileLockedError", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-agy-lock-retry-"));
+    relay = await startRelayLocal(stateDir);
+    let attempts = 0;
+    const client: AcpConnection = {
+      onExit: undefined, onRequest: undefined, onNotification: undefined,
+      notify: vi.fn(), stop: vi.fn(async () => {}),
+      request: vi.fn(async (method) => {
+        if (method === "session/list") return { sessions: [] };
+        throw new Error(method);
+      }),
+    };
+    const enablement = new AgentEnablementController(new AgentEnablementStore(stateDir, async () => ({ agy: true })), () => {});
+    host = await HostService.create({
+      relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret", adminToken: "owner-secret", stateDir,
+      sessionsRoot: join(stateDir, "pi-sessions"), reconnect: false, lan: false, agentEnablement: enablement,
+      agyCredentialConfigured: () => true,
+      createAgyRuntime: () => new AgyRuntime(async () => {
+        attempts += 1;
+        if (attempts === 1) throw new AgyProfileLockedError();
+        return client;
+      }),
+    });
+    await host.start();
+    await vi.waitFor(() => expect(attempts).toBe(2), { timeout: 5_000 });
+    await vi.waitFor(() => {
+      const backends = (host!.readHostState(["backends"]).domains[0]?.value as { backends: Array<{ kind: string; ready: boolean; launchable: boolean }> }).backends;
+      expect(backends).toContainEqual(expect.objectContaining({ kind: "agy", ready: true, launchable: true }));
+    }, { timeout: 5_000 });
   });
 
   // KIMI-06/12: encrypted feature gate, phone-triggered cold start, and same-device downgrade.
