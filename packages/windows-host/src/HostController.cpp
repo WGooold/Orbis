@@ -826,6 +826,14 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 line.value("message").toString().startsWith("Relay 认证失败：unauthorized "))) invalidateActivation();
         }
         else if (event == "log") { appendLog(line.value("message").toString()); return; }
+        else if (event == "agyInstallation") {
+            const auto installed = line.value("installed");
+            if (installed.isBool() && m_agySetup.value("installed") != installed.toBool()) {
+                m_agySetup.insert("installed", installed.toBool());
+                emit agySetupChanged();
+            }
+            return;
+        }
         else if (event == "agyLoginUrl") {
             const auto authMethod = line.value("authMethod").toString();
             const QUrl url(line.value("authorizationUrl").toString(), QUrl::StrictMode);

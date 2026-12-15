@@ -78,9 +78,21 @@ async function windowsProbe(script: string, signal?: AbortSignal): Promise<strin
   } catch { return ""; }
 }
 
-async function findWindowsKimiDesktop(): Promise<string | undefined> {
-  // The official per-user NSIS installer records the executable even for a custom install directory.
-  const icon = await windowsProbe(`(Get-ItemProperty -LiteralPath ${psLiteral(`HKCU:\\${windowsUninstallKey}`)} -Name DisplayIcon).DisplayIcon`);
+export async function findWindowsKimiDesktop(probe = windowsProbe): Promise<string | undefined> {
+  const icon = await probe(`(Get-ItemProperty -LiteralPath ${psLiteral(`HKCU:\\${windowsUninstallKey}`)} -Name DisplayIcon).DisplayIcon`);
+  const registered = await resolveKimiExecutable(icon);
+  if (registered) return registered;
+
+  // A custom installation can retain the user's Start menu entry after the uninstall record is gone.
+  const target = await probe(`
+    $link = Join-Path ([Environment]::GetFolderPath('Programs')) 'Kimi Code.lnk';
+    if (Test-Path -LiteralPath $link -PathType Leaf) {
+      (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
+    }`);
+  return resolveKimiExecutable(target);
+}
+
+async function resolveKimiExecutable(icon: string): Promise<string | undefined> {
   const entry = /^"([^"\r\n]+)"(?:,0)?$|^([^"\r\n]+?)(?:,0)?$/u.exec(icon);
   const file = entry?.[1] ?? entry?.[2];
   if (!file || !/^[A-Za-z]:[\\/]/u.test(file) || !isAbsolute(file) || basename(file).toLowerCase() !== "kimi code.exe") return undefined;

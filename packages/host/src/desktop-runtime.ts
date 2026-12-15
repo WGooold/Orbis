@@ -969,6 +969,7 @@ export class DesktopRuntime {
     if (!this.#qa) await adoptWindowsEnvironment();
     await this.readAgentEnablement();
     const resolved = await this.#environment(settings);
+    if (!this.#qa) this.#emit({ event: "agyInstallation", installed: await findAgy() });
     this.#publishCodexDesktopRecovery();
     this.#scheduleClaudeDetection();
     void this.#detectHermes().catch(() => this.log("检测 Hermes Agent 失败"));

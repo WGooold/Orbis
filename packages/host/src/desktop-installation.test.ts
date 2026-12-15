@@ -78,6 +78,25 @@ async function fixture(enableAgents = true) {
 }
 
 describe("desktop Agent installation commands", () => {
+  it("refreshes the local agy installation before enablement without changing authentication", async () => {
+    const { root, prefix, runtime, events } = await fixture(false);
+    vi.stubEnv("ORBIS_AGY_ENTRY", "");
+    vi.stubEnv("HOME", root);
+    vi.stubEnv("LOCALAPPDATA", root);
+    const cli = join(prefix, process.platform === "win32" ? "agy.exe" : "agy");
+    try {
+      expect((await runtime.agySetupInfo()).installed).toBe(false);
+      await writeFile(cli, "", { mode: 0o755 });
+      await runtime.detect();
+      await rm(cli);
+      await runtime.detect();
+      expect(events.filter(e => e.event === "agyInstallation")).toEqual([
+        { event: "agyInstallation", installed: true },
+        { event: "agyInstallation", installed: false },
+      ]);
+    } finally { await runtime.close(); }
+  });
+
   it("does not detect or install disabled Agents on a fresh Host", async () => {
     const { runtime } = await fixture(false);
     const claude = vi.spyOn(claudeDiscovery, "findClaudeExecutable");
