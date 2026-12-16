@@ -58,4 +58,42 @@ describe("public website content", () => {
     }
     expect(hostGuide).not.toContain("Pi/Codex/DeepSeek Harness on the Agent page");
   });
+
+  it("wires the new-version feature demos and dedicated Orbis Bot section with registered assets", () => {
+    const indexHtml = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
+    const filmJs = readFileSync(new URL("./web/film.js", import.meta.url), "utf8");
+    const featureDemosJs = readFileSync(new URL("./web/feature-demos.js", import.meta.url), "utf8");
+    const botSectionJs = readFileSync(new URL("./web/bot-section.js", import.meta.url), "utf8");
+
+    for (const scene of ["workspace", "mcp", "usage", "extensions"]) {
+      expect(indexHtml).toContain(`data-scene="${scene}"`);
+      expect(filmJs).toContain(`id === "${scene}"`);
+    }
+    expect(indexHtml).toContain('id="bot"');
+    expect(indexHtml).toContain('id="bot-stage"');
+    expect(indexHtml).toContain('href="#bot"');
+
+    for (const asset of [
+      "/assets/feature-demos.js",
+      "/assets/feature-demos.css",
+      "/assets/bot-section.js",
+      "/assets/bot-section.css",
+      "/assets/promo/bots/bot-icon.png",
+      "/assets/promo/bots/mochi.png",
+      "/assets/promo/bots/pixel.png",
+      "/assets/promo/bots/rocket.png",
+      "/assets/promo/bots/loupe.png",
+      "/assets/promo/bots/boba.png",
+      "/assets/promo/bots/cloud.png",
+      "/assets/promo/bots/pebble.png",
+      "/assets/promo/bots/sprout.png",
+    ]) {
+      expect(relayAssetsSource).toContain(`"${asset}"`);
+      const localPath = asset.replace(/^\/assets\//, "./web/");
+      expect(existsSync(new URL(localPath, import.meta.url))).toBe(true);
+    }
+
+    expect(featureDemosJs).not.toContain("·");
+    expect(botSectionJs).not.toContain("·");
+  });
 });

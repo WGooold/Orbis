@@ -14,20 +14,24 @@
   <link rel="stylesheet" href="assets/tokens.css">
   <link rel="stylesheet" href="assets/design-system.css">
   <link rel="stylesheet" href="assets/design-demo.css">
+  <link rel="stylesheet" href="assets/feature-demos.css">
+  <link rel="stylesheet" href="assets/bot-section.css">
   <script src="assets/vendor/gsap.min.js" defer></script>
   <script src="assets/phone3d.js" defer></script>
   <script src="assets/film-markup.js" defer></script>
   <script src="assets/film-timeline.js" defer></script>
   <script src="assets/design-demo.js" defer></script>
+  <script src="assets/feature-demos.js" defer></script>
   <script src="assets/film.js" defer></script>
   <script src="assets/cinema.js" defer></script>
+  <script src="assets/bot-section.js" defer></script>
   <script src="assets/site.js" defer></script>
 </head>
 <body class="cinema-site">
   <a class="skip-link" href="#main">跳到内容</a>
   <header class="site-header shell">
     <a class="brand" href="./" aria-label="Orbis 首页"><img src="assets/promo/orbis-symbol-2048.png" width="44" height="44" alt=""><span>Orbis</span></a>
-    <nav aria-label="主导航"><a href="#experience">体验交互</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a></nav>
+    <nav aria-label="主导航"><a href="#experience">体验交互</a><a href="#bot">Orbis Bot</a><a href="https://github.com/WGooold/Orbis" target="_blank" rel="noopener noreferrer">GitHub <i class="ico i-arrow-right" aria-hidden="true"></i></a></nav>
     <details class="appearance-menu" id="appearance-menu">
       <summary aria-label="外观"><i class="ico i-palette" aria-hidden="true"></i></summary>
       <div class="appearance-popover" role="group" aria-label="外观设置">
@@ -108,11 +112,15 @@
           <button id="tab-sessions" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="sessions">会话管理</button>
           <button id="tab-create" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="create">新建会话</button>
           <button id="tab-agent" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="agent">Agent 配置</button>
+          <button id="tab-workspace" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="workspace">共享工作区</button>
+          <button id="tab-mcp" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="mcp">Gemini MCP</button>
+          <button id="tab-usage" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="usage">用量与账号</button>
+          <button id="tab-extensions" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="extensions">扩展与资源</button>
           <button id="tab-privacy" type="button" role="tab" aria-selected="false" aria-controls="film-viewport" tabindex="-1" data-scene="privacy">隐私安全</button>
         </div>
         <div class="film-viewport" id="film-viewport" role="tabpanel" aria-labelledby="tab-chat">
           <div id="film-canvas"></div>
-          <noscript><p class="film-fallback">实时对话、文件审阅、文件下载、文件预览、会话管理、新建会话、Agent 配置、隐私安全</p></noscript>
+          <noscript><p class="film-fallback">实时对话、文件审阅、文件下载、文件预览、会话管理、新建会话、Agent 配置、共享工作区、Gemini MCP、用量与账号、扩展与资源、隐私安全</p></noscript>
         </div>
         <div class="film-controls">
           <button class="playback" id="demo-play" type="button" aria-label="播放功能演示"><span class="play-icon" aria-hidden="true">▶</span><span class="play-label">播放</span></button>
@@ -120,6 +128,37 @@
           <span class="demo-disclaimer">交互演示</span>
         </div>
         <p id="demo-announcement" class="sr-only" role="status"></p>
+      </div>
+    </section>
+
+    <section class="bot-section" id="bot" aria-labelledby="bot-title">
+      <div class="bot-heading shell">
+        <p class="eyebrow">ORBIS BOT</p>
+        <h2 id="bot-title">常驻电脑的主管，替你<span class="accent">调度多个 Agent</span>。</h2>
+        <p class="bot-lead">一句话交代目标，Orbis Bot 负责拆解任务、并行派工、复验结果，只在需要决策时找你。</p>
+      </div>
+      <div class="shell">
+        <div class="bot-stage" id="bot-stage" aria-label="Orbis Bot 交互演示">
+          <noscript><p class="noscript-note">开启 JavaScript 可体验 Orbis Bot 并行派工、异步决策卡与项目级多 Bot 切换。</p></noscript>
+        </div>
+        <div class="bot-pillars" aria-label="Orbis Bot 核心能力">
+          <article class="bot-pillar">
+            <h3>多引擎并行调度</h3>
+            <p>同时派工 Claude Code、Codex、Antigravity 与 Pi，自动跟踪依赖并复验结果。</p>
+          </article>
+          <article class="bot-pillar">
+            <h3>非阻塞决策卡</h3>
+            <p>关键确认直接推到手机，不中断其他并行任务，点选后自动继续推进。</p>
+          </article>
+          <article class="bot-pillar">
+            <h3>项目级多 Bot 隔离</h3>
+            <p>按项目独立隔离工作目录、记忆文件、专属技能与形象，上下文互不串扰。</p>
+          </article>
+          <article class="bot-pillar">
+            <h3>本地优先与省电调度</h3>
+            <p>离线也能先查看历史记录与队列，电脑端自动休眠唤醒并整理闲置会话。</p>
+          </article>
+        </div>
       </div>
     </section>
 

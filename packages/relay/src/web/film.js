@@ -180,7 +180,12 @@ window.setupFilmDemo = function () {
     const m = film.marks;
     const previewScene = id === "preview";
     const privacyScene = id === "privacy";
+    const workspaceScene = id === "workspace";
+    const mcpScene = id === "mcp";
+    const usageScene = id === "usage";
+    const extensionsScene = id === "extensions";
     const appScene = ["sessions", "create", "agent"].includes(id);
+    const customScene = previewScene || privacyScene || workspaceScene || mcpScene || usageScene || extensionsScene || appScene;
     const start = replaying ? 0 : ({ chat: 2.98, diff: m.OPEN + 0.8, download: m.BACK1 + 0.6, sessions: m.L - 0.05, create: m.D - 0.05, agent: m.S + 0.55 }[id] ?? 2.98);
     film.timeline.time(start, true);
     if (!replaying) frameForInteraction();
@@ -205,9 +210,15 @@ window.setupFilmDemo = function () {
     }
     tabs.forEach(tab => { const on = tab.dataset.scene === id; tab.setAttribute("aria-selected", String(on)); tab.tabIndex = on ? 0 : -1; });
     viewport.setAttribute("aria-labelledby", `tab-${id}`);
-    if (previewScene || privacyScene || appScene) {
+    if (customScene) {
       gsap.set("#s4-home", { x: 0 });
-      const createDemo = previewScene ? window.createOrbisPreviewDemo : privacyScene ? window.createOrbisPrivacyDemo : window.createOrbisDesignDemo;
+      const createDemo = previewScene ? window.createOrbisPreviewDemo
+        : privacyScene ? window.createOrbisPrivacyDemo
+        : workspaceScene ? window.createOrbisWorkspaceDemo
+        : mcpScene ? window.createOrbisMcpDemo
+        : usageScene ? window.createOrbisUsageDemo
+        : extensionsScene ? window.createOrbisExtensionsDemo
+        : window.createOrbisDesignDemo;
       designDemo = createDemo({
         screen: $("#s4-scr"),
         scene: id,
