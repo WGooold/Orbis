@@ -15,14 +15,14 @@
   ];
 
   const bots = [
-    { id: "mochi", name: "米洛", file: "mochi.png", engine: "claude", dir: "/Projects/orbis", role: "发版与全栈主管", memory: "SOUL.md，发版清单与回归基线", skills: ["/skill:release-check", "/skill:skill-creator"] },
-    { id: "pixel", name: "诺克", file: "pixel.png", engine: "codex", dir: "/Projects/orbis/packages/host", role: "底层运行时主管", memory: "SOUL.md，Windows 退出链路记录", skills: ["/skill:win-diagnostics", "/skill:test-matrix"] },
-    { id: "rocket", name: "奥利", file: "rocket.png", engine: "agy", dir: "/Projects/mobile-app", role: "移动端交互主管", memory: "SOUL.md，Compose 与 SwiftUI 规范", skills: ["/skill:ui-audit", "/skill:motion-check"] },
-    { id: "loupe", name: "露娜", file: "loupe.png", engine: "pi", dir: "/Projects/docs-site", role: "审阅与文档主管", memory: "SOUL.md，设计规范与术语表", skills: ["/skill:copy-lint", "/skill:skill-installer"] },
-    { id: "boba", name: "琪琪", file: "boba.png", engine: "claude", dir: "/Projects/design-system", role: "设计系统主管", memory: "SOUL.md，四主题对比度基线", skills: ["/skill:token-sync", "/skill:a11y-audit"] },
-    { id: "cloud", name: "悠米", file: "cloud.png", engine: "codex", dir: "/Projects/relay-infra", role: "中继与运维主管", memory: "SOUL.md，节点健康与监控", skills: ["/skill:health-watch", "/skill:log-triage"] },
-    { id: "pebble", name: "托比", file: "pebble.png", engine: "agy", dir: "/Projects/data-lab", role: "实验与分析主管", memory: "SOUL.md，数据集与脚本约定", skills: ["/skill:benchmark", "/skill:plot-export"] },
-    { id: "sprout", name: "奥托", file: "sprout.png", engine: "pi", dir: "/Projects/sandbox", role: "自动化巡检主管", memory: "SOUL.md，夜间任务与省电策略", skills: ["/skill:nightly-tidy", "/skill:skill-creator"] },
+    { id: "mochi", name: "米洛", file: "mochi.png", engine: "claude", dir: "/Projects/orbis", role: "发版主管", memory: "SOUL.md", skills: ["/skill:release-check", "/skill:skill-creator"] },
+    { id: "pixel", name: "诺克", file: "pixel.png", engine: "codex", dir: "/Projects/host", role: "运行时主管", memory: "SOUL.md", skills: ["/skill:win-diagnostics", "/skill:test-matrix"] },
+    { id: "rocket", name: "奥利", file: "rocket.png", engine: "agy", dir: "/Projects/mobile", role: "移动端主管", memory: "SOUL.md", skills: ["/skill:ui-audit", "/skill:motion-check"] },
+    { id: "loupe", name: "露娜", file: "loupe.png", engine: "pi", dir: "/Projects/docs", role: "文档主管", memory: "SOUL.md", skills: ["/skill:copy-lint", "/skill:skill-installer"] },
+    { id: "boba", name: "琪琪", file: "boba.png", engine: "claude", dir: "/Projects/design", role: "设计主管", memory: "SOUL.md", skills: ["/skill:token-sync", "/skill:a11y-audit"] },
+    { id: "cloud", name: "悠米", file: "cloud.png", engine: "codex", dir: "/Projects/relay", role: "运维主管", memory: "SOUL.md", skills: ["/skill:health-watch", "/skill:log-triage"] },
+    { id: "pebble", name: "托比", file: "pebble.png", engine: "agy", dir: "/Projects/data-lab", role: "分析主管", memory: "SOUL.md", skills: ["/skill:benchmark", "/skill:plot-export"] },
+    { id: "sprout", name: "奥托", file: "sprout.png", engine: "pi", dir: "/Projects/sandbox", role: "巡检主管", memory: "SOUL.md", skills: ["/skill:nightly-tidy", "/skill:skill-creator"] },
   ];
 
   const state = {
@@ -31,8 +31,8 @@
     engineOverride: null,
     decisionChoice: null,
     workers: [
-      { id: "w1", engine: "claude", name: "Claude Code", task: "定位 Windows 更新退出死锁并提交修复", path: "packages/windows-host/src/app.cpp", status: "运行中", done: false },
-      { id: "w2", engine: "codex", name: "Codex", task: "补充受损运行时回归测试并跑通校验", path: "packages/host/src/update.test.ts", status: "运行中", done: false },
+      { id: "w1", engine: "claude", name: "Claude Code", task: "修复更新退出死锁", path: "windows-host/src/app.cpp", status: "运行中", done: false },
+      { id: "w2", engine: "codex", name: "Codex", task: "补充回归测试并校验", path: "host/src/update.test.ts", status: "运行中", done: false },
     ],
   };
 
@@ -51,17 +51,10 @@
       const allDone = state.workers.every(w => w.done);
       return `<div class="bot-pane">
         <div class="bot-pane-head">
-          <h3>并行派工与结果复验</h3>
-          <small>${allDone ? "已完成复验" : "2 个并发任务"}</small>
+          <h3>并行派工</h3>
+          <small>${allDone ? "已复验" : "2 个任务"}</small>
         </div>
-        <div class="bot-user-bubble">修复 Windows 软件更新失败，补齐回归测试后汇总结果。</div>
-        <div class="bot-reply">
-          <div class="bot-reply-meta">
-            <span>${esc(bot.name)}</span>
-            <span>${allDone ? "已完成" : "已拆解并派工"}</span>
-          </div>
-          <p>${allDone ? "两个并行任务已通过测试与构建复验，可直接打包发布。" : "已将排查与回归测试拆为两条并行分支，完成后自动复验汇总。"}</p>
-        </div>
+        <div class="bot-user-bubble">修好 Windows 更新失败，补齐测试。</div>
         <div class="bot-workers">
           ${state.workers.map(w => {
             const wEng = engines.find(e => e.id === w.engine) || engines[0];
@@ -75,7 +68,7 @@
                 <p>${esc(w.task)}</p>
                 <code>${esc(w.path)}</code>
               </div>
-              <button type="button" class="bot-worker-action ${w.done ? "is-done" : ""}" data-bot-worker="${esc(w.id)}">${w.done ? "已复验" : "模拟完成"}</button>
+              <button type="button" class="bot-worker-action ${w.done ? "is-done" : ""}" data-bot-worker="${esc(w.id)}">${w.done ? "已复验" : "完成"}</button>
             </div>`;
           }).join("")}
         </div>
@@ -85,28 +78,28 @@
     if (state.mode === "decision") {
       const resolved = Boolean(state.decisionChoice);
       const outcomeMap = {
-        release: "已确认发布：正在生成安装包校验和并同步更新说明，其他并行任务未中断。",
-        build: "已切换为仅构建：跳过线上发布步骤，产物将保存在电脑本地目录。",
-        hold: "已暂缓操作：保留当前工作树状态，等待你的下一次指令。",
+        release: "已确认发布，其他任务不受影响。",
+        build: "已切换为仅构建，产物保留在本地。",
+        hold: "已暂缓，等待下一次指令。",
       };
       return `<div class="bot-pane">
         <div class="bot-pane-head">
-          <h3>非阻塞异步决策卡</h3>
+          <h3>异步决策卡</h3>
           <small>${resolved ? "已处理" : "等待审批"}</small>
         </div>
         <div class="bot-decision-card">
           <div class="bot-decision-head">
             <span class="bot-decision-badge ${resolved ? "is-resolved" : ""}">
               <span class="bot-status-dot ${resolved ? "" : "is-warning"}"></span>
-              ${resolved ? "决策已下发" : "等待你的确认"}
+              ${resolved ? "已下发" : "等待审批"}
             </span>
-            <small>不阻塞其他任务</small>
+            <small>非阻塞</small>
           </div>
-          <h4>安装包校验已通过，是否继续发布 0.1.34？</h4>
-          <p>Windows 安装包、macOS 镜像与 Linux CLI 均通过签名与校验。你可以直接点选下一步，无需切回电脑。</p>
+          <h4>校验通过，发布 0.1.34？</h4>
+          <p>Windows、macOS 与 Linux 安装包均已就绪。</p>
           <div class="bot-decision-options" role="group" aria-label="决策选项">
             <button type="button" class="bot-decision-btn is-primary" data-bot-decision="release" aria-pressed="${state.decisionChoice === "release"}">确认发布</button>
-            <button type="button" class="bot-decision-btn" data-bot-decision="build" aria-pressed="${state.decisionChoice === "build"}">仅保留安装包</button>
+            <button type="button" class="bot-decision-btn" data-bot-decision="build" aria-pressed="${state.decisionChoice === "build"}">仅保留包</button>
             <button type="button" class="bot-decision-btn" data-bot-decision="hold" aria-pressed="${state.decisionChoice === "hold"}">暂缓</button>
           </div>
           ${resolved ? `<div class="bot-decision-result" role="status">${esc(outcomeMap[state.decisionChoice])}</div>` : ""}
@@ -116,8 +109,8 @@
 
     return `<div class="bot-pane">
       <div class="bot-pane-head">
-        <h3>项目级多 Bot 分身</h3>
-        <small>点击切换形象与目录</small>
+        <h3>多 Bot 分身</h3>
+        <small>按项目隔离</small>
       </div>
       <div class="bot-roster" role="group" aria-label="选择 Orbis Bot 形象">
         ${bots.map(b => `<button type="button" class="bot-roster-btn" data-bot-select="${esc(b.id)}" aria-pressed="${b.id === bot.id}">
@@ -130,7 +123,6 @@
           <span>${esc(bot.name)}，${esc(bot.role)}</span>
           <span class="bot-engine-tag ${eng.cls}">${esc(eng.name)}</span>
         </div>
-        <p>工作目录与记忆文件按项目独立隔离，不会串扰其他仓库的上下文与技能。</p>
       </div>
     </div>`;
   }
@@ -141,31 +133,31 @@
 
     return `<div class="bot-pane">
       <div class="bot-pane-head">
-        <h3>实时拓扑与配置</h3>
+        <h3>执行链路</h3>
         <small>独立工作区</small>
       </div>
-      <div class="bot-topology-tray" aria-label="执行拓扑">
+      <div class="bot-topology-tray" aria-label="执行链路">
         <ol class="bot-topo-steps">
           <li class="bot-topo-node is-done">
             <span class="bot-topo-step-num">1</span>
-            <div class="bot-topo-text"><strong>手机发出目标</strong><small>离线也可先查看记录与队列</small></div>
+            <div class="bot-topo-text"><strong>手机下发</strong><small>离线可排队</small></div>
           </li>
           <li class="bot-topo-node is-active">
             <span class="bot-topo-step-num">2</span>
-            <div class="bot-topo-text"><strong>${esc(bot.name)} 拆解与派工</strong><small>底层引擎 ${esc(eng.name)}，按目录边界调度</small></div>
+            <div class="bot-topo-text"><strong>${esc(bot.name)} 派工</strong><small>${esc(eng.name)}</small></div>
           </li>
           <li class="bot-topo-node ${step3Done ? "is-done" : "is-active"}">
             <span class="bot-topo-step-num">3</span>
-            <div class="bot-topo-text"><strong>${step3Done ? "复验完成并汇报" : "多引擎并行执行中"}</strong><small>${step3Done ? "已通过校验，结果同步到手机" : "遇关键节点推异步决策卡"}</small></div>
+            <div class="bot-topo-text"><strong>${step3Done ? "复验完成" : "并行执行中"}</strong><small>${step3Done ? "结果已同步" : "遇决策推卡片"}</small></div>
           </li>
         </ol>
       </div>
       <div class="bot-inspector">
         <div class="bot-spec-list">
-          <div class="bot-spec-row"><span>工作目录</span><code>${esc(bot.dir)}</code></div>
-          <div class="bot-spec-row"><span>记忆文件</span><strong>${esc(bot.memory)}</strong></div>
+          <div class="bot-spec-row"><span>目录</span><code>${esc(bot.dir)}</code></div>
+          <div class="bot-spec-row"><span>记忆</span><strong>${esc(bot.memory)}</strong></div>
         </div>
-        <div class="bot-engine-picker" role="group" aria-label="切换 Bot 底层引擎">
+        <div class="bot-engine-picker" role="group" aria-label="切换底层引擎">
           ${engines.map(item => `<button type="button" class="bot-engine-btn" data-bot-engine="${esc(item.id)}" aria-pressed="${item.id === eng.id}">
             <img src="${item.icon}" width="18" height="18" alt="">
             <span>${esc(item.name)}</span>
@@ -198,10 +190,10 @@
             </div>
           </div>
         </div>
-        <div class="bot-mode-tabs" role="tablist" aria-label="Orbis Bot 能力演示">
+        <div class="bot-mode-tabs" role="tablist" aria-label="Orbis Bot 能力">
           <button type="button" class="bot-mode-btn" role="tab" data-bot-mode="dispatch" aria-selected="${state.mode === "dispatch"}">并行派工</button>
-          <button type="button" class="bot-mode-btn" role="tab" data-bot-mode="decision" aria-selected="${state.mode === "decision"}">异步决策卡</button>
-          <button type="button" class="bot-mode-btn" role="tab" data-bot-mode="roster" aria-selected="${state.mode === "roster"}">多 Bot 分身</button>
+          <button type="button" class="bot-mode-btn" role="tab" data-bot-mode="decision" aria-selected="${state.mode === "decision"}">异步决策</button>
+          <button type="button" class="bot-mode-btn" role="tab" data-bot-mode="roster" aria-selected="${state.mode === "roster"}">多 Bot</button>
         </div>
       </div>
       <div class="bot-grid">
