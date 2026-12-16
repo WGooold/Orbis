@@ -60,7 +60,7 @@ end;
 var
   InspectionExtracted: Boolean;
 
-function InspectInstallation(var Details: String): Integer;
+function RunInstallationInspector(const Mode: String; const WaitPid: Integer; var Details: String): Integer;
 var
   AppDir, ReportPath, Params: String;
   Report: AnsiString;
@@ -78,7 +78,9 @@ begin
     { A trailing dot avoids escaping the closing quote for a drive root. }
     Params := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
       ExpandConstant('{tmp}\inspect-installation.ps1') + '" -InstallDir "' + AddBackslash(AppDir) +
-      '." -ReportPath "' + ReportPath + '"';
+      '." -ReportPath "' + ReportPath + '" -Mode ' + Mode;
+    if WaitPid > 0 then
+      Params := Params + ' -WaitPid ' + IntToStr(WaitPid);
     if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Params, '', SW_HIDE,
       ewWaitUntilTerminated, Result) then Result := 11;
     if (Result <> 0) and LoadStringFromFile(ReportPath, Report) then Details := Trim(UTF8Decode(Report));
@@ -90,15 +92,16 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  ExitCode, Inspection: Integer;
-  InstalledHost, Details: String;
+  ExitCode, Inspection, WaitPid: Integer;
+  InstalledHost, Details, ShellDetails: String;
 begin
   Result := '';
   InstalledHost := ExpandConstant('{app}\OrbisHost.exe');
   if not FileExists(InstalledHost) and not DirExists(ExpandConstant('{app}\runtime')) then Exit;
 
+  WaitPid := StrToIntDef(ExpandConstant('{param:ORBISWAITPID|0}'), 0);
   { ADR-0075 HOST-UPDATE-03: a verified idle install can be repaired without executing old code. }
-  Inspection := InspectInstallation(Details);
+  Inspection := RunInstallationInspector('Inspect', WaitPid, Details);
   if Inspection = 0 then begin
     Log('Orbis installation is idle; continuing without old Host cleanup.');
     Exit;
@@ -126,7 +129,16 @@ begin
     ExitCode := -1;
   end;
   Log(Format('Old Host cleanup returned %d; rechecking running processes.', [ExitCode]));
-  Inspection := InspectInstallation(Details);
+  Inspection := RunInstallationInspector('Inspect', 0, Details);
+  if (Inspection = 10) and (ExitCode <> 0) and
+     (RunInstallationInspector('CheckShellOnly', 0, ShellDetails) = 12) then begin
+    if SuppressibleMsgBox('旧版 Host 核心已退出，但界面进程未能自行关闭（旧版运行文件可能已损坏）：' + #13#10 +
+      ShellDetails + #13#10 + #13#10 + '是否结束该旧版 OrbisHost.exe 进程并继续修复安装？',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then begin
+      RunInstallationInspector('StopShellOnly', 0, ShellDetails);
+      Inspection := RunInstallationInspector('Inspect', 0, Details);
+    end;
+  end;
   if Inspection = 10 then
     Result := '仍有后台运行，未覆盖文件。请关闭以下进程后重试：' + #13#10 + Details
   else if Inspection <> 0 then

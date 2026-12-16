@@ -302,7 +302,11 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
 #ifdef Q_OS_MACOS
         return launchMacDmgBundleUpdater(path, resolveWritableMacBundlePath(QCoreApplication::applicationFilePath()), QCoreApplication::applicationPid());
 #else
-        return QProcess::startDetached(path, {"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCLOSEAPPLICATIONS", "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1"});
+        return QProcess::startDetached(path, {
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCLOSEAPPLICATIONS",
+            "/ORBISHOSTCLOSED=1", "/ORBISRELAUNCH=1",
+            QStringLiteral("/ORBISWAITPID=%1").arg(QCoreApplication::applicationPid())
+        });
 #endif
     };
     m_exitDeadline.setSingleShot(true);
@@ -315,6 +319,10 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         const QJsonObject request{{"bridgePid", double(m_bridge.processId())}, {"runtimeRoot", m_runtimeRoot},
             {"stateDir", m_hostStateDir}, {"integrations", m_automaticIntegrations}, {"externalDsh", !dshWebUrl().trimmed().isEmpty()}};
         m_exitWorker.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    });
+    connect(&m_exitWorker, &QProcess::readyReadStandardError, this, [this] {
+        if (m_exitStderr.size() < 65536) m_exitStderr += m_exitWorker.readAllStandardError().left(65536 - m_exitStderr.size());
+        else m_exitWorker.readAllStandardError();
     });
     connect(&m_exitWorker, &QProcess::readyReadStandardOutput, this, [this] {
         m_exitOutput += m_exitWorker.readAllStandardOutput();
@@ -329,6 +337,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             const auto result = QJsonDocument::fromJson(m_exitOutput.left(newline)).object();
             m_exitOutput.remove(0, newline + 1);
             if (result.value("event") == "ready") {
+                m_exitWorkerReady = true;
                 if (m_bridge.state() == QProcess::Running) { command("shutdown"); m_bridge.closeWriteChannel(); }
                 m_exitWorker.write("proceed\n"); m_exitWorker.closeWriteChannel();
             } else if (result.value("event") == "done") m_exitWorkerDone = true;
@@ -336,10 +345,27 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
         }
     });
     connect(&m_exitWorker, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
-        if (error == QProcess::FailedToStart) failExit("无法启动后台收尾程序，请修复 Host 安装后重试");
+        if (error != QProcess::FailedToStart) return;
+        if (!m_installerOnly && !m_bridgeReady) {
+            finishDamagedRuntimeExit(QStringLiteral("内置 Node.js 无法启动，已跳过旧版后台收尾"));
+            return;
+        }
+        failExit("无法启动后台收尾程序，请修复 Host 安装后重试");
     });
     connect(&m_exitWorker, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+        if (m_exitStderr.size() < 65536) m_exitStderr += m_exitWorker.readAllStandardError().left(65536 - m_exitStderr.size());
+        else m_exitWorker.readAllStandardError();
+        const QString stderrText = QString::fromUtf8(m_exitStderr).trimmed();
+        if (!stderrText.isEmpty()) appendLog(stderrText);
         if (code != 0 || status != QProcess::NormalExit || !m_exitWorkerDone) {
+            const bool missingRuntimeModule = !m_exitWorkerReady && !m_exitWorkerDone && m_exitError.isEmpty()
+                && (stderrText.contains(QLatin1StringView("ERR_MODULE_NOT_FOUND"))
+                    || stderrText.contains(QLatin1StringView("MODULE_NOT_FOUND"))
+                    || stderrText.contains(QLatin1StringView("ERR_INVALID_MODULE_SPECIFIER")));
+            if (missingRuntimeModule && !m_installerOnly) {
+                finishDamagedRuntimeExit(QStringLiteral("内置运行时文件缺失，已跳过旧版后台收尾"));
+                return;
+            }
             failExit(m_exitError.isEmpty() ? "后台收尾失败，请重试；尚未安装更新" : m_exitError);
             return;
         }
@@ -571,14 +597,18 @@ void HostController::finishBridge(int code) {
     setMessage(overflow ? QString("Host 输出积压过多，已停止内核") : QString("Host 核心已退出（%1）").arg(code));
     if (++m_crashes <= 3) QTimer::singleShot(3000 * m_crashes, this, [this] { if (!m_shutdown) launchBridge(); });
 }
-bool HostController::configureBridge() {
-    QString node = m_runtimeRoot + "/node/node";
+QString HostController::resolveNodeProgram() const {
 #ifdef Q_OS_WIN
-    node = m_runtimeRoot + "/node/node.exe";
+    QString node = m_runtimeRoot + "/node/node.exe";
     if (!QFile::exists(node)) node = QStandardPaths::findExecutable("node.exe");
 #else
+    QString node = m_runtimeRoot + "/node/node";
     if (!QFile::exists(node)) node = QStandardPaths::findExecutable("node");
 #endif
+    return node;
+}
+bool HostController::configureBridge() {
+    const QString node = resolveNodeProgram();
     const auto entry = m_runtimeRoot + "/packages/host/dist/desktop-bridge.js";
     if (node.isEmpty() || !QFile::exists(entry)) { m_state = "error"; setMessage("安装不完整：未找到内置 Host 或 Node.js，请重新安装客户端"); return false; }
     auto env = m_qaMode ? QaActivation::processEnvironment(m_runtimeRoot, m_dataDir, m_hostStateDir)
@@ -3420,14 +3450,63 @@ void HostController::confirmExit() {
 void HostController::beginExit(const QString &installer) {
     if (m_exiting || m_exitWorker.state() != QProcess::NotRunning) return;
     m_exiting = true; m_shutdown = true; m_tick.stop();
-    m_exitInstaller = installer; m_exitError.clear(); m_exitOutput.clear(); m_exitWorkerDone = false;
+    m_exitInstaller = installer; m_exitError.clear(); m_exitOutput.clear(); m_exitStderr.clear();
+    m_exitWorkerReady = false; m_exitWorkerDone = false;
     m_finishExitAfterDrain = false;
     setMessage("正在停止相关后台…");
-    m_exitWorker.setProcessEnvironment(m_bridge.processEnvironment());
-    m_exitWorker.setProgram(m_bridge.program());
-    m_exitWorker.setArguments({m_runtimeRoot + "/packages/host/dist/desktop-shutdown.js"});
+    QString program = m_bridge.program();
+    if (program.isEmpty()) program = resolveNodeProgram();
+    const QString shutdownScript = m_runtimeRoot + "/packages/host/dist/desktop-shutdown.js";
+    if (program.isEmpty() || !QFile::exists(shutdownScript)) {
+        m_exitDeadline.start(60000);
+        if (!m_installerOnly) {
+            const QString reason = program.isEmpty()
+                ? QStringLiteral("未找到内置 Node.js，已跳过旧版后台收尾")
+                : QStringLiteral("内置收尾脚本缺失，已跳过旧版后台收尾");
+            QTimer::singleShot(0, this, [this, reason] {
+                if (m_exiting) finishDamagedRuntimeExit(reason);
+            });
+            return;
+        }
+        QTimer::singleShot(0, this, [this] {
+            if (m_exiting) failExit("无法启动后台收尾程序，请修复 Host 安装后重试");
+        });
+        return;
+    }
+    auto env = m_bridge.processEnvironment();
+    if (env.isEmpty()) {
+        env = m_qaMode ? QaActivation::processEnvironment(m_runtimeRoot, m_dataDir, m_hostStateDir)
+                       : QProcessEnvironment::systemEnvironment();
+        if (!m_hostStateDir.isEmpty()) env.insert("ORBIS_HOST_STATE_DIR", m_hostStateDir);
+    }
+    m_exitWorker.setProcessEnvironment(env);
+    m_exitWorker.setProgram(program);
+    m_exitWorker.setArguments({shutdownScript});
     m_exitDeadline.start(60000);
     m_exitWorker.start();
+}
+void HostController::finishDamagedRuntimeExit(const QString &reason) {
+    appendLog(reason);
+    m_exitWorkerDone = true;
+    if (m_bridge.state() != QProcess::NotRunning) {
+        m_finishExitAfterDrain = true;
+        if (m_bridge.state() == QProcess::Running) {
+            command("shutdown");
+            m_bridge.closeWriteChannel();
+            QTimer::singleShot(3000, this, [this] {
+                if (m_finishExitAfterDrain && m_bridge.state() != QProcess::NotRunning) m_bridge.kill();
+            });
+        } else {
+            m_bridge.kill();
+        }
+        return;
+    }
+    if (m_bridgeExitCode) {
+        m_finishExitAfterDrain = true;
+        return;
+    }
+    m_exitDeadline.stop();
+    finishExit();
 }
 void HostController::failExit(const QString &message) {
     m_exitDeadline.stop(); m_exiting = false; m_shutdown = false; m_updating = false;

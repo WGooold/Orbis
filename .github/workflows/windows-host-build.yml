@@ -227,7 +227,13 @@ jobs:
             } finally {
               if (!$background.HasExited) { $background.Kill(); $background.WaitForExit() }
             }
-            # Repair must work without /ORBISHOSTCLOSED, even with the old runtime incomplete.
+            # HOST-UPDATE-05: an in-app update launches setup right before the old Host process finishes exiting.
+            $exiting = Start-Process -FilePath $node -ArgumentList @('-e', 'setTimeout(()=>process.exit(0),1500)') -WindowStyle Hidden -PassThru
+            $waitPidLog = Join-Path $smokeDir 'waitpid-upgrade.log'
+            Invoke-Setup -Arguments ($installArgs + @('/ORBISHOSTCLOSED=1',"/ORBISWAITPID=$($exiting.Id)",('/LOG="' + $waitPidLog + '"'))) -TimeoutSeconds 240 -LogPath $waitPidLog
+            if ((Get-FileHash -LiteralPath $missing -Algorithm SHA256).Hash -ne $expectedModuleHash) { throw 'WaitPid upgrade did not restore the missing runtime module' }
+            Remove-Item -LiteralPath $missing
+            # Repair must also work without /ORBISHOSTCLOSED, even with the old runtime incomplete.
             $upgradeLog = Join-Path $smokeDir 'readonly-upgrade.log'
             Invoke-Setup -Arguments ($installArgs + @('/LOG="' + $upgradeLog + '"')) -TimeoutSeconds 240 -LogPath $upgradeLog
             if (!(Select-String -LiteralPath $upgradeLog -SimpleMatch 'continuing without old Host cleanup' -Quiet)) { throw 'Repair did not take the verified-idle path' }

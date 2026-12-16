@@ -261,6 +261,89 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
         host.requestExit(); host.cancelExit(); QCOMPARE(requested.size(), 1); QCOMPARE(cancelled.size(), 1);
         QVERIFY(host.m_updating); QVERIFY(!host.exiting());
     }
+    void damagedRuntimeAllowsUpdateAndExit_data() {
+        QTest::addColumn<bool>("missingShutdownScript");
+        QTest::newRow("esm-missing-module") << false;
+        QTest::newRow("missing-shutdown-script") << true;
+    }
+    // HOST-UPDATE-05: an interrupted previous install that left runtime JS modules missing must not
+    // deadlock in-app updates or interactive Quit behind the broken old desktop-shutdown.js helper.
+    void damagedRuntimeAllowsUpdateAndExit() {
+        QFETCH(bool, missingShutdownScript);
+        QTemporaryDir root;
+        const QString dist = root.filePath("packages/host/dist");
+        QVERIFY(QDir().mkpath(dist));
+        auto writeFile = [](const QString &path, const QByteArray &content) {
+            QFile f(path);
+            return f.open(QIODevice::WriteOnly) && f.write(content) == content.size();
+        };
+        QVERIFY(writeFile(dist + "/package.json", R"({"type":"module"})"));
+        QVERIFY(writeFile(dist + "/desktop-bridge.js", "import './extension-manager.js';\n"));
+        if (!missingShutdownScript) {
+            QVERIFY(writeFile(dist + "/desktop-shutdown.js", "import './owned-processes.js';\n"));
+        }
+
+        QTcpServer server;
+        QVERIFY(server.listen(QHostAddress::LocalHost));
+        const QByteArray payload = "synthetic repair installer";
+        const auto digest = QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex();
+        connect(&server, &QTcpServer::newConnection, &server, [&] {
+            auto *socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, socket, [=] {
+                const auto request = socket->readAll();
+                const auto body = request.startsWith("GET /hash ") ? digest : payload;
+                socket->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+                socket->disconnectFromHost();
+            });
+            connect(socket, &QTcpSocket::disconnected, socket, &QObject::deleteLater);
+        });
+
+        HostController host(root.path(), root.filePath("data1"), root.filePath("host1"), root.filePath("cred1"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(host.state(), QString("error"), 10000);
+        host.m_updateVersion = "99.0.0";
+        host.m_updateInstallerUrl = QString("http://127.0.0.1:%1/update.exe").arg(server.serverPort());
+        host.m_updateChecksumUrl = QString("http://127.0.0.1:%1/hash").arg(server.serverPort());
+        int launches = 0;
+        QString installed;
+        host.m_installLauncher = [&](const QString &path) { launches++; installed = path; return host.m_exitWorkerDone; };
+        QSignalSpy ready(&host, &HostController::exitReady);
+        host.confirmHostUpdate();
+        QTRY_COMPARE_WITH_TIMEOUT(ready.size(), 1, 10000);
+        QVERIFY(host.exitApproved());
+        QCOMPARE(launches, 1);
+        if (!missingShutdownScript) {
+            QVERIFY(host.diagnostics().contains("ERR_MODULE_NOT_FOUND"));
+        }
+        QFile file(installed);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), payload);
+        file.close();
+        QDir(QFileInfo(installed).absolutePath()).removeRecursively();
+
+        HostController quitHost(root.path(), root.filePath("data2"), root.filePath("host2"), root.filePath("cred2"), false);
+        QTRY_COMPARE_WITH_TIMEOUT(quitHost.state(), QString("error"), 10000);
+        QSignalSpy quitReady(&quitHost, &HostController::exitReady);
+        quitHost.confirmExit();
+        QVERIFY(quitHost.exiting());
+        QVERIFY(!quitHost.exitApproved());
+        QTRY_COMPARE_WITH_TIMEOUT(quitReady.size(), 1, 10000);
+        QVERIFY(quitHost.exitApproved());
+    }
+    // Non-module runtime crashes during process inspection must still fail closed and log stderr.
+    void unhandledHelperCrashStillBlocksUpdate() {
+        QTemporaryDir root;
+        helper(root.path(), "throw new Error('unexpected process inspection crash');\n");
+        HostController host(root.path(), root.path(), root.path(), root.path(), false);
+        host.m_bridge.setProgram(QStandardPaths::findExecutable("node"));
+        QSignalSpy ready(&host, &HostController::exitReady);
+        host.beginExit(root.path() + "/must-not-launch");
+        QTRY_VERIFY_WITH_TIMEOUT(!host.exiting(), 5000);
+        QCOMPARE(ready.size(), 0);
+        QVERIFY(!host.exitApproved());
+        QVERIFY(host.m_exitInstaller.isEmpty());
+        QVERIFY(host.diagnostics().contains("unexpected process inspection crash"));
+        host.m_shutdown = true;
+    }
 };
 QTEST_MAIN(HostExitTest)
 #include "HostExitTest.moc"

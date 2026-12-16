@@ -508,6 +508,7 @@ private:
     using Callback = std::function<void(const QJsonValue &)>;
     void launchBridge();
     bool configureBridge();
+    QString resolveNodeProgram() const;
     void scheduleBridgeOutput();
     void drainBridgeOutput();
     void finishBridge(int code);
@@ -517,6 +518,7 @@ private:
     void beginExit(const QString &installer = {});
     void finishExit();
     void failExit(const QString &message);
+    void finishDamagedRuntimeExit(const QString &reason);
     /** Queues one bridge request and returns its id, or -1 when it was not sent. */
     int command(const QString &method, const QJsonObject &params = {}, Callback done = {});
     /** `next` runs once every request queued so far has settled, successfully or not (in any order). */
@@ -596,9 +598,9 @@ private:
     QProcess m_bridge;
     QProcess m_exitWorker;
     QTimer m_exitDeadline;
-    QByteArray m_exitOutput;
+    QByteArray m_exitOutput, m_exitStderr;
     QString m_exitInstaller, m_exitError;
-    bool m_exiting = false, m_updating = false, m_exitApproved = false, m_exitWorkerDone = false;
+    bool m_exiting = false, m_updating = false, m_exitApproved = false, m_exitWorkerReady = false, m_exitWorkerDone = false;
     bool m_automaticIntegrations = true;
     bool m_deferStartup = false;
     bool m_installerOnly = false;

@@ -122,6 +122,54 @@ private slots:
         QFile request(root.path() + "/packages/host/dist/cleanup-request.json"); QVERIFY(request.open(QIODevice::ReadOnly));
         QVERIFY(QJsonDocument::fromJson(request.readAll()).object().value("bridgePid").toDouble() > 0);
     }
+    // HOST-UPDATE-05: a running GUI Host whose local runtime is missing JS modules must still
+    // honor setup's confirmed exit IPC so an external installer can repair the installation.
+    void runningDamagedHostReleasesOnInstallerConfirmation() {
+        QTemporaryDir root;
+        const auto dist = root.path() + "/packages/host/dist";
+        QVERIFY(QDir().mkpath(dist));
+        QVERIFY(write(dist + "/package.json", R"({"type":"module"})"));
+        QVERIFY(write(dist + "/desktop-bridge.js", "import './extension-manager.js';\n"));
+        QVERIFY(write(dist + "/desktop-shutdown.js", "import './owned-processes.js';\n"));
+
+        QProcess host;
+        auto reapHost = qScopeGuard([&host] {
+            if (host.state() != QProcess::NotRunning) {
+                host.kill();
+                host.waitForFinished(3000);
+            }
+        });
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert("QT_FORCE_STDERR_LOGGING", "1");
+#ifdef Q_OS_WIN
+        env.insert("QT_QUICK_BACKEND", "software");
+#endif
+        host.setProcessEnvironment(env);
+        host.start(QStringLiteral(ORBIS_HOST_EXECUTABLE), arguments(root.path()) + QStringList{"--smoke-hold"});
+        QVERIFY2(host.waitForStarted(), qPrintable(host.errorString()));
+        const QString dataPath = QDir(root.path() + "/data").absolutePath();
+        const QString setupEndpoint = "OrbisSetup-" + serverName(dataPath).right(24);
+        const bool listening = QTest::qWaitFor([&] {
+            if (host.state() == QProcess::NotRunning) return true;
+            QLocalSocket probe;
+            probe.connectToServer(setupEndpoint);
+            if (!probe.waitForConnected(200)) return false;
+            probe.disconnectFromServer();
+            return true;
+        }, 45000);
+        if (!listening || host.state() != QProcess::Running) {
+            QFAIL(qPrintable(QString("Damaged Host did not open installer IPC endpoint: ")
+                + QString::fromUtf8(host.readAllStandardError().right(4096))));
+        }
+
+        QProcess installer;
+        installer.start(QStringLiteral(ORBIS_HOST_EXECUTABLE), arguments(root.path()) + QStringList{"--prepare-update-confirmed"});
+        QVERIFY(installer.waitForStarted());
+        QVERIFY2(installer.waitForFinished(20000), qPrintable(QString::fromUtf8(host.readAllStandardError())));
+        QCOMPARE(installer.exitCode(), 0);
+        if (host.state() != QProcess::NotRunning) QVERIFY(host.waitForFinished(10000));
+        QCOMPARE(host.exitCode(), 0);
+    }
 };
 
 QTEST_GUILESS_MAIN(InstallerUpdateTest)

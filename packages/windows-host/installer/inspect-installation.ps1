@@ -1,15 +1,26 @@
 param(
     [Parameter(Mandatory = $true)][string]$InstallDir,
-    [Parameter(Mandatory = $true)][string]$ReportPath
+    [Parameter(Mandatory = $true)][string]$ReportPath,
+    [int]$WaitPid = 0,
+    [ValidateSet('Inspect', 'CheckShellOnly', 'StopShellOnly')][string]$Mode = 'Inspect'
 )
 
 $ErrorActionPreference = 'Stop'
 $report = 'Could not inspect Windows processes.'
 try {
+    if ($WaitPid -gt 0) {
+        for ($attempt = 0; $attempt -lt 60; $attempt++) {
+            if (!(Get-Process -Id $WaitPid -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+
     $root = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\'
+    $hostExe = Join-Path $root 'OrbisHost.exe'
     $pathArgument = '(?:^|[\s"])' + [regex]::Escape($root) + '[^"\r\n]+\.(?:exe|[cm]?js)(?="|\s|$)'
     $processes = @(Get-CimInstance Win32_Process -OperationTimeoutSec 10)
     $blockers = @{}
+    $shellOnly = $true
     foreach ($process in $processes) {
         if ($process.ProcessId -eq $PID) { continue }
         $path = [string]$process.ExecutablePath
@@ -18,6 +29,9 @@ try {
         if (($path -and $path.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) -or
             ($command -match $pathArgument) -or (!$path -and $process.Name -ieq 'OrbisHost.exe')) {
             $blockers[[int]$process.ProcessId] = $process.Name
+            if (!($path -and [string]::Equals($path, $hostExe, [StringComparison]::OrdinalIgnoreCase))) {
+                $shellOnly = $false
+            }
         }
     }
 
@@ -44,17 +58,39 @@ try {
         # A PID reused after the record was published is not that recorded process.
         if ($process -and (!$process.CreationDate -or $process.CreationDate.ToUniversalTime() -le $recordWritten)) {
             $blockers[[int]$process.ProcessId] = $process.Name
+            $shellOnly = $false
         }
         $report = 'Could not check the Orbis-managed DeepSeek Web port.'
         foreach ($listener in (Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object LocalPort -eq $url.Port)) {
             $owner = $processes | Where-Object ProcessId -eq $listener.OwningProcess | Select-Object -First 1
             $blockers[[int]$listener.OwningProcess] = if ($owner) { $owner.Name } else { 'DeepSeek Web port' }
+            $shellOnly = $false
         }
     }
 
     if ($blockers.Count -eq 0) { exit 0 }
     $lines = @($blockers.GetEnumerator() | Sort-Object Key | ForEach-Object { '{0} (PID {1})' -f $_.Value, $_.Key })
     [IO.File]::WriteAllLines($ReportPath, $lines, [Text.UTF8Encoding]::new($false))
+    if ($Mode -eq 'CheckShellOnly') {
+        if ($shellOnly) { exit 12 }
+        exit 10
+    }
+    if ($Mode -eq 'StopShellOnly') {
+        if (-not $shellOnly) { exit 10 }
+        $report = 'Could not stop the unresponsive OrbisHost.exe shell process.'
+        foreach ($targetPid in @($blockers.Keys)) {
+            $live = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($live -and $live.Path -and [string]::Equals($live.Path, $hostExe, [StringComparison]::OrdinalIgnoreCase)) {
+                Stop-Process -Id $targetPid -Force -ErrorAction Stop
+            }
+        }
+        for ($attempt = 0; $attempt -lt 20; $attempt++) {
+            $remaining = @($blockers.Keys | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
+            if ($remaining.Count -eq 0) { exit 0 }
+            Start-Sleep -Milliseconds 250
+        }
+        exit 10
+    }
     exit 10
 } catch {
     # Never log process command lines or the contents of the DeepSeek Web record.
