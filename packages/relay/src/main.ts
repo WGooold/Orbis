@@ -44,6 +44,7 @@ const mcpPublicPort = process.env.ORBIS_MCP_PUBLIC_PORT ? Number(process.env.ORB
 const mcpAcmeDirectory = process.env.ORBIS_MCP_ACME_DIRECTORY?.trim() || undefined;
 const mcpAuthVerifyUrl = process.env.ORBIS_MCP_AUTH_VERIFY_URL?.trim() || undefined;
 const mcpVerifySecret = process.env.ORBIS_MCP_VERIFY_SECRET?.trim() || undefined;
+const mcpTelemetryReportUrl = process.env.ORBIS_MCP_TELEMETRY_REPORT_URL?.trim() || undefined;
 const mcpEabKid = process.env.ORBIS_MCP_EAB_KID?.trim() || undefined;
 const mcpEabHmacKey = process.env.ORBIS_MCP_EAB_HMAC_KEY?.trim() || undefined;
 const mcpEabProviderUrl = process.env.ORBIS_MCP_EAB_PROVIDER_URL?.trim() || undefined;
@@ -112,6 +113,7 @@ return createRelayServer({
   } : {}),
   ...(mcpAuthVerifyUrl ? { mcpAuthVerifyUrl } : {}),
   ...(mcpVerifySecret ? { mcpVerifySecret } : {}),
+  ...(mcpTelemetryReportUrl ? { mcpTelemetryReportUrl } : {}),
   stateFile,
 });
 }

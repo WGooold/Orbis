@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 
 export const USAGE_GRANULARITIES = ["hour", "day", "week", "fortnight", "month"] as const;
@@ -10,9 +11,26 @@ export type RelayResourceSample = {
   heapUsedBytes: number;
   connectedDevices: number;
   connectedHosts: number;
+  connectedMcpTunnels?: number;
+  activeMcpStreams?: number;
   eventLoopP95Ms: number;
   eventLoopMaxMs: number;
 };
+
+export type McpTelemetryReport = {
+  activeHostHashes: string[];
+  sessions: number;
+  connectedMs: number;
+  streams: number;
+  uploadBytes: number;
+  downloadBytes: number;
+  tunnelsPeak: number;
+  streamsPeak: number;
+};
+
+export function hashTelemetryHostId(hostId: string): string {
+  return createHash("sha256").update(hostId).digest("hex");
+}
 
 type WorkerReply = { id: number; ok: true; value?: unknown } | { id: number; ok: false; error: string };
 
@@ -95,6 +113,30 @@ export class RelayTelemetry {
   recordWebsiteView(page: "home", at = Date.now()): void { this.#send("site-view", { page, at }); }
   recordDownload(platform: string, bytes: number, at = Date.now()): void { this.#send("download", { platform, bytes, at }); }
   recordResourceSample(sample: RelayResourceSample): void { this.#send("resource", { sample }); }
+
+  startMcpSession(hostId: string, sessionId: string, activeTunnels: number, at = Date.now()): void {
+    this.#send("mcp-session-start", { hostHash: hashTelemetryHostId(hostId), sessionId, activeTunnels, at });
+  }
+
+  checkpointMcpSession(sessionId: string, at = Date.now()): void {
+    this.#send("mcp-session-checkpoint", { sessionId, at });
+  }
+
+  endMcpSession(sessionId: string, at = Date.now()): void {
+    this.#send("mcp-session-end", { sessionId, at });
+  }
+
+  recordMcpStreamOpen(hostId: string, activeStreams: number, at = Date.now()): void {
+    this.#send("mcp-stream-open", { hostHash: hashTelemetryHostId(hostId), activeStreams, at });
+  }
+
+  recordMcpTraffic(direction: "upload" | "download", bytes: number, at = Date.now()): void {
+    if (Number.isSafeInteger(bytes) && bytes > 0) this.#send("mcp-traffic", { direction, bytes, at });
+  }
+
+  recordMcpRemoteReport(report: McpTelemetryReport, at = Date.now()): void {
+    this.#send("mcp-remote-report", { report, at });
+  }
 
   consentedDeviceIds(): Promise<string[]> { return this.#request("consented-devices"); }
 

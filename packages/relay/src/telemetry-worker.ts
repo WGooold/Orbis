@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parentPort, workerData } from "node:worker_threads";
-import type { UsageGranularity } from "./telemetry.js";
+import type { McpTelemetryReport, UsageGranularity } from "./telemetry.js";
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
@@ -73,7 +73,27 @@ db.exec(`
     connected_hosts_peak INTEGER NOT NULL DEFAULT 0,
     event_loop_p95_ms_peak REAL NOT NULL DEFAULT 0,
     event_loop_max_ms_peak REAL NOT NULL DEFAULT 0,
+    mcp_active_hosts INTEGER NOT NULL DEFAULT 0,
+    mcp_new_hosts INTEGER NOT NULL DEFAULT 0,
+    mcp_sessions INTEGER NOT NULL DEFAULT 0,
+    mcp_connected_ms INTEGER NOT NULL DEFAULT 0,
+    mcp_streams INTEGER NOT NULL DEFAULT 0,
+    mcp_upload_bytes INTEGER NOT NULL DEFAULT 0,
+    mcp_download_bytes INTEGER NOT NULL DEFAULT 0,
+    mcp_tunnels_peak INTEGER NOT NULL DEFAULT 0,
+    mcp_streams_peak INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (granularity, bucket_start)
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS mcp_host_profiles (
+    host_hash TEXT PRIMARY KEY,
+    first_active_at INTEGER NOT NULL,
+    last_active_at INTEGER NOT NULL
+  ) WITHOUT ROWID;
+  CREATE TABLE IF NOT EXISTS mcp_host_periods (
+    granularity TEXT NOT NULL,
+    bucket_start INTEGER NOT NULL,
+    host_hash TEXT NOT NULL,
+    PRIMARY KEY (granularity, bucket_start, host_hash)
   ) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS user_periods (
     granularity TEXT NOT NULL,
@@ -107,6 +127,24 @@ db.exec(`
   ) WITHOUT ROWID;
   INSERT OR IGNORE INTO telemetry_meta(key, value) VALUES ('coverage_started_at', CAST(strftime('%s','now') AS TEXT));
 `);
+const existingPeriodColumns = new Set(
+  (db.prepare("PRAGMA table_info(period_totals)").all() as Array<{ name: string }>).map(col => col.name),
+);
+for (const column of [
+  "mcp_active_hosts",
+  "mcp_new_hosts",
+  "mcp_sessions",
+  "mcp_connected_ms",
+  "mcp_streams",
+  "mcp_upload_bytes",
+  "mcp_download_bytes",
+  "mcp_tunnels_peak",
+  "mcp_streams_peak",
+]) {
+  if (!existingPeriodColumns.has(column)) {
+    db.exec(`ALTER TABLE period_totals ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+  }
+}
 
 const now = (): number => Date.now();
 const dateStart = (at: number): number => {
@@ -144,6 +182,13 @@ const updateUserDuration = db.prepare("UPDATE user_periods SET connected_ms=conn
 const updateTotalDuration = db.prepare("UPDATE period_totals SET connected_ms=connected_ms+? WHERE granularity=? AND bucket_start=?");
 const updateUserSample = db.prepare("UPDATE user_periods SET active_message_seconds=active_message_seconds+1,upload_rate_histogram=?,download_rate_histogram=?,combined_rate_histogram=?,upload_peak_bytes=MAX(upload_peak_bytes,?),download_peak_bytes=MAX(download_peak_bytes,?),combined_peak_bytes=MAX(combined_peak_bytes,?) WHERE granularity=? AND bucket_start=? AND user_id=?");
 const updateTotalSample = db.prepare("UPDATE period_totals SET active_message_seconds=active_message_seconds+1,upload_rate_histogram=?,download_rate_histogram=?,combined_rate_histogram=?,upload_peak_bytes=MAX(upload_peak_bytes,?),download_peak_bytes=MAX(download_peak_bytes,?),combined_peak_bytes=MAX(combined_peak_bytes,?) WHERE granularity=? AND bucket_start=?");
+const selectMcpHostProfile = db.prepare("SELECT first_active_at FROM mcp_host_profiles WHERE host_hash=?");
+const insertMcpHostProfile = db.prepare("INSERT INTO mcp_host_profiles(host_hash,first_active_at,last_active_at) VALUES (?,?,?)");
+const updateMcpHostProfileLast = db.prepare("UPDATE mcp_host_profiles SET last_active_at=MAX(last_active_at,?) WHERE host_hash=?");
+const insertMcpHostPeriod = db.prepare("INSERT OR IGNORE INTO mcp_host_periods(granularity,bucket_start,host_hash) VALUES (?,?,?)");
+const updateTotalMcpActive = db.prepare("UPDATE period_totals SET mcp_active_hosts=mcp_active_hosts+1,mcp_new_hosts=mcp_new_hosts+? WHERE granularity=? AND bucket_start=?");
+const updateTotalMcpCounters = db.prepare("UPDATE period_totals SET mcp_sessions=mcp_sessions+?,mcp_connected_ms=mcp_connected_ms+?,mcp_streams=mcp_streams+?,mcp_upload_bytes=mcp_upload_bytes+?,mcp_download_bytes=mcp_download_bytes+? WHERE granularity=? AND bucket_start=?");
+const updateTotalMcpPeaks = db.prepare("UPDATE period_totals SET mcp_tunnels_peak=MAX(mcp_tunnels_peak,?),mcp_streams_peak=MAX(mcp_streams_peak,?) WHERE granularity=? AND bucket_start=?");
 const histKey = (bytes: number): string => String(bytes === 0 ? 0 : Math.ceil(Math.log2(bytes) * 16) + 1);
 const ensureRows = (userId: string, at: number): Array<{ granularity: UsageGranularity; start: number }> => {
   const rows = granularities.map(granularity => ({ granularity, start: bucketStart(granularity, at) }));
@@ -156,6 +201,7 @@ const ensureRows = (userId: string, at: number): Array<{ granularity: UsageGranu
 
 const profiles = new Map<string, { firstActiveAt: number | null; lastActiveAt: number | null; retentionOffsets: Set<number> }>();
 const sessions = new Map<string, { userId: string; lastAt: number }>();
+const mcpSessions = new Map<string, { hostHash: string; lastAt: number }>();
 const pendingRates = new Map<string, { second: number; upload: number; download: number }>();
 const deviceRows = db.prepare("SELECT user_id,first_active_at,last_active_at,retention_offsets FROM user_profiles").all() as Array<{ user_id: string; first_active_at: number | null; last_active_at: number | null; retention_offsets: string }>;
 for (const row of deviceRows) profiles.set(row.user_id, {
@@ -273,13 +319,90 @@ function recordHostRegistration(hostId: string, at: number): void {
   const inserted = db.prepare("INSERT OR IGNORE INTO host_profiles(host_hash,first_registered_at) VALUES (?,?)").run(hostHash, at).changes > 0;
   if (inserted) recordTotalEvent("host-registered", at);
 }
+
+function markMcpHostActive(hostHash: string, at: number): void {
+  if (!hostHash) return;
+  const existing = selectMcpHostProfile.get(hostHash) as { first_active_at: number } | undefined;
+  let firstActiveAt: number;
+  if (!existing) {
+    firstActiveAt = at;
+    insertMcpHostProfile.run(hostHash, at, at);
+  } else {
+    firstActiveAt = existing.first_active_at;
+    updateMcpHostProfileLast.run(at, hostHash);
+  }
+  for (const granularity of granularities) {
+    const start = bucketStart(granularity, at);
+    insertTotal.run(granularity, start);
+    if (insertMcpHostPeriod.run(granularity, start, hostHash).changes === 0) continue;
+    const isNew = bucketStart(granularity, firstActiveAt) === start;
+    updateTotalMcpActive.run(isNew ? 1 : 0, granularity, start);
+  }
+}
+
+function addMcpCounters(at: number, values: { sessions?: number; connectedMs?: number; streams?: number; uploadBytes?: number; downloadBytes?: number }): void {
+  const mcpSessionsDelta = values.sessions ?? 0;
+  const mcpConnectedMs = values.connectedMs ?? 0;
+  const mcpStreams = values.streams ?? 0;
+  const mcpUp = values.uploadBytes ?? 0;
+  const mcpDown = values.downloadBytes ?? 0;
+  if (mcpSessionsDelta === 0 && mcpConnectedMs === 0 && mcpStreams === 0 && mcpUp === 0 && mcpDown === 0) return;
+  for (const granularity of granularities) {
+    const start = bucketStart(granularity, at);
+    insertTotal.run(granularity, start);
+    updateTotalMcpCounters.run(mcpSessionsDelta, mcpConnectedMs, mcpStreams, mcpUp, mcpDown, granularity, start);
+  }
+}
+
+function updateMcpPeaks(at: number, tunnelsPeak: number, streamsPeak: number): void {
+  if (tunnelsPeak <= 0 && streamsPeak <= 0) return;
+  for (const granularity of granularities) {
+    const start = bucketStart(granularity, at);
+    insertTotal.run(granularity, start);
+    updateTotalMcpPeaks.run(Math.max(0, tunnelsPeak), Math.max(0, streamsPeak), granularity, start);
+  }
+}
+
+function addMcpDuration(session: { hostHash: string; lastAt: number }, until: number): void {
+  if (!Number.isFinite(until) || until <= session.lastAt) return;
+  let cursor = session.lastAt;
+  while (cursor < until) {
+    const end = Math.min(until, Math.floor(cursor / HOUR) * HOUR + HOUR);
+    const amount = end - cursor;
+    markMcpHostActive(session.hostHash, cursor);
+    addMcpCounters(cursor, { connectedMs: amount });
+    cursor = end;
+  }
+  session.lastAt = until;
+}
+
+function recordMcpRemoteReport(report: McpTelemetryReport, at: number): void {
+  for (const hostHash of report.activeHostHashes) {
+    if (typeof hostHash === "string" && hostHash.length > 0) markMcpHostActive(hostHash, at);
+  }
+  addMcpCounters(at, {
+    sessions: Math.max(0, Math.floor(Number(report.sessions) || 0)),
+    connectedMs: Math.max(0, Math.floor(Number(report.connectedMs) || 0)),
+    streams: Math.max(0, Math.floor(Number(report.streams) || 0)),
+    uploadBytes: Math.max(0, Math.floor(Number(report.uploadBytes) || 0)),
+    downloadBytes: Math.max(0, Math.floor(Number(report.downloadBytes) || 0)),
+  });
+  updateMcpPeaks(
+    at,
+    Math.max(0, Math.floor(Number(report.tunnelsPeak) || 0)),
+    Math.max(0, Math.floor(Number(report.streamsPeak) || 0)),
+  );
+}
+
 function recordResource(sample: Record<string, unknown>): void {
   const at = Number(sample.sampledAt);
+  const mcpTunnels = Math.max(0, Math.floor(Number(sample.connectedMcpTunnels ?? 0) || 0));
+  const mcpStreams = Math.max(0, Math.floor(Number(sample.activeMcpStreams ?? 0) || 0));
   const values: [number, number, number, number, number, number, number] = [Number(sample.cpuPercent), Number(sample.rssBytes), Number(sample.heapUsedBytes), Number(sample.connectedDevices), Number(sample.connectedHosts), Number(sample.eventLoopP95Ms), Number(sample.eventLoopMaxMs)];
-  const statement = db.prepare(`UPDATE period_totals SET resource_samples=resource_samples+1,cpu_percent_sum=cpu_percent_sum+?,cpu_percent_peak=MAX(cpu_percent_peak,?),rss_bytes_sum=rss_bytes_sum+?,rss_bytes_peak=MAX(rss_bytes_peak,?),heap_used_bytes_sum=heap_used_bytes_sum+?,heap_used_bytes_peak=MAX(heap_used_bytes_peak,?),connected_devices_peak=MAX(connected_devices_peak,?),connected_hosts_peak=MAX(connected_hosts_peak,?),event_loop_p95_ms_peak=MAX(event_loop_p95_ms_peak,?),event_loop_max_ms_peak=MAX(event_loop_max_ms_peak,?) WHERE granularity=? AND bucket_start=?`);
+  const statement = db.prepare(`UPDATE period_totals SET resource_samples=resource_samples+1,cpu_percent_sum=cpu_percent_sum+?,cpu_percent_peak=MAX(cpu_percent_peak,?),rss_bytes_sum=rss_bytes_sum+?,rss_bytes_peak=MAX(rss_bytes_peak,?),heap_used_bytes_sum=heap_used_bytes_sum+?,heap_used_bytes_peak=MAX(heap_used_bytes_peak,?),connected_devices_peak=MAX(connected_devices_peak,?),connected_hosts_peak=MAX(connected_hosts_peak,?),event_loop_p95_ms_peak=MAX(event_loop_p95_ms_peak,?),event_loop_max_ms_peak=MAX(event_loop_max_ms_peak,?),mcp_tunnels_peak=MAX(mcp_tunnels_peak,?),mcp_streams_peak=MAX(mcp_streams_peak,?) WHERE granularity=? AND bucket_start=?`);
   for (const { granularity, start } of granularities.map(granularity => ({ granularity, start: bucketStart(granularity, at) }))) {
     insertTotal.run(granularity, start);
-    statement.run(values[0], values[0], values[1], values[1], values[2], values[2], values[3], values[4], values[5], values[6], granularity, start);
+    statement.run(values[0], values[0], values[1], values[1], values[2], values[2], values[3], values[4], values[5], values[6], mcpTunnels, mcpStreams, granularity, start);
   }
 }
 
@@ -333,6 +456,18 @@ function serialize(row: Record<string, any>, granularity: UsageGranularity, isTo
       connectedDevicesPeak: Number(row.connected_devices_peak ?? 0), connectedHostsPeak: Number(row.connected_hosts_peak ?? 0),
       eventLoopP95MsPeak: Number(row.event_loop_p95_ms_peak ?? 0), eventLoopMaxMsPeak: Number(row.event_loop_max_ms_peak ?? 0),
     },
+    mcp: {
+      activeHosts: Number(row.mcp_active_hosts ?? 0),
+      newHosts: Number(row.mcp_new_hosts ?? 0),
+      sessions: Number(row.mcp_sessions ?? 0),
+      connectedSeconds: Math.floor(Number(row.mcp_connected_ms ?? 0) / 1000),
+      streams: Number(row.mcp_streams ?? 0),
+      uploadBytes: Number(row.mcp_upload_bytes ?? 0),
+      downloadBytes: Number(row.mcp_download_bytes ?? 0),
+      totalBytes: Number(row.mcp_upload_bytes ?? 0) + Number(row.mcp_download_bytes ?? 0),
+      tunnelsPeak: Number(row.mcp_tunnels_peak ?? 0),
+      streamsPeak: Number(row.mcp_streams_peak ?? 0),
+    },
   };
 }
 function snapshot(granularity: UsageGranularity, deviceId?: string): Record<string, unknown> {
@@ -368,12 +503,14 @@ function prune(at: number): void {
     const cutoff = at - RETENTION[granularity];
     db.prepare("DELETE FROM period_totals WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
     db.prepare("DELETE FROM user_periods WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
+    db.prepare("DELETE FROM mcp_host_periods WHERE granularity=? AND bucket_start<?").run(granularity, cutoff);
   }
   const cohortCutoff = new Date(at - COHORT_RETENTION).toISOString().slice(0, 10);
   db.prepare("DELETE FROM daily_cohorts WHERE cohort_date<?").run(cohortCutoff);
   const profileCutoff = at - 5 * 366 * DAY;
   db.prepare("DELETE FROM user_profiles WHERE COALESCE(last_active_at,first_paired_at) IS NOT NULL AND COALESCE(last_active_at,first_paired_at)<?").run(profileCutoff);
   db.prepare("DELETE FROM host_profiles WHERE first_registered_at<?").run(profileCutoff);
+  db.prepare("DELETE FROM mcp_host_profiles WHERE last_active_at<?").run(profileCutoff);
   for (const [id, profile] of profiles) {
     if (profile.lastActiveAt !== null && profile.lastActiveAt < profileCutoff) profiles.delete(id);
   }
@@ -466,6 +603,48 @@ port.on("message", (message: Record<string, any>) => {
         case "site-view": recordTotalEvent("site-view", at); break;
         case "download": recordTotalEvent("download-request", at, { platform: message.platform, bytes: message.bytes }); break;
         case "resource": recordResource(message.sample as Record<string, unknown>); break;
+        case "mcp-session-start": {
+          const hostHash = String(message.hostHash ?? "");
+          const sessionId = String(message.sessionId ?? "");
+          const activeTunnels = Math.max(0, Math.floor(Number(message.activeTunnels) || 0));
+          if (hostHash && sessionId) {
+            markMcpHostActive(hostHash, at);
+            mcpSessions.set(sessionId, { hostHash, lastAt: at });
+            addMcpCounters(at, { sessions: 1 });
+            updateMcpPeaks(at, activeTunnels, 0);
+          }
+          break;
+        }
+        case "mcp-session-checkpoint":
+        case "mcp-session-end": {
+          const sessionId = String(message.sessionId ?? "");
+          const session = mcpSessions.get(sessionId);
+          if (session) {
+            addMcpDuration(session, at);
+            if (message.type === "mcp-session-end") mcpSessions.delete(sessionId);
+          }
+          break;
+        }
+        case "mcp-stream-open": {
+          const hostHash = String(message.hostHash ?? "");
+          const activeStreams = Math.max(0, Math.floor(Number(message.activeStreams) || 0));
+          if (hostHash) markMcpHostActive(hostHash, at);
+          addMcpCounters(at, { streams: 1 });
+          updateMcpPeaks(at, 0, activeStreams);
+          break;
+        }
+        case "mcp-traffic": {
+          const direction = message.direction === "upload" ? "upload" : "download";
+          const bytes = Math.max(0, Math.floor(Number(message.bytes) || 0));
+          if (bytes > 0) addMcpCounters(at, direction === "upload" ? { uploadBytes: bytes } : { downloadBytes: bytes });
+          break;
+        }
+        case "mcp-remote-report": {
+          if (message.report && typeof message.report === "object") {
+            recordMcpRemoteReport(message.report as McpTelemetryReport, at);
+          }
+          break;
+        }
         case "snapshot": {
           // Close only completed per-second samples. Current second traffic totals
           // are already durable and will be sampled when the next second arrives.
@@ -483,6 +662,8 @@ port.on("message", (message: Record<string, any>) => {
           pendingRates.clear();
           for (const session of sessions.values()) addDuration(session, at);
           sessions.clear();
+          for (const session of mcpSessions.values()) addMcpDuration(session, at);
+          mcpSessions.clear();
           break;
       }
     });

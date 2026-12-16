@@ -279,11 +279,16 @@ export interface McpSniRouterOptions {
   rateWindowMs?: number;
   /** Trust HAProxy PROXY protocol v1/v2 headers arriving from loopback reverse proxies (default: false). */
   trustProxyProtocol?: boolean;
+  /** Optional hook invoked when a TLS SNI stream is routed to a Host tunnel. */
+  onStreamOpen?: (tunnel: ActiveMcpTunnel, activeStreams: number) => void;
+  /** Optional hook invoked when raw L4 TLS bytes are forwarded across a stream. */
+  onStreamBytes?: (tunnel: ActiveMcpTunnel, direction: "upload" | "download", bytes: number) => void;
 }
 
 export interface McpSniRouter {
   readonly port: number;
   readonly host: string;
+  readonly activeStreamCount: number;
   handleTunnelBinary(tunnel: ActiveMcpTunnel, data: Buffer): void;
   closeTunnelStreams(tunnel: ActiveMcpTunnel): void;
   close(): Promise<void>;
@@ -316,6 +321,7 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
   const rateWindowMs = options.rateWindowMs ?? DEFAULT_RATE_WINDOW_MS;
   const trustProxyProtocol = options.trustProxyProtocol === true;
   const ipHits = new Map<string, { count: number; resetAt: number }>();
+  let totalActiveStreams = 0;
 
   const allowIpConnection = (remoteAddress: string | undefined): boolean => {
     // Never rate-limit bare loopback (`127.0.0.1` / `::1`): behind an unproxied
@@ -353,16 +359,21 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
           return;
         }
         tcpSocket.write(frame.payload);
+        if (frame.payload.length > 0) {
+          options.onStreamBytes?.(tunnel, "download", frame.payload.length);
+        }
       }
     } else if (frame.type === MCP_FRAME_END) {
       if (state) state.hostEnded = true;
-      if (state?.clientEnded) {
-        tunnel.streams.delete(frame.streamId);
+      if (state?.clientEnded && tunnel.streams.delete(frame.streamId)) {
+        totalActiveStreams = Math.max(0, totalActiveStreams - 1);
       }
       if (!tcpSocket.destroyed) tcpSocket.end();
     } else if (frame.type === MCP_FRAME_RESET) {
       if (state) state.hostEnded = true;
-      tunnel.streams.delete(frame.streamId);
+      if (tunnel.streams.delete(frame.streamId)) {
+        totalActiveStreams = Math.max(0, totalActiveStreams - 1);
+      }
       if (!tcpSocket.destroyed) tcpSocket.destroy();
     }
   };
@@ -373,6 +384,7 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
       if (state) state.hostEnded = true;
       if (!tcpSocket.destroyed) tcpSocket.destroy();
     }
+    totalActiveStreams = Math.max(0, totalActiveStreams - tunnel.streams.size);
     tunnel.streams.clear();
   };
 
@@ -451,6 +463,7 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
       activeSockets.delete(tcpSocket);
       if (routedTunnel) {
         const hadStream = routedTunnel.streams.delete(streamId);
+        if (hadStream) totalActiveStreams = Math.max(0, totalActiveStreams - 1);
         const cleanlyClosedBothSides = endState.clientEnded && endState.hostEnded;
         if (hadStream && (forceReset || !cleanlyClosedBothSides)) {
           sendFrame(MCP_FRAME_RESET);
@@ -462,6 +475,9 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
     tcpSocket.on("data", (chunk: Buffer) => {
       if (routedTunnel) {
         sendFrame(MCP_FRAME_DATA, chunk);
+        if (chunk.length > 0) {
+          options.onStreamBytes?.(routedTunnel, "upload", chunk.length);
+        }
         return;
       }
 
@@ -514,12 +530,17 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
       routedTunnel = tunnel;
       streamId = tunnel.nextStreamId = ((tunnel.nextStreamId + 1) & 0x7fffffff) || 1;
       tunnel.streams.set(streamId, tcpSocket);
+      totalActiveStreams += 1;
+      options.onStreamOpen?.(tunnel, totalActiveStreams);
 
       const meta = Buffer.from(JSON.stringify({ sni: parsed.serverName, alpn: parsed.alpn }), "utf8");
       sendFrame(MCP_FRAME_OPEN, meta);
       // Forward the exact raw TLS record bytes untouched (after stripping any local PROXY header)
       // so TLS 1.3 handshake completes directly between Google Cloud / ACME CA and the user's Host.
       sendFrame(MCP_FRAME_DATA, tlsBytes);
+      if (tlsBytes.length > 0) {
+        options.onStreamBytes?.(tunnel, "upload", tlsBytes.length);
+      }
       chunks.length = 0;
     });
 
@@ -527,8 +548,8 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
       endState.clientEnded = true;
       if (routedTunnel && routedTunnel.streams.has(streamId)) {
         sendFrame(MCP_FRAME_END);
-        if (endState.hostEnded) {
-          routedTunnel.streams.delete(streamId);
+        if (endState.hostEnded && routedTunnel.streams.delete(streamId)) {
+          totalActiveStreams = Math.max(0, totalActiveStreams - 1);
         }
       }
     });
@@ -554,6 +575,9 @@ export async function createMcpSniRouter(options: McpSniRouterOptions): Promise<
   return {
     port: addr.port,
     host: addr.address,
+    get activeStreamCount(): number {
+      return totalActiveStreams;
+    },
     handleTunnelBinary,
     closeTunnelStreams,
     async close(): Promise<void> {

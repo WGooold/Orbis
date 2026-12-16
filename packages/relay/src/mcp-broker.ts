@@ -24,6 +24,8 @@ export interface McpBrokerOptions {
   maxBufferedBytes?: number;
   maxConnectionsPerIp?: number;
   trustProxyProtocol?: boolean;
+  onStreamOpen?: (tunnel: ActiveMcpTunnel, activeStreams: number) => void;
+  onStreamBytes?: (tunnel: ActiveMcpTunnel, direction: "upload" | "download", bytes: number) => void;
 }
 
 interface PersistedHostAssignment {
@@ -85,6 +87,8 @@ export class McpTunnelBroker {
       ...(options.maxBufferedBytes === undefined ? {} : { maxBufferedBytes: options.maxBufferedBytes }),
       ...(options.maxConnectionsPerIp === undefined ? {} : { maxConnectionsPerIp: options.maxConnectionsPerIp }),
       ...(options.trustProxyProtocol === undefined ? {} : { trustProxyProtocol: options.trustProxyProtocol }),
+      ...(options.onStreamOpen ? { onStreamOpen: options.onStreamOpen } : {}),
+      ...(options.onStreamBytes ? { onStreamBytes: options.onStreamBytes } : {}),
       lookupTunnel: (hostname) => broker?.lookupTunnel(hostname),
     });
 
@@ -272,6 +276,14 @@ export class McpTunnelBroker {
 
   lookupTunnel(hostname: string): ActiveMcpTunnel | undefined {
     return this.tunnelsByHostname.get(hostname.toLowerCase());
+  }
+
+  get activeTunnelCount(): number {
+    return this.tunnelsByHost.size;
+  }
+
+  get activeStreamCount(): number {
+    return this.sniRouter.activeStreamCount;
   }
 
   handleBinaryFrame(hostId: string, socket: WebSocket, data: Buffer): void {

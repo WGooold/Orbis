@@ -24,7 +24,7 @@ import { RelayAdmin } from "./admin.js";
 import { HttpError, jsonResponse, readJson, requestSource } from "./http-utils.js";
 import { createWebHandler } from "./web.js";
 import { RelayBandwidth } from "./bandwidth.js";
-import { RelayTelemetry, USAGE_GRANULARITIES, type UsageGranularity } from "./telemetry.js";
+import { hashTelemetryHostId, RelayTelemetry, USAGE_GRANULARITIES, type UsageGranularity } from "./telemetry.js";
 import { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND } from "./bulk-send-budget.js";
 export { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND };
 import { APNsSender, type APNsConfig } from "./apns.js";
@@ -68,8 +68,12 @@ export interface RelayServerOptions {
   mcp?: McpBrokerOptions;
   /** Optional remote Relay URL (POST /v1/mcp/verify-host) for split-node MCP Relay authentication. */
   mcpAuthVerifyUrl?: string;
-  /** Optional shared secret protecting POST /v1/mcp/verify-host between split Relay nodes. */
+  /** Optional shared secret protecting POST /v1/mcp/verify-host and /v1/mcp/telemetry between split Relay nodes. */
   mcpVerifySecret?: string;
+  /** Optional remote Relay URL (POST /v1/mcp/telemetry) for split-node MCP telemetry reporting ("off" disables). */
+  mcpTelemetryReportUrl?: string;
+  /** Interval in ms between remote MCP telemetry reports (default: 60_000). */
+  mcpTelemetryReportIntervalMs?: number;
 }
 
 export interface RelayServer {
@@ -250,9 +254,55 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   const runtimeWss = new WebSocketServer({ noServer: true });
   const deviceWss = new WebSocketServer({ noServer: true });
   const mcpTunnelWss = new WebSocketServer({ noServer: true });
+  const telemetry = new RelayTelemetry(options.stateFile ? `${options.stateFile}.telemetry.sqlite` : ":memory:");
+  const mcpTelemetryReportUrl = (() => {
+    const explicit = options.mcpTelemetryReportUrl?.trim();
+    if (explicit === "off" || explicit === "false" || explicit === "0") return undefined;
+    if (explicit) return explicit;
+    if (!options.mcpAuthVerifyUrl) return undefined;
+    try {
+      const parsed = new URL(options.mcpAuthVerifyUrl);
+      if (parsed.pathname.endsWith("/v1/mcp/verify-host")) {
+        parsed.pathname = `${parsed.pathname.slice(0, -"/v1/mcp/verify-host".length)}/v1/mcp/telemetry`;
+        return parsed.toString();
+      }
+    } catch { /* ignore malformed url */ }
+    return undefined;
+  })();
+  const mcpSessions = new Map<string, { hostId: string; hostHash: string; lastReportedAt: number }>();
+  const pendingMcpReport = {
+    activeHostHashes: new Set<string>(),
+    sessions: 0,
+    connectedMs: 0,
+    streams: 0,
+    uploadBytes: 0,
+    downloadBytes: 0,
+    tunnelsPeak: 0,
+    streamsPeak: 0,
+  };
+  let remoteMcpLive: { activeTunnels: number; activeStreams: number; reportedAt: number } | null = null;
   const mcpBroker = options.mcp ? await McpTunnelBroker.create({
     ...options.mcp,
     ...(options.mcp.stateFile === undefined && options.stateFile ? { stateFile: `${options.stateFile}.mcp.json` } : {}),
+    onStreamOpen: (tunnel, activeStreams) => {
+      options.mcp?.onStreamOpen?.(tunnel, activeStreams);
+      telemetry.recordMcpStreamOpen(tunnel.hostId, activeStreams);
+      if (mcpTelemetryReportUrl) {
+        if (pendingMcpReport.activeHostHashes.size < 10_000) {
+          pendingMcpReport.activeHostHashes.add(hashTelemetryHostId(tunnel.hostId));
+        }
+        pendingMcpReport.streams += 1;
+        pendingMcpReport.streamsPeak = Math.max(pendingMcpReport.streamsPeak, activeStreams);
+      }
+    },
+    onStreamBytes: (tunnel, direction, bytes) => {
+      options.mcp?.onStreamBytes?.(tunnel, direction, bytes);
+      telemetry.recordMcpTraffic(direction, bytes);
+      if (mcpTelemetryReportUrl) {
+        if (direction === "upload") pendingMcpReport.uploadBytes += bytes;
+        else pendingMcpReport.downloadBytes += bytes;
+      }
+    },
   }) : undefined;
   const mcpVerifySecretDigest = options.mcpVerifySecret
     ? createHash("sha256").update(options.mcpVerifySecret, "utf8").digest()
@@ -414,7 +464,6 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   const bandwidth = await RelayBandwidth.create({
     ...(options.bandwidthStateFile || options.stateFile ? { stateFile: options.bandwidthStateFile ?? `${options.stateFile}.bandwidth.json` } : {}),
   });
-  const telemetry = new RelayTelemetry(options.stateFile ? `${options.stateFile}.telemetry.sqlite` : ":memory:");
   const telemetryOptOuts = new Set(await telemetry.optedOutDeviceIds());
   const isDeviceTelemetryEnabled = (deviceId: string): boolean => !telemetryOptOuts.has(deviceId);
   // Device usage telemetry is enabled by default; scrub any residual history for opted-out devices.
@@ -725,6 +774,16 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           registered: options.registration?.hasHost(hostId) ?? false,
           deviceCount: deviceList.filter(device => device.hostId === hostId).length,
         }));
+        const localMcpTunnels = mcpBroker?.activeTunnelCount ?? 0;
+        const localMcpStreams = mcpBroker?.activeStreamCount ?? 0;
+        const remoteMcpFresh = remoteMcpLive !== null && Date.now() - remoteMcpLive.reportedAt <= 180_000;
+        const mcpOverview = {
+          enabled: Boolean(mcpBroker) || remoteMcpFresh,
+          activeTunnels: localMcpTunnels + (remoteMcpFresh ? remoteMcpLive!.activeTunnels : 0),
+          activeStreams: localMcpStreams + (remoteMcpFresh ? remoteMcpLive!.activeStreams : 0),
+          mode: mcpBroker && remoteMcpFresh ? "hybrid" : mcpBroker ? "local" : remoteMcpFresh ? "remote" : "idle",
+          lastReportedAt: remoteMcpLive?.reportedAt ?? null,
+        };
         jsonResponse(response, 200, {
           buildCommit: options.buildCommit,
           uptimeSeconds: Math.max(0, Math.floor((Date.now() - startedAt) / 1000)),
@@ -732,6 +791,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           hosts: { online: hosts.filter(host => host.online).length, list: hosts },
           devices: deviceList,
           sockets: { hosts: runtimes.size, devices: devices.size, total: runtimes.size + devices.size },
+          mcp: mcpOverview,
           audit: admin.events(),
         });
         return;
@@ -821,6 +881,64 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
           jsonResponse(response, 401, { error: "unauthorized" });
           return;
         }
+        jsonResponse(response, 200, { ok: true });
+        return;
+      }
+      if (request.method === "POST" && path === "/v1/mcp/telemetry") {
+        response.setHeader("cache-control", "no-store");
+        const sourceIp = requestSource(request, options.trustProxy === true);
+        if (!checkMcpVerifyRateLimit(sourceIp)) {
+          jsonResponse(response, 429, { error: "too_many_requests" });
+          return;
+        }
+        if (mcpVerifySecretDigest) {
+          const provided = request.headers["x-orbis-mcp-verify-secret"];
+          const providedStr = typeof provided === "string" ? provided : "";
+          const providedDigest = createHash("sha256").update(providedStr, "utf8").digest();
+          if (!providedStr || !timingSafeEqual(mcpVerifySecretDigest, providedDigest)) {
+            recordMcpVerifyFailure(sourceIp);
+            jsonResponse(response, 401, { error: "unauthorized" });
+            return;
+          }
+        }
+        const body = await readJson(request) as Record<string, unknown>;
+        const parseNonNegInt = (value: unknown, max: number): number | null =>
+          typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0 && value <= max ? value : null;
+        const hashRe = /^[0-9a-f]{64}$/u;
+        const rawHashes = body?.activeHostHashes === undefined ? [] : body.activeHostHashes;
+        const sessions = parseNonNegInt(body?.sessions ?? 0, 1_000_000);
+        const connectedMs = parseNonNegInt(body?.connectedMs ?? 0, 365 * 86_400_000);
+        const streams = parseNonNegInt(body?.streams ?? 0, 1_000_000);
+        const uploadBytes = parseNonNegInt(body?.uploadBytes ?? 0, Number.MAX_SAFE_INTEGER);
+        const downloadBytes = parseNonNegInt(body?.downloadBytes ?? 0, Number.MAX_SAFE_INTEGER);
+        const tunnelsPeak = parseNonNegInt(body?.tunnelsPeak ?? 0, 1_000_000);
+        const streamsPeak = parseNonNegInt(body?.streamsPeak ?? 0, 1_000_000);
+        const activeTunnels = parseNonNegInt(body?.activeTunnels ?? 0, 1_000_000);
+        const activeStreams = parseNonNegInt(body?.activeStreams ?? 0, 1_000_000);
+        if (
+          !body || typeof body !== "object" || Array.isArray(body) ||
+          !Array.isArray(rawHashes) || rawHashes.length > 5_000 ||
+          !rawHashes.every((item): item is string => typeof item === "string" && hashRe.test(item)) ||
+          sessions === null || connectedMs === null || streams === null ||
+          uploadBytes === null || downloadBytes === null ||
+          tunnelsPeak === null || streamsPeak === null ||
+          activeTunnels === null || activeStreams === null
+        ) {
+          jsonResponse(response, 400, { error: "invalid_request" });
+          return;
+        }
+        const now = Date.now();
+        remoteMcpLive = { activeTunnels, activeStreams, reportedAt: now };
+        telemetry.recordMcpRemoteReport({
+          activeHostHashes: rawHashes,
+          sessions,
+          connectedMs,
+          streams,
+          uploadBytes,
+          downloadBytes,
+          tunnelsPeak: Math.max(tunnelsPeak, activeTunnels),
+          streamsPeak: Math.max(streamsPeak, activeStreams),
+        }, now);
         jsonResponse(response, 200, { ok: true });
         return;
       }
@@ -1073,6 +1191,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   mcpTunnelWss.on("connection", (socket) => {
     monitorSocket(socket);
     let boundHostId: string | undefined;
+    let mcpSessionId: string | undefined;
     let authenticating = false;
     const authTimer = setTimeout(() => {
       if (!boundHostId) {
@@ -1094,6 +1213,19 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         }
         clearTimeout(authTimer);
         boundHostId = hostId;
+        const connectedAt = Date.now();
+        mcpSessionId = randomUUID();
+        const hostHash = hashTelemetryHostId(hostId);
+        mcpSessions.set(mcpSessionId, { hostId, hostHash, lastReportedAt: connectedAt });
+        const activeTunnels = mcpBroker!.activeTunnelCount;
+        telemetry.startMcpSession(hostId, mcpSessionId, activeTunnels, connectedAt);
+        if (mcpTelemetryReportUrl) {
+          if (pendingMcpReport.activeHostHashes.size < 10_000) {
+            pendingMcpReport.activeHostHashes.add(hostHash);
+          }
+          pendingMcpReport.sessions += 1;
+          pendingMcpReport.tunnelsPeak = Math.max(pendingMcpReport.tunnelsPeak, activeTunnels);
+        }
         markAuthenticated(socket);
         socket.send(JSON.stringify({
           type: "mcp.registered",
@@ -1193,6 +1325,18 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
 
     socket.on("close", () => {
       clearTimeout(authTimer);
+      if (mcpSessionId) {
+        const closedAt = Date.now();
+        const session = mcpSessions.get(mcpSessionId);
+        if (session) {
+          if (mcpTelemetryReportUrl && closedAt > session.lastReportedAt) {
+            pendingMcpReport.connectedMs += closedAt - session.lastReportedAt;
+          }
+          mcpSessions.delete(mcpSessionId);
+        }
+        telemetry.endMcpSession(mcpSessionId, closedAt);
+        mcpSessionId = undefined;
+      }
       if (boundHostId && mcpBroker) mcpBroker.unregisterTunnel(boundHostId, socket);
     });
   });
@@ -1495,6 +1639,72 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
   loopDelay.enable();
   let previousCpu = process.cpuUsage();
   let previousSampleAt = Date.now();
+  const flushMcpRemoteTelemetry = async (): Promise<void> => {
+    if (!mcpTelemetryReportUrl || !mcpBroker) return;
+    const now = Date.now();
+    for (const session of mcpSessions.values()) {
+      if (now > session.lastReportedAt) {
+        pendingMcpReport.connectedMs += now - session.lastReportedAt;
+        session.lastReportedAt = now;
+      }
+      if (pendingMcpReport.activeHostHashes.size < 10_000) {
+        pendingMcpReport.activeHostHashes.add(session.hostHash);
+      }
+    }
+    const activeTunnels = mcpBroker.activeTunnelCount;
+    const activeStreams = mcpBroker.activeStreamCount;
+    const payload = {
+      activeHostHashes: [...pendingMcpReport.activeHostHashes].slice(0, 5_000),
+      sessions: pendingMcpReport.sessions,
+      connectedMs: pendingMcpReport.connectedMs,
+      streams: pendingMcpReport.streams,
+      uploadBytes: pendingMcpReport.uploadBytes,
+      downloadBytes: pendingMcpReport.downloadBytes,
+      tunnelsPeak: Math.max(pendingMcpReport.tunnelsPeak, activeTunnels),
+      streamsPeak: Math.max(pendingMcpReport.streamsPeak, activeStreams),
+      activeTunnels,
+      activeStreams,
+    };
+    const hasActivity = payload.activeHostHashes.length > 0 || payload.sessions > 0 || payload.connectedMs > 0 ||
+      payload.streams > 0 || payload.uploadBytes > 0 || payload.downloadBytes > 0 ||
+      payload.activeTunnels > 0 || payload.activeStreams > 0;
+    if (!hasActivity) return;
+    pendingMcpReport.activeHostHashes.clear();
+    pendingMcpReport.sessions = 0;
+    pendingMcpReport.connectedMs = 0;
+    pendingMcpReport.streams = 0;
+    pendingMcpReport.uploadBytes = 0;
+    pendingMcpReport.downloadBytes = 0;
+    pendingMcpReport.tunnelsPeak = 0;
+    pendingMcpReport.streamsPeak = 0;
+    try {
+      const res = await fetch(mcpTelemetryReportUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(options.mcpVerifySecret ? { "x-orbis-mcp-verify-secret": options.mcpVerifySecret } : {}),
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) throw new Error(`mcp_telemetry_http_${res.status}`);
+    } catch {
+      for (const hash of payload.activeHostHashes) {
+        if (pendingMcpReport.activeHostHashes.size < 10_000) pendingMcpReport.activeHostHashes.add(hash);
+      }
+      pendingMcpReport.sessions += payload.sessions;
+      pendingMcpReport.connectedMs += payload.connectedMs;
+      pendingMcpReport.streams += payload.streams;
+      pendingMcpReport.uploadBytes += payload.uploadBytes;
+      pendingMcpReport.downloadBytes += payload.downloadBytes;
+      pendingMcpReport.tunnelsPeak = Math.max(pendingMcpReport.tunnelsPeak, payload.tunnelsPeak);
+      pendingMcpReport.streamsPeak = Math.max(pendingMcpReport.streamsPeak, payload.streamsPeak);
+    }
+  };
+  const mcpReportTimer = mcpTelemetryReportUrl && mcpBroker
+    ? setInterval(() => { void flushMcpRemoteTelemetry(); }, options.mcpTelemetryReportIntervalMs ?? 60_000)
+    : undefined;
+  mcpReportTimer?.unref();
   const telemetryTimer = setInterval(() => {
     const sampledAt = Date.now();
     const elapsedMicros = Math.max(1, (sampledAt - previousSampleAt) * 1_000);
@@ -1504,9 +1714,11 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     telemetry.recordResourceSample({
       sampledAt, cpuPercent, rssBytes: memory.rss, heapUsedBytes: memory.heapUsed,
       connectedDevices: devices.size, connectedHosts: runtimes.size,
+      ...(mcpBroker ? { connectedMcpTunnels: mcpBroker.activeTunnelCount, activeMcpStreams: mcpBroker.activeStreamCount } : {}),
       eventLoopP95Ms: loopDelay.percentile(95) / 1_000_000, eventLoopMaxMs: loopDelay.max / 1_000_000,
     });
     for (const device of devices) if (isDeviceTelemetryEnabled(device.deviceId)) telemetry.checkpointDeviceSession(device.telemetrySessionId, sampledAt);
+    for (const sessionId of mcpSessions.keys()) telemetry.checkpointMcpSession(sessionId, sampledAt);
     previousCpu = process.cpuUsage();
     previousSampleAt = sampledAt;
     loopDelay.reset();
@@ -1522,8 +1734,10 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
     async close(): Promise<void> {
       clearInterval(heartbeatTimer);
       clearInterval(bandwidthTimer);
+      if (mcpReportTimer) clearInterval(mcpReportTimer);
       clearInterval(telemetryTimer);
       loopDelay.disable();
+      await flushMcpRemoteTelemetry().catch(() => {});
       await liveActivities.close();
       for (const sender of apns.values()) sender.close();
       for (const runtime of runtimes.values()) { stopMux(runtime.socket); runtime.socket.close(1001, "relay shutdown"); }
