@@ -59,23 +59,31 @@ describe("public website content", () => {
     expect(hostGuide).not.toContain("Pi/Codex/DeepSeek Harness on the Agent page");
   });
 
-  it("wires the new-version feature demos and dedicated Orbis Bot section with registered assets", () => {
+  it("wires the new-version feature demos and dedicated Gemini MCP and Orbis Bot sections with registered assets", () => {
     const indexHtml = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
     const filmJs = readFileSync(new URL("./web/film.js", import.meta.url), "utf8");
     const featureDemosJs = readFileSync(new URL("./web/feature-demos.js", import.meta.url), "utf8");
+    const mcpSectionJs = readFileSync(new URL("./web/mcp-section.js", import.meta.url), "utf8");
     const botSectionJs = readFileSync(new URL("./web/bot-section.js", import.meta.url), "utf8");
 
     for (const scene of ["workspace", "mcp", "usage", "extensions"]) {
       expect(indexHtml).toContain(`data-scene="${scene}"`);
       expect(filmJs).toContain(`id === "${scene}"`);
     }
+    expect(indexHtml).toContain('id="mcp"');
+    expect(indexHtml).toContain('id="mcp-stage"');
+    expect(indexHtml).toContain('href="#mcp"');
     expect(indexHtml).toContain('id="bot"');
     expect(indexHtml).toContain('id="bot-stage"');
     expect(indexHtml).toContain('href="#bot"');
+    expect(indexHtml.indexOf('href="#mcp"')).toBeLessThan(indexHtml.indexOf('href="#bot"'));
+    expect(indexHtml.indexOf('id="mcp"')).toBeLessThan(indexHtml.indexOf('id="bot"'));
 
     for (const asset of [
       "/assets/feature-demos.js",
       "/assets/feature-demos.css",
+      "/assets/mcp-section.js",
+      "/assets/mcp-section.css",
       "/assets/bot-section.js",
       "/assets/bot-section.css",
       "/assets/promo/bots/bot-icon.png",
@@ -94,6 +102,7 @@ describe("public website content", () => {
     }
 
     expect(featureDemosJs).not.toContain("·");
+    expect(mcpSectionJs).not.toContain("·");
     expect(botSectionJs).not.toContain("·");
   });
 });
