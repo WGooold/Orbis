@@ -543,7 +543,7 @@ internal fun DownloadedFileReaderHost(state: RemoteState, content: @Composable (
 }
 
 /** Only completed local store records can supply this input. MediaStore and legacy files share a content URI. */
-internal suspend fun ownedDownloadUri(context: Context, task: ArtifactDownload): Uri? = withContext(Dispatchers.IO) {
+internal suspend fun ownedDownloadUri(context: Context, task: ArtifactDownload, shareOriginal: Boolean = false): Uri? = withContext(Dispatchers.IO) {
     if (task.status != "completed") return@withContext null
     val location = task.savedLocation ?: return@withContext null
     runCatching {
@@ -557,9 +557,15 @@ internal suspend fun ownedDownloadUri(context: Context, task: ArtifactDownload):
             val file = File(location)
             val roots = listOfNotNull(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), File(context.filesDir, Environment.DIRECTORY_DOWNLOADS))
             check(file.isFile && roots.any { file.canonicalFile.parentFile == it.canonicalFile })
-            FileProvider.getUriForFile(context, "${context.packageName}.downloaded-files", file)
+            val authority = "${context.packageName}.downloaded-files"
+            if (shareOriginal) {
+                FileProvider.getUriForFile(context, authority, file, safeShareFilename(task.artifact?.fileName ?: task.displayName))
+            } else FileProvider.getUriForFile(context, authority, file)
         }
-        checkNotNull(context.contentResolver.openFileDescriptor(uri, "r")).close()
+        checkNotNull(context.contentResolver.openFileDescriptor(uri, "r")).use { descriptor ->
+            val size = task.artifact?.size
+            if (shareOriginal && size != null && descriptor.statSize >= 0) check(descriptor.statSize == size)
+        }
         uri
     }.getOrNull()
 }
@@ -966,18 +972,21 @@ private fun DownloadedWebPage(
     }
 }
 
-private fun handOffDownload(context: Context, uri: Uri, task: ArtifactDownload, share: Boolean): Boolean = runCatching {
+private fun handOffDownload(context: Context, uri: Uri, task: ArtifactDownload, share: Boolean): Boolean {
     val mime = task.artifact?.mimeType?.takeIf { it != "application/octet-stream" }
         ?: android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(task.displayName.substringAfterLast('.', "").lowercase())
         ?: "application/octet-stream"
-    val intent = Intent(if (share) Intent.ACTION_SEND else Intent.ACTION_VIEW).apply {
-        if (share) { type = mime; putExtra(Intent.EXTRA_STREAM, uri) } else setDataAndType(uri, mime)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        clipData = ClipData.newRawUri(task.displayName, uri)
-    }
-    check(context.packageManager.queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
-        .any { it.activityInfo.packageName != context.packageName })
-    val chooser = Intent.createChooser(intent, null).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
-        arrayOf(android.content.ComponentName(context, MainActivity::class.java)))
-    context.startActivity(chooser)
-}.isSuccess
+    if (share) return sendSharedFile(context, ShareFile(uri, task.artifact?.fileName ?: task.displayName, mime))
+    return runCatching {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            clipData = ClipData.newRawUri(task.displayName, uri)
+        }
+        check(context.packageManager.queryIntentActivities(intent, android.content.pm.PackageManager.MATCH_DEFAULT_ONLY)
+            .any { it.activityInfo.packageName != context.packageName })
+        val chooser = Intent.createChooser(intent, null).putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS,
+            arrayOf(android.content.ComponentName(context, MainActivity::class.java)))
+        context.startActivity(chooser)
+    }.isSuccess
+}

@@ -461,7 +461,7 @@ internal fun findDownloadTaskId(
 ): String? = downloads.firstOrNull { task ->
     // 下载由 Host 服务，事件带的 runtimeId 是 hostId；旧记录的 runtimeId 可能还是会话，
     // 所以按 artifact 身份匹配（artifactId 唯一；路径下载比对源路径）。
-    (runtimeId == task.runtimeId || task.transferId == null) &&
+    !task.isWorkspaceShare && (runtimeId == task.runtimeId || task.transferId == null) &&
         task.status in setOf("queued", "downloading", "paused") &&
         (task.sourceArtifactId == artifact.artifactId ||
             task.sourcePath != null && task.sourcePath == artifact.path)
@@ -3647,16 +3647,21 @@ class RelayReducer(
                 }
             }
             "artifact.started" -> {
+                val commandId = event.string("commandId")
+                val pending = commandId?.let(state.pendingDownloads::get)
+                // An expired/cancelled share offer must never be adopted as a normal download.
+                if (commandId.isWorkspaceShareCommand() && pending == null) return state
                 val artifact = event["artifact"]?.let {
                     json.decodeFromJsonElement<RemoteArtifact>(it)
                 } ?: return state.downloadFailure(event.string("commandId"), L10n.tr("下载内容校验失败，请重试"))
                 if (artifact.size < 0 || !isSafeArtifactFileName(artifact.fileName) || !isValidSha256(artifact.sha256)) {
                     return state.downloadFailure(event.string("commandId"), L10n.tr("下载内容校验失败，请重试"))
                 }
-                val commandId = event.string("commandId")
+                if (commandId.isWorkspaceShareCommand() && artifact.size > WORKSPACE_SHARE_MAX_BYTES && pending != null) {
+                    return state.downloadFailure(commandId, L10n.tr("文件过大，请先下载到手机再分享"))
+                }
                 val transferId = event.string("transferId")
-                    ?: return state.downloadFailure(event.string("commandId"), L10n.tr("下载内容校验失败，请重试"))
-                val pending = commandId?.let(state.pendingDownloads::get)
+                    ?: return state.downloadFailure(commandId, L10n.tr("下载内容校验失败，请重试"))
                 val offset = event["offset"]?.jsonPrimitive?.longOrNull ?: pending?.offset ?: 0
                 if (offset !in 0..artifact.size) {
                     return state.downloadFailure(event.string("commandId"), L10n.tr("下载内容校验失败，请重试"))

@@ -492,16 +492,17 @@ enum OfflineBundleExportWorker {
 
 /// Presents a UIKit share sheet cleanly on top of the topmost presented controller (including
 /// inside nested `OrbisSheetViewController` bottom sheets) with iPad popover anchoring.
-@MainActor
-func presentOrbisShareSheet(items: [Any]) {
-    guard !items.isEmpty else { return }
+@MainActor @discardableResult
+func presentOrbisShareSheet(items: [Any]) -> Bool {
+    guard !items.isEmpty else { return false }
     let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-    let keyWindow = scenes.flatMap(\.windows).first(where: \.isKeyWindow)
-        ?? scenes.first?.windows.first
-    guard var presenter = keyWindow?.rootViewController else { return }
-    while let next = presenter.presentedViewController, !next.isBeingDismissed {
+        .filter { $0.activationState == .foregroundActive }
+    guard var presenter = scenes.compactMap(\.keyWindow).first?.rootViewController else { return false }
+    while let next = presenter.presentedViewController {
+        guard !next.isBeingDismissed else { return false }
         presenter = next
     }
+    guard !(presenter is UIActivityViewController), presenter.viewIfLoaded?.window != nil else { return false }
     let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
     if let popover = controller.popoverPresentationController {
         popover.sourceView = presenter.view
@@ -514,6 +515,63 @@ func presentOrbisShareSheet(items: [Any]) {
         popover.permittedArrowDirections = [.up]
     }
     presenter.present(controller, animated: !UIAccessibility.isReduceMotionEnabled)
+    return true
+}
+
+/// A view owns preparation, not the chooser. Losing the page or tapping Cancel
+/// invalidates the task before a late file can present over another screen.
+@MainActor
+final class OrbisFileShareAction: ObservableObject {
+    @Published private(set) var preparing = false
+    private var task: Task<Void, Never>?
+
+    func start(prepare: @escaping @MainActor () async throws -> URL, onFailure: @escaping (String) -> Void) {
+        guard task == nil else { return }
+        preparing = true
+        task = Task { [weak self] in
+            defer { if !Task.isCancelled { self?.cancel() } }
+            do {
+                let url = try await prepare()
+                if Task.isCancelled || self == nil {
+                    await MobileFileShare.discard(url)
+                } else if !presentOrbisShareSheet(items: [url]) {
+                    await MobileFileShare.discard(url)
+                    if !Task.isCancelled { onFailure(L10n.tr("无法分享此文件")) }
+                }
+            } catch is CancellationError {
+                // An explicit cancel or a view/owner change is not an error.
+            } catch {
+                if !Task.isCancelled {
+                    onFailure((error as? MobileFileShareError)?.errorDescription ?? L10n.tr("无法分享此文件"))
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        preparing = false
+    }
+}
+
+struct OrbisFileShareProgress: View {
+    let cancel: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let palette = OrbisPalette(scheme)
+        HStack(spacing: 12) {
+            ProgressView().tint(palette.accent)
+            Text(L10n.tr("正在准备文件…")).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
+            Button(L10n.tr("取消"), action: cancel)
+                .font(.orbisLabel(.semibold))
+                .frame(minHeight: 44)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 4)
+        .orbisModalSurface(radius: OrbisRadius.control)
+        .padding(20)
+    }
 }
 
 struct DownloadedFilePage: View {

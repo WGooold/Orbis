@@ -3,5 +3,6 @@
     <external-files-path name="downloads" path="Download/" />
     <files-path name="internal-downloads" path="Download/" />
     <cache-path name="app-updates" path="updates/" />
+    <cache-path name="shared-files" path="shared/" />
     <cache-path name="exports" path="exports/" />
 </paths>

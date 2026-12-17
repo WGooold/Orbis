@@ -319,6 +319,26 @@ class DownloadFileBrowserInstrumentedTest {
         compose.runOnIdle { assertEquals(listOf(setOf("one")), deleted) }
     }
 
+    // FILE-SHARE-01: completed cards show Share and still enter the existing deletion workflow.
+    @Test fun completedDownloadShareMenuRetainsMultiSelectAndReportsMissingFile() {
+        val task = ArtifactDownload("missing", "host", displayName = "report.pdf", status = "completed",
+            savedLocation = "/orbis-test-missing/report.pdf")
+        val state = RemoteState(hostId = "host", downloads = mapOf(task.taskId to task))
+        compose.setContent { OrbisTheme { AllDownloadsScreen(
+            state = state, onBack = {}, onBrowse = {}, onBrowseInto = {}, onBrowseUp = {},
+            onDismissBrowse = {}, onDownload = {}, onRetry = {}, onCancel = {}, onDelete = {},
+        ) } }
+        val card = compose.onNodeWithTag("download-card-missing")
+        card.performTouchInput { longClick() }
+        compose.onNodeWithTag("download-list-share").assertIsDisplayed().performClick()
+        val missing = L10n.tr("本机文件已不存在，请重新下载")
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(missing).fetchSemanticsNodes().isNotEmpty() }
+        card.performTouchInput { longClick() }
+        compose.onNodeWithTag("download-list-select").assertIsDisplayed().performClick()
+        compose.onNodeWithText(L10n.tr("已选择 {0} 项", 1)).assertIsDisplayed()
+        card.assertIsSelected()
+    }
+
     @Test fun sessionBrowserFiltersFilesWhileFilePickerHandlesLoadingOfflineAndRetry() {
         val state = mutableStateOf(RemoteState(
             connection = RelayConnection.ONLINE, e2eReady = true,

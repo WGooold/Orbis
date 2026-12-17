@@ -105,6 +105,12 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     // comparisons expensive, so both aggregation and publication belong to Default.
     private val publicationScope = CoroutineScope(viewModelScope.coroutineContext + Dispatchers.Default)
 
+    private fun RemoteState.withoutShareTransfers(): RemoteState = if (downloads.values.any { it.isWorkspaceShare }) {
+        copy(downloads = downloads.filterValues { !it.isWorkspaceShare },
+            pendingDownloads = pendingDownloads.filterKeys { !it.isWorkspaceShareCommand() },
+            pendingCommands = pendingCommands.filterKeys { !it.isWorkspaceShareCommand() })
+    } else this
+
     /** What the selected Host last published. */
     val state: StateFlow<RemoteState> = combine(hostStates, activeHostId) { states, active ->
         states[active] ?: RemoteState()
@@ -177,7 +183,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             },
         )
         synchronized(lock) { connections[pairing.hostId] = connection }
-        hostStates.update { it + (pairing.hostId to connection.state.value) }
+        hostStates.update { it + (pairing.hostId to connection.state.value.withoutShareTransfers()) }
         pairingOrder.value = pairings.hosts()
         observationJobs[pairing.hostId] = viewModelScope.launch(Dispatchers.Default) {
             connection.state.collect { latest ->
@@ -185,7 +191,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
                     // A cancelled collector may already be publishing on Default. Recheck
                     // on each CAS attempt so removal/re-pairing cannot resurrect its state.
                     if (synchronized(lock) { connections[pairing.hostId] === connection })
-                        current + (pairing.hostId to latest) else current
+                        current + (pairing.hostId to latest.withoutShareTransfers()) else current
                 }
             }
         }
@@ -433,6 +439,16 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun scanSharedWorkspaceDependencies(path: String) {
         sharedWorkspaceTestHarness?.onScanDependencies(path) ?: active()?.scanSharedWorkspaceDependencies(path)
     }
+    internal suspend fun prepareWorkspaceShare(hostId: String?, entry: SharedWorkspaceEntryUi): ShareFile {
+        val owner = active()?.takeIf { it.hostId == hostId } ?: throw kotlinx.coroutines.CancellationException()
+        val share = owner.prepareWorkspaceShare(entry)
+        if (active() !== owner) {
+            share.discard()
+            throw kotlinx.coroutines.CancellationException()
+        }
+        return share
+    }
+
     fun requestSharedWorkspaceThumbnail(entry: SharedWorkspaceEntryUi) { sharedWorkspaceTestHarness?.onRequestThumbnail(entry) ?: active()?.requestSharedWorkspaceThumbnail(entry) }
     fun writeSharedWorkspaceFile(directoryPath: String, fileName: String, bytes: ByteArray) { sharedWorkspaceTestHarness?.onWriteFile(directoryPath, fileName, bytes) ?: active()?.writeSharedWorkspaceFile(directoryPath, fileName, bytes) }
     fun renameSharedWorkspaceEntry(path: String, newName: String) { sharedWorkspaceTestHarness?.onRenameEntry(path, newName) ?: active()?.renameSharedWorkspaceEntry(path, newName) }

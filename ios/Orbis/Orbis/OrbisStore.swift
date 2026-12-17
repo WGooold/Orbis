@@ -6441,6 +6441,10 @@ final class HostConnection: ObservableObject {
 
     private static let sharedWorkspaceResourceCacheLimitBytes = 16 * 1024 * 1024
 
+    func cachedWorkspaceShareBytes(path: String) -> Data? {
+        sharedWorkspaceResourceCache[path.trimmingCharacters(in: .whitespacesAndNewlines)]?.data
+    }
+
     func isSharedWorkspaceResourceCached(path: String) -> Bool {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }

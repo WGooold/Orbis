@@ -10,6 +10,10 @@ struct DownloadsView: View {
     let onOpen: (String) -> Void
     @State private var browserOpen = false
     @State private var browserOwner: HostConnection?
+    @StateObject private var fileShare = OrbisFileShareAction()
+    @State private var shareFailure: String?
+    @State private var downloadMenuOwner = UUID().uuidString
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selected: Set<String> = []
     @State private var path = ""
     @FocusState private var pathFocused: Bool
@@ -47,11 +51,35 @@ struct DownloadsView: View {
             }
         }.background(OrbisPalette(scheme).base.ignoresSafeArea())
             .orbisBackPriority("download-selection", active: !selected.isEmpty) { selected = [] }
+            .overlay(alignment: .bottom) {
+                if fileShare.preparing {
+                    OrbisFileShareProgress(cancel: fileShare.cancel)
+                } else if let shareFailure {
+                    Text(shareFailure)
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(OrbisPalette(scheme).text)
+                        .padding(.horizontal, 16).padding(.vertical, 12)
+                        .orbisModalSurface(radius: OrbisRadius.control)
+                        .padding(20)
+                }
+            }
+            .task(id: shareFailure) {
+                guard shareFailure != nil else { return }
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                shareFailure = nil
+            }
+            .onDisappear(perform: dismissFileShare)
+            .onChange(of: scenePhase) { _, phase in if phase == .background { dismissFileShare() } }
             .onChange(of: ObjectIdentifier(store.activeConnection)) { _, _ in
+                dismissFileShare()
+                shareFailure = nil
                 selected = []
                 browserOpen = false
             }
-            .onChange(of: downloads.map(\.id)) { _, ids in selected.formIntersection(ids) }
+            .onChange(of: downloads.map(\.id)) { _, ids in
+                selected.formIntersection(ids)
+                overlay.dismissMenu(owner: downloadMenuOwner)
+            }
             .orbisBottomSheet(isPresented: $browserOpen, onDismiss: {
                 browserOwner?.dismissDownloadBrowser()
                 browserOwner = nil
@@ -73,9 +101,35 @@ struct DownloadsView: View {
         ])
     }
 
+    private func dismissFileShare() {
+        overlay.dismissMenu(owner: downloadMenuOwner)
+        fileShare.cancel()
+    }
+
+    private func shareDownload(_ id: String) {
+        shareFailure = nil
+        fileShare.start(prepare: {
+            try await MobileFileShare.prepareDownload(transfers.completedLocalDownload(id))
+        }, onFailure: { shareFailure = $0 })
+    }
+
+    private func showDownloadMenu(_ id: String, anchor: CGRect) {
+        guard !anchor.isEmpty, selected.isEmpty,
+              downloads.contains(where: { $0.id == id && $0.status == "completed" }) else { return }
+        // The app's anchored menu owns its hit testing on full-page routes. A system
+        // context menu attached to a pushed Downloads card may display but miss its actions.
+        overlay.showMenu([
+            OrbisMenuItem(title: L10n.tr("分享"), symbol: "square.and.arrow.up",
+                          disabled: fileShare.preparing, identifier: "download-list-share") { shareDownload(id) },
+            OrbisMenuItem(title: L10n.tr("多选"), symbol: "checkmark.circle",
+                          identifier: "download-list-select") { beginSelection(id) },
+        ], from: anchor, owner: downloadMenuOwner)
+    }
+
     @ViewBuilder
     private func transferCard(_ task: FileTransfer) -> some View {
-        OrbisMotionButton {
+        let hasMenu = task.status == "completed" && selected.isEmpty
+        let card = OrbisMotionButton {
             if !selected.isEmpty {
                 OrbisHaptics.selectionChanged()
                 if !selected.insert(task.id).inserted { selected.remove(task.id) }
@@ -89,11 +143,16 @@ struct DownloadsView: View {
             }
         } label: { transferCardContent(task) }
         .buttonStyle(OrbisSelectionButtonStyle(selected: selected.contains(task.id), selecting: !selected.isEmpty))
-        .highPriorityGesture(LongPressGesture().onEnded { _ in beginSelection(task.id) })
         .accessibilityIdentifier("download-card-\(task.id)")
-        .accessibilityHint(selected.isEmpty ? L10n.tr("长按进入多选") : L10n.tr("轻点切换选择"))
+        .accessibilityHint(selected.isEmpty ? (hasMenu ? "" : L10n.tr("长按进入多选")) : L10n.tr("轻点切换选择"))
         .accessibilityAddTraits(selected.contains(task.id) ? .isSelected : [])
         .accessibilityAction(named: L10n.tr("选择下载")) { beginSelection(task.id) }
+        if hasMenu {
+            card.modifier(DownloadCardMenuAnchor { showDownloadMenu(task.id, anchor: $0) })
+                .accessibilityAction(named: L10n.tr("分享")) { shareDownload(task.id) }
+        } else {
+            card.highPriorityGesture(LongPressGesture().onEnded { _ in beginSelection(task.id) })
+        }
     }
 
     private func transferCardContent(_ task: FileTransfer) -> some View {
@@ -132,6 +191,16 @@ struct DownloadsView: View {
                 .font(.orbisCaption()).foregroundStyle(p.secondary)
             }
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct DownloadCardMenuAnchor: ViewModifier {
+    @State private var anchor = OrbisAnchor()
+    let open: (CGRect) -> Void
+
+    func body(content: Content) -> some View {
+        content.orbisAnchor(anchor)
+            .highPriorityGesture(LongPressGesture().onEnded { _ in open(anchor.frame) })
     }
 }
 
