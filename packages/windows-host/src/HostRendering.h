@@ -5,3 +5,4 @@
 bool macMetalAvailable();
 void macReleaseFreeMemory();
 void macInstallReopenHandler(std::function<void()> onReopen);
+void macRequestUserFolderPermissionsAsync();

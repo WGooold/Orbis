@@ -159,6 +159,10 @@ def sign_app(args, max_workers=8):
     info_path = app / "Contents/Info.plist"
     info = plistlib.loads(info_path.read_bytes())
     info.setdefault("NSAppleEventsUsageDescription", "Orbis opens agents in Terminal.")
+    info.setdefault("NSDesktopFolderUsageDescription", "Orbis accesses files in your Desktop folder for workspaces and MCP tools.")
+    info.setdefault("NSDownloadsFolderUsageDescription", "Orbis accesses files in your Downloads folder for workspaces and MCP tools.")
+    info.setdefault("NSDocumentsFolderUsageDescription", "Orbis accesses files in your Documents folder for workspaces and MCP tools.")
+    info.setdefault("NSRemovableVolumesUsageDescription", "Orbis accesses files on external drives for workspaces and MCP tools.")
     info_path.write_bytes(plistlib.dumps(info))
     targets = signing_targets(app)
     node = app / "Contents/Resources/runtime/node/node"

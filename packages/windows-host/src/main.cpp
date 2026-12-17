@@ -385,6 +385,10 @@ int main(int argc, char *argv[]) {
     if (trayAvailable) { app.setQuitOnLastWindowClosed(false); tray.show(); }
 #ifdef Q_OS_MACOS
     if (unloadWhenHidden) QTimer::singleShot(0, &app, [show] { macInstallReopenHandler([show] { QTimer::singleShot(0, qApp, show); }); });
+    if (!parser.isSet("smoke-test") && !parser.isSet("prepare-update") && !parser.isSet("prepare-update-confirmed")
+        && qEnvironmentVariable("ORBIS_NO_TCC_PROMPT") != "1") {
+        QTimer::singleShot(800, &app, [] { macRequestUserFolderPermissionsAsync(); });
+    }
 #endif
     QObject::connect(&tray, &QSystemTrayIcon::activated, &app, [show
 #ifdef Q_OS_WIN

@@ -86,6 +86,9 @@ if(APPLE)
   target_sources(OrbisHost PRIVATE src/assets/orbis.icns)
   qt_add_resources(OrbisHost macos_branding PREFIX "/" FILES src/assets/orbis-macos.png)
   target_link_libraries(OrbisHost PRIVATE "-framework Security" "-framework CoreFoundation" "-framework AppKit" "-framework Metal")
+  add_custom_command(TARGET OrbisHost POST_BUILD
+    COMMAND /bin/sh -c "plist=\"$1\"; set_key() { /usr/libexec/PlistBuddy -c \"Set :$1 '$2'\" \"$plist\" 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :$1 string '$2'\" \"$plist\"; }; set_key NSAppleEventsUsageDescription 'Orbis opens agents in Terminal.'; set_key NSDesktopFolderUsageDescription 'Orbis accesses files in your Desktop folder for workspaces and MCP tools.'; set_key NSDownloadsFolderUsageDescription 'Orbis accesses files in your Downloads folder for workspaces and MCP tools.'; set_key NSDocumentsFolderUsageDescription 'Orbis accesses files in your Documents folder for workspaces and MCP tools.'; set_key NSRemovableVolumesUsageDescription 'Orbis accesses files on external drives for workspaces and MCP tools.'" -- "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/Info.plist"
+    VERBATIM)
 endif()
 set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)

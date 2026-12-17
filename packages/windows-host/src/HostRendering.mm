@@ -44,3 +44,49 @@ void macInstallReopenHandler(std::function<void()> onReopen) {
                  andEventID:kAEReopenApplication];
     }
 }
+
+void macRequestUserFolderPermissionsAsync() {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSArray<NSNumber *> *dirs = @[
+                @(NSDesktopDirectory),
+                @(NSDownloadsDirectory),
+                @(NSDocumentDirectory)
+            ];
+            for (NSNumber *dir in dirs) {
+                NSURL *url = [fm URLForDirectory:(NSSearchPathDirectory)dir.unsignedIntegerValue
+                                        inDomain:NSUserDomainMask
+                               appropriateForURL:nil
+                                          create:NO
+                                           error:nil];
+                if (url != nil) {
+                    // Probing each TCC-protected folder once off the main thread triggers
+                    // the native macOS permission dialog on first launch and returns
+                    // immediately once the user has granted or denied access.
+                    (void)[fm contentsOfDirectoryAtURL:url
+                            includingPropertiesForKeys:nil
+                                               options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                 error:nil];
+                }
+            }
+            NSArray<NSURL *> *volumes = [fm mountedVolumeURLsIncludingResourceValuesForKeys:@[
+                NSURLVolumeIsRemovableKey,
+                NSURLVolumeIsInternalKey
+            ] options:NSVolumeEnumerationSkipHiddenVolumes];
+            for (NSURL *vol in volumes) {
+                NSNumber *isRemovable = nil;
+                NSNumber *isInternal = nil;
+                [vol getResourceValue:&isRemovable forKey:NSURLVolumeIsRemovableKey error:nil];
+                [vol getResourceValue:&isInternal forKey:NSURLVolumeIsInternalKey error:nil];
+                if ((isRemovable && isRemovable.boolValue) || (isInternal && !isInternal.boolValue)) {
+                    (void)[fm contentsOfDirectoryAtURL:vol
+                            includingPropertiesForKeys:nil
+                                               options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                 error:nil];
+                    break;
+                }
+            }
+        }
+    });
+}

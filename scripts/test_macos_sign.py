@@ -93,6 +93,15 @@ class SigningTests(unittest.TestCase):
                 node_bin: "node.entitlements",
                 app: "host.entitlements",
             })
+            signed_info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            for key in (
+                "NSAppleEventsUsageDescription",
+                "NSDesktopFolderUsageDescription",
+                "NSDownloadsFolderUsageDescription",
+                "NSDocumentsFolderUsageDescription",
+                "NSRemovableVolumesUsageDescription",
+            ):
+                self.assertIn(key, signed_info)
             self.assertEqual(json.loads(report.read_text())["status"], "signed-and-verified")
 
     def test_identity_rejects_development_and_wrong_team(self):
