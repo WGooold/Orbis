@@ -1592,6 +1592,8 @@ struct SharedWorkspaceSheetView: View {
     @State private var exportingDepsBundle = false
     @State private var pendingReloadDepPaths: Set<String> = []
     @State private var feedbackMessage: String?
+    @StateObject private var fileShare = OrbisFileShareAction()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var hasUnreadReply = false
     @State private var lastObservedWorking = false
     @State private var lastObservedMessageCount = 0
@@ -1705,7 +1707,9 @@ struct SharedWorkspaceSheetView: View {
                 browserView
             }
 
-            if let msg = feedbackMessage {
+            if fileShare.preparing {
+                OrbisFileShareProgress(cancel: fileShare.cancel)
+            } else if let msg = feedbackMessage {
                 Text(msg)
                     .font(.orbisLabel(.semibold))
                     .foregroundStyle(palette.text)
@@ -1793,6 +1797,7 @@ struct SharedWorkspaceSheetView: View {
         }
         // A first assignment changes projectDirs.first, not the user's browsing location.
         .onChange(of: botRuntimeId ?? sessionCwd) { _, _ in
+            fileShare.cancel()
             folderToAdd = nil
             submittedFolderId = nil
             let next = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1801,7 +1806,12 @@ struct SharedWorkspaceSheetView: View {
             connection.clearSharedWorkspaceHighlight()
             connection.listSharedWorkspace(path: next)
         }
+        .onDisappear { fileShare.cancel() }
+        .onChange(of: scenePhase) { _, phase in if phase == .background { fileShare.cancel() } }
+        .onChange(of: ObjectIdentifier(connection)) { _, _ in fileShare.cancel() }
+        .onChange(of: connection.sharedWorkspacePreviewFile?.path) { _, _ in fileShare.cancel() }
         .onChange(of: currentPath) { _, _ in
+            fileShare.cancel()
             folderToAdd = nil
             searchText = ""
             hadRemoteSearch = false
@@ -2525,6 +2535,20 @@ struct SharedWorkspaceSheetView: View {
                 Label(L10n.tr("下载到手机"), systemImage: "arrow.down.to.line")
             }
             .accessibilityIdentifier("workspace-download-entry")
+            if MobileFileShare.canShare(entry) {
+                Button {
+                    feedbackMessage = nil
+                    fileShare.start(prepare: {
+                        try await MobileFileShare.prepareWorkspace(
+                            entry, transfers: transfers, cachedBytes: connection.cachedWorkspaceShareBytes(path: entry.path)
+                        )
+                    }, onFailure: showTransientFeedback)
+                } label: {
+                    Label(L10n.tr("分享"), systemImage: "square.and.arrow.up")
+                }
+                .disabled(fileShare.preparing || isMultiSelecting)
+                .accessibilityIdentifier("workspace-share-entry")
+            }
             Button {
                 isMultiSelecting = true
                 selectedPaths.insert(entry.path)

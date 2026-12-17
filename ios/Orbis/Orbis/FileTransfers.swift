@@ -148,7 +148,7 @@ final class FileTransfers: ObservableObject {
     @Published private(set) var tasks: [FileTransfer] = [] {
         didSet {
             // ADR-0049 §6.2：上传结束（完成、失败或取消）时通知连接层，等待它的消息据此写入或转失败。
-            for task in tasks where task.status == "failed" {
+            for task in tasks where task.status == "failed" && shareDestinations[task.id] == nil {
                 if let old = oldValue.first(where: { $0.id == task.id }), old.status != "failed" { didFailTask?(task) }
             }
             guard let didSettleUpload else { return }
@@ -206,6 +206,7 @@ final class FileTransfers: ObservableObject {
         init(_ scheduler: PullScheduler) { self.scheduler = scheduler }
     }
     private var downloads: [String: Download] = [:]
+    private var shareDestinations: [String: URL] = [:]
     private var pullTimer: Task<Void, Never>?
     private var interactive = false
 
@@ -258,7 +259,9 @@ final class FileTransfers: ObservableObject {
     }
     private func worker(_ id: String, path: String? = nil) -> TransferDiskWorker {
         if let worker = diskWorkers[id] { return worker }
-        let worker = TransferDiskWorker(file: path.map(URL.init(fileURLWithPath:)) ?? root.appendingPathComponent(id + ".part"))
+        let part = shareDestinations[id]?.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("incoming.part") ?? root.appendingPathComponent(id + ".part")
+        let worker = TransferDiskWorker(file: path.map(URL.init(fileURLWithPath:)) ?? part)
         diskWorkers[id] = worker; return worker
     }
     private func renewGeneration(_ id: String, path: String? = nil) -> (TransferDiskWorker, UUID) {
@@ -275,7 +278,7 @@ final class FileTransfers: ObservableObject {
         diskWorkers[id]?.invalidate(); diskGenerations[id] = nil
         if let worker = diskWorkers[id], let previous { enqueueIO { try? await worker.pause(generation: previous) } }
     }
-    var currentTasks: [FileTransfer] { tasks.filter { $0.hostKey == hostKey && $0.importTarget == nil } }
+    var currentTasks: [FileTransfer] { tasks.filter { $0.hostKey == hostKey && $0.importTarget == nil && shareDestinations[$0.id] == nil } }
     var isConnected: Bool { connected }
     func completedLocalDownload(_ id: String) -> FileTransfer? {
         guard let task = currentTasks.first(where: { $0.id == id && $0.direction == "download" && $0.status == "completed" }),
@@ -320,11 +323,51 @@ final class FileTransfers: ObservableObject {
     func download(path: String? = nil, artifact: RemoteArtifact? = nil, displayName: String? = nil) -> Bool {
         guard let pairing, connected, path?.isEmpty == false || artifact != nil else { error = L10n.tr("连接电脑后可下载文件。"); return false }
         error = nil
-        var task = FileTransfer(id: UUID().uuidString, hostKey: hostKey, hostId: pairing.hostId, runtimeId: pairing.hostId,
+        enqueueDownload(id: UUID().uuidString, pairing: pairing, path: path, artifact: artifact, displayName: displayName)
+        return true
+    }
+
+    /// A share owns a separate transfer. Cancelling it never pauses a user's regular download
+    /// of the same path, and a late or unverified result cannot open the share sheet.
+    func downloadForSharing(path: String, destination: URL) async throws {
+        try Task.checkCancellation()
+        guard let pairing, connected else { throw MobileFileShareError.offline }
+        let id = UUID().uuidString
+        shareDestinations[id] = destination
+        enqueueDownload(id: id, pairing: pairing, path: path, artifact: nil, displayName: destination.lastPathComponent)
+        defer {
+            tasks.removeAll { $0.id == id }
+            shareDestinations[id] = nil
+            diskWorkers[id] = nil; diskGenerations[id] = nil
+        }
+        do {
+            for await snapshot in $tasks.buffer(size: 1, prefetch: .keepFull, whenFull: .dropOldest).values {
+                try Task.checkCancellation()
+                guard let task = snapshot.first(where: { $0.id == id }), task.hostKey == hostKey else { throw CancellationError() }
+                switch task.status {
+                case "completed": return
+                case "queued", "downloading", "verifying": continue
+                case "paused": throw MobileFileShareError.offline
+                default:
+                    throw task.size > MobileFileShare.maximumDownloadBytes
+                        ? MobileFileShareError.tooLarge : MobileFileShareError.preparationFailed
+                }
+            }
+            throw CancellationError()
+        } catch {
+            cancel(id)
+            // Drain the original actor before the caller removes its private share directory.
+            let (disk, generation) = renewGeneration(id)
+            try? await disk.remove(generation: generation)
+            throw error
+        }
+    }
+
+    private func enqueueDownload(id: String, pairing: HostPairing, path: String?, artifact: RemoteArtifact?, displayName: String?) {
+        var task = FileTransfer(id: id, hostKey: hostKey, hostId: pairing.hostId, runtimeId: pairing.hostId,
             sessionId: nil, direction: "download", name: artifact?.fileName ?? displayName ?? (messageFileReferenceId(path) == nil ? directoryTitle(path ?? L10n.tr("文件")) : L10n.tr("电脑文件")), sourcePath: path, artifactId: artifact?.artifactId)
         task.size = artifact?.size ?? 0; task.sha256 = artifact?.sha256
         tasks.insert(task, at: 0); restart(task.id)
-        return true
     }
     func restart(_ id: String) {
         guard let index = tasks.firstIndex(where: { $0.id == id && $0.hostKey == hostKey }), connected,
@@ -332,7 +375,8 @@ final class FileTransfers: ObservableObject {
               tasks[index].status != "queued" || tasks[index].commandId == nil else { return }
         var task = tasks[index]
         task.status = "queued"; task.error = nil; task.transferId = nil; task.requestId = nil
-        let command = (task.importTarget == nil ? "" : "import:") + UUID().uuidString; task.commandId = command
+        let prefix = shareDestinations[id] != nil ? MobileFileShare.commandPrefix : task.importTarget == nil ? "" : "import:"
+        let command = prefix + UUID().uuidString; task.commandId = command
         if task.direction == "download" {
             let (disk, generation) = renewGeneration(id)
             tasks[index] = task
@@ -345,7 +389,7 @@ final class FileTransfers: ObservableObject {
                     if let path = task.sourcePath { body["path"] = path } else { body["artifactId"] = task.artifactId }
                     if !self.send(["type": "runtime.command", "protocolVersion": orbisProtocolVersion, "runtimeId": task.hostId, "commandId": command, "command": body]) { self.fail(id, L10n.tr("下载请求未送达。")) }
                     else { self.arm(id) }
-                    self.save()
+                    self.save(taskId: id)
                 } catch { if let self, self.current(id, generation: generation) != nil { self.fail(id, error.localizedDescription) } }
             }
         } else {
@@ -360,7 +404,7 @@ final class FileTransfers: ObservableObject {
             }
             if !send(request) { fail(id, L10n.tr("上传请求未送达。")) } else { arm(id) }
         }
-        save()
+        save(taskId: id)
     }
     /// Scoped uploads use the receiver-driven transfer engine without adding to the chat composer or persisting a second copy.
     func uploadImport(_ source: URL, file: ExternalImportedFile, target: ExternalImportTarget,
@@ -446,12 +490,15 @@ final class FileTransfers: ObservableObject {
         invalidateDisk(id)
         if task.hostKey == hostKey, connected, let transferId = task.transferId {
             if task.direction == "upload" { _ = send(["type": "file.upload.cancel", "protocolVersion": orbisProtocolVersion, "uploadId": transferId]) }
-            else { _ = send(["type": "runtime.command", "protocolVersion": orbisProtocolVersion, "runtimeId": task.hostId, "commandId": UUID().uuidString,
-                             "command": ["type": "artifact.cancel", "transferId": transferId]]) }
+            else { cancelDownloadOffer(transferId, hostId: task.hostId) }
         }
         downloads[id] = nil
         timeouts.removeValue(forKey: id)?.cancel(); tasks[index].status = "cancelled"; tasks[index].transferId = nil; tasks[index].requestId = nil; tasks[index].commandId = nil
-        save()
+        save(taskId: id)
+    }
+    private func cancelDownloadOffer(_ transferId: String, hostId: String) {
+        _ = send(["type": "runtime.command", "protocolVersion": orbisProtocolVersion, "runtimeId": hostId,
+                  "commandId": UUID().uuidString, "command": ["type": "artifact.cancel", "transferId": transferId]])
     }
     /// 已交给等待中的消息：离开输入框但不取消仍在上传的任务（ADR-0049 §6.2）。
     func release(_ ids: Set<String>) {
@@ -508,6 +555,13 @@ final class FileTransfers: ObservableObject {
             return
         }
         if type == "runtime.event", let event = object["event"] as? [String: Any] { consume(event); return }
+        if type == "artifact.started", let command = object["commandId"] as? String,
+           command.hasPrefix(MobileFileShare.commandPrefix), !tasks.contains(where: { $0.commandId == command }),
+           let transfer = object["transferId"] as? String, !transfer.isEmpty, transfer.utf8.count <= 256,
+           let pairing, connected {
+            cancelDownloadOffer(transfer, hostId: pairing.hostId)
+            return
+        }
         if type == "artifact.started", let commandId = object["commandId"] as? String,
            let index = tasks.firstIndex(where: { $0.commandId == commandId && $0.hostKey == hostKey && $0.status == "queued" }),
            let artifact = object["artifact"] as? [String: Any], let hash = artifact["sha256"] as? String,
@@ -515,6 +569,12 @@ final class FileTransfers: ObservableObject {
             guard hash.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil, size <= 9_007_199_254_740_991,
                   !transfer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, transfer.utf8.count <= 256,
                   object["offset"] == nil || sessionInteger(object["offset"]) == tasks[index].received else { fail(tasks[index].id, L10n.tr("文件下载参数无效，请更新电脑端。")); return }
+            if shareDestinations[tasks[index].id] != nil && size > MobileFileShare.maximumDownloadBytes {
+                tasks[index].size = size
+                cancelDownloadOffer(transfer, hostId: tasks[index].hostId)
+                fail(tasks[index].id, L10n.tr("文件过大，请先下载到手机再分享"))
+                return
+            }
             if let oldHash = tasks[index].sha256, oldHash != hash { fail(tasks[index].id, L10n.tr("文件内容已更改，请删除任务后重新下载。")); return }
             tasks[index].transferId = transfer; tasks[index].sha256 = hash; tasks[index].size = size; tasks[index].status = "downloading"
             if tasks[index].received > size { fail(tasks[index].id, L10n.tr("本地进度与文件长度不一致。")); return }
@@ -599,7 +659,7 @@ final class FileTransfers: ObservableObject {
         }
         scheduler.interactive = interactive
         downloads[id] = Download(scheduler)
-        save(); tickDownloads()
+        save(taskId: id); tickDownloads()
         if pullTimer == nil, !downloads.isEmpty {
             pullTimer = Task { [weak self] in
                 while !Task.isCancelled {
@@ -644,7 +704,7 @@ final class FileTransfers: ObservableObject {
                 guard let self, let index = self.current(id, generation: generation, status: "downloading"), self.downloads[id] === download else { return }
                 self.tasks[index].received = durable; download.writing = false
                 for (offset, bytes) in chunks { download.scheduler.onChunk(offset: offset, length: bytes.count, durableOffsetAfterWrite: durable) }
-                self.save(); self.tickDownloads(); self.flushDownload(id)
+                self.save(taskId: id); self.tickDownloads(); self.flushDownload(id)
             } catch { if let self, self.current(id, generation: generation) != nil { download.writing = false; self.fail(id, error.localizedDescription) } }
         }
     }
@@ -653,7 +713,7 @@ final class FileTransfers: ObservableObject {
         timeouts.removeValue(forKey: id)?.cancel()
         if let index = tasks.firstIndex(where: { $0.id == id }) { tasks[index].status = "verifying" }
         let safeName = task.name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "\\", with: "_")
-        let destination = root.appendingPathComponent(id + "-" + String(generation.uuidString.prefix(8)) + "-" + String(safeName.prefix(180)))
+        let destination = shareDestinations[id] ?? root.appendingPathComponent(id + "-" + String(generation.uuidString.prefix(8)) + "-" + String(safeName.prefix(180)))
         let disk = worker(id)
         enqueueIO { [weak self] in
             do {
@@ -663,7 +723,7 @@ final class FileTransfers: ObservableObject {
                 }
                 self.tasks[index].localPath = snapshot.path; self.tasks[index].status = "completed"
                 if task.hostKey == self.hostKey, let transfer = task.transferId { _ = self.send(["type": "artifact.done", "protocolVersion": orbisProtocolVersion, "transferId": transfer]) }
-                self.save()
+                self.save(taskId: id)
             } catch { if let self, self.current(id, generation: generation) != nil { self.fail(id, error.localizedDescription) } }
         }
     }
@@ -673,7 +733,7 @@ final class FileTransfers: ObservableObject {
         invalidateDisk(id)
         downloads[id] = nil
         timeouts.removeValue(forKey: id)?.cancel(); tasks[index].error = message; tasks[index].status = "failed"; tasks[index].commandId = nil; tasks[index].requestId = nil
-        save()
+        save(taskId: id)
     }
     private func arm(_ id: String) {
         timeouts[id]?.cancel()
@@ -682,12 +742,13 @@ final class FileTransfers: ObservableObject {
             self?.fail(id, L10n.tr("传输超时，点击重试可继续传输。"))
         }
     }
-    private func save() {
+    private func save(taskId: String? = nil) {
+        if let taskId, shareDestinations[taskId] != nil { return }
         metadataRevision += 1
         let revision = metadataRevision, metadata = metadataWorker
         enqueueIO { [self] in
             await self.bootstrap?.value
-            do { _ = try await metadata.save(JSONEncoder().encode(self.tasks.filter { $0.importTarget == nil }), revision: revision) }
+            do { _ = try await metadata.save(JSONEncoder().encode(self.tasks.filter { $0.importTarget == nil && self.shareDestinations[$0.id] == nil }), revision: revision) }
             catch { self.error = L10n.tr("无法保存传输进度：{0}", error.localizedDescription) }
         }
     }

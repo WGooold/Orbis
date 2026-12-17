@@ -1,11 +1,6 @@
 package com.orbising.orbis
 
-import android.app.Activity
-import android.content.ClipData
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Environment
 import androidx.core.content.FileProvider
@@ -1780,20 +1775,4 @@ internal fun shareExportedFile(
     uri: Uri,
     displayName: String,
     mimeType: String,
-): Boolean = runCatching {
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = mimeType
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        clipData = ClipData.newRawUri(displayName, uri)
-    }
-    check(
-        context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_DEFAULT_ONLY)
-            .any { it.activityInfo.packageName != context.packageName },
-    )
-    val chooser = Intent.createChooser(intent, null).apply {
-        putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(context, MainActivity::class.java)))
-        if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    context.startActivity(chooser)
-}.isSuccess
+): Boolean = sendSharedFile(context, ShareFile(uri, displayName, mimeType))

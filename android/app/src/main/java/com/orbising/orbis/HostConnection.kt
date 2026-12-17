@@ -3930,6 +3930,86 @@ internal class HostConnection(
         return startFileDownload(hostId, path.trim())
     }
 
+    /** Local downloads and original resource bytes can be shared without an active connection. */
+    internal suspend fun prepareWorkspaceShare(entry: SharedWorkspaceEntryUi): ShareFile {
+        if (!entry.canShareOriginal()) throw FileShareFailure(L10n.tr("无法分享此文件"))
+        val path = entry.path.trim()
+        var ownedDirectory: java.io.File? = null
+        return try {
+            withContext(Dispatchers.IO) {
+                pruneShareFiles(application)
+                val local = mutableState.value.downloads.values.firstNotNullOfOrNull { task ->
+                    if (task.sourcePath == path && task.artifact?.size == entry.sizeBytes) prepareDownloadedShare(application, task) else null
+                }
+                if (local != null) return@withContext local
+
+                val id = WORKSPACE_SHARE_COMMAND_PREFIX + UUID.randomUUID()
+                val directory = shareFileDirectory(application, id)
+                ownedDirectory = directory
+                val resource = synchronized(sharedWorkspaceResourceCacheLock) { sharedWorkspaceResourceCache[path] }
+                if (resource != null && resource.bytes.size.toLong() == entry.sizeBytes) {
+                    val file = java.io.File(java.io.File(directory, "payload"), safeShareFilename(entry.name))
+                    check(file.parentFile?.mkdirs() == true)
+                    file.writeBytes(resource.bytes)
+                    stagedShareFile(application, file, directory, resource.mimeType ?: entry.mimeType)
+                } else {
+                    if (entry.sizeBytes > WORKSPACE_SHARE_MAX_BYTES) {
+                        throw FileShareFailure(L10n.tr("文件过大，请先下载到手机再分享"))
+                    }
+                    val done = downloadForSharing(id, path, entry.name)
+                    val file = java.io.File(checkNotNull(done.savedLocation))
+                    stagedShareFile(application, file, directory, done.artifact?.mimeType ?: entry.mimeType)
+                }
+            }
+        } catch (failure: Throwable) {
+            // Also covers cancellation while withContext is dispatching the prepared result back.
+            withContext(NonCancellable + Dispatchers.IO) { ownedDirectory?.deleteRecursively() }
+            throw failure
+        }
+    }
+
+    private suspend fun downloadForSharing(id: String, path: String, filename: String): ArtifactDownload {
+        try {
+            // Use the same ordering lock as artifact.started. Register the exact command before
+            // sending it, so even a fast LAN reply cannot become a normal download.
+            relayStateLock.withLock {
+                val state = mutableState.value
+                if (!state.e2eReady || state.connection != RelayConnection.ONLINE) {
+                    throw FileShareFailure(L10n.tr("连接电脑后可下载文件。"))
+                }
+                val task = ArtifactDownload(id, hostId, hostId, filename, commandId = id, sourcePath = path)
+                artifactDownloadStore.register(task)
+                artifactDownloadStore.bindCommand(id, id)
+                updateState { it.copy(
+                    downloads = it.downloads + (id to task),
+                    pendingCommands = it.pendingCommands + (id to hostId),
+                    pendingDownloads = it.pendingDownloads + (id to PendingDownload(id, hostId, 0)),
+                ) }
+                if (relay.downloadFile(hostId, path, commandId = id) == null) {
+                    throw FileShareFailure(L10n.tr("连接电脑后可下载文件。"))
+                }
+            }
+            val settled = withTimeoutOrNull(180_000) {
+                mutableState.first { state ->
+                    !state.e2eReady || state.connection != RelayConnection.ONLINE ||
+                        state.downloads[id]?.status !in setOf("queued", "downloading")
+                }
+            } ?: throw FileShareFailure(L10n.tr("无法分享此文件"))
+            val task = settled.downloads[id]
+            if (task?.status == "completed") return task
+            if (!settled.e2eReady) throw FileShareFailure(L10n.tr("连接电脑后可下载文件。"))
+            val tooLarge = L10n.tr("文件过大，请先下载到手机再分享")
+            throw FileShareFailure(if (task?.error == tooLarge) tooLarge else L10n.tr("无法分享此文件"))
+        } finally {
+            // Cancellation never stops a regular download of the same path. Keep a verified
+            // result only long enough for the OS to consume its URI.
+            withContext(NonCancellable) { relayStateLock.withLock {
+                deleteDownloads(setOf(id))
+                updateState { it.copy(pendingDownloads = it.pendingDownloads - id, pendingCommands = it.pendingCommands - id) }
+            } }
+        }
+    }
+
     fun cancelDownload(taskId: String) {
         val task = mutableState.value.downloads[taskId] ?: return
         if (task.status !in setOf("queued", "downloading", "paused")) return
@@ -5861,12 +5941,20 @@ internal class HostConnection(
             "artifact.started" -> {
                 val commandId = event["commandId"]?.jsonPrimitive?.contentOrNull ?: error(L10n.tr("下载命令 ID 无效"))
                 val transferId = event["transferId"]?.jsonPrimitive?.contentOrNull ?: error(L10n.tr("下载传输标识无效"))
+                val currentState = mutableState.value
+                if (commandId.isWorkspaceShareCommand() && commandId !in currentState.pendingDownloads) {
+                    if (currentState.downloads[commandId]?.transferId != transferId) relay.cancelArtifact(hostId, transferId)
+                    return
+                }
                 val artifact = event["artifact"]?.let {
                     messageJson.decodeFromJsonElement<RemoteArtifact>(it)
                 } ?: error(L10n.tr("下载项元数据无效"))
-                val currentState = mutableState.value
+                if (commandId.isWorkspaceShareCommand() && artifact.size > WORKSPACE_SHARE_MAX_BYTES) {
+                    relay.cancelArtifact(hostId, transferId)
+                    return
+                }
                 val currentTask = currentState.downloads.values.firstOrNull {
-                    it.runtimeId == runtimeId &&
+                    !it.isWorkspaceShare && it.runtimeId == runtimeId &&
                         (it.sourceArtifactId == artifact.artifactId ||
                             it.sourcePath != null && it.sourcePath == artifact.path)
                 }

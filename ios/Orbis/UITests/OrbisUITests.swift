@@ -278,6 +278,66 @@ final class OrbisUITests: XCTestCase {
         capture("sw-12-ipad-split-preview", app: app)
     }
 
+    // FILE-SHARE-01: use the actual context menu and original-file transfer/UIActivityViewController.
+    func testWorkspaceFileLongPressSharesAfterPreparingOriginal() {
+        let app = launch("chat", arguments: ["--preview-shared-workspace", "--preview-reduce-motion"])
+        defer { app.terminate() }
+        let workspace = app.buttons["chat-shared-workspace"]
+        XCTAssertTrue(workspace.waitForExistence(timeout: 10))
+        workspace.tap()
+        let file = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "home-preview.png")).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 8))
+        file.press(forDuration: 0.8)
+        let share = fileShareMenuItem("workspace-share-entry", in: app)
+        XCTAssertTrue(share.waitForExistence(timeout: 5))
+        capture("file-share-workspace-menu", app: app)
+        share.tap()
+        assertNativeFileShare(in: app, captureName: "file-share-workspace-system-sheet")
+    }
+
+    // An offline, completed card opens the system share sheet without needing the file reader.
+    func testDownloadedFileLongPressSharesOriginalOffline() {
+        let app = launch("downloads", arguments: ["--preview-offline-downloads", "--preview-reduce-motion"])
+        defer { app.terminate() }
+        let file = app.buttons["download-card-offline-dashboard"].firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 8))
+        file.press(forDuration: 0.8)
+        let share = fileShareMenuItem("download-list-share", in: app)
+        XCTAssertTrue(share.waitForExistence(timeout: 5))
+        let select = app.buttons["download-list-select"].firstMatch
+        XCTAssertTrue(select.exists)
+        capture("file-share-download-menu", app: app)
+        select.tap()
+        XCTAssertTrue(app.staticTexts["已选择 1 项"].waitForExistence(timeout: 5))
+        app.buttons["退出多选"].firstMatch.tap()
+        XCTAssertTrue(file.isHittable)
+        file.press(forDuration: 0.8)
+        XCTAssertTrue(share.waitForExistence(timeout: 5))
+        share.tap()
+        XCTAssertTrue(app.buttons["download-list-share"].firstMatch.waitForNonExistence(timeout: 5),
+                      "Tapping Share should close the download card menu")
+        assertNativeFileShare(in: app, captureName: "file-share-download-system-sheet")
+    }
+
+    private func fileShareMenuItem(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@ OR label == %@", identifier, "分享", "Share")).firstMatch
+    }
+
+    private func assertNativeFileShare(in app: XCUIApplication, captureName: String) {
+        // Match a system-only action rather than targeting or sending to an external application.
+        let systemActions = ["Copy", "拷贝", "复制", "AirDrop", "隔空投送", "Save to Files", "存储到“文件”", "存储到文件"]
+        let action = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@", systemActions)).firstMatch
+        let presented = action.waitForExistence(timeout: 15)
+        capture(captureName, app: app)
+        if !presented {
+            let hierarchy = XCTAttachment(string: app.debugDescription)
+            hierarchy.name = "Share sheet accessibility hierarchy"
+            hierarchy.lifetime = .keepAlways
+            add(hierarchy)
+        }
+        XCTAssertTrue(presented, "Expected a native share sheet action after tapping Share")
+    }
+
     func testWorkspaceFileNavigationAndDependenciesRegression() {
         let app = launch("chat", arguments: [
             "--preview-shared-workspace",

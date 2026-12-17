@@ -1003,7 +1003,7 @@ private fun quickRootIcon(kind: String): ImageVector = when (kind) {
 }
 
 @Composable
-fun SharedWorkspaceSheetContent(
+internal fun SharedWorkspaceSheetContent(
     roots: List<SharedWorkspaceRootUi>,
     entries: List<SharedWorkspaceEntryUi>,
     truncated: Boolean = false,
@@ -1053,6 +1053,7 @@ fun SharedWorkspaceSheetContent(
     onOpenFile: (String) -> Unit,
     onLocatePath: (String, Boolean) -> Unit = { path, _ -> onOpenFile(path) },
     onDownloadFile: (String) -> Boolean = { false },
+    onPrepareShareFile: (suspend (SharedWorkspaceEntryUi) -> ShareFile)? = null,
     onCancelDownload: (String) -> Unit = {},
     onRequestThumbnail: (SharedWorkspaceEntryUi) -> Unit = {},
     onWriteFile: (String, String, ByteArray) -> Unit = { _, _, _ -> },
@@ -1068,9 +1069,6 @@ fun SharedWorkspaceSheetContent(
     val haptic = LocalHapticFeedback.current
     val palette = LocalOrbisPalette.current
     val accent = MaterialTheme.colorScheme.primary
-    val closeAction = sheetCloseAction {
-        onClose()
-    }
     val focusManager = LocalFocusManager.current
 
     var isGridView by remember { mutableStateOf(true) }
@@ -1106,6 +1104,11 @@ fun SharedWorkspaceSheetContent(
     var lastMessageCount by remember { mutableIntStateOf(messageCount) }
     // Binding the first project changes sessionCwd but must not navigate away from the listing.
     val workspaceOwner = botRuntimeId ?: sessionCwd.trim()
+    val fileShare = rememberFileShareAction(hostId, workspaceOwner, currentPath, previewFile?.path)
+    val closeAction = sheetCloseAction {
+        fileShare.cancel()
+        onClose()
+    }
     var lastWorkspaceOwner by remember { mutableStateOf(workspaceOwner) }
     var folderToAdd by remember(hostId, botRuntimeId, currentPath) { mutableStateOf<BotFolderSave?>(null) }
     var submittedFolderId by remember(hostId, botRuntimeId) { mutableStateOf<String?>(null) }
@@ -1122,6 +1125,13 @@ fun SharedWorkspaceSheetContent(
 
     fun toggleSelection(path: String) {
         selectedPaths = if (path in selectedPaths) selectedPaths - path else selectedPaths + path
+    }
+
+    fun shareEntry(entry: SharedWorkspaceEntryUi) {
+        val prepare = onPrepareShareFile ?: return
+        if (!entry.canShareOriginal() || multiSelecting) return
+        feedbackToast = null
+        fileShare.start(prepare = { prepare(entry) }, onFailure = ::showToast)
     }
 
     fun downloadEntry(entry: SharedWorkspaceEntryUi) {
@@ -2081,6 +2091,8 @@ fun SharedWorkspaceSheetContent(
                                                     }
                                                 },
                                                 onDownload = { downloadEntry(entry) },
+                                                onShare = if (onPrepareShareFile == null) null else ({ shareEntry(entry) }),
+                                                shareEnabled = !fileShare.preparing && !multiSelecting,
                                                 botFolderTarget = botFolderTarget,
                                                 onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
@@ -2145,6 +2157,8 @@ fun SharedWorkspaceSheetContent(
                                                     }
                                                 },
                                                 onDownload = { downloadEntry(entry) },
+                                                onShare = if (onPrepareShareFile == null) null else ({ shareEntry(entry) }),
+                                                shareEnabled = !fileShare.preparing && !multiSelecting,
                                                 botFolderTarget = botFolderTarget,
                                                 onChooseBotFolder = { folderToAdd = it },
                                                 onToggleFavorite = { toggleFavorite(entry.path, entry.name) },
@@ -2212,9 +2226,12 @@ fun SharedWorkspaceSheetContent(
             }
         }
 
+        if (fileShare.preparing) {
+            FileShareProgress(fileShare::cancel, Modifier.align(Alignment.BottomCenter).padding(20.dp))
+        }
         // Transient Neumorphic Feedback Toast
         AnimatedVisibility(
-            visible = feedbackToast != null,
+            visible = feedbackToast != null && !fileShare.preparing,
             enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 } + scaleIn(initialScale = 0.94f, animationSpec = tween(220)),
             exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 2 },
             modifier = Modifier
@@ -3791,6 +3808,8 @@ private fun SharedWorkspaceEntryMenu(
     onTap: () -> Unit,
     onEnterMultiSelect: () -> Unit,
     onDownload: () -> Unit,
+    onShare: (() -> Unit)?,
+    shareEnabled: Boolean,
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
@@ -3816,6 +3835,14 @@ private fun SharedWorkspaceEntryMenu(
                     onDownload()
                 },
             )
+            if (entry.canShareOriginal() && onShare != null) {
+                NeumorphMenuItem(
+                    text = { Text(L10n.tr("分享")) },
+                    enabled = shareEnabled,
+                    modifier = Modifier.testTag("workspace-share-entry"),
+                    onClick = { onDismissRequest(); onShare() },
+                )
+            }
             NeumorphMenuItem(
                 text = { Text(L10n.tr("多选")) },
                 onClick = {
@@ -3868,6 +3895,8 @@ private fun SharedWorkspaceGridCard(
     onTap: () -> Unit,
     onEnterMultiSelect: () -> Unit = {},
     onDownload: () -> Unit,
+    onShare: (() -> Unit)?,
+    shareEnabled: Boolean,
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
@@ -3983,6 +4012,8 @@ private fun SharedWorkspaceGridCard(
             onTap = onTap,
             onEnterMultiSelect = onEnterMultiSelect,
             onDownload = onDownload,
+            onShare = onShare,
+            shareEnabled = shareEnabled,
             botFolderTarget = botFolderTarget,
             onChooseBotFolder = onChooseBotFolder,
             onToggleFavorite = onToggleFavorite,
@@ -4005,6 +4036,8 @@ private fun SharedWorkspaceListRow(
     onTap: () -> Unit,
     onEnterMultiSelect: () -> Unit = {},
     onDownload: () -> Unit,
+    onShare: (() -> Unit)?,
+    shareEnabled: Boolean,
     botFolderTarget: BotFolderTarget?,
     onChooseBotFolder: (BotFolderSave) -> Unit,
     onToggleFavorite: () -> Unit,
@@ -4138,6 +4171,8 @@ private fun SharedWorkspaceListRow(
             onTap = onTap,
             onEnterMultiSelect = onEnterMultiSelect,
             onDownload = onDownload,
+            onShare = onShare,
+            shareEnabled = shareEnabled,
             botFolderTarget = botFolderTarget,
             onChooseBotFolder = onChooseBotFolder,
             onToggleFavorite = onToggleFavorite,

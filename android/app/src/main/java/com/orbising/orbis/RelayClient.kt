@@ -560,11 +560,12 @@ class RelayClient internal constructor(
         put("mode", mode)
     })
 
-    fun downloadFile(runtimeId: String, path: String, offset: Long = 0): String? = sendCommand(runtimeId, buildJsonObject {
-        put("type", "file.download")
-        put("path", path)
-        put("offset", offset)
-    })
+    fun downloadFile(runtimeId: String, path: String, offset: Long = 0, commandId: String = UUID.randomUUID().toString()): String? =
+        sendCommand(runtimeId, buildJsonObject {
+            put("type", "file.download")
+            put("path", path)
+            put("offset", offset)
+        }, commandId)
 
     /**
      * 范围下载：向 Host 索取 [offset, offset+length)。

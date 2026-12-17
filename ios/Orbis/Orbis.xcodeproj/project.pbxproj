@@ -111,6 +111,7 @@
 		A00100010000000000000026 /* PreviewSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000026 /* PreviewSupport.swift */; };
 		A00100010000000000000027 /* InteractionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000027 /* InteractionView.swift */; };
 		A00100010000000000000028 /* FileTransfers.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000028 /* FileTransfers.swift */; };
+		A001000100000000000000D8 /* MobileFileShare.swift in Sources */ = {isa = PBXBuildFile; fileRef = A001100100000000000000D8 /* MobileFileShare.swift */; };
 		A00100010000000000000029 /* DownloadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00110010000000000000029 /* DownloadView.swift */; };
         B00100010000000000000001 /* OrbisUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00110010000000000000001; };
 		A0010001000000000000002A /* ToolContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0011001000000000000002A /* ToolContent.swift */; };
@@ -237,6 +238,7 @@
 		A00110010000000000000026 /* PreviewSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewSupport.swift; sourceTree = "<group>"; };
 		A00110010000000000000027 /* InteractionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractionView.swift; sourceTree = "<group>"; };
 		A00110010000000000000028 /* FileTransfers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileTransfers.swift; sourceTree = "<group>"; };
+		A001100100000000000000D8 /* MobileFileShare.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileFileShare.swift; sourceTree = "<group>"; };
 		A00110010000000000000029 /* DownloadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DownloadView.swift; sourceTree = "<group>"; };
         B00110010000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/OrbisUITests.swift; sourceTree = SOURCE_ROOT; };
         B00110010000000000000002 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = OrbisUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -362,6 +364,7 @@
 				F09310010000000000000002 /* ChatFilePreviewView.swift */,
 				F09310010000000000000004 /* NativeFileReader.swift */,
 				A00110010000000000000028 /* FileTransfers.swift */,
+				A001100100000000000000D8 /* MobileFileShare.swift */,
 				A00110010000000000000027 /* InteractionView.swift */,
 				A00110010000000000000026 /* PreviewSupport.swift */,
 				A00110010000000000000025 /* HistoryBranchView.swift */,
@@ -623,6 +626,7 @@
 				F09300010000000000000002 /* ChatFilePreviewView.swift in Sources */,
 				F09300010000000000000004 /* NativeFileReader.swift in Sources */,
 				A00100010000000000000028 /* FileTransfers.swift in Sources */,
+				A001000100000000000000D8 /* MobileFileShare.swift in Sources */,
 				A00100010000000000000027 /* InteractionView.swift in Sources */,
 				A00100010000000000000026 /* PreviewSupport.swift in Sources */,
 				A00100010000000000000025 /* HistoryBranchView.swift in Sources */,

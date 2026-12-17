@@ -1592,6 +1592,7 @@ internal object LocalizationCatalog {
         "文件较大（{0}），为保持对话流畅，请通过分片通道加载" to "Large file ({0}); load over chunked transfer to keep chat responsive",
         "文件较大，当前仅展示首尾片段" to "Large file; showing start and end excerpts",
         "文件过大，无法预览" to "File too large to preview",
+        "文件过大，请先下载到手机再分享" to "File is too large. Download it to your phone before sharing.",
         "文字" to "Text",
         "文档" to "Document",
         "文稿" to "Documents",
@@ -1625,6 +1626,7 @@ internal object LocalizationCatalog {
         "无法保存文件" to "Could not save file",
         "无法保存遥测设置" to "Couldn't save telemetry settings.",
         "无法写入手机下载文件" to "Could not write the download file on the phone",
+        "无法分享此文件" to "Couldn’t share this file",
         "无法创建下载临时文件" to "Could not create a temporary download file",
         "无法创建导出文件" to "Could not create the export file",
         "无法创建导出文件。" to "Could not create the export file.",
@@ -1692,10 +1694,10 @@ internal object LocalizationCatalog {
         "最多选择 {0} 项" to "Select up to {0} items",
         "最近使用" to "Recent",
         "最近完成" to "Recently completed",
-        "最近完成 {0} 项" to "{0} recently completed",
-        "最近提问" to "Latest question",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "最近完成 {0} 项" to "{0} recently completed",
+        "最近提问" to "Latest question",
         "最近提问，{0}" to "Latest question, {0}",
         "有 {0} 个活跃后台命令或监听。" to "Active background commands or monitors: {0}.",
         "有 {0} 个活跃子代理。" to "Active subagents: {0}.",
@@ -1780,6 +1782,7 @@ internal object LocalizationCatalog {
         "本机 OpenClaw Gateway 端口未监听。请在电脑启动 Gateway，并核对 Orbis Host 中的端口。" to "Nothing is listening on the local OpenClaw Gateway port. Start the Gateway on the computer and check the port in Orbis Host.",
         "本机 deviceId {0}" to "Local deviceId {0}",
         "本机尚无缓存" to "No local cache yet",
+        "本机文件已不存在，请重新下载" to "File is missing on this device. Download it again.",
         "本机缓存" to "Local cache",
         "本机缓存，可离线浏览，发送消息前需在电脑继续此会话" to "Local cache, available offline. Continue this session on the computer before sending messages.",
         "本机还没有这个节点的对话缓存" to "No local conversation cache for this node",
@@ -1843,11 +1846,11 @@ internal object LocalizationCatalog {
         "查看说明" to "Show information",
         "查看这个分支的缓存" to "View this branch's cache",
         "查询 {0} 订阅配额" to "Check {0} subscription quota",
+    )
+    private fun part12(): Map<String, String> = mapOf(
         "查询中" to "Querying",
         "查询中…" to "Querying…",
         "查询或刷新订阅剩余配额" to "Check or refresh remaining subscription quota",
-    )
-    private fun part12(): Map<String, String> = mapOf(
         "查询时间：" to "Queried at: ",
         "查询订阅配额" to "Check subscription quota",
         "样式" to "Stylesheet",
@@ -1896,6 +1899,7 @@ internal object LocalizationCatalog {
         "正在保存负责目录…" to "Saving assigned folders…",
         "正在停用" to "Disabling",
         "正在准备分片传输…" to "Preparing chunked transfer…",
+        "正在准备文件…" to "Preparing file…",
         "正在准备附件…" to "Preparing attachments…",
         "正在分片加载 {0} / {1}" to "Loading chunks {0} / {1}",
         "正在切换分支…" to "Switching branches…",
@@ -1994,12 +1998,12 @@ internal object LocalizationCatalog {
         "汇报当前所有项目进展" to "Report progress across all projects",
         "汇聚集成" to "Integration",
         "没有{0}会话" to "No {0}sessions",
+    )
+    private fun part13(): Map<String, String> = mapOf(
         "没有匹配「{0}」的文件" to "No files matching \"{0}\"",
         "没有匹配的会话" to "No matching sessions",
         "没有匹配的命令" to "No matching commands",
         "没有匹配的消息" to "No matching messages",
-    )
-    private fun part13(): Map<String, String> = mapOf(
         "没有匹配的节点" to "No matching nodes",
         "没有发现未纳管的原生配置条目" to "No unmanaged native items found",
         "没有可发送的内容" to "Nothing to send",
@@ -2146,12 +2150,12 @@ internal object LocalizationCatalog {
         "电脑端安全握手未响应，正在重新连接。" to "The computer did not answer the secure handshake. Reconnecting.",
         "电脑端尚未就绪可用的编码 Agent" to "No launchable coding agent is ready on the computer",
         "电脑端已结束此交互" to "The computer ended this interaction",
+    )
+    private fun part14(): Map<String, String> = mapOf(
         "电脑端执行失败" to "Execution failed on computer",
         "电脑端拒绝了请求（{0}）" to "Computer rejected the request ({0})",
         "电脑端拒绝了请求（{0}）：{1}" to "Computer rejected the request ({0}): {1}",
         "电脑端拒绝了请求，但没有说明原因" to "Computer rejected the request without a reason",
-    )
-    private fun part14(): Map<String, String> = mapOf(
         "电脑端拒绝了这条消息" to "Computer rejected this message",
         "电脑端文件不可用" to "File unavailable on computer",
         "电脑端文件不存在或已被删除" to "File on the computer is missing or deleted",
@@ -2298,12 +2302,12 @@ internal object LocalizationCatalog {
         "粘贴电脑端二维码的 JSON 内容" to "Paste the QR code's JSON from the computer",
         "粘贴配对二维码内容" to "Paste pairing QR code data",
         "系统语言为中文时使用简体中文，其他未支持的语言使用英文。" to "Uses your preferred supported language. Falls back to English.",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "终端与孤儿进程" to "Terminals & Orphans",
         "终端启动" to "Open in Terminal",
         "经典" to "Classic",
         "绑定项目关联文件夹，独立把控上下文与记忆" to "Bind project folders to isolate context and memory",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "结束" to "End",
         "结束 {0}？" to "Stop {0}?",
         "结束会话 {0}？" to "End session {0}?",
@@ -2450,12 +2454,12 @@ internal object LocalizationCatalog {
         "请在电脑上启动 Orbis Host，打开后 APP 会自动重新连上" to "Start Orbis Host on the computer. The app will reconnect automatically.",
         "请在电脑上登录" to "Sign in on your computer",
         "请在电脑端 Orbis 的「工作区」页面添加要共享的文件夹" to "Add folders on the Workspace page in Orbis on your computer",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "请在电脑端完成交互" to "Complete this interaction on the computer",
         "请在电脑端查看 Orbis Host 的诊断，再返回新建。" to "Check the Orbis Host diagnostics on your computer, then return to the new-session draft.",
         "请在系统设置中允许相机权限，或返回粘贴配对内容。" to "Allow camera access in system settings, or go back to paste the pairing data.",
         "请在系统设置中允许麦克风和语音识别" to "Allow microphone and speech recognition in Settings",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "请在系统设置中允许麦克风权限" to "Allow microphone access in Settings",
         "请在系统设置中开启允许来自此来源的应用后自动继续安装。" to "Allow installs from this source in Settings to continue automatically.",
         "请将电脑上的 Orbis 更新到支持资源管理的版本。" to "Update Orbis on your computer to view and manage resources.",
@@ -2602,12 +2606,12 @@ internal object LocalizationCatalog {
         "进行中与协作" to "Active & collaboration",
         "进行中与已跟踪" to "In progress & tracked",
         "远程" to "Remote",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "远程交互" to "Remote interaction",
         "远程跳过" to "Skipped (remote)",
         "连接" to "Connect",
         "连接中" to "Connecting",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "连接你的电脑" to "Connect your computer",
         "连接协议" to "Connection protocol",
         "连接后可提交" to "Connect to submit",
@@ -2754,12 +2758,12 @@ internal object LocalizationCatalog {
         "附件：{0}" to "Attachment: {0}",
         "附近的对话" to "Nearby conversation",
         "限制联网" to "Restrict network access",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "随手机的浅色与深色自动切换" to "Match your phone’s light and dark appearance",
         "随时待命，直接交代任务即可" to "Ready whenever you are — just send a task",
         "随时待命，直接交代任务或挑选协作阵型" to "Ready for tasks or pick a collaboration formation",
         "随时待命，直接交代任务或选择下方协作阵型" to "Ready for tasks or select a collaboration formation below",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "隐私" to "Privacy",
         "集合领域不是对象" to "Collection domain is not an object",
         "集成" to "Integrator",

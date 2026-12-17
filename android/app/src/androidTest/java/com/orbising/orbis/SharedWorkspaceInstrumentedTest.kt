@@ -9,6 +9,7 @@ import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import android.os.Environment
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
@@ -37,6 +38,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArraySet
+import kotlinx.coroutines.awaitCancellation
 
 class SharedWorkspaceInstrumentedTest {
     @get:Rule
@@ -68,6 +70,55 @@ class SharedWorkspaceInstrumentedTest {
         compose.onNodeWithText(L10n.tr("{0} 个文件", 3)).assertIsDisplayed()
         directory.performClick()
         compose.runOnIdle { assertEquals("/repo/src" to false, opened) }
+    }
+
+    // FILE-SHARE-01: the real grid/list gestures reach the same file-only action, and Cancel
+    // stops the in-flight preparation instead of opening the chooser later.
+    @Test
+    fun workspaceGridAndListLongPressOfferShareOnlyForFiles() {
+        val file = SharedWorkspaceEntryUi("report.pdf", "/repo/report.pdf", "file", 12, 0,
+            "application/pdf", "pdf", null)
+        val folder = SharedWorkspaceEntryUi("reports", "/repo/reports", "directory", 0, 0,
+            null, "none", 0)
+        var requestedPath: String? = null
+        var cancellations = 0
+        compose.setContent {
+            OrbisTheme {
+                SharedWorkspaceSheetContent(
+                    roots = emptyList(), entries = listOf(folder, file), currentPath = "/repo",
+                    loading = false, error = null, previewFile = null, previewLoading = false,
+                    onRefreshRoots = {}, onListDirectory = {}, onOpenFile = {}, onClosePreview = {},
+                    onQuickAsk = {}, onClose = {},
+                    onPrepareShareFile = {
+                        requestedPath = it.path
+                        try { awaitCancellation() } finally { cancellations++ }
+                    },
+                )
+            }
+        }
+        fun longPress(name: String) = compose.onNodeWithText(name).performTouchInput { longClick() }
+        val share = compose.onNodeWithTag("workspace-share-entry")
+        val progress = compose.onNodeWithText(L10n.tr("正在准备文件…"))
+
+        longPress(folder.name)
+        compose.onNodeWithText(L10n.tr("引用到输入框")).assertIsDisplayed()
+        share.assertDoesNotExist()
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        compose.waitForIdle()
+
+        for (grid in listOf(true, false)) {
+            if (!grid) compose.onNodeWithContentDescription(L10n.tr("切换为列表")).performClick()
+            longPress(file.name)
+            share.assertIsDisplayed()
+            if (grid) capture("file-share-workspace-grid-menu")
+            share.performClick()
+            progress.assertIsDisplayed()
+            compose.runOnIdle { assertEquals(file.path, requestedPath) }
+            if (grid) capture("file-share-workspace-preparing")
+            compose.onNodeWithText(L10n.tr("取消")).performClick()
+            progress.assertDoesNotExist()
+        }
+        compose.runOnIdle { assertEquals(2, cancellations) }
     }
 
     private data class WorkspaceFixtureData(

@@ -49,7 +49,7 @@ class ArtifactDownloadStore(context: Context) {
     @Synchronized
     fun register(task: ArtifactDownload) {
         tasks[task.taskId] = task
-        persistTasks()
+        if (!task.isWorkspaceShare) persistTasks()
     }
 
     /**
@@ -96,6 +96,7 @@ class ArtifactDownloadStore(context: Context) {
         require(isSafeFileName(artifact.fileName)) { L10n.tr("下载文件名无效") }
         require(artifact.sha256.matches(Regex("^[a-f0-9]{64}$"))) { L10n.tr("下载校验值无效") }
         val boundTaskId = commandTasks.remove(commandId)
+        if (commandId.isWorkspaceShareCommand() && boundTaskId == null) return commandId
         val taskId = boundTaskId
             ?: findDownloadTaskId(tasks.values, runtimeId, artifact)
             ?: artifactDownloadTaskId(runtimeId, artifact.artifactId)
@@ -116,7 +117,8 @@ class ArtifactDownloadStore(context: Context) {
         }
         removeActive { it.taskId == taskId }
         val temporaryFile = partFile(taskId)
-        temporaryDirectory.mkdirs()
+        if (taskId.isWorkspaceShareCommand()) require(artifact.size <= WORKSPACE_SHARE_MAX_BYTES)
+        temporaryFile.parentFile?.mkdirs()
         val previousArtifact = existing?.artifact
         val sameArtifact = previousArtifact != null &&
             previousArtifact.size == artifact.size && previousArtifact.sha256 == artifact.sha256 &&
@@ -158,7 +160,7 @@ class ArtifactDownloadStore(context: Context) {
             receivedBytes = startOffset,
             error = null,
         )
-        persistTasks()
+        if (!taskId.isWorkspaceShareCommand()) persistTasks()
         return taskId
     }
 
@@ -222,7 +224,7 @@ class ArtifactDownloadStore(context: Context) {
                     error = L10n.tr("下载中断，可继续下载"),
                 )
             }
-            persistTasks()
+            if (!download.taskId.isWorkspaceShareCommand()) persistTasks()
             return null
         }
         return runCatching { publish(download) }
@@ -236,7 +238,7 @@ class ArtifactDownloadStore(context: Context) {
                         error = null,
                     )
                 }
-                persistTasks()
+                if (!download.taskId.isWorkspaceShareCommand()) persistTasks()
             }
             .onFailure { error ->
                 // 校验拒绝的前缀不能续传；发布失败则保留已经验证过的内容以便重试。
@@ -250,7 +252,7 @@ class ArtifactDownloadStore(context: Context) {
                         error = error.message,
                     )
                 }
-                persistTasks()
+                if (!download.taskId.isWorkspaceShareCommand()) persistTasks()
             }
             .map { location -> FinishResult(download.taskId, location) }
             .getOrThrow()
@@ -269,7 +271,7 @@ class ArtifactDownloadStore(context: Context) {
             transferId = task.transferId,
             error = L10n.tr("下载已取消，可继续下载"),
         )
-        persistTasks()
+        if (!task.isWorkspaceShare) persistTasks()
         return CancelResult(task.runtimeId, activeDownload?.transferId ?: task.transferId)
     }
 
@@ -286,11 +288,13 @@ class ArtifactDownloadStore(context: Context) {
         var removed = false
         val results = taskIds.mapNotNull { taskId ->
             val task = tasks.remove(taskId) ?: return@mapNotNull null
-            removed = true
+            commandTasks.values.removeAll { it == taskId }
+            if (!task.isWorkspaceShare) removed = true
             val transferId = task.transferId ?: active.values.firstOrNull { it.taskId == taskId }?.transferId
             removeActive { it.taskId == taskId }
             if (task.status == "completed") return@mapNotNull null
-            partFile(taskId).delete()
+            if (task.isWorkspaceShare) shareFileDirectory(appContext, taskId).deleteRecursively()
+            else partFile(taskId).delete()
             DeleteResult(taskId, transferId)
         }
         // 只删掉已完成的任务时 results 为空，但元数据已经变了，同样要落盘。
@@ -309,7 +313,7 @@ class ArtifactDownloadStore(context: Context) {
                     tasks[download.taskId] = task.copy(status = "failed", commandId = null, error = error)
                 }
             }
-            persistTasks()
+            if (!download.taskId.isWorkspaceShareCommand()) persistTasks()
         }
     }
 
@@ -336,7 +340,7 @@ class ArtifactDownloadStore(context: Context) {
 
     private fun persistTasks() {
         metadataFile.parentFile?.mkdirs()
-        metadataTemporaryFile.writeText(json.encodeToString(tasks.values.toList()))
+        metadataTemporaryFile.writeText(json.encodeToString(tasks.values.filterNot { it.isWorkspaceShare }))
         if (!metadataTemporaryFile.renameTo(metadataFile)) {
             metadataFile.delete()
             check(metadataTemporaryFile.renameTo(metadataFile)) { L10n.tr("无法保存下载记录") }
@@ -349,7 +353,9 @@ class ArtifactDownloadStore(context: Context) {
         this
     }
 
-    private fun partFile(taskId: String): File = File(temporaryDirectory, "$taskId.part")
+    private fun partFile(taskId: String): File = if (taskId.isWorkspaceShareCommand()) {
+        File(shareFileDirectory(appContext, taskId), "incoming.part")
+    } else File(temporaryDirectory, "$taskId.part")
 
     /** Rebuilds the in-memory stream after a process restart from durable task metadata. */
     private fun recoverPersistedDownload(runtimeId: String, transferId: String): ActiveDownload? {
@@ -371,6 +377,13 @@ class ArtifactDownloadStore(context: Context) {
 
     private fun publish(download: ActiveDownload): String {
         verifyChecksum(download)
+        if (download.taskId.isWorkspaceShareCommand()) {
+            val directory = File(shareFileDirectory(appContext, download.taskId), "payload")
+            check(directory.mkdirs() || directory.isDirectory)
+            val file = File(directory, safeShareFilename(download.artifact.fileName))
+            check(!file.exists() && download.temporaryFile.renameTo(file)) { L10n.tr("无法分享此文件") }
+            return file.absolutePath
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, download.artifact.fileName)

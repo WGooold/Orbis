@@ -139,6 +139,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ModalNavigationDrawer
 import com.orbising.orbis.NeumorphTextField as OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import com.orbising.orbis.OrbisActionIcon as Icon
 import androidx.compose.material3.Text
@@ -4143,6 +4145,7 @@ private fun ChatSharedWorkspacePanel(
         onLocatePath = onLocatePath,
         onOpenFile = model::readSharedWorkspaceFile,
         onDownloadFile = { path -> model.downloadFile(path, fromSharedWorkspace = true) },
+        onPrepareShareFile = { entry -> model.prepareWorkspaceShare(state.hostId, entry) },
         onCancelDownload = model::cancelDownload,
         onRequestThumbnail = model::requestSharedWorkspaceThumbnail,
         onWriteFile = model::writeSharedWorkspaceFile,
@@ -4381,6 +4384,11 @@ internal fun AllDownloadsScreen(
     var selectedTaskIds by remember(state.hostId) { mutableStateOf<Set<String>>(emptySet()) }
     val selectionHaptic = LocalHapticFeedback.current
     var pendingDeletion by remember(state.hostId) { mutableStateOf<Set<String>>(emptySet()) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val fileShare = rememberFileShareAction(state.hostId)
+    val shareFeedback = remember(state.hostId) { SnackbarHostState() }
+    var menuTaskId by remember(state.hostId) { mutableStateOf<String?>(null) }
     val downloads = state.downloads.values.sortedByDescending(ArtifactDownload::createdAt)
     val visibleTaskIds = downloads.mapTo(mutableSetOf(), ArtifactDownload::taskId)
     val effectiveSelectedTaskIds = selectedTaskIds.intersect(visibleTaskIds)
@@ -4388,6 +4396,10 @@ internal fun AllDownloadsScreen(
     LaunchedEffect(visibleTaskIds) { selectedTaskIds = selectedTaskIds.intersect(visibleTaskIds) }
     SelectionBackPriority(selectionMode) { selectedTaskIds = emptySet() }
     Scaffold(
+        snackbarHost = {
+            if (fileShare.preparing) FileShareProgress(fileShare::cancel, Modifier.padding(16.dp))
+            else SnackbarHost(shareFeedback)
+        },
         topBar = {
             TopAppBar(
                 // 进行中的任务各自显示进度；标题不再重复一行「0 个任务进行中」（与 iOS 一致）。
@@ -4479,27 +4491,55 @@ internal fun AllDownloadsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(downloads, key = ArtifactDownload::taskId) { task ->
-                        DownloadTaskCard(
-                            task = task,
-                            onRetry = { taskId -> onRetry(taskId) },
-                            onCancel = onCancel,
-                            connected = state.e2eReady,
-                            selected = task.taskId in effectiveSelectedTaskIds,
-                            selectionMode = selectionMode,
-                            onOpen = { onOpen(task.taskId) },
-                            onClick = {
-                                selectionHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                selectedTaskIds = if (task.taskId in selectedTaskIds) {
-                                    selectedTaskIds - task.taskId
-                                } else {
-                                    selectedTaskIds + task.taskId
-                                }
-                            },
-                            onLongClick = {
-                                if (task.taskId !in selectedTaskIds) selectionHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                selectedTaskIds = selectedTaskIds + task.taskId
-                            },
-                        )
+                        fun select() {
+                            if (task.taskId !in selectedTaskIds) selectionHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            selectedTaskIds = selectedTaskIds + task.taskId
+                        }
+                        Box {
+                            DownloadTaskCard(
+                                task = task,
+                                onRetry = { taskId -> onRetry(taskId) },
+                                onCancel = onCancel,
+                                connected = state.e2eReady,
+                                selected = task.taskId in effectiveSelectedTaskIds,
+                                selectionMode = selectionMode,
+                                onOpen = { onOpen(task.taskId) },
+                                onClick = {
+                                    selectionHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectedTaskIds = if (task.taskId in selectedTaskIds) {
+                                        selectedTaskIds - task.taskId
+                                    } else {
+                                        selectedTaskIds + task.taskId
+                                    }
+                                },
+                                onLongClick = {
+                                    if (!selectionMode && task.canShareOriginal()) menuTaskId = task.taskId else select()
+                                },
+                            )
+                            DropdownMenu(
+                                expanded = !selectionMode && task.canShareOriginal() && menuTaskId == task.taskId,
+                                onDismissRequest = { menuTaskId = null },
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(L10n.tr("分享")) },
+                                    enabled = !fileShare.preparing,
+                                    modifier = Modifier.testTag("download-list-share"),
+                                    onClick = {
+                                        menuTaskId = null
+                                        fileShare.start(
+                                            prepare = { prepareDownloadedShare(context, task)
+                                                ?: throw FileShareFailure(L10n.tr("本机文件已不存在，请重新下载")) },
+                                            onFailure = { message -> scope.launch { shareFeedback.showSnackbar(message) } },
+                                        )
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(L10n.tr("多选")) },
+                                    modifier = Modifier.testTag("download-list-select"),
+                                    onClick = { menuTaskId = null; select() },
+                                )
+                            }
+                        }
                     }
                 }
             }
