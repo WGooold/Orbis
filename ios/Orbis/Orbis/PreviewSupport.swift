@@ -542,7 +542,8 @@ func makePreviewStore(screen: String) -> OrbisStore {
     }
     let store = OrbisStore(secure: previewSecure, preferences: preferences,
                            transferRoot: preferences == nil ? nil : FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString),
-                           transportFactory: { pairing in pairing.hostId == "preview-host" ? transport : PreviewTransport(screen: screen, variant: 1) })
+                           transportFactory: { pairing in pairing.hostId == "preview-host" ? transport : PreviewTransport(screen: screen, variant: 1) },
+                           followsSharedDisplaySettings: preferences == nil)
     PreviewViewportUpdates.changeList = { [weak store, weak transport] operation in
         transport?.changeList(operation)
         store?.refresh()

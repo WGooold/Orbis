@@ -1729,12 +1729,13 @@ final class HostConnection: ObservableObject {
     private var filteredReady: (id: UUID, message: [String: Any], channel: String?)?
     private var expectedMessageDisplayVersion: Int?
 
-    init(secure: SecureStorage = SecureStore.shared, transport: OrbisTransport? = nil, deviceName: String? = nil, autoConnect: Bool = true, preferences: UserDefaults? = .standard, transferRoot: URL? = nil, initialPairing: HostPairing? = nil, isolated: Bool = false, historyWorker: SessionHistoryWorker? = nil, localStores: HostLocalStores? = nil) {
+    init(secure: SecureStorage = SecureStore.shared, transport: OrbisTransport? = nil, deviceName: String? = nil, autoConnect: Bool = true, preferences: UserDefaults? = .standard, transferRoot: URL? = nil, initialPairing: HostPairing? = nil, isolated: Bool = false, historyWorker: SessionHistoryWorker? = nil, localStores: HostLocalStores? = nil, followsSharedDisplaySettings: Bool = false) {
         self.secure = secure
         self.localStores = localStores ?? HostLocalStores()
         self.transport = transport ?? RelayTransport()
         self.preferences = preferences
-        self.showToolOutput = preferences == nil ? OrbisDisplaySettings.shared.showToolOutput : OrbisChatPreferences.showToolOutput(in: preferences)
+        self.showToolOutput = preferences != nil ? OrbisChatPreferences.showToolOutput(in: preferences)
+            : (followsSharedDisplaySettings ? OrbisDisplaySettings.shared.showToolOutput : true)
         downloadBrowserPaths = DownloadBrowserPathStore(preferences: preferences)
         replyCompletions = ReplyCompletionTracker(preferences: preferences, owner: initialPairing.map(FileTransfers.pairingKey) ?? "unpaired")
         let root = transferRoot ?? (preferences == nil ? FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString) :
@@ -1771,7 +1772,7 @@ final class HostConnection: ObservableObject {
             chatPreferencesObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.reloadChatPreferences() }
-        } else {
+        } else if followsSharedDisplaySettings {
             chatPreferencesObservation = OrbisDisplaySettings.shared.$showToolOutput
                 .dropFirst()
                 .sink { [weak self] enabled in

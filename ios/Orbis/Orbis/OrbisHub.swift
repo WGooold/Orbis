@@ -76,12 +76,15 @@ final class OrbisStore: ObservableObject {
     // FT-G12-RESUME-01: navigation/scene visibility belongs to the selected Host
     // projection and must follow it even when the chat view remains mounted.
     private var historyWindowVisible = false
+    private let followsSharedDisplaySettings: Bool
 
     init(secure: SecureStorage = SecureStore.shared, transport: OrbisTransport? = nil, deviceName: String? = nil,
          autoConnect: Bool = true, preferences: UserDefaults? = .standard, transferRoot: URL? = nil,
-         transportFactory: ((HostPairing) -> OrbisTransport)? = nil, localStores: HostLocalStores? = nil) {
+         transportFactory: ((HostPairing) -> OrbisTransport)? = nil, localStores: HostLocalStores? = nil,
+         followsSharedDisplaySettings: Bool = false) {
         let stored = secure.confirmedPairings()
         self.secure = secure; self.preferences = preferences; pairingInventoryConfirmed = stored != nil
+        self.followsSharedDisplaySettings = followsSharedDisplaySettings
         self.localStores = localStores ?? HostLocalStores()
         #if canImport(UIKit)
         self.deviceName = deviceName ?? UIDevice.current.name
@@ -97,7 +100,8 @@ final class OrbisStore: ObservableObject {
             return RelayTransport()
         }
         emptyConnection = HostConnection(secure: secure, autoConnect: false, preferences: nil,
-            transferRoot: root.appendingPathComponent("Unpaired"), isolated: true)
+            transferRoot: root.appendingPathComponent("Unpaired"), isolated: true,
+            followsSharedDisplaySettings: followsSharedDisplaySettings)
         if let stored { installInventory(stored, connect: autoConnect) }
         setFeedbackForeground(true)
         screenPublicationsReady = true
@@ -139,7 +143,7 @@ final class OrbisStore: ObservableObject {
         if let prev = connections.removeValue(forKey: pairing.hostId) { prev.didChangeRuntimeSelection = nil; prev.shutdown() }
         started.remove(pairing.hostId)
         let connection = HostConnection(secure: secure, transport: factory(pairing), deviceName: deviceName,
-            autoConnect: false, preferences: preferences, transferRoot: root, initialPairing: pairing, isolated: true, historyWorker: historyWorker, localStores: localStores)
+            autoConnect: false, preferences: preferences, transferRoot: root, initialPairing: pairing, isolated: true, historyWorker: historyWorker, localStores: localStores, followsSharedDisplaySettings: followsSharedDisplaySettings)
         connection.didUpdatePairing = { [weak self] updated in self?.updatePairing(updated) }
         connection.didChangeRuntimeSelection = { [weak self, weak connection] in
             guard let self, self.screenPublicationsReady, let connection, self.activeConnection === connection else { return }

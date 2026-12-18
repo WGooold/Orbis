@@ -2773,13 +2773,16 @@ struct StoreTests {
         await store.waitForPendingEvents()
         #expect(!store.historyLoading.contains(cachedKey))
 
-        // Also verify P3-1 & P3-NEW-1: a preview/isolated HostConnection with preferences == nil inherits
-        // OrbisDisplaySettings.shared.showToolOutput AND dynamically tracks runtime toggles, while stopping after shutdown().
+        // Also verify P3-1 & P3-NEW-1: a preview HostConnection (preferences == nil, followsSharedDisplaySettings == true)
+        // inherits OrbisDisplaySettings.shared.showToolOutput AND dynamically tracks runtime toggles (stopping after shutdown()),
+        // while isolated test connections (followsSharedDisplaySettings == false) remain hermetically decoupled from global singleton writes.
         let previousShared = OrbisDisplaySettings.shared.showToolOutput
         defer { OrbisDisplaySettings.shared.setShowToolOutput(previousShared) }
         OrbisDisplaySettings.shared.setShowToolOutput(false)
+        let isolatedTestConn = HostConnection(secure: MemorySecureStore(), transport: TestTransport(), autoConnect: false, preferences: nil, isolated: true)
+        #expect(isolatedTestConn.showToolOutput == true)
         let previewTransport = TestTransport()
-        let previewConn = HostConnection(secure: MemorySecureStore(), transport: previewTransport, autoConnect: false, preferences: nil, isolated: true)
+        let previewConn = HostConnection(secure: MemorySecureStore(), transport: previewTransport, autoConnect: false, preferences: nil, isolated: true, followsSharedDisplaySettings: true)
         #expect(previewConn.showToolOutput == false)
         OrbisDisplaySettings.shared.setShowToolOutput(true)
         await previewConn.waitForPendingEvents()
@@ -2787,7 +2790,9 @@ struct StoreTests {
         OrbisDisplaySettings.shared.setShowToolOutput(false)
         await previewConn.waitForPendingEvents()
         #expect(previewConn.showToolOutput == false)
+        #expect(isolatedTestConn.showToolOutput == true)
         previewConn.shutdown()
+        isolatedTestConn.shutdown()
         OrbisDisplaySettings.shared.setShowToolOutput(true)
         #expect(previewConn.showToolOutput == false)
     }
