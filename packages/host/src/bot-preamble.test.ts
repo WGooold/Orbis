@@ -7,29 +7,74 @@ const base = {
   allowApprovalDelegation: false, availableAgents: [], soul: "", memory: "",
 };
 
-describe("shared Bot prompt", () => {
-  it("keeps responsibility and memory requirements independent of personal instructions", () => {
-    const prompt = buildBotForemanSystemPrompt(base);
-    expect(prompt).toContain("主动推进到交付");
-    expect(prompt).toContain("替用户打理工作台与后台现场");
-    expect(prompt).toContain("主动判断是否需要多 Agent 协作");
-    expect(prompt).toContain("不等用户指派，也不为协作而协作");
-    expect(prompt).toContain("尊重用户指定的执行方式");
-    expect(prompt).toContain("工作台是用户手机上实时看到的桌面");
-    expect(prompt).toContain("不把盯进度推回给用户");
-    expect(prompt).not.toContain("工作台只供查看和干预");
-    expect(prompt).toContain("只把跨会话长期有效、不记就会重复问重或踩坑的内容写入 MEMORY.md");
-    expect(prompt).toContain("提炼原则，尽量精简，相信 AI 能结合情境判断");
-    expect(prompt).toContain("硬性要求必须写成指令，禁令不得软化，偏好不得擅自升级");
+describe("shared Bot prompt (ADR-0116)", () => {
+  it("keeps static core, SOUL.md, and MEMORY.md ahead of dynamic runtime state for prompt caching", () => {
+    const prompt = buildBotForemanSystemPrompt({
+      ...base,
+      soul: "回答请简短",
+      memory: "- 2026-12-18 Rule: 必须建独立 worktree",
+      skills: [{ directory: "release", name: "Release", description: "发布构建与签名" }],
+    });
+    const coreIdx = prompt.indexOf("## 目标与硬边界");
+    const soulIdx = prompt.indexOf("## SOUL.md（行事准则）");
+    const memIdx = prompt.indexOf("## MEMORY.md（置顶规则与长期记忆索引）");
+    const skillsIdx = prompt.indexOf("## 可用技能");
+    const envIdx = prompt.indexOf("## 当前环境与授权");
+
+    expect(coreIdx).toBeGreaterThan(-1);
+    expect(soulIdx).toBeGreaterThan(coreIdx);
+    expect(memIdx).toBeGreaterThan(soulIdx);
+    expect(skillsIdx).toBeGreaterThan(memIdx);
+    expect(envIdx).toBeGreaterThan(skillsIdx);
+
+    expect(prompt).toContain("自主推进到交付");
+    expect(prompt).toContain("When X -> Do Y");
+    expect(prompt).toContain("禁止把具体踩坑抽象成空泛鸡汤");
+    expect(prompt).toContain("禁止重复写入 SOUL.md 或已安装技能已覆盖的 SOP");
+    expect(prompt).toContain("硬性要求写成指令且禁令不得软化");
     expect(prompt).toContain("先用 memory_search 查记忆与日志");
     expect(prompt).toContain("记忆不构成操作授权");
+    expect(prompt).not.toContain("非强制指令");
     expect(prompt).toContain("无自动写入主分支的授权");
     expect(prompt).toContain("审批未委托");
     expect(prompt).toContain("工作台概览：当前为空");
     expect(prompt).not.toMatch(/workspaceFrom|joinMode|reworkToNodeId|四项正交|派单即收尾/);
   });
 
-  it("renders high-signal workbench overview, uncleaned worktrees, active waits, and unwatched external sessions", () => {
+  it("conditionally injects background silent rule, AGY approval note, and quota warning rule only when triggered", () => {
+    const foreground = buildBotForemanSystemPrompt({
+      ...base,
+      availableAgents: ["codex"],
+      subscriptionQuotas: [
+        evaluateAgentQuota({
+          agentKind: "codex",
+          status: "ok",
+          quota: {
+            checkedAt: 1,
+            windows: [
+              { name: "five_hour", remainingPercent: 85, resetsAt: null },
+              { name: "seven_day", remainingPercent: 70, resetsAt: null },
+            ],
+          },
+        }),
+      ],
+    });
+    expect(foreground).not.toContain("[[SILENT]]");
+    expect(foreground).not.toContain("agy-tool-approval");
+    expect(foreground).not.toContain("不得违背用户指定偷偷换引擎");
+
+    const backgroundWithAgy = buildBotForemanSystemPrompt({
+      ...base,
+      isBackgroundWakeup: true,
+      availableAgents: ["codex", "agy"],
+    });
+    expect(backgroundWithAgy).toContain("[[SILENT]]");
+    expect(backgroundWithAgy).toContain("agy-tool-approval");
+    expect(backgroundWithAgy).toContain("auto-tools");
+    expect(backgroundWithAgy).toContain("worker_launch_options");
+  });
+
+  it("renders high-signal workbench overview prioritizing needs_you and running items, waits, and unwatched external sessions", () => {
     const prompt = buildBotForemanSystemPrompt({
       ...base,
       items: [
@@ -64,6 +109,21 @@ describe("shared Bot prompt", () => {
           createdAt: 1,
           updatedAt: 2,
         },
+        {
+          id: "item-3",
+          title: "等待确认删除",
+          repoPath: "/repo/orbis",
+          cwd: "/wt/confirm-del",
+          branch: "confirm-del",
+          agentKind: "codex",
+          sessionId: "s-3",
+          runtimeId: "codex:rt-3",
+          status: "needs_you",
+          summary: null,
+          pendingPrompt: "是否删除旧表",
+          createdAt: 1,
+          updatedAt: 2,
+        },
       ],
       hiddenItemsCount: 3,
       waits: [{ id: "w-1", label: "检查 CI 构建状态" }],
@@ -77,33 +137,37 @@ describe("shared Bot prompt", () => {
         },
       ],
     });
-    expect(prompt).toContain("展示中 2 项（运行中 1 / 待处理 0 / 已结束 1）；已隐藏 3 项；待清理已结束隔离工作树 1 个");
+    expect(prompt).toContain("展示中 3 项（运行中 1 / 待处理 1 / 已结束 1）；已隐藏 3 项；待清理已结束隔离工作树 1 个");
     expect(prompt).toContain("[未清工作树]");
     expect(prompt).toContain("w-1 (检查 CI 构建状态)");
     expect(prompt).toContain("项目内未纳管的活跃外部会话：codex:ext-9 (codex, needs_you, cwd=/repo/orbis): 排查数据库锁");
+    expect(prompt.indexOf("item-3")).toBeLessThan(prompt.indexOf("item-2"));
+    expect(prompt.indexOf("item-2")).toBeLessThan(prompt.indexOf("item-1"));
   });
 
   it("preserves project scope, verification and per-Bot context without overriding the user's soul", () => {
     const prompt = buildBotForemanSystemPrompt({
       ...base, botId: "project", projectDirs: ["/src/app"], decisionMode: "full",
-      allowApprovalDelegation: true, availableAgents: ["codex"], skills: [{ directory: "project-docs", name: "Project Docs" }],
+      allowApprovalDelegation: true, availableAgents: ["codex", "agy"], skills: [{ directory: "project-docs", name: "Project Docs" }],
       soul: "回答请简短", memory: "习惯使用 TypeScript", receipts: [{ id: "r1", title: "构建", summary: "通过" }],
     });
-    for (const text of ["严禁越界读写或派工：/src/app", "已开启审批委托", "resolve_approval", "optionId", "launchPermissions", "worker_settings", "retry_worker_configuration", "全权托管（full）", "只读核对 Git diff 与真实测试结果", "交卷不等于合入",
-      "agy-tool-approval", "auto-tools", "auto-edit", "不是文件系统只读沙箱", "readOnly=true", "worker_launch_options", "事后 diff 核验",
-      "回答请简短", "习惯使用 TypeScript", "project-docs", "read_skill", "codex", "r1 构建：通过", "禁令不得软化"]) {
+    for (const text of [
+      "严禁越界读写或派工：/src/app", "已开启审批委托", "resolve_approval", "optionId",
+      "全权托管（full）", "只读核对 Git diff 与真实测试结果", "交卷不等于合入",
+      "agy-tool-approval", "auto-tools", "auto-edit", "readOnly=true", "worker_launch_options", "事后 diff 核验",
+      "回答请简短", "习惯使用 TypeScript", "project-docs", "read_skill", "codex", "r1 构建：通过", "禁令不得软化",
+    ]) {
       expect(prompt).toContain(text);
     }
     expect(prompt).not.toMatch(/首次问候|无自动写入主分支的授权|timing=immediate/);
   });
 
   it("adapts tool naming and role anchoring for external bot engines without leaking Pi-only built-in tool names", () => {
-    const orbisPrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "orbis" });
-    for (const text of ["亲自处理仅限", "哪怕单点小改", "隔离 Git Worktree", "构建和测试", "[[SILENT]]", "必须优先调用 propose_decision", "2–4 个清晰选项", "不得用 propose_decision 替代系统原生权限审批"]) {
+    const orbisPrompt = buildBotForemanSystemPrompt({ ...base, engineKind: "orbis", isBackgroundWakeup: true });
+    for (const text of ["隔离 Git Worktree", "构建与测试", "[[SILENT]]", "必须优先调用 propose_decision", "2–4 个清晰选项", "不得用 propose_decision 替代系统原生权限审批"]) {
       expect(orbisPrompt).toContain(text);
     }
     expect(orbisPrompt).toContain("search_history、read_session、query_subscription_quota");
-    expect(orbisPrompt).toContain("用 search_history 和 read_session 结合上下文判断去留");
     expect(orbisPrompt).not.toContain("单点小改与本地验证可直接动手");
     expect(orbisPrompt).not.toContain("mcp__orbis_bot__");
 
@@ -124,7 +188,7 @@ describe("shared Bot prompt", () => {
     expect(agyPrompt).not.toContain("read/edit/write/grep/find/ls/bash");
   });
 
-  it("renders subscription quota snapshot adjacent to availableAgents with exhausted/low badges and decision rules", () => {
+  it("renders subscription quota snapshot adjacent to availableAgents with exhausted/low badges and conditional decision rules", () => {
     const resetIso = "2026-12-21T12:10:09Z";
     const prompt = buildBotForemanSystemPrompt({
       ...base,

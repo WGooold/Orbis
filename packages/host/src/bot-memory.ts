@@ -71,6 +71,7 @@ export type BotTopicSummary = {
   lineCount: number;
   sha256: string;
   preview: string;
+  trigger?: string;
 };
 
 export type BotDeliveredBaseline = {
@@ -587,6 +588,40 @@ export function computeUndoMemory(
   };
 }
 
+/**
+ * Extracts an explicit trigger/description for progressive disclosure (ADR-0116):
+ * 1) YAML frontmatter `description` / `when` / `trigger`
+ * 2) Explicit `Trigger:` / `When:` / `适用场景:` / `描述:` header line
+ * 3) Fallback to first non-empty content line.
+ */
+export function extractTopicTriggerDescription(raw: string): { preview: string; trigger?: string } {
+  const lines = splitContentLines(raw);
+  let bodyStart = 0;
+  if (lines[0]?.trim() === "---") {
+    const closeIdx = lines.findIndex((l, idx) => idx > 0 && l.trim() === "---");
+    if (closeIdx > 0) {
+      bodyStart = closeIdx + 1;
+      for (let i = 1; i < closeIdx; i += 1) {
+        const m = /^(?:description|when|trigger|适用场景|描述)\s*[:：]\s*(.+)$/i.exec(lines[i]!.trim());
+        if (m) {
+          const val = m[1]!.trim().replace(/^["']|["']$/g, "").slice(0, 140);
+          if (val) return { preview: val, trigger: val };
+        }
+      }
+    }
+  }
+  const bodyLines = lines.slice(bodyStart).map((l) => l.trim()).filter(Boolean);
+  for (const line of bodyLines.slice(0, 4)) {
+    const m = /^(?:[-*+]\s+)?(?:description|when|trigger|适用场景|描述)\s*[:：]\s*(.+)$/i.exec(line);
+    if (m) {
+      const val = m[1]!.trim().slice(0, 140);
+      if (val) return { preview: val, trigger: val };
+    }
+  }
+  const firstLine = (bodyLines[0] ?? "(empty)").replace(/^#+\s*/, "").slice(0, 100);
+  return { preview: firstLine };
+}
+
 export async function readTopicSummaries(homeDir: string): Promise<BotTopicSummary[]> {
   const memDir = join(homeDir, "memory");
   const dirents = await readdir(memDir, { withFileTypes: true }).catch(() => []);
@@ -601,13 +636,14 @@ export async function readTopicSummaries(homeDir: string): Promise<BotTopicSumma
     const raw = await readFile(join(memDir, fileName), "utf8").catch(() => "");
     const lines = splitContentLines(raw);
     const nonEmpty = lines.map((l) => l.trim()).filter(Boolean);
-    const firstLine = (nonEmpty[0] ?? "(empty)").replace(/^#+\s*/, "").slice(0, 100);
+    const { preview, trigger } = extractTopicTriggerDescription(raw);
     out.push({
       topic: fileName.slice(0, -3),
       fileName,
       lineCount: nonEmpty.length,
       sha256: createHash("sha256").update(raw).digest("hex").slice(0, 12),
-      preview: firstLine,
+      preview,
+      ...(trigger ? { trigger } : {}),
     });
   }
   return out;
@@ -744,6 +780,8 @@ export async function searchBotMemory(
 
   const exactHits: Array<{ file: string; line: number; text: string }> = [];
   const partialHits: Array<{ file: string; line: number; text: string; score: number }> = [];
+  const fuzzyHits: Array<{ file: string; line: number; text: string; score: number }> = [];
+  const queryGrams = extractGrams(normalizeMemoryFact(query));
 
   for (const file of candidates) {
     const raw = await readFile(file.abs, "utf8").catch(() => "");
@@ -760,6 +798,15 @@ export async function searchBotMemory(
         exactHits.push({ file: file.rel, line: idx + 1, text: line.trim().slice(0, 300) });
       } else if (terms.length > 1 && matched > 0) {
         partialHits.push({ file: file.rel, line: idx + 1, text: line.trim().slice(0, 300), score: matched });
+      } else if (queryGrams.size >= 2) {
+        const lineGrams = extractGrams(normalizeMemoryFact(line));
+        let overlap = 0;
+        for (const g of queryGrams) {
+          if (lineGrams.has(g)) overlap += 1;
+        }
+        if (overlap >= 2 && overlap / queryGrams.size >= 0.25) {
+          fuzzyHits.push({ file: file.rel, line: idx + 1, text: line.trim().slice(0, 300), score: overlap });
+        }
       }
     }
   }
@@ -767,10 +814,15 @@ export async function searchBotMemory(
   const hits =
     exactHits.length > 0
       ? exactHits.slice(0, limit)
-      : partialHits
-          .sort((a, b) => b.score - a.score)
-          .slice(0, limit)
-          .map(({ file, line, text }) => ({ file, line, text }));
+      : partialHits.length > 0
+        ? partialHits
+            .sort((a, b) => b.score - a.score)
+            .slice(0, limit)
+            .map(({ file, line, text }) => ({ file, line, text }))
+        : fuzzyHits
+            .sort((a, b) => b.score - a.score)
+            .slice(0, limit)
+            .map(({ file, line, text }) => ({ file, line, text }));
 
   const text =
     hits.length > 0

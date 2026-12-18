@@ -238,7 +238,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "set_sessions_archived",
       "归档或还原普通会话",
-      "按 search_history 返回的准确身份批量归档（archived=true）或取消归档（false，不启动）可核验的离线普通会话。",
+      "受用户委托整理或找回普通会话时使用：先用 search_history 与 read_session 结合上下文判断去留，再按准确 agentKind + sessionId 分批归档（archived=true）或取消归档（false，还原不启动），并逐项报告结果；后台唤醒不得静默归档。",
       Type.Object({
         archived: Type.Boolean(),
         sessions: Type.Array(Type.Object({

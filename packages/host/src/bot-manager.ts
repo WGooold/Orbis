@@ -1981,15 +1981,28 @@ export class BotManager {
 
     let reply = "[]";
     if (postSnapshot.length > 0) {
-      const [memoryFiles, transcript] = await Promise.all([
+      const [memoryFiles, transcript, installedSkills] = await Promise.all([
         readTidyUpMemoryFiles(this.#homeDir),
         this.#coreEngine.readPersistedTranscript().catch(() => []),
+        scanBotEffectiveSkills(this.skillsDir).catch(() => []),
       ]);
       const since = internal.lastTidyUpAt ?? Date.now() - 24 * 60 * 60 * 1000;
       const chats: TidyUpChatLine[] = transcript
         .filter((m) => m.timestamp >= since)
         .map((m) => ({ by: m.role === "user" ? ("owner" as const) : ("bot" as const), text: m.text }));
-      const prompt = tidyUpOpsPrompt({ memory: memoryAfterMigration, files: memoryFiles, chats });
+      const prompt = tidyUpOpsPrompt({
+        memory: memoryAfterMigration,
+        files: memoryFiles,
+        chats,
+        soul: files.soul,
+        skills: installedSkills
+          .filter((s) => !s.disableModelInvocation)
+          .map((s) => ({
+            directory: s.directory,
+            name: s.name,
+            ...(s.description ? { description: s.description } : {}),
+          })),
+      });
       const effectiveSignal = signal ?? AbortSignal.timeout(60_000);
       const modelReply = await this.#coreEngine.runToolFreePrompt(prompt.systemPrompt, prompt.userPrompt, effectiveSignal);
       if (modelReply === null) {
