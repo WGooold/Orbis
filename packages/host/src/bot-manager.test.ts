@@ -465,6 +465,60 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     } finally { await manager.dispose(); }
   });
 
+  it("allows AGY agy-tool-approval launchPermissions on readOnly dispatches while keeping Codex/Claude readOnly guards", async () => {
+    const root = await makeTempDir("orbis-agy-readonly-launch-");
+    const cwd = join(root, "repo");
+    await mkdir(cwd);
+    const { resolver, faux } = makeFauxResolver();
+    const manager = new BotManager(join(root, "state"), { modelResolver: resolver });
+    const launches: Parameters<BotHostCallbacks["activateSession"]>[0][] = [];
+    manager.attachHost({
+      availableAgents: () => ["agy", "codex"],
+      listSessions: async () => [],
+      workerLaunchOptions: async kind => ({
+        binding: kind,
+        models: [],
+        defaults: {},
+        permissions: kind === "agy"
+          ? [{ id: "agy-tool-approval", label: "工具审批", options: [{ value: "ask", label: "逐次确认" }, { value: "auto-tools", label: "自动批准工具" }] }]
+          : [{ id: "sandbox", label: "sandbox", options: [{ value: "readOnly", label: "read only" }, { value: "dangerFullAccess", label: "full" }] }],
+      }),
+      activateSession: async launch => {
+        launches.push(launch);
+        return { agentKind: launch.target.agentKind, runtimeId: `rt-${launches.length}`, sessionId: `s-${launches.length}`, cwd };
+      },
+      sendPrompt: async () => true,
+      runtimeStatus: () => "running",
+    });
+    const call = async (args: Parameters<typeof fauxToolCall>[1]) => {
+      let result = "";
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("dispatch_worker", args)]), ctx => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult" && last.content[0]?.type === "text") result = last.content[0].text;
+        return fauxAssistantMessage([fauxText("ok")]);
+      }]);
+      await manager.promptFromOwner("review", "review");
+      return result;
+    };
+    try {
+      await manager.configure({ projectDirs: [cwd] });
+      const agyRes = JSON.parse(await call({
+        agentKind: "agy", title: "readonly review", repoPath: cwd, prompt: "check git diff", readOnly: true, worktree: false,
+        launchPermissions: [{ settingId: "agy-tool-approval", value: "auto-tools" }],
+      }));
+      expect(agyRes).toMatchObject({ ok: true, agentKind: "agy", launchPermissions: { "agy-tool-approval": "auto-tools" } });
+      expect(launches).toHaveLength(1);
+      expect(launches[0]?.configuration).toEqual({ permissions: { "agy-tool-approval": "auto-tools" } });
+
+      const codexBlocked = await call({
+        agentKind: "codex", title: "override", repoPath: cwd, prompt: "check", readOnly: true, worktree: false,
+        launchPermissions: [{ settingId: "sandbox", value: "dangerFullAccess" }],
+      });
+      expect(codexBlocked).toContain("不得覆盖只读派工保护");
+      expect(launches).toHaveLength(1);
+    } finally { await manager.dispose(); }
+  });
+
   it("applies owner Codex permission presets at launch without trusting tool permissions or escaped paths", async () => {
     const root = await makeTempDir("orbis-bot-preset-queue-");
     const repoPath = join(root, "repo");

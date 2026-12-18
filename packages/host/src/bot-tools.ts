@@ -348,11 +348,11 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         agentKind: Type.Optional(AgentKindUnion),
         ...WorkerSelectionFields,
         launchPermissions: Type.Optional(Type.Array(PermissionChoiceSchema, { minItems: 1, maxItems: 16,
-          description: "从 worker_launch_options 选择本次派工的原生权限。" })),
+          description: "从 worker_launch_options 选择本次派工的原生权限（授权边界内派 AGY 干活或 readOnly=true 只读审查时，按需设 agy-tool-approval=auto-tools 以免逐条命令弹窗确认）。" })),
         worktree: Type.Optional(Type.Boolean({ description: "是否创建隔离 Git 工作树；未传 cwd 且非只读时在 Git 仓库下默认为 true" })),
         branch: Type.Optional(Type.String({ description: "隔离工作树使用的语义化分支名" })),
         cwd: Type.Optional(Type.String({ minLength: 1, description: "仅当复用已有工作树或指定目录且不新建工作树时填写（如派只读审查员进入实现工人的工作树）；新建隔离工作树时请勿填 cwd，只传 repoPath 与 branch" })),
-        readOnly: Type.Optional(Type.Boolean({ description: "是否为只读调研/审查任务（Codex 会启用只读沙箱，且默认不新建写分支）" })),
+        readOnly: Type.Optional(Type.Boolean({ description: "是否为只读调研/审查任务（Codex 会启用只读沙箱，且默认不新建写分支；AGY 无只读沙箱，禁改由提示词与 diff 核验保证，需另通过 launchPermissions 按需配 agy-tool-approval）" })),
         attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         relatedItemIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
           maxItems: 8,
