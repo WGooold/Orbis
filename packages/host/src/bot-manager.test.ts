@@ -711,7 +711,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
         runtimeId,
         sessionId,
         agentKind: "codex",
-        status: statuses.get(runtimeId) ?? "idle",
+        status: runtimeId ? statuses.get(runtimeId) ?? "idle" : "offline",
         pendingPrompt: null,
         entries: [{ role: "assistant", text: "已在隔离分支定位并修复问题" }],
       }),

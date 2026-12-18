@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
   ORBIS_DEFAULT_BOT_ID,
@@ -232,6 +232,7 @@ export class BotFleetManager {
     homeDirs: Set<string>;
     runtimeIds: Set<string>;
     sessionIds: Set<string>;
+    readTargetKeys: Set<string>;
     engineSessionIds: Set<string>;
     engineRuntimeIds: Set<string>;
     foremanSessionIds: Set<string>;
@@ -242,6 +243,7 @@ export class BotFleetManager {
     const homeDirs = new Set<string>();
     const runtimeIds = new Set<string>();
     const sessionIds = new Set<string>();
+    const readTargetKeys = new Set<string>();
     const engineSessionIds = new Set<string>();
     const engineRuntimeIds = new Set<string>();
     const foremanSessionIds = new Set<string>();
@@ -253,6 +255,7 @@ export class BotFleetManager {
       homeDirs.add(s.homeDir);
       for (const rid of s.runtimeIds) runtimeIds.add(rid);
       for (const sid of s.sessionIds) sessionIds.add(sid);
+      for (const key of s.readTargetKeys) readTargetKeys.add(key);
       for (const sid of s.engineSessionIds) {
         engineSessionIds.add(sid);
         foremanSessionIds.add(sid);
@@ -268,6 +271,7 @@ export class BotFleetManager {
       homeDirs,
       runtimeIds,
       sessionIds,
+      readTargetKeys,
       engineSessionIds,
       engineRuntimeIds,
       foremanSessionIds,
@@ -793,6 +797,18 @@ export class BotFleetManager {
     return {
       ...callbacks,
       deliverySessions: callbacks.listSessions,
+      canReadSession: async target => {
+        if (callbacks.canReadSession && !await callbacks.canReadSession(target)) return false;
+        const peer = await this.#collectFleetTargets(botId);
+        const protectedId = (type: "session" | "runtime", id: string | null) => id && (
+          peer.readTargetKeys.has(JSON.stringify([type, target.agentKind, id])) || peer.readTargetKeys.has(JSON.stringify([type, null, id])));
+        if (protectedId("runtime", target.runtimeId) || protectedId("session", target.sessionId)) return false;
+        const dirs = new Set([...peer.homeDirs, ...botRootDirs]);
+        if (BotFleetManager.#isUnderAnyDir(target.cwd, dirs) || BotFleetManager.#isInternalBotStatePath(target.cwd)) return false;
+        const cwd = await realpath(target.cwd).catch(() => target.cwd);
+        const roots = new Set(await Promise.all([...dirs].map(dir => realpath(dir).catch(() => dir))));
+        return !BotFleetManager.#isUnderAnyDir(cwd, roots) && !BotFleetManager.#isInternalBotStatePath(cwd);
+      },
       listSessions: async () => {
         const [sessions, peerTargets, allTargets] = await Promise.all([
           callbacks.listSessions(),

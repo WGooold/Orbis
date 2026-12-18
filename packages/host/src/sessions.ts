@@ -17,6 +17,8 @@ import { dirname, join, resolve } from "node:path";
 import type { AgentSessionSummary, BrowseEntry } from "@orbis/protocol";
 import { RemoteSessionEntrySchema, stripInlineMedia, type RemoteSessionEntry } from "@orbis/protocol";
 
+import { resolveTranscriptPath, sameTranscriptFile, transcriptFileVersion, type TranscriptFileVersion } from "./bot-transcript.js";
+
 /** Resolve by the native session header, never by a client-supplied file path. Works with old Pi extensions. */
 export async function readPiSessionEntry(root: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined> {
   const path = (await listPiSessions({ root })).files.get(sessionId);
@@ -64,6 +66,7 @@ export type PiSessionScan = {
   cwds: Set<string>;
   /** sessionId → 会话文件绝对路径。L1 激活要传给 `pi --session <path>`（§8.2）。 */
   files: Map<string, string>;
+  fileVersions: Map<string, TranscriptFileVersion>;
 };
 
 /**
@@ -78,7 +81,7 @@ export async function listPiSessions(options?: {
 }): Promise<PiSessionScan> {
   const root = options?.root ?? defaultPiSessionsRoot();
   const summaries = options?.summaries ?? true;
-  const scan: PiSessionScan = { sessions: [], cwds: new Set(), files: new Map() };
+  const scan: PiSessionScan = { sessions: [], cwds: new Set(), files: new Map(), fileVersions: new Map() };
 
   let groups: string[];
   try {
@@ -93,18 +96,19 @@ export async function listPiSessions(options?: {
     const files = await listSessionFiles(groupDir);
     const newestFile = files[0];
     if (newestFile === undefined) continue;
-    const newest = await readSessionHeader(newestFile);
-    if (newest?.id === undefined || newest.cwd === undefined) continue;
-    scan.cwds.add(normalizeCwdKey(newest.cwd));
+    const newest = await readSessionHeader(root, newestFile);
+    if (newest?.id !== undefined && newest.cwd !== undefined) scan.cwds.add(normalizeCwdKey(newest.cwd));
     if (!summaries) continue;
 
     let budget = MAX_SESSION_FILES - scan.sessions.length;
     for (const file of files) {
       if (budget <= 0) break;
       budget -= 1;
-      const header = file.path === newestFile.path ? newest : await readSessionHeader(file);
+      const header = file.path === newestFile.path ? newest : await readSessionHeader(root, file);
       if (header?.id === undefined || header.cwd === undefined) continue;
+      scan.cwds.add(normalizeCwdKey(header.cwd));
       scan.files.set(header.id, file.path);
+      scan.fileVersions.set(header.id, file);
       scan.sessions.push({
         agentKind: "pi",
         sessionId: header.id,
@@ -125,11 +129,11 @@ export async function listPiSessions(options?: {
   return scan;
 }
 
-type SessionFile = { path: string; mtimeMs: number; ctimeMs: number; size: number };
+type SessionFile = { path: string } & TranscriptFileVersion;
 type SessionHeader = { id?: string; cwd?: string; timestamp?: number; name?: string };
 
 const MAX_HEADER_CACHE_ENTRIES = 1_024;
-const sessionHeaderCache = new Map<string, { mtimeMs: number; ctimeMs: number; size: number; header: SessionHeader | undefined }>();
+const sessionHeaderCache = new Map<string, { version: TranscriptFileVersion; header: SessionHeader | undefined }>();
 const sharedHeaderBuffer = Buffer.allocUnsafe(HEADER_BYTES);
 let sharedHeaderBufferBusy = false;
 
@@ -147,7 +151,7 @@ async function listSessionFiles(groupDir: string): Promise<SessionFile[]> {
     try {
       const info = await stat(path);
       if (!info.isFile()) continue;
-      files.push({ path, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs, size: info.size });
+      files.push({ path, ...transcriptFileVersion(info) });
     } catch {
       // 文件在扫描中途消失：跳过，不让一次 browse 失败。
     }
@@ -156,20 +160,24 @@ async function listSessionFiles(groupDir: string): Promise<SessionFile[]> {
   return files;
 }
 
-async function readSessionHeader(file: SessionFile): Promise<SessionHeader | undefined> {
-  const cached = sessionHeaderCache.get(file.path);
-  if (cached !== undefined && cached.mtimeMs === file.mtimeMs && cached.ctimeMs === file.ctimeMs && cached.size === file.size) {
+async function readSessionHeader(root: string, file: SessionFile): Promise<SessionHeader | undefined> {
+  const path = await resolveTranscriptPath(file.path, root).catch(() => undefined);
+  if (!path) return;
+  const cached = sessionHeaderCache.get(path);
+  if (cached !== undefined && sameTranscriptFile(cached.version, file)) {
     return cached.header;
   }
   let firstLine = "";
   const useShared = !sharedHeaderBufferBusy;
   if (useShared) sharedHeaderBufferBusy = true;
   try {
-    const handle = await open(file.path, "r");
+    const handle = await open(path, "r");
     try {
+      if (!sameTranscriptFile(file, await handle.stat())) return;
       const readLen = Math.min(HEADER_BYTES, Math.max(1, file.size));
       const chunk = useShared ? sharedHeaderBuffer : Buffer.allocUnsafe(readLen);
       const { bytesRead } = await handle.read(chunk, 0, readLen, 0);
+      if (!sameTranscriptFile(file, await handle.stat())) return;
       const text = chunk.toString("utf8", 0, bytesRead);
       const nl = text.indexOf("\n");
       firstLine = nl < 0 ? text : text.slice(0, nl);
@@ -203,7 +211,7 @@ async function readSessionHeader(file: SessionFile): Promise<SessionHeader | und
       };
     }
   }
-  sessionHeaderCache.set(file.path, { mtimeMs: file.mtimeMs, ctimeMs: file.ctimeMs, size: file.size, header });
+  sessionHeaderCache.set(path, { version: file, header });
   if (sessionHeaderCache.size > MAX_HEADER_CACHE_ENTRIES) {
     const oldest = sessionHeaderCache.keys().next().value;
     if (oldest !== undefined) sessionHeaderCache.delete(oldest);

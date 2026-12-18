@@ -9,6 +9,8 @@ import type {
   BotDeskWorkspace,
 } from "@orbis/protocol";
 
+import { clipTranscriptText, limitTranscript, type TranscriptAvailability } from "./bot-transcript.js";
+
 const execFileAsync = promisify(execFile);
 
 export interface BotHistorySessionRecord {
@@ -43,18 +45,32 @@ export interface BotHistorySearchQuery {
 }
 
 export type BotSessionTarget = Pick<BotHistorySessionRecord, "agentKind" | "sessionId">;
+/** Caller-supplied agentKind narrows identity, not the set of supported aliases. */
+export function matchesSessionId(session: { agentKind: AgentKind; sessionId: string | null; runtimeId: string | null }, id: string): boolean {
+  return session.sessionId === id || session.runtimeId === id ||
+    (session.agentKind === "codex" && session.sessionId !== null && id === `codex:${session.sessionId}`);
+}
+
+export type BotReadTarget = Pick<BotHistorySessionRecord, "agentKind" | "runtimeId" | "cwd" | "archived"> & {
+  sessionId: string | null;
+  turnId?: string;
+  limit: number;
+};
+
 export type BotArchiveOutcome = {
   status: "changed" | "unchanged" | "skipped" | "failed";
   reason: string;
 };
 
+export type BotHistoryLookup = { id: string; agentKind?: AgentKind; cwd?: string; exact?: boolean };
+
 export interface BotHistoryProvider {
-  listSessions(): Promise<BotHistorySessionRecord[]> | BotHistorySessionRecord[];
+  listSessions(target?: BotHistoryLookup): Promise<BotHistorySessionRecord[]> | BotHistorySessionRecord[];
   readSessionTranscript?(
     session: BotHistorySessionRecord,
     maxMessages: number,
-    maxBytes: number,
-  ): Promise<BotHistoryMessage[]>;
+  ): Promise<{ messages: BotHistoryMessage[]; firstMessage?: string | null; availability?: TranscriptAvailability; truncated?: boolean;
+    status?: BotHistorySessionRecord["status"]; pendingPrompt?: string | null }>;
 }
 
 interface GitCacheEntry {
@@ -170,12 +186,16 @@ export class BotHistoryService {
 
   async readSession(
     sessionId: string,
-    options?: { agentKind?: AgentKind; maxMessages?: number; maxBytes?: number },
-  ): Promise<{ session: BotHistorySessionRecord | null; messages: BotHistoryMessage[]; truncated: boolean }> {
-    const sessions = await this.provider.listSessions();
-    const found = sessions.find((s) => options?.agentKind
-      ? s.agentKind === options.agentKind && s.sessionId === sessionId
-      : s.sessionId === sessionId || s.runtimeId === sessionId) ?? null;
+    options?: Omit<BotHistoryLookup, "id"> & { maxMessages?: number; maxBytes?: number; displayText?: (text: string) => string },
+  ): Promise<{ session: BotHistorySessionRecord | null; messages: BotHistoryMessage[]; truncated: boolean;
+    availability?: TranscriptAvailability; pendingPrompt?: string | null }> {
+    const sessions = (await this.provider.listSessions({ id: sessionId, ...options }))
+      .filter(s => (!options?.agentKind || s.agentKind === options.agentKind) && (options?.cwd === undefined || s.cwd === options.cwd));
+    const exact = sessions.filter(s => s.sessionId === sessionId);
+    const aliases = options?.exact ? [] : sessions.filter(s => matchesSessionId(s, sessionId));
+    const live = aliases.filter(s => s.online && s.runtimeId === sessionId);
+    const candidates = live.length ? live : exact.length ? exact : aliases;
+    const found = candidates.length === 1 ? candidates[0]! : null;
     if (!found) {
       return { session: null, messages: [], truncated: false };
     }
@@ -184,11 +204,19 @@ export class BotHistoryService {
     const maxBytes = Math.min(DEFAULT_MAX_READ_BYTES, Math.max(1024, options?.maxBytes ?? DEFAULT_MAX_READ_BYTES));
 
     if (this.provider.readSessionTranscript) {
-      const msgs = await this.provider.readSessionTranscript(found, maxMessages, maxBytes);
+      const transcript = await this.provider.readSessionTranscript(found, maxMessages + 1);
+      const display = options?.displayText ?? (text => text);
+      const pages = limitTranscript(transcript.messages.map(msg => ({ ...msg, text: display(msg.text) })), maxMessages, maxBytes);
+      const first = transcript.firstMessage !== undefined ? transcript.firstMessage : found.firstMessage;
+      const firstMessage = first?.trim() ? clipTranscriptText(display(first), 200) : null;
+      // Catalog records without a name use their preview as the title. Do not expose
+      // that preview after a native correction or rollback, even via another field.
+      const title = found.title === found.firstMessage ? firstMessage || found.cwd : display(found.title);
       return {
-        session: found,
-        messages: this.clampMessages(msgs, maxMessages, maxBytes),
-        truncated: msgs.length > maxMessages,
+        session: { ...found, title, firstMessage, status: transcript.status ?? found.status },
+        ...pages, truncated: pages.truncated || transcript.truncated === true,
+        ...(transcript.availability === undefined ? {} : { availability: transcript.availability }),
+        ...(transcript.pendingPrompt === undefined ? {} : { pendingPrompt: transcript.pendingPrompt === null ? null : display(transcript.pendingPrompt) }),
       };
     }
 
@@ -234,24 +262,6 @@ export class BotHistoryService {
     };
   }
 
-  private clampMessages(
-    messages: BotHistoryMessage[],
-    maxMessages: number,
-    maxBytes: number,
-  ): BotHistoryMessage[] {
-    const tail = messages.slice(-maxMessages);
-    const out: BotHistoryMessage[] = [];
-    let totalBytes = 0;
-    for (let i = tail.length - 1; i >= 0; i -= 1) {
-      const item = tail[i]!;
-      const size = Buffer.byteLength(item.text, "utf8");
-      if (totalBytes + size > maxBytes && out.length > 0) break;
-      totalBytes += size;
-      out.unshift(item);
-    }
-    return out;
-  }
-
   private async readJsonlTail(
     filePath: string,
     maxMessages: number,
@@ -294,7 +304,7 @@ export class BotHistoryService {
             // Skip partial leading line or non-message JSONL entry.
           }
         }
-        return this.clampMessages(parsed, maxMessages, maxBytes);
+        return limitTranscript(parsed, maxMessages, maxBytes).messages;
       } finally {
         await handle.close();
       }

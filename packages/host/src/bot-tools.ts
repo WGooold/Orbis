@@ -206,9 +206,9 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "read_session",
       "读取会话尾部记录",
-      "读取任意工人或历史会话近期消息，支持传 itemId、runtimeId 或 sessionId（建议附 agentKind）。离线可能只有目录摘要，空消息不表示工作完成。",
+      "读取工人或历史会话近期的真实用户消息与助手回复。可读已保存的离线历史；无可用记录时空消息不表示工作完成。",
       Type.Object({
-        sessionId: Type.String({ minLength: 1 }),
+        sessionId: Type.String({ minLength: 1, description: "会话 sessionId、运行时 runtimeId 或工作台 itemId（建议附 agentKind）" }),
         agentKind: Type.Optional(AgentKindUnion),
         maxMessages: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
         maxBytes: Type.Optional(Type.Integer({ minimum: 1024, maximum: 65536 })),

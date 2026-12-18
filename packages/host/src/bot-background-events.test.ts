@@ -12,9 +12,33 @@ import { BotManager, type BotHostCallbacks, type BotPendingApproval } from "./bo
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 
+// Hold the temporary write after I/O and before its atomic promotion. Other
+// files and tests use the real filesystem unchanged.
+const io = vi.hoisted(() => ({
+  afterWrite: undefined as ((path: string, body: string) => Promise<void>) | undefined,
+  beforeAsyncRename: undefined as ((from: string, to: string) => Promise<void>) | undefined,
+}));
+vi.mock("node:fs/promises", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async writeFile(...args: Parameters<typeof fs.writeFile>) {
+      await fs.writeFile(...args);
+      if (io.afterWrite) await io.afterWrite(String(args[0]), String(args[1]));
+    },
+    async rename(...args: Parameters<typeof fs.rename>) {
+      if (io.beforeAsyncRename) await io.beforeAsyncRename(String(args[0]), String(args[1]));
+      return fs.rename(...args);
+    },
+  };
+});
+
 const roots: string[] = [];
 const managers: BotManager[] = [];
 afterEach(async () => {
+  io.afterWrite = undefined;
+  io.beforeAsyncRename = undefined;
+  vi.restoreAllMocks();
   for (const m of managers.splice(0)) await m.dispose();
   vi.useRealTimers();
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
@@ -30,7 +54,8 @@ async function tick(manager: BotManager, ms: number) {
   await manager.observeRuntimeUpdate({ runtimeId: "test:barrier" });
 }
 
-async function fixture(timeout = 1500, id = "alpha", twoSessions = false, withContract = false) {
+async function fixture(timeout = 1500, id = "alpha", twoSessions = false, withContract = false,
+  mode?: "cold-ledger" | "restoring-watch") {
   const root = await mkdtemp(join(tmpdir(), "bot-routing-"));
   roots.push(root);
   const ledgerPath = join(root, "ledger.json");
@@ -38,6 +63,7 @@ async function fixture(timeout = 1500, id = "alpha", twoSessions = false, withCo
   const runtimeId = `codex:${id}`;
   const item: BotDispatchItem = { id: "item-A", runtimeId, agentKind: "codex", sessionId: id, title: "work",
     branch: null, status: "running", cwd: root, repoPath: root, createdAt: 1, updatedAt: 1, summary: null, pendingPrompt: null };
+  if (mode === "restoring-watch") item.origin = "watched";
   const items = [item];
   if (twoSessions) items.push({ ...item, id: "item-B", sessionId: "other", runtimeId: "codex:other" });
   await writeFile(ledgerPath, JSON.stringify({ version: 2, enabled: true, allowApprovalDelegation: false,
@@ -65,13 +91,13 @@ async function fixture(timeout = 1500, id = "alpha", twoSessions = false, withCo
     const manager = new BotManager(root, { botId: id, ledgerPath, internalStatePath, autoReleaseMs: 0, backgroundTimeoutMs: timeout, modelResolver });
     managers.push(manager);
     manager.attachHost(callbacks);
-    await manager.warmup();
+    if (mode !== "cold-ledger") await manager.warmup();
     return manager;
   };
   const manager = await start();
   const observe = () => manager.observeRuntimeUpdate({ runtimeId, sessionId: id, requestId: req.requestId, reconcileApprovals: true });
   const done = { botId: id, action: "worker-done", flags: { item: item.id, token: `secret-${id}`, outcome: "succeeded", summary: "untrusted-secret" } };
-  return { id, root, ledgerPath, internalStatePath, manager, pending, observe, start, req, respond, notices, send, activate, faux, callbacks, runtimeId, done };
+  return { id, root, ledgerPath, internalStatePath, manager, pending, observe, start, req, respond, notices, send, activate, faux, callbacks, runtimeId, done, modelResolver };
 }
 
 describe("structured Bot background events", () => {
@@ -387,6 +413,253 @@ describe("worker edge debounce", () => {
     };
     return { ...f, status, edge, advance: (ms: number) => tick(f.manager, ms) };
   }
+
+  it("records Codex success separately from its pending reply, then fills that round and wakes once", async () => {
+    const f = await setup();
+    const completed = { runtimeId: f.runtimeId, sessionId: f.id, turnId: "exact-turn", turnCompleted: true };
+    const wake = vi.fn<NonNullable<BotHostCallbacks["submitForemanPrompt"]>>(async () => true);
+    f.callbacks.submitForemanPrompt = wake;
+    const read = vi.fn<NonNullable<BotHostCallbacks["readSessionOutput"]>>(async target => ({
+      ...target, status: "idle", pendingPrompt: null, availability: "partial", entries: [],
+    }));
+    f.callbacks.readSessionOutput = read;
+    await f.edge("running", { turnId: completed.turnId, turnStarted: true });
+    await f.edge("idle", completed);
+    await f.advance(3_000);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "completed", summary: null });
+    expect(wake).not.toHaveBeenCalled();
+    await f.edge("idle", { ...completed, turnId: "another-turn" });
+    await f.edge("idle", completed);
+    expect(read).toHaveBeenCalledTimes(1);
+    const answer = "汉".repeat(1023) + "😀" + f.done.flags.token;
+    read.mockImplementation(async target => ({ ...target, status: "idle", pendingPrompt: null, availability: "verified",
+      entries: [{ role: "assistant", text: answer }] }));
+    await f.advance(250);
+    expect(read.mock.calls.map(([target]) => target.turnId)).toEqual(["exact-turn", "exact-turn"]);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "completed", summary: "汉".repeat(1023) });
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(wake.mock.calls[0]?.[1]).toContain("汉".repeat(600));
+    await f.edge("idle", completed);
+    await f.advance(10_000);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(wake).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["cold-ledger", "restoring-watch"] as const)("fences a same-tick completion before the item is available (%s)", async mode => {
+    const f = await fixture(1500, "alpha", false, false, mode);
+    const runtimeId = mode === "restoring-watch" ? "codex:rebound" : f.runtimeId;
+    const identity = { runtimeId, agentKind: "codex" as const, sessionId: f.id, cwd: f.root };
+    f.callbacks.listSessions = async () => [{ ...identity, title: "worker", status: "idle" }];
+    f.callbacks.runtimeStatus = () => "idle";
+    const read = vi.fn<NonNullable<BotHostCallbacks["readSessionOutput"]>>(async target => ({ ...target, status: "idle",
+      pendingPrompt: null, availability: "verified", entries: [{ role: "assistant", text: "withdrawn" }] }));
+    f.callbacks.readSessionOutput = read;
+    await Promise.all([
+      f.manager.observeRuntimeUpdate({ ...identity, status: "idle", turnCompleted: true, turnId: "turn-old" }),
+      f.manager.observeRuntimeUpdate({ ...identity, status: "running", turnStarted: true, turnId: "turn-new" }),
+    ]);
+    expect(read).not.toHaveBeenCalled();
+    expect(f.notices).toEqual([]);
+    expect(f.manager.userNotices()).toEqual([]);
+    expect((await f.manager.read()).items[0]).toMatchObject({ runtimeId, status: "running", summary: null });
+    const disk = JSON.parse(await readFile(f.ledgerPath, "utf8"));
+    expect(disk.notices ?? []).toEqual([]);
+    expect(disk.items[0]).toMatchObject({ runtimeId, status: "running", summary: null });
+    expect(JSON.parse(await readFile(f.internalStatePath, "utf8")).itemMeta["item-A"].turnId).toBe("turn-new");
+  });
+
+  it("does not start a stale read when a completion and the next start are enqueued together", async () => {
+    const f = await setup();
+    f.callbacks.runtimeStatus = () => "idle"; // The runtime snapshot can lag the enqueued start.
+    const read = vi.fn<NonNullable<BotHostCallbacks["readSessionOutput"]>>(async target => ({ ...target, status: "idle",
+      pendingPrompt: null, availability: "verified", entries: [{ role: "assistant", text: "old round answer" }] }));
+    f.callbacks.readSessionOutput = read;
+    const complete = f.edge("idle", { turnCompleted: true, turnId: "old" });
+    const start = f.edge("running", { turnStarted: true, turnId: "next" });
+    await Promise.all([complete, start]);
+    await f.advance(10_000);
+    expect(read).not.toHaveBeenCalled();
+    expect(f.notices).toEqual([]);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "running", summary: null });
+    expect(await readFile(f.ledgerPath, "utf8")).not.toContain("old round answer");
+  });
+
+  it("leaves no async rename window between the final turn check and a result becoming visible", async () => {
+    const f = await setup();
+    let start: Promise<void> | undefined;
+    // An asynchronous replacement would yield after the last guard, allowing
+    // a new start before the syscall. Inject exactly that interleaving if used.
+    io.beforeAsyncRename = async (from, to) => {
+      if (to !== f.ledgerPath) return;
+      const next = JSON.parse(await readFile(from, "utf8"));
+      if (next.notices?.some((n: BotNotice) => n.kind === "result")) {
+        start = f.edge("running", { turnStarted: true, turnId: "next" });
+      }
+    };
+    await f.edge("idle", { turnCompleted: true, turnId: "old", lastAssistantSummary: "completed" });
+    await start;
+    // Positive control: the real result reached disk; it did not just get suppressed.
+    const disk = JSON.parse(await readFile(f.ledgerPath, "utf8"));
+    expect(start).toBeUndefined();
+    expect(disk.notices).toMatchObject([{ kind: "result" }]);
+    expect(f.notices).toEqual(disk.notices);
+  });
+
+  it.each(["model ready", "model unavailable", "ledger", "notice"])("revokes the old result during %s before delivery", async stage => {
+    const f = await setup();
+    let enter!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const wake = vi.fn<NonNullable<BotHostCallbacks["submitForemanPrompt"]>>(async () => true);
+    if (stage.startsWith("model")) {
+      f.callbacks.submitForemanPrompt = wake;
+      // The card snapshot resolves its model first. Only hold the actual wakeup.
+      const resolve = f.modelResolver.resolve.bind(f.modelResolver);
+      let armed = false;
+      f.callbacks.onChanged = snapshot => { if (snapshot.items[0]?.status === "completed") armed = true; };
+      vi.spyOn(f.modelResolver, "resolve").mockImplementation(async id => {
+        if (armed) {
+          armed = false;
+          enter();
+          await gate;
+          if (stage === "model unavailable") throw new Error("not ready");
+        }
+        return resolve(id);
+      });
+    } else {
+      io.afterWrite = async (path, body) => {
+        if (!path.startsWith(f.ledgerPath + ".")) return;
+        const state = JSON.parse(body);
+        if (stage === "notice" ? !state.notices?.some((n: BotNotice) => n.kind === "result") : state.items[0].status !== "completed") return;
+        io.afterWrite = undefined;
+        enter();
+        await gate;
+      };
+    }
+    const completion = f.edge("idle", { turnCompleted: true, turnId: "old", lastAssistantSummary: "stale answer" });
+    await entered;
+    const start = f.edge("running", { turnStarted: true, turnId: "next" });
+    release();
+    await Promise.all([completion, start]);
+    expect(wake).not.toHaveBeenCalled();
+    expect(f.notices).toEqual([]);
+    expect(f.manager.userNotices()).toEqual([]);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "running", summary: null });
+    const disk = JSON.parse(await readFile(f.ledgerPath, "utf8"));
+    expect(disk.notices ?? []).toEqual([]);
+    expect(disk.items[0]).toMatchObject({ status: "running", summary: null });
+  });
+
+  it.each(["during read", "after read before commit"])("revokes an in-flight summary when a new turn arrives %s", async when => {
+    const f = await setup();
+    let release!: () => void, reading!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    let newTurn: Promise<void> | undefined;
+    const begin = () => { newTurn = f.edge("running", { turnStarted: true, turnId: "next" }); };
+    let reads = 0;
+    f.callbacks.readSessionOutput = async target => {
+      if (++reads === 1) return null;
+      reading();
+      await gate;
+      return { ...target, status: "idle", pendingPrompt: null, availability: "verified",
+        // This getter runs only after the I/O promise has resolved. Enqueue the
+        // start between extracting the reply and resuming the committing caller.
+        get entries() {
+          if (when === "after read before commit") queueMicrotask(begin);
+          return [{ role: "assistant" as const, text: "old round answer" }];
+        } };
+    };
+    await f.edge("running", { turnStarted: true, turnId: "old" });
+    await f.edge("idle", { turnCompleted: true, turnId: "old" });
+    await f.advance(3_000);
+    await vi.advanceTimersByTimeAsync(250);
+    await started;
+    if (when === "during read") begin();
+    release();
+    await f.advance(0);
+    expect(newTurn).toBeDefined();
+    await newTurn;
+    await f.advance(10_000);
+    expect((await f.manager.read()).items[0]).toMatchObject({ round: 2, status: "running", summary: null });
+    expect(reads).toBe(2);
+    expect(f.notices).toEqual([]);
+    expect(await readFile(f.internalStatePath, "utf8")).not.toContain("pendingTurnSummary");
+    expect(await readFile(f.ledgerPath, "utf8")).not.toContain("old round answer");
+  });
+
+  it("cancels pending history work when a watched card is removed", async () => {
+    const f = await setup();
+    const runtimeId = "codex:watched";
+    f.callbacks.listSessions = async () => [{ runtimeId, sessionId: "watched", agentKind: "codex", cwd: f.root, status: "running", title: "Watch" }];
+    const read = vi.fn<NonNullable<BotHostCallbacks["readSessionOutput"]>>(async () => null);
+    f.callbacks.readSessionOutput = read;
+    expect((await f.manager.watchExternalSession({ runtimeId, watch: true })).status).toBe("applied");
+    await f.edge("running", { runtimeId, turnStarted: true, turnId: "watched-turn" });
+    await f.edge("idle", { runtimeId, turnCompleted: true, turnId: "watched-turn" });
+    await f.advance(3_000);
+    expect(await readFile(f.internalStatePath, "utf8")).toContain("pendingTurnSummary");
+    expect((await f.manager.watchExternalSession({ runtimeId, watch: false })).status).toBe("applied");
+    await f.advance(10_000);
+    expect(await readFile(f.internalStatePath, "utf8")).not.toContain("pendingTurnSummary");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(f.notices).toEqual([]);
+  });
+
+  it.each(["disable", "scope", "dispose"])("discards pending turn retries on %s and never resumes stale work", async action => {
+    const f = await setup();
+    const read = vi.fn<NonNullable<BotHostCallbacks["readSessionOutput"]>>(async () => null);
+    f.callbacks.readSessionOutput = read;
+    await f.edge("running", { turnStarted: true, turnId: "old" });
+    await f.edge("idle", { turnCompleted: true, turnId: "old" });
+    await f.advance(3_000);
+    expect(await readFile(f.internalStatePath, "utf8")).toContain("pendingTurnSummary");
+    let manager = f.manager;
+    if (action === "dispose") {
+      await manager.dispose();
+      manager = await f.start();
+    } else if (action === "scope") {
+      const other = await mkdtemp(join(tmpdir(), "bot-other-scope-"));
+      roots.push(other);
+      expect((await manager.configure({ projectDirs: [other] })).status).toBe("applied");
+      await manager.configure({ projectDirs: [f.root] });
+    } else {
+      await manager.configure({ enabled: false });
+      await manager.configure({ enabled: true });
+    }
+    await tick(manager, 10_000);
+    expect(await readFile(f.internalStatePath, "utf8")).not.toContain("pendingTurnSummary");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(f.notices).toEqual([]);
+  });
+
+  it("cancels the old summary retry when the worker starts a different turn", async () => {
+    const f = await setup();
+    const read = vi.fn<NonNullable<BotHostCallbacks["readSessionOutput"]>>(async () => null);
+    f.callbacks.readSessionOutput = read;
+    await f.edge("running", { turnStarted: true, turnId: "old" });
+    await f.edge("idle", { turnCompleted: true, turnId: "old" });
+    await f.advance(3_000);
+    await f.edge("running", { turnStarted: true, turnId: "new" });
+    await f.edge("idle", { turnCompleted: true, turnId: "new", lastAssistantSummary: "new only" });
+    await f.advance(3_000);
+    expect(read.mock.calls.map(([target]) => target.turnId)).toEqual(["old"]);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "completed", summary: "new only" });
+  });
+
+  it("does not loop or invent a summary when a completed Codex turn never supplies text", async () => {
+    const f = await setup();
+    const read = vi.fn<NonNullable<BotHostCallbacks["readSessionOutput"]>>(async target => ({
+      ...target, status: "idle", pendingPrompt: null, availability: "verified", entries: [],
+    }));
+    f.callbacks.readSessionOutput = read;
+    await f.edge("running", { turnStarted: true, turnId: "empty" });
+    await f.edge("idle", { turnCompleted: true, turnId: "empty" });
+    for (const delay of [3_000, 250, 750, 2_000, 20_000]) await f.advance(delay);
+    expect((await f.manager.read()).items[0]).toMatchObject({ status: "completed", summary: null });
+    expect(f.notices.map(n => n.kind)).toEqual(["result"]);
+    expect(read.mock.calls.map(([target]) => target.turnId)).toEqual(Array(4).fill("empty"));
+  });
 
   // Worker output is untrusted, even if the RPC itself is authorized.
   it("never puts echoed credentials in the user question or options", async () => {
