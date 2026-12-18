@@ -66,7 +66,7 @@ describe("Codex terminal connection ownership", () => {
     await mkdir(home); await mkdir(cwd);
     await writeFile(join(home, "config.toml"), 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n');
     const server = await CodexAppServer.create({ requestTimeoutMs: 15_000,
-      spawnImpl: (command, args) => spawn(command, args, { cwd,
+      spawnImpl: (command, args, options) => spawn(command, args, { ...options, cwd,
         env: { PATH: process.env.PATH, HOME: home, CODEX_HOME: home }, stdio: ["pipe", "pipe", "pipe"] }),
     });
     cleanups.push(() => server.stop());

@@ -3,6 +3,9 @@
  * 逐条验证：握手、请求关联、通知、服务端请求回帧、连接断开时的 reject。
  */
 import { describe, expect, it, vi } from "vitest";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
+import { WebSocketServer, type WebSocket } from "ws";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -230,6 +233,26 @@ describe("CodexAppServer", () => {
     expect(exited).toBeUndefined();
   });
 
+  it("closes only the connection on an external Desktop send failure", async () => {
+    const h = fakeTransport(), onExit = vi.fn();
+    const close = vi.spyOn(h.transport, "close");
+    const creating = CodexAppServer.create({ mode: "external", endpoint: "ws://127.0.0.1:43210", externalPid: 43210,
+      transportImpl: async () => h.transport, onExit });
+    await vi.waitFor(() => expect(h.sent).toHaveLength(1));
+    h.emit(JSON.stringify({ id: 1, result: {} }));
+    const server = await creating;
+    const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+    try {
+      h.transport.send = () => { throw new Error("socket closed"); };
+      await expect(server.request("thread/list")).rejects.toThrow("已退出");
+      expect(close).toHaveBeenCalledOnce();
+      h.drop(1006);
+      await server.stop();
+      expect(onExit).toHaveBeenCalledOnce();
+      expect(kill).not.toHaveBeenCalled();
+    } finally { kill.mockRestore(); }
+  });
+
   // 外部端点（桌面版包装器开的 --listen）不能“端口开着就算接上”：一个只会回 initialize 的
   // 端口不是可用的 app-server，报成已接入会让手机对着一个空会话目录发呆。
   it("accepts an external endpoint only after initialize and thread/loaded/list both answer", async () => {
@@ -263,6 +286,55 @@ describe("CodexAppServer", () => {
 });
 
 describe("CodexAppServer owned 模式启动", () => {
+  // An npm launcher can exit first, leaving its native --listen child alive.
+  it.runIf(process.platform !== "win32").each(["drop", "stop", "launcher", "inherited", "graceful"])("reaps only the owned process group: %s", async action => {
+    const http = createServer((_req, res) => res.end("ok"));
+    const ws = new WebSocketServer({ server: http });
+    let peer!: WebSocket, child!: ChildProcess, listener!: number;
+    ws.on("connection", socket => {
+      peer = socket;
+      socket.once("message", data => socket.send(JSON.stringify({ id: JSON.parse(data.toString()).id, result: {} })));
+    });
+    const exit = vi.fn();
+    const kill = vi.spyOn(process, "kill");
+    const resistant = action === "drop" || action === "stop";
+    try {
+      const server = await CodexAppServer.create({
+        resolveCli: async () => ({ command: process.execPath, prefixArgs: [] }), onExit: exit,
+        spawnImpl: (command, args, options) => {
+          const port = Number(new URL(args[args.indexOf("--listen") + 1]!).port);
+          // In launcher mode the listener has its own pipes, so child.close precedes its graceful exit.
+          // In inherited mode a separate group outlives the listener while holding its pipes open.
+          const onTerm = resistant ? "() => {}" : "() => setTimeout(() => process.exit(), 100)";
+          const script = `const worker = require('node:child_process').spawn(process.execPath, ['-e',
+            'process.on("SIGTERM", ${onTerm});console.log(process.pid);setInterval(() => {}, 1000)'],
+            {stdio: '${action === "launcher" ? "pipe" : "inherit"}', detached: ${action === "inherited"}});
+            worker.stdout?.once('data', chunk => process.stdout.write(chunk));
+            ${action === "stop" ? 'process.on("SIGTERM", () => {});' : ''}`;
+          child = spawn(command, ["-e", script], options!);
+          child.stdout!.once("data", data => { listener = Number(data.toString()); http.listen(port, "127.0.0.1"); });
+          return child;
+        },
+      });
+      if (action === "launcher") child.kill("SIGTERM");
+      if (action === "drop") peer.terminate();
+      const disconnected = action === "drop" || action === "launcher";
+      if (disconnected) await vi.waitFor(() => expect(exit).toHaveBeenCalledOnce());
+      await Promise.all([server.stop(), server.stop()]);
+      expect(exit).toHaveBeenCalledTimes(disconnected ? 1 : 0);
+      expect(child.signalCode).toBe(action === "stop" ? "SIGKILL" : "SIGTERM");
+      expect(kill).toHaveBeenCalledWith(-child.pid!, "SIGTERM");
+      expect(kill.mock.calls.some(([pid, signal]) => pid === -child.pid! && signal === "SIGKILL")).toBe(resistant);
+      if (action === "inherited") expect(process.kill(listener, 0)).toBe(true);
+      else await vi.waitFor(() => expect(() => process.kill(listener, 0)).toThrow());
+    } finally {
+      kill.mockRestore();
+      if (action === "inherited" && listener) process.kill(listener, "SIGKILL");
+      peer?.terminate(); ws.close(); http.close();
+      if (child?.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { /* already reaped */ } }
+    }
+  });
+
   // CODEX-SHARED-HISTORY-01: installed native and npm entries must launch directly,
   // even without a downloadable release or version probe for a second runtime.
   it.each(["codex.js", "codex.exe"])("starts the selected %s app-server without downloading another runtime", async name => {

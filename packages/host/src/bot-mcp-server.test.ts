@@ -491,6 +491,16 @@ describe("bot-mcp-server", () => {
     expect(Array.isArray(rangeProp?.items)).toBe(false);
     expect((rangeProp?.items as Record<string, unknown> | undefined)?.type).toBe("string");
 
+    // dispatch_worker & worker_launch_options align AGY approval policy vs readOnly sandbox semantics
+    const dispatchTool = generatedTools.find((t) => t.name === "dispatch_worker");
+    const launchOptionsTool = generatedTools.find((t) => t.name === "worker_launch_options");
+    expect(launchOptionsTool?.description).toContain("launchPermissions");
+    const dispatchProps = sanitizeToolJsonSchema(dispatchTool!.parameters).properties as Record<string, Record<string, unknown>>;
+    expect(dispatchProps.launchPermissions?.description).toContain("agy-tool-approval=auto-tools");
+    expect(dispatchProps.launchPermissions?.description).toContain("readOnly=true");
+    expect(dispatchProps.readOnly?.description).toContain("AGY 无只读沙箱");
+    expect(dispatchProps.readOnly?.description).toContain("agy-tool-approval");
+
     // Orbis MCP prefixes with exact BOT_FOREMAN_TOOL_NAMES suffixes match
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__dispatch_worker")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis-bot__memory_show")).toBe(true);

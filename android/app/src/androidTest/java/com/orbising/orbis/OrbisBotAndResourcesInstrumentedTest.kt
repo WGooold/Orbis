@@ -1,8 +1,10 @@
 package com.orbising.orbis
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -512,6 +514,215 @@ class OrbisBotAndResourcesInstrumentedTest {
 
     @Test
     fun resourceManagerTabsSortingAndConfirmationsDark() = verifyResourceManager(dark = true)
+
+    /**
+     * Regression guard for narrow mobile viewports (360dp): Agent groups with sparkline + 重启 + 结束
+     * must preserve readable non-collapsed titles and single-line action buttons without vertical wrapping.
+     */
+    @Test
+    fun resourceManagerNarrowWidthAgentHeaderDoesNotCollapse() {
+        val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "resources-narrow")
+        val mb = 1024L * 1024L
+        val gb = 1024L * mb
+        val snapshot = HostResourceSnapshotUi(
+            timestamp = 1796120000000L,
+            platform = "darwin",
+            summary = HostMemorySummaryUi(
+                metricKind = "footprint",
+                trackedBytes = 1126L * mb,
+                totalBytes = 32L * gb,
+                availableBytes = 12L * gb,
+                usedBytes = 20L * gb,
+                usedRatio = 0.625,
+                cpuCores = 12,
+                totalCpuPercent = 22.5,
+                ownerSplit = ResourceOwnerSplitUi(hostBytes = 630L * mb, agentBytes = 496L * mb, terminalBytes = 0L),
+            ),
+            hostSelf = HostSelfResourceGroupUi(
+                total = HostSelfSliceUi(pid = 1001, pidCount = 4, cpuPercent = 22.5, memoryBytes = 630L * mb),
+                history = listOf(580L * mb, 595L * mb, 650L * mb, 630L * mb),
+                ui = HostSelfSliceUi(pid = 1001, pidCount = 1, cpuPercent = 12.1, memoryBytes = 320L * mb),
+                core = HostSelfSliceUi(pid = 1002, pidCount = 1, cpuPercent = 10.4, memoryBytes = 310L * mb),
+            ),
+            agents = listOf(
+                AgentResourceGroupUi(
+                    id = "agent:agy",
+                    agentKind = "agy",
+                    label = "Antigravity CLI",
+                    isTerminalGroup = false,
+                    locality = "local",
+                    cpuPercent = 0.0,
+                    memoryBytes = 335L * mb,
+                    history = listOf(220L * mb, 225L * mb, 280L * mb, 335L * mb),
+                    services = listOf(
+                        SharedServiceResourceItemUi(
+                            id = "svc-agy",
+                            agentKind = "agy",
+                            label = "Antigravity CLI",
+                            pid = 21001,
+                            pidCount = 2,
+                            status = "running",
+                            locality = "local",
+                            cpuPercent = 0.0,
+                            memoryBytes = 335L * mb,
+                            canTerminate = true,
+                            canRestart = true,
+                        ),
+                    ),
+                    sessions = emptyList(),
+                    processes = emptyList(),
+                ),
+                AgentResourceGroupUi(
+                    id = "agent:codexDesktop",
+                    agentKind = "codexDesktop",
+                    label = "Codex Desktop",
+                    isTerminalGroup = false,
+                    locality = "local",
+                    cpuPercent = 0.0,
+                    memoryBytes = 97L * mb,
+                    history = listOf(80L * mb, 82L * mb, 120L * mb, 97L * mb),
+                    services = listOf(
+                        SharedServiceResourceItemUi(
+                            id = "svc-codex-desktop",
+                            agentKind = "codexDesktop",
+                            label = "Codex Desktop",
+                            pid = 22001,
+                            pidCount = 1,
+                            status = "attached",
+                            locality = "local",
+                            cpuPercent = 0.0,
+                            memoryBytes = 97L * mb,
+                            canTerminate = true,
+                            canRestart = false,
+                        ),
+                    ),
+                    sessions = emptyList(),
+                    processes = emptyList(),
+                ),
+                AgentResourceGroupUi(
+                    id = "agent:opencode",
+                    agentKind = "opencode",
+                    label = "OpenCode",
+                    isTerminalGroup = false,
+                    locality = "local",
+                    cpuPercent = 0.0,
+                    memoryBytes = 64L * mb,
+                    history = listOf(40L * mb, 42L * mb, 74L * mb, 64L * mb),
+                    services = listOf(
+                        SharedServiceResourceItemUi(
+                            id = "svc-opencode",
+                            agentKind = "opencode",
+                            label = "OpenCode",
+                            pid = 23001,
+                            pidCount = 1,
+                            status = "running",
+                            locality = "local",
+                            cpuPercent = 0.0,
+                            memoryBytes = 64L * mb,
+                            canTerminate = true,
+                            canRestart = true,
+                        ),
+                    ),
+                    sessions = emptyList(),
+                    processes = emptyList(),
+                ),
+                AgentResourceGroupUi(
+                    id = "agent:orbisBot",
+                    agentKind = "orbisBot",
+                    label = "Orbis Bot",
+                    isTerminalGroup = false,
+                    locality = "local",
+                    cpuPercent = 0.0,
+                    memoryBytes = 0L,
+                    history = emptyList(),
+                    services = emptyList(),
+                    sessions = listOf(
+                        SessionResourceItemUi(
+                            id = "bot-orbis",
+                            runtimeId = "rt-bot-orbis",
+                            sessionId = "s-bot-orbis",
+                            agentKind = "orbisBot",
+                            locality = "local",
+                            title = "orbis",
+                            cwd = "/Volumes/WD1TB/Orbis/orbis",
+                            status = "idle",
+                            pid = null,
+                            pidCount = 0,
+                            cpuPercent = 0.0,
+                            memoryBytes = 0L,
+                            canTerminate = true,
+                            terminateMode = "session",
+                        ),
+                        SessionResourceItemUi(
+                            id = "bot-home",
+                            runtimeId = "rt-bot-home",
+                            sessionId = "s-bot-home",
+                            agentKind = "orbisBot",
+                            locality = "local",
+                            title = "Orbis Bot",
+                            cwd = "",
+                            status = "idle",
+                            pid = null,
+                            pidCount = 0,
+                            cpuPercent = 0.0,
+                            memoryBytes = 0L,
+                            canTerminate = true,
+                            terminateMode = "session",
+                        ),
+                    ),
+                    processes = emptyList(),
+                ),
+            ),
+        )
+        try {
+            AppLocalization.configure(app)
+            AppLocalization.select(AppLanguage.Chinese)
+            compose.setContent {
+                OrbisTheme(darkTheme = false) {
+                    Box(Modifier.width(360.dp).fillMaxHeight()) {
+                        ResourceManagerScreen(
+                            snapshot = snapshot,
+                            loading = false,
+                            actionBusy = false,
+                            errorMessage = null,
+                            connected = true,
+                            supported = true,
+                            onBack = {},
+                            onRefresh = {},
+                            onRunAction = {},
+                            onDismissError = {},
+                        )
+                    }
+                }
+            }
+
+            compose.onNodeWithText("Antigravity CLI").performScrollTo().assertIsDisplayed()
+            val agyBounds = compose.onNodeWithText("Antigravity CLI").fetchSemanticsNode().boundsInRoot
+            assertTrue("Expected Antigravity CLI title to have readable width, got ${agyBounds.width}", agyBounds.width > 120f)
+
+            compose.onNodeWithText("Codex Desktop").performScrollTo().assertIsDisplayed()
+            val codexBounds = compose.onNodeWithText("Codex Desktop").fetchSemanticsNode().boundsInRoot
+            assertTrue("Expected Codex Desktop title to have readable width, got ${codexBounds.width}", codexBounds.width > 120f)
+
+            compose.onNodeWithText("OpenCode").performScrollTo().assertIsDisplayed()
+            compose.onAllNodesWithText("Orbis Bot").onFirst().performScrollTo().assertIsDisplayed()
+
+            // Verify every 结束 button renders its text on a single horizontal line (never vertically stacked 结/束)
+            val endNodes = compose.onAllNodes(hasText("结束") and hasClickAction()).fetchSemanticsNodes()
+            assertTrue("Expected service and session 结束 buttons", endNodes.size >= 3)
+            endNodes.forEach { node ->
+                val textNode = node.children.firstOrNull() ?: node
+                val bounds = textNode.boundsInRoot
+                assertTrue(
+                    "Expected 结束 label to stay single-line (width >= height), got ${bounds.width}x${bounds.height}",
+                    bounds.width >= bounds.height,
+                )
+            }
+            capture("resources-narrow-layout", wholeWindow = true)
+        } finally {
+            app.dispose()
+        }
+    }
 
     private fun verifyResourceManager(dark: Boolean) {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "resources-$dark")

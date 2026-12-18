@@ -964,6 +964,33 @@ stdin.on('line', line => {
     }
   });
 
+  it("logs a rejected Codex stop and still publishes idle when disabled", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-desktop-codex-stop-"));
+    const credential = "orbis_host_" + "A".repeat(43);
+    const relay = await createRelayServer({ runtimeCredentials: [credential] });
+    const events: DesktopEvent[] = [];
+    const runtime = new DesktopRuntime(event => events.push(event), join(root, "state"),
+      { pi: join(root, "pi"), codex: join(root, "codex"), dsh: join(root, "dsh") });
+    const log = vi.spyOn(runtime, "log");
+    const stop = vi.fn(async () => { throw new Error("listener stop failed"); });
+    const create = vi.spyOn(CodexAppServer, "create").mockResolvedValue({
+      mode: "owned", request: async () => ({ data: [] }), stop,
+    } as unknown as CodexAppServer);
+    try {
+      await runtime.start({ relayUrl: relay.url, credential, lanPort: 0, codexEnabled: true, dshEnabled: false,
+        piIntegrationEnabled: false, claudeIntegrationEnabled: false });
+      await vi.waitFor(() => expect(events).toContainEqual({ event: "preparation", kind: "codex", state: "ready" }));
+      const { revision } = await runtime.readAgentEnablement();
+      await runtime.setAgentEnablement({ kind: "codex", enabled: false, expectedRevision: revision });
+      await vi.waitFor(() => expect(events).toContainEqual({ event: "preparation", kind: "codex", state: "idle" }));
+      expect(stop).toHaveBeenCalledOnce();
+      expect(log).toHaveBeenCalledWith("Error: listener stop failed");
+    } finally {
+      log.mockRestore(); create.mockRestore();
+      await runtime.close(); await relay.close(); await rm(root, { recursive: true, force: true });
+    }
+  });
+
   // CODEX-SHARED-HISTORY-03: dropping download cancellation must not let a
   // native backend that finishes after pause attach to an abandoned service.
   it("stops a terminal backend that finishes starting after pause", async () => {

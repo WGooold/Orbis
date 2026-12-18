@@ -1,9 +1,9 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
-import { arch, homedir, hostname as osHostname, platform, release, userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { arch, homedir, hostname as osHostname, platform, release, tmpdir, userInfo } from "node:os";
+import { dirname, extname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
@@ -17,6 +17,13 @@ const MAX_CMD_YIELD_MS = 55_000;
 const MAX_OUTPUT_BYTES = 1024 * 1024;
 const MAX_FULL_READ_BYTES = 8 * 1024 * 1024;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_SOURCE_BYTES = 32 * 1024 * 1024;
+// Keep base64 JSON-RPC payload (~3.33 MiB max) safely below Relay's 4 MiB TCP backpressure cap.
+const MAX_IMAGE_OUTPUT_BYTES = Math.floor(2.5 * 1024 * 1024);
+const DEFAULT_IMAGE_MAX_DIMENSION = 1568;
+const MIN_IMAGE_MAX_DIMENSION = 64;
+const MAX_IMAGE_MAX_DIMENSION = 4096;
+const DEFAULT_IMAGE_QUALITY = 85;
 const MAX_RETAINED_JOBS = 48;
 const JOB_RETENTION_TTL_MS = 30 * 60_000;
 
@@ -105,6 +112,33 @@ export const MCP_TOOL_DEFINITIONS = [
         start_line: { type: "number", description: "Optional 1-indexed start line for utf8 text" },
         end_line: { type: "number", description: "Optional 1-indexed inclusive end line for utf8 text" },
         include_metadata: { type: "boolean", description: "When true, wraps text in JSON including sha256, total_lines, and truncated" },
+      },
+      required: ["path"],
+    },
+  },
+  {
+    name: "read_image",
+    description:
+      "Read a local image file (PNG, JPEG, WebP, GIF, HEIC/HEIF) and return it as a standard MCP image content block with brief metadata. Images within max_dimension (default 1568) and <=2.5 MiB are passed through verbatim; larger images are auto-resized and JPEG-compressed. Platform note: macOS natively supports HEIC/HEIF transcoding; Windows (built-in System.Drawing) and Linux without image converters pass through WebP/GIF verbatim only when within thresholds—to resize/transcode HEIC/HEIF or WebP, convert to PNG/JPEG via run_command first, then call read_image.",
+    annotations: {
+      title: "Read Local Image",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Absolute or ~-prefixed path to the image file" },
+        max_dimension: {
+          type: "number",
+          description: "Optional max width/height in pixels for aspect-ratio-preserving resize (default 1568, range 64-4096)",
+        },
+        quality: {
+          type: "number",
+          description: "Optional JPEG quality (1-100, default 85) when converting HEIC/HEIF or compressing oversized images",
+        },
       },
       required: ["path"],
     },
@@ -693,8 +727,380 @@ export interface McpToolContext {
   signal?: AbortSignal;
 }
 
-export type McpToolResult = { content: Array<{ type: "text"; text: string }>; _meta?: Record<string, unknown>; isError?: boolean };
+export type McpContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
+
+export type McpToolResult = { content: McpContentBlock[]; _meta?: Record<string, unknown>; isError?: boolean };
 export type McpToolExecutor = (name: string, args: Record<string, unknown>) => Promise<McpToolResult>;
+
+const SUPPORTED_IMAGE_EXT_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
+
+interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
+function detectImageMime(target: string, buf: Buffer): string | undefined {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+      buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return "image/png";
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (buf.length >= 6) {
+    const header = buf.subarray(0, 6).toString("ascii");
+    if (header === "GIF87a" || header === "GIF89a") return "image/gif";
+  }
+  if (buf.length >= 12 && buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+      buf.subarray(8, 12).toString("ascii") === "WEBP") {
+    return "image/webp";
+  }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = buf.subarray(8, 12).toString("ascii").toLowerCase();
+    if (brand === "heic" || brand === "heix" || brand === "hevc" || brand === "hevx" ||
+        brand === "heim" || brand === "heis" || brand === "hevm" || brand === "hevs" ||
+        brand === "mif1" || brand === "msf1") {
+      return brand === "mif1" && extname(target).toLowerCase() === ".heif" ? "image/heif" : "image/heic";
+    }
+  }
+  return SUPPORTED_IMAGE_EXT_MIME[extname(target).toLowerCase()];
+}
+
+function parseImageDimensionsFromBuffer(buf: Buffer, mimeType: string): ImageDimensions | undefined {
+  if (mimeType === "image/png" && buf.length >= 24 && buf.subarray(12, 16).toString("ascii") === "IHDR") {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  if (mimeType === "image/gif" && buf.length >= 10) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    if (width > 0 && height > 0) return { width, height };
+  }
+  if (mimeType === "image/jpeg") {
+    let offset = 2;
+    while (offset + 4 < buf.length && buf[offset] === 0xff) {
+      const marker = buf[offset + 1]!;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0xff) {
+        offset += 1;
+        continue;
+      }
+      const len = buf.readUInt16BE(offset + 2);
+      if (len < 2 || offset + 2 + len > buf.length) break;
+      const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 9 <= buf.length) {
+        const height = buf.readUInt16BE(offset + 5);
+        const width = buf.readUInt16BE(offset + 7);
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += 2 + len;
+    }
+  }
+  if (mimeType === "image/webp" && buf.length >= 30) {
+    const chunk = buf.subarray(12, 16).toString("ascii");
+    if (chunk === "VP8X") {
+      const width = 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16));
+      const height = 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8L" && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8 " && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  return undefined;
+}
+
+async function querySipsDimensions(filePath: string, signal?: AbortSignal): Promise<ImageDimensions | undefined> {
+  try {
+    const { stdout } = await execFileAsync("/usr/bin/sips", ["-g", "pixelWidth", "-g", "pixelHeight", filePath], {
+      timeout: 10_000,
+      ...(signal ? { signal } : {}),
+    });
+    const wMatch = stdout.match(/pixelWidth:\s*(\d+)/);
+    const hMatch = stdout.match(/pixelHeight:\s*(\d+)/);
+    const width = wMatch ? Number(wMatch[1]) : 0;
+    const height = hMatch ? Number(hMatch[1]) : 0;
+    if (width > 0 && height > 0) return { width, height };
+  } catch {
+    // Ignore probe errors and fall back to buffer-based metadata.
+  }
+  return undefined;
+}
+
+async function transcodeImageWithSips(opts: {
+  inputPath: string;
+  outputPath: string;
+  maxDimension?: number;
+  format: "jpeg" | "png";
+  quality: number;
+  signal?: AbortSignal;
+}): Promise<Buffer> {
+  const sipsArgs: string[] = [];
+  if (opts.maxDimension && opts.maxDimension > 0) {
+    sipsArgs.push("-Z", String(Math.round(opts.maxDimension)));
+  }
+  sipsArgs.push("-s", "format", opts.format);
+  if (opts.format === "jpeg") {
+    sipsArgs.push("-s", "formatOptions", String(Math.min(100, Math.max(1, Math.round(opts.quality)))));
+  }
+  sipsArgs.push(opts.inputPath, "--out", opts.outputPath);
+  await execFileAsync("/usr/bin/sips", sipsArgs, {
+    timeout: 20_000,
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  return readFile(opts.outputPath);
+}
+
+async function transcodeImageWithPowerShell(opts: {
+  inputPath: string;
+  outputPath: string;
+  maxDimension?: number;
+  quality: number;
+  signal?: AbortSignal;
+}): Promise<Buffer> {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "Add-Type -AssemblyName System.Drawing",
+    "$img = [System.Drawing.Image]::FromFile($env:ORBIS_IMG_IN)",
+    "try {",
+    "  $maxDim = [int]$env:ORBIS_IMG_MAX",
+    "  $w = $img.Width; $h = $img.Height",
+    "  if ($maxDim -gt 0 -and ($w -gt $maxDim -or $h -gt $maxDim)) {",
+    "    $scale = [Math]::Min($maxDim / $w, $maxDim / $h)",
+    "    $nw = [Math]::Max(1, [int][Math]::Round($w * $scale))",
+    "    $nh = [Math]::Max(1, [int][Math]::Round($h * $scale))",
+    "  } else { $nw = $w; $nh = $h }",
+    "  $bmp = New-Object System.Drawing.Bitmap($nw, $nh)",
+    "  try {",
+    "    $g = [System.Drawing.Graphics]::FromImage($bmp)",
+    "    try {",
+    "      $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic",
+    "      $g.DrawImage($img, 0, 0, $nw, $nh)",
+    "    } finally { $g.Dispose() }",
+    "    $codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1",
+    "    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)",
+    "    try {",
+    "      $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long][int]$env:ORBIS_IMG_Q)",
+    "      $bmp.Save($env:ORBIS_IMG_OUT, $codec, $ep)",
+    "    } finally { if ($ep.Param[0]) { $ep.Param[0].Dispose() }; $ep.Dispose() }",
+    "  } finally { $bmp.Dispose() }",
+    "} finally { $img.Dispose() }",
+  ].join("; ");
+  const pwsh = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  await execFileAsync(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], {
+    windowsHide: true,
+    timeout: 20_000,
+    env: {
+      ...process.env,
+      ORBIS_IMG_IN: opts.inputPath,
+      ORBIS_IMG_OUT: opts.outputPath,
+      ORBIS_IMG_MAX: String(opts.maxDimension ?? 0),
+      ORBIS_IMG_Q: String(Math.min(100, Math.max(1, Math.round(opts.quality)))),
+    },
+    ...(opts.signal ? { signal: opts.signal } : {}),
+  });
+  return readFile(opts.outputPath);
+}
+
+function extractErrorDetail(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
+  if (stderr) return stderr;
+  return error.message.trim();
+}
+
+export function formatImageTranscodeError(opts: {
+  osPlatform: string;
+  mimeType: string;
+  target: string;
+  maxDimension: number;
+  bytes?: number;
+  cause?: unknown;
+}): string {
+  const { osPlatform, mimeType, target, maxDimension, bytes, cause } = opts;
+  const isHeic = mimeType === "image/heic" || mimeType === "image/heif";
+  const isWebp = mimeType === "image/webp";
+  const rawDetail = cause !== undefined ? extractErrorDetail(cause) : "";
+  const detailSuffix = rawDetail ? ` Underlying error: ${rawDetail}` : "";
+
+  if (osPlatform === "win32") {
+    if (isHeic || isWebp) {
+      return `Cannot decode ${mimeType} (${target}) on Windows: built-in System.Drawing cannot decode HEIC/HEIF or WebP for resizing/transcoding. Next step: convert it to PNG/JPEG first via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), or pass a PNG/JPEG file, then call read_image again.${detailSuffix}`;
+    }
+    return `Failed to resize/transcode ${mimeType} (${target}) on Windows via System.Drawing. Next step: convert it to a standard PNG/JPEG first via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.${detailSuffix}`;
+  }
+
+  if (osPlatform !== "darwin") {
+    if (isHeic) {
+      return `HEIC/HEIF conversion is not supported on ${osPlatform} without a built-in image converter (${target}). Next step: convert it to PNG/JPEG first via run_command (e.g., heif-convert, ImageMagick, ffmpeg, or Python Pillow with pillow-heif), or pass a PNG/JPEG file, then call read_image again.`;
+    }
+    const sizeText = bytes !== undefined ? ` (${bytes} bytes)` : "";
+    return `Cannot resize/transcode ${mimeType}${sizeText} (${target}) on ${osPlatform}: no built-in image converter is available. Next step: resize or convert it to PNG/JPEG (max_dimension ${maxDimension}, <=2.5 MiB) via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.`;
+  }
+
+  return `Failed to resize/transcode ${mimeType} (${target}) on macOS via sips. Next step: convert it to PNG/JPEG via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.${detailSuffix}`;
+}
+
+async function readImageForMcp(
+  target: string,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<McpToolResult> {
+  const info = await stat(target);
+  if (!info.isFile()) {
+    throw new Error(`Path is not a regular file: ${target}`);
+  }
+  if (info.size === 0) {
+    throw new Error(`Image file is empty: ${target}`);
+  }
+  if (info.size > MAX_IMAGE_SOURCE_BYTES) {
+    throw new Error(`Image size (${info.size} bytes) exceeds 32 MiB source cap`);
+  }
+
+  const rawMaxDim = typeof args.max_dimension === "number" && Number.isFinite(args.max_dimension)
+    ? Math.floor(args.max_dimension)
+    : DEFAULT_IMAGE_MAX_DIMENSION;
+  const maxDimension = Math.min(Math.max(rawMaxDim, MIN_IMAGE_MAX_DIMENSION), MAX_IMAGE_MAX_DIMENSION);
+  const rawQuality = typeof args.quality === "number" && Number.isFinite(args.quality)
+    ? Math.floor(args.quality)
+    : DEFAULT_IMAGE_QUALITY;
+  const requestedQuality = Math.min(Math.max(rawQuality, 1), 100);
+
+  const originalBuf = await readFile(target);
+  signal?.throwIfAborted();
+  const originalSha = sha256Buffer(originalBuf);
+  const originalMime = detectImageMime(target, originalBuf);
+  if (!originalMime) {
+    throw new Error(`Unsupported image format for ${target}. Supported formats: png, jpg, jpeg, webp, heic, heif, gif.`);
+  }
+
+  let originalDims = parseImageDimensionsFromBuffer(originalBuf, originalMime);
+  if (!originalDims && process.platform === "darwin") {
+    originalDims = await querySipsDimensions(target, signal);
+  }
+
+  const needsFormatConvert = originalMime === "image/heic" || originalMime === "image/heif";
+  const exceedsDimension = Boolean(
+    originalDims && (originalDims.width > maxDimension || originalDims.height > maxDimension),
+  );
+  const exceedsOutputCap = originalBuf.length > MAX_IMAGE_OUTPUT_BYTES;
+
+  let outBuf: Buffer = originalBuf;
+  let outMime = originalMime;
+  let outDims = originalDims;
+  let resized = false;
+  let reencoded = false;
+
+  if (needsFormatConvert || exceedsDimension || exceedsOutputCap) {
+    if (process.platform === "darwin" || process.platform === "win32") {
+      const workDir = await mkdtemp(join(tmpdir(), "orbis-mcp-img-"));
+      try {
+        const outPath = join(workDir, "out.jpg");
+        const runTranscode = (dim: number | undefined, quality: number) =>
+          process.platform === "darwin"
+            ? transcodeImageWithSips({ inputPath: target, outputPath: outPath, ...(dim ? { maxDimension: dim } : {}), format: "jpeg", quality, ...(signal ? { signal } : {}) })
+            : transcodeImageWithPowerShell({ inputPath: target, outputPath: outPath, ...(dim ? { maxDimension: dim } : {}), quality, ...(signal ? { signal } : {}) });
+
+        const targetDim = exceedsDimension ? maxDimension : undefined;
+        outBuf = await runTranscode(targetDim, requestedQuality);
+        outMime = "image/jpeg";
+        reencoded = true;
+        resized = exceedsDimension;
+
+        const fallbackAttempts: Array<{ dim?: number; quality: number }> = [
+          { ...(targetDim ? { dim: targetDim } : {}), quality: Math.min(requestedQuality, 70) },
+          { dim: Math.min(targetDim ?? maxDimension, 1280), quality: 65 },
+          { dim: Math.min(targetDim ?? maxDimension, 1024), quality: 55 },
+          { dim: Math.min(targetDim ?? maxDimension, 768), quality: 45 },
+        ];
+        for (const attempt of fallbackAttempts) {
+          if (outBuf.length <= MAX_IMAGE_OUTPUT_BYTES) break;
+          signal?.throwIfAborted();
+          outBuf = await runTranscode(attempt.dim, attempt.quality);
+          if (attempt.dim && (!originalDims || originalDims.width > attempt.dim || originalDims.height > attempt.dim)) {
+            resized = true;
+          }
+        }
+        outDims = parseImageDimensionsFromBuffer(outBuf, outMime);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        throw new Error(formatImageTranscodeError({
+          osPlatform: process.platform,
+          mimeType: originalMime,
+          target,
+          maxDimension,
+          bytes: originalBuf.length,
+          cause: err,
+        }));
+      } finally {
+        await rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
+    } else if (needsFormatConvert) {
+      throw new Error(formatImageTranscodeError({
+        osPlatform: process.platform,
+        mimeType: originalMime,
+        target,
+        maxDimension,
+        bytes: originalBuf.length,
+      }));
+    }
+  }
+
+  if (outBuf.length > MAX_IMAGE_OUTPUT_BYTES) {
+    if (process.platform !== "darwin" && process.platform !== "win32") {
+      throw new Error(formatImageTranscodeError({
+        osPlatform: process.platform,
+        mimeType: originalMime,
+        target,
+        maxDimension,
+        bytes: outBuf.length,
+      }));
+    }
+    throw new Error(
+      `Image output size (${outBuf.length} bytes) exceeds ${MAX_IMAGE_OUTPUT_BYTES} byte safe MCP transport cap. Next step: resize or compress it to PNG/JPEG (<=2.5 MiB) via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.`,
+    );
+  }
+
+  const meta = {
+    path: target,
+    sha256: originalSha,
+    original_mime_type: originalMime,
+    original_bytes: originalBuf.length,
+    ...(originalDims ? { original_width: originalDims.width, original_height: originalDims.height } : {}),
+    mime_type: outMime,
+    bytes: outBuf.length,
+    ...(outDims ? { width: outDims.width, height: outDims.height } : {}),
+    resized,
+    reencoded,
+    max_dimension: maxDimension,
+  };
+
+  return {
+    content: [
+      { type: "image", data: outBuf.toString("base64"), mimeType: outMime },
+      { type: "text", text: JSON.stringify(meta, null, 2) },
+    ],
+    _meta: meta,
+  };
+}
 
 /** Register writes before yielding to another request, including the final atomic rename. */
 export class LocalMcpTools {
@@ -854,6 +1260,11 @@ export async function executeLocalMcpTool(
         content: [{ type: "text", text }],
         _meta: meta,
       };
+    }
+
+    if (name === "read_image") {
+      const target = resolveToolPath(paths, args.path);
+      return await readImageForMcp(target, args, context.signal);
     }
 
     if (name === "edit_file") {

@@ -302,6 +302,30 @@ describe("ClaudeBackend directory, archive and phone-opened TUIs", () => {
       onCommandResult: (_id, event) => events.push(event), onEvent: (_id, event) => events.push(event) });
     return { backend, mods, launches, events, repo, root };
   }
+  it.each(["corrupt line", "missing parent", "null", "[]", "false", "42", '"text"'])("does not certify an incomplete Claude or Pi transcript: %s", async damage => {
+    const { backend, root, repo: cwd } = await fixture();
+    const sessionId = "saved";
+    const parent = damage === "missing parent" ? "missing" : "u";
+    const corrupt = damage === "missing parent" ? [] : [damage === "corrupt line" ? "{broken" : damage];
+    const claudeFile = join(root, "config", "projects", "-repo", "saved.jsonl");
+    await writeFile(claudeFile, [
+      JSON.stringify({ type: "user", uuid: "u", sessionId, cwd, message: { content: "request" } }),
+      ...corrupt,
+      JSON.stringify({ type: "assistant", uuid: "a", parentUuid: parent, sessionId, cwd, message: { content: [{ type: "text", text: "reply" }] } }),
+    ].join("\n") + "\n");
+    const sessionsRoot = join(root, "pi");
+    await mkdir(join(sessionsRoot, "repo"), { recursive: true });
+    await writeFile(join(sessionsRoot, "repo", "saved.jsonl"), [
+      JSON.stringify({ type: "session", id: sessionId, cwd, version: 3 }),
+      JSON.stringify({ type: "message", id: "u", parentId: null, message: { role: "user", content: "request" } }),
+      ...corrupt,
+      JSON.stringify({ type: "message", id: "a", parentId: parent, message: { role: "assistant", content: "reply" } }),
+    ].join("\n") + "\n");
+    for (const reader of [backend, makePiBackend({ sessionsRoot }).backend]) {
+      expect(await reader.readTranscript({ sessionId, cwd }, 10)).toMatchObject({ availability: "partial", truncated: true, firstMessage: null });
+    }
+  });
+
   const connect = (mods: ClaudeModsBridge, sessionId: string, launchId?: string, cwd = "/repo") => {
     const result = mods.hello({ type: "hello", instanceId: `i-${sessionId}`, sessionId, cwd, claudeVersion: "2.1.312", bridgeVersion: "4", interactive: true,
       capabilities: [...CLAUDE_BRIDGE_CAPABILITIES], ...(launchId === undefined ? {} : { launchId }) });

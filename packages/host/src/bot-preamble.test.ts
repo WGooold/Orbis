@@ -89,6 +89,7 @@ describe("shared Bot prompt", () => {
       soul: "回答请简短", memory: "习惯使用 TypeScript", receipts: [{ id: "r1", title: "构建", summary: "通过" }],
     });
     for (const text of ["严禁越界读写或派工：/src/app", "已开启审批委托", "resolve_approval", "optionId", "launchPermissions", "worker_settings", "retry_worker_configuration", "全权托管（full）", "只读核对 Git diff 与真实测试结果", "交卷不等于合入",
+      "agy-tool-approval", "auto-tools", "auto-edit", "不是文件系统只读沙箱", "readOnly=true", "worker_launch_options", "事后 diff 核验",
       "回答请简短", "习惯使用 TypeScript", "project-docs", "read_skill", "codex", "r1 构建：通过", "禁令不得软化"]) {
       expect(prompt).toContain(text);
     }

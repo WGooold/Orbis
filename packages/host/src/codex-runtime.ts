@@ -78,6 +78,8 @@ import type {
   BackendActivation,
   CommandDispatch,
 } from "./agent-backend.js";
+import { clipTranscriptText, transcriptMessage, type NativeTranscript, type TranscriptMessage } from "./bot-transcript.js";
+import { codexTranscriptItem, isCodexSubagentSource, projectCodexRollout, readCodexRolloutTranscript } from "./codex-bot-transcript.js";
 import { CODEX_DESKTOP_RUNTIME_ID, CODEX_RUNTIME_ID, CodexAppServer, CodexRequestError, isDesktopAppServer, type CodexCommand, type CodexServerRequest } from "./codex-daemon.js";
 import { describeError } from "./describe-error.js";
 import { openWindowsConsole, type WindowsConsoleRequest } from "./windows-console.js";
@@ -307,6 +309,10 @@ type ThreadState = {
   entries: RemoteSessionEntry[];
   historyError?: string;
   rolloutPath?: string;
+  rolloutRevision?: string;
+  /** Discovered Desktop cards can outlive our subscription. Explicit App sessions own theirs. */
+  desktopSubscription?: "passive" | "released";
+  desktopRelease?: Promise<void>;
   /** TUI-created threads need a Host subscription before their events/settings are visible. */
   tuiAttachPending?: boolean;
   tuiAttachPromise?: Promise<void>;
@@ -440,6 +446,11 @@ export class CodexRuntime implements AgentBackend {
   /** 活跃 thread 表。codex 的 thread/resume 返回完整 turns，激活即拿到历史。 */
   readonly #generatedImages = new Map<string, string>();
   readonly #threads = new Map<string, ThreadState>();
+  // Do not subsequently treat an unverified disk copy as authoritative after seeing a native boundary.
+  // A positive fingerprint can only disable an unverified fallback. Unlike the
+  // per-thread ordering LRU, these bounded eviction bits are never cleared.
+  readonly #evictedBotAuthority = new Uint8Array(8192);
+  readonly #botHistory = new Map<string, { issued: number; observed: number }>();
   readonly #taskRegistries = new WeakMap<CodexAppServer, CodexTaskRegistry>();
   readonly #taskChecks = new WeakMap<ThreadState, Promise<void>>();
   readonly #capabilitiesSignatures = new WeakMap<ThreadState, string>();
@@ -455,6 +466,7 @@ export class CodexRuntime implements AgentBackend {
   }>();
   readonly #permissionUnconfirmed = new Map<string, readonly { name: string; value: string }[]>();
   #started = false;
+  #stopping: Promise<void> | undefined;
   #eventSink: ((event: RuntimeEvent, threadId: string | undefined) => void) | undefined;
   /**
    * `model/list` 的缓存：app-server 的 thread 快照不带 model，只有这里能问出
@@ -482,8 +494,10 @@ export class CodexRuntime implements AgentBackend {
   readonly #desktopThreads = new Set<string>();
   readonly #desktopKnown = new Set<string>();
   readonly #desktopSuppressed = new Map<string, "active" | "idle">();
+  readonly #legacyDesktopProbes = new Map<string, unknown>();
   #desktopWatcher: NodeJS.Timeout | undefined;
   #nativeWatcher: NodeJS.Timeout | undefined;
+  #polling = false;
   #desktopRefreshing = false;
   #desktopRefreshPending = false;
   readonly #desktopClientProtected = new Set<string>();
@@ -650,7 +664,10 @@ export class CodexRuntime implements AgentBackend {
           return thread !== undefined && (thread.turnInProgress || thread.turnStartPending || thread.waitingForApproval || thread.queue.length > 0)
             || [...this.#approvals.values()].some(a => a.threadId === threadId);
         },
-        isSubscribed: threadId => this.#threads.has(threadId),
+        isSubscribed: threadId => {
+          const thread = this.#threads.get(threadId);
+          return thread !== undefined && thread.desktopSubscription !== "released";
+        },
         protect: threadId => { this.#desktopClientProtected.add(threadId); },
         restored: (threadId, snapshot) => {
           const thread = this.#threads.get(threadId);
@@ -753,6 +770,7 @@ export class CodexRuntime implements AgentBackend {
       this.#desktopClientWatcher = undefined;
       this.#desktopThreads.clear();
       this.#desktopSuppressed.clear();
+      this.#legacyDesktopProbes.clear();
       this.#desktopRefreshPending = false;
       this.#started = false;
       const reason = `codex app-server 已退出（code=${code ?? "signal"}）`;
@@ -786,9 +804,9 @@ export class CodexRuntime implements AgentBackend {
     const old = this.#server;
     await old.stop();
     old.onExit?.(0);
-    if (!current()) return;
+    if (!current() || this.#stopping || old !== this.#server) return;
     const server = await CodexAppServer.create({ ...(this.#options.log ? { log: this.#options.log } : {}) });
-    if (!current()) { await server.stop(); return; }
+    if (!current() || this.#stopping || old !== this.#server) { await server.stop(); return; }
     this.#server = server;
     this.#catalogConnection = randomUUID();
     this.#attachServer(server);
@@ -804,7 +822,11 @@ export class CodexRuntime implements AgentBackend {
         this.#statusOf(thread) !== "idle" || thread.queue.length > 0 || hasActiveAgentTasks(thread.tasks.snapshot()));
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    return this.#stopping ??= this.#stop();
+  }
+
+  async #stop(): Promise<void> {
     this.#started = false;
     if (this.#desktopWatcher !== undefined) clearInterval(this.#desktopWatcher);
     this.#desktopWatcher = undefined;
@@ -812,9 +834,9 @@ export class CodexRuntime implements AgentBackend {
     this.#nativeWatcher = undefined;
     if (this.#desktopClientWatcher !== undefined) clearInterval(this.#desktopClientWatcher);
     this.#desktopClientWatcher = undefined;
-    await this.#toolCapture?.dispose(); this.#toolCapture = undefined;
+    await Promise.all([this.#server.stop(), this.#toolCapture?.dispose()]);
+    this.#toolCapture = undefined;
     this.#toolInventories.clear(); this.#toolCaptureReadEpochs.clear();
-    await this.#server.stop();
     this.#server.onExit?.(0);
     await Promise.all(this.#terminalConnectionClosures);
   }
@@ -917,6 +939,13 @@ export class CodexRuntime implements AgentBackend {
       liveMessages: new Map(),
       liveTools: new Map(),
     };
+  }
+
+  #rememberSettings(id: string, result: Record<string, unknown>): void {
+    // start/resume/fork can return the entire conversation alongside the settings.
+    const settings = { ...result };
+    delete settings.thread;
+    this.#effectiveSettings.set(id, settings);
   }
 
   /**
@@ -1107,8 +1136,16 @@ export class CodexRuntime implements AgentBackend {
       this.#desktopClientWatcher.unref?.();
     }
     if (this.#nativeWatcher === undefined) {
-      this.#nativeWatcher = setInterval(() => {
-        for (const thread of this.#threads.values()) if (!this.#desktopClientProtected.has(thread.id)) void this.#checkNativeSource(thread).catch(() => undefined);
+      this.#nativeWatcher = setInterval(async () => {
+        // Don't materialize several histories at once on the same app-server.
+        if (this.#polling) return;
+        this.#polling = true;
+        try {
+          for (const thread of this.#threads.values()) {
+            if (!this.#started) break;
+            await this.#pollNativeSource(thread).catch(() => undefined);
+          }
+        } finally { this.#polling = false; }
       }, 15_000);
       this.#nativeWatcher.unref?.();
     }
@@ -1141,6 +1178,7 @@ export class CodexRuntime implements AgentBackend {
       for (const id of this.#desktopSuppressed.keys()) {
         if (!loaded.has(id)) this.#desktopSuppressed.delete(id);
       }
+      for (const id of this.#legacyDesktopProbes.keys()) if (!loaded.has(id)) this.#legacyDesktopProbes.delete(id);
       for (const [id, thread] of previouslyAttached) {
         if (this.#threads.get(id) === thread && !loaded.has(id) && !this.#desktopClientProtected.has(id)) {
           this.#deactivateThread(id, "Codex 桌面会话已卸载");
@@ -1150,7 +1188,11 @@ export class CodexRuntime implements AgentBackend {
       const idleCandidates: Array<[string, Record<string, unknown>]> = [];
       for (const id of loaded) {
         if (this.#desktopClientProtected.has(id)) continue;
-        if (this.#threads.has(id) && !this.#threads.get(id)?.tuiAttachPending) continue;
+        const attached = this.#threads.get(id);
+        if (attached && !attached.tuiAttachPending && attached.desktopSubscription !== "released") {
+          if (attached.desktopSubscription === "passive") this.#releaseDesktopSubscription(attached);
+          continue;
+        }
         let snapshot: Record<string, unknown>;
         try {
           const result = object(await this.#server.request("thread/read", { threadId: id, includeTurns: false }, 5_000));
@@ -1171,6 +1213,16 @@ export class CodexRuntime implements AgentBackend {
           if (status.type !== "active" || suppressed !== "idle") continue;
           this.#desktopSuppressed.delete(id);
         }
+        if (attached?.desktopSubscription === "released" && this.#threads.get(id) === attached) {
+          const name = codexObservedThreadName(snapshot) ?? attached.name;
+          if (attached.name !== name || attached.cwd !== snapshot.cwd) {
+            attached.cwd = snapshot.cwd;
+            if (name !== undefined) attached.name = name;
+            this.#publishMetadataEvent(attached);
+            this.onCatalogChange?.();
+          }
+          if (status.type === "idle") continue;
+        }
         if (status.type === "idle" && !this.#threads.has(id)) idleCandidates.push([id, snapshot]);
         else await this.#adoptDesktopThread(id, snapshot);
       }
@@ -1182,7 +1234,7 @@ export class CodexRuntime implements AgentBackend {
           // A loaded desktop draft (even one with a rollout path) is not yet a
           // conversation. A catalog hit or a real turn qualifies the same ID,
           // regardless of whether Desktop reuses it or creates a second thread.
-          if (!listed.has(id) && !await this.#desktopThreadHasTurn(id)) continue;
+          if (!listed.has(id) && !await this.#desktopThreadHasTurn(id, snapshot.updatedAt)) continue;
           if (!this.#started) return;
           if (this.#activating === 0 && !this.#threads.has(id) && !this.#desktopSuppressed.has(id)
             && !this.#desktopClientProtected.has(id)) await this.#adoptDesktopThread(id, snapshot);
@@ -1223,7 +1275,8 @@ export class CodexRuntime implements AgentBackend {
     }
   }
 
-  async #desktopThreadHasTurn(id: string): Promise<boolean> {
+  async #desktopThreadHasTurn(id: string, updatedAt: unknown): Promise<boolean> {
+    if (this.#legacyDesktopProbes.has(id) && this.#legacyDesktopProbes.get(id) === updatedAt) return false;
     try {
       const page = object(await this.#server.request("thread/turns/list", {
         threadId: id, itemsView: "summary", sortDirection: "asc", limit: 1,
@@ -1231,13 +1284,61 @@ export class CodexRuntime implements AgentBackend {
       return Array.isArray(page.data) && page.data.some(turn => typeof object(turn).id === "string");
     } catch (error) {
       if (!/code=-32601|method not found|unknown (?:rpc )?method/iu.test(describeError(error))) return false;
-      // Older app-servers may only support thread/read with embedded turns.
       try {
         const result = object(await this.#server.request("thread/read", { threadId: id, includeTurns: true }, 5_000,
           { maxResponseBytes: 4 * 1024 * 1024 }));
         const thread = object(result.thread);
-        return thread.id === id && Array.isArray(thread.turns) && thread.turns.some(turn => typeof object(turn).id === "string");
-      } catch { return false; }
+        if (thread.id === id && Array.isArray(thread.turns) && thread.turns.some(turn => typeof object(turn).id === "string")) return true;
+      } catch { /* A failed legacy probe can retry when the revision changes. */ }
+      // Adoption may be deferred by an activation. Only cache negative probes.
+      this.#legacyDesktopProbes.set(id, updatedAt);
+      return false;
+    }
+  }
+
+  // loaded/list includes our own subscriptions. Keep the card while Desktop has
+  // it loaded, but let the native idle scheduler release the last writer.
+  #releaseDesktopSubscription(thread: ThreadState): void {
+    if (this.#activating || thread.tuiAttachPromise || thread.nativeMutationPromise || thread.turnId || thread.queue.length
+      || !canDispatchMessage({ ...this.#inputState(thread), reconciling: !!thread.reconcilePromise })
+      || [...this.#approvals.values()].some(a => a.threadId === thread.id)) return;
+    thread.desktopSubscription = "released";
+    thread.desktopRelease = this.#server.request("thread/unsubscribe", { threadId: thread.id }).then(() => {}, error => {
+      if (thread.desktopSubscription === "released") thread.desktopSubscription = "passive";
+      this.#options.log?.(`Codex 桌面会话解除订阅失败：${describeError(error)}`);
+    }).finally(() => { delete thread.desktopRelease; });
+  }
+
+  #needsDesktopResume(thread: ThreadState): boolean {
+    return thread.desktopSubscription === "released" || thread.tuiAttachPending === true && isDesktopAppServer(this.#server);
+  }
+
+  async #resumeDesktopSubscription(thread: ThreadState): Promise<void> {
+    if (thread.desktopSubscription === "released") {
+      thread.desktopSubscription = "passive";
+      thread.tuiAttachPending = true;
+    }
+    await this.#attachTuiThread(thread);
+    if (this.#threads.get(thread.id) !== thread || thread.tuiAttachPending) throw new Error("Codex 桌面会话尚未接入");
+  }
+
+  /** Unified catalog activation can reuse an online card without calling activateNative. */
+  async retainDesktopSubscription(threadId: string): Promise<void> {
+    const thread = this.#threads.get(threadId);
+    if (!thread || !isDesktopAppServer(this.#server)) return;
+    // Claim the card before yielding, even while the previous unsubscribe is in flight.
+    const previous = thread.desktopSubscription;
+    const previousPending = thread.tuiAttachPending === true;
+    delete thread.desktopSubscription;
+    if (previous === "released") thread.tuiAttachPending = true;
+    if (!thread.tuiAttachPending) return;
+    try { await this.#resumeDesktopSubscription(thread); }
+    catch (error) {
+      if (this.#threads.get(thread.id) === thread && previous) {
+        thread.desktopSubscription = previous;
+        if (previous === "released") thread.tuiAttachPending = previousPending;
+      }
+      throw error;
     }
   }
 
@@ -1246,14 +1347,17 @@ export class CodexRuntime implements AgentBackend {
       this.#options.log?.(`忽略 Codex 子代理线程：${id}`);
       return;
     }
-    if (this.#threads.has(id)) {
-      const existing = this.#threads.get(id)!;
-      if (existing.tuiAttachPending) await this.#attachTuiThread(existing);
+    this.#legacyDesktopProbes.delete(id);
+    const existing = this.#threads.get(id);
+    if (existing) {
+      if (existing.desktopSubscription === "released") await this.#resumeDesktopSubscription(existing);
+      else if (existing.tuiAttachPending) await this.#attachTuiThread(existing);
       return;
     }
     const cwd = snapshot.cwd;
     if (typeof cwd !== "string") return;
     const thread = this.#newThreadState(id, cwd, { name: codexObservedThreadName(snapshot) });
+    thread.desktopSubscription = "passive";
     this.#threads.set(id, thread);
     this.#desktopThreads.add(id);
     this.#rememberDesktopThread(id);
@@ -1731,8 +1835,12 @@ export class CodexRuntime implements AgentBackend {
       const liveIds = new Set(live.map(row => row.sessionId));
       return [
         ...live.map(entry => {
-          const modelProvider = entry.modelProvider === undefined ? diskById.get(entry.sessionId)?.modelProvider : undefined;
-          return modelProvider === undefined ? entry : { ...entry, modelProvider };
+          const saved = diskById.get(entry.sessionId);
+          if (!saved || saved.cwd !== entry.cwd) return entry;
+          const modelProvider = entry.modelProvider ?? saved.modelProvider;
+          const firstMessage = entry.firstMessage ?? saved.firstMessage;
+          return { ...entry, ...(modelProvider === undefined ? {} : { modelProvider }),
+            ...(firstMessage === undefined ? {} : { firstMessage }) };
         }),
         ...disk.filter(entry => !liveIds.has(entry.sessionId)),
       ];
@@ -1811,6 +1919,210 @@ export class CodexRuntime implements AgentBackend {
       if (byId.size === CODEX_CATALOG_PAGE_SIZE) break;
     }
     return [...byId.values()];
+  }
+
+  #evictedAuthorityBit(key: string) {
+    const bit = createHash("sha256").update(key).digest().readUInt16LE(0);
+    return { index: bit >>> 3, mask: 1 << (bit & 7) };
+  }
+
+  #botHistoryState(threadId: string) {
+    const key = JSON.stringify([this.kind, this.historyStore, threadId]);
+    const state = this.#botHistory.get(key) ?? { issued: 0, observed: 0 };
+    this.#botHistory.delete(key);
+    this.#botHistory.set(key, state);
+    // An evicted in-flight request also fails the identity check in current().
+    if (this.#botHistory.size > 2048) {
+      const oldest = this.#botHistory.keys().next().value!;
+      if (this.#botHistory.get(oldest)!.observed) {
+        const { index, mask } = this.#evictedAuthorityBit(oldest);
+        this.#evictedBotAuthority[index] = this.#evictedBotAuthority[index]! | mask;
+      }
+      this.#botHistory.delete(oldest);
+    }
+    return { key, state };
+  }
+
+  #fenceBotHistory(threadId: string): void {
+    const { state } = this.#botHistoryState(threadId);
+    state.observed = ++state.issued;
+  }
+
+  /** Bot history never activates a thread or replays unverified rows into the live graph. */
+  async readTranscript(target: { sessionId: string; cwd: string; archived?: boolean }, limit: number, turnId?: string): Promise<NativeTranscript> {
+    const unavailable: NativeTranscript = { availability: "unavailable", messages: [], firstMessage: null };
+    const threadId = this.#nativeSessionId(target.sessionId);
+    if (!threadId || this.#publicSessionId(threadId) !== target.sessionId ||
+        (this.kind === "codex" && this.#desktopKnown.has(threadId))) return unavailable;
+    const server = this.#server, store = this.historyStore;
+    const live = this.#threads.get(threadId);
+    if (live && (live.cwd !== target.cwd || live.closing || live.sessionChanging || live.reconcilePromise || live.nativeMutationPromise)) return unavailable;
+    const epoch = live?.sourceEpoch, seq = live?.sourceSeq, generation = live?.reconcileGeneration;
+    // Order by request start, not RPC response order. A verified later read (even
+    // an empty page without a revert notification) supersedes older snapshots.
+    const { key, state } = this.#botHistoryState(threadId);
+    const ticket = ++state.issued;
+    const current = () => server === this.#server && store === this.historyStore && this.#threads.get(threadId) === live &&
+      this.#botHistory.get(key) === state && ticket >= state.observed && !(this.kind === "codex" && this.#desktopKnown.has(threadId)) &&
+      epoch === live?.sourceEpoch && seq === live?.sourceSeq && generation === live?.reconcileGeneration &&
+      !live?.sessionChanging && !live?.closing && !live?.reconcilePromise && !live?.nativeMutationPromise;
+    const result = (messages: TranscriptMessage[], availability: NativeTranscript["availability"], firstMessage: string | null = null,
+      truncated = false): NativeTranscript => !current() ? unavailable : ({ messages: messages.slice(-limit), availability, firstMessage,
+      ...(truncated || messages.length > limit ? { truncated: true } : {}) });
+    const ready = live?.sourceReady && !live.nativeSourceDirty && !live.tuiAttachPending;
+    const matches = (thread: Record<string, unknown>) => thread.id === threadId && thread.cwd === target.cwd &&
+      thread.ephemeral !== true && !isCodexSubagentSource(thread.source, thread.parentThreadId);
+    const readThread = async (includeTurns: boolean) => object(object(await server.request("thread/read", { threadId, includeTurns },
+      1_500, { maxResponseBytes: 4 * 1024 * 1024 })).thread);
+    const page = async (itemsView: "full" | "summary", size: number, sortDirection: "asc" | "desc", cursor?: string) =>
+      object(await server.request("thread/turns/list", { threadId, itemsView, sortDirection, limit: size,
+        ...(cursor === undefined ? {} : { cursor }) }, 1_500, { maxResponseBytes: 4 * 1024 * 1024 }));
+    const disk = (path?: string, retained?: ReadonlySet<string>, completed = false) =>
+      this.#options.rolloutRoot || server.historyHome || server.mode === "owned" || server.mode === "stdio"
+        ? readCodexRolloutTranscript(this.#rolloutRoot(), { ...target, sessionId: threadId, ...(path ? { path } : {}) }, turnId, retained, completed)
+          .catch(() => undefined)
+        : Promise.resolve(undefined);
+    let snapshot: Record<string, unknown>;
+    try { snapshot = await readThread(false); } catch { snapshot = {}; }
+    if (!current() || (Object.keys(snapshot).length && !matches(snapshot))) return unavailable;
+    const path = typeof snapshot.path === "string" && isAbsolute(snapshot.path) ? snapshot.path : undefined;
+    const turns: Record<string, unknown>[] = [];
+    const retained = new Set<string>();
+    let verified = false, exhausted = false, more = false;
+    let verifyHead: (() => Promise<boolean>) | undefined;
+    const size = turnId ? 8 : Math.min(25, limit);
+    const cursors = new Set<string>();
+    if (matches(snapshot)) {
+      let cursor: string | undefined;
+      for (let index = 0; index < (turnId ? 1 : 4); index++) {
+        let response: Record<string, unknown>;
+        const atCursor = cursor;
+        let readPage = () => page("full", size, "desc", atCursor);
+        try {
+          response = await readPage();
+        } catch (error) {
+          if (index > 0 || !current()) break;
+          // Older servers expose embedded turns only. A large full response can still
+          // supply authoritative IDs from a summary page, which fences disk hydration.
+          readPage = /code=-32601|method not found|unknown (?:rpc )?method/iu.test(describeError(error)) ? async () => {
+            const thread = await readThread(true);
+            if (!matches(thread)) return { mismatch: true };
+            return { data: Array.isArray(thread.turns) ? [...thread.turns].reverse() : undefined };
+          } : () => page("summary", size, "desc");
+          try { response = await readPage(); } catch { break; }
+        }
+        if (!current() || response.mismatch) return unavailable;
+        if (!Array.isArray(response.data)) break;
+        const rows = response.data.map(object);
+        if (rows.some(turn => typeof turn.id !== "string" || !turn.id)) break;
+        const ids = rows.map(turn => turn.id as string);
+        if (ids.some(id => retained.has(id) || live?.retiredTurnIds.has(id)) || new Set(ids).size !== ids.length) return unavailable;
+        if (index === 0) {
+          const signature = nativeHistoryStabilitySignature([...rows].reverse());
+          verifyHead = async () => {
+            const head = await readPage();
+            return Array.isArray(head.data) && nativeHistoryStabilitySignature([...head.data].reverse()) === signature &&
+              head.nextCursor === response.nextCursor;
+          };
+        }
+        verified = true;
+        for (const id of ids) retained.add(id);
+        turns.push(...rows);
+        if (response.nextCursor == null) { exhausted = true; break; }
+        more = true;
+        if (typeof response.nextCursor !== "string" || !response.nextCursor || cursors.has(response.nextCursor)) break;
+        cursors.add(response.nextCursor);
+        cursor = response.nextCursor;
+      }
+    }
+    if (!current()) return unavailable;
+    if (verified) {
+      state.observed = ticket;
+      // This includes the authoritative empty set, e.g. after reverting to zero turns.
+      if (exhausted && !retained.size) return result([], "verified");
+      const coherent = async () => {
+        try { return current() && !!verifyHead && await verifyHead() && current(); } catch { return false; }
+      };
+      const nativeRows = (turn: Record<string, unknown>) => Array.isArray(turn.items)
+        ? turn.items.flatMap(item => { const msg = codexTranscriptItem(item); return msg ? [msg] : []; }) : [];
+      const skeletal = (turn: Record<string, unknown>) => !Array.isArray(turn.items) ||
+        (turn.itemsView !== undefined && turn.itemsView !== "full") || (turn.itemsView !== "full" && !turn.items.length);
+      if (turnId) {
+        const turn = turns.find(row => row.id === turnId);
+        if (!turn) return result([], exhausted ? "verified" : "partial", null, !exhausted);
+        if (turn.status !== "completed") return result([], turn.status === "failed" || turn.status === "interrupted" ? "verified" : "partial");
+        const final = Array.isArray(turn.items) ? finalCodexReply(turn.items) : undefined;
+        if (final) return result([final], "verified");
+        const saved = await disk(path, new Set([turnId]), true);
+        // Only this completed turn is eligible. Do not promote phase-less RPC text
+        // to a final answer, or carry a disk answer across a changed native head.
+        if (saved?.messages.length) return await coherent() ? result(saved.messages, "verified") : unavailable;
+        return current() ? result([], "partial") : unavailable;
+      }
+      const hasSkeleton = turns.some(skeletal);
+      let saved: Awaited<ReturnType<typeof disk>>;
+      if (hasSkeleton) saved = await disk(path, retained);
+      const asc = [...turns].reverse();
+      const savedById = new Map(saved?.turns.map(turn => [turn.id, turn]));
+      let missingItems = false;
+      let firstMessage: string | null = null;
+      const messages = asc.flatMap(turn => {
+        let rows = nativeRows(turn);
+        const skeleton = skeletal(turn);
+        if (skeleton) {
+          const candidate = savedById.get(turn.id as string);
+          if (candidate && (turn.status !== "completed" || candidate.completed) &&
+              rows.every(row => candidate.messages.some(msg => msg.role === row.role && msg.text === row.text))) {
+            rows = candidate.messages;
+          } else {
+            missingItems = true;
+          }
+        }
+        // A gap *after* a proven first message does not invalidate it. Never
+        // promote a later user message across an earlier gap in the history.
+        if (exhausted && !missingItems && !(skeleton && saved?.partial)) {
+          firstMessage ??= rows.find(row => row.role === "user")?.text ?? null;
+        }
+        return rows;
+      });
+      if (!exhausted) {
+        try {
+          const first = await page("full", 1, "asc");
+          const turn = object(Array.isArray(first.data) ? first.data[0] : undefined);
+          if (typeof turn.id === "string" && !live?.retiredTurnIds.has(turn.id) && !skeletal(turn)) {
+            firstMessage = nativeRows(turn).find(row => row.role === "user")?.text ?? null;
+          }
+        } catch { /* no first-message evidence within the read budget */ }
+      }
+      if (!current() || ((more || saved !== undefined) && !await coherent())) return unavailable;
+      const partial = missingItems || !exhausted || saved?.partial === true;
+      return result(messages, partial ? "partial" : "verified", firstMessage, partial);
+    }
+
+    // Only the unavailable RPC path can use a local snapshot. For attached threads the
+    // snapshot is checked against the runtime generation, never Host's earlier projection.
+    const { index, mask } = this.#evictedAuthorityBit(key);
+    const fenced = () => state.observed !== 0 || (this.#evictedBotAuthority[index]! & mask) !== 0;
+    if (fenced()) return unavailable;
+    if (ready && live) {
+      if (turnId) {
+        if (live.lastTurn?.turnId !== turnId || live.lastTurn.outcome !== "completed" || live.retiredTurnIds.has(turnId)) return unavailable;
+        const final = finalCodexReply([...live.completedItems.values()].filter(row => row.turnId === turnId).map(row => row.item));
+        if (final) return result([final], "verified");
+        const saved = await disk(path ?? live.rolloutPath, new Set([turnId]), true);
+        return current() && !fenced() && saved?.messages.length ? result(saved.messages, "verified") : unavailable;
+      }
+      const rows = live.entries.flatMap(entry => {
+        const msg = entry.type === "message" ? transcriptMessage(entry.data.message) : undefined;
+        return msg ? [msg] : [];
+      });
+      return result(rows, "partial", rows.find(row => row.role === "user")?.text ?? null, true);
+    }
+    if (live || turnId) return unavailable;
+    // Cold, offline disk-only discovery has no in-memory/RPC authority to contradict it.
+    const saved = await disk(path);
+    if (!current() || fenced() || !saved) return unavailable;
+    return result(saved.messages, saved.partial ? "partial" : "verified", saved.firstMessage ?? null, saved.partial);
   }
 
   /** Read one saved turn only. No activation, fallback to loading, or full history scan. */
@@ -1966,6 +2278,8 @@ export class CodexRuntime implements AgentBackend {
   async #activateInner(target: AgentActivateTarget, context: AgentActivateContext | undefined,
     spawnMode: "tui" | "headless"): Promise<BackendActivation> {
     const existing = target.type === "resume" ? this.#threads.get(target.sessionId) : undefined;
+    if (existing?.desktopRelease) await existing.desktopRelease;
+    if (existing?.tuiAttachPromise) await existing.tuiAttachPromise;
     if (existing?.reconcilePromise !== undefined) await this.#waitForReconcile(existing);
     const existingGeneration = existing === undefined ? undefined : ++existing.reconcileGeneration;
     const needsTerminalTrust = !isDesktopAppServer(this.#server) && spawnMode === "tui" && this.#server.endpoint !== undefined;
@@ -2019,6 +2333,14 @@ export class CodexRuntime implements AgentBackend {
     if (target.type === "resume" && target.sessionId !== id) throw new ActivationError("session_not_found", "Codex 未恢复请求中的原生会话");
     if (isCodexSubagentSource(threadJson?.source, threadJson?.parentThreadId)) {
       throw new ActivationError("session_not_found", "不属于 Codex 的用户会话");
+    }
+    if (isDesktopAppServer(this.#server)) {
+      this.#desktopSuppressed.delete(id);
+      // A newer projection may supersede the snapshot, not the native subscription.
+      if (existing) {
+        delete existing.desktopSubscription;
+        existing.tuiAttachPending = false;
+      }
     }
     if (newWorker) {
       // Reject aliases of existing or passively attached threads *before* any settings write.
@@ -2088,11 +2410,10 @@ export class CodexRuntime implements AgentBackend {
     if (nativeName !== undefined) thread.name = nativeName;
     this.#applyNativeSettings(thread, result);
     thread.permissions = codexPermissions(result) ?? thread.permissions;
-    if (codexPermissions(result)) this.#effectiveSettings.set(id, object(result));
+    if (codexPermissions(result)) this.#rememberSettings(id, object(result));
     this.#threads.set(id, thread);
     if (isDesktopAppServer(this.#server)) {
       this.#desktopThreads.add(id);
-      this.#desktopSuppressed.delete(id);
       this.#rememberDesktopThread(id);
     }
     void this.#checkSandboxReadiness(thread);
@@ -2307,6 +2628,7 @@ export class CodexRuntime implements AgentBackend {
     this.#permissionUpdates.get(threadId)?.reject(new Error(reason));
     this.#permissionUnconfirmed.delete(threadId);
     this.#effectiveSettings.delete(threadId);
+    this.#observedSettings.delete(threadId);
     for (const [requestId, approval] of this.#approvals) {
       if (approval.threadId !== threadId) continue;
       clearTimeout(approval.timer);
@@ -2321,9 +2643,10 @@ export class CodexRuntime implements AgentBackend {
     // Release only once that request has settled, so it cannot reattach a closed view.
     void (async () => {
       try { await thread.tuiAttachPromise; } catch { /* The subscription may still have succeeded. */ }
+      if (thread.desktopRelease) await thread.desktopRelease;
       if (thread.permissionRecoveryPromise) await thread.permissionRecoveryPromise;
       if (thread.closingInterruptPromise) await thread.closingInterruptPromise;
-      if (!this.#threads.has(threadId)) await this.#server.request("thread/unsubscribe", { threadId });
+      if (thread.desktopSubscription !== "released" && !this.#threads.has(threadId)) await this.#server.request("thread/unsubscribe", { threadId });
     })().catch(error => {
       this.#options.log?.(`Codex 会话解除订阅失败（thread=${threadId}）：${describeError(error)}`);
     });
@@ -2348,10 +2671,13 @@ export class CodexRuntime implements AgentBackend {
   async #hydrateNativeHistory(thread: ThreadState, snapshot: Record<string, unknown> | undefined,
     generation: number): Promise<void> {
     try {
+      if (typeof snapshot?.path === "string" && isAbsolute(snapshot.path)) thread.rolloutPath = snapshot.path;
+      const revision = await this.#rolloutRevision(thread);
       const turns = await this.#listAllTurns(thread.id);
       if (!this.#isCurrentReconcile(thread, generation)) return;
       if (this.#nativeReadLagsStream(thread, turns)) return;
-      this.#replayTurns(thread, { path: snapshot?.path, turns });
+      thread.rolloutRevision = revision;
+      this.#replayTurns(thread, turns);
       // Legacy rollouts can have no native items. Never use the synthesized resume view
       // as fallback; full native items always take precedence over on-disk history.
       if (thread.historyError === undefined && thread.itemOrder.length === 0 && turns.length > 0) {
@@ -2369,10 +2695,7 @@ export class CodexRuntime implements AgentBackend {
   /** Rebuild from full native turns, including after revert. Previous Entries are only
    * an invalidation baseline; they never supply the current parent edges or order.
    */
-  #replayTurns(thread: ThreadState, threadJson: Record<string, unknown> | undefined, epochStarted = false): boolean {
-    if (typeof threadJson?.path === "string" && isAbsolute(threadJson.path)) thread.rolloutPath = threadJson.path;
-    const turns = threadJson?.turns;
-    if (!Array.isArray(turns)) return false;
+  #replayTurns(thread: ThreadState, turns: unknown[], epochStarted = false): boolean {
     const canonicalIds = new Set<string>();
     for (const value of turns) {
       const turn = object(value);
@@ -2820,7 +3143,7 @@ export class CodexRuntime implements AgentBackend {
           }
         };
         if (thread !== undefined && command.range === "preview" && Date.now() - thread.lastNativeCheckAt >= 15_000) {
-          void this.#checkNativeSource(thread).then(publish).catch(error => {
+          void this.#pollNativeSource(thread, true).then(publish).catch(error => {
             this.#commandResult(threadId, commandId, false, describeError(error));
           });
         } else publish();
@@ -2875,6 +3198,10 @@ export class CodexRuntime implements AgentBackend {
 
   async #submitMessage(thread: ThreadState, command: Extract<RuntimeCommand, { type: "user_message" }>, commandId?: string, checkLaunch?: () => boolean): Promise<boolean> {
     if (this.#rejectProtectedInput(thread, commandId)) return false;
+    if (this.#needsDesktopResume(thread)) {
+      try { await this.#resumeDesktopSubscription(thread); }
+      catch (error) { this.#commandResult(thread.id, commandId, false, describeError(error)); return false; }
+    }
     if (command.messageId && thread.observedPhoneMessages.has(command.messageId)) {
       this.#commandResult(thread.id, commandId, false, "message_id_conflict", "message_id_conflict"); return false;
     }
@@ -3147,7 +3474,9 @@ export class CodexRuntime implements AgentBackend {
           this.#commandResult(threadId, commandId, true);
           return true;
         }
-        void this.#server.request("thread/name/set", { threadId: thread.id, name: arg })
+        void this.#runNativeMutation(thread, async () => {
+          await this.#server.request("thread/name/set", { threadId: thread.id, name: arg });
+        })
           .then(() => this.#commandResult(threadId, commandId, true))
           .catch((error) => this.#commandResult(threadId, commandId, false, describeError(error), "failure"));
         return true;
@@ -3195,7 +3524,9 @@ export class CodexRuntime implements AgentBackend {
         }, 60_000);
         thread.compactStartTimer.unref();
         this.#commandResult(thread.id, commandId, true, undefined, "pending");
-        void this.#server.request("thread/compact/start", { threadId: thread.id })
+        void this.#runNativeMutation(thread, async () => {
+          await this.#server.request("thread/compact/start", { threadId: thread.id });
+        })
           .then(() => this.#commandResult(thread.id, commandId, true, undefined, "success"))
           .catch((error) => {
             const unknown = error instanceof CodexRequestError && error.outcome === "unconfirmed";
@@ -3290,7 +3621,12 @@ export class CodexRuntime implements AgentBackend {
       }
       if (this.#permissionUpdates.has(thread.id)) throw new Error("权限设置正在应用，请等待电脑确认");
       let settings = this.#effectiveSettings.get(thread.id) ?? {};
-      // Validate every requested field first, then skip only fields already matching effective settings.
+      if (this.#needsDesktopResume(thread)) {
+        // Reject invalid choices before resuming, but never skip writes based on the released card's cache.
+        for (const item of selections) settings = { ...settings, ...codexPermissionUpdate(item.name, item.value, settings) };
+        await this.#resumeDesktopSubscription(thread);
+        return this.#updatePermissionsBatch(thread, selections, commandId);
+      }
       const pendingSelections: { name: string; value: string }[] = [];
       const patch: Record<string, unknown> = {};
       for (const item of selections) {
@@ -3369,7 +3705,7 @@ export class CodexRuntime implements AgentBackend {
         if (this.#server !== server || this.#threads.get(thread.id) !== thread || thread.closing
           || this.#permissionUnconfirmed.get(thread.id) !== selection || thread.permissionSettingsRevision !== revision
           || object(settings.thread).id !== thread.id || !permissions) return;
-        this.#effectiveSettings.set(thread.id, settings);
+        this.#rememberSettings(thread.id, settings);
         this.#observedSettings.set(thread.id, permissions);
         thread.permissions = permissions;
         // The completed write is now reconciled against native saved settings, even
@@ -3433,11 +3769,13 @@ export class CodexRuntime implements AgentBackend {
       this.#commandResult(threadId, commandId, false, "MCP 参数必须是 JSON object", "failure");
       return true;
     }
-    void this.#server.request("mcpServer/tool/call", {
-      threadId: thread.id,
-      server: command.mcpServer,
-      tool: command.mcpTool,
-      arguments: parsedArgs,
+    void this.#runNativeMutation(thread, async () => {
+      await this.#server.request("mcpServer/tool/call", {
+        threadId: thread.id,
+        server: command.mcpServer,
+        tool: command.mcpTool,
+        arguments: parsedArgs,
+      });
     })
       .then(() => this.#commandResult(threadId, commandId, true, undefined, "success"))
       .catch((error) => this.#commandResult(threadId, commandId, false, describeError(error), "failure"));
@@ -3511,6 +3849,7 @@ export class CodexRuntime implements AgentBackend {
     const previous = thread.nativeMutationPromise;
     const run = (async () => {
       if (previous !== undefined) await previous.catch(() => undefined);
+      if (this.#needsDesktopResume(thread)) await this.#resumeDesktopSubscription(thread);
       if (thread.reconcilePromise !== undefined) await this.#waitForReconcile(thread);
       if (this.#threads.get(thread.id) !== thread) throw new Error("session_not_found");
       await operation();
@@ -3552,6 +3891,7 @@ export class CodexRuntime implements AgentBackend {
    * view, so continuing the old sequence would let delayed patches bridge two histories.
    */
   #beginSourceReconcile(thread: ThreadState): void {
+    this.#fenceBotHistory(thread.id);
     thread.sourceEpoch = randomUUID();
     thread.sourceSeq = 0;
     thread.sourceReady = false;
@@ -3623,7 +3963,7 @@ export class CodexRuntime implements AgentBackend {
       // Lost notifications invalidate the read, not the committed graph. Compare the
       // fresh projection with that graph so a pure append keeps its epoch.
       thread.sourceReady = false;
-      const replayed = this.#replayTurns(thread, { turns }, epochStarted);
+      const replayed = this.#replayTurns(thread, turns, epochStarted);
       if (!this.#isCurrentReconcile(thread, generation)) return;
       if (!replayed) {
         this.#setCompaction(thread, "unavailable");
@@ -3672,6 +4012,44 @@ export class CodexRuntime implements AgentBackend {
     return owner?.turnId === activeTurn.id && owner?.itemId !== undefined && !itemIds.has(owner.itemId);
   }
 
+  // A stat is a change hint only. Sample before reading, so appends during a read
+  // will still be noticed. Only full native turns may replace the canonical graph.
+  async #rolloutRevision(thread: ThreadState): Promise<string> {
+    if (!thread.rolloutPath) return "";
+    return stat(thread.rolloutPath).then(s => `${s.mtimeMs}:${s.ctimeMs}:${s.size}`, () => "");
+  }
+
+  async #pollNativeSource(thread: ThreadState, preview = false): Promise<void> {
+    if (thread.nativeCheckPromise) return thread.nativeCheckPromise;
+    if (thread.tuiAttachPending || this.#desktopClientProtected.has(thread.id)) return;
+    if (thread.reconcilePromise) return preview ? this.#checkNativeSource(thread) : undefined;
+    if (thread.sourceReady && !thread.nativeSourceDirty && !thread.turnInProgress && !thread.compactionOwner) {
+      const revision = await this.#rolloutRevision(thread);
+      if (this.#threads.get(thread.id) !== thread) return;
+      if (revision === thread.rolloutRevision) {
+        // With no local file, a tail ID can detect a silent revert, but cannot
+        // certify an unchanged preview (a retained turn's items may have changed).
+        if (!revision && preview) return this.#checkNativeSource(thread);
+        if (!revision) {
+          let page: Record<string, unknown>;
+          try {
+            page = object(await this.#server.request("thread/turns/list", {
+              threadId: thread.id, itemsView: "notLoaded", sortDirection: "desc", limit: 1,
+            }));
+          } catch (error) {
+            if (!thread.turnOrder.length && isUnmaterializedHistory(thread.id, error)) return;
+            throw error;
+          }
+          if (!Array.isArray(page.data) || object(page.data[0]).id !== thread.turnOrder.at(-1)) return this.#checkNativeSource(thread);
+        }
+        if (revision) thread.lastNativeCheckAt = Date.now();
+        if (hasActiveAgentTasks(thread.tasks.snapshot())) await this.#checkTaskRegistry(thread);
+        return;
+      }
+    }
+    await this.#checkNativeSource(thread);
+  }
+
   /** One native read per thread repairs notifications missing before the Host transport. */
   #checkNativeSource(thread: ThreadState): Promise<void> {
     if (thread.nativeCheckPromise !== undefined) return thread.nativeCheckPromise;
@@ -3680,6 +4058,7 @@ export class CodexRuntime implements AgentBackend {
       if (this.#threads.get(thread.id) !== thread || thread.tuiAttachPending) return;
       await this.#queueReconcile(thread, async generation => {
         let turns: unknown[];
+        const revision = await this.#rolloutRevision(thread);
         try {
           turns = await this.#listAllTurns(thread.id);
         } catch (error) {
@@ -3711,13 +4090,13 @@ export class CodexRuntime implements AgentBackend {
           this.#touchSource(thread);
           throw new Error("codex_native_history_incomplete");
         }
-        const signature = nativeHistorySignature(turns);
-        if (signature !== thread.nativeHistorySignature || thread.nativeSourceDirty || !thread.sourceReady) {
+        thread.rolloutRevision = revision;
+        if (thread.nativeSourceDirty || !thread.sourceReady || nativeHistorySignature(turns) !== thread.nativeHistorySignature) {
           thread.sourceReady = false;
           // A successful periodic read is committed with its buffered notifications below.
           // Publishing the transient rebuild state here makes every native check look like
           // a source failure to the phone and starts unnecessary checkpoint recovery.
-          if (!this.#replayTurns(thread, { turns })) {
+          if (!this.#replayTurns(thread, turns)) {
             this.#setCompaction(thread, "unavailable");
             this.#touchSource(thread);
             throw new Error(thread.historyError ?? "codex_reconcile_failed");
@@ -3786,7 +4165,7 @@ export class CodexRuntime implements AgentBackend {
         await this.#server.request("thread/revert", { threadId: thread.id, beforeTurnId });
         const turns = await this.#listAllTurns(thread.id);
         if (!this.#isCurrentReconcile(thread, generation)) return;
-        const replayed = this.#replayTurns(thread, { turns }, true);
+        const replayed = this.#replayTurns(thread, turns, true);
         if (!this.#isCurrentReconcile(thread, generation)) return;
         if (!replayed) {
           thread.sourceReady = false;
@@ -3915,7 +4294,7 @@ export class CodexRuntime implements AgentBackend {
     });
     forked.modelProvider = typeof result.modelProvider === "string" ? result.modelProvider : thread.modelProvider;
     forked.permissions = codexPermissions(result);
-    if (forked.permissions) this.#effectiveSettings.set(forked.id, object(result));
+    if (forked.permissions) this.#rememberSettings(forked.id, object(result));
     this.#threads.set(id, forked);
     if (isDesktopAppServer(this.#server)) {
       this.#desktopThreads.add(id);
@@ -4147,6 +4526,7 @@ export class CodexRuntime implements AgentBackend {
       this.#desktopSuppressed.set(threadId, "idle");
     }
     if (method === "thread/started" || method === "thread/status/changed" || method === "turn/started") {
+      if (threadId) this.#legacyDesktopProbes.delete(threadId);
       void this.#refreshDesktopThreads().catch(error => this.#options.log?.(`Codex 桌面会话发现失败：${describeError(error)}`));
     }
   }
@@ -4205,17 +4585,21 @@ export class CodexRuntime implements AgentBackend {
     thread.tuiAttachNotifications = new CodexNotificationBuffer();
     const generation = ++thread.reconcileGeneration;
     const attaching = (async () => {
+      let subscribed = false;
       try {
-        const result = object(await this.#server.request("thread/resume", { threadId: thread.id }));
+        if (thread.desktopRelease) await thread.desktopRelease;
         if (!this.#isCurrentReconcile(thread, generation)) return;
+        const result = object(await this.#server.request("thread/resume", { threadId: thread.id }));
         const snapshot = object(result.thread);
         if (snapshot.id !== thread.id) throw new Error("app-server 的 thread/resume 响应缺少匹配的 thread.id");
+        subscribed = true;
+        if (!this.#isCurrentReconcile(thread, generation)) return;
         if (typeof snapshot.cwd === "string") thread.cwd = snapshot.cwd;
         const nativeName = codexObservedThreadName(snapshot);
         if (nativeName !== undefined) thread.name = nativeName;
         this.#applyNativeSettings(thread, result);
         thread.permissions = codexPermissions(result) ?? thread.permissions;
-        if (codexPermissions(result)) this.#effectiveSettings.set(thread.id, result);
+        if (codexPermissions(result)) this.#rememberSettings(thread.id, result);
         await this.#hydrateNativeHistory(thread, snapshot, generation);
         if (!this.#isCurrentReconcile(thread, generation)) return;
         const status = object(snapshot.status);
@@ -4245,8 +4629,10 @@ export class CodexRuntime implements AgentBackend {
         if (this.#threads.get(thread.id) === thread) {
           if (!this.#isCurrentReconcile(thread, generation)) {
             for (const notification of notifications) this.#bufferNotification(thread, thread.reconcileNotifications, notification);
-            thread.tuiAttachPending = false;
-            this.#reconcileNativeHistory(thread, "attach_invalidated");
+            if (subscribed) {
+              thread.tuiAttachPending = false;
+              this.#reconcileNativeHistory(thread, "attach_invalidated");
+            }
           } else {
             // Notifications may arrive ahead of the resume response. Apply them after replay
             // so a newer item, permission or turn state cannot be erased by that snapshot.
@@ -4283,14 +4669,12 @@ export class CodexRuntime implements AgentBackend {
           }));
         } catch (error) {
           const thread = this.#threads.get(threadId);
-          const message = describeError(error);
-          const emptyHistory = `thread ${threadId} is not materialized yet; thread/turns/list is unavailable before first user message`;
           // Codex explicitly reports an empty, pre-message thread as an RPC error.
           // Never turn a failed pagination/read of existing history into an empty graph.
           if (cursor === undefined && previous === undefined && thread !== undefined
             && thread.entries.length === 0 && thread.itemOrder.length === 0
             && thread.turnId === undefined && !thread.turnInProgress
-            && (message === emptyHistory || message === `${emptyHistory}（code=-32600）`)) return [];
+            && isUnmaterializedHistory(threadId, error)) return [];
           throw error;
         }
         if (!Array.isArray(page.data) || page.data.some(value => {
@@ -4370,7 +4754,7 @@ export class CodexRuntime implements AgentBackend {
       const permissions = codexPermissions(settings);
       if (permissions !== undefined) {
         this.#observedSettings.set(threadId, permissions);
-        this.#effectiveSettings.set(threadId, settings);
+        this.#rememberSettings(threadId, settings);
         const pending = this.#permissionUpdates.get(threadId);
         if (pending && pending.selections.every((item) => codexPermissionSelectionMatches(settings, item.name, item.value))) pending.resolve();
       }
@@ -4396,6 +4780,9 @@ export class CodexRuntime implements AgentBackend {
       this.#desktopSuppressed.set(threadId, "active");
       this.#deactivateThread(threadId, "Codex 桌面会话已关闭");
       return;
+    }
+    if (method === "thread/reverted" && typeof threadId === "string") {
+      this.#fenceBotHistory(threadId);
     }
     const thread = typeof threadId === "string" ? this.#threads.get(threadId) : undefined;
     if (thread === undefined) {
@@ -4508,6 +4895,9 @@ export class CodexRuntime implements AgentBackend {
         this.#publishMetadataEvent(thread);
         this.#scheduleQueue(thread);
         if (thread.tuiAttachPending) void this.#attachTuiThread(thread);
+        else if (thread.desktopSubscription === "released" && status.type === "active") {
+          void this.#resumeDesktopSubscription(thread).catch(error => this.#options.log?.(describeError(error)));
+        }
         return;
       }
       case "item/started": {
@@ -5534,7 +5924,7 @@ export class CodexRuntime implements AgentBackend {
     for (const thread of this.#threads.values()) if (this.runtimeIdFor(thread.id) === runtimeId) {
       this.#refreshTurnConfiguration(thread);
       thread.notifications.announce();
-      if (Date.now() - thread.lastNativeCheckAt >= 15_000) void this.#checkNativeSource(thread).catch(() => undefined);
+      if (Date.now() - thread.lastNativeCheckAt >= 15_000) void this.#pollNativeSource(thread).catch(() => undefined);
       if (thread.notifications.snapshot().notifications.some(item => item.code === "codex.sandbox")) void this.#checkSandboxReadiness(thread);
     }
   }
@@ -5605,7 +5995,7 @@ export class CodexRuntime implements AgentBackend {
     };
     this.#applyNativeSettings(thread, threadResult);
     thread.permissions = codexPermissions(threadResult) ?? thread.permissions;
-    if (codexPermissions(threadResult)) this.#effectiveSettings.set(id, object(threadResult));
+    if (codexPermissions(threadResult)) this.#rememberSettings(id, object(threadResult));
     this.#threads.set(id, thread);
 
     await this.#queueReconcile(thread, generation => this.#hydrateNativeHistory(thread, threadJson, generation));
@@ -6051,6 +6441,15 @@ function resultText(value: unknown, canonical = false): string {
   }
 }
 
+function finalCodexReply(items: readonly unknown[]): TranscriptMessage | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = object(items[i]);
+    if (item.phase !== "final_answer" && item.phase !== "finalAnswer") continue;
+    const msg = codexTranscriptItem(item);
+    if (msg?.role === "assistant") return msg;
+  }
+}
+
 function nativeHistorySignature(turns: unknown): string {
   return createHash("sha256").update(resultText(turns, true)).digest("base64url");
 }
@@ -6159,6 +6558,12 @@ function itemClientId(item: Record<string, unknown>, message: ChatMessage): stri
 
 function codexSessionName(value: unknown): string | undefined {
   return typeof value === "string" ? value.trim().slice(0, 256) || undefined : undefined;
+}
+
+function isUnmaterializedHistory(threadId: string, error: unknown): boolean {
+  const message = describeError(error);
+  const emptyHistory = `thread ${threadId} is not materialized yet; thread/turns/list is unavailable before first user message`;
+  return message === emptyHistory || message === `${emptyHistory}（code=-32600）`;
 }
 
 /** Missing is unknown; null/empty in an authoritative thread snapshot is an explicit clear. */
@@ -6411,44 +6816,9 @@ async function readRolloutSummary(info: RolloutFile, scratch: Buffer): Promise<R
   } catch {
     return undefined; // 并发删除/权限问题：跳过这份文件，不拖垮整个目录。
   }
-  let meta: {
-    id?: unknown;
-    cwd?: unknown;
-    timestamp?: unknown;
-    model_provider?: unknown;
-    source?: unknown;
-    originator?: unknown;
-  } | undefined;
-  let firstMessage: string | undefined;
-  let cursor = 0;
-  while (cursor <= head.length) {
-    const nl = head.indexOf("\n", cursor);
-    const line = nl < 0 ? head.slice(cursor) : head.slice(cursor, nl);
-    if (meta === undefined && line.includes('"session_meta"')) {
-      const parsed = parseJsonLine(line);
-      const payload = parsed?.type === "session_meta" && typeof parsed.payload === "object" && parsed.payload !== null
-        ? (parsed.payload as {
-            id?: unknown;
-            cwd?: unknown;
-            timestamp?: unknown;
-            model_provider?: unknown;
-            source?: unknown;
-            originator?: unknown;
-          })
-        : undefined;
-      if (payload !== undefined) meta = payload;
-    }
-    if (firstMessage === undefined && line.includes('"user_message"')) {
-      const parsed = parseJsonLine(line);
-      const payload = parsed?.type === "event_msg" && typeof parsed.payload === "object" && parsed.payload !== null
-        ? (parsed.payload as { message?: unknown })
-        : undefined;
-      const text = payload?.message;
-      if (typeof text === "string" && text.trim().length > 0) firstMessage = text;
-    }
-    if ((meta !== undefined && firstMessage !== undefined) || nl < 0) break;
-    cursor = nl + 1;
-  }
+  const header = parseJsonLine(head.split("\n", 1)[0]!);
+  const meta = header?.type === "session_meta" ? object(header.payload) : undefined;
+  const firstMessage = complete ? projectCodexRollout(head).find(msg => msg.role === "user")?.text : undefined;
   const remember = (summary: RolloutSummaryResult | undefined): RolloutSummaryResult | undefined => {
     rolloutSummaryCache.set(file, { mtimeMs: statMtimeMs, ctimeMs: statCtimeMs, size: statSize, summary });
     if (rolloutSummaryCache.size > MAX_ROLLOUT_SUMMARY_CACHE) {
@@ -6477,7 +6847,7 @@ async function readRolloutSummary(info: RolloutFile, scratch: Buffer): Promise<R
       hostname: localHostname(),
       // 目录预览只当「这条会话是干嘛的」的提示：200 字符足够，整段 firstMessage
       // 会把 session.list 响应撑大（见 #diskCatalog 的尺寸注释）。
-      ...(firstMessage === undefined ? {} : { firstMessage: firstMessage.slice(0, 200) }),
+      ...(firstMessage === undefined ? {} : { firstMessage: clipTranscriptText(firstMessage, 200) }),
       createdAt,
       modifiedAt,
       messageCount: 0,
@@ -6485,17 +6855,6 @@ async function readRolloutSummary(info: RolloutFile, scratch: Buffer): Promise<R
       ...(modelProvider === undefined ? {} : { modelProvider }),
     },
   });
-}
-
-function isCodexSubagentSource(source: unknown, parentThreadId?: unknown): boolean {
-  if (typeof parentThreadId === "string" && parentThreadId.length > 0) return true;
-  if (source === null || typeof source !== "object" || Array.isArray(source)) return false;
-  const record = source as Record<string, unknown>;
-  // Rollout JSON uses snake_case (`subagent`); app-server responses from newer Codex
-  // versions may use the schema's camelCase spelling (`subAgent`). Both identify an
-  // internal child thread, which thread/list excludes from the interactive catalog.
-  return Object.prototype.hasOwnProperty.call(record, "subagent") ||
-    Object.prototype.hasOwnProperty.call(record, "subAgent");
 }
 
 function codexProviderId(value: unknown): string | undefined {

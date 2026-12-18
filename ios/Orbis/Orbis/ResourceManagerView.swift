@@ -109,6 +109,8 @@ struct ResourceManagerView: View {
                                     Text("\(L10n.tr("清理孤儿")) (\(snap.orphanCount))")
                                         .font(.orbisLabel(.semibold))
                                         .foregroundStyle(palette.warning)
+                                        .lineLimit(1)
+                                        .fixedSize()
                                         .frame(minHeight: 48)
                                 }
                                 .buttonStyle(.plain)
@@ -171,11 +173,41 @@ struct ResourceManagerView: View {
             Text(title)
                 .font(.orbisLabel(selected ? .semibold : .regular))
                 .foregroundStyle(selected ? palette.accent : palette.secondary)
-                .padding(.horizontal, 16)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 14)
                 .frame(minHeight: 48)
                 .neuSurface(inset: selected, radius: OrbisRadius.control)
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func rowDivider(_ palette: OrbisPalette) -> some View {
+        palette.outline.opacity(0.6)
+            .frame(height: 1)
+            .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func agentGroupIcon(_ group: AgentResourceGroupUi, palette: OrbisPalette) -> some View {
+        if group.isTerminalGroup {
+            Image(systemName: "terminal")
+                .font(.system(size: 16))
+                .foregroundStyle(palette.warning)
+                .frame(width: 20, height: 20)
+        } else if group.id == "agent:orbisBot" || group.agentKind == "orbisBot" {
+            OrbisBotGlyph(filled: false, size: 18)
+                .foregroundStyle(palette.accent)
+                .frame(width: 20, height: 20)
+        } else if AgentIdentity(kind: group.agentKind) != nil {
+            AgentEmblem(kind: group.agentKind, size: 20, recessed: false)
+        } else {
+            Image(systemName: "cpu")
+                .font(.system(size: 16))
+                .foregroundStyle(palette.accent)
+                .frame(width: 20, height: 20)
+        }
     }
 
     @ViewBuilder
@@ -263,6 +295,8 @@ struct ResourceManagerView: View {
                     Text(L10n.tr("全部结束"))
                         .font(.orbisLabel(.semibold))
                         .foregroundStyle(palette.error)
+                        .lineLimit(1)
+                        .fixedSize()
                         .frame(minHeight: 48)
                 }
                 .buttonStyle(.plain)
@@ -286,96 +320,119 @@ struct ResourceManagerView: View {
                     .foregroundStyle(palette.secondary)
                     .padding(.vertical, 12)
             }
-            ForEach(sorted) { group in
+            ForEach(Array(sorted.enumerated()), id: \.element.id) { index, group in
+                if index > 0 { rowDivider(palette) }
                 let hasChildren = !group.sessions.isEmpty || !group.processes.isEmpty
                 let expanded = expandedIds[group.id] ?? true
                 let svc = group.primaryService
                 let hasMetrics = group.hasLocalMetrics
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Button {
-                            if hasChildren { expandedIds[group.id] = !expanded }
-                        } label: {
-                            HStack(spacing: 10) {
-                                if hasChildren {
-                                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                                        .font(.orbisCaption(.semibold))
+                let hasSparkline = hasMetrics && group.history.count >= 2
+                let hasServiceActions = svc != nil && (svc!.canRestart || svc!.canTerminate)
+                let showSecondaryRow = hasSparkline || hasServiceActions
+                VStack(alignment: .leading, spacing: 2) {
+                    // Primary row: brand icon + name/subtitle + right-aligned metrics/badge (+ chevron)
+                    Button {
+                        if hasChildren { expandedIds[group.id] = !expanded }
+                    } label: {
+                        HStack(spacing: 10) {
+                            agentGroupIcon(group, palette: palette)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(group.isTerminalGroup ? L10n.tr("终端与孤儿进程") : group.label)
+                                    .font(.orbisBody(.semibold))
+                                    .foregroundStyle(palette.text)
+                                    .lineLimit(1)
+                                let subtitle = agentGroupSubtitle(group)
+                                if !subtitle.isEmpty {
+                                    Text(subtitle)
+                                        .font(.orbisCaption())
                                         .foregroundStyle(palette.secondary)
+                                        .lineLimit(1)
                                 }
-                                Image(systemName: group.isTerminalGroup ? "terminal" : "cpu")
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(group.isTerminalGroup ? palette.warning : palette.accent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(group.isTerminalGroup ? L10n.tr("终端与孤儿进程") : group.label)
-                                        .font(.orbisBody(.semibold))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                if hasMetrics {
+                                    Text(formatResourceBytes(group.memoryBytes))
+                                        .font(.orbisLabel(.semibold))
                                         .foregroundStyle(palette.text)
                                         .lineLimit(1)
-                                    let subtitle = agentGroupSubtitle(group)
-                                    if !subtitle.isEmpty {
-                                        Text(subtitle)
-                                            .font(.orbisCaption())
-                                            .foregroundStyle(palette.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer()
-                                if hasMetrics {
-                                    SparklineShape(values: group.history)
-                                        .stroke(group.isTerminalGroup ? palette.warning : palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                                        .frame(width: 56, height: 18)
-                                }
-                                VStack(alignment: .trailing, spacing: 2) {
-                                    if hasMetrics {
-                                        Text(formatResourceBytes(group.memoryBytes)).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
-                                        Text(formatResourceCpu(group.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
-                                    } else {
-                                        Text(group.fallbackBadgeText)
-                                            .font(.orbisCaption(.semibold))
-                                            .foregroundStyle(palette.secondary)
-                                    }
+                                        .fixedSize()
+                                    Text(formatResourceCpu(group.cpuPercent))
+                                        .font(.orbisCaption())
+                                        .foregroundStyle(palette.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                } else {
+                                    Text(group.fallbackBadgeText)
+                                        .font(.orbisCaption(.semibold))
+                                        .foregroundStyle(palette.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize()
                                 }
                             }
-                            .frame(minHeight: 52)
-                            .contentShape(Rectangle())
+                            if hasChildren {
+                                Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(palette.secondary)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .frame(minHeight: 52)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
-                        if let svc, svc.canRestart {
-                            Button {
-                                pendingConfirm = PendingResourceConfirmUi(
-                                    title: L10n.tr("重启 {0}？", svc.label),
-                                    detail: L10n.tr("重启期间相关会话连接会短暂重连。"),
-                                    action: ["kind": "restart_service", "serviceId": svc.id],
-                                    destructive: false
-                                )
-                            } label: {
-                                Text(L10n.tr("重启"))
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 6)
-                                    .frame(minHeight: 48)
+                    // Secondary row: sparkline trend + service action buttons (never crowds group title)
+                    if showSecondaryRow {
+                        HStack(spacing: 8) {
+                            if hasSparkline {
+                                SparklineShape(values: group.history)
+                                    .stroke(group.isTerminalGroup ? palette.warning : palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                                    .frame(width: 88, height: 20)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(store.resourceActionBusy)
-                        }
-                        if let svc, svc.canTerminate {
-                            Button {
-                                pendingConfirm = PendingResourceConfirmUi(
-                                    title: L10n.tr("结束 {0}？", svc.label),
-                                    detail: L10n.tr("停止后将在下次打开会话时按需启动。"),
-                                    action: ["kind": "terminate_service", "serviceId": svc.id],
-                                    destructive: true
-                                )
-                            } label: {
-                                Text(L10n.tr("结束"))
-                                    .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(palette.error)
-                                    .padding(.horizontal, 6)
-                                    .frame(minHeight: 48)
+                            Spacer()
+                            if let svc, svc.canRestart {
+                                Button {
+                                    pendingConfirm = PendingResourceConfirmUi(
+                                        title: L10n.tr("重启 {0}？", svc.label),
+                                        detail: L10n.tr("重启期间相关会话连接会短暂重连。"),
+                                        action: ["kind": "restart_service", "serviceId": svc.id],
+                                        destructive: false
+                                    )
+                                } label: {
+                                    Text(L10n.tr("重启"))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .padding(.horizontal, 8)
+                                        .frame(minHeight: 48)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.resourceActionBusy)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(store.resourceActionBusy)
+                            if let svc, svc.canTerminate {
+                                Button {
+                                    pendingConfirm = PendingResourceConfirmUi(
+                                        title: L10n.tr("结束 {0}？", svc.label),
+                                        detail: L10n.tr("停止后将在下次打开会话时按需启动。"),
+                                        action: ["kind": "terminate_service", "serviceId": svc.id],
+                                        destructive: true
+                                    )
+                                } label: {
+                                    Text(L10n.tr("结束"))
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(palette.error)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                        .padding(.horizontal, 8)
+                                        .frame(minHeight: 48)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(store.resourceActionBusy)
+                            }
                         }
+                        .padding(.leading, 30)
+                        .padding(.bottom, hasServiceActions ? 0 : 4)
                     }
 
                     if hasChildren && expanded {
@@ -409,8 +466,10 @@ struct ResourceManagerView: View {
                                         VStack(alignment: .trailing, spacing: 2) {
                                             Text(formatResourceBytes(sess.memoryBytes))
                                                 .font(.orbisCaption(.semibold)).foregroundStyle(palette.text)
+                                                .lineLimit(1).fixedSize()
                                             Text(formatResourceCpu(sess.cpuPercent))
                                                 .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                                                .lineLimit(1).fixedSize()
                                         }
                                     }
                                     if sess.canTerminate {
@@ -428,6 +487,8 @@ struct ResourceManagerView: View {
                                             Text(L10n.tr("结束"))
                                                 .font(.orbisCaption(.semibold))
                                                 .foregroundStyle(palette.error)
+                                                .lineLimit(1)
+                                                .fixedSize()
                                                 .padding(.horizontal, 8)
                                                 .frame(minHeight: 48)
                                         }
@@ -435,7 +496,7 @@ struct ResourceManagerView: View {
                                         .disabled(store.resourceActionBusy)
                                     }
                                 }
-                                .padding(.leading, 22)
+                                .padding(.leading, 30)
                             }
 
                             ForEach(group.processes) { proc in
@@ -452,8 +513,12 @@ struct ResourceManagerView: View {
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     VStack(alignment: .trailing, spacing: 2) {
-                                        Text(formatResourceBytes(proc.memoryBytes)).font(.orbisCaption(.semibold)).foregroundStyle(palette.text)
-                                        Text(formatResourceCpu(proc.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                                        Text(formatResourceBytes(proc.memoryBytes))
+                                            .font(.orbisCaption(.semibold)).foregroundStyle(palette.text)
+                                            .lineLimit(1).fixedSize()
+                                        Text(formatResourceCpu(proc.cpuPercent))
+                                            .font(.orbisCaption()).foregroundStyle(palette.secondary)
+                                            .lineLimit(1).fixedSize()
                                     }
                                     if proc.canTerminate {
                                         Button {
@@ -467,6 +532,8 @@ struct ResourceManagerView: View {
                                             Text(L10n.tr("结束"))
                                                 .font(.orbisCaption(.semibold))
                                                 .foregroundStyle(palette.error)
+                                                .lineLimit(1)
+                                                .fixedSize()
                                                 .padding(.horizontal, 8)
                                                 .frame(minHeight: 48)
                                         }
@@ -474,9 +541,10 @@ struct ResourceManagerView: View {
                                         .disabled(store.resourceActionBusy)
                                     }
                                 }
-                                .padding(.leading, 22)
+                                .padding(.leading, 30)
                             }
                         }
+                        .padding(.bottom, 4)
                     }
                 }
                 .padding(.vertical, 4)
@@ -488,17 +556,35 @@ struct ResourceManagerView: View {
                 hostExpanded.toggle()
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: hostExpanded ? "chevron.down" : "chevron.right").font(.orbisCaption(.semibold)).foregroundStyle(palette.secondary)
-                    Image(systemName: "laptopcomputer").font(.system(size: 16)).foregroundStyle(palette.accent)
-                    Text(L10n.tr("电脑端服务")).font(.orbisBody(.semibold)).foregroundStyle(palette.text)
-                    Spacer()
-                    SparklineShape(values: snap.hostSelf.history)
-                        .stroke(palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-                        .frame(width: 56, height: 18)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(formatResourceBytes(snap.hostSelf.total.memoryBytes)).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
-                        Text(formatResourceCpu(snap.hostSelf.total.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 16))
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 20, height: 20)
+                    Text(L10n.tr("电脑端服务"))
+                        .font(.orbisBody(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if snap.hostSelf.history.count >= 2 {
+                        SparklineShape(values: snap.hostSelf.history)
+                            .stroke(palette.accent, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                            .frame(width: 56, height: 18)
                     }
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(formatResourceBytes(snap.hostSelf.total.memoryBytes))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(palette.text)
+                            .lineLimit(1)
+                            .fixedSize()
+                        Text(formatResourceCpu(snap.hostSelf.total.cpuPercent))
+                            .font(.orbisCaption())
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    Image(systemName: hostExpanded ? "chevron.down" : "chevron.right")
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.secondary)
                 }
                 .frame(minHeight: 52)
                 .contentShape(Rectangle())
@@ -550,16 +636,19 @@ struct ResourceManagerView: View {
 
     @ViewBuilder
     private func sliceRow(title: String, slice: HostSelfSliceUi, palette: OrbisPalette) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(slice.pid != nil ? "\(title) (PID \(slice.pid!))" : title)
                 .font(.orbisCaption())
                 .foregroundStyle(palette.secondary)
+                .lineLimit(1)
             Spacer()
             Text("\(formatResourceCpu(slice.cpuPercent))  \(formatResourceBytes(slice.memoryBytes))")
                 .font(.orbisCaption(.semibold))
                 .foregroundStyle(palette.text)
+                .lineLimit(1)
+                .fixedSize()
         }
-        .padding(.leading, 24)
+        .padding(.leading, 30)
     }
 
     @ViewBuilder
@@ -577,6 +666,8 @@ struct ResourceManagerView: View {
                         Text(activeSelected.count == terminable.count ? L10n.tr("取消全选") : L10n.tr("全选"))
                             .font(.orbisLabel(.semibold))
                             .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                            .fixedSize()
                             .frame(minHeight: 48)
                     }
                     .buttonStyle(.plain)
@@ -595,6 +686,8 @@ struct ResourceManagerView: View {
                             Text("\(L10n.tr("结束已选")) (\(activeSelected.count))")
                                 .font(.orbisLabel(.semibold))
                                 .foregroundStyle(palette.error)
+                                .lineLimit(1)
+                                .fixedSize()
                                 .frame(minHeight: 48)
                         }
                         .buttonStyle(.plain)
@@ -610,7 +703,8 @@ struct ResourceManagerView: View {
                     .padding(.vertical, 12)
             }
 
-            ForEach(snap.processes) { proc in
+            ForEach(Array(snap.processes.enumerated()), id: \.element.id) { index, proc in
+                if index > 0 { rowDivider(palette) }
                 HStack(spacing: 10) {
                     if proc.canTerminate {
                         Button {
@@ -633,8 +727,16 @@ struct ResourceManagerView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     VStack(alignment: .trailing, spacing: 2) {
-                        Text(formatResourceBytes(proc.memoryBytes)).font(.orbisLabel(.semibold)).foregroundStyle(palette.text)
-                        Text(formatResourceCpu(proc.cpuPercent)).font(.orbisCaption()).foregroundStyle(palette.secondary)
+                        Text(formatResourceBytes(proc.memoryBytes))
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(palette.text)
+                            .lineLimit(1)
+                            .fixedSize()
+                        Text(formatResourceCpu(proc.cpuPercent))
+                            .font(.orbisCaption())
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                     if proc.canTerminate {
                         Button {
@@ -648,6 +750,8 @@ struct ResourceManagerView: View {
                             Text(L10n.tr("结束"))
                                 .font(.orbisLabel(.semibold))
                                 .foregroundStyle(palette.error)
+                                .lineLimit(1)
+                                .fixedSize()
                                 .frame(minHeight: 48)
                         }
                         .buttonStyle(.plain)
