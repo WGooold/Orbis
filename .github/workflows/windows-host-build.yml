@@ -227,6 +227,16 @@ jobs:
             } finally {
               if (!$background.HasExited) { $background.Kill(); $background.WaitForExit() }
             }
+            # A process outside the install tree can lock a late Qt DLL. No earlier file may change.
+            $style = Join-Path $installDir 'styles\qmodernwindowsstyle.dll'
+            $sentinel = Join-Path $runtime 'packages\host\dist\desktop-bridge.js'
+            [IO.File]::WriteAllText($sentinel, '// old bridge')
+            $lock = [IO.File]::Open($style, 'Open', 'Read', 'Read')
+            try {
+              $lockLog = Join-Path $smokeDir 'locked-style.log'
+              Invoke-Setup -Arguments ($installArgs + @('/ORBISHOSTCLOSED=1',('/LOG="' + $lockLog + '"'))) -TimeoutSeconds 45 -LogPath $lockLog -ExpectedBlocker 'styles\qmodernwindowsstyle.dll'
+              if ([IO.File]::ReadAllText($sentinel) -ne '// old bridge') { throw 'Setup overwrote the bridge before detecting the DLL lock' }
+            } finally { $lock.Dispose() }
             # HOST-UPDATE-05: an in-app update launches setup right before the old Host process finishes exiting.
             $exiting = Start-Process -FilePath $node -ArgumentList @('-e', 'setTimeout(()=>process.exit(0),1500)') -WindowStyle Hidden -PassThru
             $waitPidLog = Join-Path $smokeDir 'waitpid-upgrade.log'

@@ -28,6 +28,7 @@ RestartApplications=no
 
 [Files]
 Source: "inspect-installation.ps1"; Flags: dontcopy
+Source: "{#NativeList}"; Flags: dontcopy
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs overwritereadonly uninsremovereadonly
 
 [Tasks]
@@ -90,7 +91,7 @@ begin
   end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function PrepareOldHost: String;
 var
   ExitCode, Inspection, WaitPid: Integer;
   InstalledHost, Details, ShellDetails: String;
@@ -143,6 +144,52 @@ begin
     Result := '仍有后台运行，未覆盖文件。请关闭以下进程后重试：' + #13#10 + Details
   else if Inspection <> 0 then
     Result := '无法确认剩余后台是否已退出，未覆盖文件。' + #13#10 + Details;
+end;
+
+function NativeAttributes(Path: String): LongWord;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function OpenForReplacement(Path: String; Access, Share, Security, Disposition, Flags, Template: LongWord): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseNativeHandle(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+const
+  DeleteAccess = $10000;
+  WriteAccess = $40000000;
+  ShareAll = 7;
+  OpenExisting = 3;
+  ReadOnlyAttribute = 1;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Files: TArrayOfString;
+  I: Integer;
+  Path: String;
+  Handle: THandle;
+  Access: LongWord;
+begin
+  Result := PrepareOldHost;
+  if (Result <> '') or not DirExists(ExpandConstant('{app}')) then Exit;
+
+  { Inno rollback removes new modules but does not restore overwritten ones. Probe before copying. }
+  Result := '无法检查 Host 程序文件，未覆盖安装。';
+  if not FileExists(ExpandConstant('{tmp}\host-native.txt')) then
+    ExtractTemporaryFile('host-native.txt');
+  if not LoadStringsFromFile(ExpandConstant('{tmp}\host-native.txt'), Files) or (GetArrayLength(Files) = 0) then Exit;
+  for I := 0 to GetArrayLength(Files) - 1 do begin
+    Path := AddBackslash(ExpandConstant('{app}')) + Files[I];
+    if not FileExists(Path) then Continue;
+    Access := DeleteAccess;
+    if (NativeAttributes(Path) and ReadOnlyAttribute) = 0 then Access := Access or WriteAccess;
+    Handle := OpenForReplacement(Path, Access, ShareAll, 0, OpenExisting, 0, 0);
+    if Handle = THandle(-1) then begin
+      Result := '无法替换文件：' + Files[I] + '。未覆盖安装，请关闭占用程序或检查权限后重试。';
+      Log(Result);
+      Exit;
+    end;
+    CloseNativeHandle(Handle);
+  end;
+  Result := '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

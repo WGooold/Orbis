@@ -194,7 +194,11 @@ try {
                         if ($LASTEXITCODE -eq 0) { $installerDrive = $candidate; break }
                     }
                     if (!$installerDrive) { throw 'No drive letter available for installer staging' }
-                    & $InnoCompiler '/Qp' "/DStageDir=$installerDrive" "/DOutputDir=$releaseRoot" "$repoRoot\packages\windows-host\installer\OrbisHost.iss"
+                    $nativeList = Join-Path $buildDir 'host-native.txt'
+                    $nativeFiles = Get-ChildItem -LiteralPath $stage -Recurse -File -Include '*.exe','*.dll','*.node' |
+                        ForEach-Object { [IO.Path]::GetRelativePath($stage, $_.FullName) }
+                    [IO.File]::WriteAllLines($nativeList, [string[]]$nativeFiles, [Text.Encoding]::UTF8)
+                    & $InnoCompiler '/Qp' "/DNativeList=$nativeList" "/DStageDir=$installerDrive" "/DOutputDir=$releaseRoot" "$repoRoot\packages\windows-host\installer\OrbisHost.iss"
                     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
                 } finally {
                     if ($installerDrive) { & "$env:SystemRoot\System32\subst.exe" $installerDrive /D }
