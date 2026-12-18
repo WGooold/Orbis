@@ -1,0 +1,2064 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Darwin
+import Foundation
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+import VideoToolbox
+
+// MARK: - Constants & Wire Protocol
+
+private let kOrhMagic: [UInt8] = [0x4F, 0x52, 0x48] // "ORH"
+private let kOrbdMagic: [UInt8] = [0x4F, 0x52, 0x42, 0x44] // "ORBD"
+private let kPacketKindJson: UInt8 = 1
+private let kPacketKindMedia: UInt8 = 2
+private let kCodecH264: UInt8 = 1
+private let kCodecJpeg: UInt8 = 2
+private let kMaxPacketPayloadBytes = 8_388_608
+private let kOrbdHeaderBytes = 20
+private let kMaxMediaFrameBytes = 960 * 1024 // Matches REMOTE_DESKTOP_MAX_FRAME_BYTES in protocol
+private let kMaxScreenshotBytes = 2_500_000
+
+private struct HelperError: Error {
+    let code: String
+}
+
+private func monotonicMillis() -> UInt64 {
+    var info = mach_timebase_info_data_t()
+    mach_timebase_info(&info)
+    let ticks = mach_absolute_time()
+    let nanos = (ticks / UInt64(max(1, info.denom))) * UInt64(info.numer) +
+        ((ticks % UInt64(max(1, info.denom))) * UInt64(info.numer)) / UInt64(max(1, info.denom))
+    return nanos / 1_000_000
+}
+
+private func buildOrbdFrame(
+    codec: UInt8,
+    keyframe: Bool,
+    width: Int,
+    height: Int,
+    scalePercent: Int,
+    seq: UInt32,
+    timestampMs: UInt32,
+    encoded: Data
+) -> Data? {
+    guard width >= 1, width <= 65_535,
+          height >= 1, height <= 65_535,
+          scalePercent >= 1, scalePercent <= 65_535,
+          !encoded.isEmpty,
+          encoded.count + kOrbdHeaderBytes <= kMaxMediaFrameBytes else {
+        return nil
+    }
+    var out = Data(capacity: kOrbdHeaderBytes + encoded.count)
+    out.append(contentsOf: kOrbdMagic)
+    out.append(codec)
+    out.append(keyframe ? 1 : 0)
+    let w = UInt16(width)
+    let h = UInt16(height)
+    let s = UInt16(scalePercent)
+    out.append(UInt8((w >> 8) & 0xFF))
+    out.append(UInt8(w & 0xFF))
+    out.append(UInt8((h >> 8) & 0xFF))
+    out.append(UInt8(h & 0xFF))
+    out.append(UInt8((s >> 8) & 0xFF))
+    out.append(UInt8(s & 0xFF))
+    out.append(UInt8((seq >> 24) & 0xFF))
+    out.append(UInt8((seq >> 16) & 0xFF))
+    out.append(UInt8((seq >> 8) & 0xFF))
+    out.append(UInt8(seq & 0xFF))
+    out.append(UInt8((timestampMs >> 24) & 0xFF))
+    out.append(UInt8((timestampMs >> 16) & 0xFF))
+    out.append(UInt8((timestampMs >> 8) & 0xFF))
+    out.append(UInt8(timestampMs & 0xFF))
+    out.append(encoded)
+    return out
+}
+
+private func buildOrhPacket(kind: UInt8, payload: Data) -> Data? {
+    guard !payload.isEmpty, payload.count <= kMaxPacketPayloadBytes else {
+        return nil
+    }
+    let len = UInt32(payload.count)
+    var packet = Data(capacity: 8 + payload.count)
+    packet.append(contentsOf: kOrhMagic)
+    packet.append(kind)
+    packet.append(UInt8((len >> 24) & 0xFF))
+    packet.append(UInt8((len >> 16) & 0xFF))
+    packet.append(UInt8((len >> 8) & 0xFF))
+    packet.append(UInt8(len & 0xFF))
+    packet.append(payload)
+    return packet
+}
+
+// MARK: - Thread-Safe Binary Packet Writer
+
+private final class PacketWriter: @unchecked Sendable {
+    private let fd: Int32
+    private let lock = NSLock()
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    func sendRawPacket(kind: UInt8, payload: Data) {
+        guard let packet = buildOrhPacket(kind: kind, payload: payload) else {
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        packet.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            let total = rawBuf.count
+            while written < total {
+                let n = Darwin.write(fd, base.advanced(by: written), total - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    func sendJsonObject(_ obj: [String: Any]) {
+        guard JSONSerialization.isValidJSONObject(obj),
+              let data = try? JSONSerialization.data(withJSONObject: obj, options: []) else {
+            return
+        }
+        sendRawPacket(kind: kPacketKindJson, payload: data)
+    }
+
+    func sendOk(id: String, result: Any) {
+        sendJsonObject([
+            "id": id,
+            "ok": true,
+            "result": result,
+        ])
+    }
+
+    func sendError(id: String, error: String) {
+        sendJsonObject([
+            "id": id,
+            "ok": false,
+            "error": error,
+        ])
+    }
+
+    func sendMedia(
+        codec: UInt8,
+        keyframe: Bool,
+        width: Int,
+        height: Int,
+        scalePercent: Int,
+        seq: UInt32,
+        timestampMs: UInt32,
+        encoded: Data
+    ) -> Bool {
+        guard let orbd = buildOrbdFrame(
+            codec: codec,
+            keyframe: keyframe,
+            width: width,
+            height: height,
+            scalePercent: scalePercent,
+            seq: seq,
+            timestampMs: timestampMs,
+            encoded: encoded
+        ) else {
+            return false
+        }
+        sendRawPacket(kind: kPacketKindMedia, payload: orbd)
+        return true
+    }
+}
+
+// MARK: - Display Enumeration
+
+private struct DisplayInfo {
+    let cgId: CGDirectDisplayID
+    let id: String
+    let name: String
+    let width: Int
+    let height: Int
+    let physicalWidth: Int
+    let physicalHeight: Int
+    let scaleFactor: Double
+    let originX: Int
+    let originY: Int
+    let isPrimary: Bool
+
+    var scalePercent: Int {
+        return max(1, min(65_535, Int((scaleFactor * 100.0).rounded())))
+    }
+
+    func toDict() -> [String: Any] {
+        return [
+            "id": id,
+            "name": name,
+            "width": width,
+            "height": height,
+            "physicalWidth": physicalWidth,
+            "physicalHeight": physicalHeight,
+            "scaleFactor": scaleFactor,
+            "originX": originX,
+            "originY": originY,
+            "isPrimary": isPrimary,
+        ]
+    }
+}
+
+private func runOnMainSync<T>(_ block: () -> T) -> T {
+    if Thread.isMainThread {
+        return block()
+    }
+    return DispatchQueue.main.sync(execute: block)
+}
+
+private func enumerateDisplays() -> [DisplayInfo] {
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+        return []
+    }
+    let capacity = Int(min(count, 16))
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetActiveDisplayList(count, &ids, &count) == .success else {
+        return []
+    }
+
+    let screenMetadata: [CGDirectDisplayID: (name: String, scale: Double)] = runOnMainSync {
+        var map: [CGDirectDisplayID: (String, Double)] = [:]
+        for screen in NSScreen.screens {
+            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+                let did = CGDirectDisplayID(num.uint32Value)
+                map[did] = (screen.localizedName, Double(screen.backingScaleFactor))
+            }
+        }
+        return map
+    }
+
+    let mainId = CGMainDisplayID()
+    var result: [DisplayInfo] = []
+    var sawPrimary = false
+
+    for i in 0..<min(Int(count), capacity) {
+        let did = ids[i]
+        let bounds = CGDisplayBounds(did)
+        let logicalW = max(1, min(32_768, Int(bounds.width.rounded())))
+        let logicalH = max(1, min(32_768, Int(bounds.height.rounded())))
+        let origX = max(-131_072, min(131_072, Int(bounds.origin.x.rounded())))
+        let origY = max(-131_072, min(131_072, Int(bounds.origin.y.rounded())))
+
+        let meta = screenMetadata[did]
+        var physW = logicalW
+        var physH = logicalH
+        if let mode = CGDisplayCopyDisplayMode(did), mode.pixelWidth > 0, mode.pixelHeight > 0 {
+            physW = mode.pixelWidth
+            physH = mode.pixelHeight
+        } else if let scale = meta?.scale, scale > 0 {
+            physW = Int((Double(logicalW) * scale).rounded())
+            physH = Int((Double(logicalH) * scale).rounded())
+        }
+        physW = max(1, min(65_536, physW))
+        physH = max(1, min(65_536, physH))
+
+        let rawScale = Double(physW) / Double(logicalW)
+        let scale = max(0.25, min(16.0, (rawScale * 100.0).rounded() / 100.0))
+
+        let rawName = (meta?.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = rawName.isEmpty ? "Display \(i + 1)" : String(rawName.prefix(256))
+        let isPrimary = (did == mainId) || (CGDisplayIsMain(did) != 0)
+        if isPrimary {
+            sawPrimary = true
+        }
+
+        result.append(DisplayInfo(
+            cgId: did,
+            id: String(did),
+            name: name,
+            width: logicalW,
+            height: logicalH,
+            physicalWidth: physW,
+            physicalHeight: physH,
+            scaleFactor: scale,
+            originX: origX,
+            originY: origY,
+            isPrimary: isPrimary
+        ))
+    }
+
+    if !sawPrimary, !result.isEmpty {
+        let first = result[0]
+        result[0] = DisplayInfo(
+            cgId: first.cgId,
+            id: first.id,
+            name: first.name,
+            width: first.width,
+            height: first.height,
+            physicalWidth: first.physicalWidth,
+            physicalHeight: first.physicalHeight,
+            scaleFactor: first.scaleFactor,
+            originX: first.originX,
+            originY: first.originY,
+            isPrimary: true
+        )
+    }
+
+    // Sort primary display first for deterministic indexing
+    result.sort { a, b in
+        if a.isPrimary != b.isPrimary { return a.isPrimary }
+        if a.originX != b.originX { return a.originX < b.originX }
+        return a.originY < b.originY
+    }
+    return result
+}
+
+private func resolveDisplay(displayId: String?, displays: [DisplayInfo]) -> DisplayInfo? {
+    guard !displays.isEmpty else { return nil }
+    guard let raw = displayId?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !raw.isEmpty,
+          raw != "primary" else {
+        return displays.first(where: { $0.isPrimary }) ?? displays.first
+    }
+    if let exact = displays.first(where: { $0.id == raw }) {
+        return exact
+    }
+    if let idx = Int(raw), idx >= 1, idx <= displays.count {
+        return displays[idx - 1]
+    }
+    return nil
+}
+
+// MARK: - Image Utilities & Hashing
+
+private func computeScaledDimensions(srcWidth: Int, srcHeight: Int, maxDimension: Int, forceEven: Bool) -> (Int, Int) {
+    let clampedMax = max(64, maxDimension)
+    let longest = max(srcWidth, srcHeight)
+    var outW = srcWidth
+    var outH = srcHeight
+    if longest > clampedMax, longest > 0 {
+        let ratio = Double(clampedMax) / Double(longest)
+        outW = Int((Double(srcWidth) * ratio).rounded())
+        outH = Int((Double(srcHeight) * ratio).rounded())
+    }
+    if forceEven {
+        outW = max(16, (outW + 1) & ~1)
+        outH = max(16, (outH + 1) & ~1)
+        if outW > clampedMax && clampedMax >= 16 { outW = clampedMax & ~1 }
+        if outH > clampedMax && clampedMax >= 16 { outH = clampedMax & ~1 }
+    } else {
+        outW = max(1, outW)
+        outH = max(1, outH)
+    }
+    return (outW, outH)
+}
+
+private func resizeCGImage(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+    if image.width == width && image.height == height {
+        return image
+    }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return nil
+    }
+    ctx.interpolationQuality = .high
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx.makeImage()
+}
+
+private func encodeCGImage(_ image: CGImage, format: String, quality: Int, maxBytes: Int) -> (data: Data, mimeType: String)? {
+    let isPng = (format.lowercased() == "png")
+    if isPng {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (out as Data, "image/png")
+    }
+
+    var currentQuality = max(15, min(100, quality))
+    while true {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: Double(currentQuality) / 100.0,
+        ]
+        CGImageDestinationAddImage(dest, image, opts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        let data = out as Data
+        if data.count <= maxBytes || currentQuality <= 20 {
+            return (data, "image/jpeg")
+        }
+        currentQuality = max(20, currentQuality - 15)
+    }
+}
+
+private func createBgraPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+    let attrs: [CFString: Any] = [
+        kCVPixelBufferCGImageCompatibilityKey: true,
+        kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+        kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+    ]
+    var pb: CVPixelBuffer?
+    let status = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        width,
+        height,
+        kCVPixelFormatType_32BGRA,
+        attrs as CFDictionary,
+        &pb
+    )
+    return status == kCVReturnSuccess ? pb : nil
+}
+
+private func drawCGImageIntoPixelBuffer(_ image: CGImage, width: Int, height: Int) -> CVPixelBuffer? {
+    guard let pb = createBgraPixelBuffer(width: width, height: height) else {
+        return nil
+    }
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    guard let base = CVPixelBufferGetBaseAddress(pb) else {
+        return nil
+    }
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    guard let ctx = CGContext(
+        data: base,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: bpr,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo
+    ) else {
+        return nil
+    }
+    ctx.interpolationQuality = .medium
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return pb
+}
+
+private func makeCGImageFromPixelBuffer(_ pb: CVPixelBuffer) -> CGImage? {
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    let w = CVPixelBufferGetWidth(pb)
+    let h = CVPixelBufferGetHeight(pb)
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    guard let base = CVPixelBufferGetBaseAddress(pb) else {
+        return nil
+    }
+    let data = Data(bytes: base, count: bpr * h)
+    guard let provider = CGDataProvider(data: data as CFData) else {
+        return nil
+    }
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    return CGImage(
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bitsPerPixel: 32,
+        bytesPerRow: bpr,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo,
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: false,
+        intent: .defaultIntent
+    )
+}
+
+/// Fast FNV-1a 64-bit hash across a dense 64x36 sample grid of BGRA pixels so static screens emit 0 frames.
+private func computePixelBufferHash(_ pb: CVPixelBuffer) -> UInt64 {
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    let w = CVPixelBufferGetWidth(pb)
+    let h = CVPixelBufferGetHeight(pb)
+    guard w > 0, h > 0 else { return 0 }
+
+    var hash: UInt64 = 14_695_981_039_346_656_037
+    let prime: UInt64 = 1_099_511_628_211
+
+    if CVPixelBufferIsPlanar(pb) {
+        let planes = CVPixelBufferGetPlaneCount(pb)
+        for p in 0..<planes {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(pb, p) else { continue }
+            let pw = CVPixelBufferGetWidthOfPlane(pb, p)
+            let ph = CVPixelBufferGetHeightOfPlane(pb, p)
+            let bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, p)
+            let ptr = base.assumingMemoryBound(to: UInt8.self)
+            let stepY = max(1, ph / 36)
+            let stepX = max(1, pw / 64)
+            var y = 0
+            while y < ph {
+                let row = ptr.advanced(by: y * bpr)
+                var x = 0
+                while x < pw {
+                    hash ^= UInt64(row[x])
+                    hash &*= prime
+                    x += stepX
+                }
+                y += stepY
+            }
+        }
+        return hash
+    }
+
+    guard let base = CVPixelBufferGetBaseAddress(pb) else { return 0 }
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    let ptr = base.assumingMemoryBound(to: UInt8.self)
+    let stepY = max(1, h / 48)
+    let stepX = max(1, w / 64)
+    var y = 0
+    while y < h {
+        let row = ptr.advanced(by: y * bpr)
+        var x = 0
+        while x < w {
+            let off = x * 4
+            let px = UInt64(row[off]) | (UInt64(row[off + 1]) << 8) | (UInt64(row[off + 2]) << 16)
+            hash ^= px
+            hash &*= prime
+            x += stepX
+        }
+        y += stepY
+    }
+    return hash
+}
+
+// MARK: - Single-Frame Screenshot Capture
+
+private func normalizeRegion(_ regionDict: [String: Any]?, for display: DisplayInfo) -> CGRect? {
+    guard let r = regionDict,
+          let rx = (r["x"] as? NSNumber)?.doubleValue,
+          let ry = (r["y"] as? NSNumber)?.doubleValue,
+          let rw = (r["width"] as? NSNumber)?.doubleValue,
+          let rh = (r["height"] as? NSNumber)?.doubleValue,
+          rw >= 1, rh >= 1 else {
+        return nil
+    }
+    var localX = rx
+    var localY = ry
+    // Accept either display-local (0..width) or global coordinates on secondary monitors
+    if (localX < 0 || localX >= Double(display.width) || localY < 0 || localY >= Double(display.height)),
+       rx >= Double(display.originX), rx < Double(display.originX + display.width),
+       ry >= Double(display.originY), ry < Double(display.originY + display.height) {
+        localX = rx - Double(display.originX)
+        localY = ry - Double(display.originY)
+    }
+    let clampedX = max(0.0, min(Double(display.width - 1), localX))
+    let clampedY = max(0.0, min(Double(display.height - 1), localY))
+    let clampedW = max(1.0, min(Double(display.width) - clampedX, rw))
+    let clampedH = max(1.0, min(Double(display.height) - clampedY, rh))
+    return CGRect(x: clampedX, y: clampedY, width: clampedW, height: clampedH)
+}
+
+@available(macOS 14.0, *)
+private func captureWithSCScreenshotManager(display: DisplayInfo, localRect: CGRect?, maxDimension: Int) -> CGImage? {
+    final class Box: @unchecked Sendable {
+        var image: CGImage?
+    }
+    let box = Box()
+    let sem = DispatchSemaphore(value: 0)
+    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, err in
+        guard err == nil,
+              let content = content,
+              let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+            sem.signal()
+            return
+        }
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        let srcLogicalRect = localRect ?? CGRect(x: 0, y: 0, width: display.width, height: display.height)
+        if localRect != nil {
+            config.sourceRect = srcLogicalRect
+        }
+        let srcPhysW = max(1, Int((srcLogicalRect.width * display.scaleFactor).rounded()))
+        let srcPhysH = max(1, Int((srcLogicalRect.height * display.scaleFactor).rounded()))
+        let (outW, outH) = computeScaledDimensions(srcWidth: srcPhysW, srcHeight: srcPhysH, maxDimension: maxDimension, forceEven: false)
+        config.width = outW
+        config.height = outH
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = true
+        SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { img, _ in
+            box.image = img
+            sem.signal()
+        }
+    }
+    _ = sem.wait(timeout: .now() + 4.0)
+    return box.image
+}
+
+private func captureScreenshotImage(display: DisplayInfo, localRect: CGRect?, maxDimension: Int) -> CGImage? {
+    if #available(macOS 14.0, *) {
+        if let scImage = captureWithSCScreenshotManager(display: display, localRect: localRect, maxDimension: maxDimension) {
+            return scImage
+        }
+    }
+    let rawImage: CGImage?
+    if let rect = localRect {
+        rawImage = CGDisplayCreateImage(display.cgId, rect: rect)
+    } else {
+        rawImage = CGDisplayCreateImage(display.cgId)
+    }
+    guard let img = rawImage else {
+        return nil
+    }
+    let (outW, outH) = computeScaledDimensions(srcWidth: img.width, srcHeight: img.height, maxDimension: maxDimension, forceEven: false)
+    return resizeCGImage(img, width: outW, height: outH)
+}
+
+// MARK: - Zero-Latency VideoToolbox H.264 Annex-B Encoder
+
+private struct EncodedH264Frame {
+    let data: Data
+    let keyframe: Bool
+    let width: Int
+    let height: Int
+    let nalTypes: [UInt8]
+}
+
+private final class H264AnnexBEncoder: @unchecked Sendable {
+    let width: Int
+    let height: Int
+    private var session: VTCompressionSession?
+    private var bitrateKbps: Int
+    private var maxFps: Int
+    private var frameCounter: Int64 = 0
+    private let onFrame: (EncodedH264Frame) -> Void
+
+    init?(width: Int, height: Int, bitrateKbps: Int, maxFps: Int, onFrame: @escaping (EncodedH264Frame) -> Void) {
+        self.width = max(16, (width + 1) & ~1)
+        self.height = max(16, (height + 1) & ~1)
+        self.bitrateKbps = max(100, min(50_000, bitrateKbps))
+        self.maxFps = max(1, min(60, maxFps))
+        self.onFrame = onFrame
+
+        let spec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableLowLatencyRateControl: kCFBooleanTrue as Any,
+        ]
+        var vtSession: VTCompressionSession?
+        var status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(self.width),
+            height: Int32(self.height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: spec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &vtSession
+        )
+        if status != noErr || vtSession == nil {
+            status = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(self.width),
+                height: Int32(self.height),
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: nil,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: nil,
+                refcon: nil,
+                compressionSessionOut: &vtSession
+            )
+        }
+        guard status == noErr, let s = vtSession else {
+            return nil
+        }
+        self.session = s
+
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        let profileStatus = VTSessionSetProperty(
+            s,
+            key: kVTCompressionPropertyKey_ProfileLevel,
+            value: kVTProfileLevel_H264_Baseline_AutoLevel
+        )
+        if profileStatus != noErr {
+            VTSessionSetProperty(
+                s,
+                key: kVTCompressionPropertyKey_ProfileLevel,
+                value: kVTProfileLevel_H264_Main_AutoLevel
+            )
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        }
+        let maxGop: Int = 3600
+        let maxGopDur: Double = 300.0
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: maxGop as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: maxGopDur as CFNumber)
+        applyRateControl(bitrateKbps: self.bitrateKbps, maxFps: self.maxFps)
+        VTCompressionSessionPrepareToEncodeFrames(s)
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    func applyRateControl(bitrateKbps: Int, maxFps: Int) {
+        guard let s = session else { return }
+        self.bitrateKbps = max(100, min(50_000, bitrateKbps))
+        self.maxFps = max(1, min(60, maxFps))
+        let bps = self.bitrateKbps * 1000
+        let bytesPerSec = max(16_000, min(kMaxMediaFrameBytes - 4096, Int(Double(bps) / 8.0 * 1.5)))
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: self.maxFps as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
+        let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1)]
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+    }
+
+    func encode(pixelBuffer: CVPixelBuffer, forceKeyframe: Bool) -> Bool {
+        guard let s = session else { return false }
+        let idx = frameCounter
+        frameCounter += 1
+        let pts = CMTime(value: idx, timescale: CMTimeScale(max(1, maxFps)))
+        let dur = CMTime(value: 1, timescale: CMTimeScale(max(1, maxFps)))
+
+        var frameProps: CFDictionary? = nil
+        if forceKeyframe || idx == 0 {
+            let dict: [CFString: Any] = [
+                kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any,
+            ]
+            frameProps = dict as CFDictionary
+        }
+
+        let w = self.width
+        let h = self.height
+        let callback = self.onFrame
+        var flagsOut = VTEncodeInfoFlags()
+        let status = VTCompressionSessionEncodeFrame(
+            s,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: dur,
+            frameProperties: frameProps,
+            infoFlagsOut: &flagsOut
+        ) { encodeStatus, _, sampleBuffer in
+            guard encodeStatus == noErr,
+                  let sb = sampleBuffer,
+                  CMSampleBufferDataIsReady(sb),
+                  let converted = H264AnnexBEncoder.convertSampleBufferToAnnexB(sb, width: w, height: h) else {
+                return
+            }
+            callback(converted)
+        }
+        if status == noErr {
+            VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: pts)
+            return true
+        }
+        return false
+    }
+
+    func invalidate() {
+        if let s = session {
+            VTCompressionSessionInvalidate(s)
+            session = nil
+        }
+    }
+
+    private static func convertSampleBufferToAnnexB(_ sampleBuffer: CMSampleBuffer, width: Int, height: Int) -> EncodedH264Frame? {
+        var isKeyframe = true
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+           let first = attachments.first,
+           let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool,
+           notSync {
+            isKeyframe = false
+        }
+
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+            return nil
+        }
+
+        var paramCount: Int = 0
+        var nalHeaderLen: Int32 = 4
+        let paramHeaderStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+            formatDesc,
+            parameterSetIndex: 0,
+            parameterSetPointerOut: nil,
+            parameterSetSizeOut: nil,
+            parameterSetCountOut: &paramCount,
+            nalUnitHeaderLengthOut: &nalHeaderLen
+        )
+        let headerBytes = Int(nalHeaderLen > 0 ? nalHeaderLen : 4)
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+        var parameterSetData = Data()
+        var paramNalTypes: [UInt8] = []
+        if paramHeaderStatus == noErr, paramCount > 0 {
+            for i in 0..<paramCount {
+                var ptr: UnsafePointer<UInt8>?
+                var size: Int = 0
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    formatDesc,
+                    parameterSetIndex: i,
+                    parameterSetPointerOut: &ptr,
+                    parameterSetSizeOut: &size,
+                    parameterSetCountOut: nil,
+                    nalUnitHeaderLengthOut: nil
+                ) == noErr, let p = ptr, size > 0 {
+                    parameterSetData.append(contentsOf: startCode)
+                    parameterSetData.append(p, count: size)
+                    paramNalTypes.append(p[0] & 0x1F)
+                }
+            }
+        }
+
+        let totalLength = CMBlockBufferGetDataLength(blockBuffer)
+        guard totalLength > headerBytes else { return nil }
+        var rawBytes = [UInt8](repeating: 0, count: totalLength)
+        let copyStatus = CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: totalLength, destination: &rawBytes)
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+
+        var bodyData = Data(capacity: totalLength + 64)
+        var sliceNalTypes: [UInt8] = []
+        var offset = 0
+        while offset + headerBytes <= totalLength {
+            var naluLen = 0
+            for b in 0..<headerBytes {
+                naluLen = (naluLen << 8) | Int(rawBytes[offset + b])
+            }
+            offset += headerBytes
+            guard naluLen > 0, offset + naluLen <= totalLength else {
+                break
+            }
+            let nalType = rawBytes[offset] & 0x1F
+            if nalType == 5 {
+                isKeyframe = true
+            }
+            // Avoid duplicating SPS/PPS if we prepend parameterSetData on keyframes
+            if (nalType == 7 || nalType == 8) && !parameterSetData.isEmpty {
+                offset += naluLen
+                continue
+            }
+            bodyData.append(contentsOf: startCode)
+            bodyData.withUnsafeMutableBytes { _ in }
+            rawBytes.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    bodyData.append(base.advanced(by: offset), count: naluLen)
+                }
+            }
+            sliceNalTypes.append(nalType)
+            offset += naluLen
+        }
+
+        guard !bodyData.isEmpty else { return nil }
+        var annexB = Data()
+        var allTypes: [UInt8] = []
+        if isKeyframe && !parameterSetData.isEmpty {
+            annexB.append(parameterSetData)
+            allTypes.append(contentsOf: paramNalTypes)
+        }
+        annexB.append(bodyData)
+        allTypes.append(contentsOf: sliceNalTypes)
+        return EncodedH264Frame(data: annexB, keyframe: isKeyframe, width: width, height: height, nalTypes: allTypes)
+    }
+}
+
+// MARK: - Event-Driven Screen Capture & Stream Controller
+
+@available(macOS 12.3, *)
+private final class SCStreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let onSample: (CMSampleBuffer) -> Void
+
+    init(onSample: @escaping (CMSampleBuffer) -> Void) {
+        self.onSample = onSample
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let first = attachments.first,
+           let rawStatus = first[.status] as? Int,
+           let status = SCFrameStatus(rawValue: rawStatus),
+           status != .complete {
+            return
+        }
+        onSample(sampleBuffer)
+    }
+}
+
+private final class StreamController: @unchecked Sendable {
+    private let writer: PacketWriter
+    private let queue = DispatchQueue(label: "com.orbis.desktop.helper.stream", qos: .userInteractive)
+
+    private var active = false
+    private var display: DisplayInfo?
+    private var codec: String = "h264"
+    private var maxDimension: Int = 1920
+    private var maxFps: Int = 24
+    private var bitrateKbps: Int = 1200
+    private var quality: Int = 68
+    private var targetWidth: Int = 1920
+    private var targetHeight: Int = 1080
+
+    private var seq: UInt32 = 0
+    private var lastFrameHash: UInt64?
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var forceKeyframePending: Bool = true
+    private var minFrameIntervalMs: UInt64 = 41
+    private var lastEmitMs: UInt64 = 0
+
+    private var h264Encoder: H264AnnexBEncoder?
+    private var scStreamRef: AnyObject?
+    private var scOutputRef: AnyObject?
+    private var fallbackTimer: DispatchSourceTimer?
+    private var cursorTimer: DispatchSourceTimer?
+    private var lastCursorKey: String = ""
+
+    init(writer: PacketWriter) {
+        self.writer = writer
+    }
+
+    func start(params: [String: Any]) -> Result<[String: Any], HelperError> {
+        guard CGPreflightScreenCaptureAccess() else {
+            return .failure(HelperError(code: "screen_recording_denied"))
+        }
+        let displays = enumerateDisplays()
+        guard !displays.isEmpty else {
+            return .failure(HelperError(code: "no_displays"))
+        }
+        guard let targetDisplay = resolveDisplay(displayId: params["displayId"] as? String, displays: displays) else {
+            return .failure(HelperError(code: "display_not_found"))
+        }
+
+        let reqCodec = ((params["codec"] as? String) ?? "h264").lowercased()
+        guard reqCodec == "h264" || reqCodec == "jpeg" else {
+            return .failure(HelperError(code: "unsupported_codec"))
+        }
+        let reqMaxDim = max(320, min(3840, (params["maxDimension"] as? NSNumber)?.intValue ?? 1920))
+        let reqMaxFps = max(1, min(60, (params["maxFps"] as? NSNumber)?.intValue ?? 24))
+        let reqBitrate = max(100, min(50_000, (params["bitrateKbps"] as? NSNumber)?.intValue ?? 1200))
+        let reqQuality = max(15, min(95, (params["quality"] as? NSNumber)?.intValue ?? 68))
+
+        return queue.sync { () -> Result<[String: Any], HelperError> in
+            stopLocked()
+            self.display = targetDisplay
+            self.codec = reqCodec
+            self.maxDimension = reqMaxDim
+            self.maxFps = reqMaxFps
+            self.bitrateKbps = reqBitrate
+            self.quality = reqQuality
+            self.minFrameIntervalMs = UInt64(max(1, 1000 / reqMaxFps))
+            self.seq = 0
+            self.lastFrameHash = nil
+            self.lastPixelBuffer = nil
+            self.forceKeyframePending = true
+            self.lastEmitMs = 0
+            self.lastCursorKey = ""
+
+            let (outW, outH) = computeScaledDimensions(
+                srcWidth: targetDisplay.physicalWidth,
+                srcHeight: targetDisplay.physicalHeight,
+                maxDimension: reqMaxDim,
+                forceEven: true
+            )
+            self.targetWidth = outW
+            self.targetHeight = outH
+
+            if reqCodec == "h264" {
+                guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: reqBitrate, maxFps: reqMaxFps) else {
+                    return .failure(HelperError(code: "h264_encoder_init_failed"))
+                }
+                self.h264Encoder = enc
+            }
+
+            self.active = true
+            startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: reqMaxFps)
+            startCursorPollingLocked()
+            scheduleInitialFrameFallbackLocked(display: targetDisplay, width: outW, height: outH)
+
+            return .success([
+                "started": true,
+                "displayId": targetDisplay.id,
+                "codec": reqCodec,
+                "width": outW,
+                "height": outH,
+                "scalePercent": targetDisplay.scalePercent,
+            ])
+        }
+    }
+
+    func configure(params: [String: Any]) -> Result<[String: Any], HelperError> {
+        return queue.sync { () -> Result<[String: Any], HelperError> in
+            guard active, let currentDisplay = display else {
+                return .failure(HelperError(code: "stream_not_active"))
+            }
+
+            var targetDisplay = currentDisplay
+            var needsRestartCapture = false
+
+            if let newDisplayId = params["displayId"] as? String {
+                let displays = enumerateDisplays()
+                guard let resolved = resolveDisplay(displayId: newDisplayId, displays: displays) else {
+                    return .failure(HelperError(code: "display_not_found"))
+                }
+                if resolved.cgId != currentDisplay.cgId {
+                    targetDisplay = resolved
+                    needsRestartCapture = true
+                }
+            }
+
+            if let newMaxDim = (params["maxDimension"] as? NSNumber)?.intValue {
+                let clamped = max(320, min(3840, newMaxDim))
+                if clamped != maxDimension {
+                    maxDimension = clamped
+                    needsRestartCapture = true
+                }
+            }
+
+            if let newFps = (params["maxFps"] as? NSNumber)?.intValue {
+                let clamped = max(1, min(60, newFps))
+                if clamped != maxFps {
+                    maxFps = clamped
+                    minFrameIntervalMs = UInt64(max(1, 1000 / clamped))
+                    updateCaptureFpsLocked(fps: clamped)
+                }
+            }
+
+            if let newBitrate = (params["bitrateKbps"] as? NSNumber)?.intValue {
+                bitrateKbps = max(100, min(50_000, newBitrate))
+            }
+
+            if let newQuality = (params["quality"] as? NSNumber)?.intValue {
+                quality = max(15, min(95, newQuality))
+            }
+
+            let reqKeyframe = (params["requestKeyframe"] as? Bool) ?? false
+            if reqKeyframe {
+                forceKeyframePending = true
+            }
+
+            if needsRestartCapture {
+                stopCaptureBackendLocked()
+                h264Encoder?.invalidate()
+                h264Encoder = nil
+                self.display = targetDisplay
+                let (outW, outH) = computeScaledDimensions(
+                    srcWidth: targetDisplay.physicalWidth,
+                    srcHeight: targetDisplay.physicalHeight,
+                    maxDimension: maxDimension,
+                    forceEven: true
+                )
+                self.targetWidth = outW
+                self.targetHeight = outH
+                self.lastFrameHash = nil
+                self.lastPixelBuffer = nil
+                self.forceKeyframePending = true
+                if codec == "h264" {
+                    guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps) else {
+                        active = false
+                        return .failure(HelperError(code: "h264_encoder_init_failed"))
+                    }
+                    self.h264Encoder = enc
+                }
+                startCaptureBackendLocked(display: targetDisplay, width: outW, height: outH, fps: maxFps)
+                scheduleInitialFrameFallbackLocked(display: targetDisplay, width: outW, height: outH)
+            } else {
+                h264Encoder?.applyRateControl(bitrateKbps: bitrateKbps, maxFps: maxFps)
+                if forceKeyframePending, let cachedPb = lastPixelBuffer {
+                    processCapturedPixelBufferLocked(cachedPb)
+                }
+            }
+
+            return .success([
+                "configured": true,
+                "displayId": targetDisplay.id,
+                "width": targetWidth,
+                "height": targetHeight,
+            ])
+        }
+    }
+
+    func stop() {
+        queue.sync {
+            stopLocked()
+        }
+    }
+
+    private func makeEncoderLocked(width: Int, height: Int, bitrateKbps: Int, maxFps: Int) -> H264AnnexBEncoder? {
+        return H264AnnexBEncoder(width: width, height: height, bitrateKbps: bitrateKbps, maxFps: maxFps) { [weak self] frame in
+            guard let self = self, self.active, let disp = self.display else { return }
+            let ts = UInt32(truncatingIfNeeded: monotonicMillis())
+            let currentSeq = self.seq
+            if self.writer.sendMedia(
+                codec: kCodecH264,
+                keyframe: frame.keyframe,
+                width: frame.width,
+                height: frame.height,
+                scalePercent: disp.scalePercent,
+                seq: currentSeq,
+                timestampMs: ts,
+                encoded: frame.data
+            ) {
+                self.seq &+= 1
+            } else {
+                // Frame exceeded 960 KiB cap; step bitrate down and force a compact IDR next frame
+                self.bitrateKbps = max(150, Int(Double(self.bitrateKbps) * 0.65))
+                self.h264Encoder?.applyRateControl(bitrateKbps: self.bitrateKbps, maxFps: self.maxFps)
+                self.forceKeyframePending = true
+            }
+        }
+    }
+
+    private func startCaptureBackendLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) {
+        if #available(macOS 12.3, *) {
+            if startSCStreamLocked(display: display, width: width, height: height, fps: fps) {
+                return
+            }
+        }
+        startFallbackTimerLocked(display: display, width: width, height: height, fps: fps)
+    }
+
+    private func scheduleInitialFrameFallbackLocked(display: DisplayInfo, width: Int, height: Int) {
+        let startSeq = self.seq
+        queue.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+            guard let self = self,
+                  self.active,
+                  self.seq == startSeq,
+                  self.display?.cgId == display.cgId else {
+                return
+            }
+            if let img = captureScreenshotImage(display: display, localRect: nil, maxDimension: max(width, height)),
+               let pb = drawCGImageIntoPixelBuffer(img, width: width, height: height) {
+                self.processCapturedPixelBufferLocked(pb)
+            }
+        }
+    }
+
+    @available(macOS 12.3, *)
+    private func startSCStreamLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) -> Bool {
+        final class SetupBox: @unchecked Sendable {
+            var stream: SCStream?
+            var bridge: SCStreamOutputBridge?
+            var ok = false
+        }
+        let box = SetupBox()
+        let sem = DispatchSemaphore(value: 0)
+
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, err in
+            guard let self = self,
+                  err == nil,
+                  let content = content,
+                  let scDisplay = content.displays.first(where: { $0.displayID == display.cgId }) else {
+                sem.signal()
+                return
+            }
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+            let config = SCStreamConfiguration()
+            config.width = width
+            config.height = height
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.queueDepth = 3
+            config.showsCursor = true
+
+            let bridge = SCStreamOutputBridge { [weak self] sampleBuffer in
+                guard let self = self,
+                      let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+                self.queue.async {
+                    guard self.active else { return }
+                    self.processCapturedPixelBufferLocked(pb)
+                }
+            }
+            let stream = SCStream(filter: filter, configuration: config, delegate: bridge)
+            do {
+                try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: self.queue)
+                stream.startCapture { startErr in
+                    if startErr == nil {
+                        box.stream = stream
+                        box.bridge = bridge
+                        box.ok = true
+                    }
+                    sem.signal()
+                }
+            } catch {
+                sem.signal()
+            }
+        }
+        _ = sem.wait(timeout: .now() + 4.0)
+        if box.ok, let stream = box.stream, let bridge = box.bridge {
+            self.scStreamRef = stream
+            self.scOutputRef = bridge
+            return true
+        }
+        return false
+    }
+
+    private func startFallbackTimerLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let intervalMs = max(16, 1000 / max(1, fps))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.active else { return }
+            guard let img = CGDisplayCreateImage(display.cgId),
+                  let pb = drawCGImageIntoPixelBuffer(img, width: width, height: height) else {
+                return
+            }
+            self.processCapturedPixelBufferLocked(pb)
+        }
+        self.fallbackTimer = timer
+        timer.resume()
+    }
+
+    private func updateCaptureFpsLocked(fps: Int) {
+        if #available(macOS 12.3, *), let stream = scStreamRef as? SCStream {
+            let config = SCStreamConfiguration()
+            config.width = targetWidth
+            config.height = targetHeight
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.queueDepth = 3
+            config.showsCursor = true
+            stream.updateConfiguration(config) { _ in }
+        }
+        if let timer = fallbackTimer {
+            let intervalMs = max(16, 1000 / max(1, fps))
+            timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
+        }
+    }
+
+    private func processCapturedPixelBufferLocked(_ pb: CVPixelBuffer) {
+        guard active, let disp = display else { return }
+        let nowMs = monotonicMillis()
+        if !forceKeyframePending && (nowMs - lastEmitMs + 2 < minFrameIntervalMs) {
+            return
+        }
+
+        let frameHash = computePixelBufferHash(pb)
+        if !forceKeyframePending, let prevHash = lastFrameHash, prevHash == frameHash {
+            // Static screen: emit 0 frames
+            return
+        }
+
+        lastFrameHash = frameHash
+        lastPixelBuffer = pb
+        lastEmitMs = nowMs
+        let forceIdr = forceKeyframePending
+        forceKeyframePending = false
+
+        if codec == "h264" {
+            _ = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr)
+        } else {
+            guard let cgImg = makeCGImageFromPixelBuffer(pb),
+                  let (jpegData, _) = encodeCGImage(cgImg, format: "jpeg", quality: quality, maxBytes: kMaxMediaFrameBytes - kOrbdHeaderBytes) else {
+                return
+            }
+            let ts = UInt32(truncatingIfNeeded: nowMs)
+            if writer.sendMedia(
+                codec: kCodecJpeg,
+                keyframe: true,
+                width: cgImg.width,
+                height: cgImg.height,
+                scalePercent: disp.scalePercent,
+                seq: seq,
+                timestampMs: ts,
+                encoded: jpegData
+            ) {
+                seq &+= 1
+            }
+        }
+    }
+
+    private func startCursorPollingLocked() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(40), repeating: .milliseconds(67)) // ~15 Hz
+        timer.setEventHandler { [weak self] in
+            self?.pollCursorLocked()
+        }
+        self.cursorTimer = timer
+        timer.resume()
+    }
+
+    private func pollCursorLocked() {
+        guard active, let activeDisp = display else { return }
+        guard let loc = CGEvent(source: nil)?.location else { return }
+        let displays = enumerateDisplays()
+        let containing = displays.first { d in
+            loc.x >= CGFloat(d.originX) && loc.x < CGFloat(d.originX + d.width) &&
+                loc.y >= CGFloat(d.originY) && loc.y < CGFloat(d.originY + d.height)
+        } ?? activeDisp
+
+        let normX = max(0.0, min(1000.0, ((Double(loc.x) - Double(containing.originX)) / Double(max(1, containing.width))) * 1000.0))
+        let normY = max(0.0, min(1000.0, ((Double(loc.y) - Double(containing.originY)) / Double(max(1, containing.height))) * 1000.0))
+        let visible = true
+        let qx = Int((normX * 10.0).rounded())
+        let qy = Int((normY * 10.0).rounded())
+        let key = "\(containing.id):\(qx):\(qy):\(visible)"
+        guard key != lastCursorKey else { return }
+        lastCursorKey = key
+
+        let roundedX = Double(qx) / 10.0
+        let roundedY = Double(qy) / 10.0
+        writer.sendJsonObject([
+            "event": "cursor",
+            "cursor": [
+                "displayId": containing.id,
+                "normX": roundedX,
+                "normY": roundedY,
+                "visible": visible,
+                "shape": "arrow",
+            ],
+        ])
+    }
+
+    private func stopCaptureBackendLocked() {
+        if let timer = fallbackTimer {
+            timer.cancel()
+            fallbackTimer = nil
+        }
+        if #available(macOS 12.3, *), let stream = scStreamRef as? SCStream {
+            stream.stopCapture { _ in }
+        }
+        scStreamRef = nil
+        scOutputRef = nil
+    }
+
+    private func stopLocked() {
+        active = false
+        if let ct = cursorTimer {
+            ct.cancel()
+            cursorTimer = nil
+        }
+        stopCaptureBackendLocked()
+        h264Encoder?.invalidate()
+        h264Encoder = nil
+        lastPixelBuffer = nil
+        lastFrameHash = nil
+        display = nil
+    }
+}
+
+// MARK: - Input Injection (CGEvent)
+
+private final class InputInjector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var heldButtons: Set<String> = []
+
+    func apply(events: [[String: Any]]) -> Result<Int, HelperError> {
+        guard AXIsProcessTrusted() else {
+            return .failure(HelperError(code: "accessibility_denied"))
+        }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let displays = enumerateDisplays()
+        let src = CGEventSource(stateID: .hidSystemState)
+        var applied = 0
+
+        for ev in events {
+            guard let kind = ev["kind"] as? String else { continue }
+            switch kind {
+            case "mouse":
+                if applyMouse(ev, displays: displays, source: src) {
+                    applied += 1
+                }
+            case "key":
+                if applyKey(ev, source: src) {
+                    applied += 1
+                }
+            case "text":
+                if let text = ev["text"] as? String, !text.isEmpty {
+                    applyUnicodeText(text, source: src)
+                    applied += 1
+                }
+            default:
+                break
+            }
+        }
+        return .success(applied)
+    }
+
+    private func modifierFlags(from raw: Any?) -> CGEventFlags {
+        guard let list = raw as? [String] else { return [] }
+        var flags: CGEventFlags = []
+        for item in list {
+            switch item.lowercased() {
+            case "shift": flags.insert(.maskShift)
+            case "ctrl", "control": flags.insert(.maskControl)
+            case "alt", "option": flags.insert(.maskAlternate)
+            case "meta", "cmd", "command", "win", "super": flags.insert(.maskCommand)
+            default: break
+            }
+        }
+        return flags
+    }
+
+    private func resolveMousePoint(_ ev: [String: Any], displays: [DisplayInfo]) -> CGPoint {
+        if let normX = (ev["normX"] as? NSNumber)?.doubleValue,
+           let normY = (ev["normY"] as? NSNumber)?.doubleValue,
+           let disp = resolveDisplay(displayId: ev["displayId"] as? String, displays: displays) {
+            let clampedX = max(0.0, min(1000.0, normX))
+            let clampedY = max(0.0, min(1000.0, normY))
+            let gx = Double(disp.originX) + (clampedX / 1000.0) * Double(max(1, disp.width - 1))
+            let gy = Double(disp.originY) + (clampedY / 1000.0) * Double(max(1, disp.height - 1))
+            return CGPoint(x: gx, y: gy)
+        }
+        let cur = CGEvent(source: nil)?.location ?? .zero
+        if ev["deltaX"] != nil || ev["deltaY"] != nil {
+            let dx = (ev["deltaX"] as? NSNumber)?.doubleValue ?? 0.0
+            let dy = (ev["deltaY"] as? NSNumber)?.doubleValue ?? 0.0
+            var nx = Double(cur.x) + dx
+            var ny = Double(cur.y) + dy
+            if !displays.isEmpty {
+                let minX = Double(displays.map(\.originX).min() ?? 0)
+                let minY = Double(displays.map(\.originY).min() ?? 0)
+                let maxX = Double(displays.map { $0.originX + $0.width - 1 }.max() ?? 1919)
+                let maxY = Double(displays.map { $0.originY + $0.height - 1 }.max() ?? 1079)
+                nx = max(minX, min(maxX, nx))
+                ny = max(minY, min(maxY, ny))
+            }
+            return CGPoint(x: nx, y: ny)
+        }
+        return cur
+    }
+
+    private func buttonTypes(_ buttonName: String) -> (button: CGMouseButton, down: CGEventType, up: CGEventType, drag: CGEventType) {
+        switch buttonName.lowercased() {
+        case "right":
+            return (.right, .rightMouseDown, .rightMouseUp, .rightMouseDragged)
+        case "middle":
+            return (.center, .otherMouseDown, .otherMouseUp, .otherMouseDragged)
+        default:
+            return (.left, .leftMouseDown, .leftMouseUp, .leftMouseDragged)
+        }
+    }
+
+    private func postMouseEvent(
+        source: CGEventSource?,
+        type: CGEventType,
+        point: CGPoint,
+        button: CGMouseButton,
+        clickState: Int64,
+        flags: CGEventFlags
+    ) {
+        guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button) else {
+            return
+        }
+        if !flags.isEmpty {
+            event.flags = flags
+        }
+        if clickState > 0 {
+            event.setIntegerValueField(.mouseEventClickState, value: clickState)
+        }
+        event.post(tap: .cghidEventTap)
+    }
+
+    private func applyMouse(_ ev: [String: Any], displays: [DisplayInfo], source: CGEventSource?) -> Bool {
+        guard let action = ev["action"] as? String else { return false }
+        let btnName = (ev["button"] as? String) ?? "left"
+        let (btn, downType, upType, dragType) = buttonTypes(btnName)
+        let flags = modifierFlags(from: ev["modifiers"])
+        let pt = resolveMousePoint(ev, displays: displays)
+
+        switch action {
+        case "move":
+            let moveType: CGEventType
+            if heldButtons.contains("left") {
+                moveType = .leftMouseDragged
+            } else if heldButtons.contains("right") {
+                moveType = .rightMouseDragged
+            } else if heldButtons.contains("middle") {
+                moveType = .otherMouseDragged
+            } else {
+                moveType = .mouseMoved
+            }
+            postMouseEvent(source: source, type: moveType, point: pt, button: btn, clickState: 0, flags: flags)
+            return true
+        case "down":
+            heldButtons.insert(btnName.lowercased())
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
+            return true
+        case "up":
+            heldButtons.remove(btnName.lowercased())
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags)
+            return true
+        case "click":
+            postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags)
+            return true
+        case "double_click":
+            postMouseEvent(source: source, type: .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 1, flags: flags)
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: flags)
+            postMouseEvent(source: source, type: downType, point: pt, button: btn, clickState: 2, flags: flags)
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 2, flags: flags)
+            return true
+        case "scroll":
+            if ev["normX"] != nil && ev["normY"] != nil {
+                postMouseEvent(source: source, type: dragType == .leftMouseDragged ? .mouseMoved : .mouseMoved, point: pt, button: .left, clickState: 0, flags: flags)
+            }
+            let sy = Int32(((ev["scrollY"] as? NSNumber)?.doubleValue ?? 0.0).rounded())
+            let sx = Int32(((ev["scrollX"] as? NSNumber)?.doubleValue ?? 0.0).rounded())
+            guard let scrollEv = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: sy,
+                wheel2: sx,
+                wheel3: 0
+            ) else {
+                return false
+            }
+            if !flags.isEmpty {
+                scrollEv.flags = flags
+            }
+            scrollEv.post(tap: .cghidEventTap)
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func applyKey(_ ev: [String: Any], source: CGEventSource?) -> Bool {
+        guard let action = ev["action"] as? String,
+              let key = ev["key"] as? String,
+              !key.isEmpty else {
+            return false
+        }
+        var flags = modifierFlags(from: ev["modifiers"])
+        if let mapped = mapMacVirtualKey(key) {
+            if mapped.needsShift {
+                flags.insert(.maskShift)
+            }
+            let postKey = { (down: Bool) in
+                guard let kev = CGEvent(keyboardEventSource: source, virtualKey: mapped.code, keyDown: down) else {
+                    return
+                }
+                if !flags.isEmpty {
+                    kev.flags = flags
+                }
+                kev.post(tap: .cghidEventTap)
+            }
+            switch action {
+            case "down":
+                postKey(true)
+                return true
+            case "up":
+                postKey(false)
+                return true
+            case "press":
+                postKey(true)
+                postKey(false)
+                return true
+            default:
+                return false
+            }
+        }
+        // Fallback for non-ASCII single character when no modifiers are held
+        if flags.isEmpty && action == "press" {
+            applyUnicodeText(key, source: source)
+            return true
+        }
+        return false
+    }
+
+    private func applyUnicodeText(_ text: String, source: CGEventSource?) {
+        let utf16 = Array(text.utf16)
+        guard !utf16.isEmpty else { return }
+        var idx = 0
+        while idx < utf16.count {
+            var end = min(idx + 20, utf16.count)
+            // Never split a UTF-16 surrogate pair across chunk boundaries
+            if end < utf16.count, utf16[end - 1] >= 0xD800 && utf16[end - 1] <= 0xDBFF {
+                end -= 1
+            }
+            if end <= idx {
+                end = min(idx + 2, utf16.count)
+            }
+            var chunk = Array(utf16[idx..<end])
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) {
+                down.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                up.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+                down.post(tap: .cghidEventTap)
+                up.post(tap: .cghidEventTap)
+            }
+            idx = end
+        }
+    }
+}
+
+private func mapMacVirtualKey(_ rawKey: String) -> (code: CGKeyCode, needsShift: Bool)? {
+    if rawKey == " " {
+        return (49, false)
+    }
+    if rawKey.count == 1, let ch = rawKey.first {
+        if ch >= "A" && ch <= "Z" {
+            if let base = mapMacVirtualKey(rawKey.lowercased()) {
+                return (base.code, true)
+            }
+        }
+        switch ch {
+        case "a": return (0, false)
+        case "s": return (1, false)
+        case "d": return (2, false)
+        case "f": return (3, false)
+        case "h": return (4, false)
+        case "g": return (5, false)
+        case "z": return (6, false)
+        case "x": return (7, false)
+        case "c": return (8, false)
+        case "v": return (9, false)
+        case "b": return (11, false)
+        case "q": return (12, false)
+        case "w": return (13, false)
+        case "e": return (14, false)
+        case "r": return (15, false)
+        case "y": return (16, false)
+        case "t": return (17, false)
+        case "1": return (18, false)
+        case "!": return (18, true)
+        case "2": return (19, false)
+        case "@": return (19, true)
+        case "3": return (20, false)
+        case "#": return (20, true)
+        case "4": return (21, false)
+        case "$": return (21, true)
+        case "6": return (22, false)
+        case "^": return (22, true)
+        case "5": return (23, false)
+        case "%": return (23, true)
+        case "=": return (24, false)
+        case "+": return (24, true)
+        case "9": return (25, false)
+        case "(": return (25, true)
+        case "7": return (26, false)
+        case "&": return (26, true)
+        case "-": return (27, false)
+        case "_": return (27, true)
+        case "8": return (28, false)
+        case "*": return (28, true)
+        case "0": return (29, false)
+        case ")": return (29, true)
+        case "]": return (30, false)
+        case "}": return (30, true)
+        case "o": return (31, false)
+        case "u": return (32, false)
+        case "[": return (33, false)
+        case "{": return (33, true)
+        case "i": return (34, false)
+        case "p": return (35, false)
+        case "l": return (37, false)
+        case "j": return (38, false)
+        case "'": return (39, false)
+        case "\"": return (39, true)
+        case "k": return (40, false)
+        case ";": return (41, false)
+        case ":": return (41, true)
+        case "\\": return (42, false)
+        case "|": return (42, true)
+        case ",": return (43, false)
+        case "<": return (43, true)
+        case "/": return (44, false)
+        case "?": return (44, true)
+        case "n": return (45, false)
+        case "m": return (46, false)
+        case ".": return (47, false)
+        case ">": return (47, true)
+        case "`": return (50, false)
+        case "~": return (50, true)
+        default: break
+        }
+    }
+
+    switch rawKey.lowercased() {
+    case "enter", "return": return (36, false)
+    case "escape", "esc": return (53, false)
+    case "tab": return (48, false)
+    case "backspace": return (51, false)
+    case "delete", "forwarddelete", "del": return (117, false)
+    case "space", "spacebar": return (49, false)
+    case "arrowup", "up": return (126, false)
+    case "arrowdown", "down": return (125, false)
+    case "arrowleft", "left": return (123, false)
+    case "arrowright", "right": return (124, false)
+    case "home": return (115, false)
+    case "end": return (119, false)
+    case "pageup", "pgup": return (116, false)
+    case "pagedown", "pgdn": return (121, false)
+    case "capslock": return (57, false)
+    case "shift", "shiftleft": return (56, false)
+    case "shiftright": return (60, false)
+    case "ctrl", "control", "controlleft": return (59, false)
+    case "controlright": return (62, false)
+    case "alt", "option", "altleft": return (58, false)
+    case "altright": return (61, false)
+    case "meta", "cmd", "command", "super", "win", "metaleft": return (55, false)
+    case "metaright": return (54, false)
+    case "f1": return (122, false)
+    case "f2": return (120, false)
+    case "f3": return (99, false)
+    case "f4": return (118, false)
+    case "f5": return (96, false)
+    case "f6": return (97, false)
+    case "f7": return (98, false)
+    case "f8": return (100, false)
+    case "f9": return (101, false)
+    case "f10": return (109, false)
+    case "f11": return (103, false)
+    case "f12": return (111, false)
+    default: return nil
+    }
+}
+
+// MARK: - Self-Test Hardware VideoToolbox Encode Mode (--self-test-encode)
+
+private func synthesizeTestPixelBuffer(width: Int, height: Int, variant: Int) -> CVPixelBuffer? {
+    guard let pb = createBgraPixelBuffer(width: width, height: height) else { return nil }
+    CVPixelBufferLockBaseAddress(pb, [])
+    defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+    guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+    let bpr = CVPixelBufferGetBytesPerRow(pb)
+    let ptr = base.assumingMemoryBound(to: UInt8.self)
+    let boxX = 80 + variant * 140
+    let boxY = 60 + variant * 70
+
+    for y in 0..<height {
+        let row = ptr.advanced(by: y * bpr)
+        for x in 0..<width {
+            let off = x * 4
+            let inside = (x >= boxX && x < boxX + 160 && y >= boxY && y < boxY + 120)
+            row[off + 0] = inside ? 0x20 : UInt8((x + variant * 37) & 0xFF) // B
+            row[off + 1] = inside ? 0xE0 : UInt8((y + variant * 19) & 0xFF) // G
+            row[off + 2] = inside ? 0xF0 : UInt8(((x ^ y) + variant * 53) & 0xFF) // R
+            row[off + 3] = 0xFF // A
+        }
+    }
+    return pb
+}
+
+private func runSelfTestEncode() -> Int32 {
+    let w = 640
+    let h = 360
+    guard let pb0 = synthesizeTestPixelBuffer(width: w, height: h, variant: 0),
+          let pb1 = synthesizeTestPixelBuffer(width: w, height: h, variant: 1) else {
+        fputs("Failed to synthesize CVPixelBuffer\n", stderr)
+        return 1
+    }
+
+    var emitted: [EncodedH264Frame] = []
+    guard let encoder = H264AnnexBEncoder(width: w, height: h, bitrateKbps: 1200, maxFps: 24, onFrame: { frame in
+        emitted.append(frame)
+    }) else {
+        fputs("Failed to initialize VideoToolbox H264AnnexBEncoder\n", stderr)
+        return 2
+    }
+
+    guard encoder.encode(pixelBuffer: pb0, forceKeyframe: true),
+          encoder.encode(pixelBuffer: pb1, forceKeyframe: false),
+          encoder.encode(pixelBuffer: pb0, forceKeyframe: true) else {
+        fputs("VideoToolbox encode call failed\n", stderr)
+        return 3
+    }
+    encoder.invalidate()
+
+    guard emitted.count == 3 else {
+        fputs("Expected 3 synchronously emitted zero-B-frame outputs, got \(emitted.count)\n", stderr)
+        return 4
+    }
+
+    // Frame 0: IDR keyframe with SPS(7) + PPS(8) + IDR(5)
+    guard emitted[0].keyframe,
+          emitted[0].nalTypes.contains(7),
+          emitted[0].nalTypes.contains(8),
+          emitted[0].nalTypes.contains(5) else {
+        fputs("Frame 0 missing SPS/PPS/IDR NALUs: \(emitted[0].nalTypes)\n", stderr)
+        return 5
+    }
+    // Frame 1: Delta P-frame (non-keyframe)
+    guard !emitted[1].keyframe,
+          emitted[1].nalTypes.contains(1) else {
+        fputs("Frame 1 expected delta P-frame, got keyframe=\(emitted[1].keyframe) nalTypes=\(emitted[1].nalTypes)\n", stderr)
+        return 6
+    }
+    // Frame 2: Forced IDR keyframe with SPS(7) + PPS(8) + IDR(5)
+    guard emitted[2].keyframe,
+          emitted[2].nalTypes.contains(7),
+          emitted[2].nalTypes.contains(8),
+          emitted[2].nalTypes.contains(5) else {
+        fputs("Frame 2 forced IDR missing SPS/PPS/IDR NALUs: \(emitted[2].nalTypes)\n", stderr)
+        return 7
+    }
+
+    var summaries: [[String: Any]] = []
+    for (idx, frame) in emitted.enumerated() {
+        let seq = UInt32(idx)
+        let ts = UInt32(1000 + idx * 41)
+        guard let orbd = buildOrbdFrame(
+            codec: kCodecH264,
+            keyframe: frame.keyframe,
+            width: w,
+            height: h,
+            scalePercent: 100,
+            seq: seq,
+            timestampMs: ts,
+            encoded: frame.data
+        ),
+        let orh = buildOrhPacket(kind: kPacketKindMedia, payload: orbd) else {
+            fputs("Failed to frame ORBD/ORH packet for frame \(idx)\n", stderr)
+            return 8
+        }
+
+        let bytes = [UInt8](orh)
+        guard bytes.count == 8 + 20 + frame.data.count,
+              bytes[0] == 0x4F, bytes[1] == 0x52, bytes[2] == 0x48, bytes[3] == kPacketKindMedia,
+              bytes[8] == 0x4F, bytes[9] == 0x52, bytes[10] == 0x42, bytes[11] == 0x44,
+              bytes[12] == kCodecH264,
+              bytes[13] == (frame.keyframe ? 1 : 0),
+              bytes[28] == 0x00, bytes[29] == 0x00, bytes[30] == 0x00, bytes[31] == 0x01 else {
+            fputs("ORH/ORBD/Annex-B header validation failed on frame \(idx)\n", stderr)
+            return 9
+        }
+        summaries.append([
+            "seq": idx,
+            "keyframe": frame.keyframe,
+            "annexBBytes": frame.data.count,
+            "orbdBytes": orbd.count,
+            "orhBytes": orh.count,
+            "nalTypes": frame.nalTypes.map { Int($0) },
+        ])
+    }
+
+    let report: [String: Any] = [
+        "ok": true,
+        "platform": "darwin",
+        "codec": "h264",
+        "width": w,
+        "height": h,
+        "frames": summaries,
+    ]
+    if let json = try? JSONSerialization.data(withJSONObject: report, options: [.sortedKeys]),
+       let text = String(data: json, encoding: .utf8) {
+        print(text)
+    }
+    return 0
+}
+
+// MARK: - Command Dispatcher
+
+private final class HelperServer: @unchecked Sendable {
+    private let writer: PacketWriter
+    private let stream: StreamController
+    private let inputInjector = InputInjector()
+
+    init(writer: PacketWriter) {
+        self.writer = writer
+        self.stream = StreamController(writer: writer)
+    }
+
+    func shutdown() {
+        stream.stop()
+    }
+
+    func handleLine(_ line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let data = trimmed.data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return
+        }
+        let id = (obj["id"] as? String) ?? ""
+        guard let cmd = obj["cmd"] as? String, !id.isEmpty else {
+            if !id.isEmpty {
+                writer.sendError(id: id, error: "invalid_command")
+            }
+            return
+        }
+        let params = (obj["params"] as? [String: Any]) ?? [:]
+
+        switch cmd {
+        case "probe":
+            handleProbe(id: id)
+        case "screenshot":
+            handleScreenshot(id: id, params: params)
+        case "stream.start":
+            switch stream.start(params: params) {
+            case .success(let res): writer.sendOk(id: id, result: res)
+            case .failure(let err): writer.sendError(id: id, error: err.code)
+            }
+        case "stream.configure":
+            switch stream.configure(params: params) {
+            case .success(let res): writer.sendOk(id: id, result: res)
+            case .failure(let err): writer.sendError(id: id, error: err.code)
+            }
+        case "stream.stop":
+            stream.stop()
+            writer.sendOk(id: id, result: ["stopped": true])
+        case "input":
+            handleInput(id: id, params: params)
+        case "clipboard":
+            handleClipboard(id: id, params: params)
+        default:
+            writer.sendError(id: id, error: "unknown_command")
+        }
+    }
+
+    private func handleProbe(id: String) {
+        let screenGranted = CGPreflightScreenCaptureAccess()
+        let axGranted = AXIsProcessTrusted()
+        let displays = enumerateDisplays().map { $0.toDict() }
+        writer.sendOk(id: id, result: [
+            "platform": "darwin",
+            "permissions": [
+                "screenRecording": screenGranted ? "granted" : "denied",
+                "accessibility": axGranted ? "granted" : "denied",
+            ],
+            "supportedCodecs": ["h264", "jpeg"],
+            "displays": displays,
+        ])
+    }
+
+    private func handleScreenshot(id: String, params: [String: Any]) {
+        guard CGPreflightScreenCaptureAccess() else {
+            writer.sendError(id: id, error: "screen_recording_denied")
+            return
+        }
+        let displays = enumerateDisplays()
+        guard !displays.isEmpty else {
+            writer.sendError(id: id, error: "no_displays")
+            return
+        }
+        guard let target = resolveDisplay(displayId: params["displayId"] as? String, displays: displays) else {
+            writer.sendError(id: id, error: "display_not_found")
+            return
+        }
+        let maxDim = max(64, min(8192, (params["maxDimension"] as? NSNumber)?.intValue ?? 1568))
+        let quality = max(15, min(100, (params["quality"] as? NSNumber)?.intValue ?? 80))
+        let format = ((params["format"] as? String) ?? "jpeg").lowercased()
+        guard format == "jpeg" || format == "png" else {
+            writer.sendError(id: id, error: "unsupported_format")
+            return
+        }
+        let localRect = normalizeRegion(params["region"] as? [String: Any], for: target)
+        guard let image = captureScreenshotImage(display: target, localRect: localRect, maxDimension: maxDim) else {
+            writer.sendError(id: id, error: "screen_recording_denied")
+            return
+        }
+        guard let (encoded, mimeType) = encodeCGImage(image, format: format, quality: quality, maxBytes: kMaxScreenshotBytes) else {
+            writer.sendError(id: id, error: "encode_failed")
+            return
+        }
+        writer.sendOk(id: id, result: [
+            "mimeType": mimeType,
+            "dataBase64": encoded.base64EncodedString(),
+            "width": image.width,
+            "height": image.height,
+            "display": target.toDict(),
+        ])
+    }
+
+    private func handleInput(id: String, params: [String: Any]) {
+        guard let events = params["events"] as? [[String: Any]] else {
+            writer.sendError(id: id, error: "invalid_events")
+            return
+        }
+        switch inputInjector.apply(events: events) {
+        case .success(let count):
+            writer.sendOk(id: id, result: ["applied": count])
+        case .failure(let err):
+            writer.sendError(id: id, error: err.code)
+        }
+    }
+
+    private func handleClipboard(id: String, params: [String: Any]) {
+        guard let action = params["action"] as? String else {
+            writer.sendError(id: id, error: "invalid_clipboard_action")
+            return
+        }
+        switch action {
+        case "read":
+            let text: String = runOnMainSync {
+                NSPasteboard.general.string(forType: .string) ?? ""
+            }
+            writer.sendOk(id: id, result: ["text": text])
+        case "write":
+            let text = (params["text"] as? String) ?? ""
+            let ok: Bool = runOnMainSync {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                return pb.setString(text, forType: .string)
+            }
+            if ok {
+                writer.sendOk(id: id, result: ["text": text])
+            } else {
+                writer.sendError(id: id, error: "clipboard_write_failed")
+            }
+        default:
+            writer.sendError(id: id, error: "invalid_clipboard_action")
+        }
+    }
+}
+
+// MARK: - Entry Point
+
+if CommandLine.arguments.contains("--self-test-encode") {
+    exit(runSelfTestEncode())
+}
+
+Darwin.signal(SIGPIPE, SIG_IGN)
+fflush(stdout)
+let rawOutFd = Darwin.dup(STDOUT_FILENO)
+guard rawOutFd >= 0 else {
+    fputs("Failed to duplicate stdout fd\n", stderr)
+    exit(1)
+}
+_ = Darwin.dup2(STDERR_FILENO, STDOUT_FILENO)
+
+// Prohibit Dock icon or menu bar activation while keeping NSScreen / NSPasteboard operational
+_ = NSApplication.shared
+NSApp.setActivationPolicy(.prohibited)
+
+private let packetWriter = PacketWriter(fd: rawOutFd)
+private let server = HelperServer(writer: packetWriter)
+
+private let stdinQueue = DispatchQueue(label: "com.orbis.desktop.helper.stdin", qos: .userInitiated)
+stdinQueue.async {
+    var buffer = Data()
+    var chunk = [UInt8](repeating: 0, count: 16_384)
+    while true {
+        let n = Darwin.read(STDIN_FILENO, &chunk, chunk.count)
+        if n > 0 {
+            buffer.append(chunk, count: n)
+            while let nlIndex = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer.subdata(in: 0..<nlIndex)
+                buffer.removeSubrange(0...nlIndex)
+                if let line = String(data: lineData, encoding: .utf8) {
+                    server.handleLine(line)
+                }
+            }
+        } else if n < 0 && errno == EINTR {
+            continue
+        } else {
+            break
+        }
+    }
+    if !buffer.isEmpty, let tail = String(data: buffer, encoding: .utf8) {
+        server.handleLine(tail)
+    }
+    server.shutdown()
+    Darwin.close(rawOutFd)
+    exit(0)
+}
+
+RunLoop.main.run()

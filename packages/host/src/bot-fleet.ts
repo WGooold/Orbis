@@ -30,6 +30,7 @@ import {
   pickAvatarId,
 } from "./bot-templates.js";
 import type { ProviderManager } from "./provider-manager.js";
+import type { DesktopMcpController } from "./remote-desktop-manager.js";
 
 const REGISTRY_FILE = "bots-registry.json";
 const MAX_BOTS = 32;
@@ -77,6 +78,7 @@ export class BotFleetManager {
   #callbacks: BotHostCallbacks | undefined;
   #providers: ProviderManager | undefined;
   #extensions: ExtensionManager | undefined;
+  #desktopControl: DesktopMcpController | undefined;
   #loading: Promise<void> | undefined;
   #registry: PersistedBotRegistry = { version: 1, bots: [] };
   #askHandler: BotFleetAskHandler | undefined;
@@ -85,13 +87,14 @@ export class BotFleetManager {
 
   constructor(
     stateDir: string,
-    options?: Pick<BotManagerOptions, "autoReleaseMs" | "power" | "providers" | "modelResolver" | "extensionManager">,
+    options?: Pick<BotManagerOptions, "autoReleaseMs" | "power" | "providers" | "modelResolver" | "extensionManager" | "desktopControl">,
   ) {
     this.#stateDir = resolve(stateDir);
     this.#registryPath = join(this.#stateDir, REGISTRY_FILE);
     this.#botsDir = join(this.#stateDir, "bots");
     this.#providers = options?.providers;
     this.#extensions = options?.extensionManager;
+    this.#desktopControl = options?.desktopControl;
     this.#options = {
       ...(options?.autoReleaseMs !== undefined ? { autoReleaseMs: options.autoReleaseMs } : {}),
       ...(options?.power !== undefined ? { power: options.power } : {}),
@@ -124,6 +127,13 @@ export class BotFleetManager {
     this.#extensions = extensions;
     for (const manager of this.#managers.values()) {
       manager.attachExtensions(extensions);
+    }
+  }
+
+  attachDesktopControl(desktopControl: DesktopMcpController | undefined): void {
+    this.#desktopControl = desktopControl;
+    for (const manager of this.#managers.values()) {
+      manager.attachDesktopControl(desktopControl);
     }
   }
 
@@ -749,6 +759,7 @@ export class BotFleetManager {
           ...this.#options,
           ...(this.#providers ? { providers: this.#providers } : {}),
           ...(this.#extensions ? { extensionManager: this.#extensions } : {}),
+          ...(this.#desktopControl ? { desktopControl: this.#desktopControl } : {}),
           botId: ORBIS_DEFAULT_BOT_ID,
           isDefault: true,
           defaultName: opts.defaultName ?? "Orbis Bot",
@@ -761,6 +772,7 @@ export class BotFleetManager {
             ...this.#options,
             ...(this.#providers ? { providers: this.#providers } : {}),
             ...(this.#extensions ? { extensionManager: this.#extensions } : {}),
+            ...(this.#desktopControl ? { desktopControl: this.#desktopControl } : {}),
             botId,
             isDefault: false,
             ledgerPath: join(rootDir, "orbis-bot.json"),

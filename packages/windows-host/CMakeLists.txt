@@ -86,9 +86,65 @@ if(APPLE)
   target_sources(OrbisHost PRIVATE src/assets/orbis.icns)
   qt_add_resources(OrbisHost macos_branding PREFIX "/" FILES src/assets/orbis-macos.png)
   target_link_libraries(OrbisHost PRIVATE "-framework Security" "-framework CoreFoundation" "-framework AppKit" "-framework Metal")
+  set(_orbis_macos_deployment_target "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  if(NOT _orbis_macos_deployment_target)
+    set(_orbis_macos_deployment_target "12.0")
+  endif()
+  set(_orbis_helper_archs ${CMAKE_OSX_ARCHITECTURES})
+  if(NOT _orbis_helper_archs)
+    set(_orbis_helper_archs "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+  endif()
+  find_program(ORBIS_SWIFTC_EXECUTABLE NAMES swiftc REQUIRED)
+  set(_orbis_helper_swift_src "${CMAKE_CURRENT_SOURCE_DIR}/macos/orbis-desktop-helper.swift")
+  set(_orbis_helper_stage_dir "${CMAKE_CURRENT_BINARY_DIR}/helper-bin")
+  set(_orbis_helper_staged "${_orbis_helper_stage_dir}/orbis-desktop-helper")
+  list(LENGTH _orbis_helper_archs _orbis_helper_arch_count)
+  if(_orbis_helper_arch_count GREATER 1)
+    find_program(ORBIS_LIPO_EXECUTABLE NAMES lipo REQUIRED)
+    set(_orbis_helper_slices "")
+    foreach(_arch IN LISTS _orbis_helper_archs)
+      set(_slice "${_orbis_helper_stage_dir}/orbis-desktop-helper-${_arch}")
+      add_custom_command(
+        OUTPUT "${_slice}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_orbis_helper_stage_dir}"
+        COMMAND "${ORBIS_SWIFTC_EXECUTABLE}" -O -swift-version 5
+          -target "${_arch}-apple-macos${_orbis_macos_deployment_target}"
+          "${_orbis_helper_swift_src}" -o "${_slice}"
+        DEPENDS "${_orbis_helper_swift_src}"
+        COMMENT "Compiling orbis-desktop-helper (${_arch})"
+        VERBATIM)
+      list(APPEND _orbis_helper_slices "${_slice}")
+    endforeach()
+    add_custom_command(
+      OUTPUT "${_orbis_helper_staged}"
+      COMMAND "${ORBIS_LIPO_EXECUTABLE}" -create ${_orbis_helper_slices} -output "${_orbis_helper_staged}"
+      DEPENDS ${_orbis_helper_slices}
+      COMMENT "Creating universal orbis-desktop-helper binary"
+      VERBATIM)
+  else()
+    list(GET _orbis_helper_archs 0 _orbis_helper_arch)
+    add_custom_command(
+      OUTPUT "${_orbis_helper_staged}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_orbis_helper_stage_dir}"
+      COMMAND "${ORBIS_SWIFTC_EXECUTABLE}" -O -swift-version 5
+        -target "${_orbis_helper_arch}-apple-macos${_orbis_macos_deployment_target}"
+        "${_orbis_helper_swift_src}" -o "${_orbis_helper_staged}"
+      DEPENDS "${_orbis_helper_swift_src}"
+      COMMENT "Compiling orbis-desktop-helper (${_orbis_helper_arch})"
+      VERBATIM)
+  endif()
+  add_custom_target(orbis-desktop-helper ALL DEPENDS "${_orbis_helper_staged}")
+  add_dependencies(OrbisHost orbis-desktop-helper)
   add_custom_command(TARGET OrbisHost POST_BUILD
-    COMMAND /bin/sh -c "plist=\"$1\"; set_key() { /usr/libexec/PlistBuddy -c \"Set :$1 '$2'\" \"$plist\" 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :$1 string '$2'\" \"$plist\"; }; set_key NSAppleEventsUsageDescription 'Orbis opens agents in Terminal.'; set_key NSDesktopFolderUsageDescription 'Orbis accesses files in your Desktop folder for workspaces and MCP tools.'; set_key NSDownloadsFolderUsageDescription 'Orbis accesses files in your Downloads folder for workspaces and MCP tools.'; set_key NSDocumentsFolderUsageDescription 'Orbis accesses files in your Documents folder for workspaces and MCP tools.'; set_key NSRemovableVolumesUsageDescription 'Orbis accesses files on external drives for workspaces and MCP tools.'" -- "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/Info.plist"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_orbis_helper_staged}" "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper"
+    COMMAND /bin/chmod +x "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper"
+    COMMAND /bin/sh -c "plist=\"$1\"; set_key() { /usr/libexec/PlistBuddy -c \"Set :$1 '$2'\" \"$plist\" 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :$1 string '$2'\" \"$plist\"; }; set_key NSAppleEventsUsageDescription 'Orbis opens agents in Terminal.'; set_key NSDesktopFolderUsageDescription 'Orbis accesses files in your Desktop folder for workspaces and MCP tools.'; set_key NSDownloadsFolderUsageDescription 'Orbis accesses files in your Downloads folder for workspaces and MCP tools.'; set_key NSDocumentsFolderUsageDescription 'Orbis accesses files in your Documents folder for workspaces and MCP tools.'; set_key NSRemovableVolumesUsageDescription 'Orbis accesses files on external drives for workspaces and MCP tools.'; set_key NSScreenCaptureUsageDescription 'Orbis captures your screen only during an authorized Remote Desktop session or MCP desktop tool request.'" -- "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/Info.plist"
     VERBATIM)
+elseif(WIN32)
+  add_executable(orbis-desktop-helper src/helper/orbis_desktop_helper_win.cpp)
+  target_link_libraries(orbis-desktop-helper PRIVATE
+    d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32)
 endif()
 set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)
@@ -306,6 +362,14 @@ if(BUILD_TESTING)
   qt_add_executable(tray-resource-menu-test src/tests/TrayResourceMenuTest.cpp)
   target_link_libraries(tray-resource-menu-test PRIVATE ${_standard_controller} Qt6::Test)
   add_test(NAME tray-resource-menu COMMAND tray-resource-menu-test -o -,txt)
+
+  if(APPLE)
+    add_test(NAME desktop-helper-encode
+      COMMAND "$<TARGET_BUNDLE_CONTENT_DIR:OrbisHost>/MacOS/orbis-desktop-helper" --self-test-encode)
+  elseif(WIN32)
+    add_test(NAME desktop-helper-encode
+      COMMAND $<TARGET_FILE:orbis-desktop-helper> --self-test-encode)
+  endif()
 
   # Serialize windowed Quick tests so parallel CTest workers never contend for hover/focus.
   set_tests_properties(

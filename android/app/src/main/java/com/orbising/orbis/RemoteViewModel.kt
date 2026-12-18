@@ -241,6 +241,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             ?: pairingOrder.value.firstOrNull()?.hostId
         if (activeHostId.value != resolved) {
             active()?.browserPreview?.close()
+            active()?.remoteDesktop?.stopSession(sendStop = true, preservePreferences = true)
             active()?.dismissBrowse(forDownload = true)
             active()?.clearFeedbackScope()
             active()?.setFeedbackVisible(false)
@@ -375,6 +376,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshDiagnostics(cursor: String? = null) = active()?.refreshDiagnostics(cursor)
     fun refreshHostResources() = active()?.refreshHostResources()
+    internal fun remoteDesktopFor(hostId: String? = null): RemoteDesktopController? =
+        (hostId?.let(::connectionFor) ?: active())?.remoteDesktop
     fun refreshHostBot() = active()?.refreshHostBot()
     fun addBotFolder(save: BotFolderSave): Boolean = active()?.takeIf { it.hostId == save.target.hostId }?.addBotFolder(save) == true
     fun selectHostBot(botId: String) = active()?.selectHostBot(botId)

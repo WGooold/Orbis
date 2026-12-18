@@ -406,6 +406,7 @@ internal fun RemoteApp(
     var addingHost by rememberSaveable { mutableStateOf(false) }
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
     var resourcesOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteDesktopOpen by rememberSaveable { mutableStateOf(false) }
     var sessionsOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var providersOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOverlayOpen by rememberSaveable { mutableStateOf(false) }
@@ -463,6 +464,7 @@ internal fun RemoteApp(
         if (nextTab == HomeTab.Bot) {
             allDownloadsOpen = false
             resourcesOpen = false
+            remoteDesktopOpen = false
             sessionsOverlayOpen = false
             providersOverlayOpen = false
             settingsOverlayOpen = false
@@ -512,7 +514,7 @@ internal fun RemoteApp(
         }
     }
     val hasPendingSessionActivation = state.sessionActivateRequests.isNotEmpty() || state.activatedSessionToOpen != null
-    LaunchedEffect(homeTab, effectiveBotMode, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
+    LaunchedEffect(homeTab, effectiveBotMode, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, remoteDesktopOpen, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
         if (viewingBotWorkerOverlay && !shouldRetainBotWorkerOverlay(
                 viewingBotWorkerOverlay = viewingBotWorkerOverlay,
                 isBotTab = homeTab == HomeTab.Bot,
@@ -531,7 +533,7 @@ internal fun RemoteApp(
             selectedRuntimeId = state.selectedRuntimeId,
             selectedOfflineSessionId = state.selectedOfflineSessionId,
             viewingBotWorkerOverlay = viewingBotWorkerOverlay,
-            hasBlockingOverlay = addingHost || allDownloadsOpen || resourcesOpen || sessionsOverlayOpen || providersOverlayOpen || settingsOverlayOpen,
+            hasBlockingOverlay = addingHost || allDownloadsOpen || resourcesOpen || remoteDesktopOpen || sessionsOverlayOpen || providersOverlayOpen || settingsOverlayOpen,
             isSelectedBotMain = isSelectedBotMainRuntime(state.selectedRuntimeId, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot),
             isSelectedAnyBotMain = isSelectedAnyBotMainRuntime(state.selectedRuntimeId, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot),
         )
@@ -542,6 +544,7 @@ internal fun RemoteApp(
         cancelLaunchIntro()
         allDownloadsOpen = false
         resourcesOpen = false
+        remoteDesktopOpen = false
         viewingBotWorkerOverlay = true
         model.selectRuntime(rt.runtimeId)
     }
@@ -551,6 +554,7 @@ internal fun RemoteApp(
         cancelLaunchIntro()
         allDownloadsOpen = false
         resourcesOpen = false
+        remoteDesktopOpen = false
         viewingBotWorkerOverlay = true
         model.openSession(hostId, sessionId)
     }
@@ -689,7 +693,8 @@ internal fun RemoteApp(
                         )
                         HomeTab.Settings -> StatusScreen(state, model, model.pairingStatus(),
                             onBack = { switchRootTab(if (effectiveBotMode) HomeTab.Bot else HomeTab.Chat) }, root = true, onOpenAgent = { switchRootTab(HomeTab.Providers) },
-                            onOpenResources = { resourcesOpen = true })
+                            onOpenResources = { resourcesOpen = true },
+                            onOpenRemoteDesktop = { remoteDesktopOpen = true })
                     }
                 }
                 }
@@ -754,7 +759,7 @@ internal fun RemoteApp(
         !viewingBotWorkerOverlay &&
         (state.selectedRuntimeId == null || isSelectedAnyBotMainRuntime(state.selectedRuntimeId, activeBotRuntime.runtimeId, state.runtimes, state.botSnapshot)) &&
         state.selectedOfflineSessionId == null &&
-        !addingHost && !allDownloadsOpen && !resourcesOpen && !sessionsOverlayOpen && !providersOverlayOpen && !settingsOverlayOpen
+        !addingHost && !allDownloadsOpen && !resourcesOpen && !remoteDesktopOpen && !sessionsOverlayOpen && !providersOverlayOpen && !settingsOverlayOpen
     // Don't mount a stale Classic page over Bot root before device.ready arrives.
     val deferRestoredChat = !state.homeDirectoryReceived && effectiveBotMode && !viewingBotWorkerOverlay
     val overlayLayers = resolveHomeOverlayLayers(
@@ -773,6 +778,7 @@ internal fun RemoteApp(
         sessionsOverlayOpen = sessionsOverlayOpen,
         providersOverlayOpen = providersOverlayOpen,
         settingsOverlayOpen = settingsOverlayOpen,
+        remoteDesktopOpen = remoteDesktopOpen,
     )
     val basePage = overlayLayers.base
     val topPage = overlayLayers.top
@@ -821,7 +827,7 @@ internal fun RemoteApp(
                     },
                     onSelectPermanentTab = { tab ->
                         model.selectOfflineSession(null)
-                        allDownloadsOpen = false; resourcesOpen = false; addingHost = false; draftOrigin = null
+                        allDownloadsOpen = false; resourcesOpen = false; remoteDesktopOpen = false; addingHost = false; draftOrigin = null
                         if (tab != HomeTab.Bot) model.selectRuntime(null)
                         switchRootTab(tab)
                     },
@@ -853,7 +859,11 @@ internal fun RemoteApp(
                 val visibleToast = toast?.takeIf {
                     !(page == null && !permanentDirectory && compactDrawerState.isOpen)
                 }
-                val maxMainWidth = if (page == HomeOverlay.Chat && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840) 1140.dp else 720.dp
+                val maxMainWidth = when {
+                    page == HomeOverlay.RemoteDesktop -> androidx.compose.ui.unit.Dp.Unspecified
+                    page == HomeOverlay.Chat && androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 840 -> 1140.dp
+                    else -> 720.dp
+                }
                 Column(Modifier.widthIn(max = maxMainWidth).fillMaxSize()) {
                     FeedbackBannerSlot(
                         notice = visibleBanner,
@@ -865,8 +875,8 @@ internal fun RemoteApp(
                             FeedbackAction.RECHECK -> model.retryFeedbackConnection()
                             FeedbackAction.SETTINGS -> if (visibleBanner?.condition == FeedbackCondition.VERSION)
                                 AppUpdateController.triggerOneClickOrFallback(context)
-                                else if (effectiveBotMode) { allDownloadsOpen = false; resourcesOpen = false; sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true }
-                                else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; homeTab = HomeTab.Settings }
+                                else if (effectiveBotMode) { allDownloadsOpen = false; resourcesOpen = false; remoteDesktopOpen = false; sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true }
+                                else { model.selectRuntime(null); model.selectOfflineSession(null); allDownloadsOpen = false; resourcesOpen = false; remoteDesktopOpen = false; homeTab = HomeTab.Settings }
                             FeedbackAction.UNDO -> Unit
                         }
                     }
@@ -893,6 +903,7 @@ internal fun RemoteApp(
                                     HomeOverlay.Chat -> returnFromChatOverlay()
                                     HomeOverlay.Downloads -> allDownloadsOpen = false
                                     HomeOverlay.Resources -> resourcesOpen = false
+                                    HomeOverlay.RemoteDesktop -> remoteDesktopOpen = false
                                     else -> Unit
                                 }
                             },
@@ -930,6 +941,7 @@ internal fun RemoteApp(
                                             root = false,
                                             onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
                                             onOpenResources = { resourcesOpen = true },
+                                            onOpenRemoteDesktop = { remoteDesktopOpen = true },
                                         )
                                         else -> Unit
                                     }
@@ -982,6 +994,12 @@ internal fun RemoteApp(
                                         model.selectRuntime(rid)
                                     },
                                 )
+                                HomeOverlay.RemoteDesktop -> RemoteDesktopScreen(
+                                    state = state,
+                                    controller = model.remoteDesktopFor(state.hostId),
+                                    onBack = { remoteDesktopOpen = false },
+                                    onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
+                                )
                                 else -> Unit
                             }
                         }
@@ -1026,7 +1044,7 @@ private fun RemoteAppShellFrame(
 }
 
 /** Pages that slide in over the home list. */
-internal enum class HomeOverlay { Chat, Sessions, Downloads, Pairing, OfflineHistory, Resources, Providers, Settings }
+internal enum class HomeOverlay { Chat, Sessions, Downloads, Pairing, OfflineHistory, Resources, RemoteDesktop, Providers, Settings }
 
 internal data class HomeOverlayLayers(
     val base: HomeOverlay? = null,
@@ -1045,6 +1063,7 @@ internal fun resolveHomeOverlayLayers(
     sessionsOverlayOpen: Boolean,
     providersOverlayOpen: Boolean,
     settingsOverlayOpen: Boolean,
+    remoteDesktopOpen: Boolean = false,
 ): HomeOverlayLayers {
     val base = when {
         sessionsOverlayOpen -> HomeOverlay.Sessions
@@ -1059,6 +1078,7 @@ internal fun resolveHomeOverlayLayers(
         presentChatOverlay -> HomeOverlay.Chat
         allDownloadsOpen -> HomeOverlay.Downloads
         resourcesOpen -> HomeOverlay.Resources
+        remoteDesktopOpen -> HomeOverlay.RemoteDesktop
         else -> null
     }
     return HomeOverlayLayers(base = base, top = top)
@@ -4827,8 +4847,9 @@ internal fun StatusScreen(
     root: Boolean = false,
     onOpenAgent: () -> Unit = {},
     onOpenResources: (() -> Unit)? = null,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
 ) {
-    DesignSettingsScreen(state, onBack, root, onOpenAgent, model, onOpenResources)
+    DesignSettingsScreen(state, onBack, root, onOpenAgent, model, onOpenResources, onOpenRemoteDesktop)
 }
 
 

@@ -4866,6 +4866,81 @@ ApplicationWindow {
                             Field { id: relayField; enabled: host.bridgeReady && !host.busy; Layout.fillWidth: true; placeholderText: "wss://服务器地址/relay" }
                             ActionButton { objectName: "applySettings"; text: settingsPane.reconnects ? "应用并重新连接" : "应用设置"; primary: true; enabled: host.bridgeReady && !host.busy; onClicked: host.saveSettings(relayField.text, host.autoStart, host.codexEnabled, nameField.text, host.dshEnabled, host.dshWebUrl, host.piIntegrationEnabled, host.claudeIntegrationEnabled, "") }
                             Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
+                            Heading { text: "远程桌面与桌面操控"; Layout.topMargin: 8 }
+                            RowLayout {
+                                visible: host.remoteDesktopActiveCount > 0 || host.mcpDesktopActive
+                                Layout.fillWidth: true; spacing: 10
+                                StatusDot { state: "ok" }
+                                Label {
+                                    Layout.fillWidth: true
+                                    color: Theme.accent
+                                    font.pixelSize: Theme.label
+                                    font.weight: Font.Medium
+                                    text: host.remoteDesktopActiveCount > 0 && host.mcpDesktopActive
+                                        ? ("当前活跃：" + host.remoteDesktopActiveCount + " 台手机连接中 · MCP 正在访问桌面")
+                                        : host.remoteDesktopActiveCount > 0
+                                            ? ("当前活跃：" + host.remoteDesktopActiveCount + " 台手机正在查看桌面")
+                                            : "当前活跃：MCP 正在访问桌面"
+                                }
+                                ActionButton {
+                                    objectName: "disconnectAllDesktopButton"
+                                    visible: host.remoteDesktopActiveCount > 0
+                                    text: "立即断开"
+                                    onClicked: host.disconnectAllDesktopSessions()
+                                }
+                            }
+                            SoftSwitch {
+                                objectName: "remoteDesktopEnabledSwitch"
+                                enabled: host.bridgeReady
+                                marksProviderDirty: false
+                                checked: host.remoteDesktopEnabled
+                                text: "允许配对手机打开远程桌面"
+                                onToggled: host.setRemoteDesktopEnabled(checked)
+                            }
+                            SoftSwitch {
+                                objectName: "remoteDesktopInputSwitch"
+                                enabled: host.bridgeReady && host.remoteDesktopEnabled
+                                marksProviderDirty: false
+                                checked: host.remoteDesktopAllowInput
+                                text: "允许手机远程键鼠与剪贴板操控"
+                                onToggled: host.setRemoteDesktopAllowInput(checked)
+                            }
+                            RowLayout {
+                                spacing: 8
+                                Label { text: "MCP 桌面权限"; color: Theme.inkMuted; Layout.rightMargin: 12 }
+                                Repeater {
+                                    model: [
+                                        { id: "full_control", label: "允许操控" },
+                                        { id: "view_only", label: "仅截图查看" },
+                                        { id: "off", label: "关闭" }
+                                    ]
+                                    delegate: Button {
+                                        id: mcpDesktopModeOption
+                                        required property var modelData
+                                        readonly property bool chosen: host.mcpDesktopMode === modelData.id
+                                        enabled: host.bridgeReady
+                                        implicitHeight: Theme.controlHeight; implicitWidth: 108
+                                        Accessible.name: modelData.label
+                                        Accessible.selected: chosen
+                                        onClicked: host.setMcpDesktopMode(modelData.id)
+                                        contentItem: Label {
+                                            horizontalAlignment: Text.AlignHCenter
+                                            verticalAlignment: Text.AlignVCenter
+                                            text: mcpDesktopModeOption.modelData.label
+                                            color: mcpDesktopModeOption.chosen ? Theme.accent : Theme.inkMuted
+                                            font.pixelSize: Theme.label
+                                            font.weight: mcpDesktopModeOption.chosen ? Font.DemiBold : Font.Normal
+                                        }
+                                        background: Surface {
+                                            anchors.fill: parent; anchors.margins: -8; margin: 8
+                                            cornerRadius: Theme.radiusSm; shadowScale: 0.4
+                                            inset: mcpDesktopModeOption.chosen || mcpDesktopModeOption.down
+                                            focused: mcpDesktopModeOption.activeFocus; hovered: mcpDesktopModeOption.hovered
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline; Layout.topMargin: 10 }
                             Heading { text: "支持 Orbis"; Layout.topMargin: 8 }
                             RowLayout {
                                 Layout.fillWidth: true; spacing: 12

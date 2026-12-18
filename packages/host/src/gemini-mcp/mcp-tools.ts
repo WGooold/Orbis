@@ -7,6 +7,14 @@ import { dirname, extname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
+import {
+  RemoteDesktopManager,
+  type DesktopMcpClipboardArgs,
+  type DesktopMcpController,
+  type DesktopMcpKeyboardArgs,
+  type DesktopMcpMouseArgs,
+  type DesktopMcpScreenshotArgs,
+} from "../remote-desktop-manager.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -251,7 +259,170 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {},
     },
   },
+  {
+    name: "desktop_list_displays",
+    description:
+      "List local monitors/displays with logical bounds, physical pixel resolution, Retina/HiDPI scaleFactor, origin offsets, primary flag, and screen/accessibility permission status.",
+    annotations: {
+      title: "List Desktop Displays",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "desktop_screenshot",
+    description:
+      "Capture a screenshot of a local display (or logical rectangle region) as an MCP image content block (auto-scaled within max_dimension=1568 and <=2.5 MiB) alongside logical bounds and 0..1000 normalized coordinate mapping metadata.",
+    annotations: {
+      title: "Capture Desktop Screenshot",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        display_id: { type: "string", description: "Optional target display ID (defaults to primary display)" },
+        region: {
+          type: "object",
+          description: "Optional display-relative logical rectangle { x, y, width, height }",
+          properties: {
+            x: { type: "number" },
+            y: { type: "number" },
+            width: { type: "number" },
+            height: { type: "number" },
+          },
+          required: ["x", "y", "width", "height"],
+        },
+        max_dimension: {
+          type: "number",
+          description: "Optional max output image width/height in pixels (default 1568, range 64-4096)",
+        },
+        format: { type: "string", enum: ["jpeg", "png"], description: "Output image format (default jpeg)" },
+        quality: { type: "number", description: "Optional JPEG quality 1-100 (default 82)" },
+      },
+    },
+  },
+  {
+    name: "desktop_mouse",
+    description:
+      "Perform mouse actions on a local display (move, click, double_click, down, up, drag, scroll). Supports BOTH normalized [0..1000] coordinates (norm_x, norm_y) and display-relative logical coordinates (x, y) on display_id with automatic Retina/HiDPI and multi-monitor origin scaling.",
+    annotations: {
+      title: "Control Desktop Mouse",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["move", "click", "double_click", "down", "up", "drag", "scroll"],
+          description: "Mouse operation to execute",
+        },
+        display_id: { type: "string", description: "Optional target display ID (defaults to primary display)" },
+        norm_x: { type: "number", description: "Normalized horizontal coordinate in [0..1000] on display_id" },
+        norm_y: { type: "number", description: "Normalized vertical coordinate in [0..1000] on display_id" },
+        x: { type: "number", description: "Display-relative logical horizontal coordinate in [0..width]" },
+        y: { type: "number", description: "Display-relative logical vertical coordinate in [0..height]" },
+        end_norm_x: { type: "number", description: "Drag end normalized horizontal coordinate in [0..1000]" },
+        end_norm_y: { type: "number", description: "Drag end normalized vertical coordinate in [0..1000]" },
+        end_x: { type: "number", description: "Drag end display-relative logical horizontal coordinate" },
+        end_y: { type: "number", description: "Drag end display-relative logical vertical coordinate" },
+        button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button (default left)" },
+        scroll_x: { type: "number", description: "Horizontal scroll delta when action='scroll'" },
+        scroll_y: { type: "number", description: "Vertical scroll delta when action='scroll'" },
+        modifiers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional modifier keys held during mouse action (shift, ctrl, alt, meta/cmd/win)",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_keyboard",
+    description:
+      "Send keyboard input to the local desktop: type arbitrary Unicode text strings (including CJK/multilingual), press a single key, or trigger hotkey combinations such as ['cmd', 'c'] or ['ctrl', 'shift', 'p'].",
+    annotations: {
+      title: "Control Desktop Keyboard",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["type", "press", "hotkey"],
+          description: "Keyboard action: type Unicode string, press single key, or hotkey chord",
+        },
+        text: { type: "string", description: "Unicode text string to type when action='type'" },
+        key: { type: "string", description: "Single key name when action='press' (e.g. 'Enter', 'Escape', 'Tab', 'a')" },
+        keys: {
+          type: "array",
+          items: { type: "string" },
+          description: "Key combination when action='hotkey' (e.g. ['cmd', 'c'] or ['ctrl', 'shift', 'p'])",
+        },
+        modifiers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional modifier keys (shift, ctrl, alt/opt, meta/cmd/win)",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_clipboard",
+    description: "Read or write text on the local system clipboard.",
+    annotations: {
+      title: "Read or Write Desktop Clipboard",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: { type: "string", enum: ["read", "write"], description: "Clipboard operation" },
+        text: { type: "string", description: "Text to copy to clipboard when action='write'" },
+      },
+      required: ["action"],
+    },
+  },
 ] as const;
+
+export const DESKTOP_MCP_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "desktop_list_displays",
+  "desktop_screenshot",
+  "desktop_mouse",
+  "desktop_keyboard",
+  "desktop_clipboard",
+]);
+
+export function isDesktopMcpToolName(name: string): boolean {
+  return DESKTOP_MCP_TOOL_NAMES.has(name);
+}
+
+let defaultDesktopController: DesktopMcpController | undefined;
+function getFallbackDesktopController(): DesktopMcpController {
+  defaultDesktopController ??= new RemoteDesktopManager();
+  return defaultDesktopController;
+}
 
 let environmentAdoptedPromise: Promise<void> | undefined;
 
@@ -725,6 +896,7 @@ export interface McpToolContext {
   paths?: ReturnType<typeof mcpPathBase>;
   elevated?: boolean;
   signal?: AbortSignal;
+  desktopControl?: DesktopMcpController;
 }
 
 export type McpContentBlock =
@@ -1106,9 +1278,18 @@ async function readImageForMcp(
 export class LocalMcpTools {
   private readonly writes = new Set<Promise<McpToolResult>>();
   private draining: Promise<void> | undefined;
+  private readonly desktopControl: DesktopMcpController | undefined;
+
+  constructor(desktopControl?: DesktopMcpController) {
+    this.desktopControl = desktopControl;
+  }
 
   execute(name: string, args: Record<string, unknown>, context: McpToolContext): Promise<McpToolResult> {
-    const task = executeLocalMcpTool(name, args, context);
+    const mergedContext: McpToolContext =
+      context.desktopControl === undefined && this.desktopControl !== undefined
+        ? { ...context, desktopControl: this.desktopControl }
+        : context;
+    const task = executeLocalMcpTool(name, args, mergedContext);
     if (name !== "write_file" && name !== "edit_file") return task;
     this.writes.add(task);
     return task.finally(() => this.writes.delete(task));
@@ -1436,6 +1617,110 @@ export async function executeLocalMcpTool(
             cwd: paths.cwd,
           }, null, 2),
         }],
+      };
+    }
+
+    if (name === "desktop_list_displays") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      const result = await desktop.mcpListDisplays(context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
+      };
+    }
+
+    if (name === "desktop_screenshot") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      const regionRaw = args.region;
+      const region =
+        regionRaw && typeof regionRaw === "object" && !Array.isArray(regionRaw)
+          ? (regionRaw as DesktopMcpScreenshotArgs["region"])
+          : undefined;
+      const shotArgs: DesktopMcpScreenshotArgs = {
+        ...(typeof args.display_id === "string" ? { display_id: args.display_id } : {}),
+        ...(region ? { region } : {}),
+        ...(typeof args.max_dimension === "number" ? { max_dimension: args.max_dimension } : {}),
+        ...(args.format === "png" || args.format === "jpeg" ? { format: args.format } : {}),
+        ...(typeof args.quality === "number" ? { quality: args.quality } : {}),
+      };
+      const shot = await desktop.mcpScreenshot(shotArgs, context.signal);
+      return {
+        content: [
+          { type: "image", data: shot.imageBase64, mimeType: shot.mimeType },
+          { type: "text", text: JSON.stringify(shot.metadata, null, 2) },
+        ],
+        _meta: shot.metadata,
+      };
+    }
+
+    if (name === "desktop_mouse") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (typeof args.action !== "string") {
+        throw new Error("desktop_mouse requires an action");
+      }
+      const mouseArgs: DesktopMcpMouseArgs = {
+        action: args.action as DesktopMcpMouseArgs["action"],
+        ...(typeof args.display_id === "string" ? { display_id: args.display_id } : {}),
+        ...(typeof args.norm_x === "number" ? { norm_x: args.norm_x } : {}),
+        ...(typeof args.norm_y === "number" ? { norm_y: args.norm_y } : {}),
+        ...(typeof args.x === "number" ? { x: args.x } : {}),
+        ...(typeof args.y === "number" ? { y: args.y } : {}),
+        ...(typeof args.end_norm_x === "number" ? { end_norm_x: args.end_norm_x } : {}),
+        ...(typeof args.end_norm_y === "number" ? { end_norm_y: args.end_norm_y } : {}),
+        ...(typeof args.end_x === "number" ? { end_x: args.end_x } : {}),
+        ...(typeof args.end_y === "number" ? { end_y: args.end_y } : {}),
+        ...(args.button === "left" || args.button === "right" || args.button === "middle"
+          ? { button: args.button }
+          : {}),
+        ...(typeof args.scroll_x === "number" ? { scroll_x: args.scroll_x } : {}),
+        ...(typeof args.scroll_y === "number" ? { scroll_y: args.scroll_y } : {}),
+        ...(Array.isArray(args.modifiers)
+          ? { modifiers: args.modifiers.filter((m): m is string => typeof m === "string") }
+          : {}),
+      };
+      const result = await desktop.mcpMouse(mouseArgs, context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
+      };
+    }
+
+    if (name === "desktop_keyboard") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (typeof args.action !== "string") {
+        throw new Error("desktop_keyboard requires an action");
+      }
+      const keyArgs: DesktopMcpKeyboardArgs = {
+        action: args.action as DesktopMcpKeyboardArgs["action"],
+        ...(typeof args.text === "string" ? { text: args.text } : {}),
+        ...(typeof args.key === "string" ? { key: args.key } : {}),
+        ...(Array.isArray(args.keys)
+          ? { keys: args.keys.filter((k): k is string => typeof k === "string") }
+          : {}),
+        ...(Array.isArray(args.modifiers)
+          ? { modifiers: args.modifiers.filter((m): m is string => typeof m === "string") }
+          : {}),
+      };
+      const result = await desktop.mcpKeyboard(keyArgs, context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
+      };
+    }
+
+    if (name === "desktop_clipboard") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (typeof args.action !== "string") {
+        throw new Error("desktop_clipboard requires an action ('read' or 'write')");
+      }
+      const clipArgs: DesktopMcpClipboardArgs = {
+        action: args.action as DesktopMcpClipboardArgs["action"],
+        ...(typeof args.text === "string" ? { text: args.text } : {}),
+      };
+      const result = await desktop.mcpClipboard(clipArgs, context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
       };
     }
 

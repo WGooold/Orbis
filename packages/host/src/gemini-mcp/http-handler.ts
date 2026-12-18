@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname } from "node:path";
 import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS, type McpToolExecutor } from "./mcp-tools.js";
+import type { DesktopMcpController } from "../remote-desktop-manager.js";
 
 export interface AuthorizedMcpClient {
   id: string;
@@ -23,6 +24,7 @@ export interface LocalMcpServerOptions {
   getHostName?: () => string | undefined;
   stateFile: string;
   toolSession?: () => { elevated: boolean; execute: McpToolExecutor };
+  desktopControl?: DesktopMcpController;
   onStateChange?: (state: LocalMcpAuthState) => void;
 }
 
@@ -1300,7 +1302,15 @@ export class LocalGeminiMcpServer {
       }
 
       // Bind the authorized request before awaiting the body. It cannot cross a privilege change.
-      const session = this.options.toolSession?.() ?? { elevated: false, execute: executeLocalMcpTool };
+      const session = this.options.toolSession?.() ?? {
+        elevated: false,
+        execute: (name: string, args: Record<string, unknown>) =>
+          executeLocalMcpTool(
+            name,
+            args,
+            this.options.desktopControl ? { desktopControl: this.options.desktopControl } : {},
+          ),
+      };
       let rpc: { jsonrpc?: string; id?: unknown; method?: string; params?: Record<string, unknown> };
       try {
         rpc = JSON.parse(await readBody(req)) as typeof rpc;

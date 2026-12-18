@@ -34,6 +34,11 @@ import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
 import { BotError } from "./bot-manager.js";
 import { BotFleetManager } from "./bot-fleet.js";
+import {
+  RemoteDesktopManager,
+  type RemoteDesktopControlStatus,
+  type RemoteDesktopMcpMode,
+} from "./remote-desktop-manager.js";
 import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { TokenUsageStore, type TokenUsageReadOptions, type TokenUsageSnapshot } from "./token-usage.js";
@@ -289,6 +294,7 @@ export class DesktopRuntime {
   readonly #extensions: ExtensionManager;
   readonly #bot: BotFleetManager;
   readonly #tokenUsage: TokenUsageStore;
+  readonly #remoteDesktop: RemoteDesktopManager;
   readonly #geminiMcp: GeminiMcpService;
   #geminiMcpShutdown: Promise<void> | undefined;
   #hostId = "";
@@ -329,7 +335,16 @@ export class DesktopRuntime {
       this.#emit({ event: "agentEnablement", snapshot });
     });
     const botStateDir = this.#qa ? join(this.#qa.home, ".orbis-bot") : this.#stateDir;
-    this.#bot = new BotFleetManager(botStateDir);
+    this.#remoteDesktop = new RemoteDesktopManager({
+      stateDir: this.#stateDir,
+      log: line => this.log(line),
+      onStatusChange: status => {
+        this.#emit({ event: "desktopControl", status });
+      },
+    });
+    this.#bot = new BotFleetManager(botStateDir, {
+      desktopControl: this.#remoteDesktop,
+    });
     this.#bot.subscribe(snapshot => this.#emit({ event: "hostBot", snapshot }));
     this.#extensions = new ExtensionManager(this.#stateDir, {
       ...(this.#qa ? { homeDir: this.#qa.home } : {}),
@@ -399,6 +414,7 @@ export class DesktopRuntime {
     }, undefined, undefined, profile => this.#providerCurrent(profile.kind));
     this.#geminiMcp = new GeminiMcpService({
       dataDir: join(this.#stateDir, "gemini-mcp"),
+      desktopControl: this.#remoteDesktop,
       ...(createAdminWorker ? { createAdminWorker } : {}),
       getHostName: () => this.#hostName || hostname(),
       getRelayAuth: () => {
@@ -461,6 +477,7 @@ export class DesktopRuntime {
     const enablement = await this.readAgentEnablement().catch(() => { this.log("无法读取 Agent 启用设置"); return null; });
     const agentExtensions = await this.readExtensions().catch(() => { this.log("无法读取扩展设置"); return null; });
     const hostBot = await this.readBot().catch(() => null);
+    await this.#remoteDesktop.ensureLoaded().catch(() => {});
     this.#ensureClaudeIntegration(settings);
     this.#scheduleClaudeDetection();
     const identity = await loadOrCreateHostIdentity({ dir: this.#stateDir });
@@ -481,6 +498,7 @@ export class DesktopRuntime {
       ...(this.#qa ? {} : { hermesRemote: await readHermesRemoteGatewaySettings(this.#stateDir) }),
       appDownloadQr: await QRCode.toDataURL(APP_DOWNLOAD_URL, { width: 320, margin: 2 }),
       geminiMcp: this.#geminiMcp.getStatus(),
+      desktopControl: this.#remoteDesktop.getStatus(),
       iosAppDownloadQr: await QRCode.toDataURL(IOS_APP_DOWNLOAD_URL, { width: 320, margin: 2 }) };
   }
 
@@ -1432,6 +1450,33 @@ export class DesktopRuntime {
     return await this.#geminiMcp.revokeClient(clientId);
   }
 
+  async readDesktopControl(probe = false): Promise<RemoteDesktopControlStatus> {
+    return await this.#remoteDesktop.readStatus(!this.#qa && probe);
+  }
+
+  async setDesktopControlPolicy(input: Record<string, unknown>): Promise<RemoteDesktopControlStatus> {
+    const patch: { enabled?: boolean; allowInput?: boolean; mcpMode?: RemoteDesktopMcpMode } = {};
+    if (input.enabled !== undefined) {
+      if (typeof input.enabled !== "boolean") throw new Error("Invalid desktopControl.enabled");
+      patch.enabled = input.enabled;
+    }
+    if (input.allowInput !== undefined) {
+      if (typeof input.allowInput !== "boolean") throw new Error("Invalid desktopControl.allowInput");
+      patch.allowInput = input.allowInput;
+    }
+    if (input.mcpMode !== undefined) {
+      if (input.mcpMode !== "off" && input.mcpMode !== "view_only" && input.mcpMode !== "full_control") {
+        throw new Error("Invalid desktopControl.mcpMode");
+      }
+      patch.mcpMode = input.mcpMode;
+    }
+    return await this.#remoteDesktop.setPolicy(patch);
+  }
+
+  async disconnectAllDesktopSessions(): Promise<RemoteDesktopControlStatus> {
+    return await this.#remoteDesktop.disconnectAllSessions("stopped");
+  }
+
   async #checkExistingHost(): Promise<void> {
     let descriptor: { pid?: number; url?: string };
     try { descriptor = JSON.parse(await readFile(join(this.#stateDir, "loopback.json"), "utf8")) as { pid?: number }; }
@@ -1585,6 +1630,7 @@ export class DesktopRuntime {
         agentEnablement: this.#agentEnablement,
         extensionManager: this.#extensions,
         botManager: this.#bot,
+        remoteDesktopManager: this.#remoteDesktop,
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
         prepareLocalAgent: async (kind, lease) => {
@@ -3383,7 +3429,15 @@ export class DesktopRuntime {
     this.cancelInstall();
     await this.#installationTask?.catch(() => {});
     if (this.#poll) clearInterval(this.#poll);
-    await Promise.all([this.#usage.close(), this.stop(), this.#claudeDetection, this.#claudeLatestCheck, this.#claudeIntegrationTask, this.#routing]);
+    await Promise.all([
+      this.#usage.close(),
+      this.stop(),
+      this.#remoteDesktop.close().catch(() => {}),
+      this.#claudeDetection,
+      this.#claudeLatestCheck,
+      this.#claudeIntegrationTask,
+      this.#routing,
+    ]);
     await this.#providers.closeRouting();
     this.#tokenUsage.close();
   }

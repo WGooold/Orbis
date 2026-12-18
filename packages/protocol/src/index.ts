@@ -10,6 +10,20 @@ import {
 } from "./host-resources.js";
 export * from "./host-resources.js";
 import {
+  HostDesktopStateReadRequestSchema,
+  HostDesktopStartRequestSchema,
+  HostDesktopConfigureRequestSchema,
+  HostDesktopStopRequestSchema,
+  HostDesktopFrameAckSchema,
+  HostDesktopInputRequestSchema,
+  HostDesktopClipboardRequestSchema,
+  HostDesktopStateMessageSchema,
+  HostDesktopSessionEndedMessageSchema,
+  HostDesktopCursorMessageSchema,
+  HostDesktopClipboardResultMessageSchema,
+} from "./remote-desktop.js";
+export * from "./remote-desktop.js";
+import {
   SharedWorkspaceRootsReadRequestSchema,
   SharedWorkspaceListRequestSchema,
   SharedWorkspaceReadFileRequestSchema,
@@ -1354,6 +1368,13 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   AgentEnablementWriteSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostResourcesReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostResourcesActionRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopStateReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopStartRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopConfigureRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopStopRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopFrameAckSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopInputRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopClipboardRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceRootsReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceListRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceReadFileRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
@@ -1507,6 +1528,10 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   ...AgentEnablementUpdateSchema.options,
   HostResourcesSnapshotMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostResourcesActionResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopStateMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopSessionEndedMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopCursorMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostDesktopClipboardResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceRootsResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceListResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceReadFileResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),

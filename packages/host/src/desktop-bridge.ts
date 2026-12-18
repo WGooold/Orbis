@@ -218,6 +218,9 @@ input.on("line", line => {
         case "geminiMcp.regeneratePairingCode": result = await runtime.regenerateGeminiMcpPairingCode(); break;
         case "geminiMcp.revokeGrants": result = await runtime.revokeGeminiMcpGrants(); break;
         case "geminiMcp.revokeClient": result = await runtime.revokeGeminiMcpClient(typeof p.clientId === "string" ? p.clientId : ""); break;
+        case "desktopControl.read": result = await runtime.readDesktopControl(p.probe === true); break;
+        case "desktopControl.setPolicy": result = await runtime.setDesktopControlPolicy(p); break;
+        case "desktopControl.disconnectAll": result = await runtime.disconnectAllDesktopSessions(); break;
         case "shutdown": await runtime.close(); closing = true; break;
         default: throw new Error("Unknown desktop command");
       }

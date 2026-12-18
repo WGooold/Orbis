@@ -979,6 +979,11 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     };
     expect(listed.result.tools.map((t) => t.name).sort()).toEqual([
       "command_job",
+      "desktop_clipboard",
+      "desktop_keyboard",
+      "desktop_list_displays",
+      "desktop_mouse",
+      "desktop_screenshot",
       "edit_file",
       "list_directory",
       "read_file",
@@ -992,7 +997,15 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       .filter((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false)
       .map((t) => t.name)
       .sort();
-    expect(readOnlyNames).toEqual(["list_directory", "read_file", "read_image", "search_files", "system_info"]);
+    expect(readOnlyNames).toEqual([
+      "desktop_list_displays",
+      "desktop_screenshot",
+      "list_directory",
+      "read_file",
+      "read_image",
+      "search_files",
+      "system_info",
+    ]);
     for (const tool of listed.result.tools) {
       expect(typeof tool.annotations?.title).toBe("string");
       expect(typeof tool.annotations?.readOnlyHint).toBe("boolean");
@@ -1164,7 +1177,9 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(cancelSnap.cancelled).toBe(true);
     expect(cancelSnap.status).toBe("cancelled");
 
-    expect([...routed].sort()).toEqual(elevated ? listed.result.tools.map(tool => tool.name).sort() : []);
+    expect([...routed].sort()).toEqual(
+      elevated ? listed.result.tools.map(tool => tool.name).filter(n => !n.startsWith("desktop_")).sort() : [],
+    );
     expect(prompt).toHaveBeenCalledTimes(elevated ? 2 : 0); // one cancellation, one successful authorization, no per-call prompts
     if (elevated) {
       const activeJob = await callMcp("tools/call", { name: "run_command", arguments: {

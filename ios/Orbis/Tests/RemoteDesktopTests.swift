@@ -1,0 +1,683 @@
+import Foundation
+import CryptoKit
+import CoreGraphics
+import ImageIO
+import CoreMedia
+import CoreVideo
+import VideoToolbox
+import UniformTypeIdentifiers
+import Testing
+@testable import OrbisCore
+
+@Suite("Remote Desktop protocol, media codec, UDP crypto, decoder and store routing (ADR-0117)")
+@MainActor
+struct RemoteDesktopTests {
+    private final class Storage: SecureStorage {
+        var hosts = [HostPairing(
+            hostId: "host-1",
+            hostName: "Workstation",
+            hostPub: "test-public-key",
+            pskRoot: Base64URL.encode(Data(repeating: 7, count: 32)),
+            relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: "test-device", credential: "test-only"),
+            lan: []
+        )]
+        func deviceIdentity() throws -> DeviceIdentity { .generate() }
+        func savePairings(_ pairings: [HostPairing]) throws { hosts = pairings }
+        func pairings() -> [HostPairing] { hosts }
+    }
+
+    @MainActor
+    private final class Transport: OrbisTransport {
+        var sent: [[String: Any]] = []
+        var drain: (() async -> Void)?
+        var receive: (([String: Any], String?) -> Void)?
+        var state: ((ConnectionState, String?) -> Void)?
+        func pair(qr: PairingQR, deviceName: String, identity: DeviceIdentity, completion: @escaping (Result<HostPairing, Error>) -> Void) {
+            completion(.failure(PairingError.invalidQR))
+        }
+        func connect(pairing: HostPairing, identity: DeviceIdentity, receive: @escaping ([String: Any], String?) -> Void, state: @escaping (ConnectionState, String?) -> Void) {
+            self.receive = receive
+            self.state = state
+            state(.connecting, nil)
+        }
+        func disconnect() {}
+        func send(_ object: [String: Any]) -> Bool {
+            sent.append(object)
+            return true
+        }
+        func emit(_ object: [String: Any], channel: String = "ctl") async {
+            receive?(object, channel)
+            await drain?()
+        }
+    }
+
+    private nonisolated static func makeTestJPEG(width: Int = 32, height: Int = 24) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for idx in stride(from: 0, to: pixels.count, by: 4) {
+            pixels[idx] = 47
+            pixels[idx + 1] = 82
+            pixels[idx + 2] = 135
+            pixels[idx + 3] = 255
+        }
+        let ctx = try #require(CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try #require(ctx.makeImage())
+        let mutableData = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        return mutableData as Data
+    }
+
+    /// Encodes real Annex-B H.264 frames (Frame 0: SPS+PPS+IDR, Frame 1: P-frame) via VideoToolbox.
+    private nonisolated static func encodeRealAnnexBH264Frames(width: Int = 64, height: Int = 64) throws -> [Data] {
+        var sessionOut: VTCompressionSession?
+        let createStatus = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: nil,
+            refcon: nil,
+            compressionSessionOut: &sessionOut
+        )
+        let session = try #require(createStatus == noErr ? sessionOut : nil)
+        defer { VTCompressionSessionInvalidate(session) }
+
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTCompressionSessionPrepareToEncodeFrames(session)
+
+        var annexBFrames: [Data] = []
+        for frameIdx in 0..<2 {
+            var pbOut: CVPixelBuffer?
+            let pbStatus = CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                width,
+                height,
+                kCVPixelFormatType_32BGRA,
+                nil,
+                &pbOut
+            )
+            let pb = try #require(pbStatus == kCVReturnSuccess ? pbOut : nil)
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                memset(base, Int32(40 + frameIdx * 80), CVPixelBufferGetDataSize(pb))
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+
+            let frameProps: [CFString: Any]? = frameIdx == 0
+                ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any]
+                : nil
+
+            final class SampleBox: @unchecked Sendable {
+                var value: CMSampleBuffer?
+            }
+            let sampleBox = SampleBox()
+            var flagsOut = VTEncodeInfoFlags()
+            let encStatus = VTCompressionSessionEncodeFrame(
+                session,
+                imageBuffer: pb,
+                presentationTimeStamp: CMTime(value: Int64(frameIdx * 40), timescale: 1000),
+                duration: CMTime(value: 40, timescale: 1000),
+                frameProperties: frameProps as CFDictionary?,
+                infoFlagsOut: &flagsOut
+            ) { status, _, sampleBuffer in
+                if status == noErr {
+                    sampleBox.value = sampleBuffer
+                }
+            }
+            #expect(encStatus == noErr)
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+
+            let sb = try #require(sampleBox.value)
+            let fmt = try #require(CMSampleBufferGetFormatDescription(sb))
+            var annexB = Data()
+
+            if frameIdx == 0 {
+                var spsPtr: UnsafePointer<UInt8>?
+                var spsLen = 0
+                var count = 0
+                var nalHeaderLen: Int32 = 4
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsLen, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen) == noErr,
+                   let spsPtr {
+                    annexB.append(contentsOf: [0, 0, 0, 1])
+                    annexB.append(spsPtr, count: spsLen)
+                }
+                var ppsPtr: UnsafePointer<UInt8>?
+                var ppsLen = 0
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsLen, parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalHeaderLen) == noErr,
+                   let ppsPtr {
+                    annexB.append(contentsOf: [0, 0, 0, 1])
+                    annexB.append(ppsPtr, count: ppsLen)
+                }
+            }
+
+            let dataBuf = try #require(CMSampleBufferGetDataBuffer(sb))
+            var totalLen = 0
+            var rawPtr: UnsafeMutablePointer<CChar>?
+            #expect(CMBlockBufferGetDataPointer(dataBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &rawPtr) == kCMBlockBufferNoErr)
+            let bytes = try #require(rawPtr).withMemoryRebound(to: UInt8.self, capacity: totalLen) { $0 }
+            var offset = 0
+            while offset + 4 <= totalLen {
+                let naluLen = (Int(bytes[offset]) << 24)
+                    | (Int(bytes[offset + 1]) << 16)
+                    | (Int(bytes[offset + 2]) << 8)
+                    | Int(bytes[offset + 3])
+                offset += 4
+                guard naluLen > 0, offset + naluLen <= totalLen else { break }
+                annexB.append(contentsOf: [0, 0, 0, 1])
+                annexB.append(bytes.advanced(by: offset), count: naluLen)
+                offset += naluLen
+            }
+            annexBFrames.append(annexB)
+        }
+        return annexBFrames
+    }
+
+    @Test("Negotiates host.desktop.v1 and falls back cleanly on older Hosts")
+    func featureNegotiationAndLegacyFallback() async throws {
+        #expect(hostRemoteDesktopFeature == "host.desktop.v1")
+        #expect(isRemoteDesktopTransferId("orbis-desktop:550e8400-e29b-41d4-a716-446655440000"))
+        #expect(!isRemoteDesktopTransferId("download-transfer-1"))
+
+        let unconfirmedReady: [String: Any] = [
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", "host.desktop.v1"],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ]
+        #expect(!readyAdmitsRemoteDesktop(unconfirmedReady))
+        #expect(deviceAgentFeatures(unconfirmedReady).contains("host.desktop.v1"))
+
+        let confirmedReady: [String: Any] = [
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", "host.desktop.v1"],
+            "deviceFeatures": ["host.desktop.v1"],
+            "dshDesktop": NSNull(),
+        ]
+        #expect(readyAdmitsRemoteDesktop(confirmedReady))
+
+        let legacyOffer: [String: Any] = [
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", "host.resources.v1"],
+            "deviceFeatures": ["host.resources.v1"],
+            "dshDesktop": NSNull(),
+        ]
+        #expect(!readyAdmitsRemoteDesktop(legacyOffer))
+        #expect(!deviceAgentFeatures(legacyOffer).contains("host.desktop.v1"))
+
+        // Verify store handshake with old Host suppresses remote desktop requests
+        let legacyTransport = Transport()
+        let legacyStore = OrbisStore(secure: Storage(), transport: legacyTransport, preferences: nil)
+        legacyTransport.drain = { [weak legacyStore] in await legacyStore?.waitForPendingEvents() }
+        await legacyTransport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-old",
+            "runtimes": [],
+            "hostFeatures": ["device.features"],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(legacyStore.connection == .secured)
+        #expect(!legacyStore.supportsRemoteDesktop)
+        #expect(!legacyStore.remoteDesktop.startSession())
+        #expect(!legacyTransport.sent.contains { ($0["type"] as? String)?.hasPrefix("host.desktop.") == true })
+
+        // Verify store filtered ready triggers device.features with host.desktop.v1 and unlocks remote desktop
+        let modernTransport = Transport()
+        let modernStore = OrbisStore(secure: Storage(), transport: modernTransport, preferences: nil)
+        modernTransport.drain = { [weak modernStore] in await modernStore?.waitForPendingEvents() }
+        await modernTransport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-new",
+            "runtimes": [],
+            "hostFeatures": ["device.features", "host.desktop.v1"],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ])
+        let featureMsg = try #require(modernTransport.sent.last { $0["type"] as? String == "device.features" })
+        let declared = featureMsg["features"] as? [String] ?? []
+        #expect(declared.contains("host.desktop.v1"))
+
+        await modernTransport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-new",
+            "runtimes": [],
+            "hostFeatures": ["device.features", "host.desktop.v1"],
+            "deviceFeatures": ["host.desktop.v1"],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(modernStore.supportsRemoteDesktop)
+        #expect(formatRemoteDesktopTransportBadge(activePath: "lan", transportMode: .e2ee, udpDirectActive: false, codec: .h264) == "LAN · H.264")
+        #expect(formatRemoteDesktopTransportBadge(activePath: "relay", transportMode: .udpP2P, udpDirectActive: true, codec: .h264) == "P2P · H.264")
+        #expect(formatRemoteDesktopTransportBadge(activePath: "relay", transportMode: nil, udpDirectActive: false, codec: nil) == "Relay")
+    }
+
+    @Test("Encodes and decodes 20-byte ORBD binary media frames and routes ArtifactChunk without polluting FileTransfers")
+    func orbdMediaFrameAndArtifactChunkRouting() async throws {
+        let jpegPayload = try Self.makeTestJPEG(width: 40, height: 30)
+        let original = RemoteDesktopMediaFrame(
+            codec: .jpeg,
+            keyframe: true,
+            width: 1440,
+            height: 900,
+            scalePercent: 200,
+            seq: 17,
+            timestampMs: 98_765,
+            data: jpegPayload
+        )
+        let encoded = try original.encode()
+        #expect(encoded.count == 20 + jpegPayload.count)
+
+        // Verify sliced Data (non-zero startIndex, as produced by ArtifactChunk.decode) decodes cleanly
+        let prefixPadded = Data([0xAA, 0xBB, 0xCC]) + encoded
+        let sliced = prefixPadded.dropFirst(3)
+        let decoded = try RemoteDesktopMediaFrame.decode(sliced)
+        #expect(decoded == original)
+
+        // Reject malformed headers
+        var badMagic = encoded
+        badMagic[0] = 0x00
+        #expect(throws: RemoteDesktopProtocolError.invalidMediaFrame) {
+            try RemoteDesktopMediaFrame.decode(badMagic)
+        }
+        #expect(throws: RemoteDesktopProtocolError.invalidMediaFrame) {
+            try RemoteDesktopMediaFrame.decode(Data(encoded.prefix(20)))
+        }
+
+        // Route via OrbisStore _artifact.chunk and verify off-main-thread decode + ack + zero FileTransfers tasks
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", "host.desktop.v1"],
+            "deviceFeatures": ["host.desktop.v1"],
+            "dshDesktop": NSNull(),
+        ])
+
+        #expect(store.remoteDesktop.startSession())
+        #expect(!store.remoteDesktop.controlEnabled) // Defaults to View-Only
+        let startMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.start" })
+        let sessionId = try #require(startMsg["sessionId"] as? String)
+        #expect(isRemoteDesktopTransferId(sessionId))
+        #expect(startMsg["controlEnabled"] as? Bool == false)
+
+        let artifactFrame = try ArtifactChunk(
+            runtimeId: remoteDesktopBinaryRuntimeId,
+            transferId: sessionId,
+            offset: 17,
+            bytes: encoded
+        ).encoded()
+
+        await transport.emit(["type": "_artifact.chunk", "data": artifactFrame], channel: "bulk")
+
+        // Wait briefly for the off-main-thread decode queue to finish and dispatch ack back to MainActor
+        for _ in 0..<40 where store.remoteDesktop.decodedFrameCount == 0 {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(store.transfers.currentTasks.isEmpty)
+        #expect(store.remoteDesktop.decodedFrameCount == 1)
+        #expect(store.remoteDesktop.hasReceivedFrame)
+        #expect(store.remoteDesktop.latestFrameImage?.width == 40)
+        #expect(store.remoteDesktop.latestFrameImage?.height == 30)
+        #expect(store.remoteDesktop.frameSize == CGSize(width: 1440, height: 900))
+
+        let ackMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.frame.ack" })
+        #expect(ackMsg["sessionId"] as? String == sessionId)
+        #expect(ackMsg["lastSeq"] as? Int == 17)
+        #expect(ackMsg["requestKeyframe"] == nil)
+    }
+
+    @Test("Decodes hardware H.264 Annex-B stream via VideoToolbox and requests IDR on sequence gap")
+    func h264AnnexBHardwareDecodeAndGapKeyframeRecovery() async throws {
+        let h264Frames = try Self.encodeRealAnnexBH264Frames(width: 64, height: 64)
+        #expect(h264Frames.count == 2)
+
+        let au0 = RemoteDesktopVideoDecoder.extractH264AccessUnit(h264Frames[0])
+        #expect(au0.sps != nil)
+        #expect(au0.pps != nil)
+        #expect(au0.hasIDR)
+        #expect(!au0.avccData.isEmpty)
+
+        let decoder = RemoteDesktopVideoDecoder()
+        final class DecodeCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var acks: [(seq: Int, requestKeyframe: Bool)] = []
+            private var images: [CGImage] = []
+
+            func recordImage(_ img: CGImage) {
+                lock.withLock { images.append(img) }
+            }
+            func recordAck(seq: Int, requestKeyframe: Bool) {
+                lock.withLock { acks.append((seq, requestKeyframe)) }
+            }
+            var ackCount: Int {
+                lock.withLock { acks.count }
+            }
+            func snapshot() -> (acks: [(seq: Int, requestKeyframe: Bool)], images: [CGImage]) {
+                lock.withLock { (acks: acks, images: images) }
+            }
+        }
+        let collector = DecodeCollector()
+
+        decoder.onDecodedFrame = { frame in
+            collector.recordImage(frame.cgImage)
+        }
+        decoder.onFrameAck = { _, lastSeq, _, reqKf in
+            collector.recordAck(seq: lastSeq, requestKeyframe: reqKf)
+        }
+
+        let sid = "orbis-desktop:test-h264-session"
+
+        // 1. Delta P-frame arriving before any IDR keyframe must immediately request a keyframe
+        decoder.enqueue(RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: false,
+            width: 64,
+            height: 64,
+            scalePercent: 100,
+            seq: 1,
+            timestampMs: 40,
+            data: h264Frames[1]
+        ), sessionId: sid)
+
+        // 2. IDR keyframe decodes cleanly
+        decoder.enqueue(RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: true,
+            width: 64,
+            height: 64,
+            scalePercent: 100,
+            seq: 2,
+            timestampMs: 80,
+            data: h264Frames[0]
+        ), sessionId: sid)
+
+        // 3. Consecutive P-frame (seq 3) decodes cleanly
+        decoder.enqueue(RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: false,
+            width: 64,
+            height: 64,
+            scalePercent: 100,
+            seq: 3,
+            timestampMs: 120,
+            data: h264Frames[1]
+        ), sessionId: sid)
+
+        // 4. Sequence gap before IDR (seq jumps from 3 -> 6 on a non-IDR P-frame) must request keyframe
+        decoder.enqueue(RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: false,
+            width: 64,
+            height: 64,
+            scalePercent: 100,
+            seq: 6,
+            timestampMs: 240,
+            data: h264Frames[1]
+        ), sessionId: sid)
+
+        for _ in 0..<60 {
+            if collector.ackCount >= 4 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let (finalAcks, finalImages) = collector.snapshot()
+
+        #expect(finalAcks.count == 4)
+        #expect(finalAcks[0].seq == 1 && finalAcks[0].requestKeyframe == true)
+        #expect(finalAcks[1].seq == 2 && finalAcks[1].requestKeyframe == false)
+        #expect(finalAcks[2].seq == 3 && finalAcks[2].requestKeyframe == false)
+        #expect(finalAcks[3].seq == 6 && finalAcks[3].requestKeyframe == true)
+        #expect(finalImages.count == 2)
+        #expect(finalImages.first?.width == 64 && finalImages.first?.height == 64)
+    }
+
+    @Test("Normalizes coordinates, clamps trackpad deltas, applies sticky modifiers and chunks Unicode text")
+    func inputGeometryModifiersAndUnicodeTextPayloads() async throws {
+        // Aspect-fit letterboxed rect (16:9 inside 400x400 container -> 400x225 at y = 87.5)
+        let rect = RemoteDesktopInputGeometry.fittedVideoRect(
+            containerSize: CGSize(width: 400, height: 400),
+            videoSize: CGSize(width: 1920, height: 1080)
+        )
+        #expect(abs(rect.width - 400) < 0.001)
+        #expect(abs(rect.height - 225) < 0.001)
+        #expect(abs(rect.minY - 87.5) < 0.001)
+
+        let centerNorm = try #require(RemoteDesktopInputGeometry.normalizePoint(CGPoint(x: 200, y: 200), in: rect))
+        #expect(abs(centerNorm.normX - 500) < 0.01)
+        #expect(abs(centerNorm.normY - 500) < 0.01)
+
+        let clampedNorm = try #require(RemoteDesktopInputGeometry.normalizePoint(CGPoint(x: -50, y: 999), in: rect))
+        #expect(clampedNorm.normX == 0)
+        #expect(clampedNorm.normY == 1000)
+
+        // Trackpad relative movement clamping
+        #expect(RemoteDesktopInputGeometry.clampDelta(99_999) == 16_384)
+        #expect(RemoteDesktopInputGeometry.clampDelta(-99_999) == -16_384)
+        #expect(RemoteDesktopInputGeometry.clampDelta(.nan) == 0)
+
+        let moved = RemoteDesktopInputGeometry.advanceTrackpadCursor(
+            normX: 980,
+            normY: 20,
+            viewDelta: CGSize(width: 100, height: -100),
+            videoRectSize: CGSize(width: 400, height: 225),
+            displaySize: CGSize(width: 1440, height: 900)
+        )
+        #expect(moved.nextNormX == 1000)
+        #expect(moved.nextNormY == 0)
+        #expect(moved.logicalDeltaX > 0 && moved.logicalDeltaY < 0)
+
+        // Sticky modifiers arming, toggling, canonical ordering and one-shot consumption
+        var sticky = RemoteDesktopStickyModifiers()
+        sticky.toggle(.meta)
+        sticky.toggle(.shift)
+        #expect(sticky.isArmed(.meta) && sticky.isArmed(.shift))
+        #expect(sticky.orderedList == [.shift, .meta])
+        sticky.toggle(.shift)
+        #expect(!sticky.isArmed(.shift))
+        sticky.toggle(.ctrl)
+        let consumed = sticky.consume()
+        #expect(consumed == [.ctrl, .meta])
+        #expect(sticky.isEmpty)
+
+        let keyWire = RemoteDesktopInputEvent.key(action: "press", key: "Enter", modifiers: [.meta, .shift]).toWireObject()
+        #expect(keyWire["kind"] as? String == "key")
+        #expect(keyWire["key"] as? String == "Enter")
+        #expect(keyWire["modifiers"] as? [String] == ["shift", "meta"])
+
+        // Unicode text payload preservation & UTF-16 safe chunking for surrogate-pair emoji
+        let phrase = "你好 Orbis 远程桌面 🚀👨‍👩‍👧‍👦 English 123"
+        let singleEvents = buildRemoteDesktopTextEvents(phrase)
+        #expect(singleEvents == [.text(phrase)])
+
+        let longEmojiText = String(repeating: "🚀中", count: 1600) // 1600 * (2 + 1) = 4800 UTF-16 units
+        let chunked = buildRemoteDesktopTextEvents(longEmojiText)
+        #expect(chunked.count == 2)
+        var reconstructed = ""
+        for ev in chunked {
+            guard case let .text(piece) = ev else { Issue.record("Expected text event"); continue }
+            #expect(piece.utf16.count <= 4096)
+            reconstructed += piece
+        }
+        #expect(reconstructed == longEmojiText)
+
+        // Controller integration: control latch, shortcuts, cursor sync & clipboard read/write
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        var localPasteboard = "本地剪贴板内容"
+        store.remoteDesktop.readSystemClipboard = { localPasteboard }
+        store.remoteDesktop.writeSystemClipboard = { localPasteboard = $0 }
+
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-input",
+            "runtimes": [],
+            "hostFeatures": ["device.features", "host.desktop.v1"],
+            "deviceFeatures": ["host.desktop.v1"],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.remoteDesktop.startSession())
+        let startReq = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.start" })
+        let sid = try #require(startReq["sessionId"] as? String)
+
+        await transport.emit([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [
+                ["id": "main", "name": "Retina", "width": 1440, "height": 900, "physicalWidth": 2880, "physicalHeight": 1800, "scaleFactor": 2.0, "originX": 0, "originY": 0, "isPrimary": true]
+            ],
+            "supportedCodecs": ["h264", "jpeg"],
+            "activeSessionId": sid,
+            "activeDisplayId": "main",
+            "activeCodec": "h264",
+        ])
+
+        // View-Only blocks input dispatch
+        let sentBefore = transport.sent.count
+        store.remoteDesktop.sendText("不应发送")
+        #expect(transport.sent.count == sentBefore)
+
+        // Unlock control mode -> sends host.desktop.configure(controlEnabled: true)
+        store.remoteDesktop.toggleControlMode()
+        #expect(store.remoteDesktop.controlEnabled)
+        let cfgMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.configure" })
+        #expect(cfgMsg["controlEnabled"] as? Bool == true)
+
+        // Sticky modifier + key press
+        store.remoteDesktop.toggleModifier(.meta)
+        store.remoteDesktop.toggleModifier(.shift)
+        store.remoteDesktop.sendKeyPress("p")
+        #expect(store.remoteDesktop.stickyModifiers.isEmpty)
+        let keyMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.input" })
+        let keyEv = try #require((keyMsg["events"] as? [[String: Any]])?.first)
+        #expect(keyEv["key"] as? String == "p")
+        #expect(keyEv["modifiers"] as? [String] == ["shift", "meta"])
+
+        // Unicode phrase send
+        store.remoteDesktop.sendText(phrase)
+        let textMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.input" })
+        let textEv = try #require((textMsg["events"] as? [[String: Any]])?.first)
+        #expect(textEv["kind"] as? String == "text")
+        #expect(textEv["text"] as? String == phrase)
+
+        // Clipboard read & write sync
+        #expect(store.remoteDesktop.writeHostClipboardFromSystem())
+        let writeClip = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.clipboard" })
+        #expect(writeClip["action"] as? String == "write")
+        #expect(writeClip["text"] as? String == "本地剪贴板内容")
+
+        #expect(store.remoteDesktop.readHostClipboard())
+        let readClip = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.clipboard" })
+        let readReqId = try #require(readClip["requestId"] as? String)
+        await transport.emit([
+            "type": "host.desktop.clipboard.result",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": readReqId,
+            "sessionId": sid,
+            "ok": true,
+            "text": "来自电脑的剪贴板 ✨",
+        ])
+        #expect(localPasteboard == "来自电脑的剪贴板 ✨")
+    }
+
+    @Test("Encrypts, authenticates, and reassembles ORBU UDP AES-GCM packets")
+    func orbuUdpCryptoAndChunkReassembly() throws {
+        let rawKey = Data((0..<32).map { UInt8($0 + 1) })
+        let keyBase64 = Base64URL.encode(rawKey)
+        let key = try RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: keyBase64)
+        let token = "udp-session-token-123456"
+
+        // Handshake ping round-trip and header AAD authentication check
+        let ping = try RemoteDesktopUdpPacket.encodePing(token: token, key: key)
+        #expect(Array(ping.prefix(5)) == [0x4f, 0x52, 0x42, 0x55, 0x01])
+        #expect(try RemoteDesktopUdpPacket.decodeHandshake(ping, expectedType: 0x01, key: key) == token)
+
+        var tamperedPing = ping
+        tamperedPing[5] = 0x01 // Tamper reserved byte in authenticated 8-byte header
+        #expect(throws: (any Error).self) {
+            try RemoteDesktopUdpPacket.decodeHandshake(tamperedPing, expectedType: 0x01, key: key)
+        }
+
+        // Multi-chunk ORBD media frame encryption, out-of-order reassembly & AAD check
+        let payload = Data((0..<2500).map { UInt8($0 & 0xff) })
+        let orbd = try RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            scalePercent: 200,
+            seq: 88,
+            timestampMs: 4096,
+            data: payload
+        ).encode()
+
+        let part0 = orbd.subdata(in: 0..<900)
+        let part1 = orbd.subdata(in: 900..<1800)
+        let part2 = orbd.subdata(in: 1800..<orbd.count)
+
+        let pkt0 = try RemoteDesktopUdpPacket.encodeMediaChunk(frameSeq: 88, chunkIndex: 0, chunkCount: 3, payload: part0, key: key)
+        let pkt1 = try RemoteDesktopUdpPacket.encodeMediaChunk(frameSeq: 88, chunkIndex: 1, chunkCount: 3, payload: part1, key: key)
+        let pkt2 = try RemoteDesktopUdpPacket.encodeMediaChunk(frameSeq: 88, chunkIndex: 2, chunkCount: 3, payload: part2, key: key)
+
+        // Tampering frameSeq in the 12-byte header must fail AES-GCM authentication
+        var tamperedMedia = pkt1
+        tamperedMedia[11] ^= 0x01
+        #expect(throws: (any Error).self) {
+            try RemoteDesktopUdpPacket.decodeMediaChunk(tamperedMedia, key: key)
+        }
+
+        let reassembler = RemoteDesktopUdpReassembler()
+        let c2 = try RemoteDesktopUdpPacket.decodeMediaChunk(pkt2, key: key)
+        let c0 = try RemoteDesktopUdpPacket.decodeMediaChunk(pkt0, key: key)
+        let c1 = try RemoteDesktopUdpPacket.decodeMediaChunk(pkt1, key: key)
+
+        // Out-of-order + duplicate delivery
+        #expect(reassembler.ingest(c2, nowNs: 1_000) == nil)
+        #expect(reassembler.ingest(c0, nowNs: 1_100) == nil)
+        #expect(reassembler.ingest(c0, nowNs: 1_150) == nil) // duplicate chunk ignored
+        let completed = try #require(reassembler.ingest(c1, nowNs: 1_200))
+        #expect(completed.frameSeq == 88)
+        #expect(completed.data == orbd)
+
+        // Late duplicate after frame completion is dropped
+        #expect(reassembler.ingest(c2, nowNs: 1_300) == nil)
+
+        let decodedFrame = try RemoteDesktopMediaFrame.decode(completed.data)
+        #expect(decodedFrame.seq == 88)
+        #expect(decodedFrame.data == payload)
+    }
+}

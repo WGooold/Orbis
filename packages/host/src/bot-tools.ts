@@ -7,6 +7,13 @@ import type { AgentKind } from "@orbis/protocol";
 import Type from "typebox";
 import type { ProposeAsyncDecisionInput } from "./bot-async-decisions.js";
 import type { BotHistorySearchQuery, BotSessionTarget } from "./bot-history.js";
+import type {
+  DesktopMcpClipboardArgs,
+  DesktopMcpKeyboardArgs,
+  DesktopMcpMouseArgs,
+  DesktopMcpScreenshotArgs,
+  DesktopMcpScreenshotOutput,
+} from "./remote-desktop-manager.js";
 
 export const MAX_BOT_ARCHIVE_BATCH = 20;
 
@@ -126,6 +133,13 @@ export interface BotForemanToolCallbacks {
     overwrite?: boolean;
   }): Promise<unknown>;
   toggleSkill?(args: { skill: string; enabled: boolean }): Promise<unknown>;
+
+  // 7. Desktop GUI Sensing & Input Control (ADR-0117)
+  desktopListDisplays?(): Promise<unknown>;
+  desktopScreenshot?(args: DesktopMcpScreenshotArgs): Promise<DesktopMcpScreenshotOutput | unknown>;
+  desktopMouse?(args: DesktopMcpMouseArgs): Promise<unknown>;
+  desktopKeyboard?(args: DesktopMcpKeyboardArgs): Promise<unknown>;
+  desktopClipboard?(args: DesktopMcpClipboardArgs): Promise<unknown>;
 }
 
 function toToolResult(payload: unknown): { content: [{ type: "text"; text: string }]; details: unknown } {
@@ -779,6 +793,134 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               enabled: Type.Boolean(),
             }),
             (args: { skill: string; enabled: boolean }) => cb.toggleSkill!(args),
+          ),
+        ]
+      : []),
+    ...(cb.desktopListDisplays
+      ? [
+          makeTool(
+            "desktop_list_displays",
+            "查看本机显示器与权限状态",
+            "列出电脑上各显示器的 id、名称、逻辑点宽高、物理像素宽高、Retina/HiDPI scaleFactor、originX/Y 偏移与屏幕录制/辅助功能权限。",
+            Type.Object({}),
+            () => cb.desktopListDisplays!(),
+            "safe",
+          ),
+        ]
+      : []),
+    ...(cb.desktopScreenshot
+      ? [
+          {
+            name: "desktop_screenshot",
+            label: "截取电脑桌面画面",
+            description:
+              "截取本机指定显示器或逻辑矩形区域的屏幕画面，直接返回 MCP image 图像块以及显示器逻辑坐标与 0..1000 归一化坐标映射元数据（默认长边上限 1568px，大小 <= 2.5 MiB）。",
+            parameters: Type.Object({
+              display_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128, description: "可选目标显示器 ID，省略时截取主屏" })),
+              region: Type.Optional(
+                Type.Object({
+                  x: Type.Number(),
+                  y: Type.Number(),
+                  width: Type.Number({ exclusiveMinimum: 0 }),
+                  height: Type.Number({ exclusiveMinimum: 0 }),
+                }, { description: "可选显示器相对逻辑坐标裁剪矩形 { x, y, width, height }" }),
+              ),
+              max_dimension: Type.Optional(Type.Integer({ minimum: 64, maximum: 4096, description: "输出长边像素上限，默认 1568" })),
+              format: Type.Optional(Type.Union([Type.Literal("jpeg"), Type.Literal("png")])),
+              quality: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+            }),
+            replay: "safe" as const,
+            async execute(_toolCallId: string, params: unknown) {
+              const raw = (params ?? {}) as DesktopMcpScreenshotArgs;
+              const out = await cb.desktopScreenshot!(raw);
+              if (
+                out &&
+                typeof out === "object" &&
+                "imageBase64" in out &&
+                typeof (out as DesktopMcpScreenshotOutput).imageBase64 === "string" &&
+                "mimeType" in out &&
+                typeof (out as DesktopMcpScreenshotOutput).mimeType === "string"
+              ) {
+                const shot = out as DesktopMcpScreenshotOutput;
+                return {
+                  content: [
+                    { type: "image" as const, data: shot.imageBase64, mimeType: shot.mimeType },
+                    { type: "text" as const, text: JSON.stringify(shot.metadata ?? {}, null, 2) },
+                  ],
+                  details: shot.metadata ?? {},
+                };
+              }
+              return toToolResult(out);
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
+    ...(cb.desktopMouse
+      ? [
+          makeTool(
+            "desktop_mouse",
+            "控制电脑桌面鼠标",
+            "在本机显示器上执行鼠标操作（move / click / double_click / down / up / drag / scroll），支持 0..1000 归一化坐标 (norm_x, norm_y) 或显示器逻辑坐标 (x, y)，自动换算多屏 origin 与 Retina/HiDPI 缩放。",
+            Type.Object({
+              action: Type.Union([
+                Type.Literal("move"),
+                Type.Literal("click"),
+                Type.Literal("double_click"),
+                Type.Literal("down"),
+                Type.Literal("up"),
+                Type.Literal("drag"),
+                Type.Literal("scroll"),
+              ]),
+              display_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              norm_x: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+              norm_y: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+              x: Type.Optional(Type.Number()),
+              y: Type.Optional(Type.Number()),
+              end_norm_x: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+              end_norm_y: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+              end_x: Type.Optional(Type.Number()),
+              end_y: Type.Optional(Type.Number()),
+              button: Type.Optional(Type.Union([Type.Literal("left"), Type.Literal("right"), Type.Literal("middle")])),
+              scroll_x: Type.Optional(Type.Number()),
+              scroll_y: Type.Optional(Type.Number()),
+              modifiers: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 4 })),
+            }),
+            (args: DesktopMcpMouseArgs) => cb.desktopMouse!(args),
+          ),
+        ]
+      : []),
+    ...(cb.desktopKeyboard
+      ? [
+          makeTool(
+            "desktop_keyboard",
+            "控制电脑桌面键盘",
+            "向本机桌面发送键盘输入：type 直接输入任意中英文 Unicode 字符串，press 按下单键，hotkey 发送组合快捷键（如 ['cmd', 'c'] 或 ['ctrl', 'shift', 'p']）。",
+            Type.Object({
+              action: Type.Union([
+                Type.Literal("type"),
+                Type.Literal("press"),
+                Type.Literal("hotkey"),
+              ]),
+              text: Type.Optional(Type.String()),
+              key: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+              keys: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 8 })),
+              modifiers: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 32 }), { maxItems: 4 })),
+            }),
+            (args: DesktopMcpKeyboardArgs) => cb.desktopKeyboard!(args),
+          ),
+        ]
+      : []),
+    ...(cb.desktopClipboard
+      ? [
+          makeTool(
+            "desktop_clipboard",
+            "读写电脑系统剪贴板",
+            "读取（read）或写入（write）本机系统剪贴板文本。",
+            Type.Object({
+              action: Type.Union([Type.Literal("read"), Type.Literal("write")]),
+              text: Type.Optional(Type.String()),
+            }),
+            (args: DesktopMcpClipboardArgs) => cb.desktopClipboard!(args),
           ),
         ]
       : []),

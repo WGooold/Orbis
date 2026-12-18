@@ -8,7 +8,8 @@ import { LocalGeminiMcpServer, type AuthorizedMcpClient } from "./http-handler.j
 export type { AuthorizedMcpClient };
 import { startAdminWorker, type AdminWorker, type AdminWorkerFactory } from "./admin-channel.js";
 import { AdminError } from "./admin-launch.js";
-import { LocalMcpTools, type McpToolExecutor, type McpToolResult } from "./mcp-tools.js";
+import { isDesktopMcpToolName, LocalMcpTools, type McpToolExecutor, type McpToolResult } from "./mcp-tools.js";
+import type { DesktopMcpController } from "../remote-desktop-manager.js";
 import {
   decodeTunnelFrame,
   encodeTunnelFrame,
@@ -59,6 +60,8 @@ export interface GeminiMcpServiceOptions {
   };
   /** Injectable fetch for ACME client in tests. */
   acmeFetchFn?: typeof fetch;
+  /** Shared Host desktop control manager enforcing mcpMode policy and GUI session capture/input. */
+  desktopControl?: DesktopMcpController;
   /** Callback invoked whenever status changes. */
   onStatusChange?: (status: GeminiMcpStatus) => void;
 }
@@ -79,7 +82,7 @@ export class GeminiMcpService {
   private readonly mcpServer: LocalGeminiMcpServer;
 
   private worker: AdminWorker | undefined;
-  private readonly localTools = new LocalMcpTools();
+  private readonly localTools: LocalMcpTools;
   private toolLifetime = new AbortController();
   private authorizing: Promise<void> | undefined;
   private stopping: Promise<void> | undefined;
@@ -119,6 +122,7 @@ export class GeminiMcpService {
 
   constructor(options: GeminiMcpServiceOptions) {
     this.options = options;
+    this.localTools = new LocalMcpTools(options.desktopControl);
     this.mcpServer = new LocalGeminiMcpServer({
       getOrigin: () => this.status.endpointUrl.replace(/\/mcp$/, "") || "https://localhost",
       ...(options.getHostName ? { getHostName: options.getHostName } : {}),
@@ -176,7 +180,10 @@ export class GeminiMcpService {
         return fail("MCP tools paused. Authorize administrator access or select standard permissions on the desktop.");
       }
       try {
-        const result = await (worker ? worker.execute(name, args) : this.localTools.execute(name, args, { signal }));
+        const useLocalGuiDesktop = isDesktopMcpToolName(name) && this.options.desktopControl !== undefined;
+        const result = await (worker && !useLocalGuiDesktop
+          ? worker.execute(name, args)
+          : this.localTools.execute(name, args, { signal, elevated: !!worker }));
         if (signal.aborted) return fail("MCP permission session ended");
         return { ...result, _meta: { ...result._meta, elevated: !!worker } };
       } catch {

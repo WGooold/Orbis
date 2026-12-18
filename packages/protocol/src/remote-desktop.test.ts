@@ -1,0 +1,142 @@
+import { describe, expect, it } from "vitest";
+import {
+  DeviceE2ePayloadSchema,
+  HOST_FEATURE_REMOTE_DESKTOP,
+  PROTOCOL_VERSION,
+  REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+  REMOTE_DESKTOP_TRANSFER_PREFIX,
+  RelayToDeviceMessageSchema,
+  decodeArtifactChunkFrame,
+  decodeRemoteDesktopMediaFrame,
+  encodeArtifactChunkFrame,
+  encodeRemoteDesktopMediaFrame,
+  isRemoteDesktopTransferId,
+} from "./index.js";
+
+describe("remote-desktop protocol contract (ADR-0117)", () => {
+  it("exposes feature token and transfer identifier helpers", () => {
+    expect(HOST_FEATURE_REMOTE_DESKTOP).toBe("host.desktop.v1");
+    expect(REMOTE_DESKTOP_BINARY_RUNTIME_ID).toBe("host:desktop");
+    expect(isRemoteDesktopTransferId(`${REMOTE_DESKTOP_TRANSFER_PREFIX}abc-123`)).toBe(true);
+    expect(isRemoteDesktopTransferId("regular-download-id")).toBe(false);
+  });
+
+  it("validates DeviceE2ePayload remote desktop requests and rejects malformed sessionId", () => {
+    const start = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      quality: "auto",
+      preferredCodecs: ["h264", "jpeg"],
+      controlEnabled: true,
+    });
+    expect(start.type).toBe("host.desktop.start");
+
+    expect(() =>
+      DeviceE2ePayloadSchema.parse({
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-2",
+        sessionId: "wrong-prefix:1234567890",
+      }),
+    ).toThrow();
+
+    const input = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      events: [
+        { kind: "mouse", action: "click", button: "left", normX: 500, normY: 250 },
+        { kind: "text", text: "你好 Orbis" },
+        { kind: "key", action: "press", key: "Enter", modifiers: ["meta"] },
+      ],
+    });
+    expect(input.type).toBe("host.desktop.input");
+  });
+
+  it("validates RelayToDeviceMessage remote desktop state and cursor updates", () => {
+    const state = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-1",
+      platform: "darwin",
+      policy: { enabled: true, allowInput: true, mcpMode: "full_control" },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [
+        {
+          id: "1",
+          name: "Built-in Retina Display",
+          width: 1440,
+          height: 900,
+          physicalWidth: 2880,
+          physicalHeight: 1800,
+          scaleFactor: 2,
+          originX: 0,
+          originY: 0,
+          isPrimary: true,
+        },
+      ],
+      supportedCodecs: ["h264", "jpeg"],
+      activeSessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      activeDisplayId: "1",
+      activeCodec: "h264",
+      transportMode: "e2ee",
+      targetBitrateKbps: 1200,
+      targetFps: 24,
+    });
+    expect(state.type).toBe("host.desktop.state");
+
+    const cursor = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.cursor",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      cursor: {
+        displayId: "1",
+        normX: 320.5,
+        normY: 640.25,
+        visible: true,
+        shape: "pointing",
+      },
+    });
+    expect(cursor.type).toBe("host.desktop.cursor");
+  });
+
+  it("round-trips ORBD media frames inside protocol 18 and 19 ArtifactChunkFrame envelopes", () => {
+    const h264AnnexB = Uint8Array.from([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88]);
+    const media = encodeRemoteDesktopMediaFrame({
+      codec: "h264",
+      keyframe: true,
+      width: 1920,
+      height: 1080,
+      scalePercent: 200,
+      seq: 42,
+      timestampMs: 123_456,
+      data: h264AnnexB,
+    });
+
+    for (const version of [18, 19] as const) {
+      const wrapped = encodeArtifactChunkFrame(
+        {
+          runtimeId: REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+          transferId: "orbis-desktop:session-1",
+          offset: 42,
+          data: media,
+        },
+        version,
+      );
+      const unwrapped = decodeArtifactChunkFrame(wrapped, version);
+      expect(unwrapped.runtimeId).toBe(REMOTE_DESKTOP_BINARY_RUNTIME_ID);
+      expect(unwrapped.transferId).toBe("orbis-desktop:session-1");
+      const decoded = decodeRemoteDesktopMediaFrame(unwrapped.data);
+      expect(decoded.codec).toBe("h264");
+      expect(decoded.keyframe).toBe(true);
+      expect(decoded.width).toBe(1920);
+      expect(decoded.height).toBe(1080);
+      expect(decoded.scalePercent).toBe(200);
+      expect(decoded.seq).toBe(42);
+      expect(decoded.timestampMs).toBe(123_456);
+      expect(Buffer.from(decoded.data)).toEqual(Buffer.from(h264AnnexB));
+    }
+  });
+});

@@ -52,6 +52,7 @@ internal val CONNECTION_OWNED_REPLIES = setOf(
     "session.history.capabilities", "session.history.interest.result",
     "agent.menu.options.page",
     "host.resources.snapshot", "host.resources.result",
+    "host.desktop.state", "host.desktop.ended", "host.desktop.cursor", "host.desktop.clipboard.result",
     "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
     "host.bot.snapshot", "host.bot.result",
 )
@@ -741,6 +742,7 @@ data class RemoteState(
     val botResultSequence: Int = 0,
     val botLastResultStatus: String? = null,
     val supportsHostResources: Boolean = false,
+    val supportsRemoteDesktop: Boolean = false,
     val hostResourceSnapshot: HostResourceSnapshotUi? = null,
     val hostResourcesLoading: Boolean = false,
     val hostResourceActionBusy: Boolean = false,

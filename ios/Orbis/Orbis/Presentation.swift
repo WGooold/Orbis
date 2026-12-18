@@ -508,6 +508,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         runtimeViewCloseFeature,
         codexUnifiedHistoryFeature,
         hostResourcesFeature,
+        hostRemoteDesktopFeature,
         hostSharedWorkspaceFeature,
         hostBotFeature,
     ]

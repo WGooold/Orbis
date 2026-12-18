@@ -21,6 +21,7 @@ struct ConnectionStatusView: View {
     let onBack: () -> Void
     var onOpenAgent: () -> Void = {}
     var onOpenResources: () -> Void = {}
+    var onOpenRemoteDesktop: () -> Void = {}
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
         let useSystemBar = root && systemVerticalBar
@@ -56,6 +57,16 @@ struct ConnectionStatusView: View {
                             identifier: "settings-resources",
                             action: onOpenResources
                         )
+                        if store.supportsRemoteDesktop {
+                            settingsRowDivider(palette)
+                            settingsListRow(
+                                title: L10n.tr("远程桌面"),
+                                value: nil,
+                                palette: palette,
+                                identifier: "settings-remote-desktop",
+                                action: onOpenRemoteDesktop
+                            )
+                        }
                     }
                     StatusSection(title: L10n.tr("隐私"), verticalPadding: 8) {
                         let telemetryTitle = L10n.tr("设备使用统计")

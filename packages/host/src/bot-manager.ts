@@ -163,6 +163,7 @@ import { buildBotTopologyGroups, type TopologyRelation } from "./bot-topology.js
 import { ExtensionError, ExtensionManager } from "./extension-manager.js";
 import { isDirectory } from "./extension-targets.js";
 import type { ProviderManager } from "./provider-manager.js";
+import type { DesktopMcpController } from "./remote-desktop-manager.js";
 import {
   SkillConflictError,
   SkillValidationError,
@@ -474,6 +475,7 @@ export type BotHostCallbacks = {
     accountId: string;
     defaultModel?: string;
   }) => Promise<unknown>;
+  desktopControl?: DesktopMcpController;
   onExternalEngineSessionBound?: (botId: string, engineKind: BotEngineKind, engineSessionId: string) => void;
   createEngineAdapter?: (input: {
     botId: string;
@@ -517,6 +519,7 @@ export type BotManagerOptions = {
   modelResolver?: BotModelResolver;
   extensionManager?: ExtensionManager;
   quotaCacheOptions?: BotQuotaCacheOptions;
+  desktopControl?: DesktopMcpController;
 };
 
 export class BotManager {
@@ -553,6 +556,7 @@ export class BotManager {
   readonly #historyService: BotHistoryService;
   #extensionManager: ExtensionManager | undefined;
   #fallbackExtensionManager: ExtensionManager | undefined;
+  #desktopControl: DesktopMcpController | undefined;
   #callbacks: BotHostCallbacks | undefined;
   #peerCallbacks: BotPeerCallbacks | undefined;
   #ledgerCache: PersistedBotLedger | undefined;
@@ -618,6 +622,7 @@ export class BotManager {
     this.#power = options?.power ?? createBackgroundRunPower();
     this.#extensionManager = options?.extensionManager;
     this.#quotaCache = new BotQuotaAwarenessCache(options?.quotaCacheOptions);
+    this.#desktopControl = options?.desktopControl;
 
     this.#modelResolver =
       options?.modelResolver ??
@@ -1011,6 +1016,10 @@ export class BotManager {
 
   attachExtensions(extensions: ExtensionManager | undefined): void {
     this.#extensionManager = extensions;
+  }
+
+  attachDesktopControl(desktopControl: DesktopMcpController | undefined): void {
+    this.#desktopControl = desktopControl;
   }
 
   #resolveExtensionManager(): ExtensionManager {
@@ -3318,6 +3327,31 @@ export class BotManager {
       listSkillCatalog: async ({ query }) => this.listSkillCatalog(query),
       installSkill: async (args) => this.installSkill(args),
       toggleSkill: async (args) => this.toggleSkill(args),
+      desktopListDisplays: async () => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
+        return desktop.mcpListDisplays();
+      },
+      desktopScreenshot: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
+        return desktop.mcpScreenshot(args);
+      },
+      desktopMouse: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
+        return desktop.mcpMouse(args);
+      },
+      desktopKeyboard: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
+        return desktop.mcpKeyboard(args);
+      },
+      desktopClipboard: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
+        return desktop.mcpClipboard(args);
+      },
     };
   }
 

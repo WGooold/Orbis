@@ -36,8 +36,10 @@ import kotlinx.coroutines.launch
 internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: Boolean,
     onOpenAgent: () -> Unit = {},
     model: RemoteViewModel? = null,
-    onOpenResources: (() -> Unit)? = null) {
+    onOpenResources: (() -> Unit)? = null,
+    onOpenRemoteDesktop: (() -> Unit)? = null) {
     var fallbackResourcesOpen by rememberSaveable { mutableStateOf(false) }
+    var fallbackRemoteDesktopOpen by rememberSaveable { mutableStateOf(false) }
     var languageOpen by rememberSaveable { mutableStateOf(false) }
     var telemetryEnabled by remember(state.hostId) { mutableStateOf(false) }
     var telemetryStatus by remember(state.hostId) { mutableStateOf(L10n.tr("正在读取设置…")) }
@@ -76,6 +78,15 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
             onRunAction = { act -> model?.runHostResourceAction(act) },
             onDismissError = { model?.clearHostResourceError() },
             onOpenSession = { rid -> fallbackResourcesOpen = false; model?.selectRuntime(rid) },
+        )
+        return
+    }
+    if (fallbackRemoteDesktopOpen) {
+        RemoteDesktopScreen(
+            state = state,
+            controller = model?.remoteDesktopFor(state.hostId),
+            onBack = { fallbackRemoteDesktopOpen = false },
+            onFeedback = { msg -> model?.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
         )
         return
     }
@@ -131,6 +142,14 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) },
                     onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true },
                 )
+                if (state.supportsRemoteDesktop) {
+                    SettingsRowDivider()
+                    SettingsRow(
+                        title = L10n.tr("远程桌面"),
+                        tag = "settings-remote-desktop",
+                        onClick = { if (onOpenRemoteDesktop != null) onOpenRemoteDesktop() else fallbackRemoteDesktopOpen = true },
+                    )
+                }
             }
 
             SettingsListGroup(L10n.tr("隐私"), tag = "settings-privacy-group") {

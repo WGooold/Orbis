@@ -357,6 +357,11 @@ int main(int argc, char *argv[]) {
     TrayResourceMenu trayResources(&controller, &menu, [&] { showPage(5); }, &app);
     menu.addAction("添加手机", &controller, [&controller, show] { show(); controller.pair(); });
     auto *updateAction = menu.addAction("升级新版 Host", &controller, [&controller, show] { show(); controller.updateHost(); });
+    auto *desktopStatusAction = menu.addAction(QString());
+    desktopStatusAction->setEnabled(false);
+    desktopStatusAction->setVisible(false);
+    auto *disconnectDesktopAction = menu.addAction("立即断开全部远程桌面", &controller, &HostController::disconnectAllDesktopSessions);
+    disconnectDesktopAction->setVisible(false);
     menu.addSeparator();
     menu.addAction("开始连接", &controller, &HostController::startHost);
     menu.addAction("暂停连接", &controller, &HostController::stopHost);
@@ -372,9 +377,24 @@ int main(int argc, char *argv[]) {
         const bool hasUpdate = controller.hostUpdateAvailable();
         updateAction->setVisible(hasUpdate);
         if (hasUpdate) updateAction->setText("升级到 v" + controller.hostUpdateVersion());
+        const int activeDesktopSessions = controller.remoteDesktopActiveCount();
+        const bool mcpActive = controller.mcpDesktopActive();
+        const bool anyDesktopActive = activeDesktopSessions > 0 || mcpActive;
+        desktopStatusAction->setVisible(anyDesktopActive);
+        disconnectDesktopAction->setVisible(activeDesktopSessions > 0);
+        QString desktopTip;
+        if (activeDesktopSessions > 0 && mcpActive) {
+            desktopTip = QStringLiteral("远程桌面活跃（%1 台设备 + MCP）").arg(activeDesktopSessions);
+        } else if (activeDesktopSessions > 0) {
+            desktopTip = QStringLiteral("远程桌面连接中（%1 台设备）").arg(activeDesktopSessions);
+        } else if (mcpActive) {
+            desktopTip = QStringLiteral("MCP 正在访问桌面");
+        }
+        if (anyDesktopActive) desktopStatusAction->setText(desktopTip);
         QString tip = hasUpdate
             ? app.applicationName() + "（可升级 v" + controller.hostUpdateVersion() + "）"
             : app.applicationName();
+        if (!desktopTip.isEmpty()) tip += QLatin1Char('\n') + desktopTip;
         const QString resourceSummary = trayResources.toolTipSummary();
         if (!resourceSummary.isEmpty()) tip += QLatin1Char('\n') + resourceSummary;
         tray.setToolTip(tip);

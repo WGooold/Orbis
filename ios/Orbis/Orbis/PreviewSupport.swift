@@ -1861,6 +1861,9 @@ private final class PreviewTransport: OrbisTransport {
             if ProcessInfo.processInfo.arguments.contains("--preview-host-resources") {
                 negotiatedFeatures.append(hostResourcesFeature)
             }
+            if ProcessInfo.processInfo.arguments.contains("--preview-remote-desktop") {
+                negotiatedFeatures.append(hostRemoteDesktopFeature)
+            }
             if chatImageThumbnailsFixture {
                 ready["deviceId"] = "preview-device"
                 negotiatedFeatures += [ChatFilePreview.nativeFeature, ChatImageThumbnails.feature]
@@ -2427,6 +2430,40 @@ private final class PreviewTransport: OrbisTransport {
             }
             receive?(["type": "host.resources.result", "requestId": object["requestId"]!,
                       "ok": true, "snapshot": previewResourcesSnapshot()], "ctl")
+        } else if ["host.desktop.state.read", "host.desktop.start", "host.desktop.configure"].contains(object["type"] as? String ?? "") {
+            let sid = (object["sessionId"] as? String) ?? "orbis-desktop:preview-session-0001"
+            var state: [String: Any] = [
+                "type": "host.desktop.state",
+                "platform": "darwin",
+                "policy": ["enabled": true, "allowInput": true],
+                "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+                "displays": [
+                    ["id": "1", "name": "Built-in Retina Display", "width": 1440, "height": 900, "physicalWidth": 2880, "physicalHeight": 1800, "scaleFactor": 2.0, "originX": 0, "originY": 0, "isPrimary": true],
+                    ["id": "2", "name": "Studio Display", "width": 2560, "height": 1440, "physicalWidth": 5120, "physicalHeight": 2880, "scaleFactor": 2.0, "originX": 1440, "originY": 0, "isPrimary": false],
+                ],
+                "supportedCodecs": ["h264", "jpeg"],
+                "activeSessionId": (object["type"] as? String) == "host.desktop.state.read" ? NSNull() : sid,
+                "activeDisplayId": (object["displayId"] as? String) ?? "1",
+                "activeCodec": "h264",
+                "transportMode": "e2ee",
+                "targetBitrateKbps": 1200,
+                "targetFps": 24,
+            ]
+            if let reqId = object["requestId"] as? String {
+                state["requestId"] = reqId
+            }
+            receive?(state, "ctl")
+        } else if object["type"] as? String == "host.desktop.stop" {
+            if let sid = object["sessionId"] as? String {
+                receive?(["type": "host.desktop.ended", "sessionId": sid, "reason": "stopped"], "ctl")
+            }
+        } else if object["type"] as? String == "host.desktop.clipboard" {
+            let sid = (object["sessionId"] as? String) ?? "orbis-desktop:preview-session-0001"
+            let reqId = (object["requestId"] as? String) ?? "preview-clip"
+            let isRead = (object["action"] as? String) == "read"
+            var reply: [String: Any] = ["type": "host.desktop.clipboard.result", "requestId": reqId, "sessionId": sid, "ok": true]
+            if isRead { reply["text"] = "Orbis Remote Desktop Preview" }
+            receive?(reply, "ctl")
         } else if object["type"] as? String == "provider.switch", let kind = object["kind"] as? String, let id = object["id"] as? String {
             if kind == "pi" {
                 if object["enabled"] as? Bool == true { enabledProviders[kind, default: []].insert(id) }

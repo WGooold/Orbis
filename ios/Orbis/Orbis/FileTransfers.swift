@@ -551,7 +551,10 @@ final class FileTransfers: ObservableObject {
     func consume(_ object: [String: Any], allowPreviewChunk: Bool = false) {
         let type = object["type"] as? String ?? ""
         if type == "_artifact.chunk", let data = object["data"] as? Data {
-            if let chunk = try? ArtifactChunk.decode(data), !allowPreviewChunk || !browserPreview.consume(chunk) { receiveChunk(chunk) }
+            if let chunk = try? ArtifactChunk.decode(data) {
+                if isRemoteDesktopTransferId(chunk.transferId) { return }
+                if !allowPreviewChunk || !browserPreview.consume(chunk) { receiveChunk(chunk) }
+            }
             return
         }
         if type == "runtime.event", let event = object["event"] as? [String: Any] { consume(event); return }

@@ -403,6 +403,7 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             if (obj.value("agentExtensions").isObject()) applyAgentExtensions(obj.value("agentExtensions").toObject());
             if (obj.value("hostBot").isObject()) applyHostBot(obj.value("hostBot").toObject());
             if (obj.value("geminiMcp").isObject()) applyGeminiMcpStatus(obj.value("geminiMcp").toObject());
+            if (obj.value("desktopControl").isObject()) applyDesktopControlStatus(obj.value("desktopControl").toObject());
             m_openClaw = obj.value("openClaw").toObject().toVariantMap();
             m_hermesRemote = obj.value("hermesRemote").toObject().toVariantMap();
             m_kimiCodeSupported = obj.value("kimiCodeSupported").toBool();
@@ -969,6 +970,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         // Codex Desktop app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
         else if (event == "codexDesktop") { m_codexDesktop = line.value("status").toObject().toVariantMap(); }
         else if (event == "geminiMcp") { applyGeminiMcpStatus(line.value("status").toObject()); }
+        else if (event == "desktopControl") { applyDesktopControlStatus(line.value("status").toObject()); }
         // HOST-PREP-01/04/05：Agent 后端与插件登记在后台准备（Codex 可能要下配套包，Claude 要跑插件命令，
         // DeepSeek 要起本地服务）。它们只影响对应 Agent 何时可用，中继连接与手机早已就绪，
         // 所以这里既不进 busy 也不碰 m_state。结束（ready / idle）即移除，失败保留到下次准备。
@@ -3194,6 +3196,45 @@ void HostController::revokeGeminiMcpClient(const QString &clientId) {
     command("geminiMcp.revokeClient", {{"clientId", clientId.trimmed()}}, [this](const QJsonValue &result) {
         if (result.isObject()) applyGeminiMcpStatus(result.toObject());
         setMessage("已撤销该客户端授权");
+    });
+}
+void HostController::applyDesktopControlStatus(const QJsonObject &status) {
+    if (status.isEmpty()) return;
+    m_desktopControl = status.toVariantMap();
+    emit changed();
+}
+void HostController::refreshDesktopControl(bool probe) {
+    if (!m_bridgeReady) return;
+    command("desktopControl.read", {{"probe", probe}}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyDesktopControlStatus(result.toObject());
+    });
+}
+void HostController::setRemoteDesktopEnabled(bool enabled) {
+    if (!m_bridgeReady) return;
+    command("desktopControl.setPolicy", {{"enabled", enabled}}, [this, enabled](const QJsonValue &result) {
+        if (result.isObject()) applyDesktopControlStatus(result.toObject());
+        setMessage(enabled ? "已开启手机远程桌面" : "已关闭手机远程桌面");
+    });
+}
+void HostController::setRemoteDesktopAllowInput(bool allowInput) {
+    if (!m_bridgeReady) return;
+    command("desktopControl.setPolicy", {{"allowInput", allowInput}}, [this, allowInput](const QJsonValue &result) {
+        if (result.isObject()) applyDesktopControlStatus(result.toObject());
+        setMessage(allowInput ? "已允许远程键鼠与剪贴板操控" : "已切换为仅查看屏幕模式");
+    });
+}
+void HostController::setMcpDesktopMode(const QString &mode) {
+    if (!m_bridgeReady) return;
+    if (mode != "off" && mode != "view_only" && mode != "full_control") return;
+    command("desktopControl.setPolicy", {{"mcpMode", mode}}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyDesktopControlStatus(result.toObject());
+    });
+}
+void HostController::disconnectAllDesktopSessions() {
+    if (!m_bridgeReady) return;
+    command("desktopControl.disconnectAll", {}, [this](const QJsonValue &result) {
+        if (result.isObject()) applyDesktopControlStatus(result.toObject());
+        setMessage("已断开全部远程桌面连接");
     });
 }
 void HostController::exportDiagnostics() {

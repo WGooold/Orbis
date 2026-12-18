@@ -164,6 +164,12 @@ class HostController : public QObject {
     Q_PROPERTY(QVariantMap tokenUsage READ tokenUsage NOTIFY tokenUsageChanged)
     Q_PROPERTY(bool tokenUsageLoading READ tokenUsageLoading NOTIFY tokenUsageChanged)
     Q_PROPERTY(QString tokenUsageError READ tokenUsageError NOTIFY tokenUsageChanged)
+    Q_PROPERTY(QVariantMap desktopControl READ desktopControl NOTIFY changed)
+    Q_PROPERTY(bool remoteDesktopEnabled READ remoteDesktopEnabled NOTIFY changed)
+    Q_PROPERTY(bool remoteDesktopAllowInput READ remoteDesktopAllowInput NOTIFY changed)
+    Q_PROPERTY(QString mcpDesktopMode READ mcpDesktopMode NOTIFY changed)
+    Q_PROPERTY(int remoteDesktopActiveCount READ remoteDesktopActiveCount NOTIFY changed)
+    Q_PROPERTY(bool mcpDesktopActive READ mcpDesktopActive NOTIFY changed)
 public:
     HostController(QString runtimeRoot, QString dataDir, QString hostStateDir, QString credentialDir = {}, bool automaticIntegrations = true, QObject *parent = nullptr);
     ~HostController() override;
@@ -301,6 +307,12 @@ public:
     QVariantMap tokenUsage() const { return m_tokenUsage; }
     bool tokenUsageLoading() const { return m_tokenUsagePending > 0; }
     QString tokenUsageError() const { return m_tokenUsageError; }
+    QVariantMap desktopControl() const { return m_desktopControl; }
+    bool remoteDesktopEnabled() const { return m_desktopControl.value("policy").toMap().value("enabled", true).toBool(); }
+    bool remoteDesktopAllowInput() const { return m_desktopControl.value("policy").toMap().value("allowInput", true).toBool(); }
+    QString mcpDesktopMode() const { return m_desktopControl.value("policy").toMap().value("mcpMode", QStringLiteral("full_control")).toString(); }
+    int remoteDesktopActiveCount() const { return m_desktopControl.value("activeSessionsCount", 0).toInt(); }
+    bool mcpDesktopActive() const { return m_desktopControl.value("mcpActive", false).toBool(); }
     Q_INVOKABLE void requestCode(const QString &email);
     Q_INVOKABLE void activate(const QString &email, const QString &code);
     Q_INVOKABLE void activateWithoutEmail();
@@ -412,6 +424,11 @@ public:
     Q_INVOKABLE void regenerateGeminiMcpPairingCode();
     Q_INVOKABLE void revokeGeminiMcpGrants();
     Q_INVOKABLE void revokeGeminiMcpClient(const QString &clientId);
+    Q_INVOKABLE void refreshDesktopControl(bool probe = false);
+    Q_INVOKABLE void setRemoteDesktopEnabled(bool enabled);
+    Q_INVOKABLE void setRemoteDesktopAllowInput(bool allowInput);
+    Q_INVOKABLE void setMcpDesktopMode(const QString &mode);
+    Q_INVOKABLE void disconnectAllDesktopSessions();
     Q_INVOKABLE void checkUpdates();
     Q_INVOKABLE void checkUpdatesIfStale();
     Q_INVOKABLE void checkAgentUpdatesIfStale();
@@ -684,6 +701,8 @@ private:
     qint64 m_pairExpires = 0;
     bool m_bridgeReady = false, m_shutdown = false, m_desiredRunning = false, m_resumePending = false;
     void applyGeminiMcpStatus(const QJsonObject &status);
+    void applyDesktopControlStatus(const QJsonObject &status);
+    QVariantMap m_desktopControl;
     bool m_geminiMcpAdminRequested = false;
     bool m_geminiMcpElevated = false;
     QString m_geminiMcpAdminState = QStringLiteral("off"), m_geminiMcpAdminError;

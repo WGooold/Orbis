@@ -226,6 +226,7 @@ final class OrbisStore: ObservableObject {
         guard connections[hostId] != nil else { return }
         if selectedHostId != hostId { activeConnection.setHistoryWindowVisible(false); activeConnection.hostState.setCatalogVisible(false) }
         if selectedHostId != hostId {
+            activeConnection.remoteDesktop.stopSession()
             activeConnection.cancelQueuedAgentDial()
             activeConnection.transfers.browserPreview.close()
             activeConnection.toolContent.close(); activeConnection.turnFileChanges.closeViewer()
@@ -261,6 +262,7 @@ final class OrbisStore: ObservableObject {
         }
         observations.removeValue(forKey: hostId)?.cancel(); started.remove(hostId)
         pairingInventoryConfirmed = true
+        connection.remoteDesktop.stopSession()
         connection.purgeLocalData(); connections[hostId] = nil; pairings = next
         let cleanupId = UUID()
         cleanupTasks[cleanupId] = Task { [weak self] in
@@ -467,6 +469,8 @@ final class OrbisStore: ObservableObject {
     func refreshHostResources() { activeConnection.refreshHostResources() }
     func performHostResourceAction(_ action: [String: Any]) { activeConnection.performHostResourceAction(action) }
     func clearResourceError() { activeConnection.clearResourceError() }
+    var supportsRemoteDesktop: Bool { activeConnection.supportsRemoteDesktop }
+    var remoteDesktop: RemoteDesktopController { activeConnection.remoteDesktop }
     var supportsHostBot: Bool { activeConnection.supportsHostBot }
     var botSnapshot: HostBotSnapshotUi? { activeConnection.botSnapshot }
     var botBusy: Bool { activeConnection.botBusy }

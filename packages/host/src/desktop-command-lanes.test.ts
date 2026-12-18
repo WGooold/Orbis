@@ -20,6 +20,7 @@ describe("desktop command lanes", () => {
   it("classifies only read-only probes as background, Agent installs on their own lane, and connection commands as lifecycle", () => {
     expect(["detect", "state.read", "state.range", "provider.check", "provider.models", "extensions.read", "extensions.mcp.get", "geminiMcp.status"].map(desktopCommandLane)).toEqual(Array(8).fill("background"));
     expect(["geminiMcp.setEnabled", "geminiMcp.setAdminEnabled", "geminiMcp.cancelAdminAuthorization", "geminiMcp.regeneratePairingCode", "geminiMcp.revokeGrants", "geminiMcp.revokeClient"].map(desktopCommandLane)).toEqual(Array(6).fill("geminiMcp"));
+    expect(["desktopControl.read", "desktopControl.setPolicy", "desktopControl.disconnectAll"].map(desktopCommandLane)).toEqual(Array(3).fill("desktopControl"));
     expect(["updateAgent", "installAll", "activateInstallation", "selectAgentEntry", "selectCodexEntry"].map(desktopCommandLane)).toEqual(Array(5).fill("install"));
     expect(["start", "pair", "cancelPair"].map(desktopCommandLane)).toEqual(Array(3).fill("lifecycle"));
     expect(["stop", "shutdown"].map(desktopCommandLane)).toEqual(["preempt", "preempt"]);

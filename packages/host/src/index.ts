@@ -17,3 +17,6 @@ export * from "./extension-importer.js";
 export * from "./extension-manager.js";
 export * from "./bot-preamble.js";
 export * from "./bot-manager.js";
+export * from "./remote-desktop-helper-client.js";
+export * from "./remote-desktop-udp.js";
+export * from "./remote-desktop-manager.js";

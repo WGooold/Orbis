@@ -152,6 +152,20 @@ internal class HostConnection(
     private val relay = RelayClient()
     val browserPreview = ChatFilePreview(scope, hostId, relay::sendFilePreviewControl, ::filePreviewPressure)
     val imageThumbnails = ChatImageThumbnails(scope, relay::sendFilePreviewControl)
+    internal val remoteDesktop: RemoteDesktopController = RemoteDesktopController(
+        scope = scope,
+        hostId = hostId,
+        sendControl = { payload ->
+            relay.sendReadyDeviceMessage(payload) {
+                val cur = mutableState.value
+                cur.e2eReady && cur.supportsRemoteDesktop
+            }
+        },
+        isReady = {
+            val cur = mutableState.value
+            cur.e2eReady && cur.supportsRemoteDesktop && (cur.connection == RelayConnection.ONLINE || cur.path == "lan")
+        },
+    )
 
     fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null) {
         val state = mutableState.value
@@ -2632,6 +2646,7 @@ internal class HostConnection(
         synchronized(downloadBrowserWriteLock) { shouldConnect = false }
         browserPreview.resetConnection()
         imageThumbnails.resetConnection()
+        remoteDesktop.close()
         closeToolDetail()
         closeChangeViewer()
         startupJob?.cancel()
@@ -4218,7 +4233,10 @@ internal class HostConnection(
 
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
     fun setFeedbackVisible(visible: Boolean) {
-        if (!visible) browserPreview.close()
+        if (!visible) {
+            browserPreview.close()
+            remoteDesktop.stopSession(sendStop = true, preservePreferences = true)
+        }
         updateState { it.copy(feedback = it.feedback.visible(visible)) }
     }
     fun clearFeedbackScope() {
@@ -4320,6 +4338,7 @@ internal class HostConnection(
         val currentGeneration = ++generation
         browserPreview.resetConnection()
         imageThumbnails.resetConnection()
+        remoteDesktop.onConnectionReset()
         val filteredReady = java.util.concurrent.atomic.AtomicReference<String?>(null)
         var stopReconnectOnClose = false
         // Relay closes immediately after protocol.error; the async reducer may run after onClosed.
@@ -4362,6 +4381,8 @@ internal class HostConnection(
                 if (interactiveChannel != null && incomingMessage != null && consumeExternalImport(incomingMessage)) continue
                 if (interactiveChannel == "ctl" && currentGeneration == generation && incomingMessage != null && browserPreview.consume(incomingMessage)) continue
                 if (interactiveChannel != null && currentGeneration == generation && incomingMessage != null && imageThumbnails.consume(incomingMessage)) continue
+                if (interactiveChannel != null && currentGeneration == generation && incomingMessage != null &&
+                    !incomingMessage.hasUnsupportedProtocolVersion() && remoteDesktop.consumeControlMessage(incomingMessage)) continue
                 if (interactiveChannel != null && incomingMessage != null && currentGeneration == generation &&
                     supportedProtocolVersion(incomingMessage["protocolVersion"]) != null) {
                     when ((incomingMessage["type"] as? JsonPrimitive)?.contentOrNull) {
@@ -4661,14 +4682,18 @@ internal class HostConnection(
                     filteredReady.set(null)
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
+                    val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
                     val supportsBot = readyAdmitsHostBot(incomingMessage)
                     updateState {
                         it.copy(
                             supportsHostResources = supportsResources,
                             supportsSharedWorkspace = supportsWorkspace,
+                            supportsRemoteDesktop = supportsDesktop,
                             supportsHostBot = supportsBot,
                         )
                     }
+                    if (supportsDesktop && mutableState.value.e2eReady) remoteDesktop.onConnectionReady()
+                    else if (!supportsDesktop) remoteDesktop.onConnectionReset()
                     prefetchedBotSnapshotIds.clear()
                     if (supportsBot) refreshHostBot()
                     val management = readyAdmitsAgentEnablement(incomingMessage)
@@ -5119,6 +5144,7 @@ internal class HostConnection(
                         expectedMessageDisplayVersion = null
                         browserPreview.resetConnection()
                         imageThumbnails.resetConnection()
+                        remoteDesktop.onConnectionReset()
                         resetSharedWorkspacePending(clearActiveThumbs = true)
                     }
                     updateState { current ->
@@ -5131,6 +5157,7 @@ internal class HostConnection(
                             listedWorkspacePath = if (ready) current.listedWorkspacePath else null,
                             sharedWorkspaceLoadingMore = if (ready) current.sharedWorkspaceLoadingMore else false,
                             supportsHostResources = if (ready) current.supportsHostResources else false,
+                            supportsRemoteDesktop = if (ready) current.supportsRemoteDesktop else false,
                             supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
                             sharedWorkspaceLoading = if (ready) current.sharedWorkspaceLoading else false,
                             sharedWorkspacePreviewLoading = if (ready) current.sharedWorkspacePreviewLoading else false,
@@ -5155,6 +5182,7 @@ internal class HostConnection(
                     if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
                     flushReadySends()
                     autoResumeDownloads()
+                    if (mutableState.value.supportsRemoteDesktop) remoteDesktop.onConnectionReady()
                     // device.ready can be reduced before the handshake flips e2eReady (device order:
                     // device.ready, then e2e.hs.confirmed). That first path returns early because the
                     // model read needs an encrypted channel, so the committed-model read has to be
@@ -5202,6 +5230,7 @@ internal class HostConnection(
                 if (currentGeneration != generation) return@closed
                 browserPreview.resetConnection()
                 imageThumbnails.resetConnection()
+                remoteDesktop.onConnectionReset()
                 if (protocolVersionMismatch.get() || reason == "protocol_version_mismatch") {
                     pairingAwaitingAccept = false
                     shouldConnect = false
@@ -6069,6 +6098,10 @@ internal class HostConnection(
 
     private fun processArtifactChunk(payload: ByteArray) {
         val frame = decodeArtifactChunkFrame(payload)
+        if (isRemoteDesktopTransferId(frame.transferId)) {
+            remoteDesktop.consumeBinaryFrame(frame)
+            return
+        }
         if (browserPreview.consume(frame)) return
         val state = mutableState.value
         val task = state.downloads.values.firstOrNull {

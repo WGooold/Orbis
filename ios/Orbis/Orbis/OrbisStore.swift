@@ -1048,6 +1048,8 @@ final class HostConnection: ObservableObject {
     private var openingBotId: String?
     private var botOpenCallbacks: [String: (String?) -> Void] = [:]
     @Published private(set) var supportsHostResources = false
+    @Published private(set) var supportsRemoteDesktop = false
+    let remoteDesktop = RemoteDesktopController()
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
     @Published private(set) var resourcesLoading = false
     @Published private(set) var resourceActionBusy = false
@@ -1096,6 +1098,8 @@ final class HostConnection: ObservableObject {
     private var sharedWorkspaceMutateReqId: String?
     private func resetHostResources() {
         supportsHostResources = false
+        supportsRemoteDesktop = false
+        remoteDesktop.handleDisconnect()
         resourceSnapshot = nil
         resourcesLoading = false
         resourceActionBusy = false
@@ -1763,6 +1767,10 @@ final class HostConnection: ObservableObject {
         }
         hostState.send = { [weak self] in self?.transport.send($0) ?? false }
         agentState.send = { [weak self] in self?.transport.send($0) ?? false }
+        remoteDesktop.send = { [weak self] payload in
+            guard let self, self.connection == .secured, self.supportsRemoteDesktop else { return false }
+            return self.transport.send(payload)
+        }
         agentStateObservation = agentState.objectWillChange.sink { [weak self] _ in
             self?.markHomeMetadataChanged()
             self?.notificationCleanupChanged.send()
@@ -4576,6 +4584,9 @@ final class HostConnection: ObservableObject {
             resourceError = FeedbackText.reason(detail ?? L10n.tr("操作未完成，请稍后重试"))
             owned = true
         }
+        if remoteDesktop.consumeProtocolError(requestId: requestId, detail: detail.map(FeedbackText.reason)) {
+            owned = true
+        }
         if let requestId, requestId.hasPrefix("host-bot:close:") {
             finishWorkbenchClose(requestId)
             return true
@@ -4619,6 +4630,11 @@ final class HostConnection: ObservableObject {
         guard let type = message["type"] as? String else { return }
         guard channel != nil else {
             if type == "protocol.error" { recordConnectionEvent(String(describing: message)); if let condition = FeedbackText.protocolCondition(message["code"] as? String) { connectionFeedback(condition) }; connection = .error }
+            return
+        }
+        if type == "_artifact.chunk", let data = message["data"] as? Data,
+           let chunk = try? ArtifactChunk.decode(data), isRemoteDesktopTransferId(chunk.transferId) {
+            remoteDesktop.consumeArtifactChunk(chunk)
             return
         }
         defer { commitHomePresentation() }
@@ -4730,6 +4746,7 @@ final class HostConnection: ObservableObject {
                features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
                features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
+               features.contains(hostRemoteDesktopFeature) && !readyAdmitsRemoteDesktop(message) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
                features.contains(hostBotFeature) && !readyAdmitsHostBot(message))
             if filtered, message["_orbisFilteredFallback"] == nil {
@@ -4795,6 +4812,11 @@ final class HostConnection: ObservableObject {
             if let modelEpoch { authenticatedModelEpoch = modelEpoch }
             importReady = (message["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true
             supportsHostResources = readyAdmitsHostResources(message)
+            let remoteDesktopAdmitted = readyAdmitsRemoteDesktop(message)
+            if !remoteDesktopAdmitted {
+                remoteDesktop.handleDisconnect()
+            }
+            supportsRemoteDesktop = remoteDesktopAdmitted
             supportsSharedWorkspace = readyAdmitsSharedWorkspace(message)
             let botAdmitted = readyAdmitsHostBot(message)
             if !botAdmitted {
@@ -5245,6 +5267,18 @@ final class HostConnection: ObservableObject {
             }
             let ok = message["ok"] as? Bool ?? true
             resourceError = ok ? nil : ((message["error"] as? String) ?? L10n.tr("操作未完成，请稍后重试"))
+        case "host.desktop.state":
+            guard channel != nil, supportsRemoteDesktop else { return }
+            remoteDesktop.consumeState(message)
+        case "host.desktop.ended":
+            guard channel != nil else { return }
+            remoteDesktop.consumeEnded(message)
+        case "host.desktop.cursor":
+            guard channel != nil, supportsRemoteDesktop else { return }
+            remoteDesktop.consumeCursor(message)
+        case "host.desktop.clipboard.result":
+            guard channel != nil, supportsRemoteDesktop else { return }
+            remoteDesktop.consumeClipboardResult(message)
         case "host.shared_workspace.roots.result":
             guard channel != nil else { return }
             let requestId = message["requestId"] as? String ?? ""
@@ -5502,6 +5536,7 @@ final class HostConnection: ObservableObject {
             if ["session.catalog.capabilities", "session.history.capabilities", "session.history.interest.result", "session.catalog.page", "agent.menu.options.page",
                 "agent.state.snapshot", "agent.state.range.page", "provider.subscription.result", "provider.result", "provider.changed", "diagnostics.page",
                 "host.resources.snapshot", "host.resources.result",
+                "host.desktop.state", "host.desktop.ended", "host.desktop.cursor", "host.desktop.clipboard.result",
                 "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
                 "host.shared_workspace.write_file.result", "host.shared_workspace.rename.result",
                 "host.shared_workspace.locate.result", "host.shared_workspace.dependencies.result",

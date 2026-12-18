@@ -1,0 +1,464 @@
+package com.orbising.orbis
+
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+class RemoteDesktopTest {
+
+    @Test
+    fun negotiatesRemoteDesktopFeatureAndPreservesLegacyHostCompatibility() {
+        val legacyHost = Json.parseToJsonElement(
+            """{"type":"device.ready","protocolVersion":19,"hostFeatures":["device.features","host.resources.v1"],"deviceFeatures":["host.resources.v1"],"dshDesktop":null}"""
+        ).jsonObject
+        assertFalse(readyAdmitsRemoteDesktop(legacyHost))
+        assertFalse(HOST_FEATURE_REMOTE_DESKTOP in deviceAgentFeatures(legacyHost))
+        assertTrue(requestedAgentFeatures(legacyHost).isEmpty())
+
+        val unnegotiatedHost = Json.parseToJsonElement(
+            """{"type":"device.ready","protocolVersion":19,"hostFeatures":["device.features","host.resources.v1","host.desktop.v1"],"deviceFeatures":["host.resources.v1"],"dshDesktop":null}"""
+        ).jsonObject
+        assertFalse(readyAdmitsRemoteDesktop(unnegotiatedHost))
+        assertTrue(HOST_FEATURE_REMOTE_DESKTOP in deviceAgentFeatures(unnegotiatedHost))
+        assertTrue(HOST_FEATURE_REMOTE_DESKTOP in requestedAgentFeatures(unnegotiatedHost))
+
+        val negotiatedHost = Json.parseToJsonElement(
+            """{"type":"device.ready","protocolVersion":19,"hostFeatures":["device.features","host.resources.v1","host.desktop.v1"],"deviceFeatures":["host.resources.v1","host.desktop.v1"],"dshDesktop":null}"""
+        ).jsonObject
+        assertTrue(readyAdmitsRemoteDesktop(negotiatedHost))
+        assertTrue(requestedAgentFeatures(negotiatedHost).isEmpty())
+    }
+
+    @Test
+    fun encodesAndDecodesOrbdMediaFramesAndRoutesArtifactChunks() {
+        val annexBKeyframe = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F, // SPS (type 7)
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte(), // PPS (type 8)
+            0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(), // IDR (type 5, 3-byte start code)
+        )
+        val avcCfg = extractAvcCodecConfig(annexBKeyframe)
+        assertNotNull(avcCfg)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F), avcCfg!!.first)
+        assertArrayEquals(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte(), 0x3C, 0x80.toByte()), avcCfg.second)
+
+        val h264Key = RemoteDesktopMediaFrame(
+            codec = "h264",
+            keyframe = true,
+            width = 2880,
+            height = 1800,
+            scalePercent = 200,
+            seq = 0x8000_002AL, // Tests unsigned uint32 > Int.MAX_VALUE
+            timestampMs = 0xFFFF_0123L,
+            data = annexBKeyframe,
+        )
+        val encodedKey = encodeRemoteDesktopMediaFrame(h264Key)
+        assertEquals(REMOTE_DESKTOP_MEDIA_HEADER_BYTES + annexBKeyframe.size, encodedKey.size)
+
+        for (protocolVer in listOf(18, 19)) {
+            val sessionId = "orbis-desktop:550e8400-e29b-41d4-a716-446655440000"
+            val chunkBytes = encodeArtifactChunkFrame(
+                runtimeId = REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+                transferId = sessionId,
+                offset = 42L,
+                data = encodedKey,
+                protocolVersion = protocolVer,
+            )
+            val unwrapped = decodeArtifactChunkFrame(chunkBytes)
+            assertTrue(isRemoteDesktopTransferId(unwrapped.transferId))
+            assertFalse(isRemoteDesktopTransferId("download-transfer-123"))
+            assertEquals(REMOTE_DESKTOP_BINARY_RUNTIME_ID, unwrapped.runtimeId)
+
+            val decoded = decodeRemoteDesktopMediaFrame(unwrapped.data)
+            assertEquals(h264Key, decoded)
+        }
+
+        // H.264 delta P-frame & JPEG fallback frame
+        val delta = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame(
+                codec = "h264",
+                keyframe = false,
+                width = 1920,
+                height = 1080,
+                scalePercent = 100,
+                seq = 7L,
+                timestampMs = 999L,
+                data = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte()),
+            ),
+        )
+        val decodedDelta = decodeRemoteDesktopMediaFrame(delta)
+        assertEquals("h264", decodedDelta.codec)
+        assertFalse(decodedDelta.keyframe)
+        assertEquals(7L, decodedDelta.seq)
+
+        val jpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+        val jpegEncoded = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame(
+                codec = "jpeg",
+                keyframe = true,
+                width = 1280,
+                height = 720,
+                scalePercent = 125,
+                seq = 1L,
+                timestampMs = 120L,
+                data = jpegBytes,
+            ),
+        )
+        val decodedJpeg = decodeRemoteDesktopMediaFrame(jpegEncoded)
+        assertEquals("jpeg", decodedJpeg.codec)
+        assertTrue(decodedJpeg.keyframe)
+        assertEquals(125, decodedJpeg.scalePercent)
+        assertArrayEquals(jpegBytes, decodedJpeg.data)
+
+        // Rejection cases: wrong magic, bad codec, truncated header, zero width, oversized frame
+        val badMagic = encodedKey.copyOf().also { it[3] = 'X'.code.toByte() }
+        assertThrowsIllegalArg { decodeRemoteDesktopMediaFrame(badMagic) }
+
+        val badCodec = encodedKey.copyOf().also { it[4] = 9 }
+        assertThrowsIllegalArg { decodeRemoteDesktopMediaFrame(badCodec) }
+
+        assertThrowsIllegalArg { decodeRemoteDesktopMediaFrame(ByteArray(REMOTE_DESKTOP_MEDIA_HEADER_BYTES)) }
+        assertThrowsIllegalArg { decodeRemoteDesktopMediaFrame(ByteArray(REMOTE_DESKTOP_MAX_FRAME_BYTES + 1)) }
+
+        val zeroWidth = encodedKey.copyOf().also { it[6] = 0; it[7] = 0 }
+        assertThrowsIllegalArg { decodeRemoteDesktopMediaFrame(zeroWidth) }
+    }
+
+    @Test
+    fun normalizesDirectTouchZoomPanTrackpadStickyModifiersAndUnicodeText() {
+        // 16:9 remote display inside a 1000 x 1000 square viewport -> letterboxed (1000 x 562.5, top = 218.75)
+        val vw = 1000f
+        val vh = 1000f
+        val fit = computeFittedDesktopRect(vw, vh, 1920, 1080)
+        assertEquals(1000f, fit.width, 0.01f)
+        assertEquals(562.5f, fit.height, 0.01f)
+        assertEquals(0f, fit.left, 0.01f)
+        assertEquals(218.75f, fit.top, 0.01f)
+
+        // Exact bijection under 2.5x zoom and pan offset
+        val scale = clampDesktopZoom(2.5f)
+        val (panX, panY) = clampDesktopPan(180f, -95f, vw, vh, fit, scale)
+        for ((nx, ny) in listOf(0f to 0f, 500f to 500f, 275.5f to 812.25f, 1000f to 1000f)) {
+            val (sx, sy) = mapNormalizedToViewportPoint(nx, ny, vw, vh, fit, scale, panX, panY)
+            val (invX, invY) = mapViewportPointToNormalized(sx, sy, vw, vh, fit, scale, panX, panY)
+            assertEquals(nx, invX, 0.05f)
+            assertEquals(ny, invY, 0.05f)
+        }
+
+        // Clamping outside letterbox bars / viewport bounds
+        val (clampedMinX, clampedMinY) = mapViewportPointToNormalized(-5000f, -5000f, vw, vh, fit, 1f, 0f, 0f)
+        assertEquals(0f, clampedMinX, 0.001f)
+        assertEquals(0f, clampedMinY, 0.001f)
+        val (clampedMaxX, clampedMaxY) = mapViewportPointToNormalized(9000f, 9000f, vw, vh, fit, 1f, 0f, 0f)
+        assertEquals(1000f, clampedMaxX, 0.001f)
+        assertEquals(1000f, clampedMaxY, 0.001f)
+        assertEquals(5.0f, clampDesktopZoom(9.2f), 0.001f)
+        assertEquals(1.0f, clampDesktopZoom(0.3f), 0.001f)
+
+        // Trackpad movement & edge clamping
+        val move1 = stepTrackpadCursor(
+            currentNormX = 500f,
+            currentNormY = 500f,
+            dragDxPx = 100f,
+            dragDyPx = -56.25f,
+            fitRect = fit,
+            scale = 1f,
+            displayLogicalWidth = 1920,
+            displayLogicalHeight = 1080,
+            gain = 1.0f,
+        )
+        assertEquals(600f, move1.normX, 0.05f)
+        assertEquals(400f, move1.normY, 0.05f)
+        assertEquals(192.0, move1.deltaX, 0.2)
+        assertEquals(-108.0, move1.deltaY, 0.2)
+
+        val clampedEdge = stepTrackpadCursor(980f, 20f, 500f, -500f, fit, 1f, 1920, 1080)
+        assertEquals(1000f, clampedEdge.normX, 0.001f)
+        assertEquals(0f, clampedEdge.normY, 0.001f)
+
+        // Sticky modifier key assembly & Unicode text payload
+        val keyEvent = assembleKeyPressEvent(
+            key = "p",
+            stickyModifiers = setOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Shift),
+            extraModifiers = listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Ctrl),
+        )
+        assertEquals(listOf("ctrl", "shift", "meta"), keyEvent.modifiers)
+
+        val textChunks = chunkUnicodeTextEvents("你好 Orbis 远程桌面 🚀", maxCharsPerEvent = 4096)
+        assertEquals(1, textChunks.size)
+        val inputPayload = buildHostDesktopInputPayload(
+            sessionId = "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+            events = listOf(keyEvent, textChunks.single()),
+        )
+        assertEquals("host.desktop.input", inputPayload["type"]?.jsonPrimitive?.content)
+        assertEquals(PROTOCOL_VERSION, inputPayload["protocolVersion"]?.jsonPrimitive?.int)
+        val evArray = inputPayload["events"]!!.jsonArray
+        assertEquals(2, evArray.size)
+        assertEquals("key", evArray[0].jsonObject["kind"]?.jsonPrimitive?.content)
+        assertEquals("text", evArray[1].jsonObject["kind"]?.jsonPrimitive?.content)
+        assertEquals("你好 Orbis 远程桌面 🚀", evArray[1].jsonObject["text"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun encryptsAuthenticatesAndReassemblesOrbuUdpMediaFramesWithBoundedMemory() {
+        val key = Crypto.randomBytes(32)
+        val wrongKey = Crypto.randomBytes(32)
+        val tokenBytes = "orbis_udp_token_12345678".toByteArray(Charsets.UTF_8)
+
+        // Handshake probe & tamper rejection
+        val probe = encodeOrbuControlPacket(ORBU_KIND_PROBE, key, tokenBytes)
+        val decodedProbe = decodeOrbuPacket(key, probe) as? OrbuDecodedPacket.Control
+        assertNotNull(decodedProbe)
+        assertEquals(ORBU_KIND_PROBE, decodedProbe!!.kind)
+        assertArrayEquals(tokenBytes, decodedProbe.plaintext)
+
+        // Wrong key rejected
+        assertNull(decodeOrbuPacket(wrongKey, probe))
+        // Tampered AAD byte rejected
+        val tamperedHeader = probe.copyOf().also { it[5] = 0x7F }
+        assertNull(decodeOrbuPacket(key, tamperedHeader))
+        // Tampered ciphertext rejected
+        val tamperedCipher = probe.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0x01).toByte() }
+        assertNull(decodeOrbuPacket(key, tamperedCipher))
+
+        // Multi-chunk ORBD frame encryption + out-of-order reassembly
+        val largeData = ByteArray(3500) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+        val mediaFrame = RemoteDesktopMediaFrame(
+            codec = "h264",
+            keyframe = true,
+            width = 1920,
+            height = 1080,
+            scalePercent = 200,
+            seq = 108L,
+            timestampMs = 45_678L,
+            data = largeData,
+        )
+        val orbdBytes = encodeRemoteDesktopMediaFrame(mediaFrame)
+        val datagrams = encodeOrbuMediaPackets(key, frameSeq = 108L, orbdPayload = orbdBytes, maxChunkBytes = 1000)
+        assertEquals(4, datagrams.size)
+
+        val reassembler = OrbuFrameReassembler(maxActiveFrames = 8)
+        // Deliver out of order: 2, 0, duplicate 2, 3, 1
+        val chunks = datagrams.map { pkt -> decodeOrbuPacket(key, pkt) as OrbuDecodedPacket.MediaChunk }
+        assertNull(reassembler.offer(chunks[2]))
+        assertNull(reassembler.offer(chunks[0]))
+        assertNull(reassembler.offer(chunks[2])) // duplicate ignored
+        assertNull(reassembler.offer(chunks[3]))
+        assertEquals(1, reassembler.activeFrameCount)
+        val assembled = reassembler.offer(chunks[1])
+        assertNotNull(assembled)
+        assertEquals(0, reassembler.activeFrameCount)
+        assertEquals(mediaFrame, decodeRemoteDesktopMediaFrame(assembled!!))
+        // Late duplicate after completion is ignored
+        assertNull(reassembler.offer(chunks[0]))
+
+        // Bounded active buffer test: 10 incomplete frames -> capped strictly at 8, oldest evicted
+        for (seq in 200L..209L) {
+            val twoChunkPkts = encodeOrbuMediaPackets(key, frameSeq = seq, orbdPayload = ByteArray(1500) { 1 }, maxChunkBytes = 1000)
+            val firstOnly = decodeOrbuPacket(key, twoChunkPkts[0]) as OrbuDecodedPacket.MediaChunk
+            assertNull(reassembler.offer(firstOnly))
+            assertTrue(reassembler.activeFrameCount <= 8)
+        }
+        assertEquals(8, reassembler.activeFrameCount)
+    }
+
+    @Test
+    fun loopbackUdpClientCompletesProbeAndDeliversEncryptedMediaFrame() {
+        val sessionKey = Crypto.randomBytes(32)
+        val token = "udp_session_token_abcdef12"
+        val hostSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        hostSocket.soTimeout = 3_000
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val activeLatch = CountDownLatch(1)
+        val frameLatch = CountDownLatch(1)
+        val receivedFrame = AtomicReference<RemoteDesktopMediaFrame?>(null)
+
+        val expectedFrame = RemoteDesktopMediaFrame(
+            codec = "jpeg",
+            keyframe = true,
+            width = 1440,
+            height = 900,
+            scalePercent = 200,
+            seq = 5L,
+            timestampMs = 777L,
+            data = ByteArray(2400) { (it and 0xFF).toByte() },
+        )
+
+        val client = RemoteDesktopUdpClient(
+            scope = scope,
+            onUdpActive = { activeLatch.countDown() },
+            onMediaFrame = { frame ->
+                receivedFrame.set(frame)
+                frameLatch.countDown()
+            },
+        )
+
+        try {
+            client.applyOffer(
+                RemoteDesktopUdpOffer(
+                    sessionKey = Crypto.toBase64Url(sessionKey),
+                    token = token,
+                    candidates = listOf(
+                        RemoteDesktopUdpCandidate(
+                            address = "127.0.0.1",
+                            port = hostSocket.localPort,
+                            family = "ipv4",
+                        ),
+                    ),
+                ),
+            )
+
+            val probeBuf = ByteArray(512)
+            val probePkt = DatagramPacket(probeBuf, probeBuf.size)
+            hostSocket.receive(probePkt)
+            val decodedProbe = decodeOrbuPacket(sessionKey, probePkt.data, probePkt.length) as? OrbuDecodedPacket.Control
+            assertNotNull(decodedProbe)
+            assertEquals(ORBU_KIND_PROBE, decodedProbe!!.kind)
+            assertEquals(token, decodedProbe.plaintext.toString(Charsets.UTF_8))
+
+            // Reply with kind=2 pong + 3-chunk kind=3 ORBD frame
+            val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, sessionKey, decodedProbe.plaintext)
+            hostSocket.send(DatagramPacket(pong, pong.size, probePkt.socketAddress))
+
+            val orbd = encodeRemoteDesktopMediaFrame(expectedFrame)
+            for (mediaDgram in encodeOrbuMediaPackets(sessionKey, frameSeq = expectedFrame.seq, orbdPayload = orbd, maxChunkBytes = 900)) {
+                hostSocket.send(DatagramPacket(mediaDgram, mediaDgram.size, probePkt.socketAddress))
+            }
+
+            assertTrue(activeLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(frameLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(expectedFrame, receivedFrame.get())
+        } finally {
+            client.close()
+            hostSocket.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun controllerManagesViewOnlyDefaultPolicyGuardsMessagesAndOverlayRouting() {
+        val sentMessages = ArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-mac",
+            sendControl = { msg -> sentMessages.add(msg); true },
+            isReady = { true },
+        )
+
+        try {
+            // Starts in View-Only mode by default
+            assertFalse(controller.uiState.value.controlEnabled)
+
+            // Consumes host.desktop.state where allowInput = false -> blocks unlocking control
+            val stateMsg = buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", 19)
+                put("platform", "darwin")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", false) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", "disp-1")
+                        put("name", "Studio Display")
+                        put("width", 2560)
+                        put("height", 1440)
+                        put("physicalWidth", 5120)
+                        put("physicalHeight", 2880)
+                        put("scaleFactor", 2.0)
+                        put("originX", 0)
+                        put("originY", 0)
+                        put("isPrimary", true)
+                    })
+                })
+                put("supportedCodecs", buildJsonArray { add("h264"); add("jpeg") })
+            }
+            assertTrue(controller.consumeControlMessage(stateMsg))
+            assertEquals("disp-1", controller.uiState.value.activeDisplay?.id)
+            assertFalse(controller.setControlEnabled(true))
+            assertFalse(controller.uiState.value.controlEnabled)
+
+            // Host grants allowInput = true -> unlocking control succeeds
+            val allowInputMsg = buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", 19)
+                put("platform", "darwin")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", stateMsg["displays"]!!)
+                put("supportedCodecs", stateMsg["supportedCodecs"]!!)
+            }
+            assertTrue(controller.consumeControlMessage(allowInputMsg))
+            assertTrue(controller.setControlEnabled(true))
+            assertTrue(controller.uiState.value.controlEnabled)
+
+            // HomeOverlay.RemoteDesktop mounts over Settings cleanly
+            val layers = resolveHomeOverlayLayers(
+                launchIntroActive = false,
+                addingHost = false,
+                hasOfflineHistory = false,
+                presentChatOverlay = false,
+                allDownloadsOpen = false,
+                resourcesOpen = false,
+                sessionsOverlayOpen = false,
+                providersOverlayOpen = false,
+                settingsOverlayOpen = true,
+                remoteDesktopOpen = true,
+            )
+            assertEquals(HomeOverlayLayers(base = HomeOverlay.Settings, top = HomeOverlay.RemoteDesktop), layers)
+            assertEquals(HomeOverlay.RemoteDesktop, layers.active)
+
+            // Payload builders conform to protocol fields
+            val ack = buildHostDesktopFrameAckPayload(
+                sessionId = "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+                lastSeq = 99L,
+                decodeMs = 3.456,
+                requestKeyframe = true,
+            )
+            assertEquals("host.desktop.frame.ack", ack["type"]?.jsonPrimitive?.content)
+            assertEquals(99L, ack["lastSeq"]?.jsonPrimitive?.long)
+            assertEquals(3.46, ack["decodeMs"]!!.jsonPrimitive.double, 0.01)
+            assertEquals(true, ack["requestKeyframe"]?.jsonPrimitive?.boolean)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    private fun assertThrowsIllegalArg(block: () -> Unit) {
+        var threw = false
+        try {
+            block()
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Expected IllegalArgumentException", threw)
+    }
+}

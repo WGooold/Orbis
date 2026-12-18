@@ -188,6 +188,16 @@ class BulkTokenBucket {
     return Math.max(this.#bytesPerSecond, 0);
   }
 
+  hasTokens(bytes: number): boolean {
+    if (this.#bytesPerSecond <= 0) return true;
+    const now = this.#now();
+    const capacity = this.#capacity();
+    this.#tokens = Math.min(capacity, this.#tokens + ((now - this.#updatedAt) / 1000) * this.#bytesPerSecond);
+    this.#updatedAt = now;
+    const required = Math.min(bytes, capacity);
+    return this.#tokens >= required;
+  }
+
   take(bytes: number): boolean {
     if (this.#bytesPerSecond <= 0) return true;
     const now = this.#now();
@@ -693,6 +703,25 @@ export class DeviceLink {
    * 拿「丢一片、等重传」代替「排队等发送」，是因为排队会把内存变成链路的缓冲，
    * 而那条路已经在 `cdc1d80` 里翻过车。
    */
+  /**
+   * Pre-seal admission check for real-time Remote Desktop video frames (ADR-0117 §3).
+   * Verifies active E2EE session readiness, bulk token bucket budget, and bounded bulk queue headroom
+   * without consuming any E2EE nonce or sequence number.
+   */
+  canSendDesktopBinary(payloadBytes: number, maxBulkQueuedBytes = 2 * 1024 * 1024): boolean {
+    if (this.#closed || !Number.isFinite(payloadBytes) || payloadBytes <= 0) return false;
+    const kind = this.#selector.active;
+    if (kind === undefined) return false;
+    const session = this.#sessions.get(kind);
+    const mux = this.#muxes.get(kind);
+    if (session?.state !== "ready" || mux === undefined) return false;
+    if (!this.#bulkBucket.hasTokens(payloadBytes)) return false;
+    const estimatedBytes = envelopeBytesForPayload(payloadBytes);
+    if (!mux.hasBulkRoom(estimatedBytes)) return false;
+    const cap = Math.min(mux.queueLimitBytes("bulk"), maxBulkQueuedBytes);
+    return mux.bulkQueuedBytes + estimatedBytes <= cap;
+  }
+
   sendBinary(payload: Uint8Array): boolean {
     if (!this.#bulkBucket.take(payload.byteLength)) {
       this.#options.onBulkThrottled?.(payload.byteLength);

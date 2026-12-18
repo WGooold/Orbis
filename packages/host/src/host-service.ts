@@ -107,6 +107,7 @@ import {
   HOST_FEATURE_SESSION_SPAWN_AUTO,
   HOST_FEATURE_RESOURCES,
   HOST_FEATURE_SHARED_WORKSPACE,
+  HOST_FEATURE_REMOTE_DESKTOP,
   MESSAGE_FILE_PREFIX,
   DEVICE_FEATURE_EXPLICIT_TUI,
   AGENT_ENABLEMENT_FEATURE,
@@ -170,6 +171,7 @@ import { buildDiagnosticsPageMessage } from "./diagnostic-page-message.js";
 import { HostStateFacts, providerSwitchingFact } from "./host-state-facts.js";
 import { HostDownloadService, hostArtifactIndexPath } from "./artifact-download.js";
 import { normalizeDeviceRequest } from "./device-protocol.js";
+import { RemoteDesktopManager, isHostDesktopDeviceRequest } from "./remote-desktop-manager.js";
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
 import { encodeDeviceMessage, omitRuntimeSendNow, projectCompactDeviceMessage, type DeviceMessageProjectionOptions } from "./device-message-projection.js";
@@ -424,6 +426,7 @@ export type HostServiceOptions = {
   agentEnablement?: AgentEnablementController;
   extensionManager?: ExtensionManager;
   sharedWorkspaceManager?: SharedWorkspaceManager;
+  remoteDesktopManager?: RemoteDesktopManager;
   imageThumbnails?: ImageThumbnailService;
   botManager?: BotManager | BotFleetManager;
   prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
@@ -545,6 +548,8 @@ export class HostService {
   #unsubscribeEnablement: (() => void) | undefined;
   #unsubscribeExtensions: (() => void) | undefined;
   readonly #sharedWorkspaceManager = new SharedWorkspaceManager();
+  readonly #remoteDesktopManager: RemoteDesktopManager;
+  readonly #ownsRemoteDesktopManager: boolean;
   readonly #imageThumbnails = new ImageThumbnailService();
   readonly #thumbnailInFlight = new Map<string, number>();
   #hermes: HermesHostConnection | undefined;
@@ -1104,6 +1109,24 @@ export class HostService {
         this.#sendToDevice(deviceId, message);
       },
       ...(options.log === undefined ? {} : { log: options.log }),
+    });
+    this.#ownsRemoteDesktopManager = options.remoteDesktopManager === undefined;
+    this.#remoteDesktopManager = options.remoteDesktopManager ?? new RemoteDesktopManager({
+      stateDir,
+      ...(options.log === undefined ? {} : { log: options.log }),
+    });
+    this.#remoteDesktopManager.attachHostTransport({
+      sendMessage: (deviceId, message) => {
+        this.#sendToDevice(deviceId, message);
+      },
+      publishBinary: (deviceId, frame) => {
+        return this.#links.get(deviceId)?.sendBinary(frame) ?? false;
+      },
+      canSendBulk: (deviceId, byteLength) => {
+        return this.canSendDesktopBinary(deviceId, byteLength);
+      },
+      getDevicePath: (deviceId) => this.#links.get(deviceId)?.active,
+      getDeviceLabel: (deviceId) => findActiveDeviceRecord(this.#store, deviceId)?.label,
     });
     void this.#downloads.load().then(() => this.refreshHostFacts());
     this.#sessionSync = new SessionSyncTasks({
@@ -2497,7 +2520,7 @@ export class HostService {
     }
     // Policy visibility never changes the set of parsers negotiated by this device.
     const ready = message as { type?: string; deviceFeatures?: string[] };
-    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE)) && ready.type === "device.ready" ? {
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) && ready.type === "device.ready" ? {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
@@ -2775,6 +2798,7 @@ export class HostService {
         HOST_FEATURE_IMAGE_THUMBNAIL,
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
+        HOST_FEATURE_REMOTE_DESKTOP,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -2790,7 +2814,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -4537,6 +4561,7 @@ export class HostService {
       };
     });
     manager.attachHost({
+      desktopControl: this.#remoteDesktopManager,
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
         k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",
       ),
@@ -5367,6 +5392,12 @@ export class HostService {
       this.#unsubscribeExtensions = undefined;
       await this.#botBackend?.stop().catch(() => undefined);
       this.#options.botManager?.attachHost(undefined);
+      if (this.#ownsRemoteDesktopManager) {
+        await this.#remoteDesktopManager.close().catch(() => undefined);
+      } else {
+        await this.#remoteDesktopManager.disconnectAllSessions("disconnected").catch(() => undefined);
+        this.#remoteDesktopManager.attachHostTransport(undefined);
+      }
       if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
       else await this.#stopManagedOpenClaw();
       await stoppedOpenCode;
@@ -5485,6 +5516,16 @@ export class HostService {
     });
   }
 
+  get remoteDesktop(): RemoteDesktopManager {
+    return this.#remoteDesktopManager;
+  }
+
+  /** Pre-seal bulk headroom check for real-time Remote Desktop video frames (ADR-0117 §3). */
+  canSendDesktopBinary(deviceId: string, byteLength: number): boolean {
+    if (this.#serviceClosed) return false;
+    return this.#links.get(deviceId)?.canSendDesktopBinary(byteLength) ?? false;
+  }
+
   /** 把一条业务载荷加密后发给某台设备（走它当前生效的路径）。 */
   sendData(deviceId: string, payload: Uint8Array, channel: EnvelopeChannel): void {
     this.#requireLink(deviceId).send(payload, channel);
@@ -5493,6 +5534,7 @@ export class HostService {
   revokeDevice(deviceId: string): boolean {
     const changed = revokeDeviceRecord(this.#store, deviceId);
     if (!changed) return false;
+    this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
     this.#fileChanges.releaseDevice(deviceId); this.#changeSubscribers.delete(deviceId);
     this.#downloads.releaseDevice(deviceId);
@@ -5631,6 +5673,10 @@ export class HostService {
       const codexViewChanged = this.#unifiedCodex(deviceId) !== message.features.includes(CODEX_UNIFIED_HISTORY);
       const extensionsChanged = !!this.#options.extensionManager && !!previous?.has(AGENT_EXTENSIONS_FEATURE) !== message.features.includes(AGENT_EXTENSIONS_FEATURE);
       const botChanged = !!this.#options.botManager && !!previous?.has(HOST_FEATURE_BOT) !== message.features.includes(HOST_FEATURE_BOT);
+      const remoteDesktopChanged = !!previous?.has(HOST_FEATURE_REMOTE_DESKTOP) !== message.features.includes(HOST_FEATURE_REMOTE_DESKTOP);
+      if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
+        this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+      }
       const allowedRuntimesBefore = new Set(this.#runtimesSnapshot().filter(r => this.#allowsDeviceRuntime(deviceId, r.runtimeId)).map(r => r.runtimeId));
       const managementChanged = !!this.#managedPolicy && (!!previous?.has(AGENT_ENABLEMENT_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_FEATURE) ||
         !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||
@@ -5643,7 +5689,7 @@ export class HostService {
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
       if (message.features.includes(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) this.#cancelBootstrapReplay(deviceId);
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
@@ -5906,6 +5952,16 @@ export class HostService {
         ...(message.agentKind === undefined ? {} : { agentKind: message.agentKind }),
       }, this.#agentView(deviceId));
       this.#sendToDevice(deviceId, buildDiagnosticsPageMessage(message, page));
+      return;
+    }
+    if (isHostDesktopDeviceRequest(message)) {
+      if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
+        this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
+        return;
+      }
+      void this.#remoteDesktopManager.handleDeviceMessage(deviceId, message).catch(error => {
+        this.#options.onDeviceError?.(deviceId, error);
+      });
       return;
     }
     if (message.type === "host.resources.read") {
@@ -7409,6 +7465,7 @@ export class HostService {
     const previousView = this.#agentView(deviceId);
     const previousUnifiedCodex = this.#unifiedCodex(deviceId);
     this.#deviceFeatures.delete(deviceId);
+    this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
     if (previousUnifiedCodex || previousView !== this.#agentView(deviceId)) this.#deviceViewEpochs.set(deviceId, randomUUID());
     this.#fieldTraffic.release(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
@@ -7469,10 +7526,12 @@ export class HostService {
         + (change.rttMs === undefined ? "" : `（${Math.round(change.rttMs)} ms）`),
     );
     if (change.to === undefined) {
+      this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       this.#sessionSync.clearDevice(deviceId);
       this.#dropPendingLivePatches(deviceId);
       return;
     }
+    this.#remoteDesktopManager.handleDevicePathChanged(deviceId, change.to);
     this.#sendToDevice(deviceId, {
       type: "device.path",
       protocolVersion: PROTOCOL_VERSION,

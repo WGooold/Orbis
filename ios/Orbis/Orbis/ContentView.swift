@@ -20,7 +20,7 @@ private enum RootTab: String, CaseIterable {
     }
 }
 
-private enum AppPage: Hashable { case chat, sessions, pairing, status, providers, resources, history, downloads, filePreview(UUID), downloadedFile(String) }
+private enum AppPage: Hashable { case chat, sessions, pairing, status, providers, resources, remoteDesktop, history, downloads, filePreview(UUID), downloadedFile(String) }
 
 /// The legacy Hub may still publish for other pages; this wrapper does no page construction.
 struct ContentView: View {
@@ -90,6 +90,7 @@ private struct NavigationRoot: View, Equatable {
         case "status": _rootTab = State(initialValue: .settings); _displayedRoot = State(initialValue: .settings)
         case "providers": _rootTab = State(initialValue: .providers); _displayedRoot = State(initialValue: .providers)
         case "downloads": _navigation = StateObject(wrappedValue: OrbisPageStack([.downloads]))
+        case "remote-desktop": _navigation = StateObject(wrappedValue: OrbisPageStack([.remoteDesktop]))
         case "history": _navigation = StateObject(wrappedValue: OrbisPageStack([.chat, .history]))
         case "drawer": _drawerOpen = State(initialValue: true)
         case "new-session": _newSessionOpen = State(initialValue: true)
@@ -107,7 +108,7 @@ private struct NavigationRoot: View, Equatable {
         case .chat: return .chat
         case .history: return .history
         case nil: return displayedRoot == .bot && botPage != .workbench && isEmbeddedBotSelection ? .chat : .root
-        case .sessions, .downloads, .pairing, .status, .providers, .resources, .filePreview, .downloadedFile: return nil
+        case .sessions, .downloads, .pairing, .status, .providers, .resources, .remoteDesktop, .filePreview, .downloadedFile: return nil
         }
     }
 
@@ -595,7 +596,7 @@ private struct NavigationRoot: View, Equatable {
                 }
                 if !effectiveBotMode {
                     rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(primaryHomeTab) }) }
-                    rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(primaryHomeTab) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }) }
+                    rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(primaryHomeTab) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }, onOpenRemoteDesktop: { push(.remoteDesktop) }) }
                 }
             }
             .orbisConfigureVerticalTabBar()
@@ -656,8 +657,9 @@ private struct NavigationRoot: View, Equatable {
                     .id(facts.target.pageIdentity)
             } else { OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("会话已离线")) }
         case .pairing: PairingEntryView(onCancel: back, onCode: store.pair)
-        case .status: ConnectionStatusView(onBack: back, onOpenAgent: { push(.providers) }, onOpenResources: { push(.resources) })
+        case .status: ConnectionStatusView(onBack: back, onOpenAgent: { push(.providers) }, onOpenResources: { push(.resources) }, onOpenRemoteDesktop: { push(.remoteDesktop) })
         case .resources: ResourceManagerView(onBack: back, onOpenSession: { rid in store.selectRuntime(rid); selectRoot(.chat); navigation.replace(with: [.chat]) })
+        case .remoteDesktop: RemoteDesktopView(onBack: back)
         case .providers: AgentProvidersView(onBack: back)
         case .history: HistoryBranchView(onBack: back)
         case .downloads: DownloadsView(onBack: back, onOpen: { push(.downloadedFile($0)) })

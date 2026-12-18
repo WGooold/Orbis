@@ -1,0 +1,1833 @@
+import { randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import {
+  PROTOCOL_VERSION,
+  REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+  encodeArtifactChunkFrame,
+  type DeviceE2ePayload,
+  type HostDesktopClipboardRequest,
+  type HostDesktopConfigureRequest,
+  type HostDesktopFrameAck,
+  type HostDesktopInputRequest,
+  type HostDesktopStartRequest,
+  type HostDesktopStateMessage,
+  type HostDesktopStateReadRequest,
+  type HostDesktopStopRequest,
+  type PathKind,
+  type RelayToDeviceMessage,
+  type RemoteDesktopCodec,
+  type RemoteDesktopCursorState,
+  type RemoteDesktopDisplay,
+  type RemoteDesktopMediaFrame,
+  type RemoteDesktopPermissions,
+  type RemoteDesktopQualityPreset,
+  type RemoteDesktopTransportMode,
+  type RemoteDesktopUdpCandidate,
+} from "@orbis/protocol";
+import {
+  RemoteDesktopHelperClient,
+  type DesktopHelperDriver,
+  type DesktopHelperEnrichedInputEvent,
+  type DesktopHelperScreenshotRegion,
+  type RemoteDesktopHelperClientOptions,
+} from "./remote-desktop-helper-client.js";
+import {
+  RemoteDesktopUdpTransport,
+  type RemoteDesktopUdpTransportOptions,
+} from "./remote-desktop-udp.js";
+
+export const REMOTE_DESKTOP_POLICY_FILE = "remote-desktop-policy.json";
+export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 2;
+export const REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT = 4;
+export const MAX_DESKTOP_MCP_IMAGE_BYTES = Math.floor(2.5 * 1024 * 1024);
+export const DEFAULT_DESKTOP_MCP_MAX_DIMENSION = 1568;
+export const MIN_DESKTOP_MCP_MAX_DIMENSION = 64;
+export const MAX_DESKTOP_MCP_MAX_DIMENSION = 4096;
+
+export type RemoteDesktopMcpMode = "off" | "view_only" | "full_control";
+
+export interface RemoteDesktopFullPolicy {
+  enabled: boolean;
+  allowInput: boolean;
+  mcpMode: RemoteDesktopMcpMode;
+}
+
+export const DEFAULT_REMOTE_DESKTOP_POLICY: Readonly<RemoteDesktopFullPolicy> = Object.freeze({
+  enabled: true,
+  allowInput: true,
+  mcpMode: "full_control",
+});
+
+export interface RemoteDesktopActiveDeviceSummary {
+  deviceId: string;
+  label?: string;
+  sessionId: string;
+  displayId: string;
+  controlEnabled: boolean;
+  transportMode: RemoteDesktopTransportMode;
+  codec: RemoteDesktopCodec;
+  quality: RemoteDesktopQualityPreset;
+  targetBitrateKbps: number;
+  targetFps: number;
+  sentFrames: number;
+  droppedFrames: number;
+  startedAt: number;
+}
+
+export interface RemoteDesktopControlStatus {
+  policy: RemoteDesktopFullPolicy;
+  permissions: RemoteDesktopPermissions;
+  activeSessionsCount: number;
+  activeDevices: RemoteDesktopActiveDeviceSummary[];
+  mcpActive: boolean;
+  mcpLastActiveAt: number | null;
+  helperRunning: boolean;
+}
+
+export interface RemoteDesktopHostTransport {
+  sendMessage: (deviceId: string, message: RelayToDeviceMessage) => void;
+  publishBinary: (deviceId: string, frame: Uint8Array) => boolean;
+  canSendBulk: (deviceId: string, byteLength: number) => boolean;
+  getDevicePath?: (deviceId: string) => PathKind | undefined;
+  getDeviceLabel?: (deviceId: string) => string | undefined;
+}
+
+export interface RemoteDesktopManagerOptions extends Partial<RemoteDesktopHostTransport> {
+  /** Directory to persist `remote-desktop-policy.json`. */
+  stateDir?: string;
+  /** Optional injected helper driver for unit tests. */
+  helper?: DesktopHelperDriver;
+  /** Options forwarded to default `RemoteDesktopHelperClient` when `helper` is omitted. */
+  helperOptions?: RemoteDesktopHelperClientOptions;
+  /** Options forwarded when creating per-session `RemoteDesktopUdpTransport` instances (or `false` to disable UDP bind). */
+  udpOptions?: Omit<RemoteDesktopUdpTransportOptions, "onActivated" | "onFallback"> | false;
+  /** Injectable clock for deterministic tests. */
+  now?: () => number;
+  /** Invoked whenever policy, permissions, active sessions, or MCP activity status change. */
+  onStatusChange?: (status: RemoteDesktopControlStatus) => void;
+  /** Optional diagnostic logger. */
+  log?: (line: string) => void;
+}
+
+export interface DesktopMcpScreenshotOutput {
+  imageBase64: string;
+  mimeType: "image/jpeg" | "image/png";
+  metadata: Record<string, unknown>;
+}
+
+export interface DesktopMcpMouseArgs {
+  action: "move" | "click" | "double_click" | "down" | "up" | "drag" | "scroll";
+  display_id?: string;
+  norm_x?: number;
+  norm_y?: number;
+  x?: number;
+  y?: number;
+  end_norm_x?: number;
+  end_norm_y?: number;
+  end_x?: number;
+  end_y?: number;
+  button?: "left" | "right" | "middle";
+  scroll_x?: number;
+  scroll_y?: number;
+  modifiers?: string[];
+}
+
+export interface DesktopMcpKeyboardArgs {
+  action: "type" | "press" | "hotkey";
+  text?: string;
+  key?: string;
+  keys?: string[];
+  modifiers?: string[];
+}
+
+export interface DesktopMcpClipboardArgs {
+  action: "read" | "write";
+  text?: string;
+}
+
+export interface DesktopMcpScreenshotArgs {
+  display_id?: string;
+  region?: DesktopHelperScreenshotRegion;
+  max_dimension?: number;
+  format?: "jpeg" | "png";
+  quality?: number;
+}
+
+export interface DesktopMcpController {
+  mcpListDisplays(signal?: AbortSignal): Promise<Record<string, unknown>>;
+  mcpScreenshot(args: DesktopMcpScreenshotArgs, signal?: AbortSignal): Promise<DesktopMcpScreenshotOutput>;
+  mcpMouse(args: DesktopMcpMouseArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  mcpKeyboard(args: DesktopMcpKeyboardArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  mcpClipboard(args: DesktopMcpClipboardArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
+}
+
+type CanonicalModifier = "shift" | "ctrl" | "alt" | "meta";
+
+interface StreamTargetProfile {
+  maxDimension: number;
+  maxFps: number;
+  bitrateKbps: number;
+}
+
+interface InFlightFrameEntry {
+  seq: number;
+  sentAtMs: number;
+}
+
+interface ActiveDesktopSession {
+  deviceId: string;
+  sessionId: string;
+  displayId: string;
+  codec: RemoteDesktopCodec;
+  quality: RemoteDesktopQualityPreset;
+  explicitMaxDimension?: number | undefined;
+  explicitMaxFps?: number | undefined;
+  preferredCodecs?: RemoteDesktopCodec[] | undefined;
+  controlEnabled: boolean;
+  transportMode: RemoteDesktopTransportMode;
+  ceilingProfile: StreamTargetProfile;
+  currentMaxDimension: number;
+  currentFps: number;
+  currentBitrateKbps: number;
+  udp?: RemoteDesktopUdpTransport | undefined;
+  remoteUdpCandidates?: RemoteDesktopUdpCandidate[] | undefined;
+  inFlightFrames: InFlightFrameEntry[];
+  lastAckedSeq: number;
+  needsKeyframe: boolean;
+  sentFrames: number;
+  droppedFrames: number;
+  lastAdaptedDropCount: number;
+  lastAdaptedAtMs: number;
+  startedAt: number;
+}
+
+function hostPlatformTag(): "darwin" | "win32" | "linux" | "other" {
+  if (process.platform === "darwin" || process.platform === "win32" || process.platform === "linux") {
+    return process.platform;
+  }
+  return "other";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function selectDesktopStreamProfile(opts: {
+  quality: RemoteDesktopQualityPreset;
+  isDirectPath: boolean;
+  explicitMaxDimension?: number | undefined;
+  explicitMaxFps?: number | undefined;
+}): StreamTargetProfile {
+  let base: StreamTargetProfile;
+  if (opts.quality === "sharp") {
+    base = opts.isDirectPath
+      ? { maxDimension: 2560, maxFps: 24, bitrateKbps: 2400 }
+      : { maxDimension: 1920, maxFps: 15, bitrateKbps: 950 };
+  } else if (opts.quality === "fluency") {
+    base = opts.isDirectPath
+      ? { maxDimension: 1280, maxFps: 30, bitrateKbps: 750 }
+      : { maxDimension: 960, maxFps: 15, bitrateKbps: 300 };
+  } else {
+    // "auto" preset (ADR-0117 §3): LAN / UDP P2P 1920px @ 24fps / 1200kbps; Relay 1280px @ 12fps / 450kbps
+    base = opts.isDirectPath
+      ? { maxDimension: 1920, maxFps: 24, bitrateKbps: 1200 }
+      : { maxDimension: 1280, maxFps: 12, bitrateKbps: 450 };
+  }
+  return {
+    maxDimension: opts.explicitMaxDimension ?? base.maxDimension,
+    maxFps: opts.explicitMaxFps ?? base.maxFps,
+    bitrateKbps: base.bitrateKbps,
+  };
+}
+
+function normalizeModifierToken(raw: string): CanonicalModifier | undefined {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "shift") return "shift";
+  if (lower === "ctrl" || lower === "control") return "ctrl";
+  if (lower === "alt" || lower === "opt" || lower === "option") return "alt";
+  if (
+    lower === "meta" ||
+    lower === "cmd" ||
+    lower === "command" ||
+    lower === "win" ||
+    lower === "windows" ||
+    lower === "super"
+  ) {
+    return "meta";
+  }
+  return undefined;
+}
+
+function normalizeModifiersList(raw: readonly string[] | undefined): CanonicalModifier[] {
+  if (!raw || raw.length === 0) return [];
+  const seen = new Set<CanonicalModifier>();
+  for (const entry of raw) {
+    if (typeof entry !== "string") continue;
+    const mod = normalizeModifierToken(entry);
+    if (mod) seen.add(mod);
+  }
+  return [...seen];
+}
+
+export interface ResolvedDesktopCoordinates {
+  displayId: string;
+  normX: number;
+  normY: number;
+  displayX: number;
+  displayY: number;
+  globalX: number;
+  globalY: number;
+  physicalX: number;
+  physicalY: number;
+  scaleFactor: number;
+}
+
+/**
+ * Resolves either normalized `[0..1000]` coordinates `(normX, normY)` or display-relative
+ * logical point coordinates `(x, y)` against a `RemoteDesktopDisplay`'s logical bounds,
+ * multi-monitor `(originX, originY)` offset, and HiDPI `scaleFactor`.
+ */
+export function resolveDisplayCoordinates(
+  display: RemoteDesktopDisplay,
+  input: {
+    normX?: number | undefined;
+    normY?: number | undefined;
+    x?: number | undefined;
+    y?: number | undefined;
+  },
+): ResolvedDesktopCoordinates | undefined {
+  const hasNorm = input.normX !== undefined || input.normY !== undefined;
+  const hasLogical = input.x !== undefined || input.y !== undefined;
+  if (!hasNorm && !hasLogical) return undefined;
+
+  let normX: number;
+  let normY: number;
+  let displayX: number;
+  let displayY: number;
+
+  if (hasNorm) {
+    if (
+      typeof input.normX !== "number" ||
+      typeof input.normY !== "number" ||
+      !Number.isFinite(input.normX) ||
+      !Number.isFinite(input.normY) ||
+      input.normX < 0 ||
+      input.normX > 1000 ||
+      input.normY < 0 ||
+      input.normY > 1000
+    ) {
+      throw new Error("norm_x and norm_y must both be finite numbers in [0, 1000]");
+    }
+    normX = input.normX;
+    normY = input.normY;
+    displayX = (normX / 1000) * display.width;
+    displayY = (normY / 1000) * display.height;
+  } else {
+    if (
+      typeof input.x !== "number" ||
+      typeof input.y !== "number" ||
+      !Number.isFinite(input.x) ||
+      !Number.isFinite(input.y)
+    ) {
+      throw new Error("x and y must both be finite numbers");
+    }
+    if (input.x < 0 || input.x > display.width || input.y < 0 || input.y > display.height) {
+      throw new Error(
+        `Logical coordinates (${input.x}, ${input.y}) are outside display '${display.id}' logical size (${display.width}x${display.height})`,
+      );
+    }
+    displayX = input.x;
+    displayY = input.y;
+    normX = display.width > 0 ? Math.min(1000, Math.max(0, (displayX / display.width) * 1000)) : 0;
+    normY = display.height > 0 ? Math.min(1000, Math.max(0, (displayY / display.height) * 1000)) : 0;
+  }
+
+  const globalX = Math.round((display.originX + displayX) * 100) / 100;
+  const globalY = Math.round((display.originY + displayY) * 100) / 100;
+  const physicalX = Math.min(
+    Math.max(0, Math.round(displayX * display.scaleFactor)),
+    Math.max(0, display.physicalWidth),
+  );
+  const physicalY = Math.min(
+    Math.max(0, Math.round(displayY * display.scaleFactor)),
+    Math.max(0, display.physicalHeight),
+  );
+
+  return {
+    displayId: display.id,
+    normX: Math.round(normX * 1000) / 1000,
+    normY: Math.round(normY * 1000) / 1000,
+    displayX: Math.round(displayX * 100) / 100,
+    displayY: Math.round(displayY * 100) / 100,
+    globalX,
+    globalY,
+    physicalX,
+    physicalY,
+    scaleFactor: display.scaleFactor,
+  };
+}
+
+export type HostDesktopDeviceRequest = Extract<
+  DeviceE2ePayload,
+  {
+    type:
+      | "host.desktop.state.read"
+      | "host.desktop.start"
+      | "host.desktop.configure"
+      | "host.desktop.stop"
+      | "host.desktop.frame.ack"
+      | "host.desktop.input"
+      | "host.desktop.clipboard";
+  }
+>;
+
+const HOST_DESKTOP_REQUEST_TYPES: ReadonlySet<string> = new Set([
+  "host.desktop.state.read",
+  "host.desktop.start",
+  "host.desktop.configure",
+  "host.desktop.stop",
+  "host.desktop.frame.ack",
+  "host.desktop.input",
+  "host.desktop.clipboard",
+]);
+
+export function isHostDesktopDeviceRequest(message: { type: string }): message is HostDesktopDeviceRequest {
+  return HOST_DESKTOP_REQUEST_TYPES.has(message.type);
+}
+
+/**
+ * Central Host Remote Desktop & MCP Desktop Control coordinator (ADR-0117).
+ */
+export class RemoteDesktopManager implements DesktopMcpController {
+  readonly #options: RemoteDesktopManagerOptions;
+  readonly #helper: DesktopHelperDriver;
+  readonly #now: () => number;
+  readonly #policyPath: string | undefined;
+  readonly #sessions = new Map<string, ActiveDesktopSession>();
+
+  #transport: RemoteDesktopHostTransport | undefined;
+  #policy: RemoteDesktopFullPolicy = { ...DEFAULT_REMOTE_DESKTOP_POLICY };
+  #policyLoadPromise: Promise<void> | undefined;
+  #policyMutated = false;
+
+  #cachedDisplays: RemoteDesktopDisplay[] = [];
+  #cachedPermissions: RemoteDesktopPermissions = {
+    screenRecording: "unknown",
+    accessibility: "unknown",
+  };
+  #cachedSupportedCodecs: RemoteDesktopCodec[] = ["h264", "jpeg"];
+  #helperStreamDisplayId: string | undefined;
+  #keyframeRequestInFlight = false;
+  #mcpInFlightCount = 0;
+  #mcpLastActiveAt: number | null = null;
+  #closed = false;
+
+  constructor(options: RemoteDesktopManagerOptions = {}) {
+    this.#options = options;
+    this.#now = options.now ?? Date.now;
+    this.#policyPath = options.stateDir ? join(options.stateDir, REMOTE_DESKTOP_POLICY_FILE) : undefined;
+    this.#helper = options.helper ?? new RemoteDesktopHelperClient({
+      ...(options.helperOptions ?? {}),
+      ...(options.log !== undefined ? { log: options.log } : {}),
+    });
+
+    if (options.sendMessage && options.publishBinary && options.canSendBulk) {
+      this.#transport = {
+        sendMessage: options.sendMessage,
+        publishBinary: options.publishBinary,
+        canSendBulk: options.canSendBulk,
+        ...(options.getDevicePath !== undefined ? { getDevicePath: options.getDevicePath } : {}),
+        ...(options.getDeviceLabel !== undefined ? { getDeviceLabel: options.getDeviceLabel } : {}),
+      };
+    }
+
+    this.#helper.setCallbacks({
+      onFrame: (rawOrbdFrame, decoded) => {
+        this.#handleHelperFrame(rawOrbdFrame, decoded);
+      },
+      onCursor: (cursor) => {
+        this.#handleHelperCursor(cursor);
+      },
+      onUnexpectedExit: (reason) => {
+        this.#handleHelperUnexpectedExit(reason);
+      },
+    });
+  }
+
+  attachHostTransport(transport: RemoteDesktopHostTransport | undefined): void {
+    this.#transport = transport;
+  }
+
+  get policy(): RemoteDesktopFullPolicy {
+    return { ...this.#policy };
+  }
+
+  async ensureLoaded(): Promise<void> {
+    if (!this.#policyPath) return;
+    this.#policyLoadPromise ??= this.#loadPolicyFromDisk();
+    await this.#policyLoadPromise;
+  }
+
+  async #loadPolicyFromDisk(): Promise<void> {
+    if (!this.#policyPath) return;
+    try {
+      const text = await readFile(this.#policyPath, "utf8");
+      if (this.#policyMutated) return;
+      const parsed = JSON.parse(text) as unknown;
+      if (isRecord(parsed)) {
+        const next: RemoteDesktopFullPolicy = {
+          enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : DEFAULT_REMOTE_DESKTOP_POLICY.enabled,
+          allowInput: typeof parsed.allowInput === "boolean" ? parsed.allowInput : DEFAULT_REMOTE_DESKTOP_POLICY.allowInput,
+          mcpMode:
+            parsed.mcpMode === "off" || parsed.mcpMode === "view_only" || parsed.mcpMode === "full_control"
+              ? parsed.mcpMode
+              : DEFAULT_REMOTE_DESKTOP_POLICY.mcpMode,
+        };
+        this.#policy = next;
+      }
+    } catch {
+      // Missing or unreadable policy file defaults cleanly to out-of-the-box enabled policy.
+    }
+  }
+
+  async #persistPolicyToDisk(): Promise<void> {
+    if (!this.#policyPath) return;
+    try {
+      await mkdir(dirname(this.#policyPath), { recursive: true });
+      const tmpPath = `${this.#policyPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      await writeFile(tmpPath, `${JSON.stringify(this.#policy, null, 2)}\n`, "utf8");
+      await rename(tmpPath, this.#policyPath).catch(async (err) => {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        throw err;
+      });
+    } catch (err) {
+      this.#options.log?.(`Failed to save remote-desktop-policy.json: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  getStatus(): RemoteDesktopControlStatus {
+    const activeDevices: RemoteDesktopActiveDeviceSummary[] = [];
+    for (const session of this.#sessions.values()) {
+      const label = this.#transport?.getDeviceLabel?.(session.deviceId);
+      activeDevices.push({
+        deviceId: session.deviceId,
+        ...(label ? { label } : {}),
+        sessionId: session.sessionId,
+        displayId: session.displayId,
+        controlEnabled: session.controlEnabled,
+        transportMode: session.transportMode,
+        codec: session.codec,
+        quality: session.quality,
+        targetBitrateKbps: session.currentBitrateKbps,
+        targetFps: session.currentFps,
+        sentFrames: session.sentFrames,
+        droppedFrames: session.droppedFrames,
+        startedAt: session.startedAt,
+      });
+    }
+    return {
+      policy: { ...this.#policy },
+      permissions: { ...this.#cachedPermissions },
+      activeSessionsCount: activeDevices.length,
+      activeDevices,
+      mcpActive: this.#mcpInFlightCount > 0,
+      mcpLastActiveAt: this.#mcpLastActiveAt,
+      helperRunning: this.#helper.isRunning,
+    };
+  }
+
+  async readStatus(probe = false): Promise<RemoteDesktopControlStatus> {
+    await this.ensureLoaded();
+    if (probe) {
+      await this.#probeHelperSafe();
+      this.#emitStatusChange();
+    }
+    return this.getStatus();
+  }
+
+  async setPolicy(patch: {
+    enabled?: boolean;
+    allowInput?: boolean;
+    mcpMode?: RemoteDesktopMcpMode;
+  }): Promise<RemoteDesktopControlStatus> {
+    await this.ensureLoaded();
+    this.#policyMutated = true;
+
+    const next: RemoteDesktopFullPolicy = {
+      enabled: typeof patch.enabled === "boolean" ? patch.enabled : this.#policy.enabled,
+      allowInput: typeof patch.allowInput === "boolean" ? patch.allowInput : this.#policy.allowInput,
+      mcpMode:
+        patch.mcpMode === "off" || patch.mcpMode === "view_only" || patch.mcpMode === "full_control"
+          ? patch.mcpMode
+          : this.#policy.mcpMode,
+    };
+    this.#policy = next;
+    await this.#persistPolicyToDisk();
+
+    if (!next.enabled) {
+      await this.disconnectAllSessions("disabled");
+    } else if (!next.allowInput) {
+      for (const session of this.#sessions.values()) {
+        if (session.controlEnabled) {
+          session.controlEnabled = false;
+          this.#sendStateToDevice(session.deviceId, session);
+        }
+      }
+      this.#emitStatusChange();
+    } else {
+      for (const session of this.#sessions.values()) {
+        this.#sendStateToDevice(session.deviceId, session);
+      }
+      this.#emitStatusChange();
+    }
+
+    return this.getStatus();
+  }
+
+  /**
+   * Immediately terminates all active remote desktop sessions, closes UDP sockets,
+   * emits `host.desktop.ended`, and stops the native helper process (Host tray panic button).
+   */
+  async disconnectAllSessions(
+    reason: "stopped" | "disabled" | "disconnected" = "stopped",
+  ): Promise<RemoteDesktopControlStatus> {
+    const entries = [...this.#sessions.values()];
+    this.#sessions.clear();
+    this.#helperStreamDisplayId = undefined;
+
+    for (const session of entries) {
+      session.udp?.close();
+      if (reason !== "disconnected") {
+        this.#sendToDevice(session.deviceId, {
+          type: "host.desktop.ended",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId: session.sessionId,
+          reason,
+        });
+      }
+    }
+
+    await this.#helper.stopStream().catch(() => {});
+    await this.#helper.stop().catch(() => {});
+    this.#emitStatusChange();
+    return this.getStatus();
+  }
+
+  /**
+   * Cleans up any active session belonging to `deviceId` upon disconnect, feature withdrawal, or revocation.
+   */
+  handleDeviceDisconnected(deviceId: string): void {
+    const session = this.#sessions.get(deviceId);
+    if (!session) return;
+    this.#sessions.delete(deviceId);
+    session.udp?.close();
+    if (this.#sessions.size === 0) {
+      this.#helperStreamDisplayId = undefined;
+      void this.#helper.stopStream().catch(() => {});
+    }
+    this.#emitStatusChange();
+  }
+
+  /**
+   * Adapts stream bitrate/FPS/resolution when the underlying DeviceLink switches between Relay and LAN.
+   */
+  handleDevicePathChanged(deviceId: string, nextPath: PathKind | undefined): void {
+    if (nextPath === undefined) {
+      this.handleDeviceDisconnected(deviceId);
+      return;
+    }
+    const session = this.#sessions.get(deviceId);
+    if (!session) return;
+    const isDirect = session.transportMode === "udp_p2p" || nextPath === "lan";
+    const profile = selectDesktopStreamProfile({
+      quality: session.quality,
+      isDirectPath: isDirect,
+      explicitMaxDimension: session.explicitMaxDimension,
+      explicitMaxFps: session.explicitMaxFps,
+    });
+    session.ceilingProfile = profile;
+    session.currentMaxDimension = profile.maxDimension;
+    session.currentFps = profile.maxFps;
+    session.currentBitrateKbps = profile.bitrateKbps;
+    session.needsKeyframe = true;
+    void this.#reconfigureHelperForActiveSessions(true);
+    this.#sendStateToDevice(deviceId, session);
+    this.#emitStatusChange();
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    await this.disconnectAllSessions("disconnected");
+  }
+
+  // ── Device E2EE Protocol Message Dispatch ──
+
+  async handleDeviceMessage(deviceId: string, message: HostDesktopDeviceRequest): Promise<void> {
+    if (this.#closed) return;
+    await this.ensureLoaded();
+
+    switch (message.type) {
+      case "host.desktop.state.read":
+        await this.#handleStateRead(deviceId, message);
+        return;
+      case "host.desktop.start":
+        await this.#handleStart(deviceId, message);
+        return;
+      case "host.desktop.configure":
+        await this.#handleConfigure(deviceId, message);
+        return;
+      case "host.desktop.stop":
+        await this.#handleStop(deviceId, message);
+        return;
+      case "host.desktop.frame.ack":
+        this.#handleFrameAck(deviceId, message);
+        return;
+      case "host.desktop.input":
+        await this.#handleInput(deviceId, message);
+        return;
+      case "host.desktop.clipboard":
+        await this.#handleClipboard(deviceId, message);
+        return;
+    }
+  }
+
+  async #handleStateRead(deviceId: string, request: HostDesktopStateReadRequest): Promise<void> {
+    let probeError: string | undefined;
+    if (this.#policy.enabled) {
+      probeError = await this.#probeHelperSafe();
+    }
+    const existing = this.#sessions.get(deviceId);
+    this.#sendStateToDevice(deviceId, existing, request.requestId, probeError);
+    this.#emitStatusChange();
+  }
+
+  async #handleStart(deviceId: string, request: HostDesktopStartRequest): Promise<void> {
+    if (!this.#policy.enabled) {
+      this.#sendStateToDevice(deviceId, undefined, request.requestId, "remote_desktop_disabled");
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: request.sessionId,
+        reason: "disabled",
+        error: "Remote desktop is disabled on this computer.",
+      });
+      return;
+    }
+
+    const probeError = await this.#probeHelperSafe();
+    if (probeError) {
+      this.#sendStateToDevice(deviceId, undefined, request.requestId, probeError);
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: request.sessionId,
+        reason: "helper_error",
+        error: probeError,
+      });
+      return;
+    }
+
+    if (this.#cachedPermissions.screenRecording === "denied") {
+      this.#sendStateToDevice(deviceId, undefined, request.requestId, "screen_recording_permission_denied");
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: request.sessionId,
+        reason: "permission_denied",
+        error: "Screen recording permission is denied on this computer.",
+      });
+      return;
+    }
+
+    const previous = this.#sessions.get(deviceId);
+    if (previous) {
+      this.#sessions.delete(deviceId);
+      previous.udp?.close();
+      if (previous.sessionId !== request.sessionId) {
+        this.#sendToDevice(deviceId, {
+          type: "host.desktop.ended",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId: previous.sessionId,
+          reason: "replaced",
+        });
+      }
+    }
+
+    const targetDisplay = this.#pickDisplay(request.displayId);
+    const displayId = targetDisplay?.id ?? request.displayId ?? "1";
+    const quality: RemoteDesktopQualityPreset = request.quality ?? "auto";
+    const devicePath = this.#transport?.getDevicePath?.(deviceId);
+    const isDirectPath = devicePath === "lan";
+    const profile = selectDesktopStreamProfile({
+      quality,
+      isDirectPath,
+      explicitMaxDimension: request.maxDimension,
+      explicitMaxFps: request.maxFps,
+    });
+
+    const session: ActiveDesktopSession = {
+      deviceId,
+      sessionId: request.sessionId,
+      displayId,
+      codec: request.preferredCodecs?.[0] ?? "h264",
+      quality,
+      explicitMaxDimension: request.maxDimension,
+      explicitMaxFps: request.maxFps,
+      preferredCodecs: request.preferredCodecs,
+      controlEnabled: Boolean(request.controlEnabled && this.#policy.allowInput),
+      transportMode: "e2ee",
+      ceilingProfile: profile,
+      currentMaxDimension: profile.maxDimension,
+      currentFps: profile.maxFps,
+      currentBitrateKbps: profile.bitrateKbps,
+      remoteUdpCandidates: request.udpCandidates,
+      inFlightFrames: [],
+      lastAckedSeq: -1,
+      needsKeyframe: true,
+      sentFrames: 0,
+      droppedFrames: 0,
+      lastAdaptedDropCount: 0,
+      lastAdaptedAtMs: this.#now(),
+      startedAt: this.#now(),
+    };
+
+    if (this.#options.udpOptions !== false) {
+      try {
+        session.udp = await RemoteDesktopUdpTransport.create({
+          ...(this.#options.udpOptions ?? {}),
+          ...(this.#options.now ? { now: this.#options.now } : {}),
+          ...(this.#options.log ? { log: this.#options.log } : {}),
+          onActivated: () => {
+            if (this.#sessions.get(deviceId) !== session) return;
+            session.transportMode = "udp_p2p";
+            const directProfile = selectDesktopStreamProfile({
+              quality: session.quality,
+              isDirectPath: true,
+              explicitMaxDimension: session.explicitMaxDimension,
+              explicitMaxFps: session.explicitMaxFps,
+            });
+            session.ceilingProfile = directProfile;
+            session.currentMaxDimension = directProfile.maxDimension;
+            session.currentFps = directProfile.maxFps;
+            session.currentBitrateKbps = directProfile.bitrateKbps;
+            session.needsKeyframe = true;
+            void this.#reconfigureHelperForActiveSessions(true);
+            this.#sendStateToDevice(deviceId, session);
+            this.#emitStatusChange();
+          },
+          onFallback: () => {
+            if (this.#sessions.get(deviceId) !== session) return;
+            session.transportMode = "e2ee";
+            const currentPath = this.#transport?.getDevicePath?.(deviceId);
+            const fallbackProfile = selectDesktopStreamProfile({
+              quality: session.quality,
+              isDirectPath: currentPath === "lan",
+              explicitMaxDimension: session.explicitMaxDimension,
+              explicitMaxFps: session.explicitMaxFps,
+            });
+            session.ceilingProfile = fallbackProfile;
+            session.currentMaxDimension = fallbackProfile.maxDimension;
+            session.currentFps = fallbackProfile.maxFps;
+            session.currentBitrateKbps = fallbackProfile.bitrateKbps;
+            session.needsKeyframe = true;
+            void this.#reconfigureHelperForActiveSessions(true);
+            this.#sendStateToDevice(deviceId, session);
+            this.#emitStatusChange();
+          },
+        });
+      } catch (err) {
+        this.#options.log?.(`Failed to bind RemoteDesktop UDP socket: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    try {
+      const started = await this.#helper.startStream({
+        displayId: session.displayId,
+        maxDimension: session.currentMaxDimension,
+        maxFps: session.currentFps,
+        bitrateKbps: session.currentBitrateKbps,
+        ...(session.preferredCodecs ? { preferredCodecs: session.preferredCodecs } : {}),
+      });
+      session.displayId = started.displayId || session.displayId;
+      session.codec = started.codec;
+      this.#helperStreamDisplayId = session.displayId;
+    } catch (err) {
+      session.udp?.close();
+      const message = (err instanceof Error ? err.message : String(err)).slice(0, 512);
+      const isPerm = /permission|denied|not authorized/i.test(message);
+      this.#sendStateToDevice(deviceId, undefined, request.requestId, message);
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: request.sessionId,
+        reason: isPerm ? "permission_denied" : "helper_error",
+        error: message,
+      });
+      return;
+    }
+
+    this.#sessions.set(deviceId, session);
+    // Force initial IDR keyframe right on session start.
+    void this.#helper.configureStream({ requestKeyframe: true }).catch(() => {});
+    this.#sendStateToDevice(deviceId, session, request.requestId, undefined, true);
+    this.#emitStatusChange();
+  }
+
+  async #handleConfigure(deviceId: string, request: HostDesktopConfigureRequest): Promise<void> {
+    const session = this.#sessions.get(deviceId);
+    if (!session || session.sessionId !== request.sessionId) {
+      this.#sendStateToDevice(deviceId, session, request.requestId, "unknown_desktop_session");
+      return;
+    }
+
+    let requiresHelperUpdate = false;
+    let forceKeyframe = request.requestKeyframe === true;
+
+    if (request.displayId !== undefined && request.displayId !== session.displayId) {
+      const target = this.#pickDisplay(request.displayId);
+      session.displayId = target?.id ?? request.displayId;
+      this.#helperStreamDisplayId = session.displayId;
+      requiresHelperUpdate = true;
+      forceKeyframe = true;
+    }
+
+    if (request.quality !== undefined && request.quality !== session.quality) {
+      session.quality = request.quality;
+      requiresHelperUpdate = true;
+    }
+    if (request.maxDimension !== undefined && request.maxDimension !== session.explicitMaxDimension) {
+      session.explicitMaxDimension = request.maxDimension;
+      requiresHelperUpdate = true;
+      forceKeyframe = true;
+    }
+    if (request.maxFps !== undefined && request.maxFps !== session.explicitMaxFps) {
+      session.explicitMaxFps = request.maxFps;
+      requiresHelperUpdate = true;
+    }
+    if (request.controlEnabled !== undefined) {
+      session.controlEnabled = Boolean(request.controlEnabled && this.#policy.allowInput);
+    }
+    if (request.udpCandidates !== undefined) {
+      session.remoteUdpCandidates = request.udpCandidates;
+    }
+
+    if (requiresHelperUpdate) {
+      const isDirect =
+        session.transportMode === "udp_p2p" || this.#transport?.getDevicePath?.(deviceId) === "lan";
+      const profile = selectDesktopStreamProfile({
+        quality: session.quality,
+        isDirectPath: isDirect,
+        explicitMaxDimension: session.explicitMaxDimension,
+        explicitMaxFps: session.explicitMaxFps,
+      });
+      session.ceilingProfile = profile;
+      session.currentMaxDimension = profile.maxDimension;
+      session.currentFps = profile.maxFps;
+      session.currentBitrateKbps = profile.bitrateKbps;
+    }
+
+    if (forceKeyframe) {
+      session.needsKeyframe = true;
+    }
+
+    if (requiresHelperUpdate || forceKeyframe) {
+      await this.#helper.configureStream({
+        displayId: session.displayId,
+        maxDimension: session.currentMaxDimension,
+        maxFps: session.currentFps,
+        bitrateKbps: session.currentBitrateKbps,
+        ...(forceKeyframe ? { requestKeyframe: true } : {}),
+      }).catch((err) => {
+        this.#options.log?.(`Failed to configure desktop stream: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }
+
+    this.#sendStateToDevice(deviceId, session, request.requestId);
+    this.#emitStatusChange();
+  }
+
+  async #handleStop(deviceId: string, request: HostDesktopStopRequest): Promise<void> {
+    const session = this.#sessions.get(deviceId);
+    if (!session || session.sessionId !== request.sessionId) {
+      return;
+    }
+    this.#sessions.delete(deviceId);
+    session.udp?.close();
+    this.#sendToDevice(deviceId, {
+      type: "host.desktop.ended",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: session.sessionId,
+      reason: "stopped",
+    });
+    if (this.#sessions.size === 0) {
+      this.#helperStreamDisplayId = undefined;
+      await this.#helper.stopStream().catch(() => {});
+    }
+    this.#emitStatusChange();
+  }
+
+  #handleFrameAck(deviceId: string, ack: HostDesktopFrameAck): void {
+    const session = this.#sessions.get(deviceId);
+    if (!session || session.sessionId !== ack.sessionId) return;
+
+    const now = this.#now();
+    session.udp?.noteFrameAck(ack.lastSeq);
+
+    let measuredRttMs: number | undefined;
+    const remaining: InFlightFrameEntry[] = [];
+    for (const entry of session.inFlightFrames) {
+      if (entry.seq <= ack.lastSeq) {
+        if (entry.seq === ack.lastSeq || measuredRttMs === undefined) {
+          measuredRttMs = Math.max(0, now - entry.sentAtMs);
+        }
+      } else {
+        remaining.push(entry);
+      }
+    }
+    session.inFlightFrames = remaining;
+    if (ack.lastSeq > session.lastAckedSeq) {
+      session.lastAckedSeq = ack.lastSeq;
+    }
+
+    const maxInFlight = this.#maxInFlightFor(session);
+    if (ack.requestKeyframe === true || (session.needsKeyframe && session.inFlightFrames.length < maxInFlight)) {
+      if (ack.requestKeyframe === true) {
+        session.needsKeyframe = true;
+      }
+      this.#requestHelperKeyframe();
+    }
+
+    this.#adaptQualityOnAck(session, ack, measuredRttMs, now);
+  }
+
+  #adaptQualityOnAck(
+    session: ActiveDesktopSession,
+    ack: HostDesktopFrameAck,
+    rttMs: number | undefined,
+    now: number,
+  ): void {
+    if (session.quality !== "auto") return;
+    const hadNewDrops = session.droppedFrames > session.lastAdaptedDropCount;
+    const highDecode = ack.decodeMs !== undefined && ack.decodeMs > 45;
+    const highRtt = rttMs !== undefined && rttMs > 250;
+    const congested = hadNewDrops || highDecode || highRtt;
+
+    const clearDecode = ack.decodeMs === undefined || ack.decodeMs <= 25;
+    const clearRtt = rttMs === undefined || rttMs <= 120;
+    const clear = !hadNewDrops && clearDecode && clearRtt;
+
+    session.lastAdaptedDropCount = session.droppedFrames;
+
+    let nextBitrate = session.currentBitrateKbps;
+    let nextFps = session.currentFps;
+
+    if (congested) {
+      nextBitrate = Math.max(180, Math.round(session.currentBitrateKbps * 0.75));
+      nextFps = Math.max(6, Math.round(session.currentFps * 0.75));
+    } else if (clear && now - session.lastAdaptedAtMs >= 400) {
+      if (session.currentBitrateKbps < session.ceilingProfile.bitrateKbps) {
+        nextBitrate = Math.min(
+          session.ceilingProfile.bitrateKbps,
+          Math.round(session.currentBitrateKbps * 1.15),
+        );
+      }
+      if (session.currentFps < session.ceilingProfile.maxFps) {
+        nextFps = Math.min(session.ceilingProfile.maxFps, session.currentFps + 2);
+      }
+    }
+
+    if (nextBitrate !== session.currentBitrateKbps || nextFps !== session.currentFps) {
+      session.currentBitrateKbps = nextBitrate;
+      session.currentFps = nextFps;
+      session.lastAdaptedAtMs = now;
+      void this.#helper.configureStream({
+        bitrateKbps: nextBitrate,
+        maxFps: nextFps,
+      }).catch(() => {});
+    }
+  }
+
+  async #handleInput(deviceId: string, request: HostDesktopInputRequest): Promise<void> {
+    if (!this.#policy.enabled || !this.#policy.allowInput) return;
+    const session = this.#sessions.get(deviceId);
+    if (!session || session.sessionId !== request.sessionId || !session.controlEnabled) return;
+
+    const defaultDisplay = this.#pickDisplay(session.displayId);
+    const enrichedEvents: DesktopHelperEnrichedInputEvent[] = request.events.map((event) => {
+      if (event.kind !== "mouse") return event;
+      const display = this.#pickDisplay(event.displayId ?? session.displayId) ?? defaultDisplay;
+      if (!display || event.normX === undefined || event.normY === undefined) {
+        return {
+          ...event,
+          ...(display ? { displayId: display.id } : {}),
+        };
+      }
+      const resolved = resolveDisplayCoordinates(display, { normX: event.normX, normY: event.normY });
+      if (!resolved) return event;
+      return {
+        ...event,
+        displayId: display.id,
+        x: resolved.globalX,
+        y: resolved.globalY,
+        displayX: resolved.displayX,
+        displayY: resolved.displayY,
+        physicalX: resolved.physicalX,
+        physicalY: resolved.physicalY,
+        scaleFactor: resolved.scaleFactor,
+      };
+    });
+
+    await this.#helper.sendInput({
+      displayId: session.displayId,
+      events: enrichedEvents,
+    }).catch((err) => {
+      this.#options.log?.(`Desktop input injection failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  async #handleClipboard(deviceId: string, request: HostDesktopClipboardRequest): Promise<void> {
+    const session = this.#sessions.get(deviceId);
+    const deny = (error: string) => {
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.clipboard.result",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: false,
+        error,
+      });
+    };
+
+    if (!this.#policy.enabled) {
+      deny("Remote desktop is disabled on this computer.");
+      return;
+    }
+    if (!session || session.sessionId !== request.sessionId) {
+      deny("No active remote desktop session matches sessionId.");
+      return;
+    }
+    if (request.action === "write") {
+      if (!this.#policy.allowInput || !session.controlEnabled) {
+        deny("Remote desktop session is in view-only mode; clipboard write is denied.");
+        return;
+      }
+      if (typeof request.text !== "string") {
+        deny("Clipboard write requires a text string.");
+        return;
+      }
+    }
+
+    try {
+      const res = await this.#helper.clipboard({
+        action: request.action,
+        ...(request.action === "write" && request.text !== undefined ? { text: request.text } : {}),
+      });
+      this.#sendToDevice(deviceId, {
+        type: "host.desktop.clipboard.result",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        sessionId: request.sessionId,
+        ok: true,
+        ...(request.action === "read" ? { text: res.text ?? "" } : {}),
+      });
+    } catch (err) {
+      deny((err instanceof Error ? err.message : String(err)).slice(0, 512));
+    }
+  }
+
+  // ── Helper Stream Callbacks & Zero-Queue-Bloat Pre-Seal Frame Drop ──
+
+  #maxInFlightFor(session: ActiveDesktopSession): number {
+    return session.transportMode === "udp_p2p" && session.udp?.isActive
+      ? REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT
+      : REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT;
+  }
+
+  #handleHelperFrame(rawOrbdFrame: Uint8Array, decoded: RemoteDesktopMediaFrame): void {
+    if (this.#closed || this.#sessions.size === 0) return;
+    const now = this.#now();
+
+    for (const session of this.#sessions.values()) {
+      this.#deliverFrameToSession(session, rawOrbdFrame, decoded, now);
+    }
+  }
+
+  #deliverFrameToSession(
+    session: ActiveDesktopSession,
+    rawOrbdFrame: Uint8Array,
+    decoded: RemoteDesktopMediaFrame,
+    now: number,
+  ): void {
+    const maxInFlight = this.#maxInFlightFor(session);
+    const creditAvailable = session.inFlightFrames.length < maxInFlight;
+    const isH264Delta = decoded.codec === "h264" && !decoded.keyframe;
+
+    // Never forward an H.264 delta P-frame whose reference chain was broken by a prior drop!
+    if (session.needsKeyframe && isH264Delta) {
+      session.droppedFrames += 1;
+      if (creditAvailable && this.#hasTransportRoom(session, rawOrbdFrame.byteLength)) {
+        this.#requestHelperKeyframe();
+      }
+      return;
+    }
+
+    if (!creditAvailable) {
+      session.droppedFrames += 1;
+      if (decoded.codec === "h264") {
+        session.needsKeyframe = true;
+      }
+      return;
+    }
+
+    // Path 1: Authenticated UDP P2P direct media transport
+    if (session.transportMode === "udp_p2p" && session.udp?.isActive) {
+      if (session.udp.sendMediaFrame(decoded.seq, rawOrbdFrame)) {
+        session.needsKeyframe = false;
+        session.sentFrames += 1;
+        session.inFlightFrames.push({ seq: decoded.seq, sentAtMs: now });
+        return;
+      }
+      // Oversized frame (> 255 chunks) or socket error falls through to E2EE check below.
+    }
+
+    // Path 2: E2EE ArtifactChunkFrame over DeviceLink bulk channel (pre-seal admission gate!)
+    const transport = this.#transport;
+    if (!transport) {
+      session.droppedFrames += 1;
+      if (decoded.codec === "h264") session.needsKeyframe = true;
+      return;
+    }
+
+    const artifactFrame = encodeArtifactChunkFrame({
+      runtimeId: REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+      transferId: session.sessionId,
+      offset: decoded.seq,
+      data: rawOrbdFrame,
+    });
+
+    if (!transport.canSendBulk(session.deviceId, artifactFrame.byteLength)) {
+      // Pre-seal drop: consumes 0 E2EE nonces and 0 mux queue memory!
+      session.droppedFrames += 1;
+      if (decoded.codec === "h264") {
+        session.needsKeyframe = true;
+      }
+      return;
+    }
+
+    const sent = transport.publishBinary(session.deviceId, artifactFrame);
+    if (!sent) {
+      session.droppedFrames += 1;
+      if (decoded.codec === "h264") {
+        session.needsKeyframe = true;
+      }
+      return;
+    }
+
+    session.needsKeyframe = false;
+    session.sentFrames += 1;
+    session.inFlightFrames.push({ seq: decoded.seq, sentAtMs: now });
+  }
+
+  #hasTransportRoom(session: ActiveDesktopSession, rawOrbdBytes: number): boolean {
+    if (session.transportMode === "udp_p2p" && session.udp?.isActive) {
+      return true;
+    }
+    const estimatedArtifactBytes = rawOrbdBytes + 96;
+    return this.#transport?.canSendBulk(session.deviceId, estimatedArtifactBytes) ?? false;
+  }
+
+  #requestHelperKeyframe(): void {
+    if (this.#keyframeRequestInFlight || this.#sessions.size === 0) return;
+    this.#keyframeRequestInFlight = true;
+    void this.#helper
+      .configureStream({ requestKeyframe: true })
+      .catch(() => {})
+      .finally(() => {
+        this.#keyframeRequestInFlight = false;
+      });
+  }
+
+  async #reconfigureHelperForActiveSessions(requestKeyframe: boolean): Promise<void> {
+    if (this.#sessions.size === 0) return;
+    let maxDimension = 0;
+    let maxFps = 0;
+    let bitrateKbps = 0;
+    for (const s of this.#sessions.values()) {
+      maxDimension = Math.max(maxDimension, s.currentMaxDimension);
+      maxFps = Math.max(maxFps, s.currentFps);
+      bitrateKbps = Math.max(bitrateKbps, s.currentBitrateKbps);
+    }
+    await this.#helper.configureStream({
+      ...(this.#helperStreamDisplayId ? { displayId: this.#helperStreamDisplayId } : {}),
+      maxDimension,
+      maxFps,
+      bitrateKbps,
+      ...(requestKeyframe ? { requestKeyframe: true } : {}),
+    }).catch(() => {});
+  }
+
+  #handleHelperCursor(cursor: RemoteDesktopCursorState): void {
+    if (this.#closed || this.#sessions.size === 0) return;
+    for (const session of this.#sessions.values()) {
+      this.#sendToDevice(session.deviceId, {
+        type: "host.desktop.cursor",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: session.sessionId,
+        cursor,
+      });
+    }
+  }
+
+  #handleHelperUnexpectedExit(reason: string): void {
+    if (this.#sessions.size === 0) {
+      this.#emitStatusChange();
+      return;
+    }
+    const active = [...this.#sessions.values()];
+    this.#sessions.clear();
+    this.#helperStreamDisplayId = undefined;
+    const safeError = reason.slice(0, 512);
+    for (const session of active) {
+      session.udp?.close();
+      this.#sendToDevice(session.deviceId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: session.sessionId,
+        reason: "helper_error",
+        error: safeError,
+      });
+    }
+    this.#emitStatusChange();
+  }
+
+  async #probeHelperSafe(): Promise<string | undefined> {
+    try {
+      const probed = await this.#helper.probe();
+      this.#cachedDisplays = probed.displays;
+      this.#cachedPermissions = probed.permissions;
+      this.#cachedSupportedCodecs = probed.supportedCodecs.length > 0 ? probed.supportedCodecs : ["h264", "jpeg"];
+      return undefined;
+    } catch (err) {
+      return (err instanceof Error ? err.message : String(err)).slice(0, 512);
+    }
+  }
+
+  #pickDisplay(displayId: string | undefined): RemoteDesktopDisplay | undefined {
+    if (displayId) {
+      const exact = this.#cachedDisplays.find((d) => d.id === displayId);
+      if (exact) return exact;
+    }
+    return this.#cachedDisplays.find((d) => d.isPrimary) ?? this.#cachedDisplays[0];
+  }
+
+  #sendStateToDevice(
+    deviceId: string,
+    session: ActiveDesktopSession | undefined,
+    requestId?: string,
+    error?: string,
+    includeUdpOffer = false,
+  ): void {
+    const state: HostDesktopStateMessage & { protocolVersion: typeof PROTOCOL_VERSION } = {
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      ...(requestId ? { requestId } : {}),
+      platform: hostPlatformTag(),
+      policy: {
+        enabled: this.#policy.enabled,
+        allowInput: this.#policy.allowInput,
+        mcpMode: this.#policy.mcpMode,
+      },
+      permissions: { ...this.#cachedPermissions },
+      displays: this.#cachedDisplays.slice(0, 16),
+      supportedCodecs: this.#cachedSupportedCodecs.slice(0, 2),
+      activeSessionId: session?.sessionId ?? null,
+      activeDisplayId: session?.displayId ?? null,
+      activeCodec: session?.codec ?? null,
+      ...(session ? {
+        transportMode: session.transportMode,
+        targetBitrateKbps: session.currentBitrateKbps,
+        targetFps: session.currentFps,
+      } : {}),
+      ...(includeUdpOffer && session?.udp ? { udpOffer: session.udp.offer } : {}),
+      ...(error ? { error: error.slice(0, 512) } : {}),
+    };
+    this.#sendToDevice(deviceId, state);
+  }
+
+  #sendToDevice(deviceId: string, message: RelayToDeviceMessage): void {
+    this.#transport?.sendMessage(deviceId, message);
+  }
+
+  #emitStatusChange(): void {
+    this.#options.onStatusChange?.(this.getStatus());
+  }
+
+  // ── Shared MCP Desktop Control Primitives (ADR-0117 §5) ──
+
+  #assertMcpViewAllowed(): void {
+    if (this.#policy.mcpMode === "off") {
+      throw new Error("MCP desktop control is disabled by Host policy (mcpMode=off).");
+    }
+  }
+
+  #assertMcpControlAllowed(operation: string): void {
+    if (this.#policy.mcpMode === "off") {
+      throw new Error("MCP desktop control is disabled by Host policy (mcpMode=off).");
+    }
+    if (this.#policy.mcpMode === "view_only") {
+      throw new Error(`MCP desktop control is in view_only mode; ${operation} is not permitted.`);
+    }
+  }
+
+  async #withMcpActivity<T>(fn: () => Promise<T>): Promise<T> {
+    await this.ensureLoaded();
+    const wasActive = this.#mcpInFlightCount > 0;
+    this.#mcpInFlightCount += 1;
+    this.#mcpLastActiveAt = this.#now();
+    if (!wasActive) {
+      this.#emitStatusChange();
+    }
+    try {
+      return await fn();
+    } finally {
+      this.#mcpInFlightCount = Math.max(0, this.#mcpInFlightCount - 1);
+      this.#mcpLastActiveAt = this.#now();
+      if (this.#mcpInFlightCount === 0) {
+        this.#emitStatusChange();
+      }
+    }
+  }
+
+  async #requireDisplayForMcp(displayId: string | undefined): Promise<RemoteDesktopDisplay> {
+    const probed = await this.#helper.probe();
+    this.#cachedDisplays = probed.displays;
+    this.#cachedPermissions = probed.permissions;
+    this.#cachedSupportedCodecs = probed.supportedCodecs;
+
+    if (probed.displays.length === 0) {
+      throw new Error("No active displays reported by orbis-desktop-helper");
+    }
+    if (displayId !== undefined && displayId.trim().length > 0) {
+      const match = probed.displays.find((d) => d.id === displayId.trim());
+      if (!match) {
+        const known = probed.displays.map((d) => d.id).join(", ");
+        throw new Error(`Unknown display_id '${displayId}'. Available displays: ${known}`);
+      }
+      return match;
+    }
+    return probed.displays.find((d) => d.isPrimary) ?? probed.displays[0]!;
+  }
+
+  async mcpListDisplays(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      this.#assertMcpViewAllowed();
+      const probed = await this.#helper.probe();
+      this.#cachedDisplays = probed.displays;
+      this.#cachedPermissions = probed.permissions;
+      this.#cachedSupportedCodecs = probed.supportedCodecs;
+      return {
+        platform: hostPlatformTag(),
+        mcp_mode: this.#policy.mcpMode,
+        permissions: probed.permissions,
+        displays: probed.displays,
+        coordinate_guide: {
+          normalized_range: [0, 1000],
+          description:
+            "Pass norm_x and norm_y in [0..1000] relative to display_id (0,0 = top-left, 1000,1000 = bottom-right, invariant to Retina/HiDPI scaleFactor), or pass display-relative logical points (x, y) in [0..width, 0..height] on display_id.",
+        },
+      };
+    });
+  }
+
+  async mcpScreenshot(
+    args: DesktopMcpScreenshotArgs = {},
+    signal?: AbortSignal,
+  ): Promise<DesktopMcpScreenshotOutput> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      this.#assertMcpViewAllowed();
+
+      const display = await this.#requireDisplayForMcp(args.display_id);
+      if (this.#cachedPermissions.screenRecording === "denied") {
+        throw new Error("Screen recording permission is denied on this computer.");
+      }
+
+      const rawMaxDim = typeof args.max_dimension === "number" && Number.isFinite(args.max_dimension)
+        ? Math.floor(args.max_dimension)
+        : DEFAULT_DESKTOP_MCP_MAX_DIMENSION;
+      const maxDimension = Math.min(
+        Math.max(rawMaxDim, MIN_DESKTOP_MCP_MAX_DIMENSION),
+        MAX_DESKTOP_MCP_MAX_DIMENSION,
+      );
+      const requestedFormat: "jpeg" | "png" = args.format === "png" ? "png" : "jpeg";
+      const rawQuality = typeof args.quality === "number" && Number.isFinite(args.quality)
+        ? Math.floor(args.quality)
+        : 82;
+      const requestedQuality = Math.min(100, Math.max(1, rawQuality));
+
+      if (args.region) {
+        const { x, y, width, height } = args.region;
+        if (
+          !Number.isFinite(x) || !Number.isFinite(y) ||
+          !Number.isFinite(width) || !Number.isFinite(height) ||
+          width <= 0 || height <= 0
+        ) {
+          throw new Error("region requires finite x, y and positive width, height");
+        }
+      }
+
+      let shot = await this.#helper.screenshot({
+        displayId: display.id,
+        ...(args.region ? { region: args.region } : {}),
+        maxDimension,
+        format: requestedFormat,
+        quality: requestedQuality,
+      });
+      signal?.throwIfAborted();
+
+      let imageBuf = Buffer.from(shot.dataBase64, "base64");
+      let recompressed = false;
+
+      if (imageBuf.byteLength > MAX_DESKTOP_MCP_IMAGE_BYTES) {
+        const fallbackSteps: Array<{ dim: number; quality: number }> = [
+          { dim: maxDimension, quality: Math.min(requestedQuality, 70) },
+          { dim: Math.min(maxDimension, 1280), quality: 60 },
+          { dim: Math.min(maxDimension, 1024), quality: 48 },
+          { dim: Math.min(maxDimension, 768), quality: 36 },
+        ];
+        for (const step of fallbackSteps) {
+          signal?.throwIfAborted();
+          shot = await this.#helper.screenshot({
+            displayId: display.id,
+            ...(args.region ? { region: args.region } : {}),
+            maxDimension: step.dim,
+            format: "jpeg",
+            quality: step.quality,
+          });
+          imageBuf = Buffer.from(shot.dataBase64, "base64");
+          recompressed = true;
+          if (imageBuf.byteLength <= MAX_DESKTOP_MCP_IMAGE_BYTES) break;
+        }
+      }
+
+      if (imageBuf.byteLength > MAX_DESKTOP_MCP_IMAGE_BYTES) {
+        throw new Error(
+          `Desktop screenshot output (${imageBuf.byteLength} bytes) exceeds 2.5 MiB MCP transport cap (${MAX_DESKTOP_MCP_IMAGE_BYTES} bytes). Specify a smaller max_dimension or region.`,
+        );
+      }
+
+      const metadata: Record<string, unknown> = {
+        display_id: display.id,
+        display_name: display.name,
+        is_primary: display.isPrimary,
+        mime_type: shot.mimeType,
+        bytes: imageBuf.byteLength,
+        image_width: shot.width,
+        image_height: shot.height,
+        max_dimension: maxDimension,
+        recompressed,
+        logical_bounds: {
+          origin_x: display.originX,
+          origin_y: display.originY,
+          width: display.width,
+          height: display.height,
+        },
+        physical_size: {
+          width: display.physicalWidth,
+          height: display.physicalHeight,
+        },
+        scale_factor: display.scaleFactor,
+        ...(args.region ? { region: args.region } : {}),
+        coordinate_guide: {
+          normalized: {
+            range_x: [0, 1000],
+            range_y: [0, 1000],
+            usage:
+              `Pass display_id="${display.id}" with norm_x in [0..1000] and norm_y in [0..1000] to desktop_mouse (0,0 = top-left of this screenshot/display, 1000,1000 = bottom-right).`,
+          },
+          logical: {
+            range_x: [0, display.width],
+            range_y: [0, display.height],
+            origin_x: display.originX,
+            origin_y: display.originY,
+            scale_factor: display.scaleFactor,
+            usage:
+              `Or pass display_id="${display.id}" with logical x in [0..${display.width}] and y in [0..${display.height}]. Host automatically applies origin (${display.originX}, ${display.originY}) and HiDPI scaleFactor (${display.scaleFactor}x).`,
+          },
+        },
+      };
+
+      return {
+        imageBase64: imageBuf.toString("base64"),
+        mimeType: shot.mimeType,
+        metadata,
+      };
+    });
+  }
+
+  async mcpMouse(args: DesktopMcpMouseArgs, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      this.#assertMcpControlAllowed("desktop_mouse");
+
+      const validActions = new Set(["move", "click", "double_click", "down", "up", "drag", "scroll"]);
+      if (!validActions.has(args.action)) {
+        throw new Error(`Unsupported mouse action: ${String(args.action)}`);
+      }
+
+      const display = await this.#requireDisplayForMcp(args.display_id);
+      const button: "left" | "right" | "middle" =
+        args.button === "right" || args.button === "middle" ? args.button : "left";
+      const modifiers = normalizeModifiersList(args.modifiers);
+
+      const startPoint = resolveDisplayCoordinates(display, {
+        normX: args.norm_x,
+        normY: args.norm_y,
+        x: args.x,
+        y: args.y,
+      });
+
+      const endPoint = resolveDisplayCoordinates(display, {
+        normX: args.end_norm_x,
+        normY: args.end_norm_y,
+        x: args.end_x,
+        y: args.end_y,
+      });
+
+      if (args.action === "move" && !startPoint) {
+        throw new Error("desktop_mouse action='move' requires (norm_x, norm_y) or logical (x, y)");
+      }
+      if (args.action === "drag" && (!startPoint || !endPoint)) {
+        throw new Error(
+          "desktop_mouse action='drag' requires both start ((norm_x, norm_y) or (x, y)) and end ((end_norm_x, end_norm_y) or (end_x, end_y)) coordinates",
+        );
+      }
+
+      type MouseCoordFields = {
+        displayId: string;
+        normX?: number;
+        normY?: number;
+        x?: number;
+        y?: number;
+        displayX?: number;
+        displayY?: number;
+        physicalX?: number;
+        physicalY?: number;
+        scaleFactor?: number;
+      };
+
+      const withCoords = (
+        pt: ResolvedDesktopCoordinates | undefined,
+      ): MouseCoordFields =>
+        pt
+          ? {
+              displayId: display.id,
+              normX: pt.normX,
+              normY: pt.normY,
+              x: pt.globalX,
+              y: pt.globalY,
+              displayX: pt.displayX,
+              displayY: pt.displayY,
+              physicalX: pt.physicalX,
+              physicalY: pt.physicalY,
+              scaleFactor: pt.scaleFactor,
+            }
+          : { displayId: display.id };
+
+      const modField = modifiers.length > 0 ? { modifiers } : {};
+      const events: DesktopHelperEnrichedInputEvent[] = [];
+
+      if (args.action === "drag") {
+        events.push(
+          { kind: "mouse", action: "move", ...withCoords(startPoint), ...modField },
+          { kind: "mouse", action: "down", button, ...withCoords(startPoint), ...modField },
+          { kind: "mouse", action: "move", ...withCoords(endPoint), ...modField },
+          { kind: "mouse", action: "up", button, ...withCoords(endPoint), ...modField },
+        );
+      } else if (args.action === "scroll") {
+        const scrollX = typeof args.scroll_x === "number" && Number.isFinite(args.scroll_x) ? args.scroll_x : 0;
+        const scrollY = typeof args.scroll_y === "number" && Number.isFinite(args.scroll_y) ? args.scroll_y : 0;
+        if (startPoint) {
+          events.push({ kind: "mouse", action: "move", ...withCoords(startPoint), ...modField });
+        }
+        events.push({
+          kind: "mouse",
+          action: "scroll",
+          scrollX,
+          scrollY,
+          ...withCoords(startPoint),
+          ...modField,
+        });
+      } else if (args.action === "move") {
+        events.push({ kind: "mouse", action: "move", ...withCoords(startPoint), ...modField });
+      } else {
+        // click | double_click | down | up
+        events.push({
+          kind: "mouse",
+          action: args.action,
+          button,
+          ...withCoords(startPoint),
+          ...modField,
+        });
+      }
+
+      await this.#helper.sendInput({
+        displayId: display.id,
+        events,
+      });
+
+      return {
+        ok: true,
+        action: args.action,
+        display_id: display.id,
+        button,
+        ...(modifiers.length > 0 ? { modifiers } : {}),
+        ...(startPoint ? { point: startPoint } : {}),
+        ...(endPoint ? { end_point: endPoint } : {}),
+      };
+    });
+  }
+
+  async mcpKeyboard(args: DesktopMcpKeyboardArgs, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      this.#assertMcpControlAllowed("desktop_keyboard");
+
+      const events: DesktopHelperEnrichedInputEvent[] = [];
+
+      if (args.action === "type") {
+        if (typeof args.text !== "string" || args.text.length === 0) {
+          throw new Error("desktop_keyboard action='type' requires a non-empty text string");
+        }
+        if (args.text.length > 16_384) {
+          throw new Error("desktop_keyboard text exceeds 16384 character single-call limit");
+        }
+        // Split cleanly along Unicode code points into <= 4096-char RemoteDesktopInputEvent chunks.
+        const chars = [...args.text];
+        let chunk = "";
+        for (const ch of chars) {
+          if (chunk.length + ch.length > 4096) {
+            events.push({ kind: "text", text: chunk });
+            chunk = ch;
+          } else {
+            chunk += ch;
+          }
+        }
+        if (chunk.length > 0) {
+          events.push({ kind: "text", text: chunk });
+        }
+        await this.#helper.sendInput({ events });
+        return {
+          ok: true,
+          action: "type",
+          characters: chars.length,
+        };
+      }
+
+      if (args.action === "press") {
+        const key = typeof args.key === "string" ? args.key.trim() : "";
+        if (!key) {
+          throw new Error("desktop_keyboard action='press' requires a non-empty key");
+        }
+        const modifiers = normalizeModifiersList(args.modifiers);
+        events.push({
+          kind: "key",
+          action: "press",
+          key,
+          ...(modifiers.length > 0 ? { modifiers } : {}),
+        });
+        await this.#helper.sendInput({ events });
+        return {
+          ok: true,
+          action: "press",
+          key,
+          ...(modifiers.length > 0 ? { modifiers } : {}),
+        };
+      }
+
+      if (args.action === "hotkey") {
+        const rawTokens: string[] = [];
+        if (Array.isArray(args.modifiers)) {
+          for (const m of args.modifiers) {
+            if (typeof m === "string" && m.trim()) rawTokens.push(m.trim());
+          }
+        }
+        if (Array.isArray(args.keys)) {
+          for (const k of args.keys) {
+            if (typeof k === "string" && k.trim()) rawTokens.push(k.trim());
+          }
+        }
+        if (typeof args.key === "string" && args.key.trim()) {
+          rawTokens.push(args.key.trim());
+        }
+        if (rawTokens.length === 0) {
+          throw new Error("desktop_keyboard action='hotkey' requires keys (e.g. ['cmd', 'c']) or key + modifiers");
+        }
+
+        const modifiersSet = new Set<CanonicalModifier>();
+        const nonModifiers: string[] = [];
+        for (const token of rawTokens) {
+          const mod = normalizeModifierToken(token);
+          if (mod) {
+            modifiersSet.add(mod);
+          } else {
+            nonModifiers.push(token);
+          }
+        }
+        if (nonModifiers.length === 0) {
+          throw new Error("desktop_keyboard action='hotkey' requires a primary non-modifier key (e.g. ['cmd', 'c'])");
+        }
+        if (nonModifiers.length > 1) {
+          throw new Error(`desktop_keyboard action='hotkey' accepts one primary key, got: ${nonModifiers.join(", ")}`);
+        }
+        const primaryKey = nonModifiers[0]!;
+        const modifiers = [...modifiersSet];
+        events.push({
+          kind: "key",
+          action: "press",
+          key: primaryKey,
+          ...(modifiers.length > 0 ? { modifiers } : {}),
+        });
+        await this.#helper.sendInput({ events });
+        return {
+          ok: true,
+          action: "hotkey",
+          key: primaryKey,
+          modifiers,
+        };
+      }
+
+      throw new Error(`Unsupported keyboard action: ${String(args.action)}`);
+    });
+  }
+
+  async mcpClipboard(args: DesktopMcpClipboardArgs, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      if (args.action === "read") {
+        this.#assertMcpViewAllowed();
+        const res = await this.#helper.clipboard({ action: "read" });
+        return {
+          ok: true,
+          action: "read",
+          text: res.text ?? "",
+        };
+      }
+      if (args.action === "write") {
+        this.#assertMcpControlAllowed("desktop_clipboard write");
+        if (typeof args.text !== "string") {
+          throw new Error("desktop_clipboard action='write' requires a text string");
+        }
+        await this.#helper.clipboard({ action: "write", text: args.text });
+        return {
+          ok: true,
+          action: "write",
+          bytes: Buffer.byteLength(args.text, "utf8"),
+        };
+      }
+      throw new Error(`Unsupported clipboard action: ${String(args.action)}`);
+    });
+  }
+}

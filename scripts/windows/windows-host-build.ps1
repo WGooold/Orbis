@@ -76,6 +76,7 @@ try {
             $stage = Join-Path $releaseRoot 'OrbisHost'
             New-Item -ItemType Directory -Path $stage -Force | Out-Null
             Copy-Item -LiteralPath "$buildDir\OrbisHost.exe" -Destination $stage
+            Copy-Item -LiteralPath "$buildDir\orbis-desktop-helper.exe" -Destination $stage
             & "$QtRoot\bin\windeployqt.exe" --release --compiler-runtime --no-translations --verbose 0 --qmldir "$repoRoot\packages\windows-host\src\qml" "$stage\OrbisHost.exe"
             if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
             node scripts/package-host-runtime.mjs "$stage\runtime"
