@@ -25,11 +25,15 @@ import {
   EnvelopeReassembler,
   HOST_FEATURE_BOT,
   HOST_FEATURE_SHARED_WORKSPACE,
+  LOOPBACK_PATH,
   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
   fragmentEnvelope,
   type EnvelopeV2,
+  type RuntimeEvent,
 } from "@orbis/protocol";
+import { AgentConversationState } from "./agent-conversation-state.js";
+import { CLAUDE_BRIDGE_CAPABILITIES } from "./claude-mods-bridge.js";
 import { AgentEnablementController, AgentEnablementStore } from "./agent-enablement.js";
 import { ClaudeBackend, PiBackend } from "./agent-backend.js";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
@@ -468,6 +472,83 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     } finally { finish?.(); bot.dispose(); }
   });
 
+  it.each(["pi", "claude"] as const)("does not summarize an old reply when a watched %s turn has no text", async kind => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-watched-empty-turn-"));
+    tempDirs.push(root);
+    const cwd = join(root, "repo"), stateDir = join(root, "host"), configDir = join(root, "claude"), sessionsRoot = join(root, "pi");
+    const sessionId = "watched-session";
+    const transcript = kind === "pi" ? join(sessionsRoot, "group", "watched.jsonl") : join(configDir, "projects", "repo", `${sessionId}.jsonl`);
+    await Promise.all([mkdir(cwd), mkdir(kind === "pi" ? join(sessionsRoot, "group") : join(configDir, "projects", "repo"), { recursive: true })]);
+    const oldReply = "Reply belonging to the previous turn";
+    const past = Date.now() - 60_000;
+    const rows = kind === "pi" ? [
+      { type: "session", id: sessionId, cwd, version: 3 },
+      { type: "message", id: "previous", parentId: null, message: { role: "assistant", content: oldReply, timestamp: past } },
+    ] : [
+      { type: "user", sessionId, cwd, uuid: "u", message: { content: "previous request" }, timestamp: new Date(past - 1).toISOString() },
+      { type: "assistant", sessionId, cwd, uuid: "previous", parentUuid: "u", message: { content: [{ type: "text", text: oldReply }] }, timestamp: new Date(past).toISOString() },
+    ];
+    await writeFile(transcript, rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    await bot.configure({ projectDirs: [cwd] });
+    const attached = vi.spyOn(bot, "attachHost");
+    const observed = vi.spyOn(bot, "observeRuntimeUpdate");
+    activeHost = await HostService.create({ relayUrl: "ws://127.0.0.1:9", credential: "c", stateDir, sessionsRoot,
+      claude: { configDir }, openClaw: false, loopback: true, lan: false, reconnect: false, botManager: bot });
+    await activeHost.start();
+    const { token, url } = activeHost.loopback!.descriptor!;
+    const http = url.replace(/^ws:/u, "http:");
+    const mod = (route: string, data: unknown) => fetch(`${http}/v1/claude/mods/${route}`, { method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(data) });
+    let runtimeId: string;
+    let pi: import("ws").WebSocket | undefined;
+    let generation: string | undefined;
+    if (kind === "pi") {
+      const { WebSocket } = await vi.importActual<typeof import("ws")>("ws");
+      const socket = pi = new WebSocket(`${url}${LOOPBACK_PATH}`);
+      runtimeId = "pi:watched";
+      await new Promise<void>((done, reject) => { socket.once("open", done); socket.once("error", reject); });
+      socket.send(JSON.stringify({ type: "runtime.authenticate", protocolVersion: PROTOCOL_VERSION, role: "host", credential: token,
+        runtime: { runtimeId, sessionId, cwd, status: "idle", name: "Pi" } }));
+    } else {
+      const registered = await mod("hello", { type: "hello", instanceId: "watched-mod", sessionId, cwd, claudeVersion: "2.1.346",
+        bridgeVersion: "4", interactive: true, capabilities: CLAUDE_BRIDGE_CAPABILITIES });
+      expect(registered.status).toBe(200);
+      ({ runtimeId, generation } = await registered.json() as { runtimeId: string; generation: string });
+    }
+    try {
+      const callbacks = attached.mock.calls[0]![0]!;
+      await vi.waitFor(async () => expect((await callbacks.listSessions()).some(rt => rt.runtimeId === runtimeId)).toBe(true));
+      expect((await bot.watchExternalSession({ runtimeId, watch: true })).status).toBe("applied");
+      let history: unknown;
+      faux.setResponses([fauxAssistantMessage([fauxToolCall("read_session", { agentKind: kind, sessionId: runtimeId })]), ctx => {
+        const last = ctx.messages.at(-1);
+        if (last?.role === "toolResult" && last.content[0]?.type === "text") history = JSON.parse(last.content[0].text);
+        return fauxAssistantMessage("ok");
+      }]);
+      await bot.promptFromOwner("read", "read");
+      expect(history).toMatchObject({ messages: expect.arrayContaining([{ role: "assistant", text: oldReply }]) });
+      const read = vi.spyOn(attached.mock.calls[0]![0]!, "readSessionOutput");
+      const id = "tool-only-turn", startedAt = Date.now();
+      let seq = 0;
+      const emit = (event: RuntimeEvent) => pi!.send(JSON.stringify({ type: "runtime.event", protocolVersion: PROTOCOL_VERSION, runtimeId, sequence: ++seq, event }));
+      const receive = async (event: unknown) => expect((await mod("event", { runtimeId, generation, event })).status).toBe(202);
+      if (kind === "pi") {
+        emit({ type: "runtime.status", status: "running" });
+        emit({ type: "turn.started", startedAt, turnId: id });
+        emit({ type: "turn.finished", startedAt, turnId: id, durationMs: 1, outcome: "completed" });
+        emit({ type: "runtime.status", status: "idle" });
+      } else {
+        await receive({ type: "turn.start", turnId: id, startedAt });
+        await receive({ type: "turn.complete", turnId: id, reason: "answer" });
+      }
+      await vi.waitFor(async () => expect((await bot.read()).items[0]).toMatchObject({ origin: "watched", status: "completed", summary: null }), { timeout: 7_000 });
+      expect(observed.mock.calls.map(([update]) => update)).toContainEqual(expect.objectContaining({ turnId: id, turnCompleted: true }));
+      expect(read).not.toHaveBeenCalled();
+    } finally { pi?.close(); }
+  }, 18_000);
+
   // BOT-ARCHIVE-01: actual Pi tool calls, isolated native files, and the same E2EE catalog as a phone.
   it("archives and restores ordinary sessions by exact identity with per-item confirmation and no launch", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-bot-archive-"));
@@ -480,13 +561,34 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     }
     await symlink(other, join(cwd, "escape"), "junction");
     const save = async (id: string, directory = cwd) => writeFile(file(id),
-      JSON.stringify({ type: "session", version: 3, id, cwd: directory, name: "shared title" }) + "\n");
+      [
+        { type: "session", version: 3, id, cwd: directory, name: "shared title" },
+        { type: "message", id: "user", parentId: null, message: { role: "user", content: "Pi request" } },
+        { type: "message", id: "discarded", parentId: "user", message: { role: "assistant", content: "discarded Pi branch" } },
+        { type: "message", id: "reply", parentId: "user", message: { role: "assistant", content: "Pi answer" } },
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
     for (const id of ["one", "two", "busy", "wait", "idle", "lost", "error", "worker", "moved"]) await save(id);
     await save("outside", other);
     await save("link", join(cwd, "escape"));
+    const externalPi = join(root, "external-pi.jsonl");
+    await save("pi-escape");
+    await writeFile(externalPi, await readFile(file("pi-escape"), "utf8"));
+    await rm(file("pi-escape"));
+    await symlink(externalPi, file("pi-escape"), "file");
+    await writeFile(file("pi-wrong-id"), [
+      { type: "session", id: "pi-wrong-id", cwd, version: 3 },
+      { type: "message", id: "foreign", sessionId: "another-session", message: { role: "assistant", content: "foreign Pi body" } },
+    ].map(r => JSON.stringify(r)).join("\n") + "\n");
+    const claudeRow = (sessionId: string) => JSON.stringify({ type: "user", uuid: "foreign", sessionId, cwd, message: { content: "foreign Claude body" } }) + "\n";
+    const externalClaude = join(root, "claude-escape.jsonl");
+    await writeFile(externalClaude, claudeRow("claude-escape"));
+    await symlink(externalClaude, join(configDir, "projects", "repo", "claude-escape.jsonl"), "file");
+    await writeFile(join(configDir, "projects", "repo", "claude-wrong-id.jsonl"), claudeRow("another-session"));
     const original = await readFile(file("one"), "utf8");
-    await writeFile(join(configDir, "projects", "repo", "one.jsonl"), JSON.stringify({ type: "user", uuid: "u", cwd,
-      message: { content: "separate Claude session" } }) + "\n");
+    await writeFile(join(configDir, "projects", "repo", "one.jsonl"), [
+      { type: "user", uuid: "u", cwd, message: { content: "separate Claude session" } },
+      { type: "assistant", uuid: "a", parentUuid: "u", cwd, message: { content: [{ type: "text", text: "Claude answer" }] } },
+    ].map(row => JSON.stringify(row)).join("\n") + "\n");
     const { faux, resolver } = makeFauxResolver();
     const bot = new BotManager(stateDir, { modelResolver: resolver });
     await bot.configure({ projectDirs: [cwd] });
@@ -532,6 +634,13 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const pi = (sessionId: string) => ({ agentKind: "pi", sessionId });
     const set = (archived: boolean, ...ids: string[]) => invoke("set_sessions_archived", { archived, sessions: ids.map(pi) });
     try {
+      for (const blocked of [pi("outside"), pi("link"), pi("pi-escape"),
+        { agentKind: "claude", sessionId: "claude-escape" }, { agentKind: "claude", sessionId: "claude-wrong-id" }]) {
+        expect(await invoke("read_session", blocked)).toMatchObject({ error: expect.any(String) });
+      }
+      const wrongBody = await invoke("read_session", pi("pi-wrong-id"));
+      expect(wrongBody).toMatchObject({ availability: "unavailable", messages: [] });
+      expect(JSON.stringify(wrongBody)).not.toContain("foreign Pi body");
       const found = await invoke("search_history", { archived: false, query: "shared title" });
       expect(found).toMatchObject({ sessions: expect.arrayContaining([expect.objectContaining(pi("one"))]) });
       expect(JSON.stringify(found)).not.toContain(other);
@@ -552,7 +661,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       expect(await invoke("search_history", { archived: true, agentKind: "pi" })).toMatchObject({ count: 2 });
       expect(await invoke("search_history", { archived: true, agentKind: "pi", offset: 1, limit: 1 })).toMatchObject({ count: 1 });
       expect(await invoke("search_history", { archived: true, agentKind: "pi", offset: 2 })).toMatchObject({ count: 0 });
-      expect(await invoke("read_session", pi("one"))).toMatchObject({ session: { ...pi("one"), archived: true } });
+      expect(await invoke("read_session", pi("one"))).toMatchObject({ session: { ...pi("one"), archived: true, firstMessage: "Pi request" },
+        messages: [{ role: "user", text: "Pi request" }, { role: "assistant", text: "Pi answer" }] });
       expect(await set(false, "one", "one")).toMatchObject({ results: [{ status: "changed" }, { status: "unchanged" }] });
       expect(await readFile(file("one"), "utf8")).toBe(original);
       expect(await phone.waitFor(m => m.type === "session.archive.changed" && m.archived === false)).toMatchObject(pi("one"));
@@ -560,7 +670,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       for (const archived of [true, false]) {
         const target = { agentKind: "claude", sessionId: "one" };
         expect(await invoke("set_sessions_archived", { archived, sessions: [target] })).toMatchObject({ results: [{ status: "changed" }] });
-        expect(await invoke("read_session", target)).toMatchObject({ session: { ...target, archived, firstMessage: "separate Claude session" } });
+        expect(await invoke("read_session", target)).toMatchObject({ session: { ...target, archived, firstMessage: "separate Claude session" },
+          messages: [{ role: "user", text: "separate Claude session" }, { role: "assistant", text: "Claude answer" }] });
       }
       // The Claude display catalog hides duplicate IDs. Neither copy may authorize a global index change.
       await mkdir(join(configDir, "projects", "other"));
@@ -1019,7 +1130,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(server.stop).not.toHaveBeenCalled();
   });
 
-  it("delivers clean prompts, queues Codex followUp guidance, handles interruption, and wakes Bot naturally on completion", async () => {
+  it.each(["rollout", "app-server"])("reads worker aliases and wakes Bot with a native Codex reply (%s, no item notifications)", async source => {
     const stateDir = await mkdtemp(join(tmpdir(), "orbis-worker-natural-"));
     tempDirs.push(stateDir);
     const cwd = join(stateDir, "project");
@@ -1028,15 +1139,36 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const fleet = new BotFleetManager(stateDir, { modelResolver: resolver, autoReleaseMs: 0 });
     await fleet.create({ name: "Writer" });
     const bot = await fleet.getManager("writer");
+    const peerAttach = vi.spyOn(await fleet.getManager("default"), "attachHost");
+    const attached = vi.spyOn(bot, "attachHost");
     let queueExposedCredential = false;
     const prompts: string[] = [];
     const admissions: string[] = [];
     const threadId = "synthetic-worker";
+    const rolloutRoot = join(stateDir, "rollouts");
+    const transcript = [
+      ["turn-1", "baseline work", "baseline done"],
+      ["turn-2", "also verify edge cases", "edge cases verified"],
+    ] as const;
+    let materialized = false, rolledBack = false;
+    const reads: string[] = [];
     const server = { mode: "owned", notify: vi.fn(), stop: async () => {},
       request: async (method: string, params: Record<string, unknown>) => {
         if (method === "model/list") return { data: [{ id: "model-a", model: "model-a", isDefault: true }] };
         if (method === "config/read") return { config: { model: "model-a", model_provider: "fixture" } };
         if (method === "configRequirements/read") return { requirements: null };
+        if (method === "thread/resume") reads.push(method);
+        if (method === "thread/read" && materialized) return { thread: { id: threadId, cwd } };
+        if (method === "thread/turns/list" && materialized) {
+          reads.push(method);
+          if (rolledBack) return { data: [] };
+          return { data: [...transcript].reverse().map(([id, user, assistant], index) => ({ id, status: "completed",
+            items: source === "app-server" || index === 1 ? [
+              { type: "userMessage", content: [{ type: "text", text: user }] },
+              { type: "agentMessage", text: assistant, phase: "final_answer" },
+            ] : [],
+          })) };
+        }
         if (method === "thread/start") return { thread: { id: threadId, cwd, turns: [] }, model: "model-a", modelProvider: "fixture",
           approvalPolicy: "untrusted", approvalsReviewer: "user", sandboxPolicy: { type: "dangerFullAccess" } };
         if (method === "turn/start") {
@@ -1046,7 +1178,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         return { data: [] };
       },
     } as unknown as CodexAppServer;
-    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot: join(stateDir, "rollouts") });
+    const runtime = new CodexRuntime({ server, onEvent: () => {}, rolloutRoot });
     const setSink = runtime.setEventSink.bind(runtime);
     vi.spyOn(runtime, "setEventSink").mockImplementation(sink => setSink((event, id) => {
       if (event.type === "message.queued" && /--token [\da-f]+\b/i.test(event.text)) queueExposedCredential = true;
@@ -1097,14 +1229,121 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       return fauxAssistantMessage([fauxText("已核实改动与验证结果。")]);
     };
     faux.setResponses([captureWakeup, captureWakeup]);
-    server.onNotification?.("item/completed", { turnId: "turn-2", item: { id: "msg-2", type: "agentMessage", text: "edge cases verified" } });
+    materialized = true;
+    if (source === "rollout") {
+      await mkdir(rolloutRoot, { recursive: true });
+      const event = (type: string, payload: object) => ({ type: "event_msg", payload: { type, ...payload } });
+      await writeFile(join(rolloutRoot, `rollout-2026-12-18-${threadId}.jsonl`), [
+        { type: "session_meta", payload: { id: threadId, cwd, history_mode: "paginated" } },
+        ...transcript.flatMap(([turn_id, user, assistant]) => [
+          event("task_started", { turn_id }),
+          { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "injected context" }] } },
+          event("item_completed", { turn_id, item: { id: `${turn_id}:user`, type: "UserMessage", content: [{ type: "text", text: user }] } }),
+          event("item_completed", { turn_id, item: { id: `${turn_id}:assistant`, type: "AgentMessage", phase: "final_answer", content: [{ type: "Text", text: assistant }] } }),
+          { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: assistant }] } },
+          event("task_complete", { turn_id, last_agent_message: turn_id === "turn-2" ? null : assistant }),
+        ]),
+      ].map(row => JSON.stringify(row)).join("\n") + "\n");
+    }
     finish(2);
     await vi.waitFor(async () => {
-      expect((await bot.read()).items[0]?.status).toBe("completed");
+      expect((await bot.read()).items[0]).toMatchObject({ status: "completed", summary: "edge cases verified" });
       expect(wokePrompt).toContain(itemId);
     }, { timeout: 10_000 });
     expect(wokePrompt).toContain("工人回合结束");
+    expect(wokePrompt).toContain("edge cases verified");
+    expect(wokePrompt).not.toContain("baseline done");
     expect(queueExposedCredential).toBe(false);
+
+    const invoke = async (name: string, args: Parameters<typeof fauxToolCall>[1], caller = bot) => {
+      let result: unknown;
+      faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), context => {
+        const last = context.messages.at(-1);
+        if (last?.role === "toolResult" && last.content[0]?.type === "text") result = JSON.parse(last.content[0].text);
+        return fauxAssistantMessage("ok");
+      }]);
+      await caller.promptFromOwner(name, name);
+      return result;
+    };
+    const runtimeId = runtime.runtimeIdFor(threadId);
+    for (const sessionId of [itemId, runtimeId, threadId]) {
+      const result = await invoke("read_session", { agentKind: "codex", sessionId, maxMessages: 2 });
+      expect(result).toMatchObject({ itemId, sessionId: threadId, runtimeId, agentKind: "codex", summary: "edge cases verified",
+        session: { online: true, firstMessage: "baseline work" },
+        messages: [{ role: "user", text: "also verify edge cases" }, { role: "assistant", text: "edge cases verified" }], truncated: true });
+    }
+    expect(await invoke("read_session", { agentKind: "claude", sessionId: runtimeId })).toMatchObject({ error: expect.any(String) });
+    expect(await invoke("list_workbench", {})).toMatchObject({ items: [{ id: itemId, summary: "edge cases verified" }] });
+    const peer = await fleet.getManager("default");
+    await peer.configure({ projectDirs: [cwd] }); // Project matches; only peer ownership denies the direct call.
+    for (const sessionId of [itemId, runtimeId, threadId]) {
+      expect(await invoke("read_session", { agentKind: "codex", sessionId }, peer)).toMatchObject({ error: expect.any(String) });
+    }
+    const canRead = peerAttach.mock.lastCall![0]!.canReadSession!;
+    // Independent agent stores can share the same unqualified session ID.
+    expect(await canRead({ agentKind: "pi", sessionId: threadId, cwd, runtimeId })).toBe(true);
+    expect(await canRead({ agentKind: "codex", sessionId: threadId, cwd, runtimeId: null })).toBe(false);
+    if (source === "rollout") {
+      // The file still holds pre-rollback rows while RPC already confirms the empty branch.
+      const baseline = vi.spyOn(AgentConversationState.prototype, "hasBaseline").mockReturnValue(true);
+      const stale = vi.spyOn(AgentConversationState.prototype, "recentTranscript").mockReturnValue([{ role: "assistant", text: "old Host reply" }]);
+      rolledBack = true;
+      try {
+        expect(await invoke("read_session", { agentKind: "codex", sessionId: itemId })).toMatchObject({
+          availability: "verified", session: { firstMessage: null }, messages: [], truncated: false,
+        });
+        expect(stale).not.toHaveBeenCalled();
+      } finally { rolledBack = false; stale.mockRestore(); baseline.mockRestore(); }
+    }
+    expect(runtime.dispatchCommand(runtimeId, "close-test", { type: "slash.execute", name: "quit", args: "" })).toBe("handled");
+    await vi.waitFor(() => expect(runtime.directoryEntries().find(row => row.runtimeId === runtimeId)).toBeUndefined());
+    const offline = await invoke("read_session", { agentKind: "codex", sessionId: runtimeId });
+    expect(offline).toMatchObject({ itemId, session: { online: false, firstMessage: "baseline work" }, messages: [
+      { role: "user", text: "baseline work" }, { role: "assistant", text: "baseline done" },
+      { role: "user", text: "also verify edge cases" }, { role: "assistant", text: "edge cases verified" },
+    ] });
+    expect(await invoke("read_session", { agentKind: "codex", sessionId: threadId }, peer)).toMatchObject({ error: expect.any(String) });
+    if (source === "app-server") {
+      // Keep the offline ledger row as an in-scope fallback candidate. A live runtime
+      // may since have been reassigned, including to a project hidden from listSessions.
+      await bot.configure({ projectDirs: [cwd] });
+      const callbacks = attached.mock.lastCall![0]!;
+      const read = vi.spyOn(callbacks, "readSessionOutput");
+      const raw = vi.spyOn(callbacks, "listReadRuntimes");
+      const elsewhere = join(stateDir, "outside");
+      await mkdir(elsewhere);
+      const live = { runtimeId, sessionId: "new-session", agentKind: "codex" as const, cwd: elsewhere,
+        title: "reassigned", status: "idle" as const };
+      raw.mockResolvedValue([live]);
+      expect(await invoke("read_session", { agentKind: "codex", sessionId: runtimeId })).toMatchObject({ error: expect.any(String) });
+      // Even when both directories are allowed, an item may not follow a moved session.
+      await bot.configure({ projectDirs: [cwd, elsewhere] });
+      raw.mockResolvedValue([{ ...live, sessionId: threadId }]);
+      expect(await invoke("read_session", { agentKind: "codex", sessionId: itemId })).toMatchObject({ error: expect.any(String) });
+      expect(read).not.toHaveBeenCalled();
+      const moved = await invoke("read_session", { agentKind: "codex", sessionId: threadId });
+      expect(moved).toMatchObject({ session: { cwd: elsewhere, sessionId: threadId } });
+      expect(moved).not.toHaveProperty("itemId");
+      expect(moved).not.toHaveProperty("summary");
+      const pi = { runtimeId: "id", sessionId: "id", agentKind: "pi" as const, cwd, title: "exact", status: "idle" as const };
+      const other = { ...pi, runtimeId: "other-runtime", title: "other" };
+      read.mockImplementation(async target => ({ ...target, status: "idle", pendingPrompt: null,
+        entries: [{ role: "assistant", text: target.runtimeId! }] }));
+      for (const rows of [[pi, other], [other, pi]]) {
+        raw.mockResolvedValue(rows);
+        for (const sessionId of ["id", "other-runtime"]) {
+          expect(await invoke("read_session", { agentKind: "pi", sessionId })).toMatchObject({ runtimeId: sessionId,
+            session: { runtimeId: sessionId, sessionId: "id" }, messages: [{ text: sessionId }] });
+        }
+      }
+      raw.mockResolvedValue([{ ...pi, runtimeId: "third-runtime" }, other]);
+      read.mockClear();
+      expect(await invoke("read_session", { agentKind: "pi", sessionId: "id" })).toMatchObject({ error: expect.any(String) });
+      expect(read).not.toHaveBeenCalled();
+      raw.mockRestore();
+      read.mockRestore();
+    }
+    expect(reads).not.toContain("thread/resume");
     await fleet.dispose();
   }, 15_000);
 

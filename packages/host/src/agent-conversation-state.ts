@@ -5,9 +5,12 @@ import { SESSION_SYNC_DEFAULT_MAX_ENTRIES, truncateWireEntry } from "@orbis/prot
 
 import { AgentStateRegistry, type PreparedRegistryCommit, type RegistryMutation, type StateScope } from "./agent-state-registry.js";
 
+import { transcriptMessage, transcriptText } from "./bot-transcript.js";
+
 type Snapshot = Extract<RuntimeEvent, { type: "session.snapshot" }>;
 type Patch = Extract<RuntimeEvent, { type: "session.patch" }>;
 type Current = {
+  turnStart?: { turnId: string; startedAt: number; leafId: string | null };
   source: SessionSourceEpoch; head: SessionBranchCursor; live: SessionLiveState;
   entries: RemoteSessionEntry[]; display?: DisplayBatch; timings: RuntimeTurnTiming[]; bytes: number;
 };
@@ -176,6 +179,16 @@ export class AgentConversationState {
     if (!canonical) return false;
     let next: Current = { source: { ...source, ready: ready === true }, head: structuredClone(head ?? old?.head ?? { leafId: null }),
       live: structuredClone(event.live ?? old?.live ?? { complete: false, turn: null, messages: [], tools: [] }), ...canonical, bytes: 0 };
+    // A millisecond timestamp is not a turn boundary. Remember the canonical
+    // leaf observed while this turn was open, scoped to the same source epoch.
+    const turn = next.live.turn;
+    if (ready && turn) {
+      if (sameEpoch && old?.turnStart?.turnId === turn.turnId && old.turnStart.startedAt === turn.startedAt) {
+        next.turnStart = old.turnStart;
+      } else if (turn.durationMs === undefined && !turn.outcome) {
+        next.turnStart = { turnId: turn.turnId, startedAt: turn.startedAt, leafId: next.head.leafId };
+      }
+    }
     next.bytes = bytesOfCurrent(next);
     if (this.#currentBytes - (old?.bytes ?? 0) + next.bytes > this.#limits.maxCurrentBytes) {
       // Retain provenance and last-known registry values; discarded ranges cannot be a baseline.
@@ -338,11 +351,12 @@ export class AgentConversationState {
     scope: StateScope,
     limit = 16,
     since?: number,
+    textOnly = false,
   ): Array<{ role: "user" | "assistant" | "tool"; text: string; live?: boolean }> {
     if (scope.kind !== "agent") return [];
     const current = this.#current.get(scopeKey(scope));
     if (!current) return [];
-    const maxItems = Math.max(1, Math.min(50, Math.floor(limit)));
+    const maxItems = Math.max(1, Math.min(51, Math.floor(limit)));
     const rows: Array<{ role: "user" | "assistant" | "tool"; text: string; live?: boolean }> = [];
     const pushMessage = (raw: unknown, live = false): void => {
       if (!raw || typeof raw !== "object") return;
@@ -356,16 +370,45 @@ export class AgentConversationState {
           : roleRaw === "tool" || roleRaw === "toolResult"
             ? "tool"
             : null;
-      if (!role) return;
-      const text = extractMessageText(msg).trim();
+      if (!role || (textOnly && role === "tool")) return;
+      const text = textOnly ? transcriptText(msg) : extractMessageText(msg).trim();
       if (!text) return;
-      rows.push({ role, text: text.slice(0, 1200), ...(live ? { live: true } : {}) });
+      rows.push({ role, text: textOnly ? text : text.slice(0, 1200), ...(live ? { live: true } : {}) });
     };
     for (const entry of current.entries) {
       if (entry.type === "message") pushMessage(entry.data.message, false);
     }
-    for (const msg of current.live.messages) pushMessage(msg, true);
+    for (const msg of current.live.messages) pushMessage(msg.message, true);
     return rows.slice(-maxItems);
+  }
+
+  /** A completion must not inherit a reply from a prior turn or an unready baseline. */
+  completedTurnReply(scope: StateScope, turn: { turnId: string; startedAt: number; durationMs?: number | undefined }): string | undefined {
+    if (!this.hasBaseline(scope) || !Number.isFinite(turn.startedAt) || turn.startedAt <= 0) return;
+    const current = this.#current.get(scopeKey(scope));
+    if (!current || (current.live.turn && (current.live.turn.turnId !== turn.turnId || current.live.turn.startedAt !== turn.startedAt))) return;
+    const end = turn.durationMs === undefined ? Date.now() : turn.startedAt + turn.durationMs;
+    const inTurn = (message: unknown): boolean => {
+      if (!message || typeof message !== "object") return false;
+      const ts = (message as { timestamp?: unknown }).timestamp;
+      return typeof ts === "number" && ts >= turn.startedAt && ts <= end;
+    };
+    const live = current.live.turn ? current.live.messages.filter(row => row.finished && row.contentComplete).map(row => row.message) : [];
+    const start = current.turnStart;
+    const anchor = start?.leafId == null ? -1 : current.entries.findIndex(e => e.entryId === start.leafId);
+    const proven = start?.turnId === turn.turnId && start.startedAt === turn.startedAt &&
+      (start.leafId === null ? current.entries[0]?.parentId === null : anchor >= 0);
+    const entries = current.entries.flatMap((entry, index) => {
+      if (entry.type !== "message") return [];
+      const message = entry.data.message as { turnId?: unknown };
+      if (message?.turnId !== undefined ? message.turnId !== turn.turnId : !proven || index <= anchor) return [];
+      return [message];
+    });
+    for (const raw of [...entries, ...live].reverse()) {
+      if (!inTurn(raw)) continue;
+      const msg = transcriptMessage(raw);
+      if (msg) return msg.role === "assistant" ? msg.text : undefined;
+    }
   }
 
   hasBaseline(scope: StateScope): boolean { return this.#current.get(scopeKey(scope))?.source.ready === true && this.#registry.read(scope, "live")?.availability === "ready"; }

@@ -37,6 +37,53 @@ describe("Host conversation projection", () => {
     expect(recovered?.entries.map(entry => entry.entryId)).toEqual(["a", "call-1", "call-2", "result-2"]);
   });
 
+  it.each(["pi", "claude"] as const)("requires text belonging to the just-finished %s turn, not the previous reply", agentKind => {
+    const model = new AgentConversationState(new AgentStateRegistry());
+    const key: StateScope = { kind: "agent", key: { hostId: "h", agentKind, sessionId: "s" } };
+    const turn = { turnId: "new", startedAt: 200, durationMs: 10 };
+    const initial = snapshot();
+    const prior: RemoteSessionEntry = { entryId: "a", parentId: null, type: "message", timestamp: "1",
+      data: { message: { role: "assistant", content: "prior answer", timestamp: 100 } } };
+    initial.entries = [prior];
+    initial.display = displayBatchFor([prior], new Map([[prior.entryId, prior]]), prior.entryId);
+    initial.live = { complete: true, turn, tools: [], messages: [{ finished: true, contentComplete: true,
+      message: { messageId: "reasoning", role: "assistant", timestamp: 203, content: [{ type: "thinking", text: "not a reply" }] } }] };
+    expect(model.accept(key, initial)).toBe(true);
+    expect(model.recentTranscript(key, 1, undefined, true)).toEqual([{ role: "assistant", text: "prior answer" }]);
+    expect(model.completedTurnReply(key, turn)).toBeUndefined();
+    const next = { ...initial, source: { epoch: "e", seq: 2, ready: true }, live: { ...initial.live,
+      messages: [{ finished: true, contentComplete: true, message: { messageId: "final", role: "assistant" as const,
+        timestamp: 205, content: [{ type: "text" as const, text: "current answer" }] } }] } };
+    expect(model.accept(key, next)).toBe(true);
+    expect(model.completedTurnReply(key, turn)).toBe("current answer");
+    expect(model.completedTurnReply(key, { ...turn, turnId: "different" })).toBeUndefined();
+  });
+
+  it.each(["pi", "claude"] as const)("requires a turn anchor for persisted %s replies with an identical millisecond", agentKind => {
+    const model = new AgentConversationState(new AgentStateRegistry());
+    const key: StateScope = { kind: "agent", key: { hostId: "h", agentKind, sessionId: "s" } };
+    const turn = { turnId: "new", startedAt: 200 };
+    const row = (entryId: string, parentId: string | null): RemoteSessionEntry => ({ entryId, parentId, type: "message", timestamp: "200",
+      data: { message: { role: "assistant", content: entryId, timestamp: turn.startedAt } } });
+    const prior = row("a", null);
+    const initial = snapshot();
+    initial.entries = [prior];
+    initial.display = displayBatchFor([prior], new Map([[prior.entryId, prior]]), prior.entryId);
+    initial.live = { complete: true, turn, tools: [], messages: [] };
+    expect(model.accept(key, initial)).toBe(true);
+    const completed = { ...turn, outcome: "completed" as const, durationMs: 0 };
+    expect(model.completedTurnReply(key, completed)).toBeUndefined();
+    const reply = row("current", "a");
+    const patch: Extract<RuntimeEvent, { type: "session.patch" }> = {
+      type: "session.patch", sessionId: "s", source: { epoch: "e", seq: 2, ready: true }, seq: 2, baseSeq: 1,
+      checkpointId: "e:2", head: { leafId: reply.entryId }, headCompleteness: "complete", entries: [reply],
+      display: displayBatchFor([reply], new Map([["a", prior], [reply.entryId, reply]]), reply.entryId),
+      live: { complete: true, turn: completed, messages: [], tools: [] },
+    };
+    expect(model.accept(key, patch)).toBe(true);
+    expect(model.completedTurnReply(key, completed)).toBe("current");
+  });
+
   it("invalidates a stale source baseline without serving cached preview state", () => {
     const model = new AgentConversationState(new AgentStateRegistry());
     expect(model.accept(scope, snapshot("old-source", 8))).toBe(true);

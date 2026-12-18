@@ -10,6 +10,7 @@ export type ClaudeWorkerPrompt = {
   localWait?: boolean;
   turnId?: string;
   answered?: boolean;
+  summary?: string;
   // A worker can call worker-done from a tool before the main turn ends.
   report?: { summary: string; verdict?: "approve" | "request_changes" };
 };

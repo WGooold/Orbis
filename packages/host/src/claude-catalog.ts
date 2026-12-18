@@ -1,5 +1,7 @@
 import { mkdir, open, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+
+import { clipTranscriptText, matchesTranscriptRow, resolveTranscriptPath, sameTranscriptFile, transcriptFileVersion, type TranscriptFileVersion } from "./bot-transcript.js";
 
 /**
  * Claude Code Session directory read from the native transcripts
@@ -22,16 +24,17 @@ export type ClaudeSessionFile = {
   firstMessage?: string;
   createdAt: number;
   modifiedAt: number;
+  version: TranscriptFileVersion;
 };
-
-type Cached = { mtimeMs: number; size: number; file: ClaudeSessionFile | undefined };
+type Candidate = { path: string; sessionId: string; projects: string; version: TranscriptFileVersion };
+type Cached = { version: TranscriptFileVersion; file: ClaudeSessionFile | undefined };
 
 export class ClaudeSessionCatalog {
   readonly #cache = new Map<string, Cached>();
 
   /** Newest first, at most 2000; a missing config or projects directory is an empty list. */
   async scan(configDirs: readonly string[], uniqueId?: string): Promise<ClaudeSessionFile[]> {
-    const candidates: { path: string; sessionId: string; mtimeMs: number; size: number }[] = [];
+    const candidates: Candidate[] = [];
     for (const configDir of new Set(configDirs)) {
       const projects = join(configDir, "projects");
       let names: string[];
@@ -51,7 +54,7 @@ export class ClaudeSessionCatalog {
           const path = join(projects, name, file);
           try {
             const info = await stat(path);
-            if (info.isFile()) candidates.push({ path, sessionId, mtimeMs: info.mtimeMs, size: info.size });
+            if (info.isFile()) candidates.push({ path, sessionId, projects, version: transcriptFileVersion(info) });
           } catch (error) { if (uniqueId !== undefined) throw error; }
         }
       }
@@ -61,10 +64,10 @@ export class ClaudeSessionCatalog {
     if (uniqueId !== undefined) {
       const entry = candidates[0];
       if (!entry || candidates.length !== 1) return [];
-      const file = await readSessionFile(entry.path, uniqueId, entry.size, entry.mtimeMs);
+      const file = await readSessionFile(entry);
       return file ? [file] : [];
     }
-    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    candidates.sort((a, b) => b.version.mtimeMs - a.version.mtimeMs);
     const sessions: ClaudeSessionFile[] = [];
     const seen = new Set<string>();
     for (const candidate of candidates) {
@@ -84,13 +87,13 @@ export class ClaudeSessionCatalog {
     return (await this.scan(configDirs)).find(file => file.sessionId === sessionId);
   }
 
-  async #read(candidate: { path: string; sessionId: string; mtimeMs: number; size: number }): Promise<ClaudeSessionFile | undefined> {
+  async #read(candidate: Candidate): Promise<ClaudeSessionFile | undefined> {
     const cached = this.#cache.get(candidate.path);
-    if (cached !== undefined && cached.mtimeMs === candidate.mtimeMs && cached.size === candidate.size) return cached.file;
+    if (cached !== undefined && sameTranscriptFile(cached.version, candidate.version)) return cached.file;
     let file: ClaudeSessionFile | undefined;
-    try { file = await readSessionFile(candidate.path, candidate.sessionId, candidate.size, candidate.mtimeMs); }
+    try { file = await readSessionFile(candidate); }
     catch { file = undefined; }
-    this.#cache.set(candidate.path, { mtimeMs: candidate.mtimeMs, size: candidate.size, file });
+    this.#cache.set(candidate.path, { version: candidate.version, file });
     return file;
   }
 }
@@ -99,13 +102,18 @@ const sharedHeadBuffer = Buffer.allocUnsafe(HEAD_BYTES);
 const sharedTailBuffer = Buffer.allocUnsafe(TAIL_BYTES);
 let sharedCatalogBuffersBusy = false;
 
-async function readSessionFile(path: string, sessionId: string, size: number, mtimeMs: number): Promise<ClaudeSessionFile | undefined> {
+async function readSessionFile(candidate: Candidate): Promise<ClaudeSessionFile | undefined> {
+  const { sessionId, version } = candidate;
+  const { size, mtimeMs } = version;
+  const path = await resolveTranscriptPath(candidate.path, candidate.projects).catch(() => undefined);
+  if (!path || basename(path) !== `${sessionId}.jsonl`) return;
   const handle = await open(path, "r");
   const useShared = !sharedCatalogBuffersBusy;
   if (useShared) sharedCatalogBuffersBusy = true;
   let head: string;
   let tail = "";
   try {
+    if (!sameTranscriptFile(version, await handle.stat())) return;
     const headLen = Math.min(size, HEAD_BYTES);
     const headBuffer = useShared ? sharedHeadBuffer : Buffer.allocUnsafe(headLen);
     const { bytesRead } = await handle.read(headBuffer, 0, headLen, 0);
@@ -116,6 +124,7 @@ async function readSessionFile(path: string, sessionId: string, size: number, mt
       const read = await handle.read(tailBuffer, 0, length, size - length);
       tail = tailBuffer.toString("utf8", 0, read.bytesRead);
     }
+    if (!sameTranscriptFile(version, await handle.stat())) return;
   } finally {
     if (useShared) sharedCatalogBuffersBusy = false;
     await handle.close();
@@ -125,12 +134,13 @@ async function readSessionFile(path: string, sessionId: string, size: number, mt
   let firstMessage: string | undefined;
   let aiTitle: string | undefined;
   let customTitle: string | undefined;
-  let conversation = false;
+  let conversation = false, mismatch = false;
   const visitRow = (row: Record<string, unknown>): void => {
-    if (row.type === "custom-title" && typeof row.customTitle === "string" && row.customTitle.trim()) customTitle = row.customTitle.trim();
-    if (row.type === "ai-title" && typeof row.aiTitle === "string" && row.aiTitle.trim()) aiTitle = row.aiTitle.trim();
     if (row.isSidechain === true) return;
     if (cwd === undefined && typeof row.cwd === "string" && row.cwd.length > 0) cwd = row.cwd;
+    if (!matchesTranscriptRow(row, { sessionId, cwd: cwd ?? "" })) { mismatch = true; return; }
+    if (row.type === "custom-title" && typeof row.customTitle === "string" && row.customTitle.trim()) customTitle = row.customTitle.trim();
+    if (row.type === "ai-title" && typeof row.aiTitle === "string" && row.aiTitle.trim()) aiTitle = row.aiTitle.trim();
     if (createdAt === undefined && typeof row.timestamp === "string") {
       const parsed = Date.parse(row.timestamp);
       if (Number.isSafeInteger(parsed) && parsed > 0) createdAt = parsed;
@@ -143,10 +153,10 @@ async function readSessionFile(path: string, sessionId: string, size: number, mt
   // A cut-off first or last line is not JSON and is skipped by the parser below.
   visitRows(head, visitRow);
   if (tail.length > 0) visitRows(tail, visitRow);
-  if (cwd === undefined || !conversation) return undefined;
+  if (cwd === undefined || !conversation || mismatch) return undefined;
   const name = (customTitle ?? aiTitle)?.slice(0, 256);
   return {
-    sessionId, path, cwd,
+    sessionId, path: candidate.path, cwd, version,
     ...(name === undefined ? {} : { name }),
     ...(firstMessage === undefined ? {} : { firstMessage }),
     createdAt: Math.round(createdAt ?? mtimeMs),
@@ -187,9 +197,9 @@ function userText(message: unknown): string | undefined {
     const command = /<command-name>([\s\S]*?)<\/command-name>/u.exec(trimmed)?.[1]?.trim();
     if (command === undefined || command.length === 0) return undefined;
     const args = /<command-args>([\s\S]*?)<\/command-args>/u.exec(trimmed)?.[1]?.trim();
-    return `${command.startsWith("/") ? command : `/${command}`}${args ? ` ${args}` : ""}`.slice(0, FIRST_MESSAGE_LIMIT);
+    return clipTranscriptText(`${command.startsWith("/") ? command : `/${command}`}${args ? ` ${args}` : ""}`, FIRST_MESSAGE_LIMIT);
   }
-  return trimmed.slice(0, FIRST_MESSAGE_LIMIT);
+  return clipTranscriptText(trimmed, FIRST_MESSAGE_LIMIT);
 }
 
 /**

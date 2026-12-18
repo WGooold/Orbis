@@ -32,10 +32,10 @@ import type { HermesAgentBackend } from "./hermes-agent-backend.js";
 import { AgentDisableConfirmationRequired, AgentLifecycleRegistry, type AgentEnablementController, type AgentEnablementSnapshot, type AgentLifecycleLease, type AgentLifecycleRegistration } from "./agent-enablement.js";
 import { ExtensionError, type ExtensionManager } from "./extension-manager.js";
 import { SharedWorkspaceManager } from "./shared-workspace-manager.js";
-import { BotError, BotWorkerStartupError, type BotHostCallbacks, type BotManager, type BotPendingApproval } from "./bot-manager.js";
+import { BotError, BotWorkerStartupError, type BotHostCallbacks, type BotManager, type BotPendingApproval, type BotSessionOutput } from "./bot-manager.js";
 import { BOT_ENGINE_LABELS } from "./bot-engine.js";
 import type { SessionVersion } from "./bot-suggestions.js";
-import type { BotArchiveOutcome, BotSessionTarget } from "./bot-history.js";
+import type { BotArchiveOutcome, BotReadTarget, BotSessionTarget } from "./bot-history.js";
 import { ORBIS_DEFAULT_BOT_ID, botRuntimeId, isBotRuntimeId, parseBotIdFromRuntimeId } from "@orbis/protocol";
 import { BotFleetManager } from "./bot-fleet.js";
 import { validCodexWorkerPermissions } from "./codex-permissions.js";
@@ -3939,28 +3939,37 @@ export class HostService {
     return { sessionId, messages, diff };
   }
 
-  #botReadSessionOutput(runtimeId: string, sessionId: string | null, limit = 16) {
-    const live = this.#runtimesSnapshot();
-    const rt = live.find(r => r.runtimeId === runtimeId) ?? live.find(r => sessionId !== null && r.sessionId === sessionId);
-    const effectiveRuntimeId = rt?.runtimeId ?? runtimeId;
-    const scope = this.#agentFacts.scopeOf(effectiveRuntimeId);
-    const entries = scope ? this.#conversationState.recentTranscript(scope, limit) : [];
-    const interactions = scope ? this.#agentStateRegistry.read<Record<string, { prompt?: string }>>(scope, "interactions")?.value : undefined;
+  async #botReadSessionOutput(target: BotReadTarget): Promise<BotSessionOutput | null> {
+    const { runtimeId, sessionId, agentKind, cwd, limit, turnId } = target;
+    if (!sessionId || this.#disabledSources.has(agentKind)) return null;
+    const rt = runtimeId ? this.#runtimesSnapshot().find(r => r.runtimeId === runtimeId && r.sessionId === sessionId && r.cwd === cwd) : undefined;
+    const scope = rt ? this.#agentFacts.scopeOf(rt.runtimeId) : undefined;
+    const exactScope = scope?.kind === "agent" && scope.key.agentKind === agentKind && scope.key.sessionId === sessionId ? scope : undefined;
+    const backend = this.#backends.find(b => b.kind === agentKind);
+    const interactions = exactScope ? this.#agentStateRegistry.read<Record<string, { prompt?: string }>>(exactScope, "interactions")?.value : undefined;
     const firstPending = interactions ? Object.values(interactions).find(i => typeof i?.prompt === "string" && i.prompt.trim())?.prompt?.trim() ?? null : null;
-    const status = !rt
+    const status = !rt || !exactScope
       ? "offline" as const
       : (this.#interactionIds.get(rt.runtimeId)?.size ?? 0) > 0 || firstPending !== null || rt.status === "waiting_local_interaction"
-        ? "needs_you" as const
-        : rt.status === "running"
-          ? "running" as const
-          : "idle" as const;
+        ? "needs_you" as const : rt.status === "running" ? "running" as const : "idle" as const;
+    const codex = isCodexKind(agentKind);
+    // Codex owns its generations; a Host projection cannot prove that a native rollback
+    // hasn't already retired its entries. In particular, do not replace a verified [].
+    const cached = !codex && !turnId && exactScope && this.#conversationState.hasBaseline(exactScope)
+      ? this.#conversationState.recentTranscript(exactScope, limit, undefined, true) : undefined;
+    const native = codex || (!turnId && !cached?.some(entry => entry.role === "assistant"))
+      ? await backend?.readTranscript?.({ ...target, sessionId }, limit, turnId).catch(() => undefined) : undefined;
+    if (this.#disabledSources.has(agentKind) || (backend && !this.#backends.includes(backend))) return null;
+    if (rt && !this.#runtimesSnapshot().some(row => row.runtimeId === runtimeId && row.sessionId === sessionId && row.cwd === cwd)) return null;
+    const useNative = native !== undefined && native.availability !== "unavailable";
     return {
-      runtimeId: effectiveRuntimeId,
-      sessionId: rt?.sessionId ?? (scope?.kind === "agent" ? scope.key.sessionId : sessionId),
-      agentKind: scope?.kind === "agent" ? scope.key.agentKind : null,
-      status,
-      pendingPrompt: firstPending ?? (rt?.status === "waiting_local_interaction" && rt.runtimeId.startsWith("claude:") ? CLAUDE_LOCAL_WAIT : null),
-      entries,
+      runtimeId, sessionId, agentKind, status,
+      pendingPrompt: firstPending ?? (rt?.status === "waiting_local_interaction" && exactScope && agentKind === "claude" ? CLAUDE_LOCAL_WAIT : null),
+      entries: useNative ? native.messages : cached ?? [],
+      availability: useNative ? native.availability : cached ? "partial" : "unavailable",
+      ...(native?.firstMessage !== undefined ? { firstMessage: native.firstMessage }
+        : !useNative && backend?.readTranscript && !cached ? { firstMessage: null } : {}),
+      ...(native?.truncated || (!useNative && cached !== undefined) ? { truncated: true } : {}),
     };
   }
 
@@ -4134,6 +4143,15 @@ export class HostService {
       params => params.target.type === "resume"
         ? this.#sessionLanes.run([sessionLane(params.target.sessionId)], () => activate(params))
         : activate(params);
+    const readRuntimes = () => this.#runtimesSnapshot().map(r => {
+      const sc = this.#agentFacts.scopeOf(r.runtimeId);
+      return {
+        agentKind: (sc?.kind === "agent" ? sc.key.agentKind : "pi") as AgentKind,
+        sessionId: r.sessionId ?? r.runtimeId, runtimeId: r.runtimeId, title: r.name || r.cwd, cwd: r.cwd,
+        status: r.status === "waiting_local_interaction" ? "needs_you" : r.status ?? "idle",
+        foreman: r.botRole === "foreman",
+      };
+    });
     manager.attachHost({
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
         k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",
@@ -4153,19 +4171,8 @@ export class HostService {
         }
         return agents;
       },
-      listSessions: async () => this.#runtimesSnapshot()
-        .filter(r => !isBotRuntimeId(r.runtimeId) && r.botRole !== "foreman")
-        .map(r => {
-          const sc = this.#agentFacts.scopeOf(r.runtimeId);
-          return {
-            agentKind: (sc?.kind === "agent" ? sc.key.agentKind : "pi") as AgentKind,
-            sessionId: r.sessionId ?? r.runtimeId,
-            runtimeId: r.runtimeId,
-            title: r.name || r.cwd,
-            cwd: r.cwd,
-            status: r.status === "waiting_local_interaction" ? "needs_you" : r.status ?? "idle",
-          };
-        }),
+      listReadRuntimes: async () => readRuntimes(),
+      listSessions: async () => readRuntimes().filter(r => !isBotRuntimeId(r.runtimeId) && !r.foreman).map(({ foreman: _foreman, ...row }) => row),
       hostIdle: () => this.#runtimesSnapshot().every(r => r.status === "idle"),
       setSessionArchived: (target, archived, inScope, expected) => this.#archiveBotSession(target, archived, inScope, expected),
       readExchange: async ({ agentKind, sessionId, cwd, modifiedAt }) => {
@@ -4339,7 +4346,7 @@ export class HostService {
         if (freshWorkerOnly && !this.#freshWorkerRuntime(runtimeId, sessionId, agentKind)) return false;
         return this.#botCloseRuntime(runtimeId, sessionId, agentKind, !freshWorkerOnly && archive === true);
       },
-      readSessionOutput: async ({ runtimeId, sessionId, limit }) => this.#botReadSessionOutput(runtimeId, sessionId, limit),
+      readSessionOutput: target => this.#botReadSessionOutput(target),
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
       respondApproval: async ({ runtimeId, requestId, extensionId, decision, optionId }) =>
         this.#botRespondApproval(runtimeId, requestId, extensionId, decision, optionId),
@@ -4694,11 +4701,13 @@ export class HostService {
       void manager.observeRuntimeUpdate({ ...worker, turnCancelled: true }).catch(() => undefined);
       return;
     }
-    const recent = scope ? this.#conversationState.recentTranscript(scope, 8, turn.startedAt) : [];
-    const last = [...recent].reverse().find(e => e.role !== "tool");
+    // Codex Entry timestamps are deterministic (0), not wall-clock turn time.
+    // Resolve the final reply by native turn ID in readSessionOutput instead.
+    const codex = target.agentKind === "codex" || target.agentKind === "codexDesktop";
+    const summary = scope && !codex ? this.#conversationState.completedTurnReply(scope, turn) : undefined;
     void manager.observeRuntimeUpdate({
       ...worker, status: turn.outcome === "failed" ? "error" : "idle", pendingPrompt: null, turnCompleted: true,
-      ...(last?.role === "assistant" && last.text ? { lastAssistantSummary: last.text } : {}),
+      ...(summary ? { lastAssistantSummary: summary } : {}),
     }).catch(() => undefined);
   }
 

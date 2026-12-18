@@ -17,12 +17,14 @@ import type { WorkerSelection, WorkerBinding } from "./bot-worker-selection.js";
  */
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import type { AgentKind, AgentSessionSummary, RemoteSessionEntry, RuntimeCommand, RuntimeEvent, RuntimeMetadata, SpawnMode, SessionConfigurationCatalog, SessionConfigurationValues } from "@orbis/protocol";
 import { ToolContentReadError, type ToolContentReader, type ToolContentStore } from "@orbis/runtime-bridge";
 
 import { ActivationError, type SessionSpawner } from "./spawner.js";
 import { readFileExchange } from "./bot-session-exchange.js";
+import { matchesTranscriptRow, parseTranscriptRow, readBotJsonl, transcriptMessage, type NativeTranscript } from "./bot-transcript.js";
+import { ClaudeTranscriptProjection } from "./claude-transcript.js";
 import { defaultPiSessionsRoot, listPiSessions, localHostname, readPiSessionEntry } from "./sessions.js";
 import { piArchiveRoot, SessionArchiveError, setPiSessionArchived } from "./session-archive.js";
 import type { ClaudeArchiveStore, ClaudeSessionCatalog } from "./claude-catalog.js";
@@ -84,6 +86,9 @@ export interface AgentBackend {
   readonly catalogComplete?: boolean | (() => boolean);
   /** Device-private full entry read; never publish native details into the shared event stream. */
   readSessionEntry?(runtimeId: string, sessionId: string, entryId: string): Promise<RemoteSessionEntry | undefined>;
+  /** Bounded user/assistant text for an already resolved native identity. Never activates a session. */
+  readTranscript?(target: { sessionId: string; cwd: string; archived?: boolean }, limit: number, turnId?: string):
+    Promise<NativeTranscript | undefined>;
   /** Device-private content access; never returns raw content through the shared event sink. */
   readonly toolContents?: ToolContentReader | undefined;
   setToolContentStore?(store: ToolContentStore, hostId: string): void;
@@ -177,6 +182,56 @@ export class PiBackend implements AgentBackend {
       this.#sessionFiles = scan.files;
     }
     return scan.sessions.map((entry) => ({ ...entry, archived }));
+  }
+
+  async readTranscript(target: { sessionId: string; cwd: string; archived?: boolean }, limit: number): Promise<NativeTranscript | undefined> {
+    const root = this.#options.sessionsRoot ?? defaultPiSessionsRoot();
+    const roots = target.archived === undefined ? [root, piArchiveRoot(root)] : [target.archived ? piArchiveRoot(root) : root];
+    const matches = [];
+    for (const parent of roots) {
+      const scan = await listPiSessions({ root: parent });
+      const sessions = scan.sessions.filter(s => s.sessionId === target.sessionId);
+      if (sessions.length > 1) return;
+      const path = scan.files.get(target.sessionId);
+      const version = scan.fileVersions.get(target.sessionId);
+      if (sessions[0]?.cwd !== target.cwd || !path || !version) continue;
+      const file = await readBotJsonl(path, parent, version).catch(() => undefined);
+      if (!file) continue;
+      const header = parseTranscriptRow(file.head.split("\n", 1)[0]!);
+      if (header?.type === "session" && header.id === target.sessionId && header.cwd === target.cwd && matchesTranscriptRow(header, target)) matches.push(file);
+    }
+    if (matches.length !== 1) return;
+    const file = matches[0]!;
+    let partial = file.partial;
+    const rows = file.tail.split("\n").flatMap(line => {
+      const row = parseTranscriptRow(line);
+      if (!row && line.trim()) partial = true;
+      return row ? [row] : [];
+    });
+    if (!file.partial) rows.shift(); // Header has already been checked against the catalog version.
+    if (rows.some(row => row.type === "session" || !matchesTranscriptRow(row, target))) return;
+    const byId = new Map(rows.flatMap(row => typeof row.id === "string" ? [[row.id, row] as const] : []));
+    if (byId.size !== rows.filter(row => typeof row.id === "string").length) return;
+    if (rows.some(row => row.parentId != null && (typeof row.parentId !== "string" || !byId.has(row.parentId)))) partial = true;
+    const branch = [];
+    if (byId.size > 0) {
+      for (let row = [...byId.values()].at(-1); row;) {
+        // Follow the native leaf; physically newer rows need not extend the same branch.
+        branch.push(row);
+        byId.delete(row.id as string);
+        if (row.parentId == null) break;
+        row = typeof row.parentId === "string" ? byId.get(row.parentId) : undefined;
+        if (!row) partial = true;
+      }
+      branch.reverse();
+    } else branch.push(...rows); // Old transcripts without tree entries.
+    const messages = branch.flatMap(row => {
+      const msg = row.type === "message" ? transcriptMessage(row.message) : undefined;
+      return msg ? [msg] : [];
+    });
+    const first = partial ? undefined : messages.find(msg => msg.role === "user")?.text;
+    return { messages: messages.slice(-limit), availability: partial ? "partial" : "verified",
+      truncated: partial || messages.length > limit, firstMessage: first ?? null };
   }
 
   async lastExchange(sessionId: string, cwd: string, modifiedAt: number) {
@@ -331,6 +386,45 @@ export class ClaudeBackend implements AgentBackend {
       ...(file.name === undefined ? {} : { name: file.name }), ...(file.firstMessage === undefined ? {} : { firstMessage: file.firstMessage }),
       createdAt: file.createdAt, modifiedAt: file.modifiedAt, messageCount: 0, archived,
     }));
+  }
+
+  async readTranscript(target: { sessionId: string; cwd: string }, limit: number): Promise<NativeTranscript | undefined> {
+    const roots = this.#configDirs();
+    const [file] = await this.#options.catalog?.scan(roots, target.sessionId) ?? [];
+    if (!file || file.cwd !== target.cwd) return;
+    let saved;
+    for (const root of roots) {
+      saved = await readBotJsonl(file.path, join(root, "projects"), file.version).catch(() => undefined);
+      if (saved) break;
+    }
+    if (!saved || basename(saved.path) !== `${target.sessionId}.jsonl`) return;
+    const projection = new ClaudeTranscriptProjection();
+    let partial = saved.partial;
+    for (const line of saved.tail.split("\n")) {
+      const row = parseTranscriptRow(line);
+      if (!row) {
+        if (line.trim()) partial = true;
+        continue;
+      }
+      if (row.isSidechain === true) continue;
+      // Projection deliberately treats a missing anchor as a root. Track the
+      // raw edge before projection so we cannot advertise an intact snapshot.
+      if (row.parentUuid != null && (typeof row.parentUuid !== "string" || !projection.has(row.parentUuid))) partial = true;
+      if (!matchesTranscriptRow(row, target)) return;
+      projection.push(row);
+    }
+    if (projection.facts.cwd && projection.facts.cwd !== target.cwd) return;
+    const entries = new Map(projection.entries.map(entry => [entry.entryId, entry]));
+    const rows = [];
+    for (let id = projection.leafId; id !== null;) {
+      const entry = entries.get(id);
+      if (!entry) { partial = true; break; }
+      const msg = entry.type === "message" ? transcriptMessage(entry.data.message) : undefined;
+      if (msg) rows.push(msg);
+      id = entry.parentId;
+    }
+    return { messages: rows.slice(0, limit).reverse(), availability: partial ? "partial" : "verified",
+      truncated: partial || rows.length > limit, firstMessage: partial ? null : [...rows].reverse().find(msg => msg.role === "user")?.text ?? null };
   }
 
   async lastExchange(sessionId: string, cwd: string, modifiedAt: number) {
