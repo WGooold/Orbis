@@ -810,6 +810,31 @@ internal fun OrbisBotProjectDirsSection(
 internal fun botTopBarRuntimeTitle(runtime: RuntimeSummary, baseStatus: String): String =
     if (runtime.presentationStatus == "compacting") runtime.presentationTitle else baseStatus
 
+/**
+ * Resolves the top-bar model label and thinking badge in parity with iOS (`OrbisBotViews.swift`):
+ * - Live runtime `sessionModel` (`liveModelLabel` / `liveThinkingLevel`) always wins when present.
+ * - Snapshot `modelLabel` is shown only when the active engine/model is actually available
+ *   (`modelReady` for `orbis`, no unavailability reason for external engines).
+ * - Snapshot `thinkingLevel` is only a fallback for `orbis` when `modelReady == true` and a model label
+ *   is present (never exposing dummy `"off"` on unconfigured Orbis Bots or standby `"off"`/`"medium"`
+ *   placeholders on external engines like Codex/Claude/AGY/Pi).
+ */
+internal fun resolveBotTopBarModelAndThinking(
+    snap: HostBotSnapshotUi?,
+    liveModelLabel: String?,
+    liveThinkingLevel: String?,
+): Pair<String?, String?> {
+    val modelAvailable = snap?.let {
+        if (it.engineKind == "orbis") it.modelReady else it.externalEngineUnavailableReason() == null
+    } ?: true
+    val resolvedModel = liveModelLabel ?: snap?.modelLabel?.takeIf { modelAvailable }
+    val resolvedThinking = liveThinkingLevel
+        ?: snap?.thinkingLevel?.takeIf {
+            snap.engineKind == "orbis" && snap.modelReady && !resolvedModel.isNullOrBlank()
+        }
+    return resolvedModel to resolvedThinking
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun OrbisBotTopBar(
@@ -843,8 +868,11 @@ internal fun OrbisBotTopBar(
         (board?.runningCount ?: 0) > 0 || snap?.status == "running" || runtime?.status == "running" -> "running"
         else -> runtime?.status ?: snap?.status?.takeUnless { it == "needs_you" } ?: "idle"
     }
-    val resolvedModel = modelLabel ?: snap?.modelLabel
-    val resolvedThinking = thinkingLevel ?: snap?.thinkingLevel
+    val (resolvedModel, resolvedThinking) = resolveBotTopBarModelAndThinking(
+        snap = snap,
+        liveModelLabel = modelLabel,
+        liveThinkingLevel = thinkingLevel,
+    )
     val useInlineSwitcher = onOpenDrawer == null
     val canSwitchBots = useInlineSwitcher && snap != null && onSelectBot != null && (snap.bots.isNotEmpty() || onCreateBot != null)
     val otherBotNeedsAttention = snap?.bots?.any { it.id != snap.botId && it.needsYouCount > 0 } == true

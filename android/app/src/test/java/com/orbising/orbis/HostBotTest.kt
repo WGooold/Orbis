@@ -2264,4 +2264,77 @@ class HostBotTest {
         assertEquals("dismiss", dismissPayload["action"]?.jsonPrimitive?.content)
         assertNull(dismissPayload["optionIds"])
     }
+
+    @Test
+    fun resolveBotTopBarModelAndThinkingSuppressesStandbyExternalAndUnreadyFallbacks() {
+        val engines = listOf(
+            BotEngineOptionUi(kind = "orbis", label = "Orbis Bot", ready = true),
+            BotEngineOptionUi(kind = "codex", label = "Codex", ready = true),
+            BotEngineOptionUi(kind = "claude", label = "Claude Code", ready = false, reason = "未安装 CLI"),
+        )
+        val codexStandbySnap = HostBotSnapshotUi(
+            revision = 2,
+            enabled = true,
+            name = "Orbis Bot",
+            engineKind = "codex",
+            availableEngines = engines,
+            modelLabel = "Codex",
+            modelReady = true,
+            // Simulates both omitted wire thinkingLevel (parsed default "medium") and old Host v0.1.34 ("off").
+            thinkingLevel = "off",
+        )
+        assertEquals(
+            "Codex" to null,
+            resolveBotTopBarModelAndThinking(codexStandbySnap, liveModelLabel = null, liveThinkingLevel = null),
+        )
+        assertEquals(
+            "Codex" to null,
+            resolveBotTopBarModelAndThinking(
+                codexStandbySnap.copy(thinkingLevel = "medium"),
+                liveModelLabel = null,
+                liveThinkingLevel = null,
+            ),
+        )
+        // Live runtime sessionModel overrides once Codex session starts and reports actual model + effort.
+        assertEquals(
+            "gpt-5.4" to "high",
+            resolveBotTopBarModelAndThinking(codexStandbySnap, liveModelLabel = "gpt-5.4", liveThinkingLevel = "high"),
+        )
+
+        // Unready external engine hides snapshot modelLabel & thinkingLevel next to unavailability summary.
+        val unreadyClaudeSnap = codexStandbySnap.copy(engineKind = "claude", modelLabel = "Claude Code", modelReady = false)
+        assertEquals(
+            null to null,
+            resolveBotTopBarModelAndThinking(unreadyClaudeSnap, liveModelLabel = null, liveThinkingLevel = null),
+        )
+
+        // Unready Orbis engine (no provider credentials configured) never leaks dummy "off" or stale modelLabel.
+        val unreadyOrbisSnap = codexStandbySnap.copy(
+            engineKind = "orbis",
+            modelLabel = "stale/model",
+            modelReady = false,
+            thinkingLevel = "off",
+        )
+        assertEquals(
+            null to null,
+            resolveBotTopBarModelAndThinking(unreadyOrbisSnap, liveModelLabel = null, liveThinkingLevel = null),
+        )
+
+        // Ready Orbis engine displays configured modelLabel + thinkingLevel even before live sessionModel arrives,
+        // while optimistic uncached switch (modelLabel == null) avoids flashing a bare thinking badge.
+        val readyOrbisSnap = codexStandbySnap.copy(
+            engineKind = "orbis",
+            modelLabel = "Claude Sonnet 4.5",
+            modelReady = true,
+            thinkingLevel = "medium",
+        )
+        assertEquals(
+            "Claude Sonnet 4.5" to "medium",
+            resolveBotTopBarModelAndThinking(readyOrbisSnap, liveModelLabel = null, liveThinkingLevel = null),
+        )
+        assertEquals(
+            null to null,
+            resolveBotTopBarModelAndThinking(readyOrbisSnap.copy(modelLabel = null), liveModelLabel = null, liveThinkingLevel = null),
+        )
+    }
 }

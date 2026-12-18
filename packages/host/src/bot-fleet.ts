@@ -216,7 +216,7 @@ export class BotFleetManager {
       modelLabel: snap.modelLabel ?? null,
       modelReady: snap.modelReady,
       engineKind: snap.engineKind ?? "orbis",
-      thinkingLevel: snap.thinkingLevel,
+      ...(snap.thinkingLevel !== undefined ? { thinkingLevel: snap.thinkingLevel } : {}),
       decisionMode: snap.decisionMode,
       allowApprovalDelegation: snap.allowApprovalDelegation,
       runningCount: snap.runningCount,

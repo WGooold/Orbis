@@ -429,15 +429,19 @@ describe("BotManagedCodexSession (ADR-0115 Phase 2)", () => {
       expect(outcome).toEqual({ ok: true, outcome: "completed", text: "测试全部通过。" });
       expect(onBound).toHaveBeenCalledWith("codex-thread-1");
 
-      // Verify MCP bridge script & -c mcp_servers.orbis_bot.* args passed to CodexAppServer.
+      // Verify MCP bridge script, inline-table workspace trust, & -c mcp_servers.orbis_bot.* args passed to CodexAppServer.
       const bridgePath = join(botHome, "bin", "orbis-bot-mcp.cjs");
       const bridgeScript = await readFile(bridgePath, "utf8");
       expect(bridgeScript).toContain("secret-codex-mcp");
       expect(peer.serverOptionsLog[0]?.extraArgs?.some((a) => a.includes("mcp_servers.orbis_bot.command="))).toBe(true);
+      expect(peer.serverOptionsLog[0]?.extraArgs).toContain(`projects={${JSON.stringify(cwd)}={trust_level="trusted"}}`);
 
-      // Verify developerInstructions passed on thread/start.
+      // Verify developerInstructions and nested workspace trust config passed on thread/start.
       const startReq = peer.sent.find((m) => m.method === "thread/start");
       expect((startReq?.params as Record<string, unknown>)?.developerInstructions).toBe("You are the Codex Foreman");
+      expect((startReq?.params as Record<string, unknown>)?.config).toEqual({
+        projects: { [cwd]: { trust_level: "trusted" } },
+      });
 
       // Verify Orbis MCP elicitation was auto-accepted, while commandExecution surfaced interaction.requested.
       const mcpReply = peer.sent.find((m) => m.id === "srv-mcp-1");

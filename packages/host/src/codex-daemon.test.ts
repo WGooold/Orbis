@@ -10,7 +10,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { CodexAppServer, type CodexTransport } from "./codex-daemon.js";
+import { CodexAppServer, sanitizeCodexStderrLine, summarizeCodexStderr, type CodexTransport } from "./codex-daemon.js";
 
 type FakeTransportHarness = {
   transport: CodexTransport;
@@ -379,5 +379,122 @@ describe("CodexAppServer owned 模式启动", () => {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("surfaces sanitized stderr diagnostic summary when stdio codex app-server exits with code=1 without leaking secrets", async () => {
+    const logs: string[] = [];
+    const promise = CodexAppServer.create({
+      mode: "stdio",
+      log: (line) => logs.push(line),
+      resolveCli: async () => ({ command: process.execPath, prefixArgs: [] }),
+      spawnImpl: (command, _args, options) =>
+        spawn(
+          command,
+          [
+            "-e",
+            'process.stderr.write("\\x1b[31mError:\\x1b[0m invalid config flag Bearer sk-secret1234567890\\n"); process.exit(1);',
+          ],
+          options ?? { stdio: ["pipe", "pipe", "pipe"] },
+        ),
+    });
+    await expect(promise).rejects.toThrow(/codex app-server 已退出（code=1）：Error: invalid config flag/);
+    await expect(promise).rejects.not.toThrow(/sk-secret1234567890/);
+    expect(logs.join("\n")).not.toContain("sk-secret1234567890");
+  });
+
+  it("reassembles cross-chunk UTF-8 and split credentials on stderr, including trailing lines without newline", async () => {
+    const logs: string[] = [];
+    const script = [
+      'const msg = Buffer.from("Error: 配置解析失败 Bearer sk-splitsecret9876543210", "utf8");',
+      // Split right inside multi-byte UTF-8 ("配") and again inside the secret token ("sk-split" | "secret...")
+      "process.stderr.write(msg.subarray(0, 8));",
+      "setTimeout(() => {",
+      "  process.stderr.write(msg.subarray(8, 33));",
+      "  setTimeout(() => { process.stderr.write(msg.subarray(33)); process.exit(1); }, 10);",
+      "}, 10);",
+    ].join("\n");
+    const promise = CodexAppServer.create({
+      mode: "stdio",
+      log: (line) => logs.push(line),
+      resolveCli: async () => ({ command: process.execPath, prefixArgs: [] }),
+      spawnImpl: (command, _args, options) =>
+        spawn(command, ["-e", script], options ?? { stdio: ["pipe", "pipe", "pipe"] }),
+    });
+    await expect(promise).rejects.toThrow(/codex app-server 已退出（code=1）：Error: 配置解析失败 Bearer \[REDACTED\]/);
+    await expect(promise).rejects.not.toThrow(/splitsecret9876543210/);
+    expect(logs.join("\n")).not.toContain("splitsecret9876543210");
+  });
+
+  it("captures sanitized stderr summary in owned (--listen) mode when child exits immediately before healthz", async () => {
+    const promise = CodexAppServer.create({
+      mode: "owned",
+      resolveCli: async () => ({ command: process.execPath, prefixArgs: [] }),
+      spawnImpl: (command, _args, options) =>
+        spawn(
+          command,
+          [
+            "-e",
+            'process.stderr.write("Error: unknown configuration field `projects.*.orbis` api_key=\\"top secret\\"\\n"); process.exit(1);',
+          ],
+          options ?? { stdio: ["pipe", "pipe", "pipe"] },
+        ),
+    });
+    await expect(promise).rejects.toThrow(
+      /codex app-server 启动即退出（code=1）：Error: unknown configuration field `projects\.\*\.orbis` api_key=\[REDACTED\]/,
+    );
+    await expect(promise).rejects.not.toThrow(/top secret/);
+  });
+
+  it("ignores benign Codex 0.179.0 untrusted-folder startup ERROR banner and clears startup stderr after handshake", async () => {
+    expect(
+      summarizeCodexStderr([
+        "2026-12-18T17:31:30.608808Z ERROR codex_app_server: Project-local config, hooks, and exec policies are disabled in the following folders until the project is trusted, but skills still load.",
+        "1. /Users/wgooold/.codex",
+        "To load project-local config, hooks, and exec policies, add /Users/wgooold as a trusted project in /Users/wgooold/.codex/config.toml.",
+      ]),
+    ).toBeUndefined();
+
+    const script = [
+      'process.stderr.write("2026-12-18T17:31:30Z ERROR codex_app_server: Project-local config, hooks, and exec policies are disabled in the following folders until the project is trusted, but skills still load.\\n 1. /Users/wgooold/.codex\\n To load project-local config, hooks, and exec policies, add /Users/wgooold as a trusted project in /Users/wgooold/.codex/config.toml.\\n");',
+      'let buf = "";',
+      'process.stdin.on("data", chunk => {',
+      '  buf += chunk.toString("utf8");',
+      '  let idx;',
+      '  while ((idx = buf.indexOf("\\n")) >= 0) {',
+      '    const line = buf.slice(0, idx).trim(); buf = buf.slice(idx + 1);',
+      '    if (!line) continue;',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.method === "initialize") {',
+      '      process.stdout.write(JSON.stringify({ id: msg.id, result: {} }) + "\\n");',
+      '    } else if (msg.method === "hang") {',
+      '      process.kill(process.pid, "SIGTERM");',
+      '    }',
+      '  }',
+      '});',
+    ].join("\n");
+
+    const server = await CodexAppServer.create({
+      mode: "stdio",
+      resolveCli: async () => ({ command: process.execPath, prefixArgs: [] }),
+      spawnImpl: (command, _args, options) =>
+        spawn(command, ["-e", script], options ?? { stdio: ["pipe", "pipe", "pipe"] }),
+    });
+    await expect(server.request("hang", {})).rejects.toThrow(/^codex app-server 已退出（code=signal）$/);
+  });
+
+  it("redacts JSON/TOML/URL/prefix credentials without mangling TOML unexpected-token syntax errors", () => {
+    const redacted = sanitizeCodexStderrLine(
+      '{"api_key": "my secret value", "access_token":"tok_123"} https://u:p4ss@host/x?token=qtok99&ok=1 ghp_1234567890abcdef1234 AIzaSyA12345678901234567890',
+    );
+    expect(redacted).not.toContain("my secret value");
+    expect(redacted).not.toContain("tok_123");
+    expect(redacted).not.toContain("p4ss");
+    expect(redacted).not.toContain("qtok99");
+    expect(redacted).not.toContain("ghp_1234567890abcdef1234");
+    expect(redacted).not.toContain("AIzaSyA12345678901234567890");
+    expect(redacted).toContain("&ok=1");
+
+    const syntaxErr = sanitizeCodexStderrLine('TOML parse error at line 1: unexpected token: "="');
+    expect(syntaxErr).toBe('TOML parse error at line 1: unexpected token: "="');
   });
 });

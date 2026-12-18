@@ -112,7 +112,7 @@ describe("macOS terminal launch", () => {
     expect(script).toContain(`cd -- '${workspace.replaceAll("'", "'\\''")}' || exit 1`);
     expect(script).toContain("exec /usr/bin/env '-u' 'CODEX_INTERNAL_ORIGINATOR_OVERRIDE'");
     expect(script).toContain("'/Orbis Tools/node' '/User'\\''s tools/$HOME;codex.js' '-c' 'check_for_update_on_startup=false' '-c' "
-      + `'${(`projects.${JSON.stringify(workspace)}.trust_level="trusted"`).replaceAll("'", "'\\''")}'`);
+      + `'${(`projects={${JSON.stringify(workspace)}={trust_level="trusted"}}`).replaceAll("'", "'\\''")}'`);
     expect(script).toContain('rm -f -- "$0"');
     expect(script).not.toContain("must-not-appear-in-launch-file");
     expect(options).toMatchObject({ stdio: "ignore", cwd: workspace, timeout: 15_000 });

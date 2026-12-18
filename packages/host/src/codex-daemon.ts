@@ -121,9 +121,99 @@ const responseSizes = new WeakMap<object, number>();
 export const codexResponseBytes = (response: unknown): number | undefined =>
   response !== null && typeof response === "object" ? responseSizes.get(response) : undefined;
 
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+const ANSI_ESCAPE_RE = new RegExp(
+  `${ESC}\\[[0-?]*[ -/]*[@-~]|${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`,
+  "g",
+);
+
+export function sanitizeCodexStderrLine(raw: string): string {
+  return raw
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^/\s@]+(@)/gi, "$1[REDACTED]$2")
+    .replace(/\b(Bearer|Basic)\s+(?:"[^"]+"|'[^']+'|[A-Za-z0-9._~+/=-]{6,})/gi, "$1 [REDACTED]")
+    .replace(
+      /\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)/g,
+      "[REDACTED]",
+    )
+    .replace(
+      /(["']?(?:[A-Za-z0-9_-]*?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?secret|password|passwd|authorization)|(?<!(?:unexpected|expected|invalid|unknown)\s)(?:token|secret))["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s"',;&}\]]+)/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function summarizeCodexStderr(lines: readonly string[]): string | undefined {
+  if (lines.length === 0) return undefined;
+  const meaningful: string[] = [];
+  let inUntrustedFolderList = false;
+  for (const line of lines) {
+    if (line.length === 0) continue;
+    if (
+      /Project-local config, hooks, and exec policies are disabled in the following folders until the project is trusted/i.test(
+        line,
+      )
+    ) {
+      inUntrustedFolderList = true;
+      continue;
+    }
+    if (inUntrustedFolderList) {
+      if (/^\d+\.\s+\S+/.test(line)) continue;
+      if (/^To load project-local config, hooks, and exec policies, add .+ as a trusted project in /i.test(line)) {
+        inUntrustedFolderList = false;
+        continue;
+      }
+      inUntrustedFolderList = false;
+    }
+    if (
+      /Codex is ignoring \d+ unrecognized configuration setting/i.test(line) ||
+      /\bis ignored\.$/i.test(line) ||
+      /^To load project-local config, hooks, and exec policies, add .+ as a trusted project in /i.test(line)
+    ) {
+      continue;
+    }
+    meaningful.push(line);
+  }
+  const picked =
+    [...meaningful].reverse().find((line) => /\b(?:error|fatal|panic|panicked|invalid|unknown configuration)\b/i.test(line)) ??
+    meaningful.at(-1);
+  return picked ? picked.slice(0, 220) : undefined;
+}
+
+function waitForStderrDrain(
+  stream: (NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean }) | null | undefined,
+  maxWaitMs = 50,
+): Promise<void> {
+  if (!stream || stream.readableEnded || stream.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      stream.removeListener("end", finish);
+      stream.removeListener("close", finish);
+      stream.removeListener("error", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, maxWaitMs);
+    timer.unref?.();
+    stream.once("end", finish);
+    stream.once("close", finish);
+    stream.once("error", finish);
+  });
+}
+
+const MAX_STDERR_LINE_BUFFER_CHARS = 4096;
+
 export class CodexAppServer {
   readonly #options: CodexAppServerOptions;
   readonly #pending = new Map<string | number, PendingRequest>();
+  readonly #recentStderr: string[] = [];
+  readonly #stderrDecoder = new StringDecoder("utf8");
+  #stderrLineBuffer = "";
   #child: { process: ChildProcess; closed: Promise<void> } | undefined;
   #transport: CodexTransport | undefined;
   #endpoint: string | undefined;
@@ -180,11 +270,17 @@ export class CodexAppServer {
         if (options.endpoint === undefined || options.endpoint.length === 0) throw new Error("external app-server 缺少端点");
         server.#transport = await wsTransport(options.endpoint, timeoutMs);
       } else if (options.mode === "desktop") {
-        server.#transport = await desktopTransport(options);
+        server.#transport = await desktopTransport(options, (chunk, tag) => server.#ingestStderrChunk(chunk, tag));
       } else if (options.mode === "stdio") {
         const cli = options.resolveCli ? await options.resolveCli() : await resolveCodexCommand();
         server.#codexCommand = { command: cli.command, prefixArgs: [...cli.prefixArgs] };
-        server.#transport = await spawnedStdioTransport(cli, ["app-server", "-c", "thread_unload_delay_secs=0", ...(options.extraArgs ?? [])], options, "codex:stdio");
+        server.#transport = await spawnedStdioTransport(
+          cli,
+          ["app-server", "-c", "thread_unload_delay_secs=0", ...(options.extraArgs ?? [])],
+          options,
+          "codex:stdio",
+          (chunk, tag) => server.#ingestStderrChunk(chunk, tag),
+        );
       } else {
         const { command, prefixArgs } = options.resolveCli ? await options.resolveCli() : await resolveCodexCommand();
         server.#codexCommand = { command, prefixArgs: [...prefixArgs] };
@@ -207,7 +303,12 @@ export class CodexAppServer {
         // codex 不在 PATH（ENOENT）或一启动就退出：立刻失败，别空等 healthz 超时。
         const spawnFailed = new Promise<never>((_, reject) => {
           child.once("error", error => reject(new Error(`无法启动 codex app-server：${error.message}`)));
-          child.once("exit", code => reject(new Error(`codex app-server 启动即退出（code=${code ?? "signal"}）`)));
+          child.once("exit", code => {
+            void waitForStderrDrain(child.stderr).then(() => {
+              const detail = server.#stderrSummary();
+              reject(new Error(`codex app-server 启动即退出（code=${code ?? "signal"}）${detail ? `：${detail}` : ""}`));
+            });
+          });
         });
         spawnFailed.catch(() => undefined);
         // Spawn may fail before /healthz is reachable (for example, Codex is not installed).
@@ -239,6 +340,8 @@ export class CodexAppServer {
         server.#historyHome = await realpath(home).then(async path => (await stat(path)).isDirectory() ? path : undefined).catch(() => undefined);
       }
       if (server.#closed) throw new Error("codex app-server 初始化期间已退出");
+      // Clear startup-time warnings so they never pollute a later runtime crash or signal exit.
+      server.#clearStartupStderr();
       return server;
     } catch (error) {
       await server.stop();
@@ -274,12 +377,67 @@ export class CodexAppServer {
     }
   }
 
+  #stderrLogTag = "codex";
+
+  #emitSanitizedStderrLine(rawLine: string): void {
+    const cleaned = sanitizeCodexStderrLine(rawLine);
+    if (!cleaned) return;
+    this.#recentStderr.push(cleaned);
+    if (this.#recentStderr.length > 16) this.#recentStderr.shift();
+    const maxLen = this.#stderrLogTag === "codex" ? 500 : 300;
+    this.#options.log?.(`[${this.#stderrLogTag}] ${cleaned.slice(0, maxLen)}`);
+    if (
+      this.#stderrLogTag === "codex" &&
+      /windows sandbox|setup refresh had errors|helper_unknown_error/i.test(cleaned)
+    ) {
+      this.onDiagnostic?.(cleaned);
+    }
+  }
+
+  #ingestStderrChunk(chunk: Buffer | string, logTag = "codex"): void {
+    this.#stderrLogTag = logTag;
+    const decoded = typeof chunk === "string" ? chunk : this.#stderrDecoder.write(chunk);
+    this.#stderrLineBuffer += decoded;
+    let newlineIndex = this.#stderrLineBuffer.indexOf("\n");
+    while (newlineIndex >= 0) {
+      const line = this.#stderrLineBuffer.slice(0, newlineIndex).replace(/\r$/, "");
+      this.#stderrLineBuffer = this.#stderrLineBuffer.slice(newlineIndex + 1);
+      this.#emitSanitizedStderrLine(line);
+      newlineIndex = this.#stderrLineBuffer.indexOf("\n");
+    }
+    while (this.#stderrLineBuffer.length > MAX_STDERR_LINE_BUFFER_CHARS) {
+      const slice = this.#stderrLineBuffer.slice(0, MAX_STDERR_LINE_BUFFER_CHARS);
+      this.#stderrLineBuffer = this.#stderrLineBuffer.slice(MAX_STDERR_LINE_BUFFER_CHARS);
+      this.#emitSanitizedStderrLine(slice);
+    }
+  }
+
+  #flushStderr(): void {
+    const tail = this.#stderrDecoder.end();
+    if (tail) this.#stderrLineBuffer += tail;
+    if (this.#stderrLineBuffer.length > 0) {
+      const remaining = this.#stderrLineBuffer;
+      this.#stderrLineBuffer = "";
+      for (const line of remaining.split(/\r?\n/)) {
+        this.#emitSanitizedStderrLine(line);
+      }
+    }
+  }
+
+  #clearStartupStderr(): void {
+    this.#recentStderr.length = 0;
+    this.#stderrLineBuffer = "";
+  }
+
+  #stderrSummary(): string | undefined {
+    this.#flushStderr();
+    return summarizeCodexStderr(this.#recentStderr);
+  }
+
   /** 自有终端 app-server 的 RPC 走 WS；其 stdout/stderr 只当日志看。 */
   #attachChildLogging(child: ChildProcess): void {
     (child.stderr ?? process.stdin).on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8").trim();
-      if (text.length > 0) this.#options.log?.(`[codex] ${text.slice(0, 500)}`);
-      if (/windows sandbox|setup refresh had errors|helper_unknown_error/i.test(text)) this.onDiagnostic?.(text);
+      this.#ingestStderrChunk(chunk, "codex");
     });
     (child.stdout ?? process.stdin).on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8").trim();
@@ -291,7 +449,7 @@ export class CodexAppServer {
       this.#handleClosed(null);
     });
     child.on("exit", (code) => {
-      this.#handleClosed(code);
+      void waitForStderrDrain(child.stderr).then(() => this.#handleClosed(code));
     });
   }
 
@@ -317,7 +475,8 @@ export class CodexAppServer {
 
   #handleClosed(code: number | null): void {
     if (this.#closed) return;
-    this.#rejectAll(new Error(`codex app-server 已退出（code=${code ?? "signal"}）`));
+    const detail = code !== 0 ? this.#stderrSummary() : undefined;
+    this.#rejectAll(new Error(`codex app-server 已退出（code=${code ?? "signal"}）${detail ? `：${detail}` : ""}`));
     void this.stop().catch(error => this.#options.log?.(`codex app-server 收尾失败：${String(error)}`));
     (this.onExit ?? this.#options.onExit)?.(code);
   }
@@ -537,9 +696,12 @@ function wsTransport(url: string, timeoutMs: number): Promise<CodexTransport> {
   });
 }
 
-async function desktopTransport(options: CodexAppServerOptions): Promise<CodexTransport> {
+async function desktopTransport(
+  options: CodexAppServerOptions,
+  onStderr?: (chunk: Buffer, logTag: string) => void,
+): Promise<CodexTransport> {
   const cli = options.resolveCli ? await options.resolveCli() : await resolveCodexCommand();
-  return spawnedStdioTransport(cli, ["app-server", "proxy"], options, "codex:proxy");
+  return spawnedStdioTransport(cli, ["app-server", "proxy"], options, "codex:proxy", onStderr);
 }
 
 async function spawnedStdioTransport(
@@ -547,6 +709,7 @@ async function spawnedStdioTransport(
   subArgs: readonly string[],
   options: CodexAppServerOptions,
   logTag: string,
+  onStderr?: (chunk: Buffer, logTag: string) => void,
 ): Promise<CodexTransport> {
   const env = options.env ?? (options.mode === "stdio" ? codexTerminalEnvironment() : undefined);
   const invocation = agentInvocation(cli, subArgs, env);
@@ -563,7 +726,19 @@ async function spawnedStdioTransport(
     void stopAgentProcess(child, env ?? process.env, tree);
     throw new Error(`${logTag} 未提供 stdio 通道`);
   }
-  child.stderr?.on("data", (chunk: Buffer) => options.log?.(`[${logTag}] ${chunk.toString("utf8").trim().slice(0, 300)}`));
+  child.stderr?.on("data", (chunk: Buffer) => {
+    if (onStderr) {
+      onStderr(chunk, logTag);
+      return;
+    }
+    const sanitized = chunk
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map(sanitizeCodexStderrLine)
+      .filter(Boolean)
+      .join(" | ");
+    if (sanitized.length > 0) options.log?.(`[${logTag}] ${sanitized.slice(0, 300)}`);
+  });
 
   // Newline-delimited JSON frames over stdio (used by both Desktop proxy and headless stdio app-server).
   const messageHandlers: Array<(text: string) => void> = [];

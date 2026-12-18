@@ -4763,7 +4763,7 @@ export class BotManager {
     let modelReady: boolean;
     let thinkingSnapshot: {
       supportedThinkingLevels: BotThinkingLevel[];
-      thinkingLevel: BotThinkingLevel;
+      thinkingLevel?: BotThinkingLevel;
     };
     if (engineKind === "orbis") {
       modelLabel = modelProbe.ready ? modelProbe.modelLabel : (ledger.modelId ?? null);
@@ -4786,7 +4786,7 @@ export class BotManager {
       const parsedCurrent = BotThinkingLevelSchema.safeParse(cachedCaps.currentThinking ?? ledger.engineThinking);
       thinkingSnapshot = {
         supportedThinkingLevels: supported,
-        thinkingLevel: parsedCurrent.success ? parsedCurrent.data : "off",
+        ...(parsedCurrent.success ? { thinkingLevel: parsedCurrent.data } : {}),
       };
     }
     const knownDirectories = cb

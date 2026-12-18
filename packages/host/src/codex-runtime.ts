@@ -83,7 +83,7 @@ import { codexTranscriptItem, isCodexSubagentSource, projectCodexRollout, readCo
 import { CODEX_DESKTOP_RUNTIME_ID, CODEX_RUNTIME_ID, CodexAppServer, CodexRequestError, isDesktopAppServer, type CodexCommand, type CodexServerRequest } from "./codex-daemon.js";
 import { describeError } from "./describe-error.js";
 import { openWindowsConsole, type WindowsConsoleRequest } from "./windows-console.js";
-import { CODEX_STARTUP_ARGS, prepareCodexWorkspace, codexWorkspaceTrustKey } from "./agent-startup.js";
+import { CODEX_STARTUP_ARGS, prepareCodexWorkspace, codexWorkspaceTrustConfig } from "./agent-startup.js";
 import { localHostname } from "./sessions.js";
 import { CODEX_MCP_REQUEST, codexDecline, object, prepareCodexInteraction, type CodexInteraction } from "./codex-interactions.js";
 import { CodexAsyncInputs, codexAsyncQuestionText, codexQuestionReplyText } from "./codex-async-input.js";
@@ -2312,8 +2312,16 @@ export class CodexRuntime implements AgentBackend {
       }
     }
     const initial = selection === undefined ? {} : this.#configurationStart(selection);
+    const initialConfig = object(initial.config);
     const params = target.type === "resume" ? { threadId: target.sessionId }
-      : { cwd: target.cwd, ...initial, config: { ...object(initial.config), [codexWorkspaceTrustKey(target.cwd)]: "trusted" } };
+      : {
+          cwd: target.cwd,
+          ...initial,
+          config: {
+            ...initialConfig,
+            projects: { ...object(initialConfig.projects), ...codexWorkspaceTrustConfig(target.cwd).projects },
+          },
+        };
     context?.requireCurrent?.();
     let result = (await this.#requestWriter(method, params, target.type === "resume", context).catch(error => {
       if (!requestFull) throw error;
@@ -5963,6 +5971,12 @@ export class CodexRuntime implements AgentBackend {
     }
 
     if (!threadResult) {
+      let workspaceTrust: { projects?: Record<string, { trust_level: "trusted" }> } = {};
+      try {
+        workspaceTrust = codexWorkspaceTrustConfig(options.cwd);
+      } catch {
+        // Root/homedir cannot be scoped as a single trusted project entry.
+      }
       const startParams: Record<string, unknown> = {
         cwd: options.cwd,
         ...(options.developerInstructions ? { developerInstructions: options.developerInstructions } : {}),
@@ -5970,7 +5984,7 @@ export class CodexRuntime implements AgentBackend {
         ...(options.initialSandbox ? { sandbox: options.initialSandbox } : {}),
         ...(options.initialApprovalPolicy ? { approvalPolicy: options.initialApprovalPolicy } : {}),
         config: {
-          [codexWorkspaceTrustKey(options.cwd)]: "trusted",
+          ...workspaceTrust,
           ...(options.initialThinking ? { model_reasoning_effort: options.initialThinking } : {}),
         },
       };

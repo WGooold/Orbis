@@ -403,12 +403,25 @@ describe("Multi-Engine Bot Backends (Wave 3 Host Integration)", () => {
     // All 4 non-orbis bots were instantiated via host createEngineAdapter seam.
     expect(adapters.map((a) => a.kind)).toEqual(["claude", "codex", "agy", "pi"]);
 
-    // BotSummary list includes accurate engineKind for every bot.
+    // BotSummary list includes accurate engineKind for every bot, and omits unconfirmed standby thinkingLevel for external engines.
     const enriched = HostBotSnapshotSchema.parse(await fleet.read("default"));
     for (const kind of BOT_ENGINE_KINDS) {
       const summary = enriched.bots?.find((b) => b.id === createdIds[kind]);
       expect(summary?.engineKind).toBe(kind);
     }
+
+    // External engine without reported/persisted thinking omits thinkingLevel instead of fabricating "off".
+    const standbyHarness = await createMultiEngineHarness({
+      adapterOverrides: () => ({ currentThinking: null }),
+    });
+    const codexCreated = await standbyHarness.fleet.create({ name: "StandbyCodex", engineKind: "codex" });
+    const standbySnap = HostBotSnapshotSchema.parse(codexCreated.snapshot);
+    expect(standbySnap.thinkingLevel).toBeUndefined();
+    expect("thinkingLevel" in (standbySnap as Record<string, unknown>)).toBe(false);
+    const standbySummaries = await standbyHarness.fleet.listSummaries();
+    const codexSummary = standbySummaries.find((b) => b.id === standbySnap.botId);
+    expect(codexSummary?.thinkingLevel).toBeUndefined();
+    expect("thinkingLevel" in (codexSummary as Record<string, unknown>)).toBe(false);
   });
 
   // A native binding can arrive just before reset enqueues its ledger write,
