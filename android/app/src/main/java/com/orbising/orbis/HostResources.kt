@@ -1,6 +1,7 @@
 package com.orbising.orbis
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -19,6 +20,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -541,7 +544,6 @@ fun ResourceManagerScreen(
                         L10n.tr("电脑尚未连接，连接后可查看实时进程、内存与 CPU 占用。"),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
                     )
                 }
                 return@Column
@@ -552,7 +554,6 @@ fun ResourceManagerScreen(
                         L10n.tr("请将电脑上的 Orbis 更新到支持资源管理的版本。"),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(16.dp),
                     )
                 }
                 return@Column
@@ -561,12 +562,17 @@ fun ResourceManagerScreen(
             if (!errorMessage.isNullOrBlank()) {
                 SettingsGroup(L10n.tr("提示")) {
                     Row(
-                        Modifier.fillMaxWidth().padding(14.dp),
+                        Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text(errorMessage, color = palette.danger, style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                        TextButton(onClick = onDismissError, modifier = Modifier.heightIn(min = 48.dp)) { Text(L10n.tr("关闭")) }
+                        ResourceActionButton(
+                            label = L10n.tr("关闭"),
+                            color = MaterialTheme.colorScheme.primary,
+                            enabled = true,
+                            onClick = onDismissError,
+                        )
                     }
                 }
             }
@@ -581,7 +587,6 @@ fun ResourceManagerScreen(
                             if (loading) L10n.tr("正在读取电脑资源占用…") else L10n.tr("暂无资源采样数据"),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(16.dp),
                         )
                     }
                 }
@@ -590,22 +595,24 @@ fun ResourceManagerScreen(
 
             // Mode Tabs (`资源` / `进程`)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilterChip(
+                ResourceModePill(
+                    label = L10n.tr("资源"),
                     selected = activeTab == "resources",
                     onClick = { activeTab = "resources" },
-                    label = { Text(L10n.tr("资源")) },
-                    modifier = Modifier.heightIn(min = 48.dp),
                 )
-                FilterChip(
+                ResourceModePill(
+                    label = if (snap.processes.isNotEmpty()) "${L10n.tr("进程")} ${snap.processes.size}" else L10n.tr("进程"),
                     selected = activeTab == "processes",
                     onClick = { activeTab = "processes" },
-                    label = { Text(if (snap.processes.isNotEmpty()) "${L10n.tr("进程")} ${snap.processes.size}" else L10n.tr("进程")) },
-                    modifier = Modifier.heightIn(min = 48.dp),
                 )
                 Spacer(Modifier.weight(1f))
                 if (snap.orphanCount > 0) {
-                    TextButton(
+                    ResourceActionButton(
+                        label = "${L10n.tr("清理孤儿")} (${snap.orphanCount})",
+                        color = palette.warning,
                         enabled = !actionBusy,
+                        style = MaterialTheme.typography.labelLarge.merge(tabularStyle),
+                        fontWeight = FontWeight.SemiBold,
                         onClick = {
                             pendingConfirm = PendingResourceConfirmation(
                                 title = L10n.tr("清理 {0} 个孤儿进程？", snap.orphanCount.toString()),
@@ -613,10 +620,7 @@ fun ResourceManagerScreen(
                                 action = buildJsonObject { put("kind", "cleanup_orphans") },
                             )
                         },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Text("${L10n.tr("清理孤儿")} (${snap.orphanCount})", color = palette.warning, style = tabularStyle)
-                    }
+                    )
                 }
             }
 
@@ -629,18 +633,22 @@ fun ResourceManagerScreen(
                 else -> "RSS"
             }
             SettingsGroup("${L10n.tr("内存与 CPU")} ($metricName)") {
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Bottom) {
-                        Column {
+                        Column(Modifier.weight(1f)) {
                             Text(
                                 formatResourceBytes(sum.trackedBytes),
                                 style = MaterialTheme.typography.headlineSmall.merge(tabularStyle),
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                             Text(
                                 "${L10n.tr("物理内存")} ${formatResourceBytes(sum.totalBytes)}  ${L10n.tr("可用")} ${formatResourceBytes(sum.availableBytes)}",
                                 style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Column(horizontalAlignment = Alignment.End) {
@@ -648,11 +656,15 @@ fun ResourceManagerScreen(
                                 "CPU ${formatResourceCpu(sum.totalCpuPercent)}",
                                 style = MaterialTheme.typography.titleSmall.merge(tabularStyle),
                                 fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                             Text(
                                 "${sum.cpuCores} ${L10n.tr("核")}",
                                 style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     }
@@ -688,17 +700,19 @@ fun ResourceManagerScreen(
                 val agentGroups = remember(snap) { snap.resolvedAgentGroups() }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     listOf("memory" to L10n.tr("内存"), "cpu" to "CPU", "name" to L10n.tr("名称")).forEach { (key, label) ->
-                        FilterChip(
+                        ResourceModePill(
+                            label = label,
                             selected = sortKey == key,
                             onClick = { sortKey = key },
-                            label = { Text(label) },
-                            modifier = Modifier.heightIn(min = 48.dp),
                         )
                     }
                     Spacer(Modifier.weight(1f))
                     if (agentGroups.isNotEmpty()) {
-                        TextButton(
+                        ResourceActionButton(
+                            label = L10n.tr("全部结束"),
+                            color = palette.danger,
                             enabled = !actionBusy,
+                            fontWeight = FontWeight.SemiBold,
                             onClick = {
                                 pendingConfirm = PendingResourceConfirmation(
                                     title = L10n.tr("结束全部受管会话？"),
@@ -706,10 +720,7 @@ fun ResourceManagerScreen(
                                     action = buildJsonObject { put("kind", "terminate_all_managed") },
                                 )
                             },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Text(L10n.tr("全部结束"), color = palette.danger)
-                        }
+                        )
                     }
                 }
 
@@ -725,21 +736,25 @@ fun ResourceManagerScreen(
                     }
                 }
 
-                SettingsGroup(L10n.tr("Agent 与进程")) {
-                    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                SettingsGroup(L10n.tr("Agent 与进程"), padding = 0.dp, spacing = 0.dp) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                         if (sortedGroups.isEmpty()) {
                             Text(
                                 L10n.tr("当前无活跃 Agent 会话或受管终端进程"),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                                modifier = Modifier.padding(vertical = 8.dp),
                             )
                         }
-                        sortedGroups.forEach { group ->
+                        sortedGroups.forEachIndexed { index, group ->
+                            if (index > 0) ResourceRowDivider()
                             val hasChildren = group.sessions.isNotEmpty() || group.processes.isNotEmpty()
                             val expanded = expandedIds[group.id] ?: true
                             val svc = group.primaryService
                             val hasMetrics = group.hasLocalMetrics
+                            val hasSparkline = hasMetrics && group.history.size >= 2
+                            val hasServiceActions = svc != null && (svc.canRestart || svc.canTerminate)
+                            val showSecondaryRow = hasSparkline || hasServiceActions
                             val subtitle = remember(group) {
                                 buildList {
                                     if (group.isTerminalGroup) {
@@ -758,25 +773,23 @@ fun ResourceManagerScreen(
                                     }
                                 }.joinToString(" · ")
                             }
-                            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+                            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                // Primary row: brand icon + name/subtitle + right-aligned metrics/badge (+ chevron)
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
-                                        .let { m -> if (hasChildren) m.clickable { expandedIds = expandedIds + (group.id to !expanded) } else m },
+                                        .let { m -> if (hasChildren) m.clickable { expandedIds = expandedIds + (group.id to !expanded) } else m }
+                                        .padding(vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    Icon(
-                                        if (group.isTerminalGroup) OrbisSymbols.Terminal else OrbisSymbols.Computer,
-                                        contentDescription = null,
-                                        tint = if (group.isTerminalGroup) palette.warning else MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Column(Modifier.weight(1f)) {
+                                    ResourceGroupIcon(group, palette)
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         Text(
                                             if (group.isTerminalGroup) L10n.tr("终端与孤儿进程") else group.label,
                                             style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -790,58 +803,100 @@ fun ResourceManagerScreen(
                                             )
                                         }
                                     }
-                                    if (hasMetrics) {
-                                        ResourceSparkline(group.history, if (group.isTerminalGroup) palette.warning else MaterialTheme.colorScheme.primary)
-                                    }
                                     Column(horizontalAlignment = Alignment.End) {
                                         if (hasMetrics) {
-                                            Text(formatResourceBytes(group.memoryBytes), style = MaterialTheme.typography.labelLarge.merge(tabularStyle), fontWeight = FontWeight.SemiBold)
-                                            Text(formatResourceCpu(group.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                            Text(
+                                                formatResourceBytes(group.memoryBytes),
+                                                style = MaterialTheme.typography.labelLarge.merge(tabularStyle),
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                            Text(
+                                                formatResourceCpu(group.cpuPercent),
+                                                style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
                                         } else {
                                             Text(
                                                 group.fallbackBadgeText(),
                                                 style = MaterialTheme.typography.labelMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                softWrap = false,
                                             )
                                         }
                                     }
-                                    if (svc != null && svc.canRestart) {
-                                        TextButton(
-                                            enabled = !actionBusy,
-                                            onClick = {
-                                                pendingConfirm = PendingResourceConfirmation(
-                                                    title = L10n.tr("重启 {0}？", svc.label),
-                                                    detail = L10n.tr("重启期间相关会话连接会短暂重连。"),
-                                                    action = buildJsonObject {
-                                                        put("kind", "restart_service")
-                                                        put("serviceId", svc.id)
-                                                    },
-                                                    destructive = false,
-                                                )
-                                            },
-                                            modifier = Modifier.heightIn(min = 48.dp),
-                                        ) { Text(L10n.tr("重启")) }
+                                    if (hasChildren) {
+                                        Icon(
+                                            if (expanded) OrbisSymbols.KeyboardArrowDown else OrbisSymbols.ChevronRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
                                     }
-                                    if (svc != null && svc.canTerminate) {
-                                        TextButton(
-                                            enabled = !actionBusy,
-                                            onClick = {
-                                                pendingConfirm = PendingResourceConfirmation(
-                                                    title = L10n.tr("结束 {0}？", svc.label),
-                                                    detail = L10n.tr("停止后将在下次打开会话时按需启动。"),
-                                                    action = buildJsonObject {
-                                                        put("kind", "terminate_service")
-                                                        put("serviceId", svc.id)
-                                                    },
-                                                )
-                                            },
-                                            modifier = Modifier.heightIn(min = 48.dp),
-                                        ) { Text(L10n.tr("结束"), color = palette.danger) }
+                                }
+
+                                // Secondary row: sparkline trend + service action buttons (never crowds group title)
+                                if (showSecondaryRow) {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 28.dp)
+                                            .let { m -> if (hasServiceActions) m else m.padding(bottom = 4.dp) },
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        if (hasSparkline) {
+                                            ResourceSparkline(
+                                                values = group.history,
+                                                color = if (group.isTerminalGroup) palette.warning else MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(width = 88.dp, height = 20.dp),
+                                            )
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        if (svc != null && svc.canRestart) {
+                                            ResourceActionButton(
+                                                label = L10n.tr("重启"),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                enabled = !actionBusy,
+                                                onClick = {
+                                                    pendingConfirm = PendingResourceConfirmation(
+                                                        title = L10n.tr("重启 {0}？", svc.label),
+                                                        detail = L10n.tr("重启期间相关会话连接会短暂重连。"),
+                                                        action = buildJsonObject {
+                                                            put("kind", "restart_service")
+                                                            put("serviceId", svc.id)
+                                                        },
+                                                        destructive = false,
+                                                    )
+                                                },
+                                            )
+                                        }
+                                        if (svc != null && svc.canTerminate) {
+                                            ResourceActionButton(
+                                                label = L10n.tr("结束"),
+                                                color = palette.danger,
+                                                enabled = !actionBusy,
+                                                onClick = {
+                                                    pendingConfirm = PendingResourceConfirmation(
+                                                        title = L10n.tr("结束 {0}？", svc.label),
+                                                        detail = L10n.tr("停止后将在下次打开会话时按需启动。"),
+                                                        action = buildJsonObject {
+                                                            put("kind", "terminate_service")
+                                                            put("serviceId", svc.id)
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        }
                                     }
                                 }
 
                                 if (hasChildren && expanded) {
-                                    Column(Modifier.padding(start = 24.dp, top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Column(Modifier.padding(start = 28.dp, top = 2.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                         group.sessions.forEach { sess ->
                                             val wsName = remember(sess.cwd) {
                                                 sess.cwd.replace('\\', '/').trimEnd('/').substringAfterLast('/', "")
@@ -876,12 +931,25 @@ fun ResourceManagerScreen(
                                                 }
                                                 if (sess.pid != null) {
                                                     Column(horizontalAlignment = Alignment.End) {
-                                                        Text(formatResourceBytes(sess.memoryBytes), style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
-                                                        Text(formatResourceCpu(sess.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                        Text(
+                                                            formatResourceBytes(sess.memoryBytes),
+                                                            style = MaterialTheme.typography.labelMedium.merge(tabularStyle),
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                        )
+                                                        Text(
+                                                            formatResourceCpu(sess.cpuPercent),
+                                                            style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            softWrap = false,
+                                                        )
                                                     }
                                                 }
                                                 if (sess.canTerminate) {
-                                                    TextButton(
+                                                    ResourceActionButton(
+                                                        label = L10n.tr("结束"),
+                                                        color = palette.danger,
                                                         enabled = !actionBusy,
                                                         onClick = {
                                                             pendingConfirm = PendingResourceConfirmation(
@@ -895,8 +963,7 @@ fun ResourceManagerScreen(
                                                                 },
                                                             )
                                                         },
-                                                        modifier = Modifier.heightIn(min = 48.dp),
-                                                    ) { Text(L10n.tr("结束"), color = palette.danger) }
+                                                    )
                                                 }
                                             }
                                         }
@@ -919,11 +986,24 @@ fun ResourceManagerScreen(
                                                     )
                                                 }
                                                 Column(horizontalAlignment = Alignment.End) {
-                                                    Text(formatResourceBytes(proc.memoryBytes), style = MaterialTheme.typography.labelMedium.merge(tabularStyle))
-                                                    Text(formatResourceCpu(proc.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    Text(
+                                                        formatResourceBytes(proc.memoryBytes),
+                                                        style = MaterialTheme.typography.labelMedium.merge(tabularStyle),
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
+                                                    Text(
+                                                        formatResourceCpu(proc.cpuPercent),
+                                                        style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1,
+                                                        softWrap = false,
+                                                    )
                                                 }
                                                 if (proc.canTerminate) {
-                                                    TextButton(
+                                                    ResourceActionButton(
+                                                        label = L10n.tr("结束"),
+                                                        color = palette.danger,
                                                         enabled = !actionBusy,
                                                         onClick = {
                                                             pendingConfirm = PendingResourceConfirmation(
@@ -936,8 +1016,7 @@ fun ResourceManagerScreen(
                                                                 },
                                                             )
                                                         },
-                                                        modifier = Modifier.heightIn(min = 48.dp),
-                                                    ) { Text(L10n.tr("结束"), color = palette.danger) }
+                                                    )
                                                 }
                                             }
                                         }
@@ -948,7 +1027,7 @@ fun ResourceManagerScreen(
                     }
                 }
 
-                SettingsGroup(L10n.tr("电脑端自身占用")) {
+                SettingsGroup(L10n.tr("电脑端自身占用"), padding = 0.dp, spacing = 0.dp) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { hostExpanded = !hostExpanded },
@@ -956,12 +1035,43 @@ fun ResourceManagerScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             Icon(OrbisSymbols.Computer, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                            Text(L10n.tr("电脑端服务"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                            ResourceSparkline(snap.hostSelf.history, MaterialTheme.colorScheme.primary)
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(formatResourceBytes(snap.hostSelf.total.memoryBytes), style = MaterialTheme.typography.labelLarge.merge(tabularStyle), fontWeight = FontWeight.SemiBold)
-                                Text(formatResourceCpu(snap.hostSelf.total.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                L10n.tr("电脑端服务"),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (snap.hostSelf.history.size >= 2) {
+                                ResourceSparkline(
+                                    snap.hostSelf.history,
+                                    MaterialTheme.colorScheme.primary,
+                                    Modifier.size(width = 56.dp, height = 18.dp),
+                                )
                             }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    formatResourceBytes(snap.hostSelf.total.memoryBytes),
+                                    style = MaterialTheme.typography.labelLarge.merge(tabularStyle),
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                                Text(
+                                    formatResourceCpu(snap.hostSelf.total.cpuPercent),
+                                    style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
+                            Icon(
+                                if (hostExpanded) OrbisSymbols.KeyboardArrowDown else OrbisSymbols.ChevronRight,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp),
+                            )
                         }
                         if (hostExpanded) {
                             snap.hostSelf.ui?.let { uiSlice ->
@@ -978,21 +1088,24 @@ fun ResourceManagerScreen(
                 // Tab 2: Processes multi-select list
                 val terminable = snap.processes.filter { it.canTerminate }
                 val activeSelected = selectedIds.intersect(terminable.map { it.id }.toSet())
-                SettingsGroup("${L10n.tr("受管进程")} (${snap.processes.size})") {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SettingsGroup("${L10n.tr("受管进程")} (${snap.processes.size})", padding = 0.dp, spacing = 0.dp) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                         if (terminable.isNotEmpty()) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(
+                                ResourceActionButton(
+                                    label = if (activeSelected.size == terminable.size) L10n.tr("取消全选") else L10n.tr("全选"),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    enabled = true,
                                     onClick = {
                                         selectedIds = if (activeSelected.size == terminable.size) emptySet() else terminable.map { it.id }.toSet()
                                     },
-                                    modifier = Modifier.heightIn(min = 48.dp),
-                                ) {
-                                    Text(if (activeSelected.size == terminable.size) L10n.tr("取消全选") else L10n.tr("全选"))
-                                }
+                                )
                                 if (activeSelected.isNotEmpty()) {
-                                    TextButton(
+                                    ResourceActionButton(
+                                        label = "${L10n.tr("结束已选")} (${activeSelected.size})",
+                                        color = palette.danger,
                                         enabled = !actionBusy,
+                                        fontWeight = FontWeight.SemiBold,
                                         onClick = {
                                             val chosen = terminable.filter { it.id in activeSelected }
                                             pendingConfirm = PendingResourceConfirmation(
@@ -1011,10 +1124,7 @@ fun ResourceManagerScreen(
                                                 },
                                             )
                                         },
-                                        modifier = Modifier.heightIn(min = 48.dp),
-                                    ) {
-                                        Text("${L10n.tr("结束已选")} (${activeSelected.size})", color = palette.danger, fontWeight = FontWeight.SemiBold)
-                                    }
+                                    )
                                 }
                             }
                         }
@@ -1026,9 +1136,10 @@ fun ResourceManagerScreen(
                                 modifier = Modifier.padding(vertical = 8.dp),
                             )
                         }
-                        snap.processes.forEach { proc ->
+                        snap.processes.forEachIndexed { index, proc ->
+                            if (index > 0) ResourceRowDivider()
                             Row(
-                                Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                                Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
@@ -1060,11 +1171,25 @@ fun ResourceManagerScreen(
                                     )
                                 }
                                 Column(horizontalAlignment = Alignment.End) {
-                                    Text(formatResourceBytes(proc.memoryBytes), style = MaterialTheme.typography.labelMedium.merge(tabularStyle), fontWeight = FontWeight.SemiBold)
-                                    Text(formatResourceCpu(proc.cpuPercent), style = MaterialTheme.typography.labelSmall.merge(tabularStyle), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Text(
+                                        formatResourceBytes(proc.memoryBytes),
+                                        style = MaterialTheme.typography.labelMedium.merge(tabularStyle),
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                    Text(
+                                        formatResourceCpu(proc.cpuPercent),
+                                        style = MaterialTheme.typography.labelSmall.merge(tabularStyle),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                 }
                                 if (proc.canTerminate) {
-                                    TextButton(
+                                    ResourceActionButton(
+                                        label = L10n.tr("结束"),
+                                        color = palette.danger,
                                         enabled = !actionBusy,
                                         onClick = {
                                             pendingConfirm = PendingResourceConfirmation(
@@ -1077,8 +1202,7 @@ fun ResourceManagerScreen(
                                                 },
                                             )
                                         },
-                                        modifier = Modifier.heightIn(min = 48.dp),
-                                    ) { Text(L10n.tr("结束"), color = palette.danger) }
+                                    )
                                 }
                             }
                         }
@@ -1090,17 +1214,135 @@ fun ResourceManagerScreen(
 }
 
 @Composable
+private fun ResourceModePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    NeumorphSurface(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .semantics { this.selected = selected },
+        shape = RemoteUi.ControlShape,
+        style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+        shadowScale = if (selected) 0.55f else 0.35f,
+        onClick = onClick,
+    ) {
+        Box(
+            Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ResourceActionButton(
+    label: String,
+    color: Color,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    style: TextStyle = MaterialTheme.typography.labelLarge,
+    fontWeight: FontWeight = FontWeight.Medium,
+) {
+    TextButton(
+        enabled = enabled,
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        modifier = modifier.heightIn(min = 48.dp).defaultMinSize(minWidth = 1.dp),
+    ) {
+        Text(
+            label,
+            color = color,
+            style = style,
+            fontWeight = fontWeight,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun ResourceRowDivider() {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+            .height(1.dp)
+            .background(LocalOrbisPalette.current.hairline.copy(alpha = 0.6f)),
+    )
+}
+
+@Composable
+private fun ResourceGroupIcon(group: AgentResourceGroupUi, palette: OrbisPalette) {
+    when {
+        group.isTerminalGroup -> Icon(
+            OrbisSymbols.Terminal,
+            contentDescription = null,
+            tint = palette.warning,
+            modifier = Modifier.size(18.dp),
+        )
+        group.id == "agent:orbisBot" || group.agentKind == "orbisBot" -> Icon(
+            OrbisSymbols.Bot,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp),
+        )
+        else -> {
+            val brand = knownAgentBrand(group.agentKind)
+            if (brand != null) {
+                AgentIcon(brand, Modifier.size(18.dp))
+            } else {
+                Icon(
+                    OrbisSymbols.Computer,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun LegendItem(color: Color, label: String, value: String, tabular: TextStyle) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Surface(color = color, shape = CircleShape, modifier = Modifier.size(8.dp)) {}
-        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-        Text(value, style = MaterialTheme.typography.labelSmall.merge(tabular), color = MaterialTheme.colorScheme.onSurface)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.labelSmall.merge(tabular),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 
 @Composable
 private fun HostSliceRow(title: String, slice: HostSelfSliceUi, tabular: TextStyle) {
-    Row(Modifier.fillMaxWidth().padding(start = 24.dp, top = 2.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 28.dp, top = 2.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         Text(
             buildString {
                 append(title)
@@ -1108,11 +1350,15 @@ private fun HostSliceRow(title: String, slice: HostSelfSliceUi, tabular: TextSty
             },
             style = MaterialTheme.typography.labelMedium.merge(tabular),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         Text(
             "${formatResourceCpu(slice.cpuPercent)}  ${formatResourceBytes(slice.memoryBytes)}",
             style = MaterialTheme.typography.labelMedium.merge(tabular),
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
