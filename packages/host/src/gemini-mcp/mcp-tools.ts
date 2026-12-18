@@ -119,7 +119,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "read_image",
     description:
-      "Read a local image file (png, jpg, jpeg, webp, heic, heif, gif) and return it as a standard MCP image content block with brief metadata. Supports optional aspect-ratio-preserving downscaling via max_dimension and JPEG compression to stay within safe transport limits.",
+      "Read a local image file (PNG, JPEG, WebP, GIF, HEIC/HEIF) and return it as a standard MCP image content block with brief metadata. Images within max_dimension (default 1568) and <=2.5 MiB are passed through verbatim; larger images are auto-resized and JPEG-compressed. Platform note: macOS natively supports HEIC/HEIF transcoding; Windows (built-in System.Drawing) and Linux without image converters pass through WebP/GIF verbatim only when within thresholds—to resize/transcode HEIC/HEIF or WebP, convert to PNG/JPEG via run_command first, then call read_image.",
     annotations: {
       title: "Read Local Image",
       readOnlyHint: true,
@@ -920,6 +920,45 @@ async function transcodeImageWithPowerShell(opts: {
   return readFile(opts.outputPath);
 }
 
+function extractErrorDetail(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const stderr = "stderr" in error && typeof error.stderr === "string" ? error.stderr.trim() : "";
+  if (stderr) return stderr;
+  return error.message.trim();
+}
+
+export function formatImageTranscodeError(opts: {
+  osPlatform: string;
+  mimeType: string;
+  target: string;
+  maxDimension: number;
+  bytes?: number;
+  cause?: unknown;
+}): string {
+  const { osPlatform, mimeType, target, maxDimension, bytes, cause } = opts;
+  const isHeic = mimeType === "image/heic" || mimeType === "image/heif";
+  const isWebp = mimeType === "image/webp";
+  const rawDetail = cause !== undefined ? extractErrorDetail(cause) : "";
+  const detailSuffix = rawDetail ? ` Underlying error: ${rawDetail}` : "";
+
+  if (osPlatform === "win32") {
+    if (isHeic || isWebp) {
+      return `Cannot decode ${mimeType} (${target}) on Windows: built-in System.Drawing cannot decode HEIC/HEIF or WebP for resizing/transcoding. Next step: convert it to PNG/JPEG first via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), or pass a PNG/JPEG file, then call read_image again.${detailSuffix}`;
+    }
+    return `Failed to resize/transcode ${mimeType} (${target}) on Windows via System.Drawing. Next step: convert it to a standard PNG/JPEG first via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.${detailSuffix}`;
+  }
+
+  if (osPlatform !== "darwin") {
+    if (isHeic) {
+      return `HEIC/HEIF conversion is not supported on ${osPlatform} without a built-in image converter (${target}). Next step: convert it to PNG/JPEG first via run_command (e.g., heif-convert, ImageMagick, ffmpeg, or Python Pillow with pillow-heif), or pass a PNG/JPEG file, then call read_image again.`;
+    }
+    const sizeText = bytes !== undefined ? ` (${bytes} bytes)` : "";
+    return `Cannot resize/transcode ${mimeType}${sizeText} (${target}) on ${osPlatform}: no built-in image converter is available. Next step: resize or convert it to PNG/JPEG (max_dimension ${maxDimension}, <=2.5 MiB) via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.`;
+  }
+
+  return `Failed to resize/transcode ${mimeType} (${target}) on macOS via sips. Next step: convert it to PNG/JPEG via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.${detailSuffix}`;
+}
+
 async function readImageForMcp(
   target: string,
   args: Record<string, unknown>,
@@ -1001,17 +1040,42 @@ async function readImageForMcp(
           }
         }
         outDims = parseImageDimensionsFromBuffer(outBuf, outMime);
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        throw new Error(formatImageTranscodeError({
+          osPlatform: process.platform,
+          mimeType: originalMime,
+          target,
+          maxDimension,
+          bytes: originalBuf.length,
+          cause: err,
+        }));
       } finally {
         await rm(workDir, { recursive: true, force: true }).catch(() => {});
       }
     } else if (needsFormatConvert) {
-      throw new Error(`HEIC/HEIF conversion is not supported on ${platform()} without a system image converter`);
+      throw new Error(formatImageTranscodeError({
+        osPlatform: process.platform,
+        mimeType: originalMime,
+        target,
+        maxDimension,
+        bytes: originalBuf.length,
+      }));
     }
   }
 
   if (outBuf.length > MAX_IMAGE_OUTPUT_BYTES) {
+    if (process.platform !== "darwin" && process.platform !== "win32") {
+      throw new Error(formatImageTranscodeError({
+        osPlatform: process.platform,
+        mimeType: originalMime,
+        target,
+        maxDimension,
+        bytes: outBuf.length,
+      }));
+    }
     throw new Error(
-      `Image output size (${outBuf.length} bytes) exceeds ${MAX_IMAGE_OUTPUT_BYTES} byte safe MCP transport cap`,
+      `Image output size (${outBuf.length} bytes) exceeds ${MAX_IMAGE_OUTPUT_BYTES} byte safe MCP transport cap. Next step: resize or compress it to PNG/JPEG (<=2.5 MiB) via run_command (e.g., Python Pillow, ffmpeg, or ImageMagick), then call read_image again.`,
     );
   }
 

@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { LocalGeminiMcpServer } from "./http-handler.js";
-import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
+import { executeLocalMcpTool, formatImageTranscodeError, MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -70,6 +70,133 @@ describe("Gemini MCP read_image", () => {
     expect(def?.annotations.readOnlyHint).toBe(true);
     expect(def?.inputSchema.required).toEqual(["path"]);
     expect(Object.keys(def?.inputSchema.properties ?? {})).toEqual(["path", "max_dimension", "quality"]);
+    expect(def?.description).toContain("PNG, JPEG, WebP, GIF, HEIC/HEIF");
+    expect(def?.description).toContain("1568");
+    expect(def?.description).toContain("2.5 MiB");
+    expect(def?.description).toContain("System.Drawing");
+    expect(def?.description).toContain("macOS");
+    expect(def?.description).toContain("Linux");
+    expect(def?.description).toContain("run_command");
+  });
+
+  it("formats actionable transcode errors for Windows, Linux, and macOS", () => {
+    const winHeic = formatImageTranscodeError({
+      osPlatform: "win32",
+      mimeType: "image/heic",
+      target: "C:\\photos\\shot.heic",
+      maxDimension: 1568,
+      cause: new Error("Out of memory."),
+    });
+    expect(winHeic).toContain("System.Drawing cannot decode HEIC/HEIF or WebP");
+    expect(winHeic).toContain("run_command");
+    expect(winHeic).toContain("Python Pillow, ffmpeg, or ImageMagick");
+    expect(winHeic).toContain("read_image again");
+    expect(winHeic).toContain("Out of memory.");
+
+    const winWebp = formatImageTranscodeError({
+      osPlatform: "win32",
+      mimeType: "image/webp",
+      target: "C:\\photos\\banner.webp",
+      maxDimension: 1568,
+      cause: Object.assign(new Error("Command failed"), { stderr: "Exception calling FromFile" }),
+    });
+    expect(winWebp).toContain("System.Drawing cannot decode HEIC/HEIF or WebP");
+    expect(winWebp).toContain("run_command");
+    expect(winWebp).toContain("Exception calling FromFile");
+
+    const winPng = formatImageTranscodeError({
+      osPlatform: "win32",
+      mimeType: "image/png",
+      target: "C:\\photos\\broken.png",
+      maxDimension: 1568,
+      cause: new Error("Parameter is not valid."),
+    });
+    expect(winPng).toContain("System.Drawing");
+    expect(winPng).toContain("run_command");
+
+    const linuxHeic = formatImageTranscodeError({
+      osPlatform: "linux",
+      mimeType: "image/heif",
+      target: "/tmp/photo.heif",
+      maxDimension: 1568,
+    });
+    expect(linuxHeic).toContain("HEIC/HEIF conversion is not supported on linux");
+    expect(linuxHeic).toContain("heif-convert");
+    expect(linuxHeic).toContain("run_command");
+
+    const linuxLarge = formatImageTranscodeError({
+      osPlatform: "linux",
+      mimeType: "image/webp",
+      target: "/tmp/large.webp",
+      maxDimension: 1568,
+      bytes: 3 * 1024 * 1024,
+    });
+    expect(linuxLarge).toContain("no built-in image converter is available");
+    expect(linuxLarge).toContain("max_dimension 1568");
+    expect(linuxLarge).toContain("<=2.5 MiB");
+    expect(linuxLarge).toContain("run_command");
+  });
+
+  it("returns actionable isError guidance on Windows and Linux unsupported transcode paths", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "orbis-read-img-plat-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    const heicPath = join(dir, "sample.heic");
+    await writeFile(heicPath, Buffer.from([0x00, 0x00, 0x00, 0x18, ...Buffer.from("ftypheic"), 0, 0, 0, 0]));
+
+    const webpPath = join(dir, "wide.webp");
+    const webpBuf = Buffer.alloc(32);
+    webpBuf.write("RIFF", 0, "ascii");
+    webpBuf.writeUInt32LE(24, 4);
+    webpBuf.write("WEBP", 8, "ascii");
+    webpBuf.write("VP8X", 12, "ascii");
+    // 2000x1000 canvas (stored as value - 1 in 24-bit LE)
+    webpBuf[24] = (1999) & 0xff;
+    webpBuf[25] = (1999 >> 8) & 0xff;
+    webpBuf[26] = (1999 >> 16) & 0xff;
+    webpBuf[27] = (999) & 0xff;
+    webpBuf[28] = (999 >> 8) & 0xff;
+    webpBuf[29] = (999 >> 16) & 0xff;
+    await writeFile(webpPath, webpBuf);
+
+    const oversizedPngPath = join(dir, "huge.png");
+    const smallPng = makeSolidPng(16, 16);
+    const paddedPng = Buffer.concat([smallPng, Buffer.alloc(3 * 1024 * 1024)]);
+    await writeFile(oversizedPngPath, paddedPng);
+
+    const origDescriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const setPlatform = (value: NodeJS.Platform) => {
+      Object.defineProperty(process, "platform", { ...origDescriptor, value });
+    };
+    cleanups.push(async () => {
+      Object.defineProperty(process, "platform", origDescriptor);
+    });
+
+    setPlatform("win32");
+    const winHeicRes = await executeLocalMcpTool("read_image", { path: heicPath });
+    expect(winHeicRes.isError).toBe(true);
+    const winHeicText = winHeicRes.content[0]?.type === "text" ? winHeicRes.content[0].text : "";
+    expect(winHeicText).toContain("System.Drawing cannot decode HEIC/HEIF or WebP");
+    expect(winHeicText).toContain("run_command");
+
+    const winWebpRes = await executeLocalMcpTool("read_image", { path: webpPath, max_dimension: 1000 });
+    expect(winWebpRes.isError).toBe(true);
+    const winWebpText = winWebpRes.content[0]?.type === "text" ? winWebpRes.content[0].text : "";
+    expect(winWebpText).toContain("System.Drawing cannot decode HEIC/HEIF or WebP");
+    expect(winWebpText).toContain("run_command");
+
+    setPlatform("linux");
+    const linuxHeicRes = await executeLocalMcpTool("read_image", { path: heicPath });
+    expect(linuxHeicRes.isError).toBe(true);
+    const linuxHeicText = linuxHeicRes.content[0]?.type === "text" ? linuxHeicRes.content[0].text : "";
+    expect(linuxHeicText).toContain("HEIC/HEIF conversion is not supported on linux");
+    expect(linuxHeicText).toContain("run_command");
+
+    const linuxLargeRes = await executeLocalMcpTool("read_image", { path: oversizedPngPath });
+    expect(linuxLargeRes.isError).toBe(true);
+    const linuxLargeText = linuxLargeRes.content[0]?.type === "text" ? linuxLargeRes.content[0].text : "";
+    expect(linuxLargeText).toContain("no built-in image converter is available");
+    expect(linuxLargeText).toContain("run_command");
   });
 
   it("returns small PNG verbatim as MCP image content block plus metadata", async () => {
