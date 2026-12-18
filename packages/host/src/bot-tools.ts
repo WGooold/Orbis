@@ -1,4 +1,5 @@
 import { BOT_DECISION_RULE } from "./bot-preamble.js";
+import type { SubscriptionQuotaAgentKind } from "./bot-quota-awareness.js";
 import type { PermissionChoice, WorkerSettings } from "./bot-worker-controls.js";
 import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -21,7 +22,15 @@ export interface BotForemanToolCallbacks {
   readSession(args: { sessionId: string; agentKind?: AgentKind; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
   setSessionsArchived(args: { sessions: BotSessionTarget[]; archived: boolean }): Promise<unknown>;
   lookAround(): Promise<unknown>;
-  querySubscriptionQuota?(args: { agentKind?: "codex" | "claude" | "agy" }): Promise<unknown>;
+  querySubscriptionQuota?(args: {
+    agentKind?: SubscriptionQuotaAgentKind;
+    includeStandby?: boolean;
+  }): Promise<unknown>;
+  switchSubscriptionAccount?(args: {
+    agentKind: SubscriptionQuotaAgentKind;
+    accountId: string;
+    defaultModel?: string;
+  }): Promise<unknown>;
   listWorkbench?(args: { includeHidden?: boolean; status?: "all" | "active" | "finished" | "hidden" }): Promise<unknown>;
   manageWorkbench?(args: {
     action: "clear_finished" | "hide" | "restore" | "restore_all";
@@ -163,6 +172,16 @@ const AgentKindUnion = Type.Union([
   Type.Literal("agy"),
 ]);
 
+const SubscriptionQuotaAgentKindUnion = Type.Union([
+  Type.Literal("codex"),
+  Type.Literal("claude"),
+  Type.Literal("agy"),
+  Type.Literal("pi"),
+  Type.Literal("opencode"),
+  Type.Literal("hermes"),
+  Type.Literal("openclaw"),
+]);
+
 const PermissionChoiceSchema = Type.Object({
   settingId: Type.String({ minLength: 1, maxLength: 128 }), value: Type.String({ minLength: 1, maxLength: 1024 }),
 }, { additionalProperties: false });
@@ -242,18 +261,52 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "query_subscription_quota",
             "查询官方订阅配额",
-            "查询本机已启用官方订阅账号的 5 小时与周配额剩余比例及重置时间（支持 codex / claude / agy，含 Antigravity 分模型池配额）；省略 agentKind 时查询全部。",
+            "查询本机各编码 Agent 已登录官方订阅账号的 5 小时与周配额剩余比例、分模型池配额及重置时间（支持 codex / claude / agy / pi / opencode / hermes / openclaw）；省略 agentKind 时查询全部可调度订阅 Agent。默认采用懒探测：当前激活账号额度正常（>20%）时仅返回备用账号数量，当主账号已耗尽（0%）、部分模型池耗尽、低额度（<=20%）或未启用官方订阅时自动探测同引擎备用账号与跨上游订阅余量；传 includeStandby=true 可强制一并查询全部备用订阅余量。",
             Type.Object({
               agentKind: Type.Optional(
-                Type.Union([
-                  Type.Literal("codex"),
-                  Type.Literal("claude"),
-                  Type.Literal("agy"),
-                ], { description: "可选：仅查询指定 Agent（codex / claude / agy）；省略时查询全部支持的 Agent" }),
+                Type.Union(
+                  SubscriptionQuotaAgentKindUnion.anyOf,
+                  { description: "可选：仅查询指定 Agent（codex / claude / agy / pi / opencode / hermes / openclaw）；省略时查询全部支持的 Agent" },
+                ),
+              ),
+              includeStandby: Type.Optional(
+                Type.Boolean({
+                  description: "可选：为 true 时强制只读探测同引擎下所有备用官方订阅账号及跨上游已登录订阅的实时配额余量",
+                }),
               ),
             }),
-            (args: { agentKind?: "codex" | "claude" | "agy" }) => cb.querySubscriptionQuota!(args),
+            (args: { agentKind?: SubscriptionQuotaAgentKind; includeStandby?: boolean }) =>
+              cb.querySubscriptionQuota!(args),
             "safe",
+          ),
+        ]
+      : []),
+    ...(cb.switchSubscriptionAccount
+      ? [
+          makeTool(
+            "switch_subscription_account",
+            "切换官方订阅账号或订阅源",
+            "受控切换指定编码 Agent 当前激活的官方订阅账号或跨上游已登录订阅源（支持 codex / claude / agy / pi / opencode / hermes / openclaw），切换后自动刷新配额缓存。严禁在未获用户确认时后台静默切号：当主账号额度耗尽且存在可用备用订阅时，必须先通过 propose_decision（或遵循用户明确切号指令）由用户确认后再调用；若目标 Agent 有正在运行或等待确认的工人任务，Host 会安全拒绝切换。",
+            Type.Object({
+              agentKind: Type.Union(
+                SubscriptionQuotaAgentKindUnion.anyOf,
+                { description: "目标编码 Agent（codex / claude / agy / pi / opencode / hermes / openclaw）" },
+              ),
+              accountId: Type.String({
+                minLength: 1,
+                maxLength: 256,
+                description: "目标备用订阅账号或跨上游订阅槽位 ID（取自 query_subscription_quota / look_around / QUOTA_EXHAUSTED 返回的 standbyAccounts[].accountId）",
+              }),
+              defaultModel: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  maxLength: 256,
+                  description: "可选：在 pi / opencode / hermes / openclaw 跨上游切换订阅源时同步设定的默认模型 ID",
+                }),
+              ),
+            }),
+            (args: { agentKind: SubscriptionQuotaAgentKind; accountId: string; defaultModel?: string }) =>
+              cb.switchSubscriptionAccount!(args),
           ),
         ]
       : []),
@@ -329,7 +382,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       (args: { sessionId: string; agentKind: AgentKind; watch?: boolean }) => cb.resumeSession(args),
     ),
     ...(cb.workerLaunchOptions ? [makeTool("worker_launch_options", "查询派工选项",
-      "在派工前查询指定项目和 Agent 的原生启动权限选项（供 dispatch_worker 的 launchPermissions 使用，codex/claude/agy 同时附带当前官方订阅配额与低额度预警），不创建会话。按 Host 返回的原生选项接续，不猜 ID、顺序或能力；空目录不代表运行中可改。",
+      "在派工前查询指定项目和 Agent 的原生启动权限选项（供 dispatch_worker 的 launchPermissions 使用，支持订阅的 Agent 同时附带当前官方订阅配额、备用订阅余量与低额度预警），不创建会话。按 Host 返回的原生选项接续，不猜 ID、顺序或能力；空目录不代表运行中可改。",
       Type.Object({ agentKind: AgentKindUnion, repoPath: Type.Optional(Type.String({ minLength: 1 })) }),
       (args: { agentKind: AgentKind; repoPath?: string }) => cb.workerLaunchOptions!(args), "safe")] : []),
     ...(cb.workerSettings ? [makeTool("worker_settings", "查询或调整会话配置",
@@ -340,7 +393,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
-      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。单点小改、修改业务代码/配置/文档、修 Bug、深查代码库、跨文件阅读、构建或测试均必须派工，不在主工作区动手或使用底座自带子代理。传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查；按用户语义传 agentKind/model/thinking（最高档传 highest，未指定省略，不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。若目标 Agent 或模型池订阅额度已耗尽（返回 code=QUOTA_EXHAUSTED），不要盲目重试同一耗尽引擎或违背用户指定偷偷换引擎，应告知配额与重置时间或用 propose_decision 供用户选择切换。",
+      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。单点小改、修改业务代码/配置/文档、修 Bug、深查代码库、跨文件阅读、构建或测试均必须派工，不在主工作区动手或使用底座自带子代理。传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查；按用户语义传 agentKind/model/thinking（最高档传 highest，未指定省略，不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。若目标 Agent 或模型池订阅额度已耗尽（返回 code=QUOTA_EXHAUSTED），不要盲目重试同一耗尽引擎、不得违背用户指定偷偷换引擎或静默切号，应结合 availableAlternatives（含同引擎有额度的备用订阅账号、其他模型池或可用 Agent）告知配额与重置时间，或用 propose_decision 供用户确认（确认切号后再调 switch_subscription_account）。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         prompt: Type.String({ minLength: 1 }),

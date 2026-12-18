@@ -443,6 +443,7 @@ describe("bot-mcp-server", () => {
       setSessionsArchived: noop,
       lookAround: noop,
       querySubscriptionQuota: noop,
+      switchSubscriptionAccount: noop,
       listWorkbench: noop,
       manageWorkbench: noop,
       watchSession: noop,
@@ -513,6 +514,7 @@ describe("bot-mcp-server", () => {
     expect(isOrbisBotMcpToolName("orbis_bot_ask_bot")).toBe(true);
     expect(isOrbisBotMcpToolName("ORBIS_BOT_ASK_BOT")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__query_subscription_quota")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__switch_subscription_account")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__propose_decision")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__withdraw_decision")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__list_decisions")).toBe(true);

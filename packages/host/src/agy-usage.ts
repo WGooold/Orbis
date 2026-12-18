@@ -106,25 +106,37 @@ async function readAgyKeyringSecret(): Promise<string | undefined> {
   }
 }
 
-async function readAccessToken(stateDir: string, auth: AgyAuthConfig, now = Date.now(), instanceId?: string): Promise<string> {
+async function readAccessToken(
+  stateDir: string,
+  auth: AgyAuthConfig,
+  now = Date.now(),
+  instanceId?: string,
+  explicitTokenFilePath?: string | null,
+  allowKeyringFallback = true,
+): Promise<string> {
   const profile = agyProfile(stateDir, auth.authMethod, instanceId);
-  const tokenPath = join(profile.geminiDir, profile.appDataDir, "antigravity-oauth-token");
+  const tokenPath = explicitTokenFilePath || join(profile.geminiDir, profile.appDataDir, "antigravity-oauth-token");
   let source: string | undefined;
   try { source = await readFile(tokenPath, "utf8"); }
   catch (error) {
     if (!missing(error)) throw new ProviderError("无法读取 Antigravity CLI 登录状态，请稍后重试");
   }
   // The personal CLI code flow is forced to its private profile file. Enterprise ACP may use the
-  // native keyring, which is read in place and never copied into Orbis storage.
-  if (!source && auth.authMethod === "oauth-business") source = await readAgyKeyringSecret();
+  // native keyring when active, which is read in place and never copied into Orbis storage.
+  if (!source && auth.authMethod === "oauth-business") {
+    if (!allowKeyringFallback) {
+      throw new ProviderError("非当前激活的企业账号使用系统凭据库存储，需切换激活后方可查询配额");
+    }
+    source = await readAgyKeyringSecret();
+  }
   if (!source) throw new ProviderError("未找到 Google 账号登录，请先在 Host 登录 Antigravity");
   let token: JsonObject;
   try { token = object(JSON.parse(source)); }
   catch { throw new ProviderError("Antigravity CLI 登录状态无法识别，请重新登录"); }
-  const credentials = object(token.token);
+  const credentials = object(!Object.hasOwn(token, "token") && !Object.hasOwn(token, "auth_method") ? token : token.token);
   const accessToken = text(credentials.access_token);
   const expiry = typeof credentials.expiry === "string" ? Date.parse(credentials.expiry) : NaN;
-  if (!accessToken || !Number.isFinite(expiry) || expiry <= now + 60_000) {
+  if (!accessToken || (typeof credentials.expiry === "string" && (!Number.isFinite(expiry) || expiry <= now + 60_000))) {
     throw new ProviderError("Antigravity 登录已过期，请在 Host 重新登录后重试");
   }
   // Avoid retaining the CLI's serialized refresh credential beyond parsing the access token.
@@ -197,13 +209,35 @@ function aggregateWindows(pools: SubscriptionQuotaPool[]): SubscriptionQuotaWind
   });
 }
 
-/** Reads quota from Google's Cloud Code endpoint using the CLI-owned OAuth token; tokens never leave this function. */
-export async function queryAgySubscriptionQuota(stateDir: string, auth: AgyAuthConfig,
-  fetcher: AgyUsageFetch = proxyFetch, now = Date.now(), instanceId?: string): Promise<SubscriptionQuota> {
+export async function queryAgySubscriptionQuotaFromTokenSource(input: {
+  stateDir: string;
+  auth: AgyAuthConfig;
+  fetcher?: AgyUsageFetch;
+  now?: number;
+  instanceId?: string;
+  tokenFilePath?: string | null;
+  allowKeyringFallback?: boolean;
+}): Promise<SubscriptionQuota> {
+  const {
+    stateDir,
+    auth,
+    fetcher = proxyFetch,
+    now = Date.now(),
+    instanceId,
+    tokenFilePath,
+    allowKeyringFallback = true,
+  } = input;
   if (auth.authMethod !== "oauth-personal" && auth.authMethod !== "oauth-business") {
     throw new ProviderError("API Key 和 Agent Platform 不提供 Google 账号订阅配额");
   }
-  const accessToken = await readAccessToken(stateDir, auth, now, instanceId);
+  const accessToken = await readAccessToken(
+    stateDir,
+    auth,
+    now,
+    instanceId,
+    tokenFilePath,
+    allowKeyringFallback,
+  );
   const primary = auth.authMethod === "oauth-personal" ? GOOGLE_DAILY : GOOGLE_PROD;
   const endpoints = [primary, primary === GOOGLE_DAILY ? GOOGLE_PROD : GOOGLE_DAILY];
   let rejected = false;
@@ -243,4 +277,16 @@ export async function queryAgySubscriptionQuota(stateDir: string, auth: AgyAuthC
     throw new ProviderError("Google 没有返回可用的 Antigravity 配额，请稍后重试");
   }
   return { checkedAt: now, windows: aggregateWindows(pools), pools };
+}
+
+/** Reads quota from Google's Cloud Code endpoint using the CLI-owned OAuth token; tokens never leave this function. */
+export async function queryAgySubscriptionQuota(stateDir: string, auth: AgyAuthConfig,
+  fetcher: AgyUsageFetch = proxyFetch, now = Date.now(), instanceId?: string): Promise<SubscriptionQuota> {
+  return queryAgySubscriptionQuotaFromTokenSource({
+    stateDir,
+    auth,
+    fetcher,
+    now,
+    ...(instanceId !== undefined ? { instanceId } : {}),
+  });
 }

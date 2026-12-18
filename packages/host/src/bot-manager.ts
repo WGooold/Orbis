@@ -144,6 +144,7 @@ import {
   BotQuotaAwarenessCache,
   dispatchableSubscriptionAgents,
   evaluateDispatchQuotaDecision,
+  evaluateRawQuotaForAgent,
   isAgentExhaustedForDispatch,
   selectWorkerAgentWithQuota,
   subscriptionQuotaKindForAgent,
@@ -464,7 +465,15 @@ export type BotHostCallbacks = {
   ensureAgyRuntime?: () => Promise<AgyRuntime>;
   peekAgyRuntime?: () => AgyRuntime | undefined;
   claudeConfigDir?: () => string;
-  querySubscriptionQuota?: (args?: { agentKind?: "codex" | "claude" | "agy" }) => Promise<unknown>;
+  querySubscriptionQuota?: (args?: {
+    agentKind?: SubscriptionQuotaAgentKind;
+    includeStandby?: boolean;
+  }) => Promise<unknown>;
+  switchSubscriptionAccount?: (args: {
+    agentKind: SubscriptionQuotaAgentKind;
+    accountId: string;
+    defaultModel?: string;
+  }) => Promise<unknown>;
   onExternalEngineSessionBound?: (botId: string, engineKind: BotEngineKind, engineSessionId: string) => void;
   createEngineAdapter?: (input: {
     botId: string;
@@ -3232,15 +3241,63 @@ export class BotManager {
       },
 
       memoryUndo: async ({ rowId }) => this.undoMemoryChange(rowId),
-      querySubscriptionQuota: async ({ agentKind }) => {
+      querySubscriptionQuota: async ({ agentKind, includeStandby }) => {
         const cb = this.#callbacks;
         if (!cb?.querySubscriptionQuota) {
           return { ok: false, error: "当前 Host 未启用订阅配额查询能力" };
         }
         return this.#quotaCache.refreshFromToolCall(
-          agentKind ? { agentKind } : {},
+          {
+            ...(agentKind ? { agentKind } : {}),
+            ...(includeStandby !== undefined ? { includeStandby } : {}),
+          },
           cb.querySubscriptionQuota,
         );
+      },
+      switchSubscriptionAccount: async ({ agentKind, accountId, defaultModel }) => {
+        const cb = this.#callbacks;
+        if (!cb?.switchSubscriptionAccount) {
+          return { ok: false, error: "当前 Host 未启用订阅账号切换能力" };
+        }
+        const switchResult = await cb.switchSubscriptionAccount({
+          agentKind,
+          accountId,
+          ...(defaultModel !== undefined ? { defaultModel } : {}),
+        });
+        if (
+          switchResult !== null &&
+          typeof switchResult === "object" &&
+          (switchResult as Record<string, unknown>).ok === false
+        ) {
+          return switchResult;
+        }
+        this.#quotaCache.invalidate(agentKind);
+        this.#modelResolver.invalidate();
+        let rawQuota: unknown;
+        if (cb.querySubscriptionQuota) {
+          rawQuota = await this.#quotaCache
+            .refreshFromToolCall({ agentKind, includeStandby: true }, cb.querySubscriptionQuota)
+            .catch(() => undefined);
+          if (rawQuota !== undefined && !this.#quotaCache.peek(agentKind)) {
+            this.#quotaCache.ingestRawResponse(rawQuota);
+          }
+        }
+        const refreshed =
+          this.#quotaCache.peek(agentKind) ??
+          (rawQuota !== undefined ? evaluateRawQuotaForAgent(rawQuota, agentKind) : null);
+        const quotaSummary = refreshed ? toCompactQuotaSummary(refreshed) : undefined;
+        if (switchResult !== null && typeof switchResult === "object") {
+          return {
+            ...(switchResult as Record<string, unknown>),
+            ...(quotaSummary ? { quota: quotaSummary } : {}),
+          };
+        }
+        return {
+          ok: true,
+          agentKind,
+          accountId,
+          ...(quotaSummary ? { quota: quotaSummary } : {}),
+        };
       },
       listBots: async () => ({ bots: this.#peerCallbacks ? await this.#peerCallbacks.listBots() : [{ id: this.#botId, name: this.#defaultName, enabled: true }] }),
       askBot: async ({ targetBot, prompt }) => this.#peerCallbacks ? this.#peerCallbacks.askBot(targetBot, prompt) : { ok: false, error: "当前 Host 未启用多 Bot 互调" },

@@ -48,6 +48,17 @@ export type ManagedAccountsState = {
   nativeLogin: CodexNativeLoginInfo | ClaudeNativeLoginInfo | null;
   accounts: ManagedAccountEntry[];
 };
+export type ManagedSubscriptionCandidate = {
+  targetId: string;
+  label: string;
+  active: boolean;
+  mode: "managed" | "native_profile";
+  accountId?: string;
+  providerId?: string;
+  email?: string;
+  planType?: string;
+  needsSignIn?: boolean;
+};
 type Store = { version: 1; providers: ProviderProfile[]; current: Partial<Record<AgentKind, string>>; codexPreferences?: CodexPreferences; managedAuth?: ManagedAuthMarker; proxyPreferences?: ProxyPreferences; proxyToken?: string; proxyTakeover?: ProxyTakeover };
 type FileChange = { path: string; before: string | null; after: string | null };
 export type ProviderPaths = { codex: string; pi: string; dsh: string; claude?: string } & Partial<Record<NativeProviderKind, string>>;
@@ -443,7 +454,12 @@ export class ProviderManager {
     void work.then(() => this.#subscriptionQueries.delete(key), () => this.#subscriptionQueries.delete(key));
     return work;
   }
-  async #queryManagedCodexSubscription(store: Store, accountId: string | undefined, requireCurrent: () => void): Promise<SubscriptionQuota> {
+  async #queryManagedCodexSubscription(
+    store: Store,
+    accountId: string | undefined,
+    requireCurrent: () => void,
+    options?: { fetcher?: typeof fetch; now?: number },
+  ): Promise<SubscriptionQuota> {
     requireCurrent();
     const managed = await this.#oauth.auth(accountId);
     requireCurrent();
@@ -451,7 +467,320 @@ export class ProviderManager {
     store.managedAuth = managedAuthMarker(managed.accountId, managed.auth);
     await atomicWrite(this.#file, json(store));
     requireCurrent();
-    return querySubscriptionQuota("codex", managed.auth);
+    return querySubscriptionQuota("codex", managed.auth, options);
+  }
+
+  /**
+   * Lists the active and standby official subscription accounts/cards for `codex` or `claude`
+   * without making any external quota HTTP requests.
+   */
+  listSubscriptionCandidates(kind: "codex" | "claude"): Promise<{
+    activeProvider?: ProviderSummary;
+    active: ManagedSubscriptionCandidate | null;
+    standby: ManagedSubscriptionCandidate[];
+  }> {
+    return this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#sync(store, kind);
+      await atomicWrite(this.#file, json(store));
+      return this.#collectSubscriptionCandidates(store, kind, live);
+    });
+  }
+
+  async #collectSubscriptionCandidates(
+    store: Store,
+    kind: "codex" | "claude",
+    live: ObjectValue,
+  ): Promise<{
+    activeProvider?: ProviderSummary;
+    active: ManagedSubscriptionCandidate | null;
+    standby: ManagedSubscriptionCandidate[];
+  }> {
+    const summaries = this.#summaries(store, kind, live);
+    const activeProvider = summaries.find((s) => s.enabled);
+    const accountsState = await this.#buildAccountsState(store, kind, live);
+    const candidates: ManagedSubscriptionCandidate[] = [];
+    const seenAccountIds = new Set<string>();
+    const seenEmails = new Set<string>();
+
+    for (const entry of accountsState.accounts) {
+      seenAccountIds.add(entry.id);
+      if (entry.email) seenEmails.add(entry.email.toLowerCase());
+      candidates.push({
+        targetId: entry.id,
+        label: entry.label || entry.email || entry.id,
+        active: entry.active,
+        mode: "managed",
+        accountId: entry.id,
+        ...(entry.providerId ? { providerId: entry.providerId } : {}),
+        ...(entry.email ? { email: entry.email } : {}),
+        ...(entry.planType ? { planType: entry.planType } : {}),
+        ...(entry.needsSignIn ? { needsSignIn: true } : {}),
+      });
+    }
+
+    const unboundOfficial = store.providers.filter(
+      (p) => p.kind === kind && !p.authBinding && subscriptionSupported(p),
+    );
+
+    if (kind === "codex") {
+      for (const profile of unboundOfficial) {
+        const isActiveProfile = store.current.codex === profile.id;
+        if (isActiveProfile) {
+          if (!candidates.some((c) => c.active)) {
+            const nativeInfo = accountsState.nativeLogin as CodexNativeLoginInfo | null;
+            candidates.push({
+              targetId: profile.id,
+              providerId: profile.id,
+              label: nativeInfo?.email || profile.name,
+              active: true,
+              mode: "native_profile",
+              ...(nativeInfo?.email ? { email: nativeInfo.email } : {}),
+              ...(nativeInfo?.planType ? { planType: nativeInfo.planType } : {}),
+            });
+          }
+          continue;
+        }
+        const savedAuth = profile.config.auth;
+        const savedTokens = object(savedAuth) && object(savedAuth.tokens) ? savedAuth.tokens : undefined;
+        const hasSavedAccessToken =
+          typeof savedTokens?.access_token === "string" && !!savedTokens.access_token.trim();
+        if (!hasSavedAccessToken) continue;
+        const inspected = await this.#oauth.inspectNative(savedAuth);
+        if (inspected?.savedAccountId && seenAccountIds.has(inspected.savedAccountId)) continue;
+        if (inspected?.email && seenEmails.has(inspected.email.toLowerCase())) continue;
+        candidates.push({
+          targetId: profile.id,
+          providerId: profile.id,
+          label: inspected?.email || profile.name,
+          active: false,
+          mode: "native_profile",
+          ...(inspected?.email ? { email: inspected.email } : {}),
+          ...(inspected?.planType ? { planType: inspected.planType } : {}),
+        });
+      }
+    } else {
+      const nativeInfo = accountsState.nativeLogin as ClaudeNativeLoginInfo | null;
+      let addedNativeStandby = false;
+      for (const profile of unboundOfficial) {
+        const isActiveProfile = store.current.claude === profile.id;
+        if (isActiveProfile) {
+          if (!candidates.some((c) => c.active)) {
+            candidates.push({
+              targetId: profile.id,
+              providerId: profile.id,
+              label: nativeInfo?.email || profile.name,
+              active: true,
+              mode: "native_profile",
+              ...(nativeInfo?.email ? { email: nativeInfo.email } : {}),
+              ...(nativeInfo?.planType ? { planType: nativeInfo.planType } : {}),
+            });
+          }
+          continue;
+        }
+        if (nativeInfo?.email && !seenEmails.has(nativeInfo.email.toLowerCase())) {
+          candidates.push({
+            targetId: profile.id,
+            providerId: profile.id,
+            label: nativeInfo.email || profile.name,
+            active: false,
+            mode: "native_profile",
+            email: nativeInfo.email,
+            ...(nativeInfo.planType ? { planType: nativeInfo.planType } : {}),
+          });
+          addedNativeStandby = true;
+        }
+      }
+      if (
+        !addedNativeStandby &&
+        accountsState.activeMode !== "native" &&
+        nativeInfo?.email &&
+        !seenEmails.has(nativeInfo.email.toLowerCase())
+      ) {
+        candidates.push({
+          targetId: "native",
+          label: nativeInfo.email || "Claude 本机默认登录",
+          active: false,
+          mode: "native_profile",
+          email: nativeInfo.email,
+          ...(nativeInfo.planType ? { planType: nativeInfo.planType } : {}),
+        });
+      }
+    }
+
+    return {
+      ...(activeProvider ? { activeProvider } : {}),
+      active: candidates.find((c) => c.active) ?? null,
+      standby: candidates.filter((c) => !c.active),
+    };
+  }
+
+  /**
+   * Queries subscription quota for either the active or a standby official account/card on `codex` or `claude`.
+   * Standby queries are strictly read-only against the live `~/.codex/auth.json` and `~/.claude` files.
+   */
+  querySubscriptionTarget(
+    kind: "codex" | "claude",
+    targetId: string,
+    options?: { fetcher?: typeof fetch; now?: number },
+  ): Promise<SubscriptionQuota> {
+    const normalizedId = targetId.trim().replace(/^(?:account|provider):/iu, "");
+    if (!normalizedId) throw new ProviderError("缺少订阅账号标识");
+    return this.#run(async () => {
+      const store = await this.#load();
+      const live = await this.#sync(store, kind);
+      await atomicWrite(this.#file, json(store));
+      const { active, standby } = await this.#collectSubscriptionCandidates(store, kind, live);
+      const all = [...(active ? [active] : []), ...standby];
+      const match =
+        all.find(
+          (c) =>
+            c.targetId === normalizedId ||
+            c.accountId === normalizedId ||
+            c.providerId === normalizedId,
+        ) ??
+        all.find(
+          (c) =>
+            c.email?.toLowerCase() === normalizedId.toLowerCase() ||
+            c.label.toLowerCase() === normalizedId.toLowerCase(),
+        );
+      if (!match) {
+        throw new ProviderError("未找到对应的官方订阅账号，请刷新配额列表后重试");
+      }
+
+      if (kind === "claude") {
+        if (match.needsSignIn) {
+          throw new ProviderError("此 Claude 账号需要重新登录后才能查询配额");
+        }
+        if (match.mode === "managed" && match.accountId) {
+          const configDir = this.#claudeOauth.profileHome(match.accountId);
+          const credentials = await claudeSubscriptionCredentials(configDir, true);
+          return querySubscriptionQuota("claude", credentials, options);
+        }
+        if (!claudeOfficial({ ...live, env: { ...process.env, ...(object(live.env) ? live.env : {}) } }) && match.active) {
+          throw new ProviderError("当前环境变量使用了第三方或 API Key 配置，无法查询官方订阅");
+        }
+        const env = object(live.env) ? live.env : {};
+        const token = match.active ? (env.CLAUDE_CODE_OAUTH_TOKEN ?? process.env.CLAUDE_CODE_OAUTH_TOKEN) : undefined;
+        const credentials =
+          typeof token === "string" && token.trim()
+            ? { claudeAiOauth: { accessToken: token } }
+            : await claudeSubscriptionCredentials(this.paths.claude, Boolean(process.env.CLAUDE_CONFIG_DIR));
+        return querySubscriptionQuota("claude", credentials, options);
+      }
+
+      // Codex
+      if (match.active) {
+        const baseOverride = (process.env.OPENAI_BASE_URL ?? "").trim();
+        if (baseOverride && !/^https:\/\/api\.openai\.com(\/v1)?\/?$/.test(baseOverride)) {
+          throw new ProviderError("当前环境变量覆盖了 Codex 官方登录，请在电脑端检查配置");
+        }
+        const doc = parseToml(String(live.config ?? ""));
+        const liveTokens = object(live.auth) && object(live.auth.tokens) ? live.auth.tokens : undefined;
+        const liveHasTokens = typeof liveTokens?.access_token === "string" && !!liveTokens.access_token.trim();
+        const managedLive = match.mode === "managed" && (!liveHasTokens || sameManagedIdentity(store.managedAuth, live.auth));
+        const credentials = await codexSubscriptionCredentials(
+          this.paths.codex,
+          doc.cli_auth_credentials_store,
+          live.auth,
+          managedLive && liveHasTokens,
+        );
+        const token =
+          object(credentials.tokens) && typeof credentials.tokens.access_token === "string"
+            ? credentials.tokens.access_token.trim()
+            : "";
+        if (managedLive && match.accountId && (!token || isJwtExpired(token))) {
+          return this.#queryManagedCodexSubscription(store, match.accountId, () => {}, options);
+        }
+        try {
+          return await querySubscriptionQuota("codex", credentials, options);
+        } catch (error) {
+          if (managedLive && match.accountId && error instanceof ProviderError && error.message.includes("登录已失效")) {
+            return this.#queryManagedCodexSubscription(store, match.accountId, () => {}, options);
+          }
+          throw error;
+        }
+      }
+
+      // Standby Codex account: strictly read-only against live ~/.codex/auth.json
+      if (match.mode === "managed" && match.accountId) {
+        const managed = await this.#oauth.auth(match.accountId);
+        return querySubscriptionQuota("codex", managed.auth, options);
+      }
+      const profile = match.providerId
+        ? store.providers.find((p) => p.kind === "codex" && p.id === match.providerId)
+        : undefined;
+      if (!profile || !object(profile.config.auth)) {
+        throw new ProviderError("此备用 Codex 配置未保存可用的官方订阅登录凭据");
+      }
+      return querySubscriptionQuota("codex", profile.config.auth, options);
+    });
+  }
+
+  /**
+   * Switches `codex` or `claude` to a managed official subscription account or official provider card.
+   */
+  async switchSubscriptionTarget(
+    kind: "codex" | "claude",
+    targetId: string,
+  ): Promise<{
+    targetId: string;
+    providerId: string;
+    label: string;
+    changed: boolean;
+    providers: ProviderSummary[];
+  }> {
+    const normalizedId = targetId.trim().replace(/^(?:account|provider):/iu, "");
+    if (!normalizedId) throw new ProviderError("缺少目标订阅账号标识");
+    const { active, standby } = await this.listSubscriptionCandidates(kind);
+    const all = [...(active ? [active] : []), ...standby];
+    const match =
+      all.find(
+        (c) =>
+          c.targetId === normalizedId ||
+          c.accountId === normalizedId ||
+          c.providerId === normalizedId,
+      ) ??
+      all.find(
+        (c) =>
+          c.email?.toLowerCase() === normalizedId.toLowerCase() ||
+          c.label.toLowerCase() === normalizedId.toLowerCase(),
+      );
+    if (!match) {
+      throw new ProviderError(`未找到可切换的 ${kind === "codex" ? "Codex" : "Claude Code"} 官方订阅账号: ${normalizedId}`);
+    }
+    if (match.mode === "managed" && match.accountId) {
+      const wasActive = match.active;
+      const result = await this.selectAccount(kind, match.accountId);
+      return {
+        targetId: match.targetId,
+        providerId: result.accounts.activeProviderId ?? match.providerId ?? match.accountId,
+        label: match.label,
+        changed: !wasActive,
+        providers: result.providers,
+      };
+    }
+    if (match.targetId === "native" && !match.providerId) {
+      const wasActive = match.active;
+      const result = await this.selectAccount(kind, null);
+      return {
+        targetId: "native",
+        providerId: result.accounts.activeProviderId ?? "native",
+        label: match.label,
+        changed: !wasActive,
+        providers: result.providers,
+      };
+    }
+    const providerId = match.providerId ?? match.targetId;
+    const wasActive = match.active;
+    const providers = await this.switch(kind, providerId, true);
+    return {
+      targetId: match.targetId,
+      providerId,
+      label: match.label,
+      changed: !wasActive,
+      providers,
+    };
   }
   activeDefaultModel(kind: AgentKind, id: string): Promise<string> {
     return this.#run(async () => {

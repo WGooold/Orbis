@@ -5,12 +5,23 @@ import type {
   SubscriptionQuotaWindow,
 } from "@orbis/protocol";
 
-export type SubscriptionQuotaAgentKind = "codex" | "claude" | "agy";
+export type SubscriptionQuotaAgentKind =
+  | "codex"
+  | "claude"
+  | "agy"
+  | "pi"
+  | "opencode"
+  | "hermes"
+  | "openclaw";
 
 export const SUBSCRIPTION_QUOTA_AGENTS: readonly SubscriptionQuotaAgentKind[] = [
   "codex",
   "claude",
   "agy",
+  "pi",
+  "opencode",
+  "hermes",
+  "openclaw",
 ];
 
 export const LOW_QUOTA_THRESHOLD_PERCENT = 20;
@@ -22,15 +33,31 @@ export type QuotaHealthLevel = "ok" | "low" | "exhausted" | "unknown";
 
 export type BotQuotaQueryFn = (args?: {
   agentKind?: SubscriptionQuotaAgentKind;
+  includeStandby?: boolean;
 }) => Promise<unknown>;
+
+export interface RawStandbyAccountQuotaItem {
+  accountId: string;
+  label: string;
+  upstreamProvider?: string;
+  sameUpstream?: boolean;
+  status: "ok" | "unavailable" | "error" | "not_probed";
+  quota?: SubscriptionQuota;
+  error?: string;
+}
 
 export interface RawSubscriptionQuotaResultItem {
   agentKind: SubscriptionQuotaAgentKind;
   providerId?: string;
   providerName?: string;
+  activeAccountId?: string;
+  activeAccountLabel?: string;
+  upstreamProvider?: string;
   status: "ok" | "unavailable" | "error";
   quota?: SubscriptionQuota;
   error?: string;
+  standbyAccountCount?: number;
+  standbyAccounts?: readonly RawStandbyAccountQuotaItem[];
 }
 
 export interface EvaluatedPoolQuota {
@@ -43,20 +70,43 @@ export interface EvaluatedPoolQuota {
   windows: readonly SubscriptionQuotaWindow[];
 }
 
+export interface EvaluatedStandbyAccountQuota {
+  accountId: string;
+  label: string;
+  upstreamProvider?: string;
+  sameUpstream: boolean;
+  status: "ok" | "unavailable" | "error" | "not_probed";
+  error?: string;
+  quota?: SubscriptionQuota;
+  level: QuotaHealthLevel;
+  exhausted: boolean;
+  hasWarning: boolean;
+  partiallyExhausted: boolean;
+  minRemainingPercent: number | null;
+  strictestWindow: "five_hour" | "seven_day" | null;
+  resetsAt: number | null;
+  windows: readonly SubscriptionQuotaWindow[];
+  pools?: readonly EvaluatedPoolQuota[];
+  availablePools?: readonly EvaluatedPoolQuota[];
+}
+
 export interface EvaluatedAgentQuota {
   agentKind: SubscriptionQuotaAgentKind;
   status: "ok" | "unavailable" | "error";
   checkedAt: number;
   providerId?: string;
   providerName?: string;
+  activeAccountId?: string;
+  activeAccountLabel?: string;
+  upstreamProvider?: string;
   error?: string;
   quota?: SubscriptionQuota;
   level: QuotaHealthLevel;
   /** True only when confirmed remainingPercent <= 0 blocks all subscription models on this agent. */
   exhausted: boolean;
-  /** True when any window or pool is <= 20% (including partial pool exhaustion on Antigravity). */
+  /** True when any window or pool is <= 20% (including partial pool exhaustion). */
   hasWarning: boolean;
-  /** True on Antigravity when >=1 pool is <= 0% while >=1 other pool still has remaining quota > 0%. */
+  /** True when >=1 pool is <= 0% while >=1 other pool still has remaining quota > 0%. */
   partiallyExhausted: boolean;
   minRemainingPercent: number | null;
   strictestWindow: "five_hour" | "seven_day" | null;
@@ -66,6 +116,9 @@ export interface EvaluatedAgentQuota {
   exhaustedPools?: readonly EvaluatedPoolQuota[];
   lowPools?: readonly EvaluatedPoolQuota[];
   availablePools?: readonly EvaluatedPoolQuota[];
+  standbyAccountCount: number;
+  standbyAccounts?: readonly EvaluatedStandbyAccountQuota[];
+  availableStandbyAccounts?: readonly EvaluatedStandbyAccountQuota[];
 }
 
 export interface CompactWindowQuotaSummary {
@@ -85,6 +138,22 @@ export interface CompactPoolQuotaSummary {
   windows: CompactWindowQuotaSummary[];
 }
 
+export interface CompactStandbyAccountSummary {
+  accountId: string;
+  label: string;
+  upstreamProvider?: string;
+  sameUpstream: boolean;
+  status: "ok" | "unavailable" | "error" | "not_probed";
+  level: QuotaHealthLevel;
+  exhausted: boolean;
+  partiallyExhausted?: boolean;
+  minRemainingPercent: number | null;
+  resetsAt: number | null;
+  resetsAtIso: string | null;
+  pools?: CompactPoolQuotaSummary[];
+  error?: string;
+}
+
 export interface CompactQuotaSummary {
   agentKind: SubscriptionQuotaAgentKind;
   status: "ok" | "unavailable" | "error";
@@ -92,18 +161,28 @@ export interface CompactQuotaSummary {
   exhausted: boolean;
   partiallyExhausted?: boolean;
   providerName?: string;
+  activeAccountId?: string;
+  activeAccountLabel?: string;
+  upstreamProvider?: string;
   minRemainingPercent: number | null;
   resetsAt: number | null;
   resetsAtIso: string | null;
   windows?: CompactWindowQuotaSummary[];
   pools?: CompactPoolQuotaSummary[];
+  standbyAccountCount?: number;
+  standbyAccounts?: CompactStandbyAccountSummary[];
+  availableStandbyAccounts?: CompactStandbyAccountSummary[];
   warning?: string;
   error?: string;
 }
 
 export interface QuotaAlternativeOption {
-  kind: "agent" | "agy_pool";
+  kind: "standby_account" | "agy_pool" | "agent";
   agentKind: AgentKind;
+  accountId?: string;
+  accountLabel?: string;
+  upstreamProvider?: string;
+  sameUpstream?: boolean;
   poolId?: string;
   poolLabel?: string;
   minRemainingPercent?: number | null;
@@ -136,20 +215,36 @@ const AGENT_DISPLAY_LABELS: Record<SubscriptionQuotaAgentKind, string> = {
   codex: "Codex",
   claude: "Claude Code",
   agy: "Antigravity (AGY)",
+  pi: "Pi",
+  opencode: "OpenCode",
+  hermes: "Hermes",
+  openclaw: "OpenClaw",
 };
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isSubscriptionQuotaAgentKind(value: unknown): value is SubscriptionQuotaAgentKind {
-  return value === "codex" || value === "claude" || value === "agy";
+export function isSubscriptionQuotaAgentKind(value: unknown): value is SubscriptionQuotaAgentKind {
+  return (
+    value === "codex" ||
+    value === "claude" ||
+    value === "agy" ||
+    value === "pi" ||
+    value === "opencode" ||
+    value === "hermes" ||
+    value === "openclaw"
+  );
 }
 
 export function subscriptionQuotaKindForAgent(kind: AgentKind): SubscriptionQuotaAgentKind | null {
   if (kind === "codex" || kind === "codexDesktop") return "codex";
   if (kind === "claude") return "claude";
   if (kind === "agy") return "agy";
+  if (kind === "pi") return "pi";
+  if (kind === "opencode") return "opencode";
+  if (kind === "hermes") return "hermes";
+  if (kind === "openclaw") return "openclaw";
   return null;
 }
 
@@ -240,39 +335,21 @@ function evaluatePool(pool: SubscriptionQuotaPool): EvaluatedPoolQuota {
   };
 }
 
-export function evaluateAgentQuota(
-  item: RawSubscriptionQuotaResultItem,
-  fallbackCheckedAt = Date.now(),
-): EvaluatedAgentQuota {
-  const checkedAt =
-    typeof item.quota?.checkedAt === "number" && Number.isFinite(item.quota.checkedAt)
-      ? item.quota.checkedAt
-      : fallbackCheckedAt;
-  const baseOptional = {
-    ...(item.providerId !== undefined ? { providerId: item.providerId } : {}),
-    ...(item.providerName !== undefined ? { providerName: item.providerName } : {}),
-    ...(item.error !== undefined ? { error: item.error } : {}),
-  };
-
-  if (item.status !== "ok" || !item.quota) {
-    return {
-      agentKind: item.agentKind,
-      status: item.status,
-      checkedAt,
-      ...baseOptional,
-      level: "unknown",
-      exhausted: false,
-      hasWarning: false,
-      partiallyExhausted: false,
-      minRemainingPercent: null,
-      strictestWindow: null,
-      resetsAt: null,
-      windows: [],
-    };
-  }
-
-  const quota = item.quota;
-  if (item.agentKind === "agy" && Array.isArray(quota.pools) && quota.pools.length > 0) {
+function evaluateQuotaPayload(quota: SubscriptionQuota): {
+  level: QuotaHealthLevel;
+  exhausted: boolean;
+  hasWarning: boolean;
+  partiallyExhausted: boolean;
+  minRemainingPercent: number | null;
+  strictestWindow: "five_hour" | "seven_day" | null;
+  resetsAt: number | null;
+  windows: readonly SubscriptionQuotaWindow[];
+  pools?: readonly EvaluatedPoolQuota[];
+  exhaustedPools?: readonly EvaluatedPoolQuota[];
+  lowPools?: readonly EvaluatedPoolQuota[];
+  availablePools?: readonly EvaluatedPoolQuota[];
+} {
+  if (Array.isArray(quota.pools) && quota.pools.length > 0) {
     const pools = quota.pools.map(evaluatePool);
     const knownPools = pools.filter((p) => p.level !== "unknown");
     const exhaustedPools = knownPools.filter((p) => p.level === "exhausted");
@@ -295,7 +372,6 @@ export function evaluateAgentQuota(
     let resetsAt: number | null = null;
     let strictestWindow: "five_hour" | "seven_day" | null = null;
     if (allExhausted) {
-      // Across independent pools, the earliest resetting pool restores partial availability first.
       const withReset = exhaustedPools.filter((p) => p.resetsAt !== null);
       withReset.sort((a, b) => a.resetsAt! - b.resetsAt!);
       const earliest = withReset[0] ?? exhaustedPools[0];
@@ -313,11 +389,6 @@ export function evaluateAgentQuota(
     }
 
     return {
-      agentKind: item.agentKind,
-      status: "ok",
-      checkedAt,
-      ...baseOptional,
-      quota,
       level,
       exhausted: allExhausted,
       hasWarning,
@@ -335,11 +406,6 @@ export function evaluateAgentQuota(
 
   const winEval = evaluateQuotaWindows(quota.windows);
   return {
-    agentKind: item.agentKind,
-    status: "ok",
-    checkedAt,
-    ...baseOptional,
-    quota,
     level: winEval.level,
     exhausted: winEval.level === "exhausted",
     hasWarning: winEval.level === "exhausted" || winEval.level === "low",
@@ -348,6 +414,108 @@ export function evaluateAgentQuota(
     strictestWindow: winEval.strictestWindow,
     resetsAt: winEval.resetsAt,
     windows: quota.windows,
+  };
+}
+
+export function evaluateStandbyAccountQuota(
+  item: RawStandbyAccountQuotaItem,
+): EvaluatedStandbyAccountQuota {
+  const base = {
+    accountId: item.accountId,
+    label: item.label,
+    ...(item.upstreamProvider !== undefined ? { upstreamProvider: item.upstreamProvider } : {}),
+    sameUpstream: item.sameUpstream !== false,
+    status: item.status,
+    ...(item.error !== undefined ? { error: item.error } : {}),
+  };
+
+  if (item.status !== "ok" || !item.quota) {
+    return {
+      ...base,
+      level: "unknown",
+      exhausted: false,
+      hasWarning: false,
+      partiallyExhausted: false,
+      minRemainingPercent: null,
+      strictestWindow: null,
+      resetsAt: null,
+      windows: [],
+    };
+  }
+
+  const evaluated = evaluateQuotaPayload(item.quota);
+  return {
+    ...base,
+    quota: item.quota,
+    level: evaluated.level,
+    exhausted: evaluated.exhausted,
+    hasWarning: evaluated.hasWarning,
+    partiallyExhausted: evaluated.partiallyExhausted,
+    minRemainingPercent: evaluated.minRemainingPercent,
+    strictestWindow: evaluated.strictestWindow,
+    resetsAt: evaluated.resetsAt,
+    windows: evaluated.windows,
+    ...(evaluated.pools ? { pools: evaluated.pools } : {}),
+    ...(evaluated.availablePools ? { availablePools: evaluated.availablePools } : {}),
+  };
+}
+
+export function evaluateAgentQuota(
+  item: RawSubscriptionQuotaResultItem,
+  fallbackCheckedAt = Date.now(),
+): EvaluatedAgentQuota {
+  const checkedAt =
+    typeof item.quota?.checkedAt === "number" && Number.isFinite(item.quota.checkedAt)
+      ? item.quota.checkedAt
+      : fallbackCheckedAt;
+  const standbyAccounts = item.standbyAccounts?.map(evaluateStandbyAccountQuota);
+  const availableStandbyAccounts = standbyAccounts?.filter(
+    (s) => s.status === "ok" && !s.exhausted,
+  );
+  const standbyAccountCount =
+    typeof item.standbyAccountCount === "number" && Number.isFinite(item.standbyAccountCount)
+      ? Math.max(0, Math.floor(item.standbyAccountCount))
+      : standbyAccounts?.length ?? 0;
+
+  const baseOptional = {
+    ...(item.providerId !== undefined ? { providerId: item.providerId } : {}),
+    ...(item.providerName !== undefined ? { providerName: item.providerName } : {}),
+    ...(item.activeAccountId !== undefined ? { activeAccountId: item.activeAccountId } : {}),
+    ...(item.activeAccountLabel !== undefined ? { activeAccountLabel: item.activeAccountLabel } : {}),
+    ...(item.upstreamProvider !== undefined ? { upstreamProvider: item.upstreamProvider } : {}),
+    ...(item.error !== undefined ? { error: item.error } : {}),
+    standbyAccountCount,
+    ...(standbyAccounts && standbyAccounts.length > 0 ? { standbyAccounts } : {}),
+    ...(availableStandbyAccounts && availableStandbyAccounts.length > 0
+      ? { availableStandbyAccounts }
+      : {}),
+  };
+
+  if (item.status !== "ok" || !item.quota) {
+    return {
+      agentKind: item.agentKind,
+      status: item.status,
+      checkedAt,
+      ...baseOptional,
+      level: "unknown",
+      exhausted: false,
+      hasWarning: false,
+      partiallyExhausted: false,
+      minRemainingPercent: null,
+      strictestWindow: null,
+      resetsAt: null,
+      windows: [],
+    };
+  }
+
+  const evaluated = evaluateQuotaPayload(item.quota);
+  return {
+    agentKind: item.agentKind,
+    status: "ok",
+    checkedAt,
+    ...baseOptional,
+    quota: item.quota,
+    ...evaluated,
   };
 }
 
@@ -469,17 +637,43 @@ function formatPoolBrief(pool: EvaluatedPoolQuota): string {
   return `${pool.label}（id=${pool.id}）${badge}：${formatWindowsInline(pool.windows)}`;
 }
 
-export function formatAgentQuotaWarning(entry: EvaluatedAgentQuota): string | undefined {
-  if (entry.status !== "ok" || !entry.hasWarning) return undefined;
-  const label = AGENT_DISPLAY_LABELS[entry.agentKind];
+function formatStandbyBrief(agentKind: SubscriptionQuotaAgentKind, s: EvaluatedStandbyAccountQuota): string {
+  const scopePrefix =
+    s.upstreamProvider && !s.sameUpstream
+      ? `跨上游 ${s.upstreamProvider} · `
+      : "";
+  if (s.pools && s.pools.length > 0) {
+    const availPools = (s.availablePools ?? []).map(
+      (p) => `${p.label} ${formatPercent(p.minRemainingPercent)}`,
+    );
+    return `${scopePrefix}${s.label}（accountId=${s.accountId}，可用池：${availPools.join("、") || formatPercent(s.minRemainingPercent)}）`;
+  }
+  const lowBadge = s.level === "low" ? " [额度不足]" : "";
+  return `${scopePrefix}${s.label}（accountId=${s.accountId}，最低剩余 ${formatPercent(s.minRemainingPercent)}${lowBadge}）`;
+}
 
-  if (entry.agentKind === "agy" && entry.pools && entry.pools.length > 0) {
+export function formatAgentQuotaWarning(entry: EvaluatedAgentQuota): string | undefined {
+  const label = AGENT_DISPLAY_LABELS[entry.agentKind];
+  const standbySuffix =
+    entry.availableStandbyAccounts && entry.availableStandbyAccounts.length > 0
+      ? ` 可切换备用订阅：${entry.availableStandbyAccounts.map((s) => formatStandbyBrief(entry.agentKind, s)).join("、")}（须经用户确认后调 switch_subscription_account）。`
+      : "";
+
+  if (entry.status !== "ok") {
+    if (entry.availableStandbyAccounts && entry.availableStandbyAccounts.length > 0) {
+      return `${label} 当前未激活可查配额的官方订阅（${entry.error ?? "非官方订阅"}），但存在可用备用订阅：${entry.availableStandbyAccounts.map((s) => formatStandbyBrief(entry.agentKind, s)).join("、")}。`;
+    }
+    return undefined;
+  }
+  if (!entry.hasWarning) return undefined;
+
+  if (entry.pools && entry.pools.length > 0) {
     const exhausted = entry.exhaustedPools ?? [];
     const low = entry.lowPools ?? [];
     const available = entry.availablePools ?? [];
     if (entry.exhausted) {
       const detail = exhausted.map(formatPoolBrief).join("；");
-      return `${label} [额度已耗尽]：全部模型池已耗尽（${detail}）。`;
+      return `${label} [额度已耗尽]：全部模型池已耗尽（${detail}）。${standbySuffix}`;
     }
     const warningParts = [...exhausted, ...low].map(formatPoolBrief).join("；");
     const availParts = available
@@ -488,11 +682,11 @@ export function formatAgentQuotaWarning(entry: EvaluatedAgentQuota): string | un
       .join("、");
     return `${label}${exhausted.length > 0 ? " [部分模型池额度已耗尽]" : " [额度不足]"}：${warningParts}${
       availParts ? `；仍可用充足池：${availParts}` : ""
-    }。`;
+    }。${standbySuffix}`;
   }
 
   const badge = entry.exhausted ? "[额度已耗尽]" : "[额度不足]";
-  return `${label} ${badge}：${formatWindowsInline(entry.windows)}。`;
+  return `${label} ${badge}：${formatWindowsInline(entry.windows)}。${standbySuffix}`;
 }
 
 function toCompactWindow(w: SubscriptionQuotaWindow): CompactWindowQuotaSummary {
@@ -516,6 +710,24 @@ function toCompactPool(p: EvaluatedPoolQuota): CompactPoolQuotaSummary {
   };
 }
 
+function toCompactStandby(s: EvaluatedStandbyAccountQuota): CompactStandbyAccountSummary {
+  return {
+    accountId: s.accountId,
+    label: s.label,
+    ...(s.upstreamProvider ? { upstreamProvider: s.upstreamProvider } : {}),
+    sameUpstream: s.sameUpstream,
+    status: s.status,
+    level: s.level,
+    exhausted: s.exhausted,
+    ...(s.partiallyExhausted ? { partiallyExhausted: true } : {}),
+    minRemainingPercent: s.minRemainingPercent,
+    resetsAt: s.resetsAt,
+    resetsAtIso: formatQuotaResetTime(s.resetsAt),
+    ...(s.pools ? { pools: s.pools.map(toCompactPool) } : {}),
+    ...(s.error ? { error: s.error } : {}),
+  };
+}
+
 export function toCompactQuotaSummary(entry: EvaluatedAgentQuota): CompactQuotaSummary {
   const warning = formatAgentQuotaWarning(entry);
   return {
@@ -525,11 +737,19 @@ export function toCompactQuotaSummary(entry: EvaluatedAgentQuota): CompactQuotaS
     exhausted: entry.exhausted,
     ...(entry.partiallyExhausted ? { partiallyExhausted: true } : {}),
     ...(entry.providerName ? { providerName: entry.providerName } : {}),
+    ...(entry.activeAccountId ? { activeAccountId: entry.activeAccountId } : {}),
+    ...(entry.activeAccountLabel ? { activeAccountLabel: entry.activeAccountLabel } : {}),
+    ...(entry.upstreamProvider ? { upstreamProvider: entry.upstreamProvider } : {}),
     minRemainingPercent: entry.minRemainingPercent,
     resetsAt: entry.resetsAt,
     resetsAtIso: formatQuotaResetTime(entry.resetsAt),
     ...(entry.status === "ok" ? { windows: entry.windows.map(toCompactWindow) } : {}),
     ...(entry.pools ? { pools: entry.pools.map(toCompactPool) } : {}),
+    ...(entry.standbyAccountCount > 0 ? { standbyAccountCount: entry.standbyAccountCount } : {}),
+    ...(entry.standbyAccounts ? { standbyAccounts: entry.standbyAccounts.map(toCompactStandby) } : {}),
+    ...(entry.availableStandbyAccounts
+      ? { availableStandbyAccounts: entry.availableStandbyAccounts.map(toCompactStandby) }
+      : {}),
     ...(warning ? { warning } : {}),
     ...(entry.error ? { error: entry.error } : {}),
   };
@@ -601,13 +821,67 @@ export function selectWorkerAgentWithQuota(
   return tier[0] ?? null;
 }
 
+function buildStandbyAlternativesForAgent(
+  targetAgentKind: AgentKind,
+  targetEntry: EvaluatedAgentQuota,
+  effectiveModel?: string,
+): QuotaAlternativeOption[] {
+  const out: QuotaAlternativeOption[] = [];
+  const standbys = targetEntry.availableStandbyAccounts ?? [];
+  for (const s of standbys) {
+    if (targetAgentKind === "agy" && effectiveModel && s.pools && s.pools.length > 0) {
+      const { matched } = resolveAgyTargetPools(effectiveModel, s.pools);
+      const known = matched.filter((p) => p.level !== "unknown");
+      if (known.length > 0 && known.every((p) => p.level === "exhausted")) {
+        continue;
+      }
+      if (known.length > 0) {
+        const bestPool = known.find((p) => p.level !== "exhausted") ?? known[0]!;
+        const lowNote = bestPool.level === "low" ? " [额度不足]" : "";
+        out.push({
+          kind: "standby_account",
+          agentKind: targetAgentKind,
+          accountId: s.accountId,
+          accountLabel: s.label,
+          sameUpstream: true,
+          poolId: bestPool.id,
+          poolLabel: bestPool.label,
+          minRemainingPercent: bestPool.minRemainingPercent,
+          summary: `${targetAgentKind} 备用账号 ${s.label}（accountId=${s.accountId}，池 ${bestPool.label} 剩余 ${formatPercent(bestPool.minRemainingPercent)}${lowNote}）`,
+        });
+        continue;
+      }
+    }
+
+    const kindDesc =
+      s.upstreamProvider && !s.sameUpstream
+        ? `${targetAgentKind} 跨上游订阅 ${s.upstreamProvider} · ${s.label}`
+        : `${targetAgentKind} 备用账号 ${s.label}`;
+    const lowNote = s.level === "low" ? " [额度不足]" : "";
+    out.push({
+      kind: "standby_account",
+      agentKind: targetAgentKind,
+      accountId: s.accountId,
+      accountLabel: s.label,
+      ...(s.upstreamProvider ? { upstreamProvider: s.upstreamProvider } : {}),
+      sameUpstream: s.sameUpstream,
+      minRemainingPercent: s.minRemainingPercent,
+      summary: `${kindDesc}（accountId=${s.accountId}，最低剩余 ${formatPercent(s.minRemainingPercent)}${lowNote}）`,
+    });
+  }
+  return out;
+}
+
 function buildAvailableAlternatives(
   targetAgentKind: AgentKind,
   targetEntry: EvaluatedAgentQuota,
   dispatchableAgents: readonly AgentKind[],
   quotasByKind: ReadonlyMap<SubscriptionQuotaAgentKind, EvaluatedAgentQuota>,
+  effectiveModel?: string,
 ): QuotaAlternativeOption[] {
-  const alternatives: QuotaAlternativeOption[] = [];
+  const alternatives: QuotaAlternativeOption[] = [
+    ...buildStandbyAlternativesForAgent(targetAgentKind, targetEntry, effectiveModel),
+  ];
 
   if (targetAgentKind === "agy" && targetEntry.availablePools && targetEntry.availablePools.length > 0) {
     for (const pool of targetEntry.availablePools) {
@@ -623,6 +897,8 @@ function buildAvailableAlternatives(
     }
   }
 
+  const targetQk = subscriptionQuotaKindForAgent(targetAgentKind);
+
   for (const other of dispatchableAgents) {
     if (other === targetAgentKind) continue;
     const otherQk = subscriptionQuotaKindForAgent(other);
@@ -634,7 +910,9 @@ function buildAvailableAlternatives(
       });
       continue;
     }
-    // Avoid listing both `codex` and `codexDesktop` if `codex` quota itself is exhausted.
+    // `codex` and `codexDesktop` share the same subscription quota bucket (`codex`).
+    if (otherQk === targetQk && targetEntry.exhausted) continue;
+
     const otherEntry = quotasByKind.get(otherQk);
     if (otherEntry?.exhausted) continue;
 
@@ -688,29 +966,81 @@ export function evaluateDispatchQuotaDecision(input: {
 
   const compact = toCompactQuotaSummary(entry);
   const label = AGENT_DISPLAY_LABELS[qk];
+  const upstreamNote = entry.upstreamProvider ? `（当前订阅源 ${entry.upstreamProvider}）` : "";
 
-  if (qk === "codex" || qk === "claude") {
+  const effectiveModel =
+    typeof input.requestedModel === "string" && input.requestedModel.trim()
+      ? input.requestedModel.trim()
+      : typeof input.confirmedDefaultModel === "string" && input.confirmedDefaultModel.trim()
+        ? input.confirmedDefaultModel.trim()
+        : undefined;
+
+  if (qk === "agy") {
     if (entry.exhausted) {
       const alternatives = buildAvailableAlternatives(
         input.targetAgentKind,
         entry,
         input.dispatchableAgents,
         input.quotasByKind,
+        effectiveModel,
       );
-      const resetIso = formatQuotaResetTime(entry.resetsAt);
-      const winText = entry.strictestWindow ? `${windowLabel(entry.strictestWindow)} ` : "";
+      const poolDetails =
+        entry.pools && entry.pools.length > 0
+          ? entry.pools
+              .map((p) => {
+                const resetIso = formatQuotaResetTime(p.resetsAt);
+                return `${p.label}（id=${p.id}，剩余 0%${resetIso ? `，重置 ${resetIso}` : ""}）`;
+              })
+              .join("；")
+          : formatWindowsInline(entry.windows);
+      const hasStandby = alternatives.some((a) => a.kind === "standby_account");
       const altText =
         alternatives.length > 0
-          ? `当前仍可用：${alternatives.map((a) => a.summary).join("、")}。请告知用户配额状态或通过 propose_decision 让用户选择是否切换。`
-          : "当前无其他有剩余额度的可调度 Agent，请直接告知用户配额耗尽与预计重置时间。";
+          ? `当前仍可用：${alternatives.map((a) => a.summary).join("、")}。请告知用户配额状态或通过 propose_decision 提供切换${hasStandby ? "同引擎备用订阅账号（用户确认后调 switch_subscription_account）或" : ""}其他可用 Agent 的选项，严禁后台静默切号。`
+          : "当前无其他有剩余额度的备用账号或可调度 Agent，请直接告知用户配额耗尽与预计重置时间。";
       return {
         action: "block",
         code: "QUOTA_EXHAUSTED",
-        error: `${label} 官方订阅额度已耗尽（${winText}剩余 0%${resetIso ? `，预计重置时间 ${resetIso}` : ""}），已在创建隔离工作树前拦截派工。${altText}`,
+        error: `${label} 全部可用模型池额度已耗尽（${poolDetails}），已在创建隔离工作树前拦截派工。${altText}`,
         quota: compact,
         availableAlternatives: alternatives,
       };
     }
+
+    if (effectiveModel && entry.pools && entry.pools.length > 0) {
+      const { matched } = resolveAgyTargetPools(effectiveModel, entry.pools);
+      const knownMatched = matched.filter((p) => p.level !== "unknown");
+      if (knownMatched.length > 0 && knownMatched.every((p) => p.level === "exhausted")) {
+        const targetPool = knownMatched[0]!;
+        const alternatives = buildAvailableAlternatives(
+          input.targetAgentKind,
+          entry,
+          input.dispatchableAgents,
+          input.quotasByKind,
+          effectiveModel,
+        );
+        const poolText = knownMatched
+          .map((p) => {
+            const resetIso = formatQuotaResetTime(p.resetsAt);
+            return `${p.label}（id=${p.id}，剩余 0%${resetIso ? `，预计重置 ${resetIso}` : ""}）`;
+          })
+          .join("；");
+        const hasStandby = alternatives.some((a) => a.kind === "standby_account");
+        const altText =
+          alternatives.length > 0
+            ? `当前仍可用：${alternatives.map((a) => a.summary).join("、")}。请告知用户该模型池已耗尽与重置时间，或通过 propose_decision 提供切换${hasStandby ? "有额度的备用账号（确认后调 switch_subscription_account）、" : ""}其他模型池/Agent 的选项。`
+            : "当前无其他可用备用账号、模型池或可调度 Agent，请直接告知用户配额耗尽与预计重置时间。";
+        return {
+          action: "block",
+          code: "QUOTA_EXHAUSTED",
+          error: `${label} 模型 "${effectiveModel}" 所属配额池已耗尽：${poolText}，已在创建隔离工作树前拦截派工。${altText}`,
+          quota: compact,
+          matchedPool: toCompactPool(targetPool),
+          availableAlternatives: alternatives,
+        };
+      }
+    }
+
     const warning = formatAgentQuotaWarning(entry);
     return {
       action: "allow",
@@ -719,73 +1049,29 @@ export function evaluateDispatchQuotaDecision(input: {
     };
   }
 
-  // Antigravity (`agy`) multi-pool evaluation
-  const effectiveModel =
-    typeof input.requestedModel === "string" && input.requestedModel.trim()
-      ? input.requestedModel.trim()
-      : typeof input.confirmedDefaultModel === "string" && input.confirmedDefaultModel.trim()
-        ? input.confirmedDefaultModel.trim()
-        : undefined;
-
+  // Non-AGY subscription agents (`codex`, `claude`, `pi`, `opencode`, `hermes`, `openclaw`)
   if (entry.exhausted) {
     const alternatives = buildAvailableAlternatives(
       input.targetAgentKind,
       entry,
       input.dispatchableAgents,
       input.quotasByKind,
+      effectiveModel,
     );
-    const poolDetails =
-      entry.pools && entry.pools.length > 0
-        ? entry.pools
-            .map((p) => {
-              const resetIso = formatQuotaResetTime(p.resetsAt);
-              return `${p.label}（id=${p.id}，剩余 0%${resetIso ? `，重置 ${resetIso}` : ""}）`;
-            })
-            .join("；")
-        : formatWindowsInline(entry.windows);
+    const resetIso = formatQuotaResetTime(entry.resetsAt);
+    const winText = entry.strictestWindow ? `${windowLabel(entry.strictestWindow)} ` : "";
+    const hasStandby = alternatives.some((a) => a.kind === "standby_account");
     const altText =
       alternatives.length > 0
-        ? `当前仍可用：${alternatives.map((a) => a.summary).join("、")}。请告知用户配额状态或通过 propose_decision 提供切换选项。`
-        : "当前无其他有剩余额度的可调度 Agent，请直接告知用户配额耗尽与预计重置时间。";
+        ? `当前仍可用：${alternatives.map((a) => a.summary).join("、")}。请告知用户配额状态或通过 propose_decision 让用户选择是否切换${hasStandby ? "备用订阅账号/订阅源（用户确认后调 switch_subscription_account）或改派其他 Agent，严禁静默切号" : ""}。`
+        : "当前无其他有剩余额度的备用账号或可调度 Agent，请直接告知用户配额耗尽与预计重置时间。";
     return {
       action: "block",
       code: "QUOTA_EXHAUSTED",
-      error: `${label} 全部可用模型池额度已耗尽（${poolDetails}），已在创建隔离工作树前拦截派工。${altText}`,
+      error: `${label}${upstreamNote} 官方订阅额度已耗尽（${winText}剩余 0%${resetIso ? `，预计重置时间 ${resetIso}` : ""}），已在创建隔离工作树前拦截派工。${altText}`,
       quota: compact,
       availableAlternatives: alternatives,
     };
-  }
-
-  if (effectiveModel && entry.pools && entry.pools.length > 0) {
-    const { matched } = resolveAgyTargetPools(effectiveModel, entry.pools);
-    const knownMatched = matched.filter((p) => p.level !== "unknown");
-    if (knownMatched.length > 0 && knownMatched.every((p) => p.level === "exhausted")) {
-      const targetPool = knownMatched[0]!;
-      const alternatives = buildAvailableAlternatives(
-        input.targetAgentKind,
-        entry,
-        input.dispatchableAgents,
-        input.quotasByKind,
-      );
-      const poolText = knownMatched
-        .map((p) => {
-          const resetIso = formatQuotaResetTime(p.resetsAt);
-          return `${p.label}（id=${p.id}，剩余 0%${resetIso ? `，预计重置 ${resetIso}` : ""}）`;
-        })
-        .join("；");
-      const altText =
-        alternatives.length > 0
-          ? `当前仍可用：${alternatives.map((a) => a.summary).join("、")}。请告知用户该模型池已耗尽与重置时间，或通过 propose_decision 提供切换其他模型池/Agent 的选项。`
-          : "当前无其他可用模型池或可调度 Agent，请直接告知用户配额耗尽与预计重置时间。";
-      return {
-        action: "block",
-        code: "QUOTA_EXHAUSTED",
-        error: `${label} 模型 "${effectiveModel}" 所属配额池已耗尽：${poolText}，已在创建隔离工作树前拦截派工。${altText}`,
-        quota: compact,
-        matchedPool: toCompactPool(targetPool),
-        availableAlternatives: alternatives,
-      };
-    }
   }
 
   const warning = formatAgentQuotaWarning(entry);
@@ -808,24 +1094,42 @@ export function formatSubscriptionQuotasForSystemPrompt(
   const segments: string[] = [];
   const exhaustedLabels: string[] = [];
   const availableLabels: string[] = [];
+  const standbySwitchHints: string[] = [];
   const representedQuotaKinds = new Set<SubscriptionQuotaAgentKind>();
 
   for (const entry of quotas) {
     representedQuotaKinds.add(entry.agentKind);
+    const upstreamTag = entry.upstreamProvider ? `[${entry.upstreamProvider}]` : "";
+    const standbyCountNote =
+      entry.standbyAccountCount > 0 && (!entry.availableStandbyAccounts || !entry.hasWarning)
+        ? `，备用订阅 ${entry.standbyAccountCount} 个`
+        : "";
+
+    if (entry.availableStandbyAccounts && entry.availableStandbyAccounts.length > 0 && (entry.hasWarning || entry.status !== "ok")) {
+      const standbyDesc = entry.availableStandbyAccounts
+        .map((s) => formatStandbyBrief(entry.agentKind, s))
+        .join("、");
+      standbySwitchHints.push(`${entry.agentKind} 可切换备用订阅：${standbyDesc}`);
+    }
+
     if (entry.status === "unavailable") {
-      segments.push(`${entry.agentKind}：非官方订阅或未提供订阅配额（按常规可用处理）`);
+      const standbyInfo =
+        entry.availableStandbyAccounts && entry.availableStandbyAccounts.length > 0
+          ? `；已检测到 ${entry.availableStandbyAccounts.length} 个有额度的备用订阅可经确认切换`
+          : standbyCountNote;
+      segments.push(`${entry.agentKind}${upstreamTag}：非官方订阅或未提供订阅配额（按常规可用处理${standbyInfo}）`);
       availableLabels.push(entry.agentKind);
       continue;
     }
     if (entry.status === "error") {
       segments.push(
-        `${entry.agentKind}：配额暂未读到（${entry.error ?? "查询失败"}，不阻塞派工，需确认可调 query_subscription_quota）`,
+        `${entry.agentKind}${upstreamTag}：配额暂未读到（${entry.error ?? "查询失败"}，不阻塞派工，需确认可调 query_subscription_quota${standbyCountNote}）`,
       );
       availableLabels.push(entry.agentKind);
       continue;
     }
 
-    if (entry.agentKind === "agy" && entry.pools && entry.pools.length > 0) {
+    if (entry.pools && entry.pools.length > 0) {
       const headBadge = entry.exhausted
         ? " [额度已耗尽]"
         : entry.partiallyExhausted
@@ -834,15 +1138,15 @@ export function formatSubscriptionQuotasForSystemPrompt(
             ? " [额度不足]"
             : "";
       const poolText = entry.pools.map(formatPoolBrief).join("；");
-      segments.push(`agy${headBadge}（${poolText}）`);
+      segments.push(`${entry.agentKind}${upstreamTag}${headBadge}（${poolText}${standbyCountNote}）`);
       if (entry.exhausted) {
-        exhaustedLabels.push("agy（全部模型池 0%）");
+        exhaustedLabels.push(`${entry.agentKind}（全部配额池 0%）`);
       } else {
         for (const p of entry.exhaustedPools ?? []) {
-          exhaustedLabels.push(`agy 池 ${p.label} (0%)`);
+          exhaustedLabels.push(`${entry.agentKind} 池 ${p.label} (0%)`);
         }
         for (const p of entry.availablePools ?? []) {
-          availableLabels.push(`agy 池 ${p.label} (${formatPercent(p.minRemainingPercent)})`);
+          availableLabels.push(`${entry.agentKind} 池 ${p.label} (${formatPercent(p.minRemainingPercent)})`);
         }
       }
       continue;
@@ -854,7 +1158,7 @@ export function formatSubscriptionQuotasForSystemPrompt(
         : entry.level === "low"
           ? " [额度不足]"
           : "";
-    segments.push(`${entry.agentKind}${badge}（${formatWindowsInline(entry.windows)}）`);
+    segments.push(`${entry.agentKind}${upstreamTag}${badge}（${formatWindowsInline(entry.windows)}${standbyCountNote}）`);
     if (entry.exhausted) {
       exhaustedLabels.push(`${entry.agentKind} (0%)`);
     } else {
@@ -874,16 +1178,54 @@ export function formatSubscriptionQuotasForSystemPrompt(
   }
 
   const lines = [`- 订阅配额状态：${segments.join("；")}。`];
-  if (quotas.some((q) => q.hasWarning)) {
+  if (quotas.some((q) => q.hasWarning) || standbySwitchHints.length > 0) {
     const availSummary =
-      availableLabels.length > 0 ? `当前仍可用：${availableLabels.join("、")}。` : "当前无其他确认有额度的编码 Agent。";
+      availableLabels.length > 0 ? `当前仍可用：${availableLabels.join("、")}。` : "当前无其他直接可用的编码 Agent。";
+    const standbyTail =
+      standbySwitchHints.length > 0
+        ? ` ${standbySwitchHints.join("；")}（切号须先经 propose_decision 或用户明确确认后再调 switch_subscription_account）。`
+        : "";
     if (exhaustedLabels.length > 0) {
-      lines.push(`- 配额告警：${exhaustedLabels.join("、")} 已耗尽；${availSummary}`);
-    } else {
-      lines.push(`- 配额告警：存在低额度（<=20%）订阅窗口或模型池；${availSummary}`);
+      lines.push(`- 配额告警：${exhaustedLabels.join("、")} 已耗尽；${availSummary}${standbyTail}`);
+    } else if (quotas.some((q) => q.hasWarning)) {
+      lines.push(`- 配额告警：存在低额度（<=20%）订阅窗口或模型池；${availSummary}${standbyTail}`);
+    } else if (standbyTail) {
+      lines.push(`- 备用订阅提示：${standbySwitchHints.join("；")}。`);
     }
   }
   return lines;
+}
+
+function parseRawStandbyItems(rawList: unknown): RawStandbyAccountQuotaItem[] {
+  if (!Array.isArray(rawList)) return [];
+  const out: RawStandbyAccountQuotaItem[] = [];
+  for (const row of rawList) {
+    if (!isPlainRecord(row)) continue;
+    const accountId = typeof row.accountId === "string" ? row.accountId.trim() : "";
+    if (!accountId) continue;
+    const label = typeof row.label === "string" && row.label.trim() ? row.label.trim() : accountId;
+    const status =
+      row.status === "ok" ||
+      row.status === "unavailable" ||
+      row.status === "error" ||
+      row.status === "not_probed"
+        ? row.status
+        : "error";
+    out.push({
+      accountId,
+      label,
+      ...(typeof row.upstreamProvider === "string" && row.upstreamProvider.trim()
+        ? { upstreamProvider: row.upstreamProvider.trim() }
+        : {}),
+      ...(typeof row.sameUpstream === "boolean" ? { sameUpstream: row.sameUpstream } : {}),
+      status,
+      ...(isPlainRecord(row.quota) && Array.isArray(row.quota.windows)
+        ? { quota: row.quota as SubscriptionQuota }
+        : {}),
+      ...(typeof row.error === "string" ? { error: row.error } : {}),
+    });
+  }
+  return out;
 }
 
 function parseRawQuotaItems(
@@ -905,18 +1247,36 @@ function parseRawQuotaItems(
       row.status === "ok" || row.status === "unavailable" || row.status === "error"
         ? row.status
         : "error";
+    const standbyAccounts = parseRawStandbyItems(row.standbyAccounts);
     items.push({
       agentKind: row.agentKind,
       status,
       ...(typeof row.providerId === "string" ? { providerId: row.providerId } : {}),
       ...(typeof row.providerName === "string" ? { providerName: row.providerName } : {}),
+      ...(typeof row.activeAccountId === "string" ? { activeAccountId: row.activeAccountId } : {}),
+      ...(typeof row.activeAccountLabel === "string" ? { activeAccountLabel: row.activeAccountLabel } : {}),
+      ...(typeof row.upstreamProvider === "string" ? { upstreamProvider: row.upstreamProvider } : {}),
       ...(isPlainRecord(row.quota) && Array.isArray(row.quota.windows)
         ? { quota: row.quota as SubscriptionQuota }
         : {}),
       ...(typeof row.error === "string" ? { error: row.error } : {}),
+      ...(typeof row.standbyAccountCount === "number" && Number.isFinite(row.standbyAccountCount)
+        ? { standbyAccountCount: row.standbyAccountCount }
+        : {}),
+      ...(standbyAccounts.length > 0 ? { standbyAccounts } : {}),
     });
   }
   return { checkedAt, items };
+}
+
+export function evaluateRawQuotaForAgent(
+  raw: unknown,
+  kind: SubscriptionQuotaAgentKind,
+  fallbackCheckedAt = Date.now(),
+): EvaluatedAgentQuota | null {
+  const { checkedAt, items } = parseRawQuotaItems(raw, fallbackCheckedAt);
+  const match = items.find((item) => item.agentKind === kind);
+  return match ? evaluateAgentQuota(match, checkedAt) : null;
 }
 
 /**
@@ -950,6 +1310,12 @@ export class BotQuotaAwarenessCache {
     this.#revisions.clear();
   }
 
+  invalidate(kind: SubscriptionQuotaAgentKind): void {
+    this.#revisions.set(kind, (this.#revisions.get(kind) ?? 0) + 1);
+    this.#entries.delete(kind);
+    this.#inFlight.delete(kind);
+  }
+
   peek(kind: SubscriptionQuotaAgentKind): EvaluatedAgentQuota | null {
     const entry = this.#entries.get(kind);
     if (!entry) return null;
@@ -978,12 +1344,16 @@ export class BotQuotaAwarenessCache {
   }
 
   async refreshFromToolCall(
-    args: { agentKind?: SubscriptionQuotaAgentKind },
+    args: { agentKind?: SubscriptionQuotaAgentKind; includeStandby?: boolean },
     queryFn: BotQuotaQueryFn,
   ): Promise<unknown> {
     const startEpoch = this.#epoch;
     try {
-      const raw = await queryFn(args.agentKind ? { agentKind: args.agentKind } : {});
+      const callArgs = {
+        ...(args.agentKind ? { agentKind: args.agentKind } : {}),
+        ...(args.includeStandby !== undefined ? { includeStandby: args.includeStandby } : {}),
+      };
+      const raw = await queryFn(callArgs);
       if (this.#epoch === startEpoch) {
         this.ingestRawResponse(raw, this.#now());
       }

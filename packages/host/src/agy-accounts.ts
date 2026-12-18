@@ -51,6 +51,16 @@ export type AgyAccountSummary = AgyStoredAccount & {
   official: boolean;
 };
 
+export type AgyAccountQuotaTarget = {
+  account: AgyAccountSummary;
+  auth: AgyAuthConfig;
+  instanceId: string;
+  /** Explicit read-only token file path for standby personal OAuth accounts; null uses profile default. */
+  tokenFilePath: string | null;
+  /** Only active enterprise accounts may fall back to the shared OS keyring. */
+  allowKeyringFallback: boolean;
+};
+
 type Store = {
   version: 1;
   activeAccountId: string | null;
@@ -445,6 +455,70 @@ export class AgyAccountManager {
     if (!exists) return false;
     const raw = await readTextIfExists(p);
     return raw !== null && parseAgyTokenCredential(raw) !== null;
+  }
+
+  /**
+   * Lists all stored AGY accounts alongside read-only quota query targets so standby personal/enterprise
+   * Google accounts can be queried without mutating `#livePersonalTokenPath()`.
+   */
+  listQuotaTargets(legacyAuth?: AgyAuthConfig, legacyVerified = false): Promise<AgyAccountQuotaTarget[]> {
+    return this.#run(async () => {
+      let store = await this.#load();
+      if (store.accounts.length === 0 && (legacyAuth || legacyVerified)) {
+        const liveRaw = await readTextIfExists(this.#livePersonalTokenPath());
+        const liveParsed = liveRaw ? parseAgyTokenCredential(liveRaw) : null;
+        const timestamp = this.now();
+        if (liveParsed && (!legacyAuth || legacyAuth.authMethod === "oauth-personal")) {
+          const identity = liveParsed.identity ?? (await this.lookupIdentity(liveParsed.accessToken).catch(() => null));
+          const account: AgyStoredAccount = {
+            id: "default",
+            authMethod: "oauth-personal",
+            label: identity?.email || "Google 账号",
+            ...(identity?.email ? { email: identity.email } : {}),
+            ...(identity?.subject ? { subject: identity.subject } : {}),
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          };
+          await atomicWritePrivate(this.#savedTokenPath(account.id), liveParsed.contents);
+          store.accounts.push(account);
+          store.activeAccountId = account.id;
+          await this.#save(store);
+        } else if (legacyVerified && legacyAuth) {
+          const account: AgyStoredAccount = {
+            id: "default",
+            authMethod: legacyAuth.authMethod,
+            label: agyMethodDefaultLabel(legacyAuth.authMethod, legacyAuth.gcpProject),
+            ...(legacyAuth.gcpProject ? { gcpProject: legacyAuth.gcpProject } : {}),
+            ...(legacyAuth.gcpLocation ? { gcpLocation: legacyAuth.gcpLocation } : {}),
+            ...(legacyAuth.apiKey ? { hasVaultKey: true } : {}),
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          };
+          store.accounts.push(account);
+          store.activeAccountId = account.id;
+          await this.#save(store);
+        }
+      } else {
+        await this.#reconcileLivePersonalToken(store);
+      }
+      store = await this.#load();
+      const summaries = this.#summarize(store);
+      return summaries.map((account) => ({
+        account,
+        auth: {
+          authMethod: account.authMethod,
+          apiKey: "",
+          gcpProject: account.gcpProject ?? "",
+          gcpLocation: account.gcpLocation ?? "",
+        },
+        instanceId: agyInstanceIdForAccount(account),
+        tokenFilePath:
+          account.authMethod === "oauth-personal"
+            ? (account.active ? null : this.#savedTokenPath(account.id))
+            : null,
+        allowKeyringFallback: account.active && account.authMethod === "oauth-business",
+      }));
+    });
   }
 
   async providerSummaries(envConfigured: boolean, verified: boolean): Promise<ProviderSummary[]> {

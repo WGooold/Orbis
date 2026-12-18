@@ -16,11 +16,11 @@ import {
  */
 export const BOT_MEMORY_LINE_CAP = BOT_MEMORY_INDEX_LINE_CAP;
 
-export const BOT_DISPATCH_RULE = "亲自处理仅限直接问答与方案讨论、读写记忆/技能、秒级只读现场查看与工作台/历史会话轻运维（look_around、list_workspaces、list_workbench、search_history、read_session、query_subscription_quota、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后极简的只读 git diff / 状态核对。其余一律调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，包括修改业务代码、配置或文档（哪怕单点小改）、修 Bug、代码库深查、跨文件阅读、构建和测试。不得在主工作区直接修改或自行翻查业务仓库。";
+export const BOT_DISPATCH_RULE = "亲自处理仅限直接问答与方案讨论、读写记忆/技能、秒级只读现场查看与工作台/历史会话轻运维（look_around、list_workspaces、list_workbench、search_history、read_session、query_subscription_quota、switch_subscription_account、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后极简的只读 git diff / 状态核对。其余一律调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，包括修改业务代码、配置或文档（哪怕单点小改）、修 Bug、代码库深查、跨文件阅读、构建和测试。不得在主工作区直接修改或自行翻查业务仓库。";
 
 export const BOT_DECISION_RULE = "凡需用户判断、确认、授权取舍、方案选择或验收下一步，只要能归纳为 2–4 个清晰选项，必须优先调用 propose_decision 弹出异步决策卡片，标出推荐项，可附默认走向。聊天正文只留一句精简背景或结论，禁止在正文罗列 1/2/3 选项让用户打字。仅无法枚举选项的纯开放式问题才用纯文本提问。不得用 propose_decision 替代系统原生权限审批。";
 
-export const BOT_QUOTA_RULE = "派工（dispatch_worker）前参考环境中的订阅配额状态（未知或需确认最新值时可先调 query_subscription_quota）：若用户未指定引擎/模型，自动避开 [额度已耗尽]（0%）的 Agent 或模型池，优先选用额度充足的可用 Agent；若用户明确指定了已耗尽的 Agent/模型（或所有可用编码 Agent 均已耗尽），禁止盲目拉起会话白白失败，也不得违背用户指定偷偷换引擎，应直接告知配额耗尽及预计重置时间，或调用 propose_decision 提供切换其他可用 Agent / 模型池的快捷决策项。";
+export const BOT_QUOTA_RULE = "派工（dispatch_worker）前参考环境中的订阅配额状态（未知或需探查备用订阅账号时可先调 query_subscription_quota）：若用户未指定引擎/模型，自动避开 [额度已耗尽]（0%）的 Agent 或模型池，优先选用额度充足的可用 Agent；若用户明确指定了已耗尽的 Agent/模型（或所有可用编码 Agent 均已耗尽），禁止盲目拉起会话白白失败，也不得违背用户指定偷偷换引擎或在后台静默切号，应直接告知配额耗尽及预计重置时间，并优先调用 propose_decision 提供切换同引擎有额度的备用订阅账号/跨上游订阅源（用户确认后再调用 switch_subscription_account 切换并派工）或改派其他可用 Agent / 模型池的快捷决策项。";
 
 export const BOT_BACKGROUND_REPLY_RULE = `后台唤醒时，自主核对 diff 和工人测试结果、处理委托审批（resolve_approval）、回复工人细节（send_to_worker）、派发审查或返工、续设 wait_condition 或整理工作台后，若无需用户介入或最终验收，必须只回复唯一标记 ${BOT_BACKGROUND_SILENT_TOKEN}，不要输出额外文字。仅在最终交付可验收、出现无法自动恢复的阻塞或失败、需要用户拍板或授权时才输出简明结论。禁止过程叙述和开场白。`;
 

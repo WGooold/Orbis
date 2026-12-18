@@ -81,8 +81,17 @@ afterEach(async () => {
 
 describe("bot-quota-awareness unit helpers & cache", () => {
   it("filters dispatchable agents strictly to supported subscription kinds and maps codexDesktop -> codex", () => {
-    expect(dispatchableSubscriptionAgents(["pi", "dsh", "opencode", "hermes"])).toEqual([]);
-    expect(dispatchableSubscriptionAgents(["codexDesktop", "pi", "agy"])).toEqual(["codex", "agy"]);
+    expect(dispatchableSubscriptionAgents(["dsh", "dshDesktop", "kimiCode", "kimiCodeDesktop"])).toEqual([]);
+    expect(dispatchableSubscriptionAgents(["pi", "dsh", "opencode", "hermes"])).toEqual([
+      "pi",
+      "opencode",
+      "hermes",
+    ]);
+    expect(dispatchableSubscriptionAgents(["codexDesktop", "pi", "agy"])).toEqual([
+      "codex",
+      "agy",
+      "pi",
+    ]);
     expect(dispatchableSubscriptionAgents(["agy", "claude", "codex", "codexDesktop"])).toEqual([
       "codex",
       "claude",
@@ -455,8 +464,8 @@ describe("BotManager pre-dispatch quota awareness end-to-end", () => {
       expect(sysPrompt).toContain("订阅配额状态：");
       expect(sysPrompt).toContain("Gemini（id=gemini） [额度不足]：7d 剩余 12% [额度不足]（重置 2026-12-21T12:10:09Z）");
       expect(sysPrompt).toContain("Claude & GPT (shared)（id=3p）：5h 剩余 100% / 7d 剩余 100%");
-      // Verified: only `codex` and `agy` were queried; `claude` was skipped!
-      expect(queryQuota.mock.calls.map((c) => c[0]?.agentKind).sort()).toEqual(["agy", "codex"]);
+      // Verified: only dispatchable subscription agents (`codex`, `agy`, `pi`) were queried; `claude`, `opencode`, `hermes` were skipped!
+      expect(queryQuota.mock.calls.map((c) => c[0]?.agentKind).sort()).toEqual(["agy", "codex", "pi"]);
 
       let lookAroundResult: any;
       let launchOptionsResult: any;
@@ -485,7 +494,7 @@ describe("BotManager pre-dispatch quota awareness end-to-end", () => {
       await manager.open({ prompt: "检查现场和启动选项" });
 
       // Both look_around and worker_launch_options hit the warm cache without extra queries
-      expect(lookAroundResult.subscriptionQuotas).toHaveLength(2);
+      expect(lookAroundResult.subscriptionQuotas).toHaveLength(3);
       expect(lookAroundResult.quotaWarnings[0]).toContain("[额度不足]");
       expect(launchOptionsResult.subscriptionQuota).toMatchObject({
         agentKind: "agy",

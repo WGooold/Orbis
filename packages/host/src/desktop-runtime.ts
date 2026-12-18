@@ -44,7 +44,7 @@ import { agyAuthIssue, agyProfile, agyUsesGoogle, DEFAULT_AGY_AUTH, parseAgyAuth
 import { AgyAccountManager, agyInstanceIdForAccount, type AgyAccountSummary } from "./agy-accounts.js";
 import { signInAgyEnterprise, signOutAgyGoogle, startAgyPersonalLogin, type AgyCodeLogin } from "./agy-login.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
-import { queryAgySubscriptionQuota } from "./agy-usage.js";
+import { queryAgySubscriptionQuota, queryAgySubscriptionQuotaFromTokenSource } from "./agy-usage.js";
 import { AgyRuntime } from "./agy-runtime.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
 import { OpenClawNativeSettings } from "./openclaw-native-settings.js";
@@ -1556,12 +1556,22 @@ export class DesktopRuntime {
           agyCredentialVerified: () => this.#agyVerified,
           agyAuthenticationMethod: () => this.#agyAuthenticationMethod(),
           agyListProviders: () => this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified),
+          agyListQuotaTargets: () => this.#agyAccounts.listQuotaTargets(this.#agyAuthConfig(), this.#agyVerified),
           agySwitchAccount: async (id: string) => {
             await this.selectAgyAccount(id);
             return this.#agyAccounts.providerSummaries(Boolean(this.#agyEnvironmentKey()), this.#agyVerified);
           },
           agySubscriptionSupported: () => this.#agySubscriptionSupported(),
           queryAgySubscription: () => queryAgySubscriptionQuota(this.#stateDir, this.#agyAuthConfig(), undefined, Date.now(), this.#agyInstanceId()),
+          queryAgyAccountSubscription: (target) =>
+            queryAgySubscriptionQuotaFromTokenSource({
+              stateDir: this.#stateDir,
+              auth: target.auth,
+              instanceId: target.instanceId,
+              tokenFilePath: target.tokenFilePath,
+              allowKeyringFallback: target.allowKeyringFallback,
+              now: Date.now(),
+            }),
           createAgyRuntime: (hostId: string) => new AgyRuntime(async signal => {
             while (this.#agyVerification) {
               await awaitWithSignal(this.#agyVerification, signal);

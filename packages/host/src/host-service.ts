@@ -42,6 +42,19 @@ import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
+import type { AgyAccountQuotaTarget } from "./agy-accounts.js";
+import { agyUsesGoogle } from "./agy-auth.js";
+import {
+  isSubscriptionQuotaAgentKind,
+  type RawStandbyAccountQuotaItem,
+  type RawSubscriptionQuotaResultItem,
+  type SubscriptionQuotaAgentKind,
+} from "./bot-quota-awareness.js";
+import {
+  MultiAgentSubscriptionManager,
+  type MultiAgentSubscriptionPaths,
+  type MultiUpstreamSubscriptionAgentKind,
+} from "./multi-agent-subscription.js";
 import { sharedViewBackend } from "./shared-session-view.js";
 import { KeyedLanes, ProviderLaunchGate, providerGroup } from "./launch-lanes.js";
 import type { ProviderSummary } from "./provider-manager.js";
@@ -352,9 +365,13 @@ export type HostServiceOptions = {
   agyCredentialVerified?: () => boolean;
   agyAuthenticationMethod?: () => "managed_account" | "native_oauth" | "api_key" | "none" | "unknown";
   agyListProviders?: () => Promise<ProviderSummary[]>;
+  agyListQuotaTargets?: () => Promise<AgyAccountQuotaTarget[]>;
   agySwitchAccount?: (id: string) => Promise<ProviderSummary[]>;
   agySubscriptionSupported?: () => boolean;
   queryAgySubscription?: () => Promise<SubscriptionQuota>;
+  queryAgyAccountSubscription?: (target: AgyAccountQuotaTarget) => Promise<SubscriptionQuota>;
+  multiAgentSubscriptions?: MultiAgentSubscriptionManager;
+  multiAgentSubscriptionPaths?: MultiAgentSubscriptionPaths;
   createOpenCodeConnection?: () => OpenCodeServiceConnection;
   /** 按需启动并连接 Codex Desktop；返回的 runtime 会被动态挂载到本服务。 */
   ensureCodexDesktop?: () => Promise<CodexRuntime | undefined>;
@@ -999,6 +1016,7 @@ export class HostService {
   readonly #openClawLaunches: SessionConfigurationStore;
   readonly #openCodeConfigurations: SessionConfigurationStore;
   readonly #hermesConfigurations: SessionConfigurationStore;
+  readonly #multiAgentSubscriptions: MultiAgentSubscriptionManager;
   #desktopLedgerWrite: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -1022,6 +1040,26 @@ export class HostService {
     this.#openClawLaunches = new SessionConfigurationStore(join(stateDir, "openclaw-session-configuration.json"));
     this.#openCodeConfigurations = new SessionConfigurationStore(join(stateDir, "opencode-session-configuration.json"));
     this.#hermesConfigurations = new SessionConfigurationStore(join(stateDir, "hermes-session-configuration.json"));
+    const defaultPiDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+    const hasIsolatedProviderPaths =
+      options.providers !== undefined && options.providers.paths.pi !== defaultPiDir;
+    const derivedSubPaths: MultiAgentSubscriptionPaths | undefined =
+      options.multiAgentSubscriptionPaths ??
+      (hasIsolatedProviderPaths && options.providers
+        ? {
+            pi: options.providers.paths.pi,
+            opencodeConfig: options.providers.paths.opencode,
+            opencodeData: options.providers.paths.opencode,
+            hermes: options.providers.paths.hermes,
+            openclaw: options.providers.paths.openclaw,
+          }
+        : undefined);
+    this.#multiAgentSubscriptions =
+      options.multiAgentSubscriptions ??
+      new MultiAgentSubscriptionManager({
+        stateDir,
+        ...(derivedSubPaths ? { paths: derivedSubPaths } : {}),
+      });
     // 记录要跨重启保留：重启后「上一轮为什么连不上」仍然读得到，否则排查只能靠现场的这一次。
     this.#diagnostics = new DiagnosticJournal({ persistence: createDiagnosticJournalFileStore(stateDir) });
     this.#identity = identity;
@@ -4060,77 +4098,423 @@ export class HostService {
     return { ok: false, error: "Target session offline" };
   }
 
-  async #botQuerySubscriptionQuota(agentKind?: "codex" | "claude" | "agy"): Promise<{
-    checkedAt: number;
-    results: Array<{
-      agentKind: "codex" | "claude" | "agy";
-      providerId?: string;
-      providerName?: string;
-      status: "ok" | "unavailable" | "error";
-      quota?: SubscriptionQuota;
-      error?: string;
-    }>;
-  }> {
-    const targets: readonly ("codex" | "claude" | "agy")[] = agentKind ? [agentKind] : ["codex", "claude", "agy"];
-    const results = await Promise.all(targets.map(async kind => {
-      if (kind === "agy") {
-        if (this.#providerFactsClosing || this.#serviceClosed || this.#options.createAgyRuntime === undefined || this.#disabledSources.has(AGY_KIND)) {
-          return { agentKind: "agy" as const, status: "unavailable" as const, error: "Antigravity 未启用" };
+  #isQuotaHealthyWithoutWarning(quota: SubscriptionQuota | undefined): boolean {
+    if (!quota) return false;
+    if (Array.isArray(quota.pools) && quota.pools.length > 0) {
+      for (const pool of quota.pools) {
+        for (const w of pool.windows) {
+          if (typeof w.remainingPercent === "number" && w.remainingPercent <= 20) return false;
         }
-        const active = (await this.#options.agyListProviders?.().catch(() => []))?.find(p => p.enabled);
-        const providerId = active?.id ?? "antigravity";
-        const providerName = active?.name ?? "Antigravity";
-        if (this.#options.agySubscriptionSupported?.() !== true || !this.#options.queryAgySubscription) {
-          return { agentKind: "agy" as const, providerId, providerName, status: "unavailable" as const, error: "当前 Antigravity 认证不提供 Google 账号订阅配额" };
+      }
+      return true;
+    }
+    let hasNumeric = false;
+    for (const w of quota.windows) {
+      if (typeof w.remainingPercent === "number") {
+        hasNumeric = true;
+        if (w.remainingPercent <= 20) return false;
+      }
+    }
+    return hasNumeric;
+  }
+
+  async #botQuerySubscriptionQuota(input?: {
+    agentKind?: SubscriptionQuotaAgentKind;
+    includeStandby?: boolean;
+  }): Promise<{
+    checkedAt: number;
+    results: RawSubscriptionQuotaResultItem[];
+  }> {
+    const requestedKind = input?.agentKind;
+    const includeStandby = input?.includeStandby === true;
+
+    let targets: SubscriptionQuotaAgentKind[];
+    if (requestedKind && isSubscriptionQuotaAgentKind(requestedKind)) {
+      targets = [requestedKind];
+    } else {
+      targets = ["codex", "claude", "agy"];
+      if (!this.#disabledSources.has("pi") && await this.#multiAgentSubscriptions.hasAnySubscriptionSlot("pi").catch(() => false)) {
+        targets.push("pi");
+      }
+      if (
+        !this.#disabledSources.has(OPENCODE_KIND) &&
+        this.#options.createOpenCodeConnection !== undefined &&
+        await this.#multiAgentSubscriptions.hasAnySubscriptionSlot("opencode").catch(() => false)
+      ) {
+        targets.push("opencode");
+      }
+      if (
+        !this.#disabledSources.has("hermes") &&
+        this.#options.hermes !== undefined &&
+        await this.#multiAgentSubscriptions.hasAnySubscriptionSlot("hermes").catch(() => false)
+      ) {
+        targets.push("hermes");
+      }
+      if (
+        !this.#disabledSources.has("openclaw") &&
+        this.#options.openClaw !== false &&
+        (this.#options.openClaw !== undefined || this.#options.openClawLauncher !== undefined) &&
+        await this.#multiAgentSubscriptions.hasAnySubscriptionSlot("openclaw").catch(() => false)
+      ) {
+        targets.push("openclaw");
+      }
+    }
+
+    const results = await Promise.all(targets.map(async (kind): Promise<RawSubscriptionQuotaResultItem> => {
+      if (kind === "pi" || kind === "opencode" || kind === "hermes" || kind === "openclaw") {
+        if (this.#disabledSources.has(kind)) {
+          return { agentKind: kind, status: "unavailable", error: "此 Agent 未启用" };
         }
         try {
-          const quota = await this.#options.queryAgySubscription();
-          return { agentKind: "agy" as const, providerId, providerName, status: "ok" as const, quota };
+          return await this.#multiAgentSubscriptions.queryAgentSubscription(
+            kind as MultiUpstreamSubscriptionAgentKind,
+            { includeStandby },
+          );
         } catch (error) {
           return {
-            agentKind: "agy" as const,
-            providerId,
-            providerName,
-            status: "error" as const,
-            error: error instanceof ProviderError ? error.message : "Antigravity 订阅配额查询失败",
+            agentKind: kind,
+            status: "error",
+            error: error instanceof ProviderError ? error.message : "订阅配额查询失败",
           };
         }
       }
+
+      if (kind === "agy") {
+        if (this.#providerFactsClosing || this.#serviceClosed || this.#options.createAgyRuntime === undefined || this.#disabledSources.has(AGY_KIND)) {
+          return { agentKind: "agy", status: "unavailable", error: "Antigravity 未启用" };
+        }
+        const [providers, quotaTargets] = await Promise.all([
+          this.#options.agyListProviders?.().catch(() => []) ?? Promise.resolve([]),
+          this.#options.agyListQuotaTargets?.().catch(() => []) ?? Promise.resolve([]),
+        ]);
+        const active = providers.find(p => p.enabled);
+        const providerId = active?.id ?? "antigravity";
+        const providerName = active?.name ?? "Antigravity";
+        const activeTarget = quotaTargets.find(t => t.account.active);
+        const standbyTargets = quotaTargets.filter(
+          t => !t.account.active && agyUsesGoogle(t.account.authMethod),
+        );
+
+        let activeStatus: "ok" | "unavailable" | "error" = "unavailable";
+        let activeQuota: SubscriptionQuota | undefined;
+        let activeError: string | undefined;
+
+        if (this.#options.agySubscriptionSupported?.() !== true || !this.#options.queryAgySubscription) {
+          activeStatus = "unavailable";
+          activeError = "当前 Antigravity 认证不提供 Google 账号订阅配额";
+        } else {
+          try {
+            activeQuota = await this.#options.queryAgySubscription();
+            activeStatus = "ok";
+          } catch (error) {
+            activeStatus = "error";
+            activeError = error instanceof ProviderError ? error.message : "Antigravity 订阅配额查询失败";
+          }
+        }
+
+        const shouldProbeStandby =
+          standbyTargets.length > 0 &&
+          Boolean(this.#options.queryAgyAccountSubscription) &&
+          (includeStandby || activeStatus !== "ok" || !this.#isQuotaHealthyWithoutWarning(activeQuota));
+
+        let standbyAccounts: RawStandbyAccountQuotaItem[] | undefined;
+        if (standbyTargets.length > 0) {
+          if (shouldProbeStandby && this.#options.queryAgyAccountSubscription) {
+            standbyAccounts = await Promise.all(
+              standbyTargets.map(async (target): Promise<RawStandbyAccountQuotaItem> => {
+                try {
+                  const q = await this.#options.queryAgyAccountSubscription!(target);
+                  return {
+                    accountId: target.account.id,
+                    label: target.account.label || target.account.email || target.account.id,
+                    sameUpstream: true,
+                    status: "ok",
+                    quota: q,
+                  };
+                } catch (err) {
+                  const msg = err instanceof ProviderError ? err.message : "备用账号配额查询失败";
+                  const isUnavailable = msg.includes("系统凭据库") || msg.includes("不提供");
+                  return {
+                    accountId: target.account.id,
+                    label: target.account.label || target.account.email || target.account.id,
+                    sameUpstream: true,
+                    status: isUnavailable ? "unavailable" : "error",
+                    error: msg,
+                  };
+                }
+              }),
+            );
+          } else {
+            standbyAccounts = standbyTargets.map((target) => ({
+              accountId: target.account.id,
+              label: target.account.label || target.account.email || target.account.id,
+              sameUpstream: true,
+              status: "not_probed" as const,
+            }));
+          }
+        }
+
+        return {
+          agentKind: "agy",
+          providerId,
+          providerName,
+          ...(activeTarget ? { activeAccountId: activeTarget.account.id, activeAccountLabel: activeTarget.account.label } : {}),
+          status: activeStatus,
+          ...(activeQuota ? { quota: activeQuota } : {}),
+          ...(activeError ? { error: activeError } : {}),
+          ...(standbyTargets.length > 0 ? { standbyAccountCount: standbyTargets.length } : {}),
+          ...(standbyAccounts ? { standbyAccounts } : {}),
+        };
+      }
+
+      // `codex` | `claude`
       if (!this.#providerCurrent(kind)()) {
-        return { agentKind: kind, status: "unavailable" as const, error: "此 Agent 未启用" };
+        return { agentKind: kind, status: "unavailable", error: "此 Agent 未启用" };
       }
       const manager = this.#options.providers;
       if (!manager) {
-        return { agentKind: kind, status: "unavailable" as const, error: "此 Host 尚未启用供应商管理" };
+        return { agentKind: kind, status: "unavailable", error: "此 Host 尚未启用供应商管理" };
       }
       let active: ProviderSummary | undefined;
+      let activeStatus: "ok" | "unavailable" | "error" = "unavailable";
+      let activeQuota: SubscriptionQuota | undefined;
+      let activeError: string | undefined;
+
       try {
         const providers = await manager.list(kind);
         active = providers.find(p => p.enabled);
         if (!active) {
-          return { agentKind: kind, status: "unavailable" as const, error: "未启用官方供应商配置" };
+          activeStatus = "unavailable";
+          activeError = "未启用官方供应商配置";
+        } else if (!active.subscriptionSupported) {
+          activeStatus = "unavailable";
+          activeError = "当前启用的供应商不是官方订阅，不支持配额查询";
+        } else {
+          activeQuota = await manager.querySubscription(kind, active.id);
+          activeStatus = "ok";
         }
-        if (!active.subscriptionSupported) {
-          return {
-            agentKind: kind,
-            providerId: active.id,
-            providerName: active.name,
-            status: "unavailable" as const,
-            error: "当前启用的供应商不是官方订阅，不支持配额查询",
-          };
-        }
-        const quota = await manager.querySubscription(kind, active.id);
-        return { agentKind: kind, providerId: active.id, providerName: active.name, status: "ok" as const, quota };
       } catch (error) {
-        return {
-          agentKind: kind,
-          ...(active ? { providerId: active.id, providerName: active.name } : {}),
-          status: "error" as const,
-          error: error instanceof ProviderError ? error.message : "订阅配额查询失败",
-        };
+        activeStatus = "error";
+        activeError = error instanceof ProviderError ? error.message : "订阅配额查询失败";
       }
+
+      let standbyCount = 0;
+      let activeAccountId: string | undefined;
+      let activeAccountLabel: string | undefined;
+      let standbyAccounts: RawStandbyAccountQuotaItem[] | undefined;
+
+      try {
+        const candidates = await manager.listSubscriptionCandidates(kind);
+        activeAccountId = candidates.active?.targetId;
+        activeAccountLabel = candidates.active?.label;
+        standbyCount = candidates.standby.length;
+        const shouldProbeStandby =
+          standbyCount > 0 &&
+          (includeStandby || activeStatus !== "ok" || !this.#isQuotaHealthyWithoutWarning(activeQuota));
+
+        if (standbyCount > 0) {
+          if (shouldProbeStandby) {
+            // Query standby accounts sequentially through manager lock to respect native-config concurrency invariants
+            const probed: RawStandbyAccountQuotaItem[] = [];
+            for (const item of candidates.standby) {
+              if (item.needsSignIn) {
+                probed.push({
+                  accountId: item.targetId,
+                  label: item.label,
+                  sameUpstream: true,
+                  status: "unavailable",
+                  error: "此账号需要重新登录",
+                });
+                continue;
+              }
+              try {
+                const q = await manager.querySubscriptionTarget(kind, item.targetId);
+                probed.push({
+                  accountId: item.targetId,
+                  label: item.label,
+                  sameUpstream: true,
+                  status: "ok",
+                  quota: q,
+                });
+              } catch (err) {
+                probed.push({
+                  accountId: item.targetId,
+                  label: item.label,
+                  sameUpstream: true,
+                  status: "error",
+                  error: err instanceof ProviderError ? err.message : "备用账号配额查询失败",
+                });
+              }
+            }
+            standbyAccounts = probed;
+          } else {
+            standbyAccounts = candidates.standby.map((item) => ({
+              accountId: item.targetId,
+              label: item.label,
+              sameUpstream: true,
+              status: "not_probed" as const,
+            }));
+          }
+        }
+      } catch {
+        // Ignore candidate discovery errors so active quota reporting never regresses
+      }
+
+      return {
+        agentKind: kind,
+        ...(active ? { providerId: active.id, providerName: active.name } : {}),
+        ...(activeAccountId ? { activeAccountId } : {}),
+        ...(activeAccountLabel ? { activeAccountLabel } : {}),
+        status: activeStatus,
+        ...(activeQuota ? { quota: activeQuota } : {}),
+        ...(activeError ? { error: activeError } : {}),
+        ...(standbyCount > 0 ? { standbyAccountCount: standbyCount } : {}),
+        ...(standbyAccounts ? { standbyAccounts } : {}),
+      };
     }));
     return { checkedAt: Date.now(), results };
+  }
+
+  async #botSwitchSubscriptionAccount(input: {
+    agentKind: SubscriptionQuotaAgentKind;
+    accountId: string;
+    defaultModel?: string;
+  }): Promise<Record<string, unknown>> {
+    const { agentKind, accountId, defaultModel } = input;
+    const trimmedAccount = accountId.trim();
+    if (!trimmedAccount) {
+      return { ok: false, error: "缺少目标订阅账号标识 (accountId)" };
+    }
+
+    // 1. Refuse switching while non-foreman worker/user sessions on the target agent are running or awaiting approval
+    const targetRuntimeKinds: ReadonlySet<AgentKind> =
+      agentKind === "codex"
+        ? new Set<AgentKind>(["codex", "codexDesktop"])
+        : new Set<AgentKind>([agentKind as AgentKind]);
+    const busyRuntime = this.#runtimesSnapshot().find((r) => {
+      if (r.botRole === "foreman") return false;
+      const sc = this.#agentFacts.scopeOf(r.runtimeId);
+      const rk = (sc?.kind === "agent" ? sc.key.agentKind : "pi") as AgentKind;
+      if (!targetRuntimeKinds.has(rk)) return false;
+      return r.status === "running" || r.status === "waiting_local_interaction";
+    });
+    if (busyRuntime) {
+      return {
+        ok: false,
+        code: "AGENT_BUSY",
+        error: `当前 ${agentKind} 有正在运行或等待确认的会话（${busyRuntime.name || busyRuntime.cwd}），为避免中断任务，请等其结束后再切换订阅账号`,
+      };
+    }
+
+    try {
+      if (agentKind === "agy") {
+        if (
+          this.#providerFactsClosing ||
+          this.#serviceClosed ||
+          this.#options.createAgyRuntime === undefined ||
+          this.#disabledSources.has(AGY_KIND)
+        ) {
+          return { ok: false, error: "Antigravity 未启用" };
+        }
+        if (!this.#options.agySwitchAccount) {
+          return { ok: false, error: "当前 Host 不支持切换 Antigravity 账号" };
+        }
+        const cleanId = trimmedAccount.replace(/^agy:/iu, "");
+        if (this.#options.agyListQuotaTargets) {
+          const targets = await this.#options.agyListQuotaTargets();
+          const match = targets.find(
+            (t) =>
+              t.account.id === cleanId ||
+              t.account.email?.toLowerCase() === cleanId.toLowerCase() ||
+              t.account.label.toLowerCase() === cleanId.toLowerCase(),
+          );
+          if (!match) {
+            return { ok: false, error: `未找到 Antigravity 订阅账号: ${trimmedAccount}` };
+          }
+          if (!agyUsesGoogle(match.account.authMethod)) {
+            return { ok: false, error: "目标账号不是 Google OAuth 官方订阅账号" };
+          }
+          const providers = await this.changeProvider("agy", () =>
+            this.#options.agySwitchAccount!(match.account.id),
+          );
+          this.announceProviderChange("agy");
+          void this.refreshProviderFacts();
+          const active = providers.find((p) => p.enabled);
+          return {
+            ok: true,
+            agentKind: "agy",
+            accountId: match.account.id,
+            accountLabel: active?.name ?? match.account.label,
+            providerId: active?.id ?? match.account.id,
+          };
+        }
+        const providers = await this.changeProvider("agy", () =>
+          this.#options.agySwitchAccount!(cleanId),
+        );
+        this.announceProviderChange("agy");
+        void this.refreshProviderFacts();
+        const active = providers.find((p) => p.enabled);
+        return {
+          ok: true,
+          agentKind: "agy",
+          accountId: active?.id ?? cleanId,
+          accountLabel: active?.name ?? cleanId,
+          providerId: active?.id ?? cleanId,
+        };
+      }
+
+      if (agentKind === "codex" || agentKind === "claude") {
+        if (!this.#providerCurrent(agentKind)()) {
+          return { ok: false, error: `此 Agent (${agentKind}) 未启用` };
+        }
+        const manager = this.#options.providers;
+        if (!manager) {
+          return { ok: false, error: "此 Host 尚未启用供应商管理" };
+        }
+        const switched = await this.changeProvider(agentKind, () =>
+          manager.switchSubscriptionTarget(agentKind, trimmedAccount),
+        );
+        await this.reloadProviderConfiguration(
+          agentKind,
+          await manager.environment(agentKind),
+          true,
+        );
+        this.announceProviderChange(agentKind);
+        void this.refreshProviderFacts();
+        return {
+          ok: true,
+          agentKind,
+          accountId: switched.targetId,
+          accountLabel: switched.label,
+          providerId: switched.providerId,
+          changed: switched.changed,
+        };
+      }
+
+      // `pi` | `opencode` | `hermes` | `openclaw`
+      if (this.#disabledSources.has(agentKind)) {
+        return { ok: false, error: `此 Agent (${agentKind}) 未启用` };
+      }
+      this.assertProviderLaunchGateReady(agentKind);
+      const switched = await this.#multiAgentSubscriptions.switchAccount(
+        agentKind as MultiUpstreamSubscriptionAgentKind,
+        trimmedAccount,
+        defaultModel ? { defaultModel } : undefined,
+      );
+      this.#options.botManager?.invalidateModels();
+      void this.#botBackend?.refreshAllBots();
+      this.#invalidateCatalog();
+      void this.refreshProviderFacts();
+      return {
+        ok: true,
+        ...switched,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof ProviderError ? error.message : "切换订阅账号失败",
+      };
+    }
   }
 
   #attachBotManager(): void {
@@ -4350,7 +4734,12 @@ export class HostService {
       listApprovals: async ({ runtimeId, sessionId }) => this.#botListApprovals(runtimeId ?? null, sessionId ?? null),
       respondApproval: async ({ runtimeId, requestId, extensionId, decision, optionId }) =>
         this.#botRespondApproval(runtimeId, requestId, extensionId, decision, optionId),
-      querySubscriptionQuota: async ({ agentKind } = {}) => this.#botQuerySubscriptionQuota(agentKind),
+      querySubscriptionQuota: async ({ agentKind, includeStandby } = {}) =>
+        this.#botQuerySubscriptionQuota({
+          ...(agentKind ? { agentKind } : {}),
+          ...(includeStandby !== undefined ? { includeStandby } : {}),
+        }),
+      switchSubscriptionAccount: async (args) => this.#botSwitchSubscriptionAccount(args),
       publishBotNotice: (botId, notice) => {
         this.#botBackend?.publishNotice(botId, notice);
         if (notice.kind === "suggestion") return; // Chat only, never an approval push.
