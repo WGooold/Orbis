@@ -596,7 +596,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(await readdir(root)).toEqual([]);
   });
 
-  it.each([false, true])("performs TLS-ALPN-01 issuance, E2E TLS 1.3 OAuth 2.1 PKCE, all 8 tools (elevated=%s), and CT checks", async elevated => {
+  it.each([false, true])("performs TLS-ALPN-01 issuance, E2E TLS 1.3 OAuth 2.1 PKCE, all 9 tools (elevated=%s), and CT checks", async elevated => {
     const tempDir = await mkdtemp(join(tmpdir(), "orbis-gemini-mcp-"));
     cleanups.push(() => rm(tempDir, { recursive: true, force: true }));
 
@@ -933,7 +933,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
         }),
       });
 
-    // MCP lifecycle + all 8 full-privilege local File + Shell tools
+    // MCP lifecycle + all 9 full-privilege local File + Shell tools
     const initResp = await callMcp("initialize", { protocolVersion: "2025-11-25" });
     expect(initResp.status).toBe(200);
     const initResult = JSON.parse(initResp.body).result as {
@@ -982,6 +982,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       "edit_file",
       "list_directory",
       "read_file",
+      "read_image",
       "run_command",
       "search_files",
       "system_info",
@@ -991,7 +992,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       .filter((t) => t.annotations?.readOnlyHint === true && t.annotations?.destructiveHint === false)
       .map((t) => t.name)
       .sort();
-    expect(readOnlyNames).toEqual(["list_directory", "read_file", "search_files", "system_info"]);
+    expect(readOnlyNames).toEqual(["list_directory", "read_file", "read_image", "search_files", "system_info"]);
     for (const tool of listed.result.tools) {
       expect(typeof tool.annotations?.title).toBe("string");
       expect(typeof tool.annotations?.readOnlyHint).toBe("boolean");
@@ -1032,6 +1033,27 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     const readMetaPayload = JSON.parse(readJson.content[0]!.text) as { content: string; sha256: string };
     expect(readMetaPayload.content).toBe(samplePayload);
     expect(readJson._meta.sha256).toBe(createHash("sha256").update(samplePayload).digest("hex"));
+
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const imageFile = join(nestedDir, "pixel.png");
+    await writeFile(imageFile, tinyPng);
+    const imgResp = await callMcp("tools/call", {
+      name: "read_image",
+      arguments: { path: imageFile },
+    });
+    const imgJson = JSON.parse(imgResp.body).result as {
+      content: Array<{ type: string; mimeType?: string; data?: string; text?: string }>;
+      isError?: boolean;
+    };
+    expect(imgJson.isError).toBeFalsy();
+    expect(imgJson.content[0]).toEqual({
+      type: "image",
+      mimeType: "image/png",
+      data: tinyPng.toString("base64"),
+    });
 
     // Surgical edit_file with SHA-256 verification and CRLF preservation
     const crlfFile = join(nestedDir, "crlf.ts");
