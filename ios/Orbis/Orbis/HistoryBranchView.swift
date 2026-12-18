@@ -9,6 +9,7 @@ struct HistoryBranchView: View {
     @EnvironmentObject private var store: OrbisStore
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
+    @Environment(\.orbisShowToolOutput) private var showToolOutput
     /// S45 / SC66: no downloads entry; file downloads in a preview still queue tasks.
     let onBack: () -> Void
     @State private var query = ""
@@ -170,10 +171,17 @@ struct HistoryBranchView: View {
                 }
             }
             ScrollView {
+                let showPreviewTools = showDetails || ["toolResult", "tool"].contains(option.tree?.role ?? "") || showToolOutput
+                let previewRows = displayed?.message.map { historyEntryPreviewRows($0, showToolOutput: showPreviewTools) } ?? []
                 if displayed?.loading == true { ProgressView(L10n.tr("读取中…")).font(.orbisCaption()).padding(20) }
-                else if let message = displayed?.message {
-                    ChatMessageRow(row: ChatRow(messages: [message]), kind: store.selectedRuntime.flatMap { store.agentKind($0) },
-                                   readContext: target.map { ChatReadContext(store: store, target: $0, canRead: $0.owner.canSend) })
+                else if !previewRows.isEmpty {
+                    let readCtx = target.map { ChatReadContext(store: store, target: $0, canRead: $0.owner.canSend) }
+                    let agentKind = store.selectedRuntime.flatMap { store.agentKind($0) }
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(previewRows) { row in
+                            ChatMessageRow(row: row, kind: agentKind, readContext: readCtx)
+                        }
+                    }
                 } else {
                     Text(displayed?.error ?? L10n.tr("该节点没有可预览的消息内容。")).font(.orbisLabel()).foregroundStyle(OrbisPalette(scheme).secondary).padding(12)
                     if displayed?.error != nil {

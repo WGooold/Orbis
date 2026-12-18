@@ -1053,6 +1053,7 @@ internal object LocalizationCatalog {
         "审查闭环  第 {0}/{1} 轮" to "Review Loop  Round {0}/{1}",
         "密文短于认证标签长度" to "Ciphertext is shorter than the authentication tag",
         "对方 X25519 公钥必须是 {0} 字节" to "Peer X25519 public key must be {0} bytes",
+        "对话" to "Conversation",
         "导入内容超过大小或数量上限" to "The import exceeds the size or item limit",
         "导入的内容：" to "Imported content:",
         "导入草稿" to "Import drafts",
@@ -1085,9 +1086,9 @@ internal object LocalizationCatalog {
         "尚未获取会话类型" to "Session type not loaded",
         "尚未获取当前 provider" to "Current provider not loaded",
         "尚未读取" to "Not loaded",
-        "尚未读取会话状态" to "Session status not loaded",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "尚未读取会话状态" to "Session status not loaded",
         "尚未读取到供应商清单，请刷新后重试" to "Provider list not loaded. Refresh and try again.",
         "尚未连接到电脑，连接建立后才能操作会话" to "Not connected to the computer. Connect before using session actions.",
         "尚未选择目录" to "No folders selected",
@@ -1237,9 +1238,9 @@ internal object LocalizationCatalog {
         "已派发任务" to "Dispatched tasks",
         "已淘汰 " to "Evicted ",
         "已添加到此 Bot 的负责目录" to "Folder assigned to this Bot",
-        "已清空较早内容，当前只保留最近读取的 2 MiB。" to "Earlier content cleared. Only the most recent 2 MiB is kept.",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "已清空较早内容，当前只保留最近读取的 2 MiB。" to "Earlier content cleared. Only the most recent 2 MiB is kept.",
         "已省略部分内容" to "Some content omitted",
         "已确认结项" to "Settled",
         "已移除 {0} 个供应商。" to "Removed {0} providers.",
@@ -1389,9 +1390,9 @@ internal object LocalizationCatalog {
         "思考" to "Reasoning",
         "思考中…" to "Thinking…",
         "思考深度" to "Reasoning depth",
-        "思考级别" to "Reasoning level",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "思考级别" to "Reasoning level",
         "思考过程" to "Reasoning",
         "急停" to "Stop",
         "急停协作组" to "Stop Group",
@@ -1541,9 +1542,9 @@ internal object LocalizationCatalog {
         "收起决策卡" to "Collapse decision card",
         "收起工作台" to "Collapse workbench",
         "收起工作目录" to "Collapse working directories",
-        "收起新会话" to "Close new session draft",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "收起新会话" to "Close new session draft",
         "收起目录" to "Collapse folder",
         "收起细节" to "Hide details",
         "收起较早会话" to "Hide earlier sessions",
@@ -1655,6 +1656,7 @@ internal object LocalizationCatalog {
         "显示上限" to "Display limit",
         "显示其他分支" to "Show other branches",
         "显示工具与细节" to "Show tools and details",
+        "显示工具调用输出" to "Show tool call output",
         "显示投影版本不匹配（Host：{0}），请更新 App" to "Presentation version mismatch (Host: {0}). Update the app.",
         "显示更多工具（剩余 {0} 项）" to "Show more tools ({0} remaining)",
         "显示电脑全部会话列表 按单个会话直连交互与通知" to "Shows all computer sessions with per-session interaction and notifications",
@@ -1692,10 +1694,10 @@ internal object LocalizationCatalog {
         "最多 4000 个字符" to "Up to 4,000 characters",
         "最多输入 {0} 个字符" to "Enter up to {0} characters",
         "最多选择 {0} 项" to "Select up to {0} items",
-        "最近使用" to "Recent",
-        "最近完成" to "Recently completed",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "最近使用" to "Recent",
+        "最近完成" to "Recently completed",
         "最近完成 {0} 项" to "{0} recently completed",
         "最近提问" to "Latest question",
         "最近提问，{0}" to "Latest question, {0}",
@@ -1844,10 +1846,10 @@ internal object LocalizationCatalog {
         "查看详情，" to "View details, ",
         "查看详情，{0}" to "View details, {0}",
         "查看说明" to "Show information",
-        "查看这个分支的缓存" to "View this branch's cache",
-        "查询 {0} 订阅配额" to "Check {0} subscription quota",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "查看这个分支的缓存" to "View this branch's cache",
+        "查询 {0} 订阅配额" to "Check {0} subscription quota",
         "查询中" to "Querying",
         "查询中…" to "Querying…",
         "查询或刷新订阅剩余配额" to "Check or refresh remaining subscription quota",
@@ -1996,10 +1998,10 @@ internal object LocalizationCatalog {
         "此部分内容已无法恢复" to "This content cannot be recovered",
         "每 {0}h 巡检" to "Look-around every {0}h",
         "汇报当前所有项目进展" to "Report progress across all projects",
-        "汇聚集成" to "Integration",
-        "没有{0}会话" to "No {0}sessions",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "汇聚集成" to "Integration",
+        "没有{0}会话" to "No {0}sessions",
         "没有匹配「{0}」的文件" to "No files matching \"{0}\"",
         "没有匹配的会话" to "No matching sessions",
         "没有匹配的命令" to "No matching commands",
@@ -2148,10 +2150,10 @@ internal object LocalizationCatalog {
         "电脑端 Orbis 未打开，打开后会自动连接" to "Orbis is not open on your computer. Open it to connect automatically.",
         "电脑端不支持该命令" to "The computer does not support this command",
         "电脑端安全握手未响应，正在重新连接。" to "The computer did not answer the secure handshake. Reconnecting.",
-        "电脑端尚未就绪可用的编码 Agent" to "No launchable coding agent is ready on the computer",
-        "电脑端已结束此交互" to "The computer ended this interaction",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "电脑端尚未就绪可用的编码 Agent" to "No launchable coding agent is ready on the computer",
+        "电脑端已结束此交互" to "The computer ended this interaction",
         "电脑端执行失败" to "Execution failed on computer",
         "电脑端拒绝了请求（{0}）" to "Computer rejected the request ({0})",
         "电脑端拒绝了请求（{0}）：{1}" to "Computer rejected the request ({0}): {1}",
@@ -2300,10 +2302,10 @@ internal object LocalizationCatalog {
         "米洛" to "Milo",
         "类型变化" to "Type changed",
         "粘贴电脑端二维码的 JSON 内容" to "Paste the QR code's JSON from the computer",
-        "粘贴配对二维码内容" to "Paste pairing QR code data",
-        "系统语言为中文时使用简体中文，其他未支持的语言使用英文。" to "Uses your preferred supported language. Falls back to English.",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "粘贴配对二维码内容" to "Paste pairing QR code data",
+        "系统语言为中文时使用简体中文，其他未支持的语言使用英文。" to "Uses your preferred supported language. Falls back to English.",
         "终端与孤儿进程" to "Terminals & Orphans",
         "终端启动" to "Open in Terminal",
         "经典" to "Classic",
@@ -2452,10 +2454,10 @@ internal object LocalizationCatalog {
         "请勿口述密码等敏感信息" to "Do not dictate passwords or other sensitive information",
         "请同时更新手机和电脑端 Orbis" to "Update Orbis on both your phone and computer",
         "请在电脑上启动 Orbis Host，打开后 APP 会自动重新连上" to "Start Orbis Host on the computer. The app will reconnect automatically.",
-        "请在电脑上登录" to "Sign in on your computer",
-        "请在电脑端 Orbis 的「工作区」页面添加要共享的文件夹" to "Add folders on the Workspace page in Orbis on your computer",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "请在电脑上登录" to "Sign in on your computer",
+        "请在电脑端 Orbis 的「工作区」页面添加要共享的文件夹" to "Add folders on the Workspace page in Orbis on your computer",
         "请在电脑端完成交互" to "Complete this interaction on the computer",
         "请在电脑端查看 Orbis Host 的诊断，再返回新建。" to "Check the Orbis Host diagnostics on your computer, then return to the new-session draft.",
         "请在系统设置中允许相机权限，或返回粘贴配对内容。" to "Allow camera access in system settings, or go back to paste the pairing data.",
@@ -2604,10 +2606,10 @@ internal object LocalizationCatalog {
         "进行中" to "In progress",
         "进行中 {0} 项" to "{0} in progress",
         "进行中与协作" to "Active & collaboration",
-        "进行中与已跟踪" to "In progress & tracked",
-        "远程" to "Remote",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "进行中与已跟踪" to "In progress & tracked",
+        "远程" to "Remote",
         "远程交互" to "Remote interaction",
         "远程跳过" to "Skipped (remote)",
         "连接" to "Connect",
@@ -2756,10 +2758,10 @@ internal object LocalizationCatalog {
         "附件上传失败：{0}" to "Attachment upload failed: {0}",
         "附件内容暂不可显示" to "Attachment unavailable",
         "附件：{0}" to "Attachment: {0}",
-        "附近的对话" to "Nearby conversation",
-        "限制联网" to "Restrict network access",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "附近的对话" to "Nearby conversation",
+        "限制联网" to "Restrict network access",
         "随手机的浅色与深色自动切换" to "Match your phone’s light and dark appearance",
         "随时待命，直接交代任务即可" to "Ready whenever you are — just send a task",
         "随时待命，直接交代任务或挑选协作阵型" to "Ready for tasks or pick a collaboration formation",

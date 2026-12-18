@@ -623,6 +623,17 @@ struct ChatPresentation {
     let toolResults: [String: ChatMessage]
 }
 
+enum OrbisChatPreferences {
+    static let showToolOutputKey = "orbis.showToolOutput"
+    static func showToolOutput(in defaults: UserDefaults? = .standard) -> Bool {
+        guard let defaults else { return true }
+        return defaults.object(forKey: showToolOutputKey) as? Bool ?? true
+    }
+    static func setShowToolOutput(_ enabled: Bool, in defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: showToolOutputKey)
+    }
+}
+
 /// A projection applies many replacements as one batch. Tombstones preserve the original
 /// remove-then-append ordering without copying/scanning the complete transcript per row.
 struct ChatMessageBatch {
@@ -649,7 +660,7 @@ struct ChatMessageBatch {
 
 /// Tool results belong to their call, and a persisted replacement keeps the
 /// first message's position while replacing its content.
-func chatPresentation(_ messages: [ChatMessage]) -> ChatPresentation {
+func chatPresentation(_ messages: [ChatMessage], showToolOutput: Bool = true) -> ChatPresentation {
     var order: [String] = [], byId: [String: ChatMessage] = [:]
     for message in messages {
         if byId[message.messageId] == nil { order.append(message.messageId) }
@@ -661,6 +672,9 @@ func chatPresentation(_ messages: [ChatMessage]) -> ChatPresentation {
             if ["tool_call", "toolCall"].contains(block.type) { return block.toolCallId?.isEmpty == false || block.toolName?.isEmpty == false || block.arguments != nil || block.text?.isEmpty == false }
             return block.text?.isEmpty == false
         }
+    }
+    if !showToolOutput {
+        return ChatPresentation(messages: normalized.filter { $0.role != "tool" }, toolResults: [:])
     }
     let results = Dictionary(normalized.compactMap { message -> (String, ChatMessage)? in
         guard message.role == "tool", let id = message.toolCallId else { return nil }
@@ -732,13 +746,13 @@ struct ChatTranscript {
     init(messages: [ChatMessage], turnTimings: [String: SessionTurnTiming], previousRows: [ChatRow] = [],
          displayIds: [String: String] = [:], aliases: [String: String] = [:], contentRevision: UUID = UUID(),
          previous: ChatTranscript? = nil, excludedQuestions: Set<String> = [],
+         showToolOutput: Bool = true,
          prepareToolText: (ChatContent, ChatMessage?) -> PreparedChatToolText = { PreparedChatToolText(content: $0, result: $1) }) {
-        let presentation = chatPresentation(messages)
+        let presentation = chatPresentation(messages, showToolOutput: showToolOutput)
         let timings = turnTimings.values.sorted { ($0.startedAt, $0.turnId) < ($1.startedAt, $1.turnId) }
         let turnIds = Dictionary(timings.compactMap { timing in timing.messageId.map { ($0, timing.turnId) } }, uniquingKeysWith: { _, last in last })
-        let timingsByMessage = Dictionary(grouping: timings.filter { $0.messageId != nil }, by: { $0.messageId! })
         let previousByID = Dictionary(previousRows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
-        rows = chatRows(presentation.messages, turnIdsByMessageId: turnIds, previous: previousRows).map { row in
+        rows = chatRows(presentation.messages, turnIdsByMessageId: turnIds, previous: previousRows, showToolOutput: showToolOutput).map { row in
             guard let old = previousByID[row.id], old.messages == row.messages,
                   old.copyMessages == row.copyMessages, old.copyText == row.copyText,
                   old.completedIds == row.completedIds else { return row }
@@ -784,12 +798,13 @@ struct ChatTranscript {
                 }
                 toolText[row.id] = prepared
             }
-            let rowTiming = row.messages.filter { row.completedIds.contains($0.messageId) }.flatMap { timingsByMessage[$0.messageId] ?? [] }
+            let completedIds = row.completedIds
+            let rowTiming = timings.filter { timing in timing.messageId.map(completedIds.contains) == true }
             if !rowTiming.isEmpty { rowTimings[row.id] = rowTiming }
             let turn = row.copyMessages ?? row.messages
             if !row.isUser, row.messages.last?.messageId == turn.last?.messageId {
-                var anchors = row.completedIds
-                for message in turn where row.completedIds.contains(message.messageId) { anchors.formUnion(anchorsByMessage[message.messageId] ?? []) }
+                var anchors = completedIds
+                for messageId in completedIds { anchors.formUnion(anchorsByMessage[messageId] ?? []) }
                 rowAnchors[row.id] = anchors
             }
         }
@@ -802,44 +817,66 @@ struct ChatTranscript {
 }
 
 /// S31: use visible reasoning/text/tool steps, independently of native turn and message packing.
-func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = [:], previous: [ChatRow] = []) -> [ChatRow] {
-    var rows: [ChatRow] = [], pending: [ChatMessage] = [], completed = Set<String>()
+func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = [:], previous: [ChatRow] = [], showToolOutput: Bool = true) -> [ChatRow] {
+    var rows: [ChatRow] = [], pending: [ChatMessage] = [], completed = Set<String>(), orphanCompleted = Set<String>()
     var cardId: String?, hasTools = false, hasText = false, proseCount = 0
     let starts = Set(previous.filter { !$0.isUser }.map(\.id))
     func flush() {
         if !pending.isEmpty {
+            let allCompleted = orphanCompleted.isEmpty ? completed : completed.union(orphanCompleted)
+            orphanCompleted = []
             var row = ChatRow(messages: pending)
-            row.cardId = cardId; row.completedMessageIds = completed
+            row.cardId = cardId; row.completedMessageIds = allCompleted
             row.copyText = pending.map(\.text).joined(separator: "\n\n")
             rows.append(row)
         }
         pending = []; completed = []; cardId = nil; hasTools = false; hasText = false; proseCount = 0
     }
+    func drainOrphanCompletedToLastRow() {
+        guard !orphanCompleted.isEmpty else { return }
+        if let lastIndex = rows.indices.last, !rows[lastIndex].isUser {
+            rows[lastIndex].completedMessageIds = rows[lastIndex].completedIds.union(orphanCompleted)
+        }
+        orphanCompleted = []
+    }
     func partId(_ message: ChatMessage, _ index: Int) -> String {
         if message.content.indices.contains(index), let tool = message.content[index].toolCallId { return "tool-card:\(tool)" }
         return index == 0 ? message.messageId : "\(message.messageId):card:\(index)"
     }
+    func isToolBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        message.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
+    }
     func append(_ message: ChatMessage, _ start: Int, _ end: Int) {
-        if start == end && !message.content.isEmpty { return }
-        if cardId == nil { cardId = partId(message, start) }
-        if start == 0 && end == message.content.count { pending.append(message) }
-        else {
-            var fragment = ChatMessage(messageId: message.messageId, role: message.role, content: Array(message.content[start..<end]),
+        let slice = Array(message.content[start..<end])
+        let visible = showToolOutput ? slice : slice.filter { !isToolBlock(message, $0) }
+        if visible.isEmpty && (!message.content.isEmpty || (!showToolOutput && (message.role == "tool" || message.toolSummary != nil))) {
+            if !showToolOutput && end == message.content.count { orphanCompleted.insert(message.messageId) }
+            return
+        }
+        if cardId == nil {
+            let firstVisible = showToolOutput ? start : ((start..<end).first { !isToolBlock(message, message.content[$0]) } ?? start)
+            cardId = partId(message, firstVisible)
+        }
+        if visible.count == message.content.count && (showToolOutput || message.toolSummary == nil) {
+            pending.append(message)
+        } else {
+            var fragment = ChatMessage(messageId: message.messageId, role: message.role, content: visible,
                                        timestamp: message.timestamp, isError: message.isError)
-            fragment.toolSummary = message.toolSummary; fragment.toolCallId = message.toolCallId
+            fragment.toolSummary = showToolOutput ? message.toolSummary : nil
+            fragment.toolCallId = message.toolCallId
             fragment.toolName = message.toolName; fragment.clientMessageId = message.clientMessageId; fragment.clientMessageIds = message.clientMessageIds
             pending.append(fragment)
         }
         if end == message.content.count { completed.insert(message.messageId) }
     }
     for message in messages {
-        if message.role == "user" { flush(); rows.append(ChatRow(messages: [message])); continue }
+        if message.role == "user" { flush(); drainOrphanCompletedToLastRow(); rows.append(ChatRow(messages: [message])); continue }
         if !["assistant", "tool"].contains(message.role) || message.isError == true {
             flush(); append(message, 0, message.content.count); flush(); continue
         }
         var start = 0
         for (index, block) in message.content.enumerated() {
-            let tool = message.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
+            let tool = isToolBlock(message, block)
             if !tool && block.artifact == nil && (block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) { continue }
             let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             let knownStart = starts.contains(partId(message, index)) && (!pending.isEmpty || start < index)
@@ -853,7 +890,14 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         append(message, start, message.content.count)
     }
     flush()
+    drainOrphanCompletedToLastRow()
     return rows
+}
+
+func historyEntryPreviewRows(_ message: ChatMessage, showToolOutput: Bool) -> [ChatRow] {
+    if showToolOutput { return [ChatRow(messages: [message])] }
+    let presentation = chatPresentation([message], showToolOutput: false)
+    return chatRows(presentation.messages, showToolOutput: false)
 }
 
 struct ChatCardTool: Identifiable {
@@ -1350,23 +1394,25 @@ actor ChatTranscriptWorker {
     init(prepareToolText: @escaping @Sendable (ChatContent, ChatMessage?) -> PreparedChatToolText = { PreparedChatToolText(content: $0, result: $1) }) {
         self.prepareToolText = prepareToolText
     }
-    func resolve(identity: String, messages: [ChatMessage], timings: [String: SessionTurnTiming]) -> ChatTranscript {
+    func resolve(identity: String, messages: [ChatMessage], timings: [String: SessionTurnTiming], showToolOutput: Bool = true) -> ChatTranscript {
         previousInput = nil
         let next = ChatTranscript(messages: messages, turnTimings: timings, previousRows: self.identity == identity ? previousRows : [],
-            previous: self.identity == identity ? previousTranscript : nil, prepareToolText: prepareToolText)
+            previous: self.identity == identity ? previousTranscript : nil, showToolOutput: showToolOutput, prepareToolText: prepareToolText)
         warmTailMarkdown(next.rows)
         self.identity = identity; previousRows = next.rows; previousTranscript = next
         return next
     }
 
     func publish(identity: String, input: ChatPublicationInput) -> ChatPublication {
-        let messages = PendingSendOutbox.merge(materializeLiveTools(input.messages, tools: input.tools, liveOrders: input.orders), pending: input.pending)
+        let baseMessages = input.showToolOutput ? materializeLiveTools(input.messages, tools: input.tools, liveOrders: input.orders) : input.messages
+        let messages = PendingSendOutbox.merge(baseMessages, pending: input.pending)
         let changed = self.identity != identity || publishedMessages != messages
         if changed {
             publishedMessages = messages; messageToken = UUID()
         }
         let transcript: ChatTranscript
         if !changed, let old = previousInput, let cached = previousTranscript,
+           old.showToolOutput == input.showToolOutput,
            old.timings == input.timings, old.displayIds == input.displayIds, old.aliases == input.aliases,
            old.pending.map(\.messageId) == input.pending.map(\.messageId) {
             transcript = cached
@@ -1374,7 +1420,9 @@ actor ChatTranscriptWorker {
             transcript = ChatTranscript(messages: publishedMessages, turnTimings: input.timings,
                 previousRows: self.identity == identity ? previousRows : [], displayIds: input.displayIds, aliases: input.aliases,
                 previous: self.identity == identity ? previousTranscript : nil,
-                excludedQuestions: Set(input.pending.map(\.messageId)), prepareToolText: prepareToolText)
+                excludedQuestions: Set(input.pending.map(\.messageId)),
+                showToolOutput: input.showToolOutput,
+                prepareToolText: prepareToolText)
             warmTailMarkdown(transcript.rows)
         }
         previousInput = input; previousTranscript = transcript
@@ -1416,6 +1464,7 @@ struct ChatPublicationInput {
     var displayIds: [String: String] = [:]
     var aliases: [String: String] = [:]
     var requiresPendingMatch = false
+    var showToolOutput = true
 }
 
 struct ChatPublication {

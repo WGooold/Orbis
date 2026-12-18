@@ -285,10 +285,16 @@ internal fun HistoryTreePage(
                 onDispose { feedbackGeometry.historyPreviewTop = null }
             }
             selectedNode?.let { node ->
+                val showPreviewTools = when {
+                    filter == HistoryTreeFilter.NO_TOOLS -> false
+                    filter == HistoryTreeFilter.ALL || node.kind == HistoryNodeKind.Tool -> true
+                    else -> AppChatPreferences.showToolOutput
+                }
                 Box(Modifier.fillMaxWidth().onGloballyPositioned { feedbackGeometry.historyPreviewTop = it.boundsInWindow().top }) {
                     HistoryPreviewPanel(
                         node = node,
                         preview = remember(graph, node.nodeId) { historyNodePreview(graph, node.nodeId) },
+                        showToolOutput = showPreviewTools,
                         busy = busy,
                         pending = pendingNodeId != null,
                         isPendingNode = node.nodeId == pendingNodeId,
@@ -523,6 +529,7 @@ private fun HistoryBranchCard(row: HistoryBranchRow, onExpand: () -> Unit) {
 private fun HistoryPreviewPanel(
     node: HistoryNode,
     preview: HistoryPreview,
+    showToolOutput: Boolean,
     busy: Boolean,
     pending: Boolean,
     isPendingNode: Boolean,
@@ -582,34 +589,46 @@ private fun HistoryPreviewPanel(
                     )
 
                     else -> {
-                        Text(
-                            L10n.tr("附近的对话"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        val presentation = remember(preview.messages) { buildConversationPresentation(preview.messages) }
-                        val items = remember(preview.messages) { buildChatListItems(presentation.messages) }
-                        items.forEach { item ->
-                            when (item) {
-                                is ChatListItem.UserMessage -> UserMessageCard(
-                                    runtimeId = runtimeId,
-                                    message = item.message,
-                                    downloads = downloads,
-                                    downloadArtifact = downloadArtifact,
-                                    downloadFile = downloadFile,
-                                )
+                        val presentation = remember(preview.messages, showToolOutput) {
+                            buildConversationPresentation(preview.messages, showToolOutput = showToolOutput)
+                        }
+                        val items = remember(preview.messages, showToolOutput) {
+                            buildChatListItems(presentation.messages, showToolOutput = showToolOutput)
+                        }
+                        if (items.isEmpty()) {
+                            Text(
+                                L10n.tr("该节点没有可预览的消息内容。"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Text(
+                                L10n.tr("附近的对话"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            items.forEach { item ->
+                                when (item) {
+                                    is ChatListItem.UserMessage -> UserMessageCard(
+                                        runtimeId = runtimeId,
+                                        message = item.message,
+                                        downloads = downloads,
+                                        downloadArtifact = downloadArtifact,
+                                        downloadFile = downloadFile,
+                                    )
 
-                                is ChatListItem.AssistantTurn -> AssistantTurnCard(
-                                    runtimeId = runtimeId,
-                                    messages = item.messages,
-                                    turnTiming = null,
-                                    nowMs = 0L,
-                                    toolActivities = emptyMap(),
-                                    toolResults = presentation.toolResults,
-                                    downloads = downloads,
-                                    downloadArtifact = downloadArtifact,
-                                    downloadFile = downloadFile,
-                                )
+                                    is ChatListItem.AssistantTurn -> AssistantTurnCard(
+                                        runtimeId = runtimeId,
+                                        messages = item.messages,
+                                        turnTiming = null,
+                                        nowMs = 0L,
+                                        toolActivities = emptyMap(),
+                                        toolResults = presentation.toolResults,
+                                        downloads = downloads,
+                                        downloadArtifact = downloadArtifact,
+                                        downloadFile = downloadFile,
+                                    )
+                                }
                             }
                         }
                     }

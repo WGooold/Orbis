@@ -8,6 +8,7 @@ struct ConnectionStatusView: View {
     // re-render it on every defaults write. Choices are stored to defaults directly.
     @Environment(\.orbisAppearance) private var appearance
     @Environment(\.orbisColorMode) private var colorMode
+    @Environment(\.orbisShowToolOutput) private var showToolOutput
     @Environment(\.orbisSystemVerticalBar) private var systemVerticalBar
     @EnvironmentObject private var overlay: OrbisOverlay
     @State private var connectionOpen = false
@@ -85,6 +86,22 @@ struct ConnectionStatusView: View {
                         }.frame(minHeight: 48).padding(.vertical, 4)
                     }
                     StatusSection(title: L10n.tr("外观"), verticalPadding: 16) { appearancePicker }
+                    StatusSection(title: L10n.tr("对话"), verticalPadding: 8) {
+                        let showToolOutputTitle = L10n.tr("显示工具调用输出")
+                        HStack(spacing: 12) {
+                            Text(showToolOutputTitle)
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(palette.text)
+                                .accessibilityHidden(true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Toggle(showToolOutputTitle, isOn: Binding(
+                                get: { showToolOutput },
+                                set: { OrbisDisplaySettings.shared.setShowToolOutput($0) }
+                            ))
+                            .toggleStyle(NeuCompactToggleStyle(label: showToolOutputTitle))
+                            .accessibilityIdentifier("settings-show-tool-output")
+                        }.frame(minHeight: 48).padding(.vertical, 4)
+                    }
                     StatusSection(title: L10n.tr("语言"), verticalPadding: 8) {
                         let languageValue: String = switch AppLocalization.shared.preference {
                         case .system: L10n.tr("跟随手机")

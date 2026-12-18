@@ -186,6 +186,26 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
 
             SettingsGroup(L10n.tr("外观")) { AppearancePicker() }
 
+            SettingsListGroup(L10n.tr("对话"), tag = "settings-conversation-group") {
+                val showToolOutputTitle = L10n.tr("显示工具调用输出")
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        showToolOutputTitle,
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    NeumorphSwitch(
+                        checked = AppChatPreferences.showToolOutput,
+                        onCheckedChange = { AppChatPreferences.setShowToolOutput(it) },
+                        modifier = Modifier.testTag("settings-show-tool-output").semantics { contentDescription = showToolOutputTitle },
+                    )
+                }
+            }
+
             SettingsListGroup(L10n.tr("语言"), tag = "settings-language-group") {
                 val languageLabel = when (AppLocalization.preference) {
                     AppLanguage.System -> L10n.tr("跟随手机")

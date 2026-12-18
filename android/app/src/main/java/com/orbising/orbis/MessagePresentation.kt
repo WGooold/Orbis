@@ -99,6 +99,7 @@ internal fun buildChatListItems(
      * 判定只看对象身份：消息是不可变数据类，内容变化必定产生新对象。
      */
     previous: List<ChatListItem> = emptyList(),
+    showToolOutput: Boolean = true,
 ): List<ChatListItem> {
     val items = mutableListOf<ChatListItem>()
     var assistantMessages = mutableListOf<ChatMessage>()
@@ -107,21 +108,46 @@ internal fun buildChatListItems(
     var proseCount = 0
     var cardKey: String? = null
     val completed = linkedSetOf<String>()
+    val orphanCompleted = linkedSetOf<String>()
     val reusableUsers = previous.filterIsInstance<ChatListItem.UserMessage>().associateBy { it.message.messageId }
     val reusableTurns = previous.filterIsInstance<ChatListItem.AssistantTurn>().groupBy { it.key }
 
     fun flushAssistantMessages() {
         if (assistantMessages.isNotEmpty()) {
+            val allCompleted = if (orphanCompleted.isEmpty()) completed else linkedSetOf<String>().apply {
+                addAll(orphanCompleted)
+                addAll(completed)
+            }
+            orphanCompleted.clear()
             val key = requireNotNull(cardKey)
             val reused = reusableTurns[key]?.firstOrNull { turn ->
-                turn.completedMessageIds == completed &&
+                turn.completedMessageIds == allCompleted &&
                 turn.messages.size == assistantMessages.size &&
                     turn.messages.indices.all { turn.messages[it] === assistantMessages[it] || turn.messages[it] == assistantMessages[it] }
             }
-            items += reused ?: ChatListItem.AssistantTurn(assistantMessages.toList(), key = key, completedMessageIds = completed.toSet())
+            items += reused ?: ChatListItem.AssistantTurn(assistantMessages.toList(), key = key, completedMessageIds = allCompleted.toSet())
             assistantMessages = mutableListOf()
         }
         completed.clear(); cardKey = null; hasTools = false; hasText = false; proseCount = 0
+    }
+
+    fun drainOrphanCompletedToLastTurn() {
+        if (orphanCompleted.isEmpty()) return
+        val lastIndex = items.lastIndex
+        val last = items.getOrNull(lastIndex) as? ChatListItem.AssistantTurn
+        if (last != null) {
+            val merged = linkedSetOf<String>().apply {
+                addAll(last.completedMessageIds)
+                addAll(orphanCompleted)
+            }
+            val reused = reusableTurns[last.key]?.firstOrNull { turn ->
+                turn.completedMessageIds == merged &&
+                    turn.messages.size == last.messages.size &&
+                    turn.messages.indices.all { turn.messages[it] === last.messages[it] || turn.messages[it] == last.messages[it] }
+            }
+            items[lastIndex] = reused ?: last.copy(completedMessageIds = merged)
+        }
+        orphanCompleted.clear()
     }
 
     fun partKey(message: ChatMessage, start: Int): String {
@@ -129,17 +155,29 @@ internal fun buildChatListItems(
         return if (tool != null) "tool-card:$tool" else if (start == 0) message.messageId else "${message.messageId}:card:$start"
     }
 
+    fun isToolBlock(message: ChatMessage, block: RemoteContent): Boolean =
+        message.role == "tool" || block.type in setOf("tool_call", "toolCall")
+
     fun append(message: ChatMessage, start: Int, end: Int) {
-        if (start == end && message.content.isNotEmpty()) return
-        if (cardKey == null) cardKey = partKey(message, start)
-        assistantMessages += if (start == 0 && end == message.content.size) message
-            else message.copy(content = message.content.subList(start, end).toList())
+        val slice = message.content.subList(start, end)
+        val visible = if (showToolOutput) slice else slice.filterNot { isToolBlock(message, it) }
+        if (visible.isEmpty() && (message.content.isNotEmpty() || (!showToolOutput && (message.role == "tool" || message.toolSummary != null)))) {
+            if (!showToolOutput && end == message.content.size) orphanCompleted += message.messageId
+            return
+        }
+        if (cardKey == null) {
+            val firstVisible = if (showToolOutput) start else (start until end).firstOrNull { !isToolBlock(message, message.content[it]) } ?: start
+            cardKey = partKey(message, firstVisible)
+        }
+        assistantMessages += if (visible.size == message.content.size && (showToolOutput || message.toolSummary == null)) message
+            else message.copy(content = visible.toList(), toolSummary = if (showToolOutput) message.toolSummary else null)
         if (end == message.content.size) completed += message.messageId
     }
 
     for (message in messages) {
         if (message.role == "user") {
             flushAssistantMessages()
+            drainOrphanCompletedToLastTurn()
             val cached = reusableUsers[message.messageId]
             items += if (cached != null && cached.message === message) cached else ChatListItem.UserMessage(message)
             continue
@@ -152,7 +190,7 @@ internal fun buildChatListItems(
         }
         var start = 0
         message.content.forEachIndexed { index, block ->
-            val tool = message.role == "tool" || block.type in setOf("tool_call", "toolCall")
+            val tool = isToolBlock(message, block)
             if (!tool && block.artifact == null && block.text.isNullOrBlank()) return@forEachIndexed
             val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             val knownStart = partKey(message, index) in reusableTurns && (assistantMessages.isNotEmpty() || start < index)
@@ -168,6 +206,7 @@ internal fun buildChatListItems(
         append(message, start, message.content.size)
     }
     flushAssistantMessages()
+    drainOrphanCompletedToLastTurn()
     return items
 }
 
@@ -226,12 +265,21 @@ internal data class ConversationPresentation(
     val toolResults: Map<String, ChatMessage>,
 )
 
-internal fun buildConversationPresentation(messages: List<ChatMessage>): ConversationPresentation {
+internal fun buildConversationPresentation(
+    messages: List<ChatMessage>,
+    showToolOutput: Boolean = true,
+): ConversationPresentation {
     // LazyColumn keys must identify one stable row. A graph refresh can briefly contain the
     // lifecycle row and its persisted replacement, so keep the latest value at the first ID slot.
     val byId = linkedMapOf<String, ChatMessage>()
     messages.forEach { message -> byId[message.messageId] = message }
     val normalized = byId.values.filter(ChatMessage::hasRenderableContent)
+    if (!showToolOutput) {
+        return ConversationPresentation(
+            messages = normalized.filter { it.role != "tool" },
+            toolResults = emptyMap(),
+        )
+    }
     val toolResults = normalized
         .filter { it.role == "tool" && it.toolCallId != null }
         .associateBy { requireNotNull(it.toolCallId) }

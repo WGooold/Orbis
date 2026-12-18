@@ -24,10 +24,12 @@ internal class ChatPresentationRequest(
     val tools: Map<String, ToolActivity>,
     val pending: Map<String, PendingSend>,
     val graph: SessionGraph? = null,
+    val showToolOutput: Boolean = true,
 ) {
     override fun equals(other: Any?): Boolean = other is ChatPresentationRequest && identity == other.identity &&
-        messages === other.messages && timings === other.timings && tools === other.tools && pending === other.pending && graph === other.graph
-    override fun hashCode(): Int = identity.hashCode()
+        messages === other.messages && timings === other.timings && tools === other.tools &&
+        pending === other.pending && graph === other.graph && showToolOutput == other.showToolOutput
+    override fun hashCode(): Int = 31 * identity.hashCode() + showToolOutput.hashCode()
 }
 
 internal class ChatPresentationProjection(
@@ -41,6 +43,7 @@ internal class ChatPresentationProjection(
     questionMessages: List<ChatMessage>,
     excludedQuestions: Set<String>,
     val error: String? = null,
+    val hasSourceMessages: Boolean = false,
 ) {
     val identity get() = input.identity
     // Cached rows may stay visible during refresh, but their error/empty result
@@ -65,8 +68,19 @@ internal class ChatPresentationProjection(
         items.forEachIndexed { index, row -> put(row.key, index) }
     }
     val readingQuestions = indexChatReadingQuestions(keys, questionMessages, excludedQuestions)
-    val truncated = presentation.messages.firstNotNullOfOrNull { message ->
-        message.content.firstOrNull { it.truncated }?.let { message.messageId to (it.originalBytes ?: 0L) }
+    val truncated = if (input.showToolOutput) {
+        presentation.messages.firstNotNullOfOrNull { message ->
+            message.content.firstOrNull { it.truncated }?.let { message.messageId to (it.originalBytes ?: 0L) }
+        }
+    } else {
+        items.asSequence().flatMap { item ->
+            when (item) {
+                is ChatListItem.UserMessage -> sequenceOf(item.message)
+                is ChatListItem.AssistantTurn -> item.messages.asSequence()
+            }
+        }.firstNotNullOfOrNull { message ->
+            message.content.firstOrNull { it.truncated }?.let { message.messageId to (it.originalBytes ?: 0L) }
+        }
     }
     val toolsByRow = items.associate { item ->
         val messages = when (item) {
@@ -94,46 +108,54 @@ internal class ChatPresentationWorker {
         val grouped: List<ChatListItem>,
     )
 
+    private data class IdentityCacheKey(val identity: ChatPresentationIdentity, val showToolOutput: Boolean)
+
     private val lock = Any()
-    private val cacheByIdentity = object : LinkedHashMap<ChatPresentationIdentity, CachedEntry>(16, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ChatPresentationIdentity, CachedEntry>?): Boolean = size > 16
+    private val cacheByIdentity = object : LinkedHashMap<IdentityCacheKey, CachedEntry>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<IdentityCacheKey, CachedEntry>?): Boolean = size > 16
     }
     private val cacheByRuntime = object : LinkedHashMap<String, CachedEntry>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedEntry>?): Boolean = size > 16
     }
 
-    private fun runtimeCacheKey(identity: ChatPresentationIdentity): String =
-        "${identity.host.orEmpty()}\u0000${identity.runtime}\u0000${identity.branch}"
+    private fun runtimeCacheKey(identity: ChatPresentationIdentity, showToolOutput: Boolean): String =
+        "${identity.host.orEmpty()}\u0000${identity.runtime}\u0000${identity.branch}\u0000${if (showToolOutput) 1 else 0}"
 
     fun peekOrResolveImmediate(request: ChatPresentationRequest): ChatPresentationProjection {
+        val idKey = IdentityCacheKey(request.identity, request.showToolOutput)
         synchronized(lock) {
-            val exact = cacheByIdentity[request.identity]
+            val exact = cacheByIdentity[idKey]
             if (exact != null && exact.request == request) return exact.projection
         }
         return computeAndCache(request)
     }
 
     private fun computeAndCache(request: ChatPresentationRequest): ChatPresentationProjection {
-        val rtKey = runtimeCacheKey(request.identity)
+        val idKey = IdentityCacheKey(request.identity, request.showToolOutput)
+        val rtKey = runtimeCacheKey(request.identity, request.showToolOutput)
         val old = synchronized(lock) {
-            cacheByIdentity[request.identity] ?: cacheByRuntime[rtKey]
+            cacheByIdentity[idKey] ?: cacheByRuntime[rtKey]
         }
         val source = request.graph?.let(::projectSessionGraph)
         val base = source?.messages ?: request.messages
         val timings = if (source == null) request.timings else source.turnTimings.associateBy(TurnTiming::turnId)
         val byMessage = timings.values.mapNotNull { timing -> timing.messageId?.let { it to timing } }.toMap()
         val turns = byMessage.mapValues { it.value.turnId }
-        val presentation = buildConversationPresentation(mergePendingSends(base, request.pending.chatRows(request.identity.session, request.identity.runtime.takeUnless { it.startsWith("offline:") })))
-        val grouped = buildChatListItems(presentation.messages, turns, old?.grouped.orEmpty())
+        val merged = mergePendingSends(base, request.pending.chatRows(request.identity.session, request.identity.runtime.takeUnless { it.startsWith("offline:") }))
+        val presentation = buildConversationPresentation(merged, showToolOutput = request.showToolOutput)
+        val grouped = buildChatListItems(presentation.messages, turns, old?.grouped.orEmpty(), showToolOutput = request.showToolOutput)
         val items = chatViewportItems(grouped, old?.projection?.items.orEmpty())
         val represented = presentation.messages.flatMap { it.content }.mapNotNull(RemoteContent::toolCallId).toSet()
+        val orphan = if (request.showToolOutput) orphanToolActivities(request.tools.values, represented) else emptyList()
         val next = ChatPresentationProjection(
-            request, presentation, items, byMessage, turns, request.tools,
-            orphanToolActivities(request.tools.values, represented), base, request.pending.keys, source?.error,
+            request, presentation, items, byMessage, turns,
+            if (request.showToolOutput) request.tools else emptyMap(),
+            orphan, base, request.pending.keys, source?.error,
+            hasSourceMessages = merged.isNotEmpty(),
         )
         synchronized(lock) {
             val entry = CachedEntry(request, next, grouped)
-            cacheByIdentity[request.identity] = entry
+            cacheByIdentity[idKey] = entry
             cacheByRuntime[rtKey] = entry
         }
         return next
@@ -149,11 +171,12 @@ internal fun rememberChatPresentation(request: ChatPresentationRequest): ChatPre
     val current by rememberUpdatedState(request)
     val worker = remember { ChatPresentationWorker() }
     var result by remember { mutableStateOf<ChatPresentationProjection?>(null, referentialEqualityPolicy()) }
-    val active = result?.takeIf { it.identity == request.identity } ?: worker.peekOrResolveImmediate(request)
+    val active = result?.takeIf { it.identity == request.identity && it.input.showToolOutput == request.showToolOutput }
+        ?: worker.peekOrResolveImmediate(request)
     LaunchedEffect(worker) {
         snapshotFlow { current }.conflate().collect { input ->
             val next = worker.resolve(input)
-            if (next.identity == current.identity) result = next
+            if (next.identity == current.identity && next.input.showToolOutput == current.showToolOutput) result = next
         }
     }
     return active

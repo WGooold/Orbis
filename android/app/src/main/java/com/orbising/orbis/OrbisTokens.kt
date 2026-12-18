@@ -29,6 +29,23 @@ internal object AppAppearance {
     fun selectMode(value: OrbisAppearanceMode) { mode = value; preferences?.edit()?.putString("mode", value.name)?.apply() }
 }
 
+/** Chat display preferences update mounted transcripts in place without disturbing live connections. */
+internal object AppChatPreferences {
+    const val PREFERENCES = "orbis-chat-preferences"
+    const val SHOW_TOOL_OUTPUT_KEY = "showToolOutput"
+    private var showToolOutputState by mutableStateOf(true)
+    val showToolOutput: Boolean get() = showToolOutputState
+    private var preferences: android.content.SharedPreferences? = null
+    fun configure(context: Context) {
+        preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+        showToolOutputState = preferences?.getBoolean(SHOW_TOOL_OUTPUT_KEY, true) ?: true
+    }
+    fun setShowToolOutput(enabled: Boolean) {
+        showToolOutputState = enabled
+        preferences?.edit()?.putBoolean(SHOW_TOOL_OUTPUT_KEY, enabled)?.apply()
+    }
+}
+
 internal data class OrbisPalette(
     val material: NeumorphColors,
     val ink: Color, val muted: Color, val faint: Color, val hairline: Color,

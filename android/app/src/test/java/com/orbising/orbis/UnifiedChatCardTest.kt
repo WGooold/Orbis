@@ -88,4 +88,100 @@ class UnifiedChatCardTest {
         assertEquals(7, cards[0].messages[0].content.size)
         assertEquals(setOf(1, 2, 3, 4), ChatImageThumbnails.inlineThumbnailIndices(cards[0].messages[0]))
     }
+
+    // Hiding tool call output strips tool blocks and tool-only cards across every backend packing
+    // while keeping prose steps, turn timings, file-change anchors, and instant toggle-back intact.
+    @Test fun `hiding tool output removes tool blocks across packings and preserves completion anchors`() {
+        val root = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+            .first { File(it, "ios/Orbis/Tests/Fixtures/chat-card-layout.json").isFile }
+        val fixture = Json.parseToJsonElement(File(root, "ios/Orbis/Tests/Fixtures/chat-card-layout.json").readText()).jsonObject
+        val steps = fixture.getValue("steps").jsonArray.map { step -> step.jsonArray.map { value ->
+            val block = value.jsonObject
+            RemoteContent(type = block.getValue("type").jsonPrimitive.content, text = block["text"]?.jsonPrimitive?.content,
+                toolCallId = block["toolCallId"]?.jsonPrimitive?.content, toolName = block["toolName"]?.jsonPrimitive?.content)
+        } }
+        val expectedHidden = fixture.getValue("expectedCards").jsonArray
+            .map { card -> card.jsonArray.map { it.jsonPrimitive.content }.filterNot { it.startsWith("tool:") } }
+            .filter { it.isNotEmpty() }
+        val perStep = steps.mapIndexed { index, blocks -> ChatMessage("step-$index", "assistant", blocks, 0) }
+        val perBlock = steps.flatten().mapIndexed { index, block -> ChatMessage("block-$index", "assistant", listOf(block), 0) }
+        val bundled = listOf(ChatMessage("bundled", "assistant", steps.flatten(), 0))
+        for ((backend, messages) in listOf("pi" to perStep, "dsh" to bundled, "claude" to perBlock,
+                "codex" to perBlock, "codexDesktop" to perStep)) {
+            val presentation = buildConversationPresentation(messages, showToolOutput = false)
+            val hiddenRows = buildChatListItems(presentation.messages, showToolOutput = false)
+                .filterIsInstance<ChatListItem.AssistantTurn>()
+            assertEquals(backend, expectedHidden, signature(hiddenRows))
+            assertTrue(backend, hiddenRows.all { assistantCardContent(it.messages).tools.isEmpty() })
+        }
+
+        // Trailing or leading tool-only messages fold their completion anchors onto the assistant turn,
+        // and orphan live tool cards stay hidden until the preference is re-enabled.
+        val turnMessages = listOf(
+            ChatMessage("u1", "user", listOf(RemoteContent("text", "run checks")), 1),
+            ChatMessage("lead-tool", "assistant", listOf(RemoteContent("tool_call", toolCallId = "c0", toolName = "read")), 2),
+            ChatMessage("prose-1", "assistant", listOf(RemoteContent("text", "检查完毕，已修改文件。")), 3),
+            ChatMessage("tail-tool", "assistant", listOf(RemoteContent("tool_call", toolCallId = "c1", toolName = "edit")), 4),
+            ChatMessage("tool-res", "tool", listOf(RemoteContent("text", "ok")), 5, toolCallId = "c1"),
+        )
+        val worker = ChatPresentationWorker()
+        val id = ChatPresentationIdentity("host", "rt-1", "sess-1", 0)
+        val liveOrphan = mapOf("orphan-1" to ToolActivity("orphan-1", "bash", "running", "stdout line"))
+        val timings = mapOf("t1" to TurnTiming("t1", 10L, 250L, messageId = "tail-tool"))
+
+        val hiddenProj = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(id, turnMessages, timings, liveOrphan, emptyMap(), showToolOutput = false)
+        )
+        assertTrue(hiddenProj.hasSourceMessages)
+        assertTrue(hiddenProj.orphanTools.isEmpty())
+        assertTrue(hiddenProj.presentation.toolResults.isEmpty())
+        val hiddenTurns = hiddenProj.items.filterIsInstance<ChatListItem.AssistantTurn>()
+        assertEquals(1, hiddenTurns.size)
+        assertEquals(setOf("lead-tool", "prose-1", "tail-tool"), hiddenTurns.single().completedMessageIds)
+        assertTrue(assistantCardContent(hiddenTurns.single().messages).tools.isEmpty())
+
+        val restoredProj = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(id, turnMessages, timings, liveOrphan, emptyMap(), showToolOutput = true)
+        )
+        assertEquals(1, restoredProj.orphanTools.size)
+        assertEquals("ok", restoredProj.presentation.toolResults.getValue("c1").content.single().text)
+        val restoredTurns = restoredProj.items.filterIsInstance<ChatListItem.AssistantTurn>()
+        assertTrue(restoredTurns.sumOf { assistantCardContent(it.messages).tools.size } == 2)
+
+        // A truncated flag on a hidden tool_call block must not surface a false truncation prompt,
+        // whereas a truncated visible prose block still surfaces its entry request anchor.
+        val hiddenToolTruncated = listOf(
+            ChatMessage(
+                "mixed-trunc", "assistant",
+                listOf(
+                    RemoteContent("text", "完整回复正文", truncated = false),
+                    RemoteContent("tool_call", toolCallId = "tc-big", toolName = "bash", truncated = true, originalBytes = 8192L),
+                ),
+                10,
+            ),
+        )
+        val projNoFalseTrunc = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(ChatPresentationIdentity("host", "rt-2", "sess-2", 0), hiddenToolTruncated, emptyMap(), emptyMap(), emptyMap(), showToolOutput = false)
+        )
+        assertEquals(null, projNoFalseTrunc.truncated)
+        val projShownTrunc = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(ChatPresentationIdentity("host", "rt-2", "sess-2", 0), hiddenToolTruncated, emptyMap(), emptyMap(), emptyMap(), showToolOutput = true)
+        )
+        assertEquals("mixed-trunc" to 8192L, projShownTrunc.truncated)
+
+        val visibleProseTruncated = listOf(
+            ChatMessage(
+                "prose-trunc", "assistant",
+                listOf(
+                    RemoteContent("text", "被截断的长正文…", truncated = true, originalBytes = 16384L),
+                    RemoteContent("tool_call", toolCallId = "tc-2", toolName = "read"),
+                ),
+                11,
+            ),
+        )
+        val projProseTrunc = worker.peekOrResolveImmediate(
+            ChatPresentationRequest(ChatPresentationIdentity("host", "rt-3", "sess-3", 0), visibleProseTruncated, emptyMap(), emptyMap(), emptyMap(), showToolOutput = false)
+        )
+        assertEquals("prose-trunc" to 16384L, projProseTrunc.truncated)
+    }
 }

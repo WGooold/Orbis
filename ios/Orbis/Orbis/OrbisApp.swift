@@ -35,6 +35,8 @@ struct OrbisApp: App {
             UserDefaults.standard.set("mist", forKey: "orbis.appearance")
             UserDefaults.standard.set("light", forKey: "orbis.colorMode")
             UserDefaults.standard.set("codex", forKey: "orbis.lastDraftAgent")
+            UserDefaults.standard.removeObject(forKey: OrbisChatPreferences.showToolOutputKey)
+            OrbisDisplaySettings.shared.setShowToolOutput(true)
             OrbisAppModePreference.shared.select(ProcessInfo.processInfo.arguments.contains("--preview-host-bot") ? .bot : .classic)
         }
         if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("--preview-screen=") }),

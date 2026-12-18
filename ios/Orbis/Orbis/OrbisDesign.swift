@@ -59,6 +59,7 @@ enum OrbisAppearance: String, CaseIterable {
 
 private struct OrbisAppearanceKey: EnvironmentKey { static let defaultValue = OrbisAppearance.mist.rawValue }
 private struct OrbisColorModeKey: EnvironmentKey { static let defaultValue = "system" }
+private struct OrbisShowToolOutputKey: EnvironmentKey { static let defaultValue = true }
 private struct OrbisSystemVerticalBarKey: EnvironmentKey { static let defaultValue = false }
 private struct OrbisSystemRootActionsKey: EnvironmentKey { static let defaultValue = false }
 private struct OrbisPersistentDirectoryKey: EnvironmentKey { static let defaultValue = false }
@@ -71,6 +72,10 @@ extension EnvironmentValues {
     var orbisColorMode: String {
         get { self[OrbisColorModeKey.self] }
         set { self[OrbisColorModeKey.self] = newValue }
+    }
+    var orbisShowToolOutput: Bool {
+        get { self[OrbisShowToolOutputKey.self] }
+        set { self[OrbisShowToolOutputKey.self] = newValue }
     }
     /// True when the system places root tabs and toolbar items into a shared vertical sidebar.
     var orbisSystemVerticalBar: Bool {
@@ -97,6 +102,7 @@ extension EnvironmentValues {
     static let shared = OrbisDisplaySettings()
     @Published private(set) var appearance = ""
     @Published private(set) var colorMode = ""
+    @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
     private var observer: NSObjectProtocol?
     private init() {
         reload()
@@ -106,11 +112,17 @@ extension EnvironmentValues {
             else { DispatchQueue.main.async { self?.reload() } }
         }
     }
+    func setShowToolOutput(_ enabled: Bool) {
+        OrbisChatPreferences.setShowToolOutput(enabled)
+        if showToolOutput != enabled { showToolOutput = enabled }
+    }
     private func reload() {
         let appearance = UserDefaults.standard.string(forKey: "orbis.appearance") ?? OrbisAppearance.mist.rawValue
         let colorMode = UserDefaults.standard.string(forKey: "orbis.colorMode") ?? "system"
+        let showToolOutput = OrbisChatPreferences.showToolOutput()
         if appearance != self.appearance { self.appearance = appearance }
         if colorMode != self.colorMode { self.colorMode = colorMode }
+        if showToolOutput != self.showToolOutput { self.showToolOutput = showToolOutput }
     }
 }
 
@@ -119,7 +131,10 @@ extension EnvironmentValues {
 struct OrbisDisplayPreferences: ViewModifier {
     @ObservedObject private var settings = OrbisDisplaySettings.shared
     func body(content: Content) -> some View {
-        content.environment(\.orbisAppearance, settings.appearance).environment(\.orbisColorMode, settings.colorMode)
+        content
+            .environment(\.orbisAppearance, settings.appearance)
+            .environment(\.orbisColorMode, settings.colorMode)
+            .environment(\.orbisShowToolOutput, settings.showToolOutput)
     }
 }
 

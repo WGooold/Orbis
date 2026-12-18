@@ -89,4 +89,99 @@ struct UnifiedChatCardTests {
         #expect(rows[0].messages[0].content.count == 7)
         #expect(ChatImageThumbnails.inlineThumbnailIndices(in: rows[0].messages[0]) == [1, 2, 3, 4])
     }
+
+    // Hiding tool call output omits tool blocks and tool-only rows across all backend packings
+    // while keeping prose steps, turn timings, file-change anchors, and instant toggle restoration.
+    @Test func hidingToolOutputStripsToolBlocksAndPreservesTurnAndChangeAnchors() async throws {
+        struct Fixture: Decodable { let steps: [[ChatContent]]; let expectedCards: [[String]] }
+        let url = try #require(Bundle.module.url(forResource: "chat-card-layout", withExtension: "json", subdirectory: "Fixtures"))
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
+        let expectedHidden = fixture.expectedCards
+            .map { card in card.filter { !$0.hasPrefix("tool:") } }
+            .filter { !$0.isEmpty }
+        func message(_ id: String, _ content: [ChatContent], role: String = "assistant") -> ChatMessage {
+            ChatMessage(messageId: id, role: role, content: content, timestamp: 0, isError: nil)
+        }
+        let perStep = fixture.steps.enumerated().map { message("step-\($0.offset)", $0.element) }
+        let perBlock = fixture.steps.flatMap { $0 }.enumerated().map { message("block-\($0.offset)", [$0.element]) }
+        let bundled = [message("bundled", fixture.steps.flatMap { $0 })]
+        for (backend, messages) in [("pi", perStep), ("dsh", bundled), ("claude", perBlock), ("codex", perBlock), ("codexDesktop", perStep)] {
+            let presentation = chatPresentation(messages, showToolOutput: false)
+            let hiddenRows = chatRows(presentation.messages, showToolOutput: false)
+            #expect(signature(hiddenRows) == expectedHidden, "\(backend)")
+            #expect(hiddenRows.allSatisfy { assistantCardContent($0.messages).tools.isEmpty }, "\(backend)")
+        }
+
+        var toolResult = message("tool-res", [ChatContent(type: "text", text: "stdout", toolName: nil, artifact: nil)], role: "tool")
+        toolResult.toolCallId = "c1"
+        let turnMessages = [
+            message("u1", [ChatContent(type: "text", text: "run checks", toolName: nil, artifact: nil)], role: "user"),
+            message("lead-tool", [ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, toolCallId: "c0")]),
+            message("prose-1", [ChatContent(type: "text", text: "检查完毕，已修改文件。", toolName: nil, artifact: nil)]),
+            message("tail-tool", [ChatContent(type: "tool_call", text: nil, toolName: "edit", artifact: nil, toolCallId: "c1")]),
+            toolResult,
+        ]
+        let timing = SessionTurnTiming(turnId: "t1", startedAt: 10, durationMs: 250, turnIndex: nil, messageId: "tail-tool")
+        let liveSummary = ToolSummary(
+            tool: ToolIdentity(agent: ToolAgent(hostId: "h", agentKind: "codex", sessionId: "s"), toolCallId: "live-1"),
+            order: 99, toolName: "bash", phase: "running", isError: nil,
+            inputSummary: nil, resultSummary: nil, errorSummary: nil
+        )
+        let worker = ChatTranscriptWorker()
+        let hiddenPub = await worker.publish(
+            identity: "h|rt|s|0|0",
+            input: ChatPublicationInput(
+                messages: turnMessages, timings: ["t1": timing], tools: [liveSummary],
+                displayIds: ["canonical-tail": "tail-tool"], showToolOutput: false
+            )
+        )
+        let hiddenAssistantRows = hiddenPub.transcript.rows.filter { !$0.isUser }
+        #expect(hiddenAssistantRows.count == 1)
+        let row = hiddenAssistantRows[0]
+        #expect(assistantCardContent(row.messages).tools.isEmpty)
+        #expect(row.completedIds == ["lead-tool", "prose-1", "tail-tool"])
+        #expect(hiddenPub.transcript.timingsByRow[row.id] == [timing])
+        #expect(hiddenPub.transcript.changeAnchorsByRow[row.id]?.contains("canonical-tail") == true)
+        #expect(hiddenPub.transcript.toolResultsByRow.isEmpty)
+
+        let shownPub = await worker.publish(
+            identity: "h|rt|s|0|1",
+            input: ChatPublicationInput(
+                messages: turnMessages, timings: ["t1": timing], tools: [liveSummary],
+                displayIds: ["canonical-tail": "tail-tool"], showToolOutput: true
+            )
+        )
+        let shownTools = shownPub.transcript.rows.filter { !$0.isUser }.reduce(0) { $0 + assistantCardContent($1.messages).tools.count }
+        #expect(shownTools == 3)
+
+        // Preference helper defaults to true and persists false/true cleanly in isolated UserDefaults.
+        let suiteName = "orbis.test.toolOutput.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        #expect(OrbisChatPreferences.showToolOutput(in: defaults) == true)
+        OrbisChatPreferences.setShowToolOutput(false, in: defaults)
+        #expect(OrbisChatPreferences.showToolOutput(in: defaults) == false)
+        OrbisChatPreferences.setShowToolOutput(true, in: defaults)
+        #expect(OrbisChatPreferences.showToolOutput(in: defaults) == true)
+
+        // History branch single-entry preview strips embedded tool_call blocks when tool output is hidden,
+        // and yields an empty preview when a node contains only tool calls.
+        let mixedHistoryEntry = message("hist-mixed", [
+            ChatContent(type: "text", text: "分支节点正文", toolName: nil, artifact: nil),
+            ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "hc-1"),
+        ])
+        let hiddenPreview = historyEntryPreviewRows(mixedHistoryEntry, showToolOutput: false)
+        #expect(hiddenPreview.count == 1)
+        #expect(assistantCardContent(hiddenPreview[0].messages).tools.isEmpty)
+        #expect(hiddenPreview[0].messages[0].text == "分支节点正文")
+
+        let shownPreview = historyEntryPreviewRows(mixedHistoryEntry, showToolOutput: true)
+        #expect(shownPreview.count == 1)
+        #expect(assistantCardContent(shownPreview[0].messages).tools.count == 1)
+
+        let toolOnlyHistoryEntry = message("hist-tool-only", [
+            ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, toolCallId: "hc-2"),
+        ])
+        #expect(historyEntryPreviewRows(toolOnlyHistoryEntry, showToolOutput: false).isEmpty)
+    }
 }

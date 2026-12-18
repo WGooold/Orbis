@@ -73,6 +73,46 @@ class SettingsEntryInstrumentedTest {
     @Test fun lightSettingsShowTheThreeAppearanceModes() = appearanceChoices(dark = false)
     @Test fun darkSettingsShowTheThreeAppearanceModes() = appearanceChoices(dark = true)
 
+    @Test fun toolOutputVisibilityToggleDefaultsOnAndPersistsAcrossReconfigure() {
+        val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "settings-tool-output")
+        val owner = ViewModelStore()
+        val model = RemoteViewModel(app)
+        owner.put("tool-output", model)
+        try {
+            AppLocalization.configure(app)
+            AppLocalization.select(AppLanguage.Chinese)
+            AppChatPreferences.configure(app)
+            assertTrue(AppChatPreferences.showToolOutput)
+            compose.setContent {
+                OrbisTheme {
+                    StatusScreen(RemoteState(hostId = "host", hostName = "Work"), model, model.pairingStatus(), onBack = {})
+                }
+            }
+            compose.onNodeWithText("显示工具调用输出").performScrollTo().assertIsDisplayed()
+            val toggle = compose.onNodeWithTag("settings-show-tool-output").performScrollTo().assertIsDisplayed()
+            toggle.assertIsOn()
+            toggle.performClick()
+            compose.runOnIdle {
+                assertEquals(false, AppChatPreferences.showToolOutput)
+                assertEquals(false, app.getSharedPreferences(AppChatPreferences.PREFERENCES, Context.MODE_PRIVATE)
+                    .getBoolean(AppChatPreferences.SHOW_TOOL_OUTPUT_KEY, true))
+                AppChatPreferences.configure(app)
+                assertEquals(false, AppChatPreferences.showToolOutput)
+            }
+            toggle.assertIsOff()
+            toggle.performClick()
+            compose.runOnIdle {
+                assertTrue(AppChatPreferences.showToolOutput)
+            }
+            toggle.assertIsOn()
+        } finally {
+            AppChatPreferences.setShowToolOutput(true)
+            AppLocalization.select(AppLanguage.Chinese)
+            owner.clear()
+            app.dispose()
+        }
+    }
+
     @Test fun languageSwitchUpdatesSettingsAndPersistsWithoutReplacingThePage() {
         val app = IsolatedTestApplication(ApplicationProvider.getApplicationContext(), prefix = "settings")
         val owner = ViewModelStore()

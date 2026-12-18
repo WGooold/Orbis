@@ -1525,20 +1525,41 @@ final class HostConnection: ObservableObject {
     private var cachedPublications: [String: ChatPublication] = [:]
     private var cachedPublicationsByRuntime: [String: ChatPublication] = [:]
     private var renderedMessageToken: UUID?
+    private(set) var showToolOutput: Bool = true
+    private var chatPreferencesObservation: AnyCancellable?
+
+    func setShowToolOutput(_ enabled: Bool) {
+        if let preferences {
+            OrbisChatPreferences.setShowToolOutput(enabled, in: preferences)
+        }
+        applyShowToolOutput(enabled)
+    }
+
+    private func reloadChatPreferences() {
+        applyShowToolOutput(OrbisChatPreferences.showToolOutput(in: preferences))
+    }
+
+    private func applyShowToolOutput(_ enabled: Bool) {
+        guard showToolOutput != enabled else { return }
+        showToolOutput = enabled
+        if !enabled { toolContent.close() }
+        if selectedRuntimeId != nil { publishMessages() }
+    }
 
     private var currentTranscriptIdentity: String {
-        "\(selectedHostId ?? "")|\(selectedRuntimeId ?? "")|\(selectedRuntime?.sessionId ?? "")|\(selectedRuntimeId.flatMap { branchGenerations[$0] } ?? 0)"
+        "\(selectedHostId ?? "")|\(selectedRuntimeId ?? "")|\(selectedRuntime?.sessionId ?? "")|\(selectedRuntimeId.flatMap { branchGenerations[$0] } ?? 0)|\(showToolOutput ? 1 : 0)"
     }
 
     private func transcriptRuntimeCacheKey(from identity: String) -> String {
         let parts = identity.split(separator: "|", omittingEmptySubsequences: false)
         guard parts.count >= 4 else { return identity }
-        return "\(parts[0])|\(parts[1])|\(parts[3])"
+        let suffix = parts.count >= 5 ? "|\(parts[4])" : ""
+        return "\(parts[0])|\(parts[1])|\(parts[3])\(suffix)"
     }
 
     private func scheduleTranscript(_ input: ChatPublicationInput? = nil) {
         guard !committingTranscript else { return }
-        transcriptInput = input ?? ChatPublicationInput(messages: messages, timings: turnTimings)
+        transcriptInput = input ?? ChatPublicationInput(messages: messages, timings: turnTimings, showToolOutput: showToolOutput)
         transcriptRevision += 1
         let identity = currentTranscriptIdentity
         transcriptIdentity = identity
@@ -1711,6 +1732,7 @@ final class HostConnection: ObservableObject {
         self.localStores = localStores ?? HostLocalStores()
         self.transport = transport ?? RelayTransport()
         self.preferences = preferences
+        self.showToolOutput = OrbisChatPreferences.showToolOutput(in: preferences)
         downloadBrowserPaths = DownloadBrowserPathStore(preferences: preferences)
         replyCompletions = ReplyCompletionTracker(preferences: preferences, owner: initialPairing.map(FileTransfers.pairingKey) ?? "unpaired")
         let root = transferRoot ?? (preferences == nil ? FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString) :
@@ -1742,6 +1764,11 @@ final class HostConnection: ObservableObject {
             self?.markHomeMetadataChanged()
             self?.notificationCleanupChanged.send()
             self?.objectWillChange.send()
+        }
+        if preferences != nil {
+            chatPreferencesObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.reloadChatPreferences() }
         }
         notifications.send = { [weak self] in self?.transport.send($0) ?? false }
         agentState.didProject = { [weak self] runtimeId, sessionId, domains in
@@ -6067,15 +6094,16 @@ final class HostConnection: ObservableObject {
         if renderedTranscriptIdentity != identity {
             let cached = cachedPublications[identity] ?? cachedPublicationsByRuntime[rtKey]
             let rawConv = conversations[runtimeId] ?? []
-            let liveForRt = liveTools[runtimeId] ?? []
+            let liveForRt = showToolOutput ? (liveTools[runtimeId] ?? []) : []
             if let cached, liveForRt.isEmpty, pending.isEmpty, cached.messages == rawConv {
                 messages = rawConv
                 chatTranscript = cached.transcript
                 streamingMessageIds = cached.streaming
                 visibleMessageIds = cached.messageIds
             } else {
+                let baseMessages = showToolOutput ? materializeLiveTools(rawConv, tools: liveForRt, liveOrders: liveOrders[runtimeId] ?? [:]) : rawConv
                 let merged = PendingSendOutbox.merge(
-                    materializeLiveTools(rawConv, tools: liveForRt, liveOrders: liveOrders[runtimeId] ?? [:]),
+                    baseMessages,
                     pending: pending
                 )
                 if merged.isEmpty {
@@ -6091,7 +6119,8 @@ final class HostConnection: ObservableObject {
                         displayIds: displayMessageIds[runtimeId] ?? [:],
                         aliases: messageAliases[runtimeId] ?? [:],
                         previous: cached?.transcript,
-                        excludedQuestions: Set(pending.map(\.messageId))
+                        excludedQuestions: Set(pending.map(\.messageId)),
+                        showToolOutput: showToolOutput
                     )
                     let streaming = (unfinishedLiveMessageIds[runtimeId] ?? []).intersection(merged.lazy.filter { $0.role == "assistant" }.map(\.messageId))
                     let ids = Set(merged.map(\.messageId))
@@ -6119,7 +6148,8 @@ final class HostConnection: ObservableObject {
             tools: liveTools[runtimeId] ?? [], orders: liveOrders[runtimeId] ?? [:],
             pending: pending,
             unfinished: unfinishedLiveMessageIds[runtimeId] ?? [], displayIds: displayMessageIds[runtimeId] ?? [:],
-            aliases: messageAliases[runtimeId] ?? [:], requiresPendingMatch: true))
+            aliases: messageAliases[runtimeId] ?? [:], requiresPendingMatch: true,
+            showToolOutput: showToolOutput))
         commitHomePresentation()
         updateSyncing()
         dispatchSyncDemands()

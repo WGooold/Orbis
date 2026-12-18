@@ -133,6 +133,7 @@ struct ChatTranscriptView: View, Equatable {
     private var target: ChatActionContext { actions.target }
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisReduceMotion) private var reduceMotion
+    @Environment(\.orbisShowToolOutput) private var showToolOutput
     @Environment(\.orbisBotChatIdentity) private var botChatIdentity
     @Environment(\.orbisBotFormationCoordinator) private var botFormationCoordinator
     // Focus is an action here, not transcript state. A FocusState.Binding would
@@ -232,7 +233,9 @@ struct ChatTranscriptView: View, Equatable {
                         .modifier(ChatRowViewportObserver(viewportHeight: height,
                             row: .init(id: row.id, index: transcript.rowIndex[row.id] ?? .max), report: rowViewportChanged))
                 }
-                LiveToolsView(inventory: target.owner.toolInventories, runtimeId: actions.runtimeId, context: readContext).id("chat-live-tools")
+                if showToolOutput {
+                    LiveToolsView(inventory: target.owner.toolInventories, runtimeId: actions.runtimeId, context: readContext).id("chat-live-tools")
+                }
                 // Small tail: the last message sits close to the composer (LazyVStack spacing still applies).
                 Color.clear.frame(height: 4).id(ChatFollow.bottomID)
                     .background(GeometryReader { geo in Color.clear.preference(key: ChatBottomPreference.self, value: geo.frame(in: .named("chat-viewport")).maxY) })
@@ -332,8 +335,9 @@ struct ChatTranscriptView: View, Equatable {
         ChatNativeInventoryReader(inventory: target.owner.toolInventories, runtimeID: actions.runtimeId) { hasLiveTools in
         ChatNativeTranscriptEnvironmentReader { environment in
             let transcript = state.transcript
+            let effectiveHasLiveTools = showToolOutput && hasLiveTools
             let snapshotKey = ChatNativeSnapshotInputs(revision: revision,
-                environment: environment.reconfigurationKey, hasLiveTools: hasLiveTools,
+                environment: environment.reconfigurationKey, hasLiveTools: effectiveHasLiveTools,
                 emptyHeight: transcript.rows.isEmpty ? height : nil)
             ChatNativeTranscriptView(snapshot: {
                 nativeSnapshots.snapshot(key: snapshotKey) {
@@ -354,7 +358,7 @@ struct ChatTranscriptView: View, Equatable {
                                 .frame(minHeight: max(180, height - 100))
                         }
                     ] : []
-                    let live = hasLiveTools ? [nativeItem(id: "chat-live-tools", inputs: .tools(context), environment: environment) {
+                    let live = effectiveHasLiveTools ? [nativeItem(id: "chat-live-tools", inputs: .tools(context), environment: environment) {
                         LiveToolsView(inventory: target.owner.toolInventories, runtimeId: actions.runtimeId, context: context)
                     }] : []
                     let tail = nativeItem(id: ChatFollow.bottomID, inputs: .tail, environment: environment) { Color.clear.frame(height: 4) }

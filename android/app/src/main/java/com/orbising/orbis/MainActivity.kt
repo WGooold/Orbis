@@ -269,6 +269,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         AppLocalization.configure(this)
         AppAppearance.configure(this)
+        AppChatPreferences.configure(this)
         OrbisAppModeState.ensureLoaded(this)
         AppUpdateController.configure(this)
         AppUpdateController.checkAutoIfNeeded(this)
@@ -314,11 +315,16 @@ class MainActivity : ComponentActivity() {
                                 onPosition = { file, index, offset -> model.rememberChangePosition(file, index, offset) }) }
                         }
                     }
-                    state.toolDetail?.let { detail -> ToolDetailDialog(detail, model) {
-                        pendingToolExport = detail
-                        model.closeToolDetail()
-                        toolExport.launch("tool-${detail.part}.txt")
-                    } }
+                    LaunchedEffect(AppChatPreferences.showToolOutput, state.toolDetail?.viewerId) {
+                        if (!AppChatPreferences.showToolOutput && state.toolDetail != null) model.closeToolDetail()
+                    }
+                    if (AppChatPreferences.showToolOutput) {
+                        state.toolDetail?.let { detail -> ToolDetailDialog(detail, model) {
+                            pendingToolExport = detail
+                            model.closeToolDetail()
+                            toolExport.launch("tool-${detail.part}.txt")
+                        } }
+                    }
                     AppUpdateOverlays(suppressPrompt = pairingInProgress)
                 }
             }
@@ -1988,7 +1994,8 @@ internal fun OfflineHistoryScreen(
     val graph = sessionId?.let(state::sessionGraphForSession)
     val projection = rememberChatPresentation(ChatPresentationRequest(
         ChatPresentationIdentity(state.hostId, "offline:$sessionId", sessionId, 0),
-        emptyList(), emptyMap(), emptyMap(), emptyMap(), graph))
+        emptyList(), emptyMap(), emptyMap(), emptyMap(), graph,
+        showToolOutput = AppChatPreferences.showToolOutput))
     val presentation = projection?.presentation ?: ConversationPresentation(emptyList(), emptyMap())
     val messageTurnTimings = projection?.timings.orEmpty()
     val chatItems = projection?.items.orEmpty()
@@ -2210,7 +2217,8 @@ internal fun ChatScreen(
     val presentationRequest = ChatPresentationRequest(
         presentationIdentity,
         conversation.messages, conversation.turnTimings, conversation.tools, state.pendingSends,
-        fallbackGraph)
+        fallbackGraph,
+        showToolOutput = AppChatPreferences.showToolOutput)
     val projection = rememberChatPresentation(presentationRequest)
     val currentProjection = projection?.forInput(presentationRequest)
     val projectionError = currentProjection?.error
@@ -2242,7 +2250,7 @@ internal fun ChatScreen(
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.map { it.key }.toSet() }.collect { visible ->
             val entries = visible.mapNotNull { projection?.byKey?.get(it) }.flatMap { item -> when (item) {
                 is ChatListItem.UserMessage -> listOf(item.message.messageId)
-                is ChatListItem.AssistantTurn -> item.messages.map { it.messageId }
+                is ChatListItem.AssistantTurn -> (item.messages.map { it.messageId } + item.completedMessageIds).distinct()
             } }
             model.requestChangeSummaries(runtimeId, entries, entries.mapNotNull(turnIdsByMessageId::get))
         }
@@ -2255,7 +2263,7 @@ internal fun ChatScreen(
     val displayReadPending = refreshTasksPending || firstRead?.phase?.active == true
     val botFirstPageFailed = isBotMainChat && (firstReadError != null || projectionError != null ||
         (!displayReadPending && (conversation.chatSyncError != null || runtimeId in state.sessionSyncFailures)))
-    val awaitingInitialChatSync = chatItems.isEmpty() && !conversation.hasLiveSnapshot && !botFirstPageFailed && firstReadError == null &&
+    val awaitingInitialChatSync = chatItems.isEmpty() && projection?.hasSourceMessages != true && !conversation.hasLiveSnapshot && !botFirstPageFailed && firstReadError == null &&
         (displayReadPending || runtimeId in state.sessionSyncRequests || !state.e2eReady || (state.e2eReady && runtime != null))
     var showChatSyncPlaceholder by remember(runtimeId) { mutableStateOf(false) }
     LaunchedEffect(runtimeId, awaitingInitialChatSync) {
