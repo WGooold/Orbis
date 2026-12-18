@@ -194,7 +194,8 @@ function projectBotSnapshot(view: AgentView, snap: Obj): Obj {
         if (!row) return [];
         if (row.agentKind !== undefined && row.agentKind !== null && !allowsAgent(view, row.agentKind)) {
           if (row.actionKind === "worker") return [];
-          const { agentKind: _hiddenKind, ...sanitized } = row;
+          const sanitized: Obj = { ...row };
+          delete sanitized.agentKind;
           return [sanitized];
         }
         return [entry];

@@ -216,8 +216,10 @@ function killProcessTree(pid: number): void {
   }
 }
 
+import { stripVTControlCharacters } from "node:util";
+
 function stripAnsi(input: string): string {
-  return input.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "");
+  return stripVTControlCharacters(input);
 }
 
 function tailSummary(raw: string, maxChars = MAX_SUMMARY_CHARS): string {
@@ -1503,7 +1505,7 @@ export class BotSchedulesManager {
 
     const sleptDuringRun = finalStatus === "failed" && watch.slept();
 
-    let failureNotices: BotScheduleFailureNotice[] = [];
+    const failureNotices: BotScheduleFailureNotice[] = [];
     let settledRun!: BotScheduleRun;
 
     await this.#withClaimLock(async () => {

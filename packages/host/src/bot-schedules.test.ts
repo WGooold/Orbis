@@ -408,9 +408,8 @@ describe("BotSchedulesManager (ADR-0116 BOT-SCHED-02 / 03 / 04)", () => {
 
     let foremanInvocations = 0;
     let proliferationAttemptError: unknown = null;
-    let mgr!: BotSchedulesManager;
 
-    mgr = new BotSchedulesManager({
+    const mgr: BotSchedulesManager = new BotSchedulesManager({
       botHomeDir: homeDir,
       power: fake.power,
       now: () => fake.power.wallNow(),

@@ -10,8 +10,10 @@ import {
   BotMemoryHistoryStore,
   capBotMemoryIndex,
   computeUndoMemory,
+  extractTopicTriggerDescription,
   formatMemoryLineRefs,
   memorySnapshot,
+  readTopicSummaries,
   renderTopicIndexSection,
   searchBotMemory,
 } from "./bot-memory.js";
@@ -87,9 +89,18 @@ describe("bot-memory experience-focused Orca alignment", () => {
       .filter((l) => !l.includes("PR #412"))
       .join("\n");
     const snap = memorySnapshot(afterMig);
-    const prompt = tidyUpOpsPrompt({ memory: afterMig, files: [], chats: [] });
+    const prompt = tidyUpOpsPrompt({
+      memory: afterMig,
+      files: [],
+      chats: [],
+      soul: "回答简洁克制",
+      skills: [{ directory: "orbis-release", name: "Orbis Release", description: "发版与签名流程" }],
+    });
     expect(prompt.userPrompt).toContain("[keep]");
     expect(prompt.userPrompt).toContain("尽量精简、尽量不留零散 case");
+    expect(prompt.userPrompt).toContain("SOUL.md（只读参考");
+    expect(prompt.userPrompt).toContain("已安装技能（只读参考数据");
+    expect(prompt.userPrompt).toContain("orbis-release");
 
     const refOf = (needle: string) => snap.find((l) => l.raw.includes(needle))!.ref;
     const opsReply = JSON.stringify([
@@ -150,6 +161,22 @@ describe("bot-memory experience-focused Orca alignment", () => {
     // Multi-word search falls back to distinctive keyword matching across topics & journal
     const found = await searchBotMemory(homeDir, "PR 412 不存在词");
     expect(found.hits.some((h) => h.file.includes("journal/2026-12.md"))).toBe(true);
+
+    // ADR-0116: CJK bigram fallback recall when query has no spaces
+    const cjkFound = await searchBotMemory(homeDir, "模拟器内存池列表");
+    expect(cjkFound.hits.some((h) => h.file.includes("memory/ios.md"))).toBe(true);
+
+    // ADR-0116: Topic trigger description extraction (frontmatter + inline header + fallback)
+    await writeFile(
+      join(homeDir, "memory", "release.md"),
+      "---\ndescription: 当执行 Windows/macOS Host 签名打包或发版核验时读取\n---\n# Release Notes\n- step 1\n",
+      "utf8",
+    );
+    expect(extractTopicTriggerDescription("# Title\n适用场景：排查安卓打包问题\n- detail").trigger).toBe("排查安卓打包问题");
+    const summaries = await readTopicSummaries(homeDir);
+    const rel = summaries.find((t) => t.topic === "release");
+    expect(rel?.preview).toBe("当执行 Windows/macOS Host 签名打包或发版核验时读取");
+    expect(rel?.trigger).toBe("当执行 Windows/macOS Host 签名打包或发版核验时读取");
   });
 
   it("wires BotManager memory tools (ref-safe forget, atomic replaceRef, undo, and tool-free tidyMemoryNow)", async () => {
