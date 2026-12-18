@@ -140,6 +140,18 @@ import {
   BOT_BACKGROUND_REPLY_RULE,
   BOT_DECISION_RULE,
 } from "./bot-preamble.js";
+import {
+  BotQuotaAwarenessCache,
+  dispatchableSubscriptionAgents,
+  evaluateDispatchQuotaDecision,
+  isAgentExhaustedForDispatch,
+  selectWorkerAgentWithQuota,
+  subscriptionQuotaKindForAgent,
+  toCompactQuotaSummary,
+  type BotQuotaCacheOptions,
+  type EvaluatedAgentQuota,
+  type SubscriptionQuotaAgentKind,
+} from "./bot-quota-awareness.js";
 import { extractSoulSpecialty, formatProjectScopeSummary, normalizeProjectDirs, pathBasename } from "./bot-templates.js";
 import {
   createBotForemanTools,
@@ -495,6 +507,7 @@ export type BotManagerOptions = {
   providers?: ProviderManager;
   modelResolver?: BotModelResolver;
   extensionManager?: ExtensionManager;
+  quotaCacheOptions?: BotQuotaCacheOptions;
 };
 
 export class BotManager {
@@ -518,6 +531,7 @@ export class BotManager {
   readonly #power: BackgroundRunPower;
   readonly #scheduler: BotBackgroundScheduler;
   readonly #modelResolver: BotModelResolver;
+  readonly #quotaCache: BotQuotaAwarenessCache;
   readonly #mcpToken = randomBytes(32).toString("base64url");
   readonly #foremanTools: AgentTool[];
   readonly #coreEngine: BotCoreEngine;
@@ -594,6 +608,7 @@ export class BotManager {
     this.#autoReleaseMs = Math.max(0, options?.autoReleaseMs ?? DEFAULT_AUTO_RELEASE_MS);
     this.#power = options?.power ?? createBackgroundRunPower();
     this.#extensionManager = options?.extensionManager;
+    this.#quotaCache = new BotQuotaAwarenessCache(options?.quotaCacheOptions);
 
     this.#modelResolver =
       options?.modelResolver ??
@@ -1318,10 +1333,12 @@ export class BotManager {
   }
 
   attachProviders(providers: ProviderManager | undefined): void {
+    this.#quotaCache.clear();
     this.#modelResolver.setProviders(providers);
   }
 
   invalidateModels(): void {
+    this.#quotaCache.clear();
     this.#modelResolver.invalidate();
   }
 
@@ -1839,6 +1856,7 @@ export class BotManager {
   }
 
   attachHost(callbacks: BotHostCallbacks | undefined): void {
+    this.#quotaCache.clear();
     this.#callbacks = callbacks;
     if (!callbacks) {
       void this.dispose();
@@ -1862,6 +1880,7 @@ export class BotManager {
   async dispose(): Promise<void> {
     this.#disposed = true;
     this.#authorizationEpoch++;
+    this.#quotaCache.clear();
     this.#scheduler.stop();
     this.#clearEdges();
     this.#background.cancelAll();
@@ -2618,9 +2637,26 @@ export class BotManager {
     await this.#persist(this.#internalStatePath, state);
   }
 
+  async #getDispatchableQuotaMap(
+    dispatchable: readonly AgentKind[],
+  ): Promise<Map<SubscriptionQuotaAgentKind, EvaluatedAgentQuota>> {
+    const queryFn = this.#callbacks?.querySubscriptionQuota;
+    if (!queryFn) return new Map();
+    const kinds = dispatchableSubscriptionAgents(dispatchable);
+    if (kinds.length === 0) return new Map();
+    return this.#quotaCache.getMany(kinds, queryFn);
+  }
+
+  async #getAgentQuota(kind: SubscriptionQuotaAgentKind): Promise<EvaluatedAgentQuota | null> {
+    const queryFn = this.#callbacks?.querySubscriptionQuota;
+    if (!queryFn) return null;
+    return this.#quotaCache.getOne(kind, queryFn);
+  }
+
   async #buildForemanSystemPrompt(context?: { inTurnContinuation?: boolean }): Promise<string> {
     const cb = this.#callbacks;
-    const [ledger, internal, files, topics, installedSkills, peers, liveSessions] = await Promise.all([
+    const initialDispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const [ledger, internal, files, topics, installedSkills, peers, liveSessions, quotaMap] = await Promise.all([
       this.#loadLedger(),
       this.#loadInternalState(),
       this.#readHomeFiles(),
@@ -2628,6 +2664,7 @@ export class BotManager {
       scanBotEffectiveSkills(this.skillsDir).catch(() => []),
       this.#peerCallbacks ? this.#peerCallbacks.listBots().catch(() => []) : Promise.resolve([]),
       cb ? cb.listSessions().catch(() => [] as readonly BotSessionSummary[]) : Promise.resolve([] as readonly BotSessionSummary[]),
+      this.#getDispatchableQuotaMap(initialDispatchable),
     ]);
     const now = Date.now();
     const decisions = ledger.asyncDecisions ?? [];
@@ -2660,6 +2697,10 @@ export class BotManager {
       }
     }
     const dispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const subscriptionQuotas = dispatchableSubscriptionAgents(dispatchable).flatMap((k) => {
+      const entry = quotaMap.get(k);
+      return entry ? [entry] : [];
+    });
     const proposal = this.#ownerTurn.getStore()?.proposal;
     const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
     const visibleItems = scopedItems.filter((i) => !this.#isItemHiddenOnWorkbench(ledger, i));
@@ -2711,6 +2752,7 @@ export class BotManager {
       decisionMode: ledger.decisionMode,
       receipts: ledger.settledRecords ?? [],
       availableAgents: dispatchable,
+      ...(subscriptionQuotas.length > 0 ? { subscriptionQuotas } : {}),
       soul: files.soul,
       memory: files.memory,
       topics,
@@ -2985,8 +3027,20 @@ export class BotManager {
         const ledger = await this.#loadLedger();
         const repo = await this.#resolveProjectRepoInput(repoPath, ledger);
         if (!repo.ok) throw new BotError(repo.error);
-        const { models, permissions, notice } = await this.#workerCatalog(ledger, agentKind, repo.repoPath);
-        return { agentKind, models, permissions, notice };
+        const quotaKind = subscriptionQuotaKindForAgent(agentKind);
+        const [{ models, permissions, notice }, quotaEntry] = await Promise.all([
+          this.#workerCatalog(ledger, agentKind, repo.repoPath),
+          quotaKind ? this.#getAgentQuota(quotaKind) : Promise.resolve(null),
+        ]);
+        const subscriptionQuota = quotaEntry ? toCompactQuotaSummary(quotaEntry) : undefined;
+        return {
+          agentKind,
+          models,
+          permissions,
+          notice,
+          ...(subscriptionQuota ? { subscriptionQuota } : {}),
+          ...(subscriptionQuota?.warning ? { quotaWarning: subscriptionQuota.warning } : {}),
+        };
       },
       workerSettings: args => this.#workerSettings(args),
       dispatchWorker: async (args) => this.#dispatchWorkerFromTool(args),
@@ -3183,7 +3237,10 @@ export class BotManager {
         if (!cb?.querySubscriptionQuota) {
           return { ok: false, error: "当前 Host 未启用订阅配额查询能力" };
         }
-        return cb.querySubscriptionQuota(agentKind ? { agentKind } : {});
+        return this.#quotaCache.refreshFromToolCall(
+          agentKind ? { agentKind } : {},
+          cb.querySubscriptionQuota,
+        );
       },
       listBots: async () => ({ bots: this.#peerCallbacks ? await this.#peerCallbacks.listBots() : [{ id: this.#botId, name: this.#defaultName, enabled: true }] }),
       askBot: async ({ targetBot, prompt }) => this.#peerCallbacks ? this.#peerCallbacks.askBot(targetBot, prompt) : { ok: false, error: "当前 Host 未启用多 Bot 互调" },
@@ -3203,8 +3260,13 @@ export class BotManager {
 
   async #inspectWorkbench() {
     const cb = this.#callbacks;
-    const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
-    const sessions = cb ? await cb.listSessions().catch(() => []) : [];
+    const dispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const [ledger, internal, sessions, quotaMap] = await Promise.all([
+      this.#loadLedger(),
+      this.#loadInternalState(),
+      cb ? cb.listSessions().catch(() => []) : Promise.resolve([]),
+      this.#getDispatchableQuotaMap(dispatchable),
+    ]);
     const repos = await this.#discoverRepositories(ledger);
     const retiredRt = new Set(internal.retiredBotRuntimeIds);
     const retiredSess = new Set(internal.retiredBotSessionIds);
@@ -3218,6 +3280,14 @@ export class BotManager {
     const approvals = await this.#workbenchApprovals(ledger);
     const items = ledger.items.filter(item => this.#canManageItem(ledger, item));
     const trackedRuntimes = new Set(items.map((i) => i.runtimeId).filter(Boolean));
+    const latestDispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const subscriptionQuotas = dispatchableSubscriptionAgents(latestDispatchable).flatMap((k) => {
+      const entry = quotaMap.get(k);
+      return entry ? [toCompactQuotaSummary(entry)] : [];
+    });
+    const quotaWarnings = subscriptionQuotas
+      .map((q) => q.warning)
+      .filter((w): w is string => typeof w === "string" && w.length > 0);
     return {
       approvals,
       needsYouItems: items.filter((i) => i.status === "needs_you"),
@@ -3235,6 +3305,8 @@ export class BotManager {
       waits: internal.waits,
       untrackedSessions: externalSessions.filter((s) => !s.runtimeId || !trackedRuntimes.has(s.runtimeId)),
       repos,
+      subscriptionQuotas,
+      ...(quotaWarnings.length > 0 ? { quotaWarnings } : {}),
     };
   }
 
@@ -3531,18 +3603,42 @@ export class BotManager {
     await this.#ledgerTail;
     this.#requireProjectScope(ledger, repoPath, rawExplicitCwd);
 
-    const dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
+    let dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
     const configuration = workerSelection(args);
     const readOnly = args.readOnly === true;
-    const preferredPool = readOnly && !args.agentKind && dispatchable.some(isCodexKind)
-      ? dispatchable.filter(isCodexKind)
-      : dispatchable;
-    const agentKind = this.#selectWorkerAgent(args.agentKind, preferredPool);
+
+    let quotasByKind: Map<SubscriptionQuotaAgentKind, EvaluatedAgentQuota>;
+    let agentKind: AgentKind | null;
+    if (args.agentKind === undefined) {
+      quotasByKind = await this.#getDispatchableQuotaMap(dispatchable);
+      if (!ledger.enabled || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
+        throw new BotError("派单轮次已失效");
+      }
+      dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
+      const nonExhausted = dispatchable.filter(
+        (k) => !isAgentExhaustedForDispatch(k, configuration?.model, quotasByKind),
+      );
+      const candidateBase = nonExhausted.length > 0 ? nonExhausted : dispatchable;
+      const preferredPool =
+        readOnly && candidateBase.some(isCodexKind)
+          ? candidateBase.filter(isCodexKind)
+          : candidateBase;
+      agentKind = selectWorkerAgentWithQuota(
+        undefined,
+        preferredPool,
+        PREFERRED_WORKER_AGENTS,
+        quotasByKind,
+        configuration?.model,
+      );
+    } else {
+      quotasByKind = new Map();
+      agentKind = this.#selectWorkerAgent(args.agentKind, dispatchable);
+    }
     if (!agentKind) {
       return { ok: false, error: args.agentKind ? `指定 Agent ${args.agentKind} 当前不可用；可用：${dispatchable.join("、")}` : "电脑端当前没有可用的编码 Agent" };
     }
 
-    let launch: { permissions: Record<string, string>; binding: string } | undefined;
+    let parsedPermissions: Record<string, string> | undefined;
     if (args.launchPermissions?.length) {
       const permissions: Record<string, string> = {};
       for (const { settingId, value } of args.launchPermissions) {
@@ -3553,10 +3649,84 @@ export class BotManager {
         (isCodexKind(agentKind) && Object.keys(permissions).length === 1 && permissions.sandbox === "readOnly") ||
         (agentKind === "agy" && Object.keys(permissions).length === 1 && AGY_APPROVAL_SETTING in permissions);
       if (readOnly && !allowsReadOnlyLaunch) throw new BotError("不得覆盖只读派工保护");
+      parsedPermissions = permissions;
+    }
+
+    // Pre-worktree quota check: fail fast before spawning catalog daemons or creating orphan Git worktrees.
+    const targetQuotaKind = subscriptionQuotaKindForAgent(agentKind);
+    if (targetQuotaKind && !quotasByKind.has(targetQuotaKind)) {
+      const targetEntry = await this.#getAgentQuota(targetQuotaKind);
+      if (targetEntry) quotasByKind.set(targetQuotaKind, targetEntry);
+      if (!ledger.enabled || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
+        throw new BotError("派单轮次已失效");
+      }
+      dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
+      if (!dispatchable.includes(agentKind)) {
+        return { ok: false, error: `指定 Agent ${agentKind} 当前不可用；可用：${dispatchable.join("、")}` };
+      }
+    }
+
+    let quotaDecision = evaluateDispatchQuotaDecision({
+      targetAgentKind: agentKind,
+      ...(configuration?.model !== undefined ? { requestedModel: configuration.model } : {}),
+      dispatchableAgents: dispatchable,
+      quotasByKind,
+    });
+    if (quotaDecision.action === "block") {
+      const fullQuotas = await this.#getDispatchableQuotaMap(dispatchable);
+      for (const [k, v] of fullQuotas) quotasByKind.set(k, v);
+      quotaDecision = evaluateDispatchQuotaDecision({
+        targetAgentKind: agentKind,
+        ...(configuration?.model !== undefined ? { requestedModel: configuration.model } : {}),
+        dispatchableAgents: dispatchable,
+        quotasByKind,
+      });
+      if (quotaDecision.action === "block") {
+        return {
+          ok: false,
+          code: quotaDecision.code,
+          error: quotaDecision.error,
+          quota: quotaDecision.quota,
+          ...(quotaDecision.matchedPool ? { matchedPool: quotaDecision.matchedPool } : {}),
+          availableAlternatives: quotaDecision.availableAlternatives,
+        };
+      }
+    }
+
+    let launch: { permissions: Record<string, string>; binding: string } | undefined;
+    if (parsedPermissions) {
       const path = realpathSync(rawExplicitCwd ?? repoPath);
       const catalog = await this.#workerCatalog(ledger, agentKind, path);
-      validateSessionConfiguration(catalog, { permissions });
-      launch = { permissions, binding: catalog.binding };
+      validateSessionConfiguration(catalog, { permissions: parsedPermissions });
+      launch = { permissions: parsedPermissions, binding: catalog.binding };
+      if (agentKind === "agy" && !configuration?.model && typeof catalog.defaults.model === "string" && catalog.defaults.model.trim()) {
+        quotaDecision = evaluateDispatchQuotaDecision({
+          targetAgentKind: agentKind,
+          confirmedDefaultModel: catalog.defaults.model,
+          dispatchableAgents: dispatchable,
+          quotasByKind,
+        });
+        if (quotaDecision.action === "block") {
+          const fullQuotas = await this.#getDispatchableQuotaMap(dispatchable);
+          for (const [k, v] of fullQuotas) quotasByKind.set(k, v);
+          quotaDecision = evaluateDispatchQuotaDecision({
+            targetAgentKind: agentKind,
+            confirmedDefaultModel: catalog.defaults.model,
+            dispatchableAgents: dispatchable,
+            quotasByKind,
+          });
+          if (quotaDecision.action === "block") {
+            return {
+              ok: false,
+              code: quotaDecision.code,
+              error: quotaDecision.error,
+              quota: quotaDecision.quota,
+              ...(quotaDecision.matchedPool ? { matchedPool: quotaDecision.matchedPool } : {}),
+              availableAlternatives: quotaDecision.availableAlternatives,
+            };
+          }
+        }
+      }
     }
 
     const isGitRepo = existsSync(join(repoPath, ".git"));
@@ -3609,6 +3779,7 @@ export class BotManager {
       status: item.status,
       ...(launch ? { launchPermissions: launch.permissions } : {}),
       ...(configuration ? { requested: configuration, confirmed: internal.itemMeta[item.id]?.binding?.confirmed } : {}),
+      ...(quotaDecision.action === "allow" && quotaDecision.quotaWarning ? { quotaWarning: quotaDecision.quotaWarning } : {}),
       itemId: item.id,
       ...(item.activitySummary ? { message: item.activitySummary } : {}),
       agentKind: item.agentKind,

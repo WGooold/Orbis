@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildBotForemanSystemPrompt } from "./bot-preamble.js";
+import { evaluateAgentQuota } from "./bot-quota-awareness.js";
 
 const base = {
   botId: "default", name: "Orbis Bot", homeDir: "/bot", worktreeRoot: null,
@@ -121,5 +122,75 @@ describe("shared Bot prompt", () => {
     expect(agyPrompt).toContain("call_mcp_tool");
     expect(agyPrompt).toContain("orbis-bot");
     expect(agyPrompt).not.toContain("read/edit/write/grep/find/ls/bash");
+  });
+
+  it("renders subscription quota snapshot adjacent to availableAgents with exhausted/low badges and decision rules", () => {
+    const resetIso = "2026-12-21T12:10:09Z";
+    const prompt = buildBotForemanSystemPrompt({
+      ...base,
+      availableAgents: ["codex", "claude", "agy"],
+      subscriptionQuotas: [
+        evaluateAgentQuota({
+          agentKind: "codex",
+          status: "ok",
+          quota: {
+            checkedAt: 1,
+            windows: [
+              { name: "five_hour", remainingPercent: 85, resetsAt: null },
+              { name: "seven_day", remainingPercent: 65, resetsAt: null },
+            ],
+          },
+        }),
+        evaluateAgentQuota({
+          agentKind: "claude",
+          status: "ok",
+          quota: {
+            checkedAt: 1,
+            windows: [
+              { name: "five_hour", remainingPercent: 14, resetsAt: Date.parse(resetIso) },
+              { name: "seven_day", remainingPercent: 50, resetsAt: null },
+            ],
+          },
+        }),
+        evaluateAgentQuota({
+          agentKind: "agy",
+          status: "ok",
+          quota: {
+            checkedAt: 1,
+            windows: [
+              { name: "five_hour", remainingPercent: 100, resetsAt: null },
+              { name: "seven_day", remainingPercent: 0, resetsAt: Date.parse(resetIso) },
+            ],
+            pools: [
+              {
+                id: "gemini-carbon",
+                label: "Gemini Carbon",
+                windows: [
+                  { name: "five_hour", remainingPercent: 0, resetsAt: Date.parse(resetIso) },
+                  { name: "seven_day", remainingPercent: 0, resetsAt: Date.parse(resetIso) },
+                ],
+              },
+              {
+                id: "3p",
+                label: "Claude & GPT (shared)",
+                windows: [
+                  { name: "five_hour", remainingPercent: 100, resetsAt: null },
+                  { name: "seven_day", remainingPercent: 100, resetsAt: null },
+                ],
+              },
+            ],
+          },
+        }),
+      ],
+    });
+
+    expect(prompt).toContain("可调度 Agent：codex、claude、agy。\n- 订阅配额状态：");
+    expect(prompt).toContain("claude [额度不足]（5h 剩余 14% [额度不足]（重置 2026-12-21T12:10:09Z） / 7d 剩余 50%）");
+    expect(prompt).toContain("agy [部分模型池额度已耗尽]");
+    expect(prompt).toContain("Gemini Carbon（id=gemini-carbon） [额度已耗尽]");
+    expect(prompt).toContain("Claude & GPT (shared)（id=3p）：5h 剩余 100% / 7d 剩余 100%");
+    expect(prompt).toContain("配额告警：agy 池 Gemini Carbon (0%) 已耗尽；当前仍可用：codex (最低剩余 65%)、claude (最低剩余 14%)、agy 池 Claude & GPT (shared) (100%)。");
+    expect(prompt).toContain("不得违背用户指定偷偷换引擎");
+    expect(prompt).toContain("propose_decision");
   });
 });
