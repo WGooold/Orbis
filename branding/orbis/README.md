@@ -35,7 +35,7 @@
 - 通知栏：`drawable/ic_stat_orbis.xml`，24dp 白色透明轮廓，系统负责着色。
 - 启动图标前景：`drawable-nodpi/orbis_launcher_foreground.png`，墨蓝标志，432×432。
 - 启动图标背景：`drawable-nodpi/orbis_launcher_background.png`，瓷白渐变，432×432。
-- 应用内标记：`drawable-nodpi/orbis_mark.png`，瓷白标志，432×432，用于配对页凹槽，与 iOS `OrbisMark` 相同。
+- `drawable-nodpi/orbis_mark.png` 是 432×432 的瓷白品牌导出，保留自适应画布留白。移动配对页改用同一份 196×196 紧裁遮罩：iOS `OrbisMark.imageset/OrbisMark.png`，Android `android/app/src/main/res/drawable-nodpi/orbis_pairing_mark.png` 是它的逐字节副本。两端在配对页用主题墨色着色；不要替换为 432×432 导出，也不要改系统图标遮罩。若更新这份紧裁图，请同步两端并保留 Live Activity 的模板用法。
 
 整套已接入仓库 Android 启动图标和通知小图标。
 

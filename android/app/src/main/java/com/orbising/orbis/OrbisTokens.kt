@@ -34,7 +34,9 @@ internal data class OrbisPalette(
     val ink: Color, val muted: Color, val faint: Color, val hairline: Color,
     val accent: Color, val accentSoft: Color, val onAccent: Color,
     val success: Color, val warning: Color, val danger: Color,
-)
+) {
+    val controlOutline: Color get() = muted
+}
 
 /** 2026-11-08 design tokens. Insets use their parent face, never a darker private well. */
 internal fun orbisPalette(dark: Boolean, appearance: OrbisMaterial = OrbisMaterial.Mist): OrbisPalette {

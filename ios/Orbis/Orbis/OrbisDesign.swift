@@ -169,6 +169,7 @@ struct OrbisPalette {
     var scrim: Color { material(0x2A3344, 0x05070A, 0x203626, 0x0B1214) }
     var text: Color { material(0x232A36, 0xDDE1E9, 0x2F4235, 0xEFF3F0) }
     var secondary: Color { material(0x4A5364, 0xB8C0CE, 0x4F6153, 0xBAC7C2) }
+    var controlOutline: Color { secondary }
     var faint: Color { material(0x737D90, 0x858D9C, 0x6E7F6F, 0x8E9C97) }
     var accent: Color { material(0x2F5287, 0xAFC6E6, 0x41603F, 0xA9DDC1) }
     var accentSoft: Color { material(0xD0D9E7, 0x343944, 0xD3DCD2, 0x414D4D) }
@@ -685,7 +686,10 @@ struct OrbisSelectionIndicator: View {
     var body: some View {
         let p = OrbisPalette(scheme)
         Circle().fill(selected ? p.accent : .clear)
-            .overlay { Circle().strokeBorder(selected ? p.accent : p.secondary.opacity(0.55), lineWidth: 1.5) }
+            .overlay {
+                Circle().strokeBorder(selected ? p.accent : p.controlOutline,
+                                      lineWidth: selected ? 1.5 : OrbisIconLegibility.selectionStroke)
+            }
             .overlay {
                 Image(systemName: "checkmark").font(.system(size: 12, weight: .bold))
                     .foregroundStyle(p.onAccent).opacity(selected ? 1 : 0)

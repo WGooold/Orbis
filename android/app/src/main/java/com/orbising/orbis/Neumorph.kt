@@ -924,7 +924,11 @@ internal fun OrbisSelectionIndicator(selected: Boolean, selecting: Boolean) {
     Box(
         Modifier.size(24.dp).alpha(visibility)
             .background(accent.copy(alpha = progress), CircleShape)
-            .border(1.5.dp, if (selected) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f), CircleShape),
+            .border(
+                if (selected) 1.5.dp else OrbisIconLegibility.selectionStroke,
+                if (selected) accent else LocalOrbisPalette.current.controlOutline,
+                CircleShape,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Icon(OrbisSymbols.Check, contentDescription = null,

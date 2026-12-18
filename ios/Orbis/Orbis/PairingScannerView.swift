@@ -16,6 +16,7 @@ struct PairingEntryView: View {
     let onCode: (String) -> Void
 
     var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: visualStyle))
         VStack(spacing: 0) {
             OrbisHeader {
                 if let onCancel {
@@ -31,7 +32,9 @@ struct PairingEntryView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: 0) {
-                        Image("OrbisMark").resizable().scaledToFit().frame(width: 52, height: 52)
+                        Image("OrbisMark").renderingMode(.template).resizable().scaledToFit()
+                            .foregroundStyle(palette.text).frame(width: 52, height: 52)
+                            .accessibilityIdentifier("pairing-brand-mark")
                             .frame(width: 76, height: 76).neuSurface(inset: true, radius: 20)
                         HStack(spacing: 0) {
                             Text(L10n.tr("连接你的电脑")).font(.orbisTitle()).accessibilityAddTraits(.isHeader)

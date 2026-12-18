@@ -1795,6 +1795,8 @@ struct OrbisStatusDot: View {
     let tone: Color
     var working = false
     var hollow = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
     @Environment(\.orbisReduceMotion) private var reduced
     @Environment(\.orbisVisible) private var visible
     @Environment(\.scenePhase) private var scenePhase
@@ -1804,7 +1806,12 @@ struct OrbisStatusDot: View {
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animated)) { context in
             ZStack {
                 Circle().fill(hollow ? .clear : tone).frame(width: working ? 6 : 8, height: working ? 6 : 8)
-                    .overlay { if hollow { Circle().strokeBorder(tone, lineWidth: 1.5) } }
+                    .overlay {
+                        if hollow {
+                            let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance))
+                            Circle().strokeBorder(palette.controlOutline, lineWidth: OrbisIconLegibility.statusStroke)
+                        }
+                    }
                 if working {
                     Circle().trim(from: 0.10, to: 0.80)
                         .stroke(AngularGradient(colors: [tone.opacity(0), tone], center: .center), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))

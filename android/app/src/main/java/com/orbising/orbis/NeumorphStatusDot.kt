@@ -25,8 +25,9 @@ internal fun NeumorphStatusDot(tint: Color, pulsing: Boolean, modifier: Modifier
     val phase = if (pulsing && motionEnabled) rememberInfiniteTransition(label = "status-work").animateFloat(
         0f, 360f, infiniteRepeatable(tween(InteractionMotion.Loop, easing = LinearEasing)), label = "status-orbit",
     ) else rememberUpdatedState(0f)
+    val outline = LocalOrbisPalette.current.controlOutline
     Canvas(modifier.size(10.dp)) {
-        if (idle) drawCircle(tint, radius = 3.dp.toPx(), style = Stroke(1.5.dp.toPx()))
+        if (idle) drawCircle(outline, radius = 3.dp.toPx(), style = Stroke(OrbisIconLegibility.statusStroke.toPx()))
         else drawCircle(tint, radius = (if (pulsing) 3 else 4).dp.toPx())
         if (pulsing) {
             val stroke = 1.5.dp.toPx()

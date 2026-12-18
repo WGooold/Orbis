@@ -418,7 +418,7 @@ private fun ImportTargetRow(title: String, notes: List<String?>, agent: String?,
             }
             if (showsIndicator) {
                 if (selected) Icon(OrbisSymbols.CheckCircleFill, null, Modifier.size(22.dp), tint = palette.accent)
-                else Box(Modifier.size(20.dp).border(1.5.dp, palette.faint.copy(alpha = 0.5f), CircleShape))
+                else Box(Modifier.size(20.dp).border(OrbisIconLegibility.selectionStroke, palette.controlOutline, CircleShape))
             }
         }
     }

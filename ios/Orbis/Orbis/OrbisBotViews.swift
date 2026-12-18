@@ -244,7 +244,8 @@ struct OrbisBotCharacterAvatar: View {
                     ? palette.error
                     : palette.faint
         let shouldAnimate = animated && !reduceMotion && status != "offline"
-        let avatarRadius: CGFloat = size >= 44 ? 12 : 8
+        let avatarShape = RoundedRectangle(cornerRadius: size >= 44 ? 12 : 8, style: .continuous)
+        let treatment = OrbisBotAvatarTreatment(dark: palette.dark, size: size, status: status, selected: selected)
         ZStack(alignment: .bottomTrailing) {
             Group {
                 #if canImport(UIKit) && canImport(ImageIO)
@@ -267,13 +268,14 @@ struct OrbisBotCharacterAvatar: View {
                 #endif
             }
             .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: avatarRadius, style: .continuous))
-            .opacity(status == "offline" ? 0.52 : 1.0)
+            .clipShape(avatarShape)
+            .saturation(treatment.saturation)
+            .opacity(treatment.imageOpacity)
             .overlay {
                 if selected {
-                    RoundedRectangle(cornerRadius: avatarRadius, style: .continuous)
-                        .stroke(palette.accent, lineWidth: 2.5)
-                        .padding(-3)
+                    avatarShape.stroke(palette.accent, lineWidth: 2.5).padding(-3)
+                } else if treatment.outlineWidth > 0 {
+                    avatarShape.strokeBorder(palette.faint, lineWidth: treatment.outlineWidth)
                 }
             }
             if showStatusDot && status != "idle" {
@@ -305,7 +307,8 @@ struct OrbisBotStatusDot: View {
                     : palette.faint
         ZStack {
             if status == "idle" || status == "offline" {
-                Circle().stroke(color, lineWidth: 1.5).frame(width: 8, height: 8)
+                Circle().strokeBorder(palette.controlOutline, lineWidth: OrbisIconLegibility.statusStroke)
+                    .frame(width: 8, height: 8)
             } else if status == "running" && !reduceMotion {
                 Circle().fill(color).frame(width: 6, height: 6)
                 TimelineView(.animation) { timeline in
