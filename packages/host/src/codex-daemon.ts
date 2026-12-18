@@ -124,13 +124,13 @@ export const codexResponseBytes = (response: unknown): number | undefined =>
 export class CodexAppServer {
   readonly #options: CodexAppServerOptions;
   readonly #pending = new Map<string | number, PendingRequest>();
-  #child: ChildProcess | undefined;
+  #child: { process: ChildProcess; closed: Promise<void> } | undefined;
   #transport: CodexTransport | undefined;
   #endpoint: string | undefined;
   #codexCommand: CodexCommand | undefined;
   #historyHome: string | undefined;
   #nextId = 0;
-  #stopped = false;
+  #stopping: Promise<void> | undefined;
   #closed = false;
   /** 上层（CodexRuntime）接管后替换；缺省落到 options 里的同名回调。 */
   onNotification: ((method: string, params: unknown) => void) | undefined;
@@ -155,7 +155,7 @@ export class CodexAppServer {
   }
 
   get pid(): number | undefined {
-    return this.#child?.pid ?? this.#transport?.pid ?? this.#options.externalPid;
+    return this.#child?.process.pid ?? this.#transport?.pid ?? this.#options.externalPid;
   }
 
   /** Exact CLI entry used by the app-server, for TUI attach on Windows. */
@@ -198,10 +198,11 @@ export class CodexAppServer {
         const invocation = agentInvocation({ command, prefixArgs }, ["app-server", "-c", "thread_unload_delay_secs=0", "--listen", server.#endpoint, ...(options.extraArgs ?? [])], env);
         const child = spawnFn(invocation.command, invocation.args, {
           ...(options.cwd ? { cwd: options.cwd } : {}),
-          stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env,
+          // The selected npm launcher can be the parent of the actual listener.
+          detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env,
           ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
         });
-        server.#child = child;
+        server.#child = { process: child, closed: new Promise(resolve => child.once("close", () => resolve())) };
         server.#attachChildLogging(child);
         // codex 不在 PATH（ENOENT）或一启动就退出：立刻失败，别空等 healthz 超时。
         const spawnFailed = new Promise<never>((_, reject) => {
@@ -217,7 +218,9 @@ export class CodexAppServer {
         } finally {
           startupAbort.abort(new Error("codex app-server startup ended"));
         }
-        server.#transport = await wsTransport(server.#endpoint, timeoutMs);
+        const transport = await wsTransport(server.#endpoint, timeoutMs);
+        if (server.#closed) { await transport.close(); throw new Error("codex app-server 启动即退出"); }
+        server.#transport = transport;
       }
       server.#attachTransport();
       const initialized = await server.request("initialize", {
@@ -235,6 +238,7 @@ export class CodexAppServer {
         ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname) && !endpoint.username && !endpoint.password)) {
         server.#historyHome = await realpath(home).then(async path => (await stat(path)).isDirectory() ? path : undefined).catch(() => undefined);
       }
+      if (server.#closed) throw new Error("codex app-server 初始化期间已退出");
       return server;
     } catch (error) {
       await server.stop();
@@ -284,11 +288,9 @@ export class CodexAppServer {
     // 没有 error 监听时，spawn 失败会作为未处理事件直接打崩整个 Host。
     child.on("error", (error) => {
       this.#options.log?.(`codex app-server 进程错误：${error.message}`);
-      if (this.#closed) return;
       this.#handleClosed(null);
     });
     child.on("exit", (code) => {
-      if (this.#closed) return;
       this.#handleClosed(code);
     });
   }
@@ -310,16 +312,14 @@ export class CodexAppServer {
         this.#dispatch(message, trimmed);
       }
     });
-    transport.onClose((code) => {
-      if (this.#closed) return;
-      this.#handleClosed(code ?? null);
-    });
+    transport.onClose(code => this.#handleClosed(code));
   }
 
   #handleClosed(code: number | null): void {
-    this.#closed = true;
+    if (this.#closed) return;
     this.#rejectAll(new Error(`codex app-server 已退出（code=${code ?? "signal"}）`));
-    if (!this.#stopped) (this.onExit ?? this.#options.onExit)?.(code);
+    void this.stop().catch(error => this.#options.log?.(`codex app-server 收尾失败：${String(error)}`));
+    (this.onExit ?? this.#options.onExit)?.(code);
   }
 
   #dispatch(message: Record<string, unknown>, wireText: string): void {
@@ -370,6 +370,7 @@ export class CodexAppServer {
   }
 
   request(method: string, params?: unknown, timeoutMs = 30_000, options: CodexReadOptions = {}): Promise<unknown> {
+    if (this.#closed) return Promise.reject(new CodexRequestError("codex app-server 已退出", "unconfirmed"));
     this.#requireTransport();
     if (options.signal?.aborted) return Promise.reject(new Error("codex_request_cancelled"));
     if (options.maxResponseBytes !== undefined && (!Number.isSafeInteger(options.maxResponseBytes) || options.maxResponseBytes < 1)) {
@@ -400,33 +401,19 @@ export class CodexAppServer {
     this.#send({ method, ...(params === undefined ? {} : { params }) });
   }
 
-  async stop(): Promise<void> {
-    this.#stopped = true;
+  stop(): Promise<void> {
+    if (this.#stopping) return this.#stopping;
+    this.#closed = true;
     this.#rejectAll(new Error("codex app-server 已被关闭"));
     const transport = this.#transport;
     const child = this.#child;
     this.#transport = undefined;
     this.#child = undefined;
-    if (transport !== undefined) {
-      try {
-        await transport.close();
-      } catch {
-        // 关闭失败不影响收尾。
-      }
-    }
-    // A failed spawn has no pid and may emit "error" without an "exit" event.
-    if (child === undefined || child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
-    await new Promise<void>((resolve) => {
-      let timer: NodeJS.Timeout | undefined;
-      const finish = (): void => {
-        if (timer !== undefined) clearTimeout(timer);
-        resolve();
-      };
-      child.once("close", finish);
-      // Wait for process and stdio closure; keep the fallback referenced while stop() awaits it.
-      timer = setTimeout(finish, 1_000);
-      void stopAgentProcess(child, process.env, process.platform === "win32" && windowsScriptCommand(this.#codexCommand?.command));
-    });
+    // Only owned WS servers have a child here. An externalPid is observation, never ownership.
+    return this.#stopping = Promise.all([
+      child && stopOwnedListener(child.process, child.closed),
+      transport?.close().catch(() => undefined),
+    ]).then(() => undefined);
   }
 
   #requireTransport(): CodexTransport {
@@ -453,6 +440,44 @@ export class CodexAppServer {
     }
     this.#pending.clear();
   }
+}
+
+// The detached group belongs to this WS listener, even if its npm launcher exited.
+function signalListenerGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try { return process.kill(-pid, signal); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+async function stopOwnedListener(child: ChildProcess, closed: Promise<void>): Promise<void> {
+  const pid = child.pid;
+  if (pid === undefined) return; // failed spawn
+  const group = process.platform !== "win32";
+  if (group) signalListenerGroup(pid, "SIGTERM");
+  else await stopAgentProcess(child);
+  const running = () => group ? signalListenerGroup(pid, 0) : child.exitCode === null && child.signalCode === null;
+  // Closing the launcher's pipes does not prove that the listener has exited.
+  // Conversely, an unrelated descendant can keep an inherited pipe open.
+  const waitForClose = async (graceful: boolean) => {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, 1_000); });
+    try {
+      await Promise.race([closed, timeout]);
+      if (graceful && running()) await timeout;
+    } finally { clearTimeout(timer); }
+  };
+  await waitForClose(true);
+  if (running()) {
+    if (group) signalListenerGroup(pid, "SIGKILL");
+    else child.kill("SIGKILL");
+    // After escalation only wait for close; the exiting group is no longer a signal target.
+    await waitForClose(false);
+  }
+  child.stdin?.destroy();
+  child.stdout?.destroy();
+  child.stderr?.destroy();
 }
 
 /** 借一个当前空闲的 TCP 端口（有微小竞态，可接受；app-server 抢不到会自己报错）。 */

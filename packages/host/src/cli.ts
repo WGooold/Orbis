@@ -173,6 +173,10 @@ async function runHostUntilShutdown(
     if (codexPending) return codexPending;
     const generation = codexGeneration;
     const pending = (async () => {
+      if (codexRuntime) {
+        await codexRuntime.stop();
+        if (!lease.isCurrent() || generation !== codexGeneration) return undefined;
+      }
       const server = await CodexAppServer.create({ log });
       if (!lease.isCurrent() || generation !== codexGeneration) { await server.stop(); return undefined; }
       return codexRuntime = new CodexRuntime({ server, ...(profile.headless ? { headless: true } : {}), sourceCoalesceMs: CODEX_SOURCE_COALESCE_MS, log, onEvent: () => {} });

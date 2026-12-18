@@ -1753,6 +1753,11 @@ export class DesktopRuntime {
       // The app-server reads Codex configuration that local routing may still be rewriting.
       await this.#routing;
       if (this.#desired !== settings || controller.signal.aborted || !current()) return;
+      // A dropped WS marks the runtime offline before its listener has exited.
+      if (this.#codexRuntime) {
+        await this.#releaseCodex();
+        if (this.#desired !== settings || controller.signal.aborted || !current()) return;
+      }
       const server = await CodexAppServer.create({
         log: line => this.log(line),
         onExit: () => this.log("Codex 终端后端已断开，可暂停后重新启动 Host"),
@@ -1801,11 +1806,15 @@ export class DesktopRuntime {
   async #stopCodex(): Promise<void> {
     this.#codexReloadPending = false;
     this.#codexPrepare?.abort(); this.#codexPending = undefined;
+    await this.#releaseCodex().catch(error => this.log(String(error)));
+  }
+
+  async #releaseCodex(): Promise<void> {
     const codex = this.#codex; const codexRuntime = this.#codexRuntime;
     this.#codex = undefined; this.#codexRuntime = undefined;
     const service = this.#service;
     if (service !== undefined && codexRuntime !== undefined) service.detachCodexRuntime(codexRuntime);
-    await (codexRuntime ? codexRuntime.stop() : codex?.stop())?.catch(error => this.log(String(error)));
+    await (codexRuntime ? codexRuntime.stop() : codex?.stop());
   }
 
   async #adoptCodexSelection(): Promise<{ deferredRestart?: boolean }> {

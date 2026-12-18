@@ -1768,7 +1768,10 @@ export class HostService {
   attachCodexRuntime(runtime: CodexRuntime): void {
     if (runtime.kind !== "codex" || this.#disabledSources.has("codex")) return;
     const existing = this.#backends.find(backend => backend.kind === "codex");
-    if (existing !== undefined && existing !== runtime) this.detachCodexRuntime(existing as CodexRuntime);
+    if (existing instanceof CodexRuntime && existing !== runtime) {
+      this.detachCodexRuntime(existing);
+      void existing.stop().catch(error => this.#options.log?.(`关闭旧 Codex 后端失败：${String(error)}`));
+    }
     this.#options.codexRuntime = runtime;
     this.#attachCodexBackend(runtime);
     runtime.markStarted();
@@ -6574,7 +6577,10 @@ export class HostService {
     };
     requireCurrent();
     if (live[0] === selected) {
-      const serving = selected.servingActivation(route.threadId)!;
+      await selected.retainDesktopSubscription(route.threadId);
+      requireCurrent();
+      const serving = selected.servingActivation(route.threadId);
+      if (!serving) throw new ActivationError("session_not_found", "Codex 会话已关闭");
       this.#notifyBotActivatedResume(selected, serving.sessionId ?? selected.legacySessionIdFor(route.threadId));
       this.#sendActivated(deviceId, requestId, selected.kind, serving, id);
       return;

@@ -68,6 +68,7 @@ function desktopHarness(mode: "desktop" | "external" = "desktop", endpoint?: str
     }
     if (method === "thread/start") return { thread: { id: "fresh", cwd: "D:/repo", name: "fresh", path: "D:/sessions/rollout.jsonl", status: { type: "idle" }, turns: [] }, model: "gpt-5.5" };
     if (method === "thread/unsubscribe") return {};
+    if (method === "turn/start") return { turn: { id: "phone" } };
     if (method === "thread/turns/list") {
       if (noRollout.has(id)) throw new Error(`thread ${id} is not materialized yet; thread/turns/list is unavailable before first user message`);
       return { data: history.get(id) ?? [] };
@@ -294,6 +295,247 @@ describe("Codex desktop attachment", () => {
     expect(h.stop).toHaveBeenCalledOnce();
   });
 
+  it("releases only passive idle subscriptions, rejoins on activity and removes the card on native unload", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const h = desktopHarness("external");
+    try {
+      h.loaded.add("gui"); h.native.add("gui");
+      h.runtime.markStarted();
+      await vi.waitFor(() => expect(h.calls).toContain("thread/resume"));
+      await h.runtime.activate({ type: "new", cwd: "D:/repo" });
+      h.loaded.add("fresh");
+      await vi.advanceTimersByTimeAsync(6_000);
+      const subscriptions = () => h.request.mock.calls.filter(([method]) => ["thread/resume", "thread/unsubscribe"].includes(method))
+        .map(([method, p]) => [method, p?.threadId]);
+      expect(subscriptions()).toEqual([["thread/resume", "gui"], ["thread/unsubscribe", "gui"]]);
+      expect(h.runtime.directoryEntries()).toHaveLength(2);
+      h.status.set("gui", "active");
+      h.notify("thread/status/changed", { threadId: "gui", status: { type: "active" } });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(subscriptions().slice(2)).toEqual([["thread/resume", "gui"]]);
+      h.status.set("gui", "idle");
+      h.notify("thread/status/changed", { threadId: "gui", status: { type: "idle" } });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(subscriptions().slice(3)).toEqual([["thread/unsubscribe", "gui"]]);
+      h.loaded.delete("gui");
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.runtime.activeThreadIds()).toEqual(["fresh"]);
+      expect(subscriptions()).toHaveLength(4);
+      expect(h.calls).not.toContain("turn/interrupt");
+      expect(h.stop).not.toHaveBeenCalled();
+    } finally { await h.runtime.stop(); vi.useRealTimers(); }
+  });
+
+  async function discoverCard(h = desktopHarness()) {
+    h.native.add("gui"); h.loaded.add("gui"); h.runtime.markStarted();
+    await vi.waitFor(() => expect(h.calls).toContain("thread/resume"));
+    return h;
+  }
+
+  const refresh = (h: ReturnType<typeof desktopHarness>) => h.notify("thread/started", { threadId: "other" });
+
+  it("claims a passive subscription synchronously while loaded/list is in flight", async () => {
+    const h = await discoverCard();
+    refresh(h);
+    await h.runtime.retainDesktopSubscription("gui");
+    expect(h.calls.filter(m => m === "thread/loaded/list")).toHaveLength(2);
+    expect(h.calls).not.toContain("thread/unsubscribe");
+  });
+
+  it("does not treat a revert while waiting for unsubscribe as a successful resume", async () => {
+    const h = await discoverCard();
+    let finish!: () => void;
+    h.request.mockImplementationOnce(async () => ({ data: ["gui"] }))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({}); }));
+    refresh(h);
+    await vi.waitFor(() => expect(h.request).toHaveBeenCalledWith("thread/unsubscribe", { threadId: "gui" }));
+    const retaining = h.runtime.retainDesktopSubscription("gui");
+    h.notify("thread/reverted", { threadId: "gui" });
+    finish();
+    await expect(retaining).rejects.toThrow("尚未接入");
+    expect(h.calls.filter(m => m === "thread/resume")).toHaveLength(1);
+    expect(h.runtime.servingActivation("gui")).toMatchObject({ sessionId: "codex-desktop:gui" });
+    expect(h.runtime.conversationSource("codex-desktop:gui", "codex-desktop:gui")).toMatchObject({ ready: true });
+    h.status.set("gui", "active");
+    h.notify("thread/status/changed", { threadId: "gui", status: { type: "active" } });
+    await vi.waitFor(() => expect(h.runtime.servingActivation("gui")).toBeDefined());
+    expect(h.calls.filter(m => m === "thread/resume")).toHaveLength(2);
+    h.status.set("gui", "idle");
+    h.notify("thread/status/changed", { threadId: "gui", status: { type: "idle" } });
+    refresh(h);
+    await vi.waitFor(() => expect(h.request.mock.calls.filter(([m]) => m === "thread/unsubscribe")).toHaveLength(2));
+  });
+
+  it("unsubscribes when a released card closes during explicit retain", async () => {
+    const h = await discoverCard();
+    refresh(h);
+    await vi.waitFor(() => expect(h.calls).toContain("thread/unsubscribe"));
+    h.pause();
+    const retaining = h.runtime.retainDesktopSubscription("gui");
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/resume")).toHaveLength(2));
+    h.notify("thread/closed", { threadId: "gui" });
+    h.release();
+    await expect(retaining).rejects.toThrow("尚未接入");
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/unsubscribe")).toHaveLength(2));
+  });
+
+  it("holds the passive subscription across a two-second refresh during an MCP tool call", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const h = desktopHarness();
+      const original = h.request.getMockImplementation()!;
+      let finish!: () => void;
+      h.request.mockImplementation(async (method, params) => {
+        if (method === "mcpServerStatus/list") return { data: [{ name: "local", tools: { search: { name: "search", inputSchema: {} } } }] };
+        if (method === "mcpServer/tool/call") return new Promise(resolve => { finish = () => resolve({}); });
+        return original(method, params);
+      });
+      await discoverCard(h);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.calls).toContain("thread/unsubscribe");
+      h.runtime.handleCommand({ type: "slash.execute", name: "mcp:local:search", args: "{}" }, "tool", "gui");
+      await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.calls.filter(m => m === "thread/resume")).toHaveLength(2);
+      expect(h.calls.filter(m => m === "thread/unsubscribe")).toHaveLength(1);
+      finish();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(h.calls.filter(m => m === "thread/unsubscribe")).toHaveLength(2);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("checks fresh Desktop permissions before skipping a value matching the released card's cache", async () => {
+    const h = desktopHarness();
+    const original = h.request.getMockImplementation()!;
+    const settings = { approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" } };
+    h.request.mockImplementation(async (method, params) => {
+      if (method === "thread/resume") return { ...await original(method, params), ...settings };
+      if (method === "thread/settings/update") return {};
+      return original(method, params);
+    });
+    await discoverCard(h);
+    expect(h.runtime.directoryEntries()[0]?.permissions?.approvalPolicy).toBe("on-request");
+    refresh(h);
+    await vi.waitFor(() => expect(h.calls).toContain("thread/unsubscribe"));
+    settings.approvalPolicy = "never";
+    h.runtime.handleCommand({ type: "permissions.update", settingId: "approvals", value: "on-request" }, "apply", "gui");
+    await vi.waitFor(() => expect(h.request).toHaveBeenCalledWith("thread/settings/update", { threadId: "gui", approvalPolicy: "on-request" }));
+    h.notify("thread/settings/updated", { threadId: "gui", threadSettings: { ...settings, approvalPolicy: "on-request" } });
+    await vi.waitFor(() => expect(h.events.map(e => e.event)).toContainEqual({ type: "command.result", commandId: "apply", ok: true }));
+  });
+
+  it("keeps legacy activation ownership when a newer turn supersedes its resume snapshot", async () => {
+    const h = await discoverCard();
+    refresh(h);
+    await vi.waitFor(() => expect(h.calls).toContain("thread/unsubscribe"));
+    h.pause();
+    const activating = h.runtime.activate({ type: "resume", sessionId: "codex-desktop:gui" });
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/resume")).toHaveLength(2));
+    h.notify("turn/started", { threadId: "gui", turn: { id: "new" } });
+    h.release();
+    await activating;
+    h.notify("thread/closed", { threadId: "gui" });
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/unsubscribe")).toHaveLength(2));
+  });
+
+  it("retries a failed passive unsubscribe when the card closed in flight", async () => {
+    const h = await discoverCard();
+    let fail!: () => void;
+    h.request.mockImplementationOnce(async () => ({ data: ["gui"] }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error("busy")); }));
+    refresh(h);
+    await vi.waitFor(() => expect(fail).toBeTypeOf("function"));
+    h.notify("thread/closed", { threadId: "gui" });
+    await Promise.resolve();
+    fail();
+    await vi.waitFor(() => expect(h.request.mock.calls.filter(([method]) => method === "thread/unsubscribe")).toHaveLength(2));
+  });
+
+  it("does not resume the released source for local, invalid, read-only or session-switch commands", async () => {
+    const h = await discoverCard();
+    refresh(h);
+    await vi.waitFor(() => expect(h.calls).toContain("thread/unsubscribe"));
+    h.request.mockClear();
+    for (const [name, args] of [["missing", ""], ["name", ""], ["tree", ""], ["tree", "unknown"], ["model", "m"], ["thinking", "low"], ["resume", ""]] as const) {
+      h.runtime.handleCommand({ type: "slash.execute", name, args }, name, "gui");
+    }
+    expect(h.request).not.toHaveBeenCalled();
+    for (const [name, args] of [["new", ""], ["resume", "codex-desktop:fresh"]] as const) {
+      h.runtime.handleCommand({ type: "slash.execute", name, args }, name, "gui");
+      await vi.waitFor(() => expect(h.events.map(({ event }) => event).filter(e => e.type === "command.result")).toContainEqual(expect.objectContaining({ commandId: name, ok: true })));
+    }
+    expect(h.request.mock.calls.some(([m, p]) => ["thread/resume", "thread/turns/list"].includes(m) && p?.threadId === "gui")).toBe(false);
+  });
+
+  it("holds a resumed card through the rename RPC and syncs later Desktop metadata without replay", async () => {
+    const h = await discoverCard();
+    refresh(h);
+    await vi.waitFor(() => expect(h.calls).toContain("thread/unsubscribe"));
+    const original = h.request.getMockImplementation()!;
+    let finish!: () => void;
+    h.request.mockImplementation(async (method, params) => {
+      if (method === "thread/name/set") return new Promise(resolve => { finish = () => resolve({}); });
+      if (method === "thread/read") return { thread: { id: "gui", cwd: "D:/changed", name: "Desktop", status: { type: "idle" }, turns: [], path: "" } };
+      return original(method, params);
+    });
+    h.runtime.handleCommand({ type: "slash.execute", name: "name", args: "Phone" }, "rename", "gui");
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(h.calls.filter(m => m === "thread/resume")).toHaveLength(2);
+    refresh(h);
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/loaded/list")).toHaveLength(3));
+    expect(h.calls.filter(m => m === "thread/unsubscribe")).toHaveLength(1);
+    h.notify("thread/name/updated", { threadId: "gui", threadName: "Phone" });
+    finish();
+    await vi.waitFor(() => expect(h.events.some(({ event }) => event.type === "command.result" && event.commandId === "rename" && event.ok)).toBe(true));
+    refresh(h);
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/unsubscribe")).toHaveLength(2));
+    const change = vi.fn(); h.runtime.onCatalogChange = change;
+    h.request.mockClear();
+    refresh(h);
+    await vi.waitFor(() => expect(change).toHaveBeenCalledOnce());
+    expect(h.runtime.directoryEntries()).toMatchObject([{ cwd: "D:/changed", sessionName: "Desktop" }]);
+    refresh(h);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(change).toHaveBeenCalledOnce();
+    expect(h.request.mock.calls.map(([m]) => m)).toEqual(["thread/loaded/list", "thread/read", "thread/loaded/list", "thread/read"]);
+  });
+
+  it("waits for a passive unsubscribe and a fresh resume before sending from the phone", async () => {
+    const h = desktopHarness();
+    const original = h.request.getMockImplementation()!;
+    let finish!: () => void;
+    h.request.mockImplementation(async (method, params) => {
+      if (method === "thread/unsubscribe") await new Promise<void>(resolve => { finish = resolve; });
+      return original(method, params);
+    });
+    h.native.add("gui"); h.loaded.add("gui"); h.runtime.markStarted();
+    await vi.waitFor(() => expect(h.calls).toContain("thread/resume"));
+    h.notify("thread/started", { threadId: "other" });
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    h.pause();
+    const send = h.runtime.submitBotMessage("codex-desktop:gui", "send", { type: "user_message", text: "hello" });
+    expect(h.calls.filter(method => method === "thread/resume")).toHaveLength(1);
+    finish();
+    await vi.waitFor(() => expect(h.calls.filter(method => method === "thread/resume")).toHaveLength(2));
+    expect(h.request.mock.calls.some(([method]) => method === "turn/start")).toBe(false);
+    h.release();
+    expect(await send).toBe(true);
+    expect(h.request).toHaveBeenCalledWith("turn/start", expect.objectContaining({ threadId: "gui" }));
+  });
+
+  it("keeps a discovered card subscribed after explicit unified catalog activation", async () => {
+    const h = desktopHarness();
+    h.native.add("gui"); h.loaded.add("gui"); h.runtime.markStarted();
+    await vi.waitFor(() => expect(h.calls).toContain("thread/resume"));
+    h.notify("thread/started", { threadId: "other" });
+    await vi.waitFor(() => expect(h.calls).toContain("thread/unsubscribe"));
+    await h.runtime.retainDesktopSubscription("gui");
+    h.notify("thread/started", { threadId: "other" });
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/loaded/list")).toHaveLength(3));
+    expect(h.calls.filter(m => m === "thread/resume")).toHaveLength(2);
+    expect(h.calls.filter(m => m === "thread/unsubscribe")).toHaveLength(1);
+  });
+
   // CODEX-DESKTOP-DRAFT-01: reproduce the two visible native IDs plus Desktop's internal title thread.
   it.each([false, true])("keeps a passive draft hidden and adopts the first real turn (same ID=%s)", async reuseDraft => {
     const h = desktopHarness();
@@ -347,6 +589,53 @@ describe("Codex desktop attachment", () => {
     });
     h.runtime.markStarted();
     await vi.waitFor(() => expect(h.runtime.directoryEntries()).toMatchObject([{ sessionId: "codex-desktop:real" }]));
+  });
+
+  it("does not keep reading embedded history for the same unchanged legacy draft", async () => {
+    const h = desktopHarness();
+    h.loaded.add("draft");
+    const original = h.request.getMockImplementation()!;
+    h.request.mockImplementation((method, params) => method === "thread/turns/list" && params?.limit === 1
+      ? Promise.reject(new Error("method not found")) : original(method, params));
+    const reads = () => h.request.mock.calls.filter(([method, p]) => method === "thread/read" && p?.includeTurns);
+    h.runtime.markStarted();
+    await vi.waitFor(() => expect(reads()).toHaveLength(1));
+    h.notify("thread/started", { threadId: "other" });
+    await vi.waitFor(() => expect(h.calls.filter(m => m === "thread/list")).toHaveLength(2));
+    expect(reads()).toHaveLength(1);
+    h.history.set("draft", [{ id: "t", status: "completed", items: [] }]);
+    h.notify("thread/status/changed", { threadId: "draft", status: { type: "idle" } });
+    await vi.waitFor(() => expect(h.runtime.activeThreadIds()).toEqual(["draft"]));
+    expect(reads()).toHaveLength(2);
+  });
+
+  it("retries a positive legacy probe if a concurrent activation deferred adoption", async () => {
+    const h = desktopHarness();
+    h.loaded.add("legacy");
+    h.history.set("legacy", [{ id: "first", status: "completed", items: [] }]);
+    const original = h.request.getMockImplementation()!;
+    let finishProbe!: () => void;
+    let finishStart!: () => void;
+    let reads = 0;
+    h.request.mockImplementation(async (method, params) => {
+      if (method === "thread/turns/list" && params?.limit === 1) throw new Error("method not found");
+      if (method === "thread/read" && params?.includeTurns && ++reads === 1) await new Promise<void>(resolve => { finishProbe = resolve; });
+      if (method === "thread/start") await new Promise<void>(resolve => { finishStart = resolve; });
+      return original(method, params);
+    });
+    h.runtime.markStarted();
+    await vi.waitFor(() => expect(finishProbe).toBeTypeOf("function"));
+    const activating = h.runtime.activate({ type: "new", cwd: "D:/repo" });
+    await vi.waitFor(() => expect(finishStart).toBeTypeOf("function"));
+    finishProbe();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(h.runtime.activeThreadIds()).not.toContain("legacy");
+    finishStart();
+    await activating;
+    h.loaded.add("fresh");
+    refresh(h);
+    await vi.waitFor(() => expect(h.runtime.activeThreadIds()).toContain("legacy"));
+    expect(reads).toBe(2);
   });
 
   it("does not undo an App pre-create when an older loaded snapshot arrives after activation", async () => {
