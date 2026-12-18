@@ -171,7 +171,8 @@ describe("terminal Codex session synchronization", () => {
     h.snapshot.turns = [{ id: "first", status: "completed", items: [user("u1", "missed broadcast")] }];
     await vi.advanceTimersByTimeAsync(5_000);
     expect(h.resume).toHaveBeenCalledTimes(2);
-    expect(h.runtime.directoryEntries()[0]?.sessionLeafId).toBe("u1");
+    // The window timer starts the retry; hydration also samples the rollout on disk.
+    await vi.waitFor(() => expect(h.runtime.directoryEntries()[0]?.sessionLeafId).toBe("u1"));
     expect(h.sync()).toContainEqual(expect.objectContaining({ type: "command.result", ok: true }));
   });
 

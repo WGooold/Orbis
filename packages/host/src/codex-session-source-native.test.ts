@@ -199,6 +199,13 @@ describe.skipIf(process.env.ORBIS_CODEX_NATIVE_TEST !== "1")("Codex native termi
       { sessionId: `codex-desktop:${thread.id}`, status: "idle", sessionLeafId: expect.any(String) },
     ]), { timeout: 5_000 });
     expect((await desktop.catalog()).map(row => row.sessionId)).toEqual([`codex-desktop:${thread.id}`]);
+    // The card follows the GUI's native lifetime, not an Orbis writer lease.
+    await vi.waitFor(() => expect(read).toHaveBeenCalledWith("thread/unsubscribe", { threadId: thread.id }), { timeout: 5_000 });
+    expect(await gui.request("thread/loaded/list", {})).toMatchObject({ data: [thread.id] });
+    expect(desktop.activeThreadIds()).toEqual([thread.id]);
+    await gui.stop();
+    await vi.waitFor(async () => expect(await h.server.request("thread/loaded/list", {})).toMatchObject({ data: [] }), { timeout: 5_000 });
+    await vi.waitFor(() => expect(desktop.activeThreadIds()).toEqual([]), { timeout: 5_000 });
     expect(h.calls()).toBe(1);
   }, 30_000);
 

@@ -1082,7 +1082,52 @@ describe("Codex recoverable source checkpoints", () => {
       tools: [], toolInventory: { totalCount: 1 } } });
   });
 
-  it("repairs a silent native revert through the 15 second native check", async () => {
+  it("skips repeated full reads of an unchanged rollout, then repairs a silent revert", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const h = makeHarness();
+    try {
+      h.runtime.markStarted();
+      const path = join(h.rolloutRoot, "rollout.jsonl");
+      writeFileSync(path, "original");
+      const first = { id: "t1", status: "completed", items: [agent("a")] };
+      const activating = h.runtime.activate({ type: "resume", sessionId: "th-1" });
+      h.resolveNext({ thread: { id: "th-1", cwd: "D:/repo", path, turns: [first, { id: "t2", status: "completed", items: [agent("b")] }] } });
+      await activating;
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(h.historyReads).not.toHaveBeenCalled();
+      writeFileSync(path, "changed on disk");
+      await vi.advanceTimersByTimeAsync(15_000);
+      await vi.waitFor(() => expect(h.historyReads).toHaveBeenCalledOnce());
+      h.resolveNext({ data: [first] });
+      await vi.waitFor(() => expect(syncHistory(h)?.cursor.leafId).toBe("a"));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(h.historyReads).toHaveBeenCalledOnce();
+    } finally { await h.runtime.stop(); vi.useRealTimers(); }
+  });
+
+  it.each([{ data: [{ id: "first" }] }, { data: null }])("recovers a missed first turn after an empty no-file probe: %j", async page => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const h = makeHarness();
+      h.runtime.markStarted();
+      await resume(h, []);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(nativeReads(h)[0]?.[1]).toMatchObject({ itemsView: "notLoaded", sortDirection: "desc", limit: 1 });
+      h.rejectNext(new Error("thread th-1 is not materialized yet; thread/turns/list is unavailable before first user message（code=-32600）"));
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(nativeReads(h)[1]?.[1]).toMatchObject({ itemsView: "notLoaded" });
+      h.resolveNext(page);
+      await vi.waitFor(() => expect(nativeReads(h)[2]?.[1]).toMatchObject({ itemsView: "full" }));
+      h.resolveNext({ data: [{ id: "first", status: "completed", items: [agent("a")] }] });
+      await vi.waitFor(() => expect(h.events.filter(event => event.type === "session.patch").at(-1))
+        .toMatchObject({ head: { leafId: "a" }, source: { ready: true } }));
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("repairs a silent native revert without a local rollout through the 15 second native check", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     try {
       const h = makeHarness();
@@ -1092,6 +1137,13 @@ describe("Codex recoverable source checkpoints", () => {
       const epoch = syncHistory(h)?.source?.epoch;
       await vi.advanceTimersByTimeAsync(15_000);
       expect(nativeReads(h)).toHaveLength(1);
+      expect(nativeReads(h)[0]?.[1]).toMatchObject({ itemsView: "notLoaded", sortDirection: "desc", limit: 1 });
+      h.resolveNext({ data: [{ id: "t2" }] });
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(nativeReads(h)).toHaveLength(2);
+      h.resolveNext({ data: [{ id: "t1" }] });
+      await vi.waitFor(() => expect(nativeReads(h)).toHaveLength(3));
+      expect(nativeReads(h)[2]?.[1]).toMatchObject({ itemsView: "full", sortDirection: "asc" });
       h.resolveNext({ data: [first] });
       await vi.waitFor(() => expect(h.events.filter(event => event.type === "session.patch").at(-1))
         .toMatchObject({ head: { leafId: "a" }, source: { ready: true } }));
@@ -2876,6 +2928,9 @@ describe("CodexRuntime", () => {
         arguments: { query: "TODO" },
       });
     });
+
+    h.resolveNext({});
+    await vi.waitFor(() => expect(h.events).toContainEqual({ type: "command.result", commandId: "c-mcp", ok: true, status: "success" }));
 
     // ADR-0049 §6.1：App 带来的身份钉到 turn/start 的 clientUserMessageId，由 app-server 以 clientId 带回。
     expect(h.runtime.handleCommand({ type: "slash.execute", name: "review", args: "changed files", messageId: "app-skill-1" }, "c-skill", "th-1")).toBe(true);

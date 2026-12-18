@@ -5847,6 +5847,25 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect(ready).toMatchObject({ type: "device.ready", agents: ["pi"] });
   });
 
+  it("stops only the replaced terminal Codex runtime", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-host-"));
+    relay = await startRelayLocal(stateDir);
+    host = await HostService.create({ relayUrl: relay.url, ...relayBusinessHostOptions(relay.url), credential: "runtime-secret",
+      adminToken: "owner-secret", stateDir, reconnect: false, lan: false });
+    const backend = () => new CodexRuntime({ server: { mode: "owned", request: async () => ({ data: [] }),
+      stop: vi.fn(async () => {}) } as unknown as CodexAppServer, onEvent: () => {} });
+    const first = backend(), next = backend();
+    const stop = vi.spyOn(first, "stop");
+    host.attachCodexRuntime(first);
+    host.attachCodexRuntime(first);
+    expect(stop).not.toHaveBeenCalled();
+    host.attachCodexRuntime(next);
+    expect(stop).toHaveBeenCalledOnce();
+    expect(first.isReady()).toBe(false);
+    expect(next.isReady()).toBe(true);
+    await next.stop();
+  });
+
   it("device.ready 带上的 agent 列表会跟着 Codex 后端打开而变", async () => {
     stateDir = await mkdtemp(join(tmpdir(), "orbis-host-"));
     relay = await startRelayLocal(stateDir);
