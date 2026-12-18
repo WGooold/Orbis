@@ -350,4 +350,91 @@ class HistoryReadOperationsTest {
         val invalidEpoch = sent.copy(sessionGraphs = mapOf("s" to sent.sessionGraphs.getValue("s").copy(cacheEpoch = "new")))
         assertTrue(advanceSessionSyncTasks(invalidEpoch, 1).state.sessionSyncCommands.isEmpty())
     }
+
+    @Test fun `hidden tool mode chains local and remote tool-only pages under one active operation until visible prose arrives or fuse trips`() {
+        fun toolEntry(id: String, parent: String?) = SessionGraphEntry(
+            id, parent, "message", "stable",
+            buildJsonObject {
+                put("message", buildJsonObject {
+                    put("role", "toolResult")
+                    put("toolCallId", "call-$id")
+                    put("toolName", "bash")
+                    put("content", "tool-out-$id")
+                })
+            },
+        )
+        val tail = entry("e6", "e5")
+        val baseGraph = fixtureGraph("s", mapOf("e6" to tail), SessionBranchCursor("e6"), "fixture-source")
+        val baseState = RemoteState(
+            deviceId = "device", hostId = "host", connection = RelayConnection.ONLINE,
+            selectedRuntimeId = "r",
+            runtimes = mapOf("r" to RuntimeSummary("r", "R", "/", "idle", "s", sessionGraphSync = true, sessionLeafId = "e6")),
+            runtimeSessionViews = mapOf("r" to RuntimeSessionView("r", "s", "e6")),
+            sessionGraphs = mapOf("s" to baseGraph),
+            sessionHistory = mapOf("r" to SessionHistoryState("s", "e6", "e6", true)),
+            conversations = mapOf("r" to RuntimeConversation(messages = projectSessionGraph(baseGraph).messages, hasLiveSnapshot = true)),
+        )
+
+        // Start a manual history pull with skipHiddenTools = true.
+        val started = baseState.beginHistoryRead("r", "pull-1", skipHiddenTools = true).state
+        assertTrue(started.sessionHistory.getValue("r").loading)
+
+        // Hop 1 (local SQLite page): e4 -> e5 are both tool-only, hasOlder = true -> keeps pull-1 active in WAITING.
+        val localToolPage = fixtureRange(listOf(toolEntry("e4", "e3"), toolEntry("e5", "e4")), hasOlder = true, complete = true)
+        val afterHop1 = started.applyLocalHistoryRead("pull-1", localToolPage)
+        val op1 = afterHop1.historyReads.getValue("pull-1")
+        assertEquals(HistoryReadPhase.WAITING, op1.phase)
+        assertTrue(op1.phase.active)
+        assertEquals("e4", op1.beforeEntryId)
+        assertEquals(1, op1.continuationPages)
+        assertEquals(2, op1.continuationEntries)
+        assertTrue(afterHop1.sessionHistory.getValue("r").loading)
+
+        // Hop 2 (remote wire page): e2 -> e3 are also tool-only, hasOlder = true -> stays WAITING under same operationId.
+        val resumedHop2 = afterHop1.resumeWaitingHistoryRead("pull-1")
+        assertEquals(HistoryReadPhase.LOCAL, resumedHop2.historyReads.getValue("pull-1").phase)
+        val queuedHop2 = resumedHop2.queueSessionSync(
+            "cmd-2",
+            PendingSessionSync("r", "s", "sync-2", "history", "e6", beforeEntryId = "e4", historyOperationId = "pull-1"),
+        ).let { advanceSessionSyncTasks(it, 0).state }
+        val hop2Entries = listOf(toolEntry("e2", "e1"), toolEntry("e3", "e2"))
+        val hop2Snap = SessionGraphSnapshot("s", "sync-2", SessionBranchCursor("e6"), "prepend", hop2Entries,
+            range = "history", targetLeafId = "e6", beforeEntryId = "e4", hasOlder = true, complete = true)
+        val hop2Payload = buildJsonObject {
+            put("type", "runtime.event"); put("runtimeId", "r"); put("sequence", 2)
+            put("event", JsonObject((Json.encodeToJsonElement(SessionGraphSnapshot.serializer(), hop2Snap) as JsonObject) + ("type" to JsonPrimitive("session.snapshot"))))
+        }
+        val afterHop2 = FixtureRelayReducer().reduceSourceSnapshot(queuedHop2, hop2Payload.toString(), committedFixtureBatch(hop2Entries))
+        val op2 = afterHop2.historyReads.getValue("pull-1")
+        assertEquals(HistoryReadPhase.WAITING, op2.phase)
+        assertEquals("e2", op2.beforeEntryId)
+        assertEquals(2, op2.continuationPages)
+        assertEquals(4, op2.continuationEntries)
+        assertTrue(afterHop2.sessionHistory.getValue("r").loading)
+
+        // Hop 3 (remote wire page): e1 is a visible user message -> settles SUCCEEDED immediately and releases loading.
+        val queuedHop3 = afterHop2.resumeWaitingHistoryRead("pull-1").queueSessionSync(
+            "cmd-3",
+            PendingSessionSync("r", "s", "sync-3", "history", "e6", beforeEntryId = "e2", historyOperationId = "pull-1"),
+        ).let { advanceSessionSyncTasks(it, 0).state }
+        val hop3Entries = listOf(entry("e1", "e0"))
+        val hop3Snap = SessionGraphSnapshot("s", "sync-3", SessionBranchCursor("e6"), "prepend", hop3Entries,
+            range = "history", targetLeafId = "e6", beforeEntryId = "e2", hasOlder = true, complete = true)
+        val hop3Payload = buildJsonObject {
+            put("type", "runtime.event"); put("runtimeId", "r"); put("sequence", 3)
+            put("event", JsonObject((Json.encodeToJsonElement(SessionGraphSnapshot.serializer(), hop3Snap) as JsonObject) + ("type" to JsonPrimitive("session.snapshot"))))
+        }
+        val afterHop3 = FixtureRelayReducer().reduceSourceSnapshot(queuedHop3, hop3Payload.toString(), committedFixtureBatch(hop3Entries))
+        assertEquals(HistoryReadPhase.SUCCEEDED, afterHop3.historyReads.getValue("pull-1").phase)
+        assertFalse(afterHop3.sessionHistory.getValue("r").loading)
+        // Canonical graph retained all intermediate tool entries so toggling tool output back ON loses nothing.
+        assertEquals(setOf("e1", "e2", "e3", "e4", "e5", "e6"), afterHop3.sessionGraphs.getValue("s").entries.keys)
+
+        // Safety fuse: maxContinuationEntries stops cleanly without hanging loading, and next pull gets fresh budget.
+        val cappedStart = baseState.beginHistoryRead("r", "capped", skipHiddenTools = true, maxContinuationEntries = 2).state
+        val cappedSettled = cappedStart.applyLocalHistoryRead("capped", localToolPage)
+        assertEquals(HistoryReadPhase.SUCCEEDED, cappedSettled.historyReads.getValue("capped").phase)
+        assertFalse(cappedSettled.sessionHistory.getValue("r").loading)
+        assertNotNull(cappedSettled.beginHistoryRead("r", "next-pull", skipHiddenTools = true, maxContinuationEntries = 2).acceptance.operationId)
+    }
 }

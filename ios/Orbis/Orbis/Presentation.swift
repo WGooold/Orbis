@@ -900,6 +900,12 @@ func historyEntryPreviewRows(_ message: ChatMessage, showToolOutput: Bool) -> [C
     return chatRows(presentation.messages, showToolOutput: false)
 }
 
+func hasVisibleNonToolMessages(_ messages: [ChatMessage]) -> Bool {
+    guard !messages.isEmpty else { return false }
+    let presentation = chatPresentation(messages, showToolOutput: false)
+    return !chatRows(presentation.messages, showToolOutput: false).isEmpty
+}
+
 struct ChatCardTool: Identifiable {
     let message: ChatMessage
     let block: ChatContent

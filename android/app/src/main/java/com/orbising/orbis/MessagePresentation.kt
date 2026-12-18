@@ -305,6 +305,12 @@ private fun ChatMessage.hasRenderableContent(): Boolean = toolSummary != null ||
     }
 }
 
+internal fun hasVisibleNonToolMessages(messages: List<ChatMessage>): Boolean {
+    if (messages.isEmpty()) return false
+    val presentation = buildConversationPresentation(messages, showToolOutput = false)
+    return buildChatListItems(presentation.messages, showToolOutput = false).isNotEmpty()
+}
+
 /**
  * Tool cards rendered after the conversation are only a live fallback for tool calls the projected
  * messages do not show yet. A finished tool whose call is absent from the rendered messages has

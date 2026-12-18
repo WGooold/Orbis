@@ -2884,70 +2884,110 @@ internal class HostConnection(
         val key = runtimeId ?: return HistoryReadAcceptance(rejection = L10n.tr("没有选中的历史窗口"))
         val pairedDevice = device ?: return HistoryReadAcceptance(rejection = L10n.tr("设备尚未配对"))
         if (automatic != null && !automatic.canContinue) return HistoryReadAcceptance()
+        val skipHiddenTools = automatic == null && !AppChatPreferences.showToolOutput
         val operationId = UUID.randomUUID().toString()
         var acceptance = HistoryReadAcceptance()
         updateState { state ->
-            if (admission(state)) state.beginHistoryRead(key, operationId, automatic).also { acceptance = it.acceptance }.state
+            if (admission(state)) state.beginHistoryRead(key, operationId, automatic, skipHiddenTools = skipHiddenTools)
+                .also { acceptance = it.acceptance }.state
             else state.also { acceptance = HistoryReadAcceptance() }
         }
         if (acceptance.operationId == null || acceptance.merged) return acceptance
         val operation = mutableState.value.historyReads[operationId] ?: return acceptance
         if (automatic != null) synchronized(automaticHistoryLock) { automaticHistoryProgress[automatic.scopeId] = automatic }
-        val kind = mutableState.value.runtimes[key]?.agentKind ?: mutableState.value.sessions[operation.sessionId]?.agentKind
-        val cacheId = mutableState.value.runtimes[key]?.codexCatalogId ?: operation.sessionId
-        val probe = HistoryLoadProbe.start(kind ?: "offline", operation.sessionId, operation.beforeEntryId, "history",
-            leafId = operation.leafId, cacheEpoch = operation.cacheEpoch)
+        launchHistoryReadWorker(pairedDevice, key, operation, automatic, paceBeforeHopMs = 0L)
+        return acceptance
+    }
+
+    private fun launchHistoryReadWorker(
+        pairedDevice: DeviceCredential,
+        key: String,
+        initialOperation: HistoryReadOperation,
+        automatic: SessionHistoryPrefetch?,
+        paceBeforeHopMs: Long,
+    ) {
+        val operationId = initialOperation.operationId
+        val kind = mutableState.value.runtimes[key]?.agentKind ?: mutableState.value.sessions[initialOperation.sessionId]?.agentKind
+        val cacheId = mutableState.value.runtimes[key]?.codexCatalogId ?: initialOperation.sessionId
+        val probe = HistoryLoadProbe.start(kind ?: "offline", initialOperation.sessionId, initialOperation.beforeEntryId, "history",
+            leafId = initialOperation.leafId, cacheEpoch = initialOperation.cacheEpoch)
         // Registration precedes execution, so even an immediately completed cache read has an owner.
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            var handedOffToRemote = false
             try {
                 probe?.mark("worker_started")
-                if (device != pairedDevice || !mutableState.value.ownsHistoryRead(operationId)) return@launch
-                if (prepareSessionCache(pairedDevice, operation.sessionId, kind, cacheId.takeIf { it != operation.sessionId })) return@launch
+                if (paceBeforeHopMs > 0L) delay(paceBeforeHopMs)
                 currentCoroutineContext().ensureActive()
-                probe?.mark("cache_read_begin")
-                val (page, cacheEpoch) = synchronized(sessionGraphStore) {
-                    sessionGraphStore.readBranch(pairedDevice, cacheId,
-                        leafId = operation.leafId, beforeEntryId = operation.beforeEntryId,
-                        maxEntries = automatic?.nextMaxEntries ?: historyPageSize) to
-                        sessionGraphStore.cacheEpoch(pairedDevice, cacheId)
+                if (mutableState.value.historyReads[operationId]?.phase == HistoryReadPhase.WAITING) {
+                    updateState { it.resumeWaitingHistoryRead(operationId) }
                 }
-                currentCoroutineContext().ensureActive()
-                probe?.mark("cache_read_end", "entries=${page.entries.size} status=${page.status}")
-                var appliedPhase: HistoryReadPhase? = null
-                updateState { state ->
-                    var next = if (device == pairedDevice) state.applyLocalHistoryRead(operationId, page, cacheEpoch) else state
-                    appliedPhase = next.historyReads[operationId]?.phase
-                    if (automatic != null && appliedPhase in setOf(HistoryReadPhase.SUCCEEDED, HistoryReadPhase.END_REACHED)) {
-                        next = next.recordPrefetchCachePage(operationId, page.entries.size)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val currentOp = mutableState.value.historyReads[operationId]
+                    if (device != pairedDevice || currentOp == null || !mutableState.value.ownsHistoryRead(operationId) ||
+                        currentOp.phase != HistoryReadPhase.LOCAL) break
+                    if (prepareSessionCache(pairedDevice, currentOp.sessionId, kind, cacheId.takeIf { it != currentOp.sessionId })) return@launch
+                    currentCoroutineContext().ensureActive()
+                    probe?.mark("cache_read_begin")
+                    val (page, cacheEpoch) = synchronized(sessionGraphStore) {
+                        sessionGraphStore.readBranch(pairedDevice, cacheId,
+                            leafId = currentOp.leafId, beforeEntryId = currentOp.beforeEntryId,
+                            maxEntries = automatic?.nextMaxEntries ?: historyPageSize) to
+                            sessionGraphStore.cacheEpoch(pairedDevice, cacheId)
                     }
-                    next
-                }
-                when (appliedPhase) {
-                    HistoryReadPhase.SUCCEEDED -> probe?.mark("local_completed")
-                    HistoryReadPhase.END_REACHED -> probe?.mark("local_exhausted")
-                    else -> Unit
-                }
-                if (!mutableState.value.ownsHistoryRead(operationId)) {
-                    if (automatic != null && appliedPhase in setOf(HistoryReadPhase.SUCCEEDED, HistoryReadPhase.END_REACHED)) {
-                        val progress = mutableState.value.sessionReads[operationId]?.historyPrefetch?.copy(
-                            beforeEntryId = page.entries.firstOrNull()?.entryId ?: automatic.beforeEntryId,
-                            paused = !page.hasOlder || page.entries.isEmpty())
-                        if (progress != null) {
-                            synchronized(automaticHistoryLock) { automaticHistoryProgress[progress.scopeId] = progress }
-                            mutableState.value.runtimes[key]?.let { startAutomaticHistoryPrefetch(it, progress) }
+                    currentCoroutineContext().ensureActive()
+                    probe?.mark("cache_read_end", "entries=${page.entries.size} status=${page.status}")
+                    var appliedPhase: HistoryReadPhase? = null
+                    updateState { state ->
+                        var next = if (device == pairedDevice) state.applyLocalHistoryRead(operationId, page, cacheEpoch) else state
+                        appliedPhase = next.historyReads[operationId]?.phase
+                        if (automatic != null && appliedPhase in setOf(HistoryReadPhase.SUCCEEDED, HistoryReadPhase.END_REACHED)) {
+                            next = next.recordPrefetchCachePage(operationId, page.entries.size)
                         }
+                        next
                     }
-                    return@launch
+                    when (appliedPhase) {
+                        HistoryReadPhase.SUCCEEDED -> probe?.mark("local_completed")
+                        HistoryReadPhase.END_REACHED -> probe?.mark("local_exhausted")
+                        else -> Unit
+                    }
+                    if (appliedPhase == HistoryReadPhase.WAITING) {
+                        if (AppChatPreferences.showToolOutput) {
+                            updateState { it.finishHistoryRead(operationId, HistoryReadPhase.SUCCEEDED) }
+                            return@launch
+                        }
+                        probe?.mark("local_hidden_tools_continue")
+                        kotlinx.coroutines.yield()
+                        updateState { it.resumeWaitingHistoryRead(operationId) }
+                        continue
+                    }
+                    if (!mutableState.value.ownsHistoryRead(operationId)) {
+                        if (automatic != null && appliedPhase in setOf(HistoryReadPhase.SUCCEEDED, HistoryReadPhase.END_REACHED)) {
+                            val progress = mutableState.value.sessionReads[operationId]?.historyPrefetch?.copy(
+                                beforeEntryId = page.entries.firstOrNull()?.entryId ?: automatic.beforeEntryId,
+                                paused = !page.hasOlder || page.entries.isEmpty())
+                            if (progress != null) {
+                                synchronized(automaticHistoryLock) { automaticHistoryProgress[progress.scopeId] = progress }
+                                mutableState.value.runtimes[key]?.let { startAutomaticHistoryPrefetch(it, progress) }
+                            }
+                        }
+                        return@launch
+                    }
+                    break
                 }
+                if (!mutableState.value.ownsHistoryRead(operationId)) return@launch
                 relayStateLock.withLock {
-                    if (!mutableState.value.ownsHistoryRead(operationId)) return@withLock
+                    val latestOp = mutableState.value.historyReads[operationId]
+                    if (latestOp == null || !mutableState.value.ownsHistoryRead(operationId) ||
+                        latestOp.phase != HistoryReadPhase.LOCAL) return@withLock
                     val runtime = mutableState.value.runtimes[key]
                     if (runtime == null || mutableState.value.connection != RelayConnection.ONLINE || !mutableState.value.e2eReady) {
                         updateState { if (automatic == null) it.finishHistoryRead(operationId, HistoryReadPhase.FAILED, L10n.tr("本地历史存在缺口，请连接后重试"))
                             else it.finishHistoryRead(operationId, HistoryReadPhase.CANCELLED) }
                     } else {
                         probe?.mark("remote_requested")
-                        requestHistoryRange(pairedDevice, runtime, operation)
+                        handedOffToRemote = true
+                        requestHistoryRange(pairedDevice, runtime, latestOp)
                     }
                 }
             } catch (error: CancellationException) {
@@ -2959,8 +2999,12 @@ internal class HostConnection(
                     else it.finishHistoryRead(operationId, HistoryReadPhase.CANCELLED) }
             } finally {
                 // A transferred page is owned by its REMOTE phase, not this local worker.
-                updateState { state -> if (state.historyReads[operationId]?.phase == HistoryReadPhase.LOCAL)
-                    state.finishHistoryRead(operationId, HistoryReadPhase.CANCELLED) else state }
+                updateState { state ->
+                    val phase = state.historyReads[operationId]?.phase
+                    if (phase == HistoryReadPhase.LOCAL || (!handedOffToRemote && phase == HistoryReadPhase.WAITING))
+                        state.finishHistoryRead(operationId, HistoryReadPhase.CANCELLED)
+                    else state
+                }
             }
         }
         registerReadWorker(operationId, job)
@@ -2968,7 +3012,6 @@ internal class HostConnection(
             probe?.mark("worker_finished", "result=${if (cause == null) "returned" else "cancelled_or_failed"}")
         }
         job.start()
-        return acceptance
     }
 
     private fun automaticHistoryScope(runtime: RuntimeSummary): String? {
@@ -5361,6 +5404,19 @@ internal class HostConnection(
                 next.sessionReads[pending.historyOperationId]?.phase == SessionReadPhase.SUCCEEDED) {
                 val progress = synchronized(automaticHistoryLock) { automaticHistoryProgress[pending.historyPrefetch.scopeId] }
                 if (snapshot.hasOlder == true && progress != null) startAutomaticHistoryPrefetch(runtime, progress)
+            } else if (pending.range == "history" && pending.historyPrefetch == null && pending.historyOperationId != null) {
+                val continuedOp = next.sessionReads[pending.historyOperationId]?.takeIf {
+                    it.kind == SessionReadKind.HISTORY && it.phase == SessionReadPhase.WAITING &&
+                        next.ownsHistoryRead(it.operationId)
+                }
+                if (continuedOp != null) {
+                    if (AppChatPreferences.showToolOutput) {
+                        updateState { it.finishHistoryRead(continuedOp.operationId, SessionReadPhase.SUCCEEDED).also { s -> next = s } }
+                    } else {
+                        val paceMs = if (continuedOp.continuationPages >= HIDDEN_TOOL_FREE_PAGES) HIDDEN_TOOL_CONTINUATION_DELAY_MS else 0L
+                        launchHistoryReadWorker(pairedDevice, continuedOp.historyKey, continuedOp, automatic = null, paceBeforeHopMs = paceMs)
+                    }
+                }
             }
             if (previous.sessions != next.sessions) {
                 scheduleSessionCatalogSave()

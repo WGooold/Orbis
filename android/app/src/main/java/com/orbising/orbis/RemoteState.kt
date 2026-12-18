@@ -3642,8 +3642,33 @@ class RelayReducer(
                         snapshot.hasOlder == false -> HistoryReadPhase.END_REACHED
                         else -> HistoryReadPhase.SUCCEEDED
                     }
-                    nextHistoryReads = state.finishRemoteHistoryRead(commandId, phase,
-                        rangeFailure?.let { L10n.tr("会话范围加载失败：{0}", it) }).historyReads
+                    val operation = pending.historyOperationId?.let(nextHistoryReads::get)
+                    val resolvedHistory = nextSessionHistory[runtimeId]
+                    if (phase == HistoryReadPhase.SUCCEEDED && isHistory && operation != null &&
+                        state.shouldContinueHiddenToolHistoryRead(
+                            operation = operation,
+                            previousBeforeEntryId = pending.beforeEntryId,
+                            nextHistory = resolvedHistory,
+                            addedEntries = snapshotForProjection.entries,
+                            graph = graphForProjection,
+                            pendingSyncRequests = nextSessionSyncRequests,
+                        )
+                    ) {
+                        val continuedOp = operation.copy(
+                            beforeEntryId = requireNotNull(resolvedHistory?.oldestEntryId),
+                            phase = SessionReadPhase.WAITING,
+                            commandId = null,
+                            continuationPages = operation.continuationPages + 1,
+                            continuationEntries = operation.continuationEntries + snapshotForProjection.entries.size,
+                        )
+                        nextHistoryReads = nextHistoryReads + (operation.operationId to continuedOp)
+                        if (resolvedHistory != null) {
+                            nextSessionHistory = nextSessionHistory + (runtimeId to resolvedHistory.copy(loading = true, requestId = null))
+                        }
+                    } else {
+                        nextHistoryReads = state.finishRemoteHistoryRead(commandId, phase,
+                            rangeFailure?.let { L10n.tr("会话范围加载失败：{0}", it) }).historyReads
+                    }
                 }
             }
             "artifact.started" -> {

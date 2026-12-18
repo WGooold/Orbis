@@ -2540,6 +2540,82 @@ struct StoreTests {
         #expect(transport.syncCommands.count == before + 1)
     }
 
+    @Test func hiddenToolModeChainsHistoryPagesWithPacingUntilVisibleMessageOrFuse() async throws {
+        let (store, transport) = setup()
+        store.activeConnection.setShowToolOutput(false)
+        // Exercise both freePages (1..3 at 0ms) and page 4+ paced delay cleanly in unit tests.
+        store.activeConnection.hiddenToolHistoryDelayNanoseconds = 5_000_000
+        await transport.ready([runtime("a")])
+        await transport.event(checkpoint(try #require(transport.syncCommands.last), ids: [10], hasOlder: true))
+        #expect(store.chatTranscript.rows.count == 1)
+
+        func toolRangeSnapshot(_ request: [String: Any], entryId: Int, hasOlder: Bool = true) -> [String: Any] {
+            var snap = rangeSnapshot(request, ids: [entryId])
+            snap["hasOlder"] = hasOlder
+            snap["rangeStatus"] = hasOlder ? "older_available" : "complete"
+            snap["entries"] = [["entryId": "e\(entryId)", "parentId": entryId > 1 ? "e\(entryId - 1)" as Any : NSNull(),
+                                "type": "message", "timestamp": "2026-10-29T00:00:00Z", "data": [:]]]
+            snap["display"] = ["projectionVersion": 3, "entries": [[
+                "entryId": "e\(entryId)",
+                "message": [
+                    "messageId": "m\(entryId)",
+                    "role": "tool",
+                    "toolCallId": "tc-\(entryId)",
+                    "toolName": "bash",
+                    "content": [["type": "text", "text": "tool output \(entryId)"]],
+                    "timestamp": entryId,
+                ],
+            ]]]
+            return snap
+        }
+
+        // Single user pull chains across 4 tool-only pages (e9, e8, e7, e6) automatically,
+        // keeping historyLoading active, and stops immediately once e5 brings a visible message.
+        #expect(store.loadOlderHistory())
+        await store.waitForPendingEvents()
+        var seq = 2
+        for toolId in [9, 8, 7, 6] {
+            #expect(store.historyLoading.contains("a"))
+            let req = try #require(transport.syncCommands.last { $0["range"] as? String == "history" })
+            #expect(req["beforeEntryId"] as? String == "e\(toolId + 1)")
+            await transport.event(toolRangeSnapshot(req, entryId: toolId, hasOlder: true), sequence: seq)
+            seq += 1
+        }
+        // After 4 hidden-tool pages (past freePages = 3), it is still loading and already requested e5.
+        #expect(store.historyLoading.contains("a"))
+        let visibleReq = try #require(transport.syncCommands.last { $0["range"] as? String == "history" })
+        #expect(visibleReq["beforeEntryId"] as? String == "e6")
+        let countBeforeVisible = transport.syncCommands.count
+        var visibleSnap = rangeSnapshot(visibleReq, ids: [5])
+        visibleSnap["hasOlder"] = true
+        visibleSnap["rangeStatus"] = "older_available"
+        await transport.event(visibleSnap, sequence: seq)
+        seq += 1
+
+        // Settled immediately upon receiving visible e5 — no extra request emitted, loading cleared!
+        #expect(store.historyLoading.isEmpty)
+        #expect(transport.syncCommands.count == countBeforeVisible)
+        #expect(store.chatTranscript.rows.count == 2)
+        #expect(store.chatTranscript.rows.map { $0.messages.first?.text ?? "" } == ["row 5", "row 10"])
+
+        // Safety fuse cap stops cleanly without hanging historyLoading, and next pull gets a fresh budget.
+        store.activeConnection.maxHiddenToolHistoryEntries = 2
+        #expect(store.loadOlderHistory())
+        await store.waitForPendingEvents()
+        for toolId in [4, 3] {
+            let req = try #require(transport.syncCommands.last { $0["range"] as? String == "history" })
+            #expect(req["beforeEntryId"] as? String == "e\(toolId + 1)")
+            await transport.event(toolRangeSnapshot(req, entryId: toolId, hasOlder: true), sequence: seq)
+            seq += 1
+        }
+        #expect(store.historyLoading.isEmpty)
+
+        // Re-enabling showToolOutput immediately restores all intermediate tool entries with zero data loss.
+        store.activeConnection.setShowToolOutput(true)
+        await store.waitForPendingEvents()
+        #expect(store.messages.map(\.messageId) == ["m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10"])
+    }
+
 }
 
 /// PERF-12: a keystroke used to publish the whole Host connection, re-rendering every mounted

@@ -17,12 +17,18 @@ struct SessionReadOwner: Equatable {
     let connectionGeneration: UUID
     var selected: Bool
 }
+enum HiddenToolHistoryContinuation {
+    static let maxEntries = 2000
+    static let freePages = 3
+    static let delayNanoseconds: UInt64 = 120_000_000
+}
+
 struct SessionReadOperation: Identifiable {
     let id: String
     let kind: SessionReadKind
     let owner: SessionReadOwner
     let targetLeafId: String?
-    let beforeEntryId: String?
+    var beforeEntryId: String?
     let demandGeneration: Int64
     let startedAt: Date
     var phase: SessionReadPhase
@@ -32,6 +38,11 @@ struct SessionReadOperation: Identifiable {
     var lastGap: SessionCatchupGap?
     var historyPrefetch: SessionHistoryPrefetch?
     var prefetchNetworkCommitted = false
+    var skipHiddenTools = false
+    var continuationPages = 0
+    var continuationEntries = 0
+    var maxContinuationEntries = HiddenToolHistoryContinuation.maxEntries
+    var lastHopWasRemote = false
 }
 struct SessionReadAcceptance {
     let operationId: String?
@@ -87,6 +98,8 @@ struct SessionReadOperations {
     }
     mutating func begin(kind: SessionReadKind, owner: SessionReadOwner, targetLeafId: String?, beforeEntryId: String? = nil,
                         historyPrefetch: SessionHistoryPrefetch? = nil,
+                        skipHiddenTools: Bool = false,
+                        maxContinuationEntries: Int = HiddenToolHistoryContinuation.maxEntries,
                         id: String = UUID().uuidString, now: Date = Date()) -> SessionReadAcceptance {
         reconcile(owner)
         if let existing = latest(historyKey: owner.historyKey, kind: kind), existing.phase.active {
@@ -99,10 +112,31 @@ struct SessionReadOperations {
         let operation = SessionReadOperation(id: id, kind: kind, owner: owner, targetLeafId: targetLeafId, beforeEntryId: beforeEntryId,
             demandGeneration: demands[owner.historyKey] ?? 0, startedAt: now,
             phase: kind == .history || kind == .prefetch || kind == .firstPage ? .local : .queued,
-            historyPrefetch: historyPrefetch)
+            historyPrefetch: historyPrefetch,
+            skipHiddenTools: skipHiddenTools && kind == .history && historyPrefetch == nil,
+            maxContinuationEntries: maxContinuationEntries)
         guard ownerValid(operation, current: owner), operations[id] == nil else { return SessionReadAcceptance(operationId: nil, merged: false, rejection: L10n.tr("读取归属已经失效")) }
         operations[id] = operation; order.append(id); prune()
         return SessionReadAcceptance(operationId: id, merged: false, rejection: nil)
+    }
+
+    private func shouldContinueHiddenToolHistory(_ operation: SessionReadOperation, page: SessionHistoryPage) -> Bool {
+        guard operation.kind == .history, operation.skipHiddenTools, page.hasOlder,
+              let nextBoundary = page.entries.first?.entryId,
+              nextBoundary != operation.beforeEntryId, !page.entries.isEmpty,
+              operation.continuationEntries + page.entries.count < operation.maxContinuationEntries,
+              demands[operation.owner.historyKey] == nil else { return false }
+        return !hasVisibleNonToolMessages(page.graph.project(page.entries))
+    }
+
+    mutating func resumeWaitingHistory(_ id: String, current: SessionReadOwner) -> String? {
+        reconcile(current)
+        guard owns(id, current: current), let operation = operations[id],
+              operation.kind == .history, operation.phase == .waiting,
+              let boundary = operation.beforeEntryId else { return nil }
+        operations[id]?.phase = .local
+        operations[id]?.commandId = nil
+        return boundary
     }
     mutating func reconcile(_ current: SessionReadOwner) {
         for id in order {
@@ -128,6 +162,15 @@ struct SessionReadOperations {
             finish(id, phase: .failed, error: L10n.tr("历史范围未推进，请重试")); return .none
         }
         if page.displayComplete && !page.entries.isEmpty {
+            operations[id]?.lastHopWasRemote = false
+            if let currentOp = operations[id], shouldContinueHiddenToolHistory(currentOp, page: page) {
+                operations[id]?.beforeEntryId = page.entries.first?.entryId
+                operations[id]?.phase = .waiting
+                operations[id]?.commandId = nil
+                operations[id]?.continuationPages += 1
+                operations[id]?.continuationEntries += page.entries.count
+                return .apply(page)
+            }
             finish(id, phase: .succeeded); return .apply(page)
         }
         if page.complete && !page.hasOlder && page.entries.isEmpty && page.status == .complete {
@@ -161,6 +204,15 @@ struct SessionReadOperations {
         guard page.displayComplete, page.status == .complete || page.status == .olderAvailable else { finish(id, phase: .failed, error: L10n.tr("历史范围或显示结果不完整")); return .none }
         if [.history, .prefetch].contains(operation.kind), page.entries.first?.entryId == operation.beforeEntryId { finish(id, phase: .failed, error: L10n.tr("历史范围未推进，请重试")); return .none }
         if page.entries.isEmpty && (!page.complete || page.hasOlder) { finish(id, phase: .failed, error: L10n.tr("历史范围未推进，请重试")); return .none }
+        operations[id]?.lastHopWasRemote = true
+        if let currentOp = operations[id], shouldContinueHiddenToolHistory(currentOp, page: page) {
+            operations[id]?.beforeEntryId = page.entries.first?.entryId
+            operations[id]?.phase = .waiting
+            operations[id]?.commandId = nil
+            operations[id]?.continuationPages += 1
+            operations[id]?.continuationEntries += page.entries.count
+            return .apply(page)
+        }
         finish(id, phase: page.entries.isEmpty && [.history, .prefetch].contains(operation.kind) ? .endReached : .succeeded)
         return .apply(page)
     }

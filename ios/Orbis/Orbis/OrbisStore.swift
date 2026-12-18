@@ -1526,6 +1526,8 @@ final class HostConnection: ObservableObject {
     private var cachedPublicationsByRuntime: [String: ChatPublication] = [:]
     private var renderedMessageToken: UUID?
     private(set) var showToolOutput: Bool = true
+    var maxHiddenToolHistoryEntries = HiddenToolHistoryContinuation.maxEntries
+    var hiddenToolHistoryDelayNanoseconds = HiddenToolHistoryContinuation.delayNanoseconds
     private var chatPreferencesObservation: AnyCancellable?
 
     func setShowToolOutput(_ enabled: Bool) {
@@ -2483,9 +2485,17 @@ final class HostConnection: ObservableObject {
         }
         guard let host = selectedHost, let operation = sessionReads.begin(kind: prefetch == nil ? .history : .prefetch, owner: owner,
             targetLeafId: prefetch?.targetLeafId ?? sessionLeaves[runtime.runtimeId], beforeEntryId: boundary,
-            historyPrefetch: prefetch).operationId else { return false }
+            historyPrefetch: prefetch,
+            skipHiddenTools: prefetch == nil && !showToolOutput,
+            maxContinuationEntries: maxHiddenToolHistoryEntries).operationId else { return false }
         if let prefetch { automaticHistoryProgress[prefetch.scopeId] = prefetch }
         if prefetch == nil { historyLoading.insert(runtime.runtimeId); historyErrors[runtime.runtimeId] = nil }
+        runHistoryOperationLocalHop(operation, runtime: runtime, host: host, sessionId: sessionId, boundary: boundary, prefetch: prefetch)
+        return true
+    }
+
+    private func runHistoryOperationLocalHop(_ operation: String, runtime: RuntimeSummary, host: HostPairing,
+                                             sessionId: String, boundary: String, prefetch: SessionHistoryPrefetch?) {
         runAsyncTransaction { [weak self] in
             guard let self else { return }
             do {
@@ -2503,7 +2513,6 @@ final class HostConnection: ObservableObject {
                 self.applyReadEffect(effect, operation: operation, runtime: runtime)
             } catch { self.failRead(operation, runtime: runtime, message: L10n.tr("本地历史读取失败，请重试。")) }
         }
-        return true
     }
 
     private func automaticHistoryScope(_ runtime: RuntimeSummary) -> String? {
@@ -2662,7 +2671,8 @@ final class HostConnection: ObservableObject {
                     guard let self else { return }
                     defer {
                         if kind == .history, generation == self.historyGeneration,
-                           branch == self.branchGenerations[runtime.runtimeId] ?? 0 {
+                           branch == self.branchGenerations[runtime.runtimeId] ?? 0,
+                           self.sessionReads.operations[operation]?.phase.active != true {
                             self.historyLoading.remove(runtime.runtimeId)
                         }
                     }
@@ -2670,8 +2680,43 @@ final class HostConnection: ObservableObject {
                           branch == self.branchGenerations[runtime.runtimeId] ?? 0,
                           kind != .firstPage || sourceRevision == self.sessionRevisions[storageId] ?? 0,
                           await self.installCachedPage(page, runtimeId: runtime.runtimeId, sessionId: session,
-                        replacing: kind == .firstPage) else { return }
+                        replacing: kind == .firstPage) else {
+                        if self.sessionReads.operations[operation]?.phase == .waiting {
+                            self.sessionReads.finish(operation, phase: .cancelled)
+                        }
+                        return
+                    }
                     if self.selectedOfflineSession?.sessionId == session { self.updateCachedOptions(page.graph) }
+                    if kind == .history, self.sessionReads.operations[operation]?.phase == .waiting {
+                        if self.showToolOutput || self.syncDemands.contains(runtime.runtimeId) ||
+                           self.sessionReads.demands[runtime.runtimeId] != nil {
+                            self.sessionReads.finish(operation, phase: .succeeded)
+                            if page.hasOlder { self.startAutomaticHistoryPrefetch(runtime) }
+                            return
+                        }
+                        let opState = self.sessionReads.operations[operation]
+                        if opState?.lastHopWasRemote == true,
+                           (opState?.continuationPages ?? 0) >= HiddenToolHistoryContinuation.freePages,
+                           self.hiddenToolHistoryDelayNanoseconds > 0 {
+                            try? await Task.sleep(nanoseconds: self.hiddenToolHistoryDelayNanoseconds)
+                        } else {
+                            await Task.yield()
+                        }
+                        guard generation == self.historyGeneration,
+                              branch == self.branchGenerations[runtime.runtimeId] ?? 0,
+                              !self.showToolOutput,
+                              !self.syncDemands.contains(runtime.runtimeId),
+                              self.sessionReads.demands[runtime.runtimeId] == nil,
+                              let current = self.readOwner(runtime),
+                              let host = self.selectedHost,
+                              let nextBoundary = self.sessionReads.resumeWaitingHistory(operation, current: current) else {
+                            self.sessionReads.finish(operation, phase: .cancelled)
+                            return
+                        }
+                        self.runHistoryOperationLocalHop(operation, runtime: runtime, host: host,
+                                                         sessionId: session, boundary: nextBoundary, prefetch: nil)
+                        return
+                    }
                     if page.hasOlder {
                         self.startAutomaticHistoryPrefetch(runtime)
                     }

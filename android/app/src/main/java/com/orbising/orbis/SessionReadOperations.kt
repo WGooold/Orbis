@@ -45,6 +45,10 @@ data class SessionHistoryPrefetch(
     }
 }
 
+internal const val MAX_HIDDEN_TOOL_CONTINUATION_ENTRIES = 2000
+internal const val HIDDEN_TOOL_FREE_PAGES = 3
+internal const val HIDDEN_TOOL_CONTINUATION_DELAY_MS = 120L
+
 data class SessionReadOperation(
     val operationId: String,
     val historyKey: String,
@@ -63,6 +67,10 @@ data class SessionReadOperation(
     val prefetchNetworkCommitted: Boolean = false,
     val demandGeneration: Long = 0,
     val startedAt: Long = System.currentTimeMillis(),
+    val skipHiddenTools: Boolean = false,
+    val continuationPages: Int = 0,
+    val continuationEntries: Int = 0,
+    val maxContinuationEntries: Int = MAX_HIDDEN_TOOL_CONTINUATION_ENTRIES,
 )
 
 data class SessionReadAcceptance(val operationId: String? = null, val merged: Boolean = false, val rejection: String? = null)
@@ -137,6 +145,8 @@ internal fun RemoteState.beginHistoryRead(
     key: String,
     operationId: String,
     automatic: SessionHistoryPrefetch? = null,
+    skipHiddenTools: Boolean = false,
+    maxContinuationEntries: Int = MAX_HIDDEN_TOOL_CONTINUATION_ENTRIES,
 ): SessionReadStart {
     var current = reconcileHistoryReads()
     val kind = if (automatic == null) SessionReadKind.HISTORY else SessionReadKind.PREFETCH
@@ -157,10 +167,55 @@ internal fun RemoteState.beginHistoryRead(
     if (current.sessionSyncCommands.values.any { it.runtimeId == key && it.range == "history" }) return rejected(L10n.tr("历史页仍在等待响应"))
     val operation = SessionReadOperation(operationId, key, current.deviceId, current.hostId, sessionId,
         automatic?.targetLeafId ?: history.leafId, automatic?.beforeEntryId ?: history.oldestEntryId, current.sessionBranchGenerations[key] ?: 0,
-        current.sessionGraphs[current.sessionGraphKey(key, sessionId)]?.cacheEpoch, kind = kind, historyPrefetch = automatic)
+        current.sessionGraphs[current.sessionGraphKey(key, sessionId)]?.cacheEpoch, kind = kind, historyPrefetch = automatic,
+        skipHiddenTools = skipHiddenTools && automatic == null, maxContinuationEntries = maxContinuationEntries)
     if (!current.readOwnerValid(operation)) return rejected(L10n.tr("该历史窗口已关闭"))
     return SessionReadStart(current.registerRead(operation).copy(
         sessionRangeFailures = current.sessionRangeFailures - sessionRangeFailureKey(key, "history")), SessionReadAcceptance(operationId))
+}
+
+internal fun RemoteState.shouldContinueHiddenToolHistoryRead(
+    operation: SessionReadOperation,
+    previousBeforeEntryId: String?,
+    nextHistory: SessionHistoryState?,
+    addedEntries: List<SessionGraphEntry>,
+    graph: SessionGraph,
+    pendingSyncRequests: Set<String> = sessionSyncRequests,
+): Boolean {
+    if (operation.kind != SessionReadKind.HISTORY || !operation.skipHiddenTools || !operation.phase.active) return false
+    val nextBoundary = nextHistory?.oldestEntryId ?: return false
+    if (!nextHistory.hasOlder || nextBoundary == previousBeforeEntryId || addedEntries.isEmpty()) return false
+    if (operation.continuationEntries + addedEntries.size >= operation.maxContinuationEntries) return false
+    if (operation.historyKey in pendingSyncRequests) return false
+    val projected = projectSessionEntries(addedEntries, graph.display, graph.displayWindowStart)
+    return !hasVisibleNonToolMessages(projected)
+}
+
+internal fun RemoteState.continueHistoryRead(
+    operationId: String,
+    nextBeforeEntryId: String,
+    addedEntryCount: Int,
+): RemoteState {
+    val operation = sessionReads[operationId]?.takeIf { it.phase.active } ?: return this
+    val updated = operation.copy(
+        beforeEntryId = nextBeforeEntryId,
+        phase = SessionReadPhase.WAITING,
+        commandId = null,
+        continuationPages = operation.continuationPages + 1,
+        continuationEntries = operation.continuationEntries + addedEntryCount.coerceAtLeast(0),
+    )
+    return copy(sessionReads = sessionReads + (operationId to updated)).projectHistoryReads()
+}
+
+internal fun RemoteState.resumeWaitingHistoryRead(operationId: String): RemoteState {
+    val operation = sessionReads[operationId]?.takeIf {
+        it.kind == SessionReadKind.HISTORY && it.phase == SessionReadPhase.WAITING
+    } ?: return this
+    if (!ownsHistoryRead(operationId)) return reconcileHistoryReads()
+    return copy(sessionReads = sessionReads + (operationId to operation.copy(
+        phase = SessionReadPhase.LOCAL,
+        commandId = null,
+    ))).projectHistoryReads()
 }
 
 internal fun RemoteState.finishHistoryRead(operationId: String, phase: SessionReadPhase, error: String? = null): RemoteState {
@@ -239,8 +294,11 @@ internal fun RemoteState.reconcileHistoryReads(previous: RemoteState? = null): R
             next = next.finishHistoryRead(operation.operationId, SessionReadPhase.SUPERSEDED)
             continue
         }
-        if (next.connection == RelayConnection.RECONNECTING && operation.kind in setOf(SessionReadKind.SOURCE, SessionReadKind.CATCHUP) &&
-            operation.phase in setOf(SessionReadPhase.QUEUED, SessionReadPhase.WAITING)) {
+        if (next.connection == RelayConnection.RECONNECTING &&
+            (operation.kind in setOf(SessionReadKind.SOURCE, SessionReadKind.CATCHUP) &&
+                operation.phase in setOf(SessionReadPhase.QUEUED, SessionReadPhase.WAITING) ||
+                operation.kind == SessionReadKind.HISTORY && operation.phase == SessionReadPhase.WAITING &&
+                !operation.historyKey.startsWith("offline:"))) {
             next = next.finishHistoryRead(operation.operationId, SessionReadPhase.CANCELLED)
             continue
         }
@@ -328,8 +386,20 @@ internal fun RemoteState.applyLocalHistoryRead(operationId: String, page: Sessio
         conversation.copy(messages = projection.messages + conversation.messages.filterNot { it.messageId in ids },
             turnTimings = projection.turnTimings.associateBy(TurnTiming::turnId) + conversation.turnTimings,
             revision = conversation.revision + 1))
-    return copy(sessionGraphs = sessionGraphs + (graphKey to merged), conversations = nextConversations,
-        sessionHistory = sessionHistory + (operation.historyKey to nextHistory)).finishHistoryRead(operationId, SessionReadPhase.SUCCEEDED)
+    val updated = copy(sessionGraphs = sessionGraphs + (graphKey to merged), conversations = nextConversations,
+        sessionHistory = sessionHistory + (operation.historyKey to nextHistory))
+    return if (updated.shouldContinueHiddenToolHistoryRead(
+            operation = operation,
+            previousBeforeEntryId = operation.beforeEntryId,
+            nextHistory = nextHistory,
+            addedEntries = page.entries,
+            graph = merged,
+        )
+    ) {
+        updated.continueHistoryRead(operationId, requireNotNull(nextHistory.oldestEntryId), page.entries.size)
+    } else {
+        updated.finishHistoryRead(operationId, SessionReadPhase.SUCCEEDED)
+    }
 }
 
 internal fun RemoteState.applyFirstSessionPage(operationId: String, loaded: SessionGraph): RemoteState {
