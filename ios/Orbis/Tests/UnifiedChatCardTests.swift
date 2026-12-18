@@ -184,4 +184,95 @@ struct UnifiedChatCardTests {
         ])
         #expect(historyEntryPreviewRows(toolOnlyHistoryEntry, showToolOutput: false).isEmpty)
     }
+
+    @Test func blankTextMixedWithToolCallsProducesNoGhostRowAndNeverLeaksAcrossUserTurns() async {
+        func msg(_ id: String, _ content: [ChatContent], role: String = "assistant") -> ChatMessage {
+            ChatMessage(messageId: id, role: role, content: content, timestamp: 0, isError: nil)
+        }
+        let blankAndTool = msg("ghost-tool", [
+            ChatContent(type: "text", text: " \n\t ", toolName: nil, artifact: nil),
+            ChatContent(type: "thinking", text: "   ", toolName: nil, artifact: nil),
+            ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "call-ghost"),
+        ])
+        let blankToolPres = chatPresentation([blankAndTool], showToolOutput: false)
+        #expect(chatRows(blankToolPres.messages, showToolOutput: false).isEmpty)
+        #expect(!hasVisibleNonToolMessages([blankAndTool]))
+
+        // Zero regression when showToolOutput == true.
+        let shownRows = chatRows(chatPresentation([blankAndTool], showToolOutput: true).messages, showToolOutput: true)
+        #expect(shownRows.count == 1)
+        #expect(assistantCardContent(shownRows[0].messages).tools.count == 1)
+
+        // Within the same turn, leading blank+tool and leading blank blocks inside a prose message
+        // fold completion IDs, timings, and change anchors cleanly onto the prose card, with cardId
+        // anchored at the first substantive block rather than the blank block.
+        let proseAfterBlank = msg("real-prose", [
+            ChatContent(type: "text", text: "  \n ", toolName: nil, artifact: nil),
+            ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, toolCallId: "call-mid"),
+            ChatContent(type: "text", text: "真正的回复正文", toolName: nil, artifact: nil),
+        ])
+        let tailBlankTool = msg("tail-blank-tool", [
+            ChatContent(type: "text", text: "\n", toolName: nil, artifact: nil),
+            ChatContent(type: "tool_call", text: nil, toolName: "edit", artifact: nil, toolCallId: "call-tail"),
+        ])
+        let u1 = msg("u1", [ChatContent(type: "text", text: "第一问", toolName: nil, artifact: nil)], role: "user")
+        let tLead = SessionTurnTiming(turnId: "t-lead", startedAt: 100, durationMs: 50, turnIndex: nil, messageId: "ghost-tool")
+        let tTail = SessionTurnTiming(turnId: "t-tail", startedAt: 150, durationMs: 200, turnIndex: nil, messageId: "tail-blank-tool")
+        let worker = ChatTranscriptWorker()
+        let sameTurnPub = await worker.publish(
+            identity: "h|rt|s|0|0",
+            input: ChatPublicationInput(
+                messages: [u1, blankAndTool, proseAfterBlank, tailBlankTool],
+                timings: ["t-lead": tLead, "t-tail": tTail],
+                displayIds: ["entry-tail": "tail-blank-tool"],
+                showToolOutput: false
+            )
+        )
+        #expect(sameTurnPub.transcript.rows.count == 2)
+        let proseRow = sameTurnPub.transcript.rows[1]
+        #expect(proseRow.id == "real-prose:card:2")
+        #expect(proseRow.messages.map(\.text) == ["真正的回复正文"])
+        #expect(proseRow.completedIds == ["ghost-tool", "real-prose", "tail-blank-tool"])
+        #expect(sameTurnPub.transcript.timingsByRow[proseRow.id] == [tLead, tTail])
+        #expect(sameTurnPub.transcript.changeAnchorsByRow[proseRow.id]?.contains("entry-tail") == true)
+
+        // Across turns: [User(u1), Assistant(a1), User(u2), AssistantToolOnly(a2)] hides a2 and
+        // never leaks a2's turnTiming or changeAnchorEntryId backward onto a1 (or forward across u3 onto a3).
+        let a1 = msg("a1", [ChatContent(type: "text", text: "第一答", toolName: nil, artifact: nil)])
+        let u2 = msg("u2", [ChatContent(type: "text", text: "第二问（纯工具轮）", toolName: nil, artifact: nil)], role: "user")
+        let a2 = msg("a2", [
+            ChatContent(type: "text", text: " \n ", toolName: nil, artifact: nil),
+            ChatContent(type: "tool_call", text: nil, toolName: "bash", artifact: nil, toolCallId: "call-a2"),
+        ])
+        let t1 = SessionTurnTiming(turnId: "turn-1", startedAt: 10, durationMs: 40, turnIndex: nil, messageId: "a1")
+        let t2 = SessionTurnTiming(turnId: "turn-2", startedAt: 100, durationMs: 80, turnIndex: nil, messageId: "a2")
+        let crossTurnPub = await worker.publish(
+            identity: "h|rt|s2|0|0",
+            input: ChatPublicationInput(
+                messages: [u1, a1, u2, a2],
+                timings: ["turn-1": t1, "turn-2": t2],
+                displayIds: ["entry-a1": "a1", "entry-a2": "a2"],
+                showToolOutput: false
+            )
+        )
+        #expect(crossTurnPub.transcript.rows.map(\.id) == ["u1", "a1", "u2"])
+        #expect(crossTurnPub.transcript.rows[1].completedIds == ["a1"])
+        #expect(crossTurnPub.transcript.timingsByRow["a1"] == [t1])
+        #expect(crossTurnPub.transcript.changeAnchorsByRow["a1"] == ["a1", "entry-a1"])
+
+        let u3 = msg("u3", [ChatContent(type: "text", text: "第三问", toolName: nil, artifact: nil)], role: "user")
+        let a3 = msg("a3", [ChatContent(type: "text", text: "第三答", toolName: nil, artifact: nil)])
+        let threeTurnPub = await worker.publish(
+            identity: "h|rt|s3|0|0",
+            input: ChatPublicationInput(
+                messages: [u1, a1, u2, a2, u3, a3],
+                timings: ["turn-1": t1, "turn-2": t2],
+                displayIds: ["entry-a1": "a1", "entry-a2": "a2", "entry-a3": "a3"],
+                showToolOutput: false
+            )
+        )
+        #expect(threeTurnPub.transcript.rows.map(\.id) == ["u1", "a1", "u2", "u3", "a3"])
+        #expect(threeTurnPub.transcript.rows[4].completedIds == ["a3"])
+        #expect(threeTurnPub.transcript.changeAnchorsByRow["a3"] == ["a3", "entry-a3"])
+    }
 }

@@ -1734,7 +1734,7 @@ final class HostConnection: ObservableObject {
         self.localStores = localStores ?? HostLocalStores()
         self.transport = transport ?? RelayTransport()
         self.preferences = preferences
-        self.showToolOutput = OrbisChatPreferences.showToolOutput(in: preferences)
+        self.showToolOutput = preferences == nil ? OrbisDisplaySettings.shared.showToolOutput : OrbisChatPreferences.showToolOutput(in: preferences)
         downloadBrowserPaths = DownloadBrowserPathStore(preferences: preferences)
         replyCompletions = ReplyCompletionTracker(preferences: preferences, owner: initialPairing.map(FileTransfers.pairingKey) ?? "unpaired")
         let root = transferRoot ?? (preferences == nil ? FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString) :
@@ -2483,11 +2483,13 @@ final class HostConnection: ObservableObject {
             historyLoading.insert(runtime.runtimeId); historyErrors[runtime.runtimeId] = nil
             armSyncTimeout(id, seconds: 30); updateSyncing(); return true
         }
-        guard let host = selectedHost, let operation = sessionReads.begin(kind: prefetch == nil ? .history : .prefetch, owner: owner,
+        let acceptance = sessionReads.begin(kind: prefetch == nil ? .history : .prefetch, owner: owner,
             targetLeafId: prefetch?.targetLeafId ?? sessionLeaves[runtime.runtimeId], beforeEntryId: boundary,
             historyPrefetch: prefetch,
             skipHiddenTools: prefetch == nil && !showToolOutput,
-            maxContinuationEntries: maxHiddenToolHistoryEntries).operationId else { return false }
+            maxContinuationEntries: maxHiddenToolHistoryEntries)
+        guard let host = selectedHost, let operation = acceptance.operationId else { return false }
+        if acceptance.merged { return prefetch == nil }
         if let prefetch { automaticHistoryProgress[prefetch.scopeId] = prefetch }
         if prefetch == nil { historyLoading.insert(runtime.runtimeId); historyErrors[runtime.runtimeId] = nil }
         runHistoryOperationLocalHop(operation, runtime: runtime, host: host, sessionId: sessionId, boundary: boundary, prefetch: prefetch)
@@ -2498,11 +2500,26 @@ final class HostConnection: ObservableObject {
                                              sessionId: String, boundary: String, prefetch: SessionHistoryPrefetch?) {
         runAsyncTransaction { [weak self] in
             guard let self else { return }
+            defer {
+                if prefetch == nil,
+                   self.sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
+                    self.historyLoading.remove(runtime.runtimeId)
+                }
+            }
             do {
                 let page = try await self.historyWorker.page(host: host, sessionId: sessionId, cacheId: runtime.codexCatalogId,
                     leafId: self.sessionReads.operations[operation]?.targetLeafId, beforeEntryId: boundary,
                     limit: prefetch?.nextMaxEntries ?? 30)
-                guard let current = self.readOwner(runtime), self.sessionReads.owns(operation, current: current) else { return }
+                guard !Task.isCancelled, let current = self.readOwner(runtime), self.sessionReads.owns(operation, current: current) else {
+                    if Task.isCancelled {
+                        self.sessionReads.finish(operation, phase: .cancelled)
+                    } else if let current = self.readOwner(runtime) {
+                        self.sessionReads.reconcile(current)
+                    } else {
+                        self.sessionReads.finish(operation, phase: .cancelled)
+                    }
+                    return
+                }
                 let effect = self.sessionReads.localResult(operation, page: page, current: current)
                 if case .apply = effect, prefetch != nil {
                     self.sessionReads.recordPrefetchCachePage(operation, entries: page.entries.count)
@@ -2638,13 +2655,27 @@ final class HostConnection: ObservableObject {
     }
 
     private func completeRemoteRead(_ syncId: String, runtime: RuntimeSummary, page: SessionHistoryPage, sourceConfirmed: Bool = false) {
-        guard let id = syncReads[syncId], let owner = readOwner(runtime),
-              let command = sessionReads.operations[id]?.commandId else { return }
+        defer {
+            if sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
+                historyLoading.remove(runtime.runtimeId)
+            }
+        }
+        guard let id = syncReads.removeValue(forKey: syncId) else { return }
+        guard let owner = readOwner(runtime) else {
+            sessionReads.finish(id, phase: .superseded)
+            return
+        }
+        guard let command = sessionReads.operations[id]?.commandId else {
+            sessionReads.reconcile(owner)
+            if sessionReads.operations[id]?.phase.active == true {
+                sessionReads.finish(id, phase: .cancelled)
+            }
+            return
+        }
         let effect = sessionReads.committedRemoteResult(id, commandId: command, page: page, current: owner, sourceConfirmed: sourceConfirmed)
         if sourceConfirmed, let session = runtime.sessionId {
             historyReconcileSchedules[runtime.runtimeId + "\u{0}" + session, default: ReadReconcileSchedule()].confirmed(Date())
         }
-        syncReads[syncId] = nil
         applyReadEffect(effect, operation: id, runtime: runtime)
     }
 
@@ -2669,14 +2700,19 @@ final class HostConnection: ObservableObject {
                 let sourceRevision = sessionRevisions[storageId] ?? 0
                 runAsyncTransaction { [weak self] in
                     guard let self else { return }
+                    var handedOffToNextHop = false
                     defer {
-                        if kind == .history, generation == self.historyGeneration,
-                           branch == self.branchGenerations[runtime.runtimeId] ?? 0,
-                           self.sessionReads.operations[operation]?.phase.active != true {
-                            self.historyLoading.remove(runtime.runtimeId)
+                        if kind == .history {
+                            if !handedOffToNextHop, self.sessionReads.operations[operation]?.phase == .waiting {
+                                self.sessionReads.finish(operation, phase: .cancelled)
+                            }
+                            if self.sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
+                                self.historyLoading.remove(runtime.runtimeId)
+                            }
                         }
                     }
-                    guard generation == self.historyGeneration,
+                    guard !Task.isCancelled,
+                          generation == self.historyGeneration,
                           branch == self.branchGenerations[runtime.runtimeId] ?? 0,
                           kind != .firstPage || sourceRevision == self.sessionRevisions[storageId] ?? 0,
                           await self.installCachedPage(page, runtimeId: runtime.runtimeId, sessionId: session,
@@ -2702,7 +2738,8 @@ final class HostConnection: ObservableObject {
                         } else {
                             await Task.yield()
                         }
-                        guard generation == self.historyGeneration,
+                        guard !Task.isCancelled,
+                              generation == self.historyGeneration,
                               branch == self.branchGenerations[runtime.runtimeId] ?? 0,
                               !self.showToolOutput,
                               !self.syncDemands.contains(runtime.runtimeId),
@@ -2713,6 +2750,7 @@ final class HostConnection: ObservableObject {
                             self.sessionReads.finish(operation, phase: .cancelled)
                             return
                         }
+                        handedOffToNextHop = true
                         self.runHistoryOperationLocalHop(operation, runtime: runtime, host: host,
                                                          sessionId: session, boundary: nextBoundary, prefetch: nil)
                         return
@@ -2741,7 +2779,9 @@ final class HostConnection: ObservableObject {
                 }
             }
         }
-        if sessionReads.operations[operation]?.phase.active == false, kind == .history { historyLoading.remove(runtime.runtimeId) }
+        if kind == .history, sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
+            historyLoading.remove(runtime.runtimeId)
+        }
         updateSyncing()
     }
 
@@ -6275,7 +6315,7 @@ final class HostConnection: ObservableObject {
             phase = .cancelled
         }
         if let phase, let read = syncReads.removeValue(forKey: syncId) { sessionReads.finish(read, phase: phase) }
-        if pending?.range == "history", pending?.historyPrefetch == nil { historyLoading.remove(pending?.runtimeId ?? "") }
+        if phase != nil, pending?.range == "history", pending?.historyPrefetch == nil { historyLoading.remove(pending?.runtimeId ?? "") }
         pendingSyncs[syncId] = nil
         syncTimeouts.removeValue(forKey: syncId)?.cancel()
         updateSyncing()

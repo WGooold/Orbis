@@ -158,15 +158,18 @@ internal fun buildChatListItems(
     fun isToolBlock(message: ChatMessage, block: RemoteContent): Boolean =
         message.role == "tool" || block.type in setOf("tool_call", "toolCall")
 
+    fun isSubstantiveNonToolBlock(message: ChatMessage, block: RemoteContent): Boolean =
+        !isToolBlock(message, block) && (block.artifact != null || block.type == "render" || !block.text.isNullOrBlank())
+
     fun append(message: ChatMessage, start: Int, end: Int) {
         val slice = message.content.subList(start, end)
-        val visible = if (showToolOutput) slice else slice.filterNot { isToolBlock(message, it) }
+        val visible = if (showToolOutput) slice else slice.filter { isSubstantiveNonToolBlock(message, it) }
         if (visible.isEmpty() && (message.content.isNotEmpty() || (!showToolOutput && (message.role == "tool" || message.toolSummary != null)))) {
             if (!showToolOutput && end == message.content.size) orphanCompleted += message.messageId
             return
         }
         if (cardKey == null) {
-            val firstVisible = if (showToolOutput) start else (start until end).firstOrNull { !isToolBlock(message, message.content[it]) } ?: start
+            val firstVisible = if (showToolOutput) start else (start until end).firstOrNull { isSubstantiveNonToolBlock(message, message.content[it]) } ?: start
             cardKey = partKey(message, firstVisible)
         }
         assistantMessages += if (visible.size == message.content.size && (showToolOutput || message.toolSummary == null)) message
@@ -178,6 +181,7 @@ internal fun buildChatListItems(
         if (message.role == "user") {
             flushAssistantMessages()
             drainOrphanCompletedToLastTurn()
+            orphanCompleted.clear()
             val cached = reusableUsers[message.messageId]
             items += if (cached != null && cached.message === message) cached else ChatListItem.UserMessage(message)
             continue
@@ -191,7 +195,7 @@ internal fun buildChatListItems(
         var start = 0
         message.content.forEachIndexed { index, block ->
             val tool = isToolBlock(message, block)
-            if (!tool && block.artifact == null && block.text.isNullOrBlank()) return@forEachIndexed
+            if (!tool && !isSubstantiveNonToolBlock(message, block)) return@forEachIndexed
             val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             val knownStart = partKey(message, index) in reusableTurns && (assistantMessages.isNotEmpty() || start < index)
             if (knownStart || !tool && (hasTools || block.type == "thinking" && hasText || (!attachment && proseCount >= CHAT_CARD_PROSE_LIMIT))) {

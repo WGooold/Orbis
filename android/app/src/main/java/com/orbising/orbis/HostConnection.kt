@@ -2918,7 +2918,22 @@ internal class HostConnection(
                 probe?.mark("worker_started")
                 if (paceBeforeHopMs > 0L) delay(paceBeforeHopMs)
                 currentCoroutineContext().ensureActive()
-                if (mutableState.value.historyReads[operationId]?.phase == HistoryReadPhase.WAITING) {
+                val snapshotAfterPace = mutableState.value
+                val opAfterPace = snapshotAfterPace.historyReads[operationId]
+                if (device != pairedDevice || opAfterPace == null || !opAfterPace.phase.active ||
+                    !snapshotAfterPace.ownsHistoryRead(operationId)) {
+                    if (opAfterPace?.phase?.active == true) updateState { it.reconcileHistoryReads() }
+                    return@launch
+                }
+                if (key in snapshotAfterPace.sessionSyncRequests) {
+                    updateState { it.finishHistoryRead(operationId, HistoryReadPhase.SUPERSEDED) }
+                    return@launch
+                }
+                if (opAfterPace.phase == HistoryReadPhase.WAITING && AppChatPreferences.showToolOutput) {
+                    updateState { it.finishHistoryRead(operationId, HistoryReadPhase.SUCCEEDED) }
+                    return@launch
+                }
+                if (opAfterPace.phase == HistoryReadPhase.WAITING) {
                     updateState { it.resumeWaitingHistoryRead(operationId) }
                 }
                 while (true) {
@@ -2952,12 +2967,24 @@ internal class HostConnection(
                         else -> Unit
                     }
                     if (appliedPhase == HistoryReadPhase.WAITING) {
+                        if (key in mutableState.value.sessionSyncRequests) {
+                            updateState { it.finishHistoryRead(operationId, HistoryReadPhase.SUPERSEDED) }
+                            return@launch
+                        }
                         if (AppChatPreferences.showToolOutput) {
                             updateState { it.finishHistoryRead(operationId, HistoryReadPhase.SUCCEEDED) }
                             return@launch
                         }
                         probe?.mark("local_hidden_tools_continue")
                         kotlinx.coroutines.yield()
+                        if (key in mutableState.value.sessionSyncRequests) {
+                            updateState { it.finishHistoryRead(operationId, HistoryReadPhase.SUPERSEDED) }
+                            return@launch
+                        }
+                        if (AppChatPreferences.showToolOutput) {
+                            updateState { it.finishHistoryRead(operationId, HistoryReadPhase.SUCCEEDED) }
+                            return@launch
+                        }
                         updateState { it.resumeWaitingHistoryRead(operationId) }
                         continue
                     }

@@ -245,8 +245,7 @@ internal fun RemoteState.cancelForegroundSessionSyncs(exceptRuntimeId: String?):
 
 internal fun RemoteState.retrySessionSync(runtimeId: String): RemoteState {
     val ids = sessionSyncCommands.filterValues { it.runtimeId == runtimeId }.keys
-    val terminated = sessionReads.values.filter { it.historyKey == runtimeId && it.phase.active &&
-        it.kind in setOf(SessionReadKind.SOURCE, SessionReadKind.CATCHUP) }.fold(this) { next, operation ->
+    val terminated = sessionReads.values.filter { it.historyKey == runtimeId && it.phase.active }.fold(this) { next, operation ->
         next.finishHistoryRead(operation.operationId, SessionReadPhase.SUPERSEDED)
     }
     val released = ids.fold(terminated) { current, id ->

@@ -372,4 +372,172 @@ class MessagePresentationTest {
 
         assertNull(groupTurnTiming(emptyList()))
     }
+
+    @Test
+    fun `blank prose mixed with tool calls hides ghost card and folds completion anchors onto prose turn`() {
+        val blankAndTool = ChatMessage(
+            messageId = "ghost-tool",
+            role = "assistant",
+            content = listOf(
+                RemoteContent(type = "text", text = " \n\t "),
+                RemoteContent(type = "thinking", text = "   "),
+                RemoteContent(type = "tool_call", toolCallId = "call-ghost", toolName = "bash"),
+            ),
+            timestamp = 1,
+        )
+        val blankToolPresentation = buildConversationPresentation(listOf(blankAndTool), showToolOutput = false)
+        assertTrue(buildChatListItems(blankToolPresentation.messages, showToolOutput = false).isEmpty())
+        assertFalse(hasVisibleNonToolMessages(listOf(blankAndTool)))
+
+        // With showToolOutput = true, the tool card still renders with zero regression.
+        val shownItems = buildChatListItems(buildConversationPresentation(listOf(blankAndTool), showToolOutput = true).messages, showToolOutput = true)
+        assertEquals(1, shownItems.size)
+        assertEquals(1, assistantCardContent((shownItems.single() as ChatListItem.AssistantTurn).messages).tools.size)
+
+        // When a subsequent message in the same turn contains real prose, leading blank+tool and
+        // leading blank blocks inside the prose message never produce a blank card or point cardKey
+        // at the blank block; turn timing and file-change anchors fold cleanly onto the prose turn.
+        val proseAfterBlank = ChatMessage(
+            messageId = "real-prose",
+            role = "assistant",
+            content = listOf(
+                RemoteContent(type = "text", text = "  \n "),
+                RemoteContent(type = "tool_call", toolCallId = "call-mid", toolName = "read"),
+                RemoteContent(type = "text", text = "真正的回复正文"),
+            ),
+            timestamp = 2,
+        )
+        val trailingBlankAndTool = ChatMessage(
+            messageId = "tail-blank-tool",
+            role = "assistant",
+            content = listOf(
+                RemoteContent(type = "text", text = "\n"),
+                RemoteContent(type = "tool_call", toolCallId = "call-tail", toolName = "edit"),
+            ),
+            timestamp = 3,
+        )
+        val user = ChatMessage("u1", "user", listOf(RemoteContent("text", "执行任务")), 0)
+        val fullTurn = listOf(user, blankAndTool, proseAfterBlank, trailingBlankAndTool)
+        val hiddenPres = buildConversationPresentation(fullTurn, showToolOutput = false)
+        val hiddenItems = buildChatListItems(hiddenPres.messages, showToolOutput = false)
+        assertEquals(2, hiddenItems.size)
+        val turnCard = hiddenItems[1] as ChatListItem.AssistantTurn
+        assertEquals("real-prose:card:2", turnCard.key)
+        assertEquals(listOf("真正的回复正文"), turnCard.messages.flatMap { it.content }.mapNotNull { it.text })
+        assertEquals(setOf("ghost-tool", "real-prose", "tail-blank-tool"), turnCard.completedMessageIds)
+
+        val timings = mapOf(
+            "t-lead" to TurnTiming("t-lead", startedAt = 100L, durationMs = 50L, messageId = "ghost-tool"),
+            "t-tail" to TurnTiming("t-tail", startedAt = 150L, durationMs = 200L, messageId = "tail-blank-tool"),
+        )
+        val messageTimings = timings.values.filter { it.messageId != null }.associateBy { requireNotNull(it.messageId) }
+        val mergedTiming = groupTurnTiming(turnCard.completedMessageIds.mapNotNull { messageTimings[it] })
+        assertEquals(100L, mergedTiming?.startedAt)
+        assertEquals(250L, mergedTiming?.durationMs)
+
+        val changeSummary = TurnChangeSummary(
+            projectionVersion = 1,
+            agent = ToolAgent("host", "codex", "s"),
+            reviewTurnId = "t-tail",
+            changeSetId = "cs-1",
+            sourceTurnIds = listOf("t-lead", "t-tail"),
+            manifestVersion = 1L,
+            anchorEntryId = "tail-blank-tool",
+            startedAt = 100L,
+            finishedAt = 350L,
+            state = "completed",
+            outcome = "completed",
+            coverage = "complete",
+            attribution = "exact",
+            reasons = emptyList(),
+            fileCount = 1L,
+            addedFiles = 0L,
+            modifiedFiles = 1L,
+            deletedFiles = 0L,
+            additions = 4L,
+            deletions = 1L,
+            preview = emptyList(),
+            revision = 1L,
+        )
+        val changeWorker = TurnChangePresentationWorker()
+        val changeProj = kotlinx.coroutines.runBlocking {
+            changeWorker.resolve(
+                TurnChangePresentationRequest(
+                    TurnChangePresentationIdentity("rt", "s", 0),
+                    hiddenItems,
+                    mapOf("ghost-tool" to "t-lead", "tail-blank-tool" to "t-tail"),
+                    mapOf("cs-1" to changeSummary),
+                ),
+            )
+        }
+        assertEquals(listOf(changeSummary), changeProj.summariesByRow[turnCard.key])
+    }
+
+    @Test
+    fun `pure tool turn after a new user question stays hidden without leaking timing or change anchors to previous turn`() {
+        val u1 = ChatMessage("u1", "user", listOf(RemoteContent("text", "第一问")), 1)
+        val a1 = ChatMessage("a1", "assistant", listOf(RemoteContent("text", "第一答")), 2)
+        val u2 = ChatMessage("u2", "user", listOf(RemoteContent("text", "第二问（仅触发工具）")), 3)
+        val a2 = ChatMessage(
+            messageId = "a2",
+            role = "assistant",
+            content = listOf(
+                RemoteContent(type = "text", text = "  \n"),
+                RemoteContent(type = "tool_call", toolCallId = "call-a2", toolName = "bash"),
+            ),
+            timestamp = 4,
+        )
+        val u3 = ChatMessage("u3", "user", listOf(RemoteContent("text", "第三问")), 5)
+        val a3 = ChatMessage("a3", "assistant", listOf(RemoteContent("text", "第三答")), 6)
+
+        val presTwoTurns = buildConversationPresentation(listOf(u1, a1, u2, a2), showToolOutput = false)
+        val itemsTwoTurns = buildChatListItems(presTwoTurns.messages, showToolOutput = false)
+        assertEquals(3, itemsTwoTurns.size)
+        val firstTurn = itemsTwoTurns[1] as ChatListItem.AssistantTurn
+        assertEquals(setOf("a1"), firstTurn.completedMessageIds)
+        assertFalse("a2" in firstTurn.completedMessageIds)
+
+        val changeA2 = TurnChangeSummary(
+            projectionVersion = 1,
+            agent = ToolAgent("host", "codex", "s"),
+            reviewTurnId = "turn-2",
+            changeSetId = "cs-a2",
+            sourceTurnIds = listOf("turn-2"),
+            manifestVersion = 1L,
+            anchorEntryId = "a2",
+            startedAt = 400L,
+            finishedAt = 500L,
+            state = "completed",
+            outcome = "completed",
+            coverage = "complete",
+            attribution = "exact",
+            reasons = emptyList(),
+            fileCount = 1L,
+            addedFiles = 0L,
+            modifiedFiles = 1L,
+            deletedFiles = 0L,
+            additions = 2L,
+            deletions = 0L,
+            preview = emptyList(),
+            revision = 1L,
+        )
+        val changeWorker = TurnChangePresentationWorker()
+        val changeProj = kotlinx.coroutines.runBlocking {
+            changeWorker.resolve(
+                TurnChangePresentationRequest(
+                    TurnChangePresentationIdentity("rt", "s", 0),
+                    itemsTwoTurns,
+                    mapOf("a1" to "turn-1", "a2" to "turn-2"),
+                    mapOf("cs-a2" to changeA2),
+                ),
+            )
+        }
+        assertTrue(changeProj.summariesByRow[firstTurn.key].isNullOrEmpty())
+
+        // Also ensure a2 does not leak forward across u3 onto a3 either!
+        val presThreeTurns = buildConversationPresentation(listOf(u1, a1, u2, a2, u3, a3), showToolOutput = false)
+        val itemsThreeTurns = buildChatListItems(presThreeTurns.messages, showToolOutput = false)
+        val thirdTurn = itemsThreeTurns.last() as ChatListItem.AssistantTurn
+        assertEquals(setOf("a3"), thirdTurn.completedMessageIds)
+    }
 }

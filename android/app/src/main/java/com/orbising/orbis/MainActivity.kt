@@ -2036,10 +2036,12 @@ internal fun OfflineHistoryScreen(
         historyPagingRequests({ listState.firstVisibleItemIndex }) { pagingBlocked }
             .collect { currentLoadHistoryPage() }
     }
-    LaunchedEffect(presentation.messages.size, state.historyReads, historyAnchorOperationId) {
+    LaunchedEffect(projection, state.historyReads, historyAnchorOperationId) {
         val anchorIndex = historyAnchorIndex ?: return@LaunchedEffect
         val operation = historyAnchorOperationId?.let(state.historyReads::get)
         if (operation?.phase?.active == true) return@LaunchedEffect
+        if (operation?.phase in setOf(HistoryReadPhase.SUCCEEDED, HistoryReadPhase.END_REACHED) &&
+            projection?.input?.graph !== graph) return@LaunchedEffect
         try {
             val itemCount = listState.layoutInfo.totalItemsCount
             if (operation?.phase in setOf(HistoryReadPhase.SUCCEEDED, HistoryReadPhase.END_REACHED) &&

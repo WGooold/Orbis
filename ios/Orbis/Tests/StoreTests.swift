@@ -2616,6 +2616,166 @@ struct StoreTests {
         #expect(store.messages.map(\.messageId) == ["m3", "m4", "m5", "m6", "m7", "m8", "m9", "m10"])
     }
 
+    @Test func hiddenToolPacingSleepKeepsHistoryLoadingTrueAndMergesConcurrentPulls() async throws {
+        let (store, transport) = setup()
+        store.activeConnection.setShowToolOutput(false)
+        // Use a 120ms sleep on page 4+ so we can inspect state mid-sleep before waitForPendingEvents drains it.
+        store.activeConnection.hiddenToolHistoryDelayNanoseconds = 120_000_000
+        await transport.ready([runtime("a")])
+        await transport.event(checkpoint(try #require(transport.syncCommands.last), ids: [10], hasOlder: true))
+
+        func blankPlusToolRangeSnapshot(_ request: [String: Any], entryId: Int, hasOlder: Bool = true) -> [String: Any] {
+            var snap = rangeSnapshot(request, ids: [entryId])
+            snap["hasOlder"] = hasOlder
+            snap["rangeStatus"] = hasOlder ? "older_available" : "complete"
+            snap["entries"] = [["entryId": "e\(entryId)", "parentId": entryId > 1 ? "e\(entryId - 1)" as Any : NSNull(),
+                                "type": "message", "timestamp": "2026-10-29T00:00:00Z", "data": [:]]]
+            snap["display"] = ["projectionVersion": 3, "entries": [[
+                "entryId": "e\(entryId)",
+                "message": [
+                    "messageId": "m\(entryId)",
+                    "role": "assistant",
+                    "content": [
+                        ["type": "text", "text": "  \n "],
+                        ["type": "tool_call", "toolCallId": "tc-\(entryId)", "toolName": "bash"],
+                    ],
+                    "timestamp": entryId,
+                ],
+            ]]]
+            return snap
+        }
+
+        #expect(store.loadOlderHistory())
+        await store.waitForPendingEvents()
+        var seq = 2
+        // Pages 1..2 (e9, e8) run with 0ms pacing.
+        for entryId in [9, 8] {
+            #expect(store.historyLoading.contains("a"))
+            let req = try #require(transport.syncCommands.last { $0["range"] as? String == "history" })
+            #expect(req["beforeEntryId"] as? String == "e\(entryId + 1)")
+            await transport.event(blankPlusToolRangeSnapshot(req, entryId: entryId, hasOlder: true), sequence: seq)
+            seq += 1
+        }
+
+        // Disable automatic test draining on page 3 (e7, continuationPages becomes 3 >= freePages),
+        // so we can observe the Store while the 120ms Task.sleep is still suspended!
+        let savedDrain = transport.drain
+        transport.drain = nil
+        let req7 = try #require(transport.syncCommands.last { $0["range"] as? String == "history" })
+        #expect(req7["beforeEntryId"] as? String == "e8")
+        await transport.event(blankPlusToolRangeSnapshot(req7, entryId: 7, hasOlder: true), sequence: seq)
+        seq += 1
+
+        // Give eventTask + installCachedPage a few ms to enter the 120ms Task.sleep, without letting 120ms elapse.
+        try await Task.sleep(nanoseconds: 25_000_000)
+        // P1-1 verification: during the 120ms pacing sleep (after finishSync(readPhase: nil)),
+        // historyLoading MUST stay true with zero false flicker, and e6 has not been requested yet!
+        #expect(store.historyLoading.contains("a"))
+        let sentBeforeWake = transport.syncCommands.filter { $0["range"] as? String == "history" }.count
+        #expect(sentBeforeWake == 3)
+
+        // Calling loadOlderHistory() during WAITING sleep must not spawn a duplicate concurrent hop.
+        let duplicateResult = store.loadOlderHistory()
+        #expect(!duplicateResult)
+        #expect(store.historyLoading.contains("a"))
+        #expect(transport.syncCommands.filter { $0["range"] as? String == "history" }.count == 3)
+
+        // Now let the 120ms sleep finish and verify exactly ONE request for e6 was emitted.
+        transport.drain = savedDrain
+        await store.waitForPendingEvents()
+        let historyRequestsAfterWake = transport.syncCommands.filter { $0["range"] as? String == "history" }
+        #expect(historyRequestsAfterWake.count == 4)
+        let req6 = try #require(historyRequestsAfterWake.last)
+        #expect(req6["beforeEntryId"] as? String == "e7")
+        #expect(store.historyLoading.contains("a"))
+
+        // Respond with visible message e6 -> settles cleanly and clears historyLoading.
+        var visibleSnap = rangeSnapshot(req6, ids: [6])
+        visibleSnap["hasOlder"] = true
+        visibleSnap["rangeStatus"] = "older_available"
+        await transport.event(visibleSnap, sequence: seq)
+        #expect(store.historyLoading.isEmpty)
+    }
+
+    @Test func generationOrBranchTurnoverDuringLocalHopAndOfflineReconnectClearsHistoryLoading() async throws {
+        let (store, transport) = setup()
+        store.activeConnection.setShowToolOutput(false)
+        store.activeConnection.hiddenToolHistoryDelayNanoseconds = 150_000_000
+        await transport.ready([runtime("a")])
+
+        // Seed 35 entries in SQLite cache (e1 visible, e2..e5 blank+tool, e6..e35 visible preview window)
+        // so offline history paging hits local disk pages and enters WAITING sleep.
+        let initialReq = try #require(transport.syncCommands.last)
+        var allEntries: [[String: Any]] = []
+        var allDisplay: [[String: Any]] = []
+        for i in 1...35 {
+            allEntries.append([
+                "entryId": "e\(i)",
+                "parentId": i > 1 ? "e\(i - 1)" as Any : NSNull(),
+                "type": "message",
+                "timestamp": "2026-10-29T00:00:00Z",
+                "data": [:],
+            ])
+            if (2...5).contains(i) {
+                allDisplay.append([
+                    "entryId": "e\(i)",
+                    "message": [
+                        "messageId": "m\(i)",
+                        "role": "assistant",
+                        "content": [["type": "tool_call", "toolCallId": "tc-\(i)", "toolName": "read"]],
+                        "timestamp": i,
+                    ],
+                ])
+            } else {
+                allDisplay.append([
+                    "entryId": "e\(i)",
+                    "message": message("m\(i)", text: "row \(i)"),
+                ])
+            }
+        }
+        var fullSeed = snapshot(initialReq, text: "seed")
+        fullSeed["entries"] = allEntries
+        fullSeed["display"] = ["projectionVersion": 3, "entries": allDisplay]
+        fullSeed["cursor"] = ["leafId": "e35"]
+        fullSeed["hasOlder"] = false
+        await transport.event(fullSeed, sequence: 1)
+
+        // Go offline and open the cached session (firstPage loads the latest 30 entries: e6..e35, hasOlder == true).
+        transport.state?(.offline, nil)
+        let session = SessionSummary(sessionId: "session-a", cwd: "/repo", createdAt: 0, modifiedAt: 0, messageCount: 35)
+        #expect(store.openCachedSession(session))
+        await store.waitForPendingEvents()
+        let cachedKey = "cached:session-a"
+        #expect(store.selectedRuntimeId == cachedKey)
+        #expect(store.hasOlderHistory[cachedKey] == true)
+
+        // Case A (P1-2.1): Trigger local history read, and immediately rotate branch before the local actor hop returns.
+        #expect(store.loadOlderHistory())
+        #expect(store.historyLoading.contains(cachedKey))
+        store.selectCachedBranch("e34")
+        await store.waitForPendingEvents()
+        #expect(!store.historyLoading.contains(cachedKey))
+
+        // Re-open cached session at e35 (where e2..e5 are tool-only) and trigger background reconnect (.secured)
+        // right while applyReadEffect / local hop is active (P1-2.2: historyGeneration changes without clearSyncs()).
+        #expect(store.openCachedSession(session))
+        await store.waitForPendingEvents()
+        #expect(store.hasOlderHistory[cachedKey] == true)
+        #expect(store.loadOlderHistory())
+        #expect(store.historyLoading.contains(cachedKey))
+        transport.state?(.secured, nil)
+        await store.waitForPendingEvents()
+        #expect(!store.historyLoading.contains(cachedKey))
+
+        // Also verify P3-1: a preview/isolated HostConnection with preferences == nil inherits OrbisDisplaySettings.shared.showToolOutput.
+        let previousShared = OrbisDisplaySettings.shared.showToolOutput
+        defer { OrbisDisplaySettings.shared.setShowToolOutput(previousShared) }
+        OrbisDisplaySettings.shared.setShowToolOutput(false)
+        let previewConn = HostConnection(secure: MemorySecureStore(), transport: TestTransport(), autoConnect: false, preferences: nil, isolated: true)
+        #expect(previewConn.showToolOutput == false)
+        previewConn.shutdown()
+    }
+
 }
 
 /// PERF-12: a keystroke used to publish the whole Host connection, re-rendering every mounted

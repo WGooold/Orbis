@@ -623,6 +623,15 @@ struct ChatPresentation {
     let toolResults: [String: ChatMessage]
 }
 
+enum OrbisAppearance: String, CaseIterable {
+    case mist, sage
+    static func migrate(_ defaults: UserDefaults = .standard) {
+        guard defaults.string(forKey: "orbis.appearance") == nil else { return }
+        defaults.set("mist", forKey: "orbis.appearance")
+        defaults.removeObject(forKey: "orbis.visualStyle")
+    }
+}
+
 enum OrbisChatPreferences {
     static let showToolOutputKey = "orbis.showToolOutput"
     static func showToolOutput(in defaults: UserDefaults? = .standard) -> Bool {
@@ -631,6 +640,38 @@ enum OrbisChatPreferences {
     }
     static func setShowToolOutput(_ enabled: Bool, in defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: showToolOutputKey)
+    }
+}
+
+/// Display preferences, read from defaults in one place (PERF-12). SwiftUI re-evaluates every
+/// `@AppStorage` property on any `UserDefaults.standard` write, whatever its key — a draft keystroke,
+/// a catalog cache — and re-renders the window from there. This publishes only when the appearance
+/// or color mode actually changes. Writers store to `UserDefaults.standard` directly.
+@MainActor final class OrbisDisplaySettings: ObservableObject {
+    static let shared = OrbisDisplaySettings()
+    @Published private(set) var appearance = ""
+    @Published private(set) var colorMode = ""
+    @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
+    private var observer: NSObjectProtocol?
+    private init() {
+        reload()
+        observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
+            // Defaults can change on any thread; the comparison and publication happen on main.
+            if Thread.isMainThread { MainActor.assumeIsolated { self?.reload() } }
+            else { DispatchQueue.main.async { self?.reload() } }
+        }
+    }
+    func setShowToolOutput(_ enabled: Bool) {
+        OrbisChatPreferences.setShowToolOutput(enabled)
+        if showToolOutput != enabled { showToolOutput = enabled }
+    }
+    private func reload() {
+        let appearance = UserDefaults.standard.string(forKey: "orbis.appearance") ?? OrbisAppearance.mist.rawValue
+        let colorMode = UserDefaults.standard.string(forKey: "orbis.colorMode") ?? "system"
+        let showToolOutput = OrbisChatPreferences.showToolOutput()
+        if appearance != self.appearance { self.appearance = appearance }
+        if colorMode != self.colorMode { self.colorMode = colorMode }
+        if showToolOutput != self.showToolOutput { self.showToolOutput = showToolOutput }
     }
 }
 
@@ -846,15 +887,18 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
     func isToolBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
         message.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
     }
+    func isSubstantiveNonToolBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        !isToolBlock(message, block) && (block.artifact != nil || block.type == "render" || block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    }
     func append(_ message: ChatMessage, _ start: Int, _ end: Int) {
         let slice = Array(message.content[start..<end])
-        let visible = showToolOutput ? slice : slice.filter { !isToolBlock(message, $0) }
+        let visible = showToolOutput ? slice : slice.filter { isSubstantiveNonToolBlock(message, $0) }
         if visible.isEmpty && (!message.content.isEmpty || (!showToolOutput && (message.role == "tool" || message.toolSummary != nil))) {
             if !showToolOutput && end == message.content.count { orphanCompleted.insert(message.messageId) }
             return
         }
         if cardId == nil {
-            let firstVisible = showToolOutput ? start : ((start..<end).first { !isToolBlock(message, message.content[$0]) } ?? start)
+            let firstVisible = showToolOutput ? start : ((start..<end).first { isSubstantiveNonToolBlock(message, message.content[$0]) } ?? start)
             cardId = partId(message, firstVisible)
         }
         if visible.count == message.content.count && (showToolOutput || message.toolSummary == nil) {
@@ -870,14 +914,14 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         if end == message.content.count { completed.insert(message.messageId) }
     }
     for message in messages {
-        if message.role == "user" { flush(); drainOrphanCompletedToLastRow(); rows.append(ChatRow(messages: [message])); continue }
+        if message.role == "user" { flush(); drainOrphanCompletedToLastRow(); orphanCompleted = []; rows.append(ChatRow(messages: [message])); continue }
         if !["assistant", "tool"].contains(message.role) || message.isError == true {
             flush(); append(message, 0, message.content.count); flush(); continue
         }
         var start = 0
         for (index, block) in message.content.enumerated() {
             let tool = isToolBlock(message, block)
-            if !tool && block.artifact == nil && (block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) { continue }
+            if !tool && !isSubstantiveNonToolBlock(message, block) { continue }
             let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             let knownStart = starts.contains(partId(message, index)) && (!pending.isEmpty || start < index)
             if knownStart || !tool && (hasTools || block.type == "thinking" && hasText || (!attachment && proseCount >= chatCardProseLimit)) {

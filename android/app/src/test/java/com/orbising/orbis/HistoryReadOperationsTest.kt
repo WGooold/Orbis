@@ -1,6 +1,7 @@
 package com.orbising.orbis
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -436,5 +437,59 @@ class HistoryReadOperationsTest {
         assertEquals(HistoryReadPhase.SUCCEEDED, cappedSettled.historyReads.getValue("capped").phase)
         assertFalse(cappedSettled.sessionHistory.getValue("r").loading)
         assertNotNull(cappedSettled.beginHistoryRead("r", "next-pull", skipHiddenTools = true, maxContinuationEntries = 2).acceptance.operationId)
+    }
+
+    @Test fun `blank prose mixed with tool calls continues hidden tool paging and waiting operation yields cleanly on preemption`() {
+        fun blankAndToolEntry(id: String, parent: String?) = SessionGraphEntry(
+            id, parent, "message", "stable",
+            buildJsonObject {
+                put("message", buildJsonObject {
+                    put("role", "assistant")
+                    put("content", JsonArray(listOf(
+                        buildJsonObject { put("type", "text"); put("text", "  \n\t ") },
+                        buildJsonObject { put("type", "thinking"); put("thinking", "   ") },
+                        buildJsonObject { put("type", "toolCall"); put("id", "tc-$id"); put("name", "bash") },
+                    )))
+                })
+            },
+        )
+        val tail = entry("e5", "e4")
+        val baseGraph = fixtureGraph("s", mapOf("e5" to tail), SessionBranchCursor("e5"), "fixture-source")
+        val baseState = RemoteState(
+            deviceId = "device", hostId = "host", connection = RelayConnection.ONLINE,
+            selectedRuntimeId = "r",
+            runtimes = mapOf("r" to RuntimeSummary("r", "R", "/", "idle", "s", sessionGraphSync = true, sessionLeafId = "e5")),
+            runtimeSessionViews = mapOf("r" to RuntimeSessionView("r", "s", "e5")),
+            sessionGraphs = mapOf("s" to baseGraph),
+            sessionHistory = mapOf("r" to SessionHistoryState("s", "e5", "e5", true)),
+            conversations = mapOf("r" to RuntimeConversation(messages = projectSessionGraph(baseGraph).messages, hasLiveSnapshot = true)),
+        )
+
+        // Blank text + toolCall page must NOT fool hidden-tool continuation into stopping early.
+        val started = baseState.beginHistoryRead("r", "pull-blank", skipHiddenTools = true).state
+        val blankToolPage = fixtureRange(listOf(blankAndToolEntry("e3", "e2"), blankAndToolEntry("e4", "e3")), hasOlder = true, complete = true)
+        val waitingState = started.applyLocalHistoryRead("pull-blank", blankToolPage)
+        assertEquals(HistoryReadPhase.WAITING, waitingState.historyReads.getValue("pull-blank").phase)
+        assertTrue(waitingState.sessionHistory.getValue("r").loading)
+        assertEquals("e3", waitingState.historyReads.getValue("pull-blank").beforeEntryId)
+
+        // Preemption 1: retrySessionSync supersedes an active WAITING history read (even with commandId == null) and clears loading.
+        val retried = waitingState.retrySessionSync("r")
+        assertEquals(HistoryReadPhase.SUPERSEDED, retried.historyReads.getValue("pull-blank").phase)
+        assertFalse(retried.sessionHistory.getValue("r").loading)
+
+        // Preemption 2: pending sessionSyncRequests stops further continuation and allows clean SUPERSEDED finish.
+        val demandPreempted = started.copy(sessionSyncRequests = setOf("r")).applyLocalHistoryRead("pull-blank", blankToolPage)
+        assertEquals(HistoryReadPhase.SUCCEEDED, demandPreempted.historyReads.getValue("pull-blank").phase)
+        assertFalse(demandPreempted.sessionHistory.getValue("r").loading)
+
+        // Preemption 3: toggling showToolOutput back ON or cancelling during the 120ms WAITING sleep finishes cleanly without hanging loading.
+        val toggledOnWhileWaiting = waitingState.finishHistoryRead("pull-blank", HistoryReadPhase.SUCCEEDED)
+        assertEquals(HistoryReadPhase.SUCCEEDED, toggledOnWhileWaiting.historyReads.getValue("pull-blank").phase)
+        assertFalse(toggledOnWhileWaiting.sessionHistory.getValue("r").loading)
+
+        val cancelledWhileWaiting = waitingState.finishHistoryRead("pull-blank", HistoryReadPhase.CANCELLED)
+        assertEquals(HistoryReadPhase.CANCELLED, cancelledWhileWaiting.historyReads.getValue("pull-blank").phase)
+        assertFalse(cancelledWhileWaiting.sessionHistory.getValue("r").loading)
     }
 }

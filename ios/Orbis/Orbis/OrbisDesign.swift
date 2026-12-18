@@ -48,15 +48,6 @@ import UIKit
 // Shared with Android's OrbisTheme / Neumorph: one continuous base, raised
 // actions and cards, recessed inputs and single-choice controls. Batch selection
 // adds a tint and outline without changing depth. All distances are points.
-enum OrbisAppearance: String, CaseIterable {
-    case mist, sage
-    static func migrate(_ defaults: UserDefaults = .standard) {
-        guard defaults.string(forKey: "orbis.appearance") == nil else { return }
-        defaults.set("mist", forKey: "orbis.appearance")
-        defaults.removeObject(forKey: "orbis.visualStyle")
-    }
-}
-
 private struct OrbisAppearanceKey: EnvironmentKey { static let defaultValue = OrbisAppearance.mist.rawValue }
 private struct OrbisColorModeKey: EnvironmentKey { static let defaultValue = "system" }
 private struct OrbisShowToolOutputKey: EnvironmentKey { static let defaultValue = true }
@@ -91,38 +82,6 @@ extension EnvironmentValues {
     var orbisPersistentDirectory: Bool {
         get { self[OrbisPersistentDirectoryKey.self] }
         set { self[OrbisPersistentDirectoryKey.self] = newValue }
-    }
-}
-
-/// Display preferences, read from defaults in one place (PERF-12). SwiftUI re-evaluates every
-/// `@AppStorage` property on any `UserDefaults.standard` write, whatever its key — a draft keystroke,
-/// a catalog cache — and re-renders the window from there. This publishes only when the appearance
-/// or color mode actually changes. Writers store to `UserDefaults.standard` directly.
-@MainActor final class OrbisDisplaySettings: ObservableObject {
-    static let shared = OrbisDisplaySettings()
-    @Published private(set) var appearance = ""
-    @Published private(set) var colorMode = ""
-    @Published private(set) var showToolOutput = OrbisChatPreferences.showToolOutput()
-    private var observer: NSObjectProtocol?
-    private init() {
-        reload()
-        observer = NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: nil) { [weak self] _ in
-            // Defaults can change on any thread; the comparison and publication happen on main.
-            if Thread.isMainThread { MainActor.assumeIsolated { self?.reload() } }
-            else { DispatchQueue.main.async { self?.reload() } }
-        }
-    }
-    func setShowToolOutput(_ enabled: Bool) {
-        OrbisChatPreferences.setShowToolOutput(enabled)
-        if showToolOutput != enabled { showToolOutput = enabled }
-    }
-    private func reload() {
-        let appearance = UserDefaults.standard.string(forKey: "orbis.appearance") ?? OrbisAppearance.mist.rawValue
-        let colorMode = UserDefaults.standard.string(forKey: "orbis.colorMode") ?? "system"
-        let showToolOutput = OrbisChatPreferences.showToolOutput()
-        if appearance != self.appearance { self.appearance = appearance }
-        if colorMode != self.colorMode { self.colorMode = colorMode }
-        if showToolOutput != self.showToolOutput { self.showToolOutput = showToolOutput }
     }
 }
 
