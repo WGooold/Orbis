@@ -182,6 +182,7 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 当前环境与授权",
     "- 派工与调参严格遵守工具说明：按用户语义传 agentKind / model / thinking（不猜原生 ID、不写入提示词代替、不得自行换引擎或降档）；设启动权限先查 worker_launch_options 再传 launchPermissions，运行中调参用 worker_settings，首句配置受阻用 retry_worker_configuration。",
+    "- AGY 权限（`ask` 逐次确认、`auto-edit` 自动批准编辑、`auto-tools` 自动批准工具含命令）是工具/命令审批策略，不是文件系统只读沙箱；派 AGY 执行只读调研或只读审查（readOnly=true）仍需运行 `git diff`、测试等只读命令，若不通过 launchPermissions 将 `agy-tool-approval` 设为 `auto-tools` 会每条命令弹出确认。在已开启审批委托/授权边界内派 AGY 干活或只读审查时，先查 worker_launch_options 并按需把 `agy-tool-approval` 设为 `auto-tools`；只读任务禁止改仓库的约束由任务提示词和事后 diff 核验保证（不构成额外越界授权）。",
     `- Bot：${input.botId}；个人目录：${input.homeDir}；可调度 Agent：${agentsLine}。`,
     boundDirs.length
       ? `- 仅限以下项目，严禁越界读写或派工：${boundDirs.join("、")}。`

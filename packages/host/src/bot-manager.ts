@@ -43,7 +43,7 @@ import {
   type SessionConfigurationCatalog,
   type SessionConfigurationValues,
 } from "@orbis/protocol";
-import { isAgyApprovalMode } from "./agy-permissions.js";
+import { AGY_APPROVAL_SETTING, isAgyApprovalMode } from "./agy-permissions.js";
 import type { AgyRuntime } from "./agy-runtime.js";
 import { BOT_ENGINE_LABELS, type BotEngineAdapter } from "./bot-engine.js";
 import { BotManagedAgySession } from "./bot-managed-agy.js";
@@ -3496,7 +3496,10 @@ export class BotManager {
         if (typeof settingId !== "string" || !settingId || settingId in permissions || typeof value !== "string" || !value) throw new BotError("启动权限重复或无效");
         permissions[settingId] = value;
       }
-      if (readOnly && (!isCodexKind(agentKind) || Object.keys(permissions).length !== 1 || permissions.sandbox !== "readOnly")) throw new BotError("不得覆盖只读派工保护");
+      const allowsReadOnlyLaunch =
+        (isCodexKind(agentKind) && Object.keys(permissions).length === 1 && permissions.sandbox === "readOnly") ||
+        (agentKind === "agy" && Object.keys(permissions).length === 1 && AGY_APPROVAL_SETTING in permissions);
+      if (readOnly && !allowsReadOnlyLaunch) throw new BotError("不得覆盖只读派工保护");
       const path = realpathSync(rawExplicitCwd ?? repoPath);
       const catalog = await this.#workerCatalog(ledger, agentKind, path);
       validateSessionConfiguration(catalog, { permissions });
