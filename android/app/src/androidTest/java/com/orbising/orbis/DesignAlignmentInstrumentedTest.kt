@@ -5,6 +5,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -52,6 +54,39 @@ class DesignAlignmentInstrumentedTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         File(context.getExternalFilesDir(null), "design-$name.png").outputStream().use {
             compose.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG,100,it)
+        }
+    }
+
+    // S07/S34: the real pairing well must render contrast ink across its 52dp slot.
+    @Test fun pairingBrandMarkHasContrastAndFullSizeInBothAppearances() {
+        val app = IsolatedTestApplication(androidx.test.core.app.ApplicationProvider.getApplicationContext(), "design-pairing")
+        val owner = androidx.lifecycle.ViewModelStore()
+        val model = RemoteViewModel(app).also { owner.put("pairing", it) }
+        var dark by mutableStateOf(false)
+        try {
+            compose.setContent {
+                OrbisTheme(darkTheme = dark) { RemoteApp(RemoteState(), emptyList(), null, false, model) }
+            }
+            val mark = compose.onNodeWithContentDescription("Orbis").assertIsDisplayed()
+            listOf(false, true).forEach { isDark ->
+                compose.runOnIdle { dark = isDark }
+                val pixels = mark.captureToImage().toPixelMap()
+                val background = pixels[0, 0].luminance()
+                var minX = pixels.width
+                var maxX = -1
+                var count = 0
+                for (y in 0 until pixels.height) for (x in 0 until pixels.width) {
+                    val ink = pixels[x, y].luminance()
+                    val ratio = if (isDark) (ink + 0.05f) / (background + 0.05f) else (background + 0.05f) / (ink + 0.05f)
+                    if (ratio >= 4.5f) { minX = minOf(minX, x); maxX = maxOf(maxX, x); count++ }
+                }
+                assertTrue("the glyph must be visible in dark=$isDark", count > pixels.width * pixels.height * 0.15f)
+                assertTrue("the glyph must fill its optical slot", maxX - minX + 1 > pixels.width * 0.90f)
+                capture(if (isDark) "icon-pairing-dark" else "icon-pairing-light")
+            }
+        } finally {
+            compose.runOnIdle { owner.clear() }
+            app.dispose()
         }
     }
 

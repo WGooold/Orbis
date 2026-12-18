@@ -80,6 +80,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -430,6 +432,7 @@ internal fun OrbisBotCharacterAvatar(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalOrbisPalette.current
+    val treatment = OrbisBotAvatarTreatment(LocalOrbisDarkTheme.current, size, status, selected)
     val resolvedRing = if (ringColor == Color.Unspecified) palette.material.base else ringColor
     val dotColor = when (status) {
         "needs_you" -> palette.warning
@@ -437,7 +440,7 @@ internal fun OrbisBotCharacterAvatar(
         "failed" -> palette.danger
         else -> palette.faint
     }
-    val shouldAnimate = animated && status != "offline" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+    val shouldAnimate = animated && !treatment.offline && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
     val context = LocalContext.current
     val rawRes = botAvatarAnimatedRawRes(avatarId)
     var animatedDrawable by remember(rawRes, shouldAnimate) { mutableStateOf<AnimatedImageDrawable?>(null) }
@@ -471,10 +474,14 @@ internal fun OrbisBotCharacterAvatar(
 
     val avatarRadius = if (size >= 44.dp) 12.dp else 8.dp
     val avatarShape = RoundedCornerShape(avatarRadius)
-    val borderModifier = if (selected) {
-        Modifier.border(2.5.dp, palette.accent, avatarShape)
-    } else {
-        Modifier
+    val borderModifier = when {
+        selected -> Modifier.border(2.5.dp, palette.accent, avatarShape)
+        treatment.outlineWidth > 0.dp -> Modifier.border(treatment.outlineWidth, palette.faint, avatarShape)
+        else -> Modifier
+    }
+    val colorFilter = remember(treatment.saturation) {
+        if (treatment.saturation < 1f) ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(treatment.saturation) })
+        else null
     }
 
     Box(
@@ -495,18 +502,21 @@ internal fun OrbisBotCharacterAvatar(
                         view.setImageDrawable(activeDrawable)
                         activeDrawable.start()
                     }
-                    view.alpha = if (status == "offline") 0.52f else 1f
                 },
                 modifier = Modifier.fillMaxSize().clip(avatarShape).then(borderModifier),
             )
         } else {
-            Image(
-                painter = painterResource(botAvatarDrawableRes(avatarId)),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                alpha = if (status == "offline") 0.52f else 1f,
-                modifier = Modifier.fillMaxSize().clip(avatarShape).then(borderModifier),
-            )
+            // Keep the silhouette at full strength while toning down the artwork.
+            Box(Modifier.fillMaxSize().clip(avatarShape).then(borderModifier)) {
+                Image(
+                    painter = painterResource(botAvatarDrawableRes(avatarId)),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    alpha = treatment.imageAlpha,
+                    colorFilter = colorFilter,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         if (showStatusDot && status != "idle") {
             val dotSize = maxOf(9.dp, size * 0.27f)
@@ -533,8 +543,10 @@ internal fun OrbisBotStatusDot(status: String, palette: OrbisPalette) {
     val hollow = status == "idle" || status == "offline"
     Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
         Canvas(Modifier.size(8.dp)) {
-            if (hollow) drawCircle(color = dotColor, style = Stroke(width = 1.5.dp.toPx()))
-            else drawCircle(color = dotColor)
+            if (hollow) {
+                val stroke = OrbisIconLegibility.statusStroke.toPx()
+                drawCircle(palette.controlOutline, radius = (size.minDimension - stroke) / 2, style = Stroke(stroke))
+            } else drawCircle(color = dotColor)
         }
     }
 }

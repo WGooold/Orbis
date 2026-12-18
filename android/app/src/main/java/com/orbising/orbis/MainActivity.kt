@@ -190,6 +190,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
@@ -1260,6 +1261,7 @@ private fun PairingScreen(
     importCount: Int = 0,
     onOpenImports: () -> Unit = {},
 ) {
+    val palette = LocalOrbisPalette.current
     var scannerOpen by remember { mutableStateOf(false) }
     var manualOpen by remember { mutableStateOf(false) }
     var manualCode by remember { mutableStateOf("") }
@@ -1304,8 +1306,9 @@ private fun PairingScreen(
             NeumorphSurface(Modifier.size(76.dp), shape = RoundedCornerShape(20.dp), style = NeumorphStyle.Pressed) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Image(
-                        painter = painterResource(R.drawable.orbis_mark),
+                        painter = painterResource(R.drawable.orbis_pairing_mark),
                         contentDescription = "Orbis",
+                        colorFilter = ColorFilter.tint(palette.ink),
                         modifier = Modifier.size(52.dp),
                     )
                 }

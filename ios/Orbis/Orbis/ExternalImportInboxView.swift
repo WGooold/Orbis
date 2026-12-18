@@ -660,8 +660,8 @@ struct ExternalImportInboxView: View {
             }.frame(maxWidth: .infinity, alignment: .leading)
             if indicator {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(selected ? palette.accent : palette.faint.opacity(0.55))
+                    .font(.system(size: 20, weight: selected ? .regular : .semibold))
+                    .foregroundStyle(selected ? palette.accent : palette.controlOutline)
                     .accessibilityHidden(true)
             }
         }

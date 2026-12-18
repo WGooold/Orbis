@@ -1049,6 +1049,7 @@ final class OrbisUITests: XCTestCase {
 
             let drawerBtn = app.buttons["orbis-bot-drawer-btn"]
             XCTAssertTrue(drawerBtn.waitForExistence(timeout: 8))
+            if name == "light" || name == "dark" { settle(); capture("icon-bot-topbar-\(name)", app: app) }
             drawerBtn.tap()
 
             let drawer = app.descendants(matching: .any)["orbis-bot-drawer"].firstMatch
@@ -1902,6 +1903,42 @@ final class OrbisUITests: XCTestCase {
         capture("draft-config-full-model-and-thinking", app: app)
         thinking.tap()
         XCTAssertTrue(app.staticTexts["思考深度"].waitForExistence(timeout: 3))
+    }
+
+    // S07/S34: inspect the real pairing glyph, not merely the size of its image frame.
+    func testPairingBrandMarkHasContrastAndFullSizeInBothAppearances() throws {
+        for dark in [false, true] {
+            let app = launch("pairing", dark: dark, arguments: ["--preview-reset-design", "--preview-reduce-motion"])
+            defer { app.terminate() }
+            let mark = app.images["pairing-brand-mark"]
+            XCTAssertTrue(mark.waitForExistence(timeout: 6))
+            settle()
+            let image = try XCTUnwrap(mark.screenshot().image.cgImage)
+            let width = image.width, height = image.height
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            let rgb = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+            let context = try XCTUnwrap(CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: width * 4, space: rgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            func luminance(_ offset: Int) -> Double {
+                [0.2126, 0.7152, 0.0722].enumerated().reduce(0) { sum, channel in
+                    let v = Double(pixels[offset + channel.offset]) / 255
+                    return sum + channel.element * (v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4))
+                }
+            }
+            let background = luminance(0)
+            var minX = width, maxX = -1, count = 0
+            for y in 0..<height {
+                for x in 0..<width {
+                    let ink = luminance((y * width + x) * 4)
+                    let contrast = dark ? (ink + 0.05) / (background + 0.05) : (background + 0.05) / (ink + 0.05)
+                    if contrast >= 4.5 { minX = min(minX, x); maxX = max(maxX, x); count += 1 }
+                }
+            }
+            XCTAssertGreaterThan(Double(count) / Double(width * height), 0.15)
+            XCTAssertGreaterThan(Double(maxX - minX + 1) / Double(width) * mark.frame.width, 47)
+            capture(dark ? "icon-pairing-dark" : "icon-pairing-light", app: app)
+        }
     }
 
     func testPairingExplanationOnlyOpensFromTitleInfo() {
