@@ -3383,7 +3383,15 @@ export class DesktopRuntime {
     this.cancelInstall();
     await this.#installationTask?.catch(() => {});
     if (this.#poll) clearInterval(this.#poll);
-    await Promise.all([this.#usage.close(), this.stop(), this.#claudeDetection, this.#claudeLatestCheck, this.#claudeIntegrationTask, this.#routing]);
+    await Promise.all([
+      this.#usage.close(),
+      this.stop(),
+      this.#bot.dispose().catch(() => undefined),
+      this.#claudeDetection,
+      this.#claudeLatestCheck,
+      this.#claudeIntegrationTask,
+      this.#routing,
+    ]);
     await this.#providers.closeRouting();
     this.#tokenUsage.close();
   }

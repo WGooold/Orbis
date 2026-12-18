@@ -27,7 +27,7 @@ import {
 } from "./shared-workspace.js";
 export * from "./shared-workspace.js";
 import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
-import { BotRuntimeRoleSchema, HostBotReadSchema, HostBotCreateSchema, HostBotDeleteSchema, HostBotOpenSchema, HostBotConfigureSchema, HostBotItemDismissSchema, HostBotResetSchema, HostBotWatchSchema, HostBotRespondSchema, HostBotDecisionRespondSchema, HostBotControlSchema, HostBotUpdateSchema } from "./host-bot.js";
+import { BotRuntimeRoleSchema, HostBotReadSchema, HostBotCreateSchema, HostBotDeleteSchema, HostBotOpenSchema, HostBotConfigureSchema, HostBotItemDismissSchema, HostBotResetSchema, HostBotWatchSchema, HostBotRespondSchema, HostBotDecisionRespondSchema, HostBotControlSchema, HostBotConnectorUpsertSchema, HostBotConnectorRemoveSchema, HostBotConnectorTestSchema, HostBotUpdateSchema } from "./host-bot.js";
 import { DshDesktopAttachSchema } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
@@ -1376,6 +1376,9 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   HostBotRespondSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotDecisionRespondSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostBotControlSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotConnectorUpsertSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotConnectorRemoveSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostBotConnectorTestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.catalog.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),
   CatalogQueryRequestSchema.safeExtend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   z.strictObject({ type: z.literal("session.history.capabilities.request"), protocolVersion: z.literal(PROTOCOL_VERSION), requestId: z.string().min(1).max(128) }),

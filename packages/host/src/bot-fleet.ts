@@ -5,6 +5,11 @@ import {
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
   isBotRuntimeId,
+  type BotConnectorAccessPolicy,
+  type BotConnectorId,
+  type BotConnectorPublicConfig,
+  type BotConnectorSecretPatch,
+  type BotConnectorTestResult,
   type BotEngineKind,
   type BotSummary,
   type BotTemplate,
@@ -145,10 +150,8 @@ export class BotFleetManager {
     }
   }
 
-  dispose(): void {
-    for (const manager of this.#managers.values()) {
-      manager.dispose();
-    }
+  async dispose(): Promise<void> {
+    await Promise.all([...this.#managers.values()].map((manager) => manager.dispose()));
   }
 
   async warmup(): Promise<void> {
@@ -222,6 +225,7 @@ export class BotFleetManager {
       runningCount: snap.runningCount,
       needsYouCount: snap.needsYouCount,
       asyncDecisionCount: snap.asyncDecisions?.length ?? 0,
+      connectorCount: snap.connectors?.filter((c) => c.enabled).length ?? 0,
       updatedAt: Date.now(),
       isDefault: snap.isDefault ?? (snap.botId === ORBIS_DEFAULT_BOT_ID),
       projectDirs: snap.projectDirs ?? [],
@@ -472,6 +476,7 @@ export class BotFleetManager {
     this.#registry.bots = this.#registry.bots.filter((entry) => entry.id !== id);
     await writeAtomicJson(this.#registryPath, this.#registry);
     await rm(join(this.#botsDir, id), { recursive: true, force: true }).catch(() => {});
+    await rm(join(this.#stateDir, "connector-vault", id), { recursive: true, force: true }).catch(() => {});
 
     const fallback = await this.read(ORBIS_DEFAULT_BOT_ID);
     this.#callbacks?.onChanged?.(fallback);
@@ -581,6 +586,80 @@ export class BotFleetManager {
     const res = await manager.handleControl(input);
     const enriched = await this.enrichSnapshot(res.snapshot);
     return { ...res, snapshot: enriched };
+  }
+
+  async upsertConnector(input: {
+    botId?: string;
+    expectedRevision?: number;
+    connectorId?: BotConnectorId;
+    label?: string;
+    enabled?: boolean;
+    config: BotConnectorPublicConfig;
+    access?: BotConnectorAccessPolicy;
+    secrets?: BotConnectorSecretPatch;
+    rotateSigningSecret?: boolean;
+  }): Promise<{
+    status: HostBotResultStatus;
+    message?: string;
+    generatedSigningSecret?: string;
+    snapshot: HostBotSnapshot;
+  }> {
+    const { botId, ...rest } = input;
+    const manager = await this.getManager(botId);
+    const res = await manager.upsertConnector(rest);
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    if (res.status === "applied") this.#emit(enriched);
+    return { ...res, snapshot: enriched };
+  }
+
+  async removeConnector(input: {
+    botId?: string;
+    expectedRevision?: number;
+    connectorId: BotConnectorId;
+  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const { botId, ...rest } = input;
+    const manager = await this.getManager(botId);
+    const res = await manager.removeConnector(rest);
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    if (res.status === "applied") this.#emit(enriched);
+    return { ...res, snapshot: enriched };
+  }
+
+  async testConnector(input: {
+    botId?: string;
+    connectorId?: BotConnectorId;
+    config?: BotConnectorPublicConfig;
+    secrets?: BotConnectorSecretPatch;
+  }): Promise<{
+    status: HostBotResultStatus;
+    message: string;
+    connectorTest: BotConnectorTestResult;
+    snapshot: HostBotSnapshot;
+  }> {
+    const { botId, ...rest } = input;
+    const manager = await this.getManager(botId);
+    const res = await manager.testConnector(rest);
+    const enriched = await this.enrichSnapshot(res.snapshot);
+    return { ...res, snapshot: enriched };
+  }
+
+  async dispatchWebhook(input: {
+    botId: string;
+    connectorId: BotConnectorId;
+    headers: Record<string, string | string[] | undefined>;
+    rawBody: Buffer;
+    receivedAt?: number;
+  }): Promise<{ status: number; body: Record<string, unknown> }> {
+    const manager = await this.resolveManager(input.botId);
+    if (!manager) {
+      return { status: 404, body: { ok: false, error: "unknown_bot" } };
+    }
+    return manager.dispatchWebhook({
+      connectorId: input.connectorId,
+      headers: input.headers,
+      rawBody: input.rawBody,
+      ...(input.receivedAt !== undefined ? { receivedAt: input.receivedAt } : {}),
+    });
   }
 
   ownsBotRuntime(runtimeId: string): boolean {

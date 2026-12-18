@@ -476,6 +476,13 @@ describe("bot-mcp-server", () => {
       listSkillCatalog: noop,
       installSkill: noop,
       toggleSkill: noop,
+      listConnectors: noop,
+      connectorSendMessage: noop,
+      emailListMessages: noop,
+      emailReadMessage: noop,
+      emailCreateDraft: noop,
+      emailSendMessage: noop,
+      feishuReadDocument: noop,
     };
     const generatedTools = createBotForemanTools(fullCallbacks);
     const generatedNames = generatedTools.map((t) => t.name);

@@ -28,7 +28,7 @@ import { ToolContentReadError, type ToolContentReader, type ToolContentStore } f
 import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import { buildSegmentedStandbyEntries } from "./bot-engine.js";
-import { normalizeBackgroundAssistantText } from "./session-profile.js";
+import { normalizeBackgroundAssistantText, type ManagedSessionTurnOutcome } from "./session-profile.js";
 import type {
   BotEngineAdapter,
   BotEngineCapabilities,
@@ -38,6 +38,7 @@ import type {
   BotManagedSessionHost,
 } from "./bot-engine.js";
 import type { BotNotice } from "./bot-background-events.js";
+import type { ActiveTurnConnectorContext } from "./bot-connectors/connector-runtime.js";
 import type { BotManager } from "./bot-manager.js";
 import { botPromptWithAttachments } from "./bot-user-message.js";
 import { withUploadedAttachments } from "./user-attachment-references.js";
@@ -780,7 +781,13 @@ export class BotForemanBackend {
   async submitPrompt(
     botId: string,
     promptText: string,
-    options?: { displayText?: string; delivery?: DeliveryMode; directOwner?: boolean; silentTrigger?: boolean },
+    options?: {
+      displayText?: string;
+      delivery?: DeliveryMode;
+      directOwner?: boolean;
+      silentTrigger?: boolean;
+      attachments?: readonly string[];
+    },
   ): Promise<boolean> {
     const online = await this.ensureBotOnline(botId);
     if (!online) return false;
@@ -794,6 +801,7 @@ export class BotForemanBackend {
         messageId: `bot-prompt:${randomUUID()}`,
         displayText: visibleText,
         rawPrompt: promptText,
+        ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
         delivery: options?.delivery ?? (session.managed.isRunning() ? "followUp" : undefined),
         isBackground: !options?.directOwner,
         silentUserBubble: options?.silentTrigger === true,
@@ -837,6 +845,53 @@ export class BotForemanBackend {
       options?.displayText ? promptText : undefined,
     );
     return true;
+  }
+
+  /**
+   * ADR-0117: Submits an inbound connector turn through the live Foreman session (synchronizing
+   * attachments & chat stream across mobile/desktop) and awaits the final turn outcome text.
+   */
+  async submitPromptAndWait(
+    botId: string,
+    promptText: string,
+    options?: {
+      displayText?: string;
+      delivery?: DeliveryMode;
+      directOwner?: boolean;
+      silentTrigger?: boolean;
+      attachments?: readonly string[];
+      connectorTurn?: ActiveTurnConnectorContext;
+    },
+  ): Promise<ManagedSessionTurnOutcome> {
+    const online = await this.ensureBotOnline(botId);
+    if (!online) {
+      return { ok: false, outcome: "error", text: "", errorMessage: "bot_offline" };
+    }
+    const session = this.#active.get(online.runtimeId);
+    if (!session) {
+      return { ok: false, outcome: "error", text: "", errorMessage: "bot_offline" };
+    }
+    const visibleText = (options?.displayText ?? promptText).trim();
+    if (!visibleText) {
+      return { ok: false, outcome: "error", text: "", errorMessage: "empty_prompt" };
+    }
+    if (session.managed) {
+      return this.#runManagedPromptWithOutcome(session, {
+        messageId: `bot-connector:${randomUUID()}`,
+        displayText: visibleText,
+        rawPrompt: promptText,
+        ...(options?.attachments?.length ? { attachments: options.attachments } : {}),
+        ...(options?.connectorTurn ? { connectorTurn: options.connectorTurn } : {}),
+        delivery: options?.delivery ?? (session.managed.isRunning() ? "followUp" : undefined),
+        isBackground: !options?.directOwner,
+        silentUserBubble: options?.silentTrigger === true,
+      });
+    }
+    return options?.connectorTurn
+      ? session.manager.connectorRuntime.runWithTurnContext(options.connectorTurn, () =>
+          session.manager.promptFromBackground(promptText),
+        )
+      : session.manager.promptFromBackground(promptText);
   }
 
   async stop(): Promise<void> {
@@ -1724,8 +1779,27 @@ export class BotForemanBackend {
       readonly silentUserBubble: boolean;
     },
   ): Promise<void> {
+    return this.#runManagedPromptWithOutcome(session, params).then(() => undefined);
+  }
+
+  #runManagedPromptWithOutcome(
+    session: ActiveBotSession,
+    params: {
+      readonly commandId?: string | undefined;
+      readonly messageId?: string | undefined;
+      readonly displayText: string;
+      readonly rawPrompt: string;
+      readonly attachments?: readonly string[] | undefined;
+      readonly connectorTurn?: ActiveTurnConnectorContext | undefined;
+      readonly delivery?: DeliveryMode | undefined;
+      readonly isBackground: boolean;
+      readonly silentUserBubble: boolean;
+    },
+  ): Promise<ManagedSessionTurnOutcome> {
     const managed = session.managed;
-    if (!managed) return Promise.resolve();
+    if (!managed) {
+      return Promise.resolve({ ok: false, outcome: "error", text: "", errorMessage: "bot_offline" });
+    }
     const pending = managed.submitPrompt({
       commandId: params.commandId,
       messageId: params.messageId,
@@ -1753,6 +1827,7 @@ export class BotForemanBackend {
           isBackground: params.isBackground,
           displayText: params.displayText,
           rawPrompt: botPromptWithAttachments(basePrompt, params.attachments, nonImagePaths),
+          ...(params.connectorTurn ? { connectorTurn: params.connectorTurn } : {}),
         });
         if (!prepared.ok) {
           return {
@@ -1773,8 +1848,14 @@ export class BotForemanBackend {
     return pending
       .then((outcome) => {
         cancelled = outcome.outcome === "aborted";
+        return outcome;
       })
-      .catch(() => undefined)
+      .catch((err): ManagedSessionTurnOutcome => ({
+        ok: false,
+        outcome: "error",
+        text: "",
+        errorMessage: err instanceof Error ? err.message : String(err),
+      }))
       .finally(() => {
         if (!this.#stopped && this.#active.get(session.runtimeId) === session && !managed.isRunning()) {
           void session.manager.drainPendingNotices({ cancelled });
