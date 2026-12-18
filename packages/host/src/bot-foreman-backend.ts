@@ -28,7 +28,7 @@ import { ToolContentReadError, type ToolContentReader, type ToolContentStore } f
 import type { CommandDispatch } from "./agent-backend.js";
 import type { BotCoreTranscriptMessage } from "./bot-core-engine.js";
 import { buildSegmentedStandbyEntries } from "./bot-engine.js";
-import { normalizeBackgroundAssistantText } from "./session-profile.js";
+import { normalizeBackgroundAssistantText, type ManagedSessionTurnOutcome } from "./session-profile.js";
 import type {
   BotEngineAdapter,
   BotEngineCapabilities,
@@ -837,6 +837,40 @@ export class BotForemanBackend {
       options?.displayText ? promptText : undefined,
     );
     return true;
+  }
+
+  async runBackgroundPrompt(
+    botId: string,
+    promptText: string,
+    options?: { displayText?: string; silentTrigger?: boolean },
+  ): Promise<{ ok: boolean; text: string; errorMessage?: string }> {
+    const online = await this.ensureBotOnline(botId);
+    if (!online) return { ok: false, text: "", errorMessage: "Bot 后台会话未就绪" };
+    const session = this.#active.get(online.runtimeId);
+    if (!session) return { ok: false, text: "", errorMessage: "Bot 后台会话离线" };
+    const visibleText = (options?.displayText ?? promptText).trim();
+    if (!visibleText) return { ok: false, text: "", errorMessage: "定时唤醒内容为空" };
+    if (session.managed) {
+      const outcome = await this.#runManagedPrompt(session, {
+        messageId: `bot-sched:${randomUUID()}`,
+        displayText: visibleText,
+        rawPrompt: promptText,
+        delivery: session.managed.isRunning() ? "followUp" : undefined,
+        isBackground: true,
+        silentUserBubble: options?.silentTrigger !== false,
+      });
+      return {
+        ok: outcome.ok,
+        text: outcome.text,
+        ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+      };
+    }
+    const res = await session.manager.promptFromBackground(promptText);
+    return {
+      ok: res.ok,
+      text: res.text,
+      ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+    };
   }
 
   async stop(): Promise<void> {
@@ -1723,9 +1757,11 @@ export class BotForemanBackend {
       readonly isBackground: boolean;
       readonly silentUserBubble: boolean;
     },
-  ): Promise<void> {
+  ): Promise<ManagedSessionTurnOutcome> {
     const managed = session.managed;
-    if (!managed) return Promise.resolve();
+    if (!managed) {
+      return Promise.resolve({ ok: false, text: "", outcome: "error", errorMessage: "managed_session_unavailable" });
+    }
     const pending = managed.submitPrompt({
       commandId: params.commandId,
       messageId: params.messageId,
@@ -1773,8 +1809,14 @@ export class BotForemanBackend {
     return pending
       .then((outcome) => {
         cancelled = outcome.outcome === "aborted";
+        return outcome;
       })
-      .catch(() => undefined)
+      .catch((err): ManagedSessionTurnOutcome => ({
+        ok: false,
+        text: "",
+        outcome: "error",
+        errorMessage: err instanceof Error ? err.message : String(err),
+      }))
       .finally(() => {
         if (!this.#stopped && this.#active.get(session.runtimeId) === session && !managed.isRunning()) {
           void session.manager.drainPendingNotices({ cancelled });

@@ -398,6 +398,10 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         force: Boolean? = null,
         agentKind: String? = null,
     ) = active()?.controlHostBot(action, itemId, groupId, nodeId, memoryEntry, force, agentKind)
+    fun upsertBotSchedule(draft: BotScheduleUpsertDraft, botId: String? = null) = active()?.upsertBotSchedule(draft, botId)
+    fun toggleBotSchedule(scheduleId: String, enabled: Boolean, botId: String? = null) = active()?.toggleBotSchedule(scheduleId, enabled, botId)
+    fun deleteBotSchedule(scheduleId: String, botId: String? = null) = active()?.deleteBotSchedule(scheduleId, botId)
+    fun runBotScheduleNow(scheduleId: String, botId: String? = null) = active()?.runBotScheduleNow(scheduleId, botId)
     fun runHostResourceAction(action: kotlinx.serialization.json.JsonObject) = active()?.runHostResourceAction(action)
     fun clearHostResourceError() = active()?.clearHostResourceError()
     internal var sharedWorkspaceTestHarness: SharedWorkspaceTestHarness? = null

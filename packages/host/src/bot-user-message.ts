@@ -41,7 +41,12 @@ export function normalizeReplayedBotMessage(message: ChatMessage, botHome: strin
       continue;
     }
     const text = message.role === "assistant" ? normalizeBackgroundAssistantText(block.text) : replayedBotUserText(block.text, botHome);
-    if (message.role === "user" && text?.startsWith("[后台事件：")) return null;
+    if (
+      message.role === "user" &&
+      (text?.startsWith("[后台事件：") || text?.startsWith("[定时任务触发]"))
+    ) {
+      return null;
+    }
     if (text) content.push({ ...block, text });
   }
   return content.length ? { ...message, content } : null;

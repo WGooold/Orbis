@@ -366,6 +366,87 @@ data class HostBotMemoryTopicPatch(
     val content: String?,
 )
 
+data class BotScheduleRunUi(
+    val runId: String,
+    val trigger: String = "scheduled",
+    val status: String,
+    val scheduledFor: Long = 0L,
+    val startedAt: Long = 0L,
+    val finishedAt: Long? = null,
+    val summary: String? = null,
+    val itemId: String? = null,
+    val sessionId: String? = null,
+    val exitCode: Int? = null,
+)
+
+data class BotScheduleUi(
+    val id: String,
+    val name: String,
+    val enabled: Boolean = true,
+    val triggerKind: String = "recurring",
+    val expression: String? = null,
+    val onceAt: Long? = null,
+    val timezone: String = java.util.TimeZone.getDefault().id,
+    val preset: String = "daily",
+    val hour: Int? = null,
+    val minute: Int? = null,
+    val dayOfWeek: Int? = null,
+    val deleteAfterRun: Boolean = false,
+    val actionKind: String = "foreman",
+    val prompt: String? = null,
+    val command: String? = null,
+    val cwd: String? = null,
+    val agentKind: String? = null,
+    val model: String? = null,
+    val thinking: String? = null,
+    val worktreeMode: String? = null,
+    val readOnly: Boolean = false,
+    val timeoutSeconds: Int? = null,
+    val notifyOnFailure: Boolean = true,
+    val precheckCommand: String? = null,
+    val precheckCwd: String? = null,
+    val precheckTimeoutSeconds: Int? = null,
+    val missedRunGraceMinutes: Int? = null,
+    val nextRunAt: Long? = null,
+    val lastRunAt: Long? = null,
+    val lastRunStatus: String? = null,
+    val consecutiveFailures: Int = 0,
+    val autoDisabledReason: String? = null,
+    val recentRuns: List<BotScheduleRunUi> = emptyList(),
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+)
+
+data class BotScheduleUpsertDraft(
+    val id: String? = null,
+    val name: String,
+    val enabled: Boolean? = null,
+    val triggerKind: String = "recurring",
+    val expression: String? = null,
+    val onceAt: Long? = null,
+    val timezone: String? = java.util.TimeZone.getDefault().id,
+    val preset: String? = null,
+    val hour: Int? = null,
+    val minute: Int? = null,
+    val dayOfWeek: Int? = null,
+    val deleteAfterRun: Boolean? = null,
+    val actionKind: String = "foreman",
+    val prompt: String? = null,
+    val command: String? = null,
+    val cwd: String? = null,
+    val agentKind: String? = null,
+    val model: String? = null,
+    val thinking: String? = null,
+    val worktreeMode: String? = null,
+    val readOnly: Boolean? = null,
+    val timeoutSeconds: Int? = null,
+    val notifyOnFailure: Boolean? = null,
+    val precheckCommand: String? = null,
+    val precheckCwd: String? = null,
+    val precheckTimeoutSeconds: Int? = null,
+    val missedRunGraceMinutes: Int? = null,
+)
+
 data class HostBotSnapshotUi(
     val revision: Int = 0,
     val enabled: Boolean = true,
@@ -395,6 +476,7 @@ data class HostBotSnapshotUi(
     val settledRecords: List<BotSettledRecordUi> = emptyList(),
     val collabGroups: List<BotCollabGroupUi> = emptyList(),
     val asyncDecisions: List<BotAsyncDecisionUi> = emptyList(),
+    val schedules: List<BotScheduleUi> = emptyList(),
     val botId: String = "default",
     val specialty: String? = null,
     val avatarColor: String? = null,
@@ -613,6 +695,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         settledRecords = settled,
         collabGroups = parseBotCollabGroups(obj["collabGroups"] as? JsonArray),
         asyncDecisions = parseBotAsyncDecisions(obj["asyncDecisions"] as? JsonArray),
+        schedules = parseBotSchedules(obj["schedules"] as? JsonArray),
         botId = explicitBotId ?: "default",
         specialty = obj["specialty"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         avatarColor = obj["avatarColor"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
@@ -632,6 +715,190 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         engineKind = normalizeBotEngineKind((obj["engineKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull),
         availableEngines = parseBotEngineOptions(obj["availableEngines"] as? JsonArray),
     )
+}
+
+internal fun parseBotScheduleRuns(arr: JsonArray?): List<BotScheduleRunUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val row = el as? JsonObject ?: return@mapNotNull null
+        val runId = (row["runId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val status = (row["status"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it in setOf("running", "succeeded", "failed", "skipped_precheck", "missed") }
+            ?: return@mapNotNull null
+        val trigger = if ((row["trigger"] as? JsonPrimitive)?.contentOrNull == "manual") "manual" else "scheduled"
+        BotScheduleRunUi(
+            runId = runId,
+            trigger = trigger,
+            status = status,
+            scheduledFor = (row["scheduledFor"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            startedAt = (row["startedAt"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            finishedAt = (row["finishedAt"] as? JsonPrimitive)?.longOrNull,
+            summary = (row["summary"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            itemId = (row["itemId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            sessionId = (row["sessionId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            exitCode = (row["exitCode"] as? JsonPrimitive)?.intOrNull,
+        )
+    }
+}
+
+internal fun parseBotSchedules(arr: JsonArray?): List<BotScheduleUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val row = el as? JsonObject ?: return@mapNotNull null
+        val id = (row["id"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val name = (row["name"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return@mapNotNull null
+        val triggerKind = (row["triggerKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it == "once" || it == "recurring" }
+            ?: "recurring"
+        val preset = (row["preset"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf {
+            it in setOf("hourly", "daily", "weekdays", "weekly", "once", "custom")
+        } ?: if (triggerKind == "once") "once" else "custom"
+        val actionKind = (row["actionKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf {
+            it in setOf("foreman", "worker", "command")
+        } ?: "foreman"
+        BotScheduleUi(
+            id = id,
+            name = name,
+            enabled = (row["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
+            triggerKind = triggerKind,
+            expression = (row["expression"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            onceAt = (row["onceAt"] as? JsonPrimitive)?.longOrNull,
+            timezone = (row["timezone"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                ?: java.util.TimeZone.getDefault().id,
+            preset = preset,
+            hour = (row["hour"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..23 },
+            minute = (row["minute"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..59 },
+            dayOfWeek = (row["dayOfWeek"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 0..6 },
+            deleteAfterRun = (row["deleteAfterRun"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            actionKind = actionKind,
+            prompt = (row["prompt"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+            command = (row["command"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull,
+            cwd = (row["cwd"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            agentKind = (row["agentKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            model = (row["model"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            thinking = (row["thinking"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            worktreeMode = (row["worktreeMode"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it == "isolated" || it == "existing" },
+            readOnly = (row["readOnly"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            timeoutSeconds = (row["timeoutSeconds"] as? JsonPrimitive)?.intOrNull,
+            notifyOnFailure = (row["notifyOnFailure"] as? JsonPrimitive)?.booleanOrNull ?: true,
+            precheckCommand = (row["precheckCommand"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            precheckCwd = (row["precheckCwd"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            precheckTimeoutSeconds = (row["precheckTimeoutSeconds"] as? JsonPrimitive)?.intOrNull,
+            missedRunGraceMinutes = (row["missedRunGraceMinutes"] as? JsonPrimitive)?.intOrNull,
+            nextRunAt = (row["nextRunAt"] as? JsonPrimitive)?.longOrNull,
+            lastRunAt = (row["lastRunAt"] as? JsonPrimitive)?.longOrNull,
+            lastRunStatus = (row["lastRunStatus"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf {
+                it in setOf("running", "succeeded", "failed", "skipped_precheck", "missed")
+            },
+            consecutiveFailures = (row["consecutiveFailures"] as? JsonPrimitive)?.intOrNull ?: 0,
+            autoDisabledReason = (row["autoDisabledReason"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() },
+            recentRuns = parseBotScheduleRuns(row["recentRuns"] as? JsonArray),
+            createdAt = (row["createdAt"] as? JsonPrimitive)?.longOrNull ?: 0L,
+            updatedAt = (row["updatedAt"] as? JsonPrimitive)?.longOrNull ?: 0L,
+        )
+    }
+}
+
+private fun resolveScheduleZoneId(timezone: String?): java.time.ZoneId =
+    runCatching { timezone?.trim()?.takeIf { it.isNotEmpty() }?.let(java.time.ZoneId::of) }.getOrNull()
+        ?: java.time.ZoneId.systemDefault()
+
+internal fun formatBotScheduleTimestamp(
+    epochMs: Long,
+    timezone: String? = null,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    val zone = resolveScheduleZoneId(timezone)
+    val target = java.time.Instant.ofEpochMilli(epochMs).atZone(zone)
+    val now = java.time.Instant.ofEpochMilli(nowMs).atZone(zone)
+    val pattern = if (target.year == now.year) "MM-dd HH:mm" else "yyyy-MM-dd HH:mm"
+    return java.time.format.DateTimeFormatter.ofPattern(pattern, java.util.Locale.US).format(target)
+}
+
+internal fun formatBotScheduleCadence(
+    schedule: BotScheduleUi,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    val hh = (schedule.hour ?: 9).coerceIn(0, 23)
+    val mm = (schedule.minute ?: 0).coerceIn(0, 59)
+    val hhmm = String.format(java.util.Locale.US, "%02d:%02d", hh, mm)
+    val mmStr = String.format(java.util.Locale.US, "%02d", mm)
+    if (schedule.triggerKind == "once" || schedule.preset == "once") {
+        val ts = schedule.onceAt?.takeIf { it > 0L }?.let { formatBotScheduleTimestamp(it, schedule.timezone, nowMs) }
+        return if (ts != null) L10n.tr("单次 {0}", ts) else L10n.tr("单次")
+    }
+    return when (schedule.preset) {
+        "hourly" -> L10n.tr("每小时 :{0}", mmStr)
+        "daily" -> L10n.tr("每天 {0}", hhmm)
+        "weekdays" -> L10n.tr("工作日 {0}", hhmm)
+        "weekly" -> when ((schedule.dayOfWeek ?: 1).coerceIn(0, 6)) {
+            0 -> L10n.tr("每周日 {0}", hhmm)
+            1 -> L10n.tr("每周一 {0}", hhmm)
+            2 -> L10n.tr("每周二 {0}", hhmm)
+            3 -> L10n.tr("每周三 {0}", hhmm)
+            4 -> L10n.tr("每周四 {0}", hhmm)
+            5 -> L10n.tr("每周五 {0}", hhmm)
+            else -> L10n.tr("每周六 {0}", hhmm)
+        }
+        else -> schedule.expression?.replace("·", " ")?.trim()?.takeIf { it.isNotEmpty() } ?: L10n.tr("自定义 Cron")
+    }
+}
+
+internal fun formatBotScheduleSummary(
+    schedule: BotScheduleUi,
+    nowMs: Long = System.currentTimeMillis(),
+): String {
+    val cadence = formatBotScheduleCadence(schedule, nowMs)
+    val trailing = when {
+        !schedule.enabled -> if (!schedule.autoDisabledReason.isNullOrBlank()) {
+            L10n.tr("连续失败已自动暂停")
+        } else {
+            L10n.tr("已暂停")
+        }
+        schedule.nextRunAt != null && schedule.nextRunAt > 0L ->
+            L10n.tr("下次运行 {0}", formatBotScheduleTimestamp(schedule.nextRunAt, schedule.timezone, nowMs))
+        schedule.lastRunAt != null && schedule.lastRunAt > 0L ->
+            L10n.tr("上次运行 {0}", formatBotScheduleTimestamp(schedule.lastRunAt, schedule.timezone, nowMs))
+        else -> null
+    }
+    return listOfNotNull(cadence, trailing).joinToString("  ").replace("·", " ")
+}
+
+internal fun botScheduleStatusLabel(
+    status: String?,
+    enabled: Boolean = true,
+    autoDisabledReason: String? = null,
+): String? {
+    if (!enabled && !autoDisabledReason.isNullOrBlank()) {
+        return L10n.tr("连续失败已自动暂停")
+    }
+    return when (status) {
+        "running" -> L10n.tr("运行中")
+        "succeeded" -> L10n.tr("执行成功")
+        "failed" -> L10n.tr("执行失败")
+        "skipped_precheck" -> L10n.tr("前置跳过")
+        "missed" -> L10n.tr("休眠错过")
+        else -> null
+    }
+}
+
+internal fun botSchedulePresetCronExpression(
+    preset: String,
+    hour: Int,
+    minute: Int,
+    dayOfWeek: Int = 1,
+): String? {
+    val h = hour.coerceIn(0, 23)
+    val m = minute.coerceIn(0, 59)
+    val dow = dayOfWeek.coerceIn(0, 6)
+    return when (preset) {
+        "hourly" -> "$m * * * *"
+        "daily" -> "$m $h * * *"
+        "weekdays" -> "$m $h * * 1-5"
+        "weekly" -> "$m $h * * $dow"
+        else -> null
+    }
 }
 
 internal fun parseBotEngineOptions(arr: JsonArray?): List<BotEngineOptionUi> {
@@ -1181,6 +1448,82 @@ internal fun buildHostBotControlPayload(
     }
 }
 
+internal fun buildBotScheduleUpsertJson(draft: BotScheduleUpsertDraft): JsonObject = buildJsonObject {
+    fun JsonObjectBuilder.putNullableText(key: String, raw: String?) {
+        if (raw == null) return
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) put(key, JsonNull) else put(key, trimmed)
+    }
+    draft.id?.trim()?.takeIf { it.isNotEmpty() }?.let { put("id", it) }
+    put("name", draft.name.trim().take(128))
+    draft.enabled?.let { put("enabled", it) }
+    val normalizedTrigger = if (draft.triggerKind == "once") "once" else "recurring"
+    put("triggerKind", normalizedTrigger)
+    if (normalizedTrigger == "once") {
+        if (draft.expression != null || draft.id != null) put("expression", JsonNull)
+        if (draft.onceAt != null) put("onceAt", draft.onceAt)
+    } else {
+        putNullableText("expression", draft.expression)
+        if (draft.onceAt != null) put("onceAt", draft.onceAt)
+        else if (draft.id != null) put("onceAt", JsonNull)
+    }
+    draft.timezone?.trim()?.takeIf { it.isNotEmpty() }?.let { put("timezone", it.take(64)) }
+    draft.preset?.trim()?.takeIf { it in setOf("hourly", "daily", "weekdays", "weekly", "once", "custom") }?.let { put("preset", it) }
+    draft.hour?.takeIf { it in 0..23 }?.let { put("hour", it) }
+    draft.minute?.takeIf { it in 0..59 }?.let { put("minute", it) }
+    draft.dayOfWeek?.takeIf { it in 0..6 }?.let { put("dayOfWeek", it) }
+    draft.deleteAfterRun?.let { put("deleteAfterRun", it) }
+    val normalizedAction = draft.actionKind.takeIf { it in setOf("foreman", "worker", "command") } ?: "foreman"
+    put("actionKind", normalizedAction)
+    putNullableText("prompt", draft.prompt)
+    putNullableText("command", draft.command)
+    putNullableText("cwd", draft.cwd)
+    putNullableText("agentKind", draft.agentKind)
+    putNullableText("model", draft.model)
+    putNullableText("thinking", draft.thinking)
+    draft.worktreeMode?.takeIf { it == "isolated" || it == "existing" }?.let { put("worktreeMode", it) }
+    draft.readOnly?.let { put("readOnly", it) }
+    draft.timeoutSeconds?.takeIf { it in 5..3600 }?.let { put("timeoutSeconds", it) }
+    draft.notifyOnFailure?.let { put("notifyOnFailure", it) }
+    putNullableText("precheckCommand", draft.precheckCommand)
+    putNullableText("precheckCwd", draft.precheckCwd)
+    draft.precheckTimeoutSeconds?.takeIf { it in 5..300 }?.let { put("precheckTimeoutSeconds", it) }
+    draft.missedRunGraceMinutes?.takeIf { it in 5..1440 }?.let { put("missedRunGraceMinutes", it) }
+}
+
+internal fun buildBotScheduleControlPayload(
+    v: Int = PROTOCOL_VERSION,
+    reqId: String = "bot-sched-${UUID.randomUUID()}",
+    action: String,
+    botId: String? = null,
+    scheduleId: String? = null,
+    enabled: Boolean? = null,
+    schedule: BotScheduleUpsertDraft? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.control")
+    if (!botId.isNullOrBlank()) put("botId", botId.trim())
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    put("action", action)
+    when (action) {
+        "upsert_schedule" -> {
+            val target = requireNotNull(schedule) { "upsert_schedule requires schedule draft" }
+            put("schedule", buildBotScheduleUpsertJson(target))
+        }
+        "toggle_schedule" -> {
+            val id = requireNotNull(scheduleId?.trim()?.takeIf { it.isNotEmpty() }) { "toggle_schedule requires scheduleId" }
+            val nextEnabled = requireNotNull(enabled) { "toggle_schedule requires enabled" }
+            put("scheduleId", id)
+            put("enabled", nextEnabled)
+        }
+        "delete_schedule", "run_schedule_now" -> {
+            val id = requireNotNull(scheduleId?.trim()?.takeIf { it.isNotEmpty() }) { "$action requires scheduleId" }
+            put("scheduleId", id)
+        }
+        else -> throw IllegalArgumentException("Unsupported bot schedule control action: $action")
+    }
+}
+
 internal data class BotTabSelectionAction(
     val selectRuntimeId: String?,
     val applyRuntimeSelection: Boolean,
@@ -1344,6 +1687,7 @@ internal fun projectOptimisticBotSelection(
         settledRecords = emptyList(),
         collabGroups = emptyList(),
         asyncDecisions = emptyList(),
+        schedules = emptyList(),
         deskDigest = null,
     )
     val optimisticSnap = base.copy(
@@ -1442,6 +1786,7 @@ internal fun reduceHostBotWireMessage(
             val fleetKnowsSelection = parsedWithFleet.bots.any { it.id == selectedBotId } || (curSnap?.bots?.any { it.id == selectedBotId } == true)
             if (curSnap != null && parsedWithFleet.botId != selectedBotId && fleetKnowsSelection) {
                 val mergedSnap = curSnap.copy(
+                    schedules = curSnap.schedules,
                     bots = if (parsedWithFleet.bots.isNotEmpty()) parsedWithFleet.bots else curSnap.bots,
                     templates = if (parsedWithFleet.templates.isNotEmpty()) parsedWithFleet.templates else curSnap.templates,
                     knownDirectories = if (parsedWithFleet.knownDirectories.isNotEmpty()) parsedWithFleet.knownDirectories else curSnap.knownDirectories,

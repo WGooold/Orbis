@@ -15,7 +15,7 @@ export const BOT_MCP_SERVER_INSTRUCTIONS = [
   BOT_DISPATCH_RULE,
   "完工后由 Host 自动唤醒核验；严禁使用底座自带的内置子代理（如 Agent/Task/subagent）替代 dispatch_worker。",
   BOT_DECISION_RULE,
-  "需要定时复查、等待命令结果、纳管电脑已有会话、跨 Bot 协作、异步决策卡或整理工作台时，主动调用 wait_condition / watch_session / ask_bot / propose_decision / manage_workbench / cleanup_worktree，禁止 sleep 轮询。",
+  "需要定时复查、跨天周期/单次定时任务、等待命令结果、纳管电脑已有会话、跨 Bot 协作、异步决策卡或整理工作台时，主动调用 wait_condition / schedule_create / schedule_list / schedule_update / schedule_delete / schedule_run_now / watch_session / ask_bot / propose_decision / manage_workbench / cleanup_worktree，禁止 sleep 轮询。",
 ].join("\n");
 
 const DEFAULT_MCP_PROTOCOL_VERSION = "2024-11-05";

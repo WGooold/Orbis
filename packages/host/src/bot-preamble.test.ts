@@ -122,4 +122,36 @@ describe("shared Bot prompt", () => {
     expect(agyPrompt).toContain("orbis-bot");
     expect(agyPrompt).not.toContain("read/edit/write/grep/find/ls/bash");
   });
+
+  it("mentions schedule_* tools alongside wait_condition and renders concise active schedules summary", () => {
+    const prompt = buildBotForemanSystemPrompt({
+      ...base,
+      schedules: [
+        {
+          id: "sched-1",
+          name: "晨间巡检",
+          enabled: true,
+          preset: "weekdays",
+          expression: "0 9 * * 1-5",
+          nextRunAt: Date.parse("2026-12-21T09:00:00Z"),
+          lastRunStatus: "succeeded",
+        },
+        {
+          id: "sched-2",
+          name: "夜间清理",
+          enabled: false,
+          preset: "daily",
+          expression: "0 2 * * *",
+          nextRunAt: null,
+        },
+      ],
+    });
+    expect(prompt).toContain("schedule_create");
+    expect(prompt).toContain("schedule_list");
+    expect(prompt).toContain("schedule_update");
+    expect(prompt).toContain("schedule_delete");
+    expect(prompt).toContain("schedule_run_now");
+    expect(prompt).toContain("wait_condition");
+    expect(prompt).toContain("定时任务（共 2 条，启用 1 条）：sched-1「晨间巡检」(weekdays, next=2026-12-21T09:00:00.000Z, last=succeeded)");
+  });
 });

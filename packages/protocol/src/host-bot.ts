@@ -4,6 +4,8 @@ import { SessionConfigurationCatalogSchema, SessionConfigurationValuesSchema } f
 
 /** ADR-0107: Pi Core in-process multi-bot fleet, Live Workbench, deterministic controls, source-stamped botRole & desk digest. */
 export const HOST_FEATURE_BOT = "host.bot.v2" as const;
+/** ADR-0116: Negotiated Bot scheduled tasks snapshot & control extension. */
+export const HOST_FEATURE_BOT_SCHEDULES = "host.bot.schedules.v1" as const;
 /** Default primary bot identifier (seamless migration from single-bot installs). */
 export const ORBIS_DEFAULT_BOT_ID = "default" as const;
 export {
@@ -396,6 +398,114 @@ export const BotMemoryTopicPatchSchema = z.strictObject({
 });
 export type BotMemoryTopicPatch = z.infer<typeof BotMemoryTopicPatchSchema>;
 
+export const BotScheduleTriggerKindSchema = z.enum(["recurring", "once"]);
+export type BotScheduleTriggerKind = z.infer<typeof BotScheduleTriggerKindSchema>;
+
+export const BotSchedulePresetSchema = z.enum(["hourly", "daily", "weekdays", "weekly", "once", "custom"]);
+export type BotSchedulePreset = z.infer<typeof BotSchedulePresetSchema>;
+
+export const BotScheduleActionKindSchema = z.enum(["foreman", "worker", "command"]);
+export type BotScheduleActionKind = z.infer<typeof BotScheduleActionKindSchema>;
+
+export const BotScheduleWorktreeModeSchema = z.enum(["isolated", "existing"]);
+export type BotScheduleWorktreeMode = z.infer<typeof BotScheduleWorktreeModeSchema>;
+
+export const BotScheduleRunTriggerSchema = z.enum(["scheduled", "manual"]);
+export type BotScheduleRunTrigger = z.infer<typeof BotScheduleRunTriggerSchema>;
+
+export const BotScheduleRunStatusSchema = z.enum([
+  "running",
+  "succeeded",
+  "failed",
+  "skipped_precheck",
+  "missed",
+]);
+export type BotScheduleRunStatus = z.infer<typeof BotScheduleRunStatusSchema>;
+
+export const BotScheduleRunSchema = z.strictObject({
+  runId: NonEmptyIdSchema,
+  trigger: BotScheduleRunTriggerSchema,
+  status: BotScheduleRunStatusSchema,
+  scheduledFor: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  startedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  finishedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(),
+  summary: z.string().max(512).nullable().optional(),
+  itemId: z.string().min(1).max(128).nullable().optional(),
+  sessionId: z.string().min(1).max(256).nullable().optional(),
+  exitCode: z.number().int().min(-32768).max(65535).nullable().optional(),
+});
+export type BotScheduleRun = z.infer<typeof BotScheduleRunSchema>;
+
+export const BotScheduleSchema = z.strictObject({
+  id: NonEmptyIdSchema,
+  name: z.string().min(1).max(128),
+  enabled: z.boolean(),
+  triggerKind: BotScheduleTriggerKindSchema,
+  expression: z.string().max(512).nullable(),
+  onceAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(),
+  timezone: z.string().min(1).max(64),
+  preset: BotSchedulePresetSchema,
+  hour: z.number().int().min(0).max(23).optional(),
+  minute: z.number().int().min(0).max(59).optional(),
+  dayOfWeek: z.number().int().min(0).max(6).optional(),
+  deleteAfterRun: z.boolean().optional(),
+  actionKind: BotScheduleActionKindSchema,
+  prompt: z.string().max(8192).nullable().optional(),
+  command: z.string().max(4096).nullable().optional(),
+  cwd: z.string().max(4096).nullable().optional(),
+  agentKind: AgentKindSchema.nullable().optional(),
+  model: z.string().max(160).nullable().optional(),
+  thinking: z.string().max(32).nullable().optional(),
+  worktreeMode: BotScheduleWorktreeModeSchema.optional(),
+  readOnly: z.boolean().optional(),
+  timeoutSeconds: z.number().int().min(5).max(3600).optional(),
+  notifyOnFailure: z.boolean().optional(),
+  precheckCommand: z.string().max(2048).nullable().optional(),
+  precheckCwd: z.string().max(4096).nullable().optional(),
+  precheckTimeoutSeconds: z.number().int().min(5).max(300).optional(),
+  missedRunGraceMinutes: z.number().int().min(5).max(1440).optional(),
+  nextRunAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(),
+  lastRunAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
+  lastRunStatus: BotScheduleRunStatusSchema.nullable().optional(),
+  consecutiveFailures: z.number().int().nonnegative().max(1000).optional(),
+  autoDisabledReason: z.string().max(256).nullable().optional(),
+  recentRuns: z.array(BotScheduleRunSchema).max(10).optional(),
+  createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+  updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+});
+export type BotSchedule = z.infer<typeof BotScheduleSchema>;
+
+export const BotScheduleUpsertInputSchema = z.strictObject({
+  id: NonEmptyIdSchema.optional(),
+  name: z.string().min(1).max(128),
+  enabled: z.boolean().optional(),
+  triggerKind: BotScheduleTriggerKindSchema,
+  expression: z.string().max(512).nullable().optional(),
+  onceAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
+  timezone: z.string().min(1).max(64).optional(),
+  preset: BotSchedulePresetSchema.optional(),
+  hour: z.number().int().min(0).max(23).optional(),
+  minute: z.number().int().min(0).max(59).optional(),
+  dayOfWeek: z.number().int().min(0).max(6).optional(),
+  deleteAfterRun: z.boolean().optional(),
+  actionKind: BotScheduleActionKindSchema,
+  prompt: z.string().max(8192).nullable().optional(),
+  command: z.string().max(4096).nullable().optional(),
+  cwd: z.string().max(4096).nullable().optional(),
+  agentKind: AgentKindSchema.nullable().optional(),
+  model: z.string().max(160).nullable().optional(),
+  thinking: z.string().max(32).nullable().optional(),
+  worktreeMode: BotScheduleWorktreeModeSchema.optional(),
+  readOnly: z.boolean().optional(),
+  timeoutSeconds: z.number().int().min(5).max(3600).optional(),
+  notifyOnFailure: z.boolean().optional(),
+  precheckCommand: z.string().max(2048).nullable().optional(),
+  precheckCwd: z.string().max(4096).nullable().optional(),
+  precheckTimeoutSeconds: z.number().int().min(5).max(300).optional(),
+  missedRunGraceMinutes: z.number().int().min(5).max(1440).optional(),
+});
+export type BotScheduleUpsertInput = z.infer<typeof BotScheduleUpsertInputSchema>;
+
 export const HostBotSnapshotSchema = z.strictObject({
   decisionMode: BotDecisionModeSchema.optional(),
   botId: BotIdSchema.optional(),
@@ -440,6 +550,7 @@ export const HostBotSnapshotSchema = z.strictObject({
   settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),
   collabGroups: z.array(BotCollabGroupSchema).max(16).optional(),
   asyncDecisions: z.array(BotAsyncDecisionSchema).max(16).optional(),
+  schedules: z.array(BotScheduleSchema).max(64).optional(),
   bots: z.array(BotSummarySchema).max(32).optional(),
   templates: z.array(BotTemplateSchema).max(16).optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
@@ -601,6 +712,10 @@ export const HostBotControlActionSchema = z.enum([
   "attach_collab_reviewer",
   "upgrade_item_review",
   "upgrade_item_compare",
+  "upsert_schedule",
+  "toggle_schedule",
+  "delete_schedule",
+  "run_schedule_now",
 ]);
 export type HostBotControlAction = z.infer<typeof HostBotControlActionSchema>;
 
@@ -616,9 +731,31 @@ export const HostBotControlSchema = z.strictObject({
   agentKind: AgentKindSchema.optional(),
   memoryEntry: z.string().min(1).max(1024).optional(),
   force: z.boolean().optional(),
-}).refine(control => control.action === "close_workbench_cards"
-  ? control.botId !== undefined && control.targets !== undefined
-  : control.targets === undefined);
+  scheduleId: NonEmptyIdSchema.optional(),
+  enabled: z.boolean().optional(),
+  schedule: BotScheduleUpsertInputSchema.optional(),
+}).refine((control) => {
+  if (control.action === "close_workbench_cards") {
+    return (
+      control.botId !== undefined &&
+      control.targets !== undefined &&
+      control.schedule === undefined &&
+      control.scheduleId === undefined &&
+      control.enabled === undefined
+    );
+  }
+  if (control.targets !== undefined) return false;
+  if (control.action === "upsert_schedule") {
+    return control.schedule !== undefined && control.scheduleId === undefined && control.enabled === undefined;
+  }
+  if (control.action === "toggle_schedule") {
+    return control.scheduleId !== undefined && control.enabled !== undefined && control.schedule === undefined;
+  }
+  if (control.action === "delete_schedule" || control.action === "run_schedule_now") {
+    return control.scheduleId !== undefined && control.schedule === undefined && control.enabled === undefined;
+  }
+  return control.schedule === undefined && control.scheduleId === undefined && control.enabled === undefined;
+}, "invalid host.bot.control payload");
 export type HostBotControl = z.infer<typeof HostBotControlSchema>;
 
 export const HostBotActivatedTargetSchema = z.strictObject({

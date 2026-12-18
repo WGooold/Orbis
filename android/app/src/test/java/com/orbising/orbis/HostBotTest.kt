@@ -2337,4 +2337,365 @@ class HostBotTest {
             resolveBotTopBarModelAndThinking(readyOrbisSnap.copy(modelLabel = null), liveModelLabel = null, liveThinkingLevel = null),
         )
     }
+
+    // ADR-0116 BOT-SCHED-06: Negotiates host.bot.schedules.v1 without breaking v0.1.34 Hosts,
+    // and tracks/resets supportsHostBotSchedules across device.ready, disconnect, and host.offline.
+    @Test
+    fun negotiatesHostBotSchedulesFeatureAndTracksRemoteStateSupport() {
+        assertEquals("host.bot.schedules.v1", HOST_FEATURE_BOT_SCHEDULES)
+
+        val oldHostV0134 = buildJsonObject {
+            put("type", "device.ready")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("dshDesktop", JsonNull)
+            put("hostFeatures", buildJsonArray { add("device.features"); add("host.bot.v2") })
+            put("deviceFeatures", buildJsonArray { add("device.features"); add("host.bot.v2") })
+        }
+        assertTrue(readyAdmitsHostBot(oldHostV0134))
+        assertFalse(readyAdmitsHostBotSchedules(oldHostV0134))
+        assertFalse(HOST_FEATURE_BOT_SCHEDULES in deviceAgentFeatures(oldHostV0134))
+        assertTrue(requestedAgentFeatures(oldHostV0134).isEmpty())
+
+        val unnegotiatedNewHost = buildJsonObject {
+            put("type", "device.ready")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("dshDesktop", JsonNull)
+            put("hostFeatures", buildJsonArray {
+                add("device.features")
+                add("host.bot.v2")
+                add("host.bot.schedules.v1")
+            })
+            put("deviceFeatures", buildJsonArray {
+                add("device.features")
+                add("host.bot.v2")
+            })
+        }
+        assertFalse(readyAdmitsHostBotSchedules(unnegotiatedNewHost))
+        assertTrue(HOST_FEATURE_BOT_SCHEDULES in deviceAgentFeatures(unnegotiatedNewHost))
+        assertTrue(HOST_FEATURE_BOT_SCHEDULES in requestedAgentFeatures(unnegotiatedNewHost))
+
+        val negotiatedNewHost = buildJsonObject {
+            put("type", "device.ready")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("dshDesktop", JsonNull)
+            put("hostFeatures", buildJsonArray {
+                add("device.features")
+                add("host.bot.v2")
+                add("host.bot.schedules.v1")
+            })
+            put("deviceFeatures", buildJsonArray {
+                add("device.features")
+                add("host.bot.v2")
+                add("host.bot.schedules.v1")
+            })
+        }
+        assertTrue(readyAdmitsHostBot(negotiatedNewHost))
+        assertTrue(readyAdmitsHostBotSchedules(negotiatedNewHost))
+        assertTrue(requestedAgentFeatures(negotiatedNewHost).isEmpty())
+
+        val reducer = RelayReducer(publishHome = false)
+        val admittedState = reducer.reduce(
+            RemoteState(hostId = "h1", e2eReady = true),
+            negotiatedNewHost.toString(),
+            negotiatedNewHost,
+            channel = "e2e",
+        )
+        assertTrue(admittedState.supportsHostBot)
+        assertTrue(admittedState.supportsHostBotSchedules)
+
+        val reconnecting = admittedState.markReconnecting()
+        assertFalse(reconnecting.supportsHostBot)
+        assertFalse(reconnecting.supportsHostBotSchedules)
+
+        val offlineMsg = buildJsonObject {
+            put("type", "host.offline")
+            put("protocolVersion", PROTOCOL_VERSION)
+        }
+        val offlineState = reducer.reduce(admittedState, offlineMsg.toString(), offlineMsg, channel = "e2e")
+        assertFalse(offlineState.supportsHostBot)
+        assertFalse(offlineState.supportsHostBotSchedules)
+
+        val legacyReduced = reducer.reduce(admittedState, oldHostV0134.toString(), oldHostV0134, channel = "e2e")
+        assertTrue(legacyReduced.supportsHostBot)
+        assertFalse(legacyReduced.supportsHostBotSchedules)
+    }
+
+    // ADR-0116: Parses BotSchedule & recentRuns, preserves schedules across non-selected Bot pushes,
+    // formats schedule summaries with zero middle dots, and serializes strict host.bot.control payloads.
+    @Test
+    fun parsesBotSchedulesPreservesNonSelectedMergesFormatsWithoutMiddleDotsAndBuildsControlPayloads() {
+        val snapJson = Json.parseToJsonElement(
+            """
+            {
+              "revision": 12,
+              "enabled": true,
+              "botId": "default",
+              "name": "Orbis Bot",
+              "homeDir": "/Users/test/.orbis/bot/home",
+              "status": "idle",
+              "items": [],
+              "bots": [
+                { "id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot", "isDefault": true },
+                { "id": "ops", "name": "巡检专员", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:ops", "isDefault": false }
+              ],
+              "schedules": [
+                {
+                  "id": "sched-morning",
+                  "name": "晨间单测巡检",
+                  "enabled": true,
+                  "triggerKind": "recurring",
+                  "expression": "0 9 * * 1-5",
+                  "onceAt": null,
+                  "timezone": "America/Los_Angeles",
+                  "preset": "weekdays",
+                  "hour": 9,
+                  "minute": 0,
+                  "actionKind": "foreman",
+                  "prompt": "检查 main 分支单测与脏工作树",
+                  "precheckCommand": "git status --porcelain | grep -q .",
+                  "precheckTimeoutSeconds": 60,
+                  "missedRunGraceMinutes": 120,
+                  "nextRunAt": 1797699600000,
+                  "lastRunAt": 1797613200000,
+                  "lastRunStatus": "skipped_precheck",
+                  "consecutiveFailures": 0,
+                  "recentRuns": [
+                    {
+                      "runId": "run-1",
+                      "trigger": "scheduled",
+                      "status": "skipped_precheck",
+                      "scheduledFor": 1797613200000,
+                      "startedAt": 1797613201000,
+                      "finishedAt": 1797613201200,
+                      "summary": "干净工作树跳过",
+                      "exitCode": 1
+                    },
+                    {
+                      "runId": "run-0",
+                      "trigger": "manual",
+                      "status": "succeeded",
+                      "scheduledFor": 1797526800000,
+                      "startedAt": 1797526800500,
+                      "finishedAt": 1797526810000,
+                      "itemId": "item-9",
+                      "sessionId": "sess-9"
+                    }
+                  ],
+                  "createdAt": 1797000000000,
+                  "updatedAt": 1797613201200
+                }
+              ]
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val parsed = requireNotNull(parseHostBotSnapshot(snapJson))
+        assertEquals(1, parsed.schedules.size)
+        val sched = parsed.schedules.single()
+        assertEquals("sched-morning", sched.id)
+        assertEquals("晨间单测巡检", sched.name)
+        assertEquals("weekdays", sched.preset)
+        assertEquals(9, sched.hour)
+        assertEquals(0, sched.minute)
+        assertEquals("America/Los_Angeles", sched.timezone)
+        assertEquals("foreman", sched.actionKind)
+        assertEquals("git status --porcelain | grep -q .", sched.precheckCommand)
+        assertEquals("skipped_precheck", sched.lastRunStatus)
+        assertEquals(2, sched.recentRuns.size)
+        assertEquals("scheduled", sched.recentRuns[0].trigger)
+        assertEquals(1, sched.recentRuns[0].exitCode)
+        assertEquals("manual", sched.recentRuns[1].trigger)
+        assertEquals("succeeded", sched.recentRuns[1].status)
+        assertEquals("item-9", sched.recentRuns[1].itemId)
+
+        // Formatting across presets and paused/auto-disabled states: strictly zero '·' middle dots!
+        val refNowMs = 1797613200000L
+        val samples = listOf(
+            sched,
+            sched.copy(preset = "hourly", minute = 5),
+            sched.copy(preset = "daily", hour = 21, minute = 30),
+            sched.copy(preset = "weekly", dayOfWeek = 0, hour = 10, minute = 15),
+            sched.copy(preset = "weekly", dayOfWeek = 5, hour = 18, minute = 0),
+            sched.copy(triggerKind = "once", preset = "once", onceAt = 1797699600000L),
+            sched.copy(preset = "custom", expression = "*/15 * * * *"),
+            sched.copy(enabled = false),
+            sched.copy(enabled = false, autoDisabledReason = "consecutive_failures"),
+        )
+        for (sample in samples) {
+            val summary = formatBotScheduleSummary(sample, nowMs = refNowMs)
+            assertTrue(summary.isNotBlank())
+            assertFalse("Summary must contain zero '·' separators: $summary", summary.contains("·"))
+        }
+        assertEquals(L10n.tr("前置跳过"), botScheduleStatusLabel("skipped_precheck"))
+        assertEquals(L10n.tr("执行成功"), botScheduleStatusLabel("succeeded"))
+        assertEquals(L10n.tr("执行失败"), botScheduleStatusLabel("failed"))
+        assertEquals(L10n.tr("休眠错过"), botScheduleStatusLabel("missed"))
+        assertEquals(L10n.tr("运行中"), botScheduleStatusLabel("running"))
+        assertEquals(L10n.tr("连续失败已自动暂停"), botScheduleStatusLabel("failed", enabled = false, autoDisabledReason = "5x"))
+
+        // Non-selected bot snapshot broadcast must preserve curSnap.schedules while caching the other bot's schedules.
+        val initialState = RemoteState(
+            selectedRuntimeId = "orbis-bot",
+            botSnapshot = parsed,
+            botSnapshotsById = mapOf("default" to parsed),
+        )
+        val nonSelectedPush = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.snapshot",
+              "snapshot": {
+                "revision": 3,
+                "enabled": true,
+                "botId": "ops",
+                "isDefault": false,
+                "name": "巡检专员",
+                "homeDir": "/Users/test/.orbis/bots/ops",
+                "status": "idle",
+                "items": [],
+                "schedules": [
+                  {
+                    "id": "sched-ops",
+                    "name": "夜间构建",
+                    "enabled": true,
+                    "triggerKind": "recurring",
+                    "expression": "30 2 * * *",
+                    "onceAt": null,
+                    "timezone": "UTC",
+                    "preset": "daily",
+                    "hour": 2,
+                    "minute": 30,
+                    "actionKind": "command",
+                    "command": "pnpm test",
+                    "nextRunAt": 1797720000000,
+                    "createdAt": 1797000000000,
+                    "updatedAt": 1797000000000
+                  }
+                ],
+                "bots": [
+                  { "id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot", "isDefault": true },
+                  { "id": "ops", "name": "巡检专员", "enabled": true, "status": "running", "runtimeId": "orbis-bot:ops", "isDefault": false }
+                ]
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        val afterPush = requireNotNull(reduceHostBotWireMessage(initialState, nonSelectedPush, null, "err", "default"))
+        assertEquals("default", afterPush.nextState.botSnapshot?.botId)
+        assertEquals(listOf("sched-morning"), afterPush.nextState.botSnapshot?.schedules?.map { it.id })
+        assertEquals(listOf("sched-ops"), afterPush.nextState.botSnapshotsById["ops"]?.schedules?.map { it.id })
+
+        // Switching to uncached bot clears schedules; switching to cached ops bot retains its schedules.
+        val uncachedState = initialState.copy(
+            botSnapshot = parsed.copy(
+                bots = parsed.bots + BotSummaryUi(id = "fresh", name = "新总管", runtimeId = "orbis-bot:fresh"),
+            ),
+        )
+        val uncachedSwitch = projectOptimisticBotSelection(uncachedState, "fresh")
+        assertTrue(uncachedSwitch.nextState.botSnapshot!!.schedules.isEmpty())
+        val cachedSwitch = projectOptimisticBotSelection(afterPush.nextState, "ops")
+        assertEquals(listOf("sched-ops"), cachedSwitch.nextState.botSnapshot?.schedules?.map { it.id })
+
+        // Serialization for upsert_schedule, toggle_schedule, run_schedule_now, delete_schedule:
+        val upsertReq = buildBotScheduleControlPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-upsert",
+            action = "upsert_schedule",
+            botId = "default",
+            schedule = BotScheduleUpsertDraft(
+                name = "晨间单测巡检",
+                enabled = true,
+                triggerKind = "recurring",
+                preset = "weekdays",
+                expression = botSchedulePresetCronExpression("weekdays", 9, 0),
+                hour = 9,
+                minute = 0,
+                timezone = "America/Los_Angeles",
+                actionKind = "worker",
+                prompt = "运行回归测试",
+                agentKind = "codex",
+                worktreeMode = "isolated",
+                cwd = "/repo/app",
+                precheckCommand = "git status --porcelain | grep -q .",
+            ),
+        )
+        assertEquals("host.bot.control", upsertReq["type"]?.jsonPrimitive?.content)
+        assertEquals("upsert_schedule", upsertReq["action"]?.jsonPrimitive?.content)
+        assertEquals("default", upsertReq["botId"]?.jsonPrimitive?.content)
+        assertFalse("scheduleId" in upsertReq)
+        assertFalse("enabled" in upsertReq)
+        val schedObj = upsertReq.getValue("schedule").jsonObject
+        assertFalse("id" in schedObj)
+        assertEquals("晨间单测巡检", schedObj["name"]?.jsonPrimitive?.content)
+        assertEquals("0 9 * * 1-5", schedObj["expression"]?.jsonPrimitive?.content)
+        assertEquals("weekdays", schedObj["preset"]?.jsonPrimitive?.content)
+        assertEquals("worker", schedObj["actionKind"]?.jsonPrimitive?.content)
+        assertEquals("codex", schedObj["agentKind"]?.jsonPrimitive?.content)
+        assertEquals("isolated", schedObj["worktreeMode"]?.jsonPrimitive?.content)
+
+        // Updating an existing schedule to once + command clears nullable recurring/prompt/agent fields via JsonNull.
+        val updateOnceReq = buildBotScheduleControlPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-update-once",
+            action = "upsert_schedule",
+            schedule = BotScheduleUpsertDraft(
+                id = "sched-morning",
+                name = "一次性脚本",
+                triggerKind = "once",
+                preset = "once",
+                onceAt = 1800000000000L,
+                expression = "",
+                actionKind = "command",
+                command = "echo ok",
+                prompt = "",
+                agentKind = "",
+                precheckCommand = "",
+            ),
+        )
+        val updObj = updateOnceReq.getValue("schedule").jsonObject
+        assertEquals("sched-morning", updObj["id"]?.jsonPrimitive?.content)
+        assertEquals("once", updObj["triggerKind"]?.jsonPrimitive?.content)
+        assertEquals(1800000000000L, updObj["onceAt"]?.jsonPrimitive?.long)
+        assertTrue(updObj["expression"] is JsonNull)
+        assertTrue(updObj["prompt"] is JsonNull)
+        assertTrue(updObj["agentKind"] is JsonNull)
+        assertTrue(updObj["precheckCommand"] is JsonNull)
+
+        val toggleReq = buildBotScheduleControlPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-toggle",
+            action = "toggle_schedule",
+            botId = "default",
+            scheduleId = "sched-morning",
+            enabled = false,
+        )
+        assertEquals("toggle_schedule", toggleReq["action"]?.jsonPrimitive?.content)
+        assertEquals("sched-morning", toggleReq["scheduleId"]?.jsonPrimitive?.content)
+        assertEquals(false, toggleReq["enabled"]?.jsonPrimitive?.boolean)
+        assertFalse("schedule" in toggleReq)
+
+        val runNowReq = buildBotScheduleControlPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-run",
+            action = "run_schedule_now",
+            scheduleId = "sched-morning",
+        )
+        assertEquals("run_schedule_now", runNowReq["action"]?.jsonPrimitive?.content)
+        assertEquals("sched-morning", runNowReq["scheduleId"]?.jsonPrimitive?.content)
+        assertFalse("enabled" in runNowReq)
+        assertFalse("schedule" in runNowReq)
+
+        val deleteReq = buildBotScheduleControlPayload(
+            v = PROTOCOL_VERSION,
+            reqId = "req-del",
+            action = "delete_schedule",
+            botId = "ops",
+            scheduleId = "sched-ops",
+        )
+        assertEquals("delete_schedule", deleteReq["action"]?.jsonPrimitive?.content)
+        assertEquals("ops", deleteReq["botId"]?.jsonPrimitive?.content)
+        assertEquals("sched-ops", deleteReq["scheduleId"]?.jsonPrimitive?.content)
+        assertFalse("enabled" in deleteReq)
+        assertFalse("schedule" in deleteReq)
+    }
 }

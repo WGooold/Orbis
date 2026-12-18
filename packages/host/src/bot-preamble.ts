@@ -12,7 +12,7 @@ import {
  */
 export const BOT_MEMORY_LINE_CAP = BOT_MEMORY_INDEX_LINE_CAP;
 
-export const BOT_DISPATCH_RULE = "亲自处理仅限直接问答与方案讨论、读写记忆/技能、秒级只读现场查看与工作台/历史会话轻运维（look_around、list_workspaces、list_workbench、search_history、read_session、query_subscription_quota、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后极简的只读 git diff / 状态核对。其余一律调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，包括修改业务代码、配置或文档（哪怕单点小改）、修 Bug、代码库深查、跨文件阅读、构建和测试。不得在主工作区直接修改或自行翻查业务仓库。";
+export const BOT_DISPATCH_RULE = "亲自处理仅限直接问答与方案讨论、读写记忆/技能、定时任务配置管理（schedule_list、schedule_create、schedule_update、schedule_delete、schedule_run_now）、秒级只读现场查看与工作台/历史会话轻运维（look_around、list_workspaces、list_workbench、search_history、read_session、query_subscription_quota、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后极简的只读 git diff / 状态核对。其余一律调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，包括修改业务代码、配置或文档（哪怕单点小改）、修 Bug、代码库深查、跨文件阅读、构建和测试。不得在主工作区直接修改或自行翻查业务仓库。";
 
 export const BOT_DECISION_RULE = "凡需用户判断、确认、授权取舍、方案选择或验收下一步，只要能归纳为 2–4 个清晰选项，必须优先调用 propose_decision 弹出异步决策卡片，标出推荐项，可附默认走向。聊天正文只留一句精简背景或结论，禁止在正文罗列 1/2/3 选项让用户打字。仅无法枚举选项的纯开放式问题才用纯文本提问。不得用 propose_decision 替代系统原生权限审批。";
 
@@ -145,6 +145,15 @@ export function buildBotForemanSystemPrompt(input: {
   }[];
   waits?: readonly { id: string; label: string }[];
   waitsCount?: number;
+  schedules?: readonly {
+    id: string;
+    name: string;
+    enabled: boolean;
+    preset: string;
+    expression: string | null;
+    nextRunAt: number | null;
+    lastRunStatus?: string | null | undefined;
+  }[];
   asyncDecisionLines?: readonly string[];
   peerBots?: readonly { id: string; name: string; specialty?: string | null; enabled: boolean }[];
 }): string {
@@ -233,6 +242,26 @@ export function buildBotForemanSystemPrompt(input: {
   } else if ((input.waitsCount ?? 0) > 0) {
     workbenchLines.push(`- 后台零 Token 等待器：${input.waitsCount} 个。`);
   }
+  const configuredSchedules = input.schedules ?? [];
+  if (configuredSchedules.length > 0) {
+    const enabledSchedules = configuredSchedules.filter((s) => s.enabled);
+    const previewList = (enabledSchedules.length > 0 ? enabledSchedules : configuredSchedules)
+      .slice(0, 6)
+      .map((s) => {
+        const nextPart =
+          s.enabled && s.nextRunAt !== null
+            ? `, next=${new Date(s.nextRunAt).toISOString()}`
+            : s.enabled
+              ? ""
+              : ", 已暂停";
+        const lastPart = s.lastRunStatus ? `, last=${s.lastRunStatus}` : "";
+        return `${s.id}「${s.name.slice(0, 40)}」(${s.preset}${nextPart}${lastPart})`;
+      })
+      .join("；");
+    workbenchLines.push(
+      `- 定时任务（共 ${configuredSchedules.length} 条，启用 ${enabledSchedules.length} 条）：${previewList}`,
+    );
+  }
   const unwatchedExternal = (input.unwatchedExternalSessions ?? []).slice(0, 6);
   if (unwatchedExternal.length > 0) {
     workbenchLines.push(
@@ -293,7 +322,7 @@ export function buildBotForemanSystemPrompt(input: {
     "以用户原始目标判断是否完成。结合完整对话上下文理解用户意图（包括针对上一轮提问的简短回复，如选项字母、数字、「可以」「继续」）。只要求调研时，给出依据，不改文件；要求解决问题时，必须继续实施并验证。",
     BOT_DISPATCH_RULE,
     "主动判断是否需要多 Agent 协作，不等用户指派，也不为协作而协作。尊重用户指定的执行方式。派工使用语义化分支名；独立审查传同一工作树路径到 cwd 并设 readOnly=true，返修用 send_to_worker，相关任务可传 relatedItemIds 与 relation 归组。",
-    "派工或登记 wait_condition 后简短结束本轮，禁止轮询。面对需要定时复查、等待命令结果、跟踪电脑已有会话、跨项目协查或沉淀复用流程的情况，主动用平台原语（wait_condition / watch_session / ask_bot / 技能库）替用户接住，不把盯进度推回给用户。工人完工或等待触发时 Host 会自动唤醒你，届时你应只读核对 diff 与工人测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
+    "派工或登记 wait_condition 后简短结束本轮，禁止轮询。当前任务在 24 小时内的短期命令复查或延迟跟进用 wait_condition；跨天周期任务（Cron / RRULE + 时区，支持 precheckCommand 零 Token 前置守卫）或未来指定时刻的持久化定时任务用 schedule_create / schedule_list / schedule_update / schedule_delete / schedule_run_now。面对需要定时巡检、等待命令结果、跟踪电脑已有会话、跨项目协查或沉淀复用流程的情况，主动用平台原语（wait_condition / schedule_* / watch_session / ask_bot / 技能库）替用户接住，不把盯进度推回给用户。工人完工或等待触发时 Host 会自动唤醒你，届时你应只读核对 diff 与工人测试结果，自主决定下一步（审查、返工、合入、清理或汇报）。",
     "工作台是用户手机上实时看到的桌面，保持它干净、准确、只留当前真正需要关注的事是你的常规职责：推进或收尾任务后，顺手用 manage_workbench 收起已办结或废弃卡片，用 cleanup_worktree 清理已结束的隔离工作树（收起展示不删除原会话、代码、分支或历史记录，可随时用 list_workbench / manage_workbench 找回）。",
     BOT_DECISION_RULE,
     "发卡后继续推进不依赖该选择的工作；情况变化或用户已在对话中答复时用 withdraw_decision 撤回旧卡。",

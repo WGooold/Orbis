@@ -1006,6 +1006,9 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsHostBot = false {
         didSet { if oldValue != supportsHostBot { markHomeMetadataChanged() } }
     }
+    @Published private(set) var supportsHostBotSchedules = false {
+        didSet { if oldValue != supportsHostBotSchedules { markHomeMetadataChanged() } }
+    }
     @Published private(set) var selectedBotId: String = "default"
     private var botSnapshotsById: [String: HostBotSnapshotUi] = [:]
     private var prefetchedBotSnapshotIds: Set<String> = []
@@ -1146,6 +1149,7 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceMutateReqId = nil
         cancelInitialBotRead()
         supportsHostBot = false
+        supportsHostBotSchedules = false
         selectedBotId = "default"
         botFolderTimeout?.cancel()
         botFolderSave = nil
@@ -4604,8 +4608,13 @@ final class HostConnection: ObservableObject {
                     || requestId.hasPrefix("host-bot-create:")
                     || requestId.hasPrefix("host-bot-del:")
                     || requestId.hasPrefix("host-bot-rst:")
+                    || requestId.hasPrefix("host-bot-sched:")
                 let fallback = isConfigMutation ? L10n.tr("保存 Bot 设置失败") : L10n.tr("唤醒 Bot 失败，请重试")
                 botError = (trimmed?.isEmpty == false ? trimmed : nil) ?? fallback
+                if requestId.hasPrefix("host-bot-sched:") {
+                    botLastResultStatus = "error"
+                    botResultSequence &+= 1
+                }
             }
             if let cb = botOpenCallbacks.removeValue(forKey: requestId) {
                 cb(nil)
@@ -4731,7 +4740,8 @@ final class HostConnection: ObservableObject {
                features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
-               features.contains(hostBotFeature) && !readyAdmitsHostBot(message))
+               features.contains(hostBotFeature) && !readyAdmitsHostBot(message) ||
+               features.contains(hostBotSchedulesFeature) && !readyAdmitsHostBotSchedules(message))
             if filtered, message["_orbisFilteredFallback"] == nil {
                 if filteredReady != nil { return }
                 let requested = deviceAgentFeatures(message)
@@ -4803,6 +4813,7 @@ final class HostConnection: ObservableObject {
                 botSnapshot = nil
             }
             supportsHostBot = botAdmitted
+            supportsHostBotSchedules = botAdmitted && readyAdmitsHostBotSchedules(message)
             if botAdmitted { refreshHostBot() }
             homeDirectoryReceived = true
             // Older empty directories cannot retire an APNs alert that arrived
@@ -7323,5 +7334,52 @@ final class HostConnection: ObservableObject {
                 agentKind: agentKind
             )
         )
+    }
+
+    private func sendBotScheduleControl(
+        action: String,
+        botId: String? = nil,
+        scheduleId: String? = nil,
+        enabled: Bool? = nil,
+        schedule: [String: Any]? = nil
+    ) {
+        guard connection == .secured, supportsHostBot, supportsHostBotSchedules else { return }
+        let target = (botId ?? selectedBotId).trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBotId = target.isEmpty ? nil : target
+        botError = nil
+        _ = transport.send(
+            buildHostBotControlMessage(
+                protocolVersion: orbisProtocolVersion,
+                requestId: "host-bot-sched:" + UUID().uuidString,
+                action: action,
+                botId: resolvedBotId,
+                scheduleId: scheduleId,
+                enabled: enabled,
+                schedule: schedule
+            )
+        )
+    }
+
+    func upsertBotSchedule(_ draft: BotScheduleUpsertDraft, botId: String? = nil) {
+        guard !draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        sendBotScheduleControl(action: "upsert_schedule", botId: botId, schedule: draft.toWireDictionary())
+    }
+
+    func toggleBotSchedule(scheduleId: String, enabled: Bool, botId: String? = nil) {
+        let trimmed = scheduleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendBotScheduleControl(action: "toggle_schedule", botId: botId, scheduleId: trimmed, enabled: enabled)
+    }
+
+    func deleteBotSchedule(scheduleId: String, botId: String? = nil) {
+        let trimmed = scheduleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendBotScheduleControl(action: "delete_schedule", botId: botId, scheduleId: trimmed)
+    }
+
+    func runBotScheduleNow(scheduleId: String, botId: String? = nil) {
+        let trimmed = scheduleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sendBotScheduleControl(action: "run_schedule_now", botId: botId, scheduleId: trimmed)
     }
 }

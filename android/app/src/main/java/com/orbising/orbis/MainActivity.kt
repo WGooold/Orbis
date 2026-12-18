@@ -574,7 +574,13 @@ internal fun RemoteApp(
     }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
-    val homeState = (homeUi?.state ?: state).copy(supportsHostBot = state.supportsHostBot, botSnapshot = state.botSnapshot, botBusy = state.botBusy, botError = state.botError)
+    val homeState = (homeUi?.state ?: state).copy(
+        supportsHostBot = state.supportsHostBot,
+        supportsHostBotSchedules = state.supportsHostBotSchedules,
+        botSnapshot = state.botSnapshot,
+        botBusy = state.botBusy,
+        botError = state.botError,
+    )
     val renderRuntimeList: @Composable ((() -> Unit)?) -> Unit = { onBack ->
         runtimeListStateHolder.SaveableStateProvider(if (onBack != null) "bot-standard-sessions" else "runtime-list") {
             BackHandler(enabled = LocalPageActive.current && newSessionOpen) {

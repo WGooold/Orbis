@@ -2217,4 +2217,289 @@ extension HostBotTests {
         #expect(dismissMsg["action"] as? String == "dismiss")
         #expect(dismissMsg["optionIds"] == nil)
     }
+
+    @Test("Negotiates host.bot.schedules.v1, re-requests filtered device.ready, and gates schedule controls against v0.1.34 Hosts (ADR-0116)")
+    @MainActor
+    func botSchedulesFeatureNegotiationAndGating() async throws {
+        let v0134Ready: [String: Any] = [
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", hostBotFeature],
+            "deviceFeatures": [hostBotFeature],
+            "dshDesktop": NSNull(),
+            "runtimes": [],
+        ]
+        #expect(deviceAgentFeatures(v0134Ready).contains(hostBotFeature))
+        #expect(!deviceAgentFeatures(v0134Ready).contains(hostBotSchedulesFeature))
+        #expect(readyAdmitsHostBot(v0134Ready))
+        #expect(!readyAdmitsHostBotSchedules(v0134Ready))
+
+        var unnegotiatedSchedulesReady: [String: Any] = [
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "hostFeatures": ["device.features", hostBotFeature, hostBotSchedulesFeature],
+            "deviceFeatures": [hostBotFeature],
+            "dshDesktop": NSNull(),
+            "runtimes": [],
+        ]
+        #expect(deviceAgentFeatures(unnegotiatedSchedulesReady).contains(hostBotSchedulesFeature))
+        #expect(!readyAdmitsHostBotSchedules(unnegotiatedSchedulesReady))
+
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        transport.state?(.secured, nil)
+        await store.waitForPendingEvents()
+
+        // Connect to older v0.1.34 Host: supportsHostBot is true, supportsHostBotSchedules is false, controls are suppressed.
+        await transport.emit(v0134Ready)
+        #expect(store.supportsHostBot)
+        #expect(!store.supportsHostBotSchedules)
+        let sentBeforeGated = transport.sent.count
+        store.upsertBotSchedule(BotScheduleUpsertDraft(name: "巡检", triggerKind: "recurring", preset: "daily", hour: 9, minute: 0, actionKind: "foreman", prompt: "检查"))
+        store.toggleBotSchedule(scheduleId: "sched-1", enabled: false)
+        store.deleteBotSchedule(scheduleId: "sched-1")
+        store.runBotScheduleNow(scheduleId: "sched-1")
+        #expect(transport.sent.count == sentBeforeGated)
+
+        // Upgrade Host to advertise host.bot.schedules.v1 without deviceFeatures -> sends device.features re-negotiation.
+        await transport.emit(unnegotiatedSchedulesReady)
+        let featReq = try #require(transport.sent.last { $0["type"] as? String == "device.features" })
+        let requestedFeatures = try #require(featReq["features"] as? [String])
+        #expect(requestedFeatures.contains(hostBotFeature))
+        #expect(requestedFeatures.contains(hostBotSchedulesFeature))
+
+        unnegotiatedSchedulesReady["deviceFeatures"] = [hostBotFeature, hostBotSchedulesFeature]
+        await transport.emit(unnegotiatedSchedulesReady)
+        #expect(store.supportsHostBot)
+        #expect(store.supportsHostBotSchedules)
+    }
+
+    @Test("Parses Bot schedules & recentRuns, formats summaries without middle dots, preserves schedules across background merges, and encodes control payloads (ADR-0116)")
+    @MainActor
+    func botSchedulesParsingFormattingMergingAndControlPayloads() async throws {
+        let nowDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let nextMs: Int64 = 1_800_086_400_000
+        let lastMs: Int64 = 1_799_913_600_000
+
+        let rawSchedule1: [String: Any] = [
+            "id": "sched-morning",
+            "name": "晨间单测巡检",
+            "enabled": true,
+            "triggerKind": "recurring",
+            "expression": "0 9 * * 1-5",
+            "onceAt": NSNull(),
+            "timezone": "America/Los_Angeles",
+            "preset": "weekdays",
+            "hour": 9,
+            "minute": 0,
+            "actionKind": "foreman",
+            "prompt": "检查 main 分支单测与脏工作树",
+            "precheckCommand": "git status --porcelain | grep -q .",
+            "precheckTimeoutSeconds": 60,
+            "missedRunGraceMinutes": 120,
+            "nextRunAt": nextMs,
+            "lastRunAt": lastMs,
+            "lastRunStatus": "skipped_precheck",
+            "consecutiveFailures": 0,
+            "recentRuns": [
+                [
+                    "runId": "run-1",
+                    "trigger": "scheduled",
+                    "status": "skipped_precheck",
+                    "scheduledFor": lastMs,
+                    "startedAt": lastMs + 1000,
+                    "finishedAt": lastMs + 1200,
+                    "summary": "工作区干净跳过",
+                    "exitCode": 1,
+                ],
+                [
+                    "runId": "run-0",
+                    "trigger": "manual",
+                    "status": "succeeded",
+                    "scheduledFor": lastMs - 3600_000,
+                    "startedAt": lastMs - 3600_000,
+                    "finishedAt": lastMs - 3590_000,
+                    "itemId": "item-w1",
+                    "sessionId": "sess-w1",
+                ],
+            ],
+            "createdAt": 1_799_000_000_000,
+            "updatedAt": lastMs + 1200,
+        ]
+
+        let rawSchedule2: [String: Any] = [
+            "id": "sched-weekly-worker",
+            "name": "每周依赖安全审计",
+            "enabled": false,
+            "triggerKind": "recurring",
+            "expression": "30 14 * * 3",
+            "timezone": "UTC",
+            "preset": "weekly",
+            "hour": 14,
+            "minute": 30,
+            "dayOfWeek": 3,
+            "actionKind": "worker",
+            "prompt": "执行依赖审计并修复高危漏洞",
+            "cwd": "/Projects/orbis",
+            "agentKind": "codex",
+            "worktreeMode": "isolated",
+            "lastRunAt": lastMs,
+            "lastRunStatus": "failed",
+            "consecutiveFailures": 5,
+            "autoDisabledReason": "consecutive_failures",
+            "createdAt": 1_799_000_000_000,
+            "updatedAt": lastMs,
+        ]
+
+        let snap = try #require(parseHostBotSnapshot([
+            "revision": 12,
+            "enabled": true,
+            "botId": "default",
+            "name": "Orbis Bot",
+            "availableAgents": ["claude", "codex"],
+            "homeDir": "/tmp/bot",
+            "status": "idle",
+            "items": [],
+            "schedules": [rawSchedule1, rawSchedule2],
+            "bots": [
+                ["id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot"],
+                ["id": "other", "name": "Other Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:other"],
+            ],
+        ]))
+
+        #expect(snap.schedules.count == 2)
+        let s1 = snap.schedules[0]
+        #expect(s1.id == "sched-morning")
+        #expect(s1.name == "晨间单测巡检")
+        #expect(s1.preset == "weekdays")
+        #expect(s1.hour == 9 && s1.minute == 0)
+        #expect(s1.precheckCommand == "git status --porcelain | grep -q .")
+        #expect(s1.recentRuns.count == 2)
+        #expect(s1.recentRuns[0].status == "skipped_precheck")
+        #expect(s1.recentRuns[0].exitCode == 1)
+        #expect(s1.recentRuns[0].summary == "工作区干净跳过")
+        #expect(s1.recentRuns[1].trigger == "manual")
+        #expect(s1.recentRuns[1].itemId == "item-w1")
+        #expect(!s1.isAutoDisabled)
+
+        let s2 = snap.schedules[1]
+        #expect(s2.isAutoDisabled)
+        #expect(s2.agentKind == "codex")
+        #expect(s2.worktreeMode == "isolated")
+
+        let hourly = BotScheduleUi(id: "h", name: "H", enabled: true, triggerKind: "recurring", expression: "15 * * * *", onceAt: nil, timezone: "UTC", preset: "hourly", minute: 15, actionKind: "command", command: "echo ok", nextRunAt: nextMs)
+        let daily = BotScheduleUi(id: "d", name: "D", enabled: true, triggerKind: "recurring", expression: "5 8 * * *", onceAt: nil, timezone: "UTC", preset: "daily", hour: 8, minute: 5, actionKind: "foreman", prompt: "hi", nextRunAt: nextMs)
+        let once = BotScheduleUi(id: "o", name: "O", enabled: true, triggerKind: "once", expression: nil, onceAt: nextMs, timezone: "UTC", preset: "once", actionKind: "foreman", prompt: "once", nextRunAt: nextMs)
+        let custom = BotScheduleUi(id: "c", name: "C", enabled: true, triggerKind: "recurring", expression: "*/20 * * * *", onceAt: nil, timezone: "UTC", preset: "custom", actionKind: "command", command: "ls", nextRunAt: nextMs)
+
+        for candidate in [s1, s2, hourly, daily, once, custom] {
+            let summary = formatBotScheduleSummary(candidate, now: nowDate)
+            #expect(!summary.isEmpty)
+            #expect(!summary.contains("·"))
+        }
+        #expect(formatBotScheduleCadence(hourly, now: nowDate).contains("15"))
+        #expect(formatBotScheduleCadence(daily, now: nowDate).contains("08:05"))
+        #expect(formatBotScheduleCadence(custom, now: nowDate) == "*/20 * * * *")
+
+        // Optimistic switch to uncached Bot clears schedules, switching back restores cached schedules.
+        let uncachedOther = try #require(projectOptimisticBotSnapshot(current: snap, cachedById: [:], targetBotId: "other"))
+        #expect(uncachedOther.schedules.isEmpty)
+        let restoredDefault = try #require(projectOptimisticBotSnapshot(current: uncachedOther, cachedById: ["default": snap], targetBotId: "default"))
+        #expect(restoredDefault.schedules.count == 2)
+
+        // Store integration: background snapshot for non-selected Bot preserves curSnap.schedules, and store methods emit strict host.bot.control payloads.
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-sched",
+            "runtimes": [],
+            "dshDesktop": NSNull(),
+            "hostFeatures": ["device.features", hostBotFeature, hostBotSchedulesFeature],
+            "deviceFeatures": [hostBotFeature, hostBotSchedulesFeature],
+        ])
+        var activeRaw = Self.makeSnapshotRaw(runtimeId: "orbis-bot")
+        activeRaw["botId"] = "default"
+        activeRaw["schedules"] = [rawSchedule1]
+        activeRaw["bots"] = [
+            ["id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot"],
+            ["id": "other", "name": "Other Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot:other"],
+        ]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": activeRaw])
+        #expect(store.botSnapshot?.schedules.count == 1)
+
+        // Non-selected Bot background snapshot without schedules must NOT wipe active Bot schedules!
+        var otherRaw = Self.makeSnapshotRaw(runtimeId: "orbis-bot:other")
+        otherRaw["botId"] = "other"
+        otherRaw["schedules"] = []
+        otherRaw["knownDirectories"] = ["/Projects/merged"]
+        otherRaw["bots"] = activeRaw["bots"]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": otherRaw])
+        #expect(store.botSnapshot?.botId == "default")
+        #expect(store.botSnapshot?.schedules.count == 1)
+        #expect(store.botSnapshot?.knownDirectories == ["/Projects/merged"])
+
+        // 1. upsert_schedule
+        let draft = BotScheduleUpsertDraft(
+            id: "sched-morning",
+            name: "  晨间单测巡检  ",
+            enabled: true,
+            triggerKind: "recurring",
+            timezone: "America/Los_Angeles",
+            preset: "weekdays",
+            hour: 9,
+            minute: 30,
+            actionKind: "worker",
+            prompt: "运行测试",
+            cwd: "/Projects/orbis",
+            agentKind: "codex",
+            worktreeMode: "isolated",
+            clearPrecheckCommand: true
+        )
+        store.upsertBotSchedule(draft)
+        let upsertSent = try #require(transport.sent.last)
+        #expect(upsertSent["type"] as? String == "host.bot.control")
+        #expect(upsertSent["action"] as? String == "upsert_schedule")
+        #expect(upsertSent["botId"] as? String == "default")
+        #expect(upsertSent["scheduleId"] == nil)
+        #expect(upsertSent["enabled"] == nil)
+        let wireSchedule = try #require(upsertSent["schedule"] as? [String: Any])
+        #expect(wireSchedule["id"] as? String == "sched-morning")
+        #expect(wireSchedule["name"] as? String == "晨间单测巡检")
+        #expect(wireSchedule["triggerKind"] as? String == "recurring")
+        #expect(wireSchedule["preset"] as? String == "weekdays")
+        #expect(wireSchedule["hour"] as? Int == 9)
+        #expect(wireSchedule["minute"] as? Int == 30)
+        #expect(wireSchedule["actionKind"] as? String == "worker")
+        #expect(wireSchedule["agentKind"] as? String == "codex")
+        #expect(wireSchedule["worktreeMode"] as? String == "isolated")
+        #expect(wireSchedule["precheckCommand"] is NSNull)
+
+        // 2. toggle_schedule
+        store.toggleBotSchedule(scheduleId: "sched-morning", enabled: false)
+        let toggleSent = try #require(transport.sent.last)
+        #expect(toggleSent["action"] as? String == "toggle_schedule")
+        #expect(toggleSent["scheduleId"] as? String == "sched-morning")
+        #expect(toggleSent["enabled"] as? Bool == false)
+        #expect(toggleSent["schedule"] == nil)
+
+        // 3. run_schedule_now
+        store.runBotScheduleNow(scheduleId: "sched-morning")
+        let runSent = try #require(transport.sent.last)
+        #expect(runSent["action"] as? String == "run_schedule_now")
+        #expect(runSent["scheduleId"] as? String == "sched-morning")
+        #expect(runSent["enabled"] == nil)
+        #expect(runSent["schedule"] == nil)
+
+        // 4. delete_schedule
+        store.deleteBotSchedule(scheduleId: "sched-morning")
+        let delSent = try #require(transport.sent.last)
+        #expect(delSent["action"] as? String == "delete_schedule")
+        #expect(delSent["scheduleId"] as? String == "sched-morning")
+        #expect(delSent["enabled"] == nil)
+        #expect(delSent["schedule"] == nil)
+    }
 }

@@ -862,6 +862,43 @@ private final class PreviewTransport: OrbisTransport {
         "design-guard": "orbis",
         "release-ops": "pi",
     ]
+    private var botSchedules: [[String: Any]] = {
+        guard ProcessInfo.processInfo.arguments.contains("--preview-bot-schedules") else { return [] }
+        return [
+            [
+                "id": "sched-morning",
+                "name": "晨间单测巡检",
+                "enabled": true,
+                "triggerKind": "recurring",
+                "expression": "0 9 * * 1-5",
+                "onceAt": NSNull(),
+                "timezone": TimeZone.current.identifier,
+                "preset": "weekdays",
+                "hour": 9,
+                "minute": 0,
+                "actionKind": "foreman",
+                "prompt": "检查 main 分支单测与脏工作树",
+                "precheckCommand": "git status --porcelain | grep -q .",
+                "nextRunAt": Int64(1800000000000),
+                "lastRunAt": Int64(1799913600000),
+                "lastRunStatus": "succeeded",
+                "consecutiveFailures": 0,
+                "recentRuns": [
+                    [
+                        "runId": "run-1",
+                        "trigger": "scheduled",
+                        "status": "succeeded",
+                        "scheduledFor": Int64(1799913600000),
+                        "startedAt": Int64(1799913601000),
+                        "finishedAt": Int64(1799913615000),
+                        "summary": "全部单测通过",
+                    ],
+                ],
+                "createdAt": Int64(1799000000000),
+                "updatedAt": Int64(1799913615000),
+            ],
+        ]
+    }()
     private var resourceOrphanCleaned = false
     private var workspaceRenames: [String: String] = [:]
     private var previewDownloadPayloads: [String: Data] = [:]
@@ -1513,6 +1550,9 @@ private final class PreviewTransport: OrbisTransport {
                 return !resolvedAsyncDecisionIds.contains(id)
             }
         }
+        if !ProcessInfo.processInfo.arguments.contains("--preview-bot-legacy-no-schedules") {
+            snapshot["schedules"] = botSchedules
+        }
         return snapshot
     }
     private func previewResourcesSnapshot() -> [String: Any] {
@@ -1857,6 +1897,9 @@ private final class PreviewTransport: OrbisTransport {
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-host-bot") {
                 negotiatedFeatures.append(hostBotFeature)
+                if !ProcessInfo.processInfo.arguments.contains("--preview-bot-legacy-no-schedules") {
+                    negotiatedFeatures.append(hostBotSchedulesFeature)
+                }
             }
             if ProcessInfo.processInfo.arguments.contains("--preview-host-resources") {
                 negotiatedFeatures.append(hostResourcesFeature)
@@ -2409,6 +2452,57 @@ private final class PreviewTransport: OrbisTransport {
             }
             receive?(reply, "ctl")
         } else if ["host.bot.watch", "host.bot.respond", "host.bot.control"].contains(object["type"] as? String ?? "") {
+            if object["type"] as? String == "host.bot.control", let action = object["action"] as? String {
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                if action == "upsert_schedule", let input = object["schedule"] as? [String: Any] {
+                    let id = (input["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? ("sched-" + UUID().uuidString.prefix(8))
+                    let existingIdx = botSchedules.firstIndex { ($0["id"] as? String) == id }
+                    var row = existingIdx.map { botSchedules[$0] } ?? [
+                        "id": id,
+                        "enabled": true,
+                        "timezone": TimeZone.current.identifier,
+                        "nextRunAt": nowMs + 3_600_000,
+                        "createdAt": nowMs,
+                    ]
+                    for (k, v) in input {
+                        if v is NSNull { row.removeValue(forKey: k) }
+                        else { row[k] = v }
+                    }
+                    row["id"] = id
+                    row["updatedAt"] = nowMs
+                    if row["preset"] == nil { row["preset"] = (row["triggerKind"] as? String) == "once" ? "once" : "custom" }
+                    if row["timezone"] == nil { row["timezone"] = TimeZone.current.identifier }
+                    if let existingIdx { botSchedules[existingIdx] = row }
+                    else { botSchedules.append(row) }
+                } else if action == "toggle_schedule", let sid = object["scheduleId"] as? String, let en = object["enabled"] as? Bool {
+                    if let idx = botSchedules.firstIndex(where: { ($0["id"] as? String) == sid }) {
+                        botSchedules[idx]["enabled"] = en
+                        if en {
+                            botSchedules[idx].removeValue(forKey: "autoDisabledReason")
+                            botSchedules[idx]["consecutiveFailures"] = 0
+                        }
+                        botSchedules[idx]["updatedAt"] = nowMs
+                    }
+                } else if action == "delete_schedule", let sid = object["scheduleId"] as? String {
+                    botSchedules.removeAll { ($0["id"] as? String) == sid }
+                } else if action == "run_schedule_now", let sid = object["scheduleId"] as? String {
+                    if let idx = botSchedules.firstIndex(where: { ($0["id"] as? String) == sid }) {
+                        var runs = (botSchedules[idx]["recentRuns"] as? [[String: Any]]) ?? []
+                        runs.insert([
+                            "runId": "run-" + UUID().uuidString.prefix(8),
+                            "trigger": "manual",
+                            "status": "succeeded",
+                            "scheduledFor": nowMs,
+                            "startedAt": nowMs,
+                            "finishedAt": nowMs + 100,
+                        ], at: 0)
+                        botSchedules[idx]["recentRuns"] = Array(runs.prefix(10))
+                        botSchedules[idx]["lastRunAt"] = nowMs
+                        botSchedules[idx]["lastRunStatus"] = "succeeded"
+                        botSchedules[idx]["updatedAt"] = nowMs
+                    }
+                }
+            }
             botRevision += 1
             receive?(["type": "host.bot.result", "requestId": object["requestId"]!,
                       "status": "applied", "snapshot": previewBotSnapshot()], "ctl")

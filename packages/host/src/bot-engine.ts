@@ -182,6 +182,11 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "list_skill_catalog",
   "install_skill",
   "toggle_skill",
+  "schedule_list",
+  "schedule_create",
+  "schedule_update",
+  "schedule_delete",
+  "schedule_run_now",
 ]);
 
 const ORBIS_MCP_SERVER_NAME_RE = /^orbis[-_]bot(?:[-_][0-9a-f]{6,64})?$/i;
@@ -398,7 +403,12 @@ export function buildSegmentedStandbyEntries(
   let index = 0;
   for (const msg of restored) {
     if (msg.role === "user") {
-      if (msg.text.trimStart().startsWith("[后台事件：")) continue;
+      if (
+        msg.text.trimStart().startsWith("[后台事件：") ||
+        msg.text.trimStart().startsWith("[定时任务触发]")
+      ) {
+        continue;
+      }
       while (notices.length && notices[0]!.timestamp < msg.timestamp) {
         append(notices.shift()!);
       }

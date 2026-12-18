@@ -730,6 +730,7 @@ data class RemoteState(
      */
     val e2eReady: Boolean = false,
     val supportsHostBot: Boolean = false,
+    val supportsHostBotSchedules: Boolean = false,
     // Per pairing, for navigation only. Never grant capabilities from this hint.
     val lastConfirmedBotAvailability: Boolean? = null,
     val botSnapshot: HostBotSnapshotUi? = null,
@@ -2041,6 +2042,7 @@ internal fun RemoteState.markReconnecting(): RemoteState {
         botSnapshotsById = emptyMap(),
         botError = null,
         supportsHostBot = false,
+        supportsHostBotSchedules = false,
         homeDirectoryReceived = false,
         kimiCodeSupported = false,
         kimiCodeDesktopSupported = false,
@@ -2294,6 +2296,7 @@ class RelayReducer(
                     json.decodeFromJsonElement<List<RuntimeSummary>>(it)
                 }.orEmpty().map { it.withNamespacedAgentKind().withKimiIdentity() }.associateBy(RuntimeSummary::runtimeId)
                 val botAdmitted = readyAdmitsHostBot(message)
+                val botSchedulesAdmitted = botAdmitted && readyAdmitsHostBotSchedules(message)
                 val managedAgentView = readyAdmitsAgentEnablement(message)
                 val openClawNegotiated = readyAdmitsOpenClaw(message)
                 val agyNegotiated = readyAdmitsAgy(message)
@@ -2390,6 +2393,7 @@ class RelayReducer(
                     notificationEpoch = message.string("notificationEpoch") ?: state.notificationEpoch,
                     homeDirectoryReceived = true,
                     supportsHostBot = botAdmitted,
+                    supportsHostBotSchedules = botSchedulesAdmitted,
                     lastConfirmedBotAvailability = if (botAdmitted) state.lastConfirmedBotAvailability else false,
                     botSnapshot = state.botSnapshot.takeIf { botAdmitted },
                     sessionConfigurationSupported = message["sessionConfiguration"]?.jsonPrimitive?.intOrNull == 1,
@@ -2608,6 +2612,7 @@ class RelayReducer(
                     botSnapshotsById = emptyMap(),
                     botError = null,
                     supportsHostBot = false,
+                    supportsHostBotSchedules = false,
                     homeDirectoryReceived = false,
                     kimiCodeSupported = false,
                     kimiCodeDesktopSupported = false,
