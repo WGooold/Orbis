@@ -2689,12 +2689,18 @@ struct StoreTests {
         #expect(req6["beforeEntryId"] as? String == "e7")
         #expect(store.historyLoading.contains("a"))
 
-        // Respond with visible message e6 -> settles cleanly and clears historyLoading.
+        // Respond with visible message e6 -> historyLoading remains true until installCachedPage
+        // completes inside applyReadEffect, then settles cleanly to false with zero leak!
+        transport.drain = nil
         var visibleSnap = rangeSnapshot(req6, ids: [6])
         visibleSnap["hasOlder"] = true
         visibleSnap["rangeStatus"] = "older_available"
         await transport.event(visibleSnap, sequence: seq)
+        transport.drain = savedDrain
+        await store.waitForPendingEvents()
         #expect(store.historyLoading.isEmpty)
+        #expect(store.messages.map(\.messageId) == ["m6", "m7", "m8", "m9", "m10"])
+        #expect(store.chatTranscript.rows.map { $0.messages.first?.text ?? "" } == ["row 6", "row 10"])
     }
 
     @Test func generationOrBranchTurnoverDuringLocalHopAndOfflineReconnectClearsHistoryLoading() async throws {
@@ -2767,13 +2773,23 @@ struct StoreTests {
         await store.waitForPendingEvents()
         #expect(!store.historyLoading.contains(cachedKey))
 
-        // Also verify P3-1: a preview/isolated HostConnection with preferences == nil inherits OrbisDisplaySettings.shared.showToolOutput.
+        // Also verify P3-1 & P3-NEW-1: a preview/isolated HostConnection with preferences == nil inherits
+        // OrbisDisplaySettings.shared.showToolOutput AND dynamically tracks runtime toggles, while stopping after shutdown().
         let previousShared = OrbisDisplaySettings.shared.showToolOutput
         defer { OrbisDisplaySettings.shared.setShowToolOutput(previousShared) }
         OrbisDisplaySettings.shared.setShowToolOutput(false)
-        let previewConn = HostConnection(secure: MemorySecureStore(), transport: TestTransport(), autoConnect: false, preferences: nil, isolated: true)
+        let previewTransport = TestTransport()
+        let previewConn = HostConnection(secure: MemorySecureStore(), transport: previewTransport, autoConnect: false, preferences: nil, isolated: true)
+        #expect(previewConn.showToolOutput == false)
+        OrbisDisplaySettings.shared.setShowToolOutput(true)
+        await previewConn.waitForPendingEvents()
+        #expect(previewConn.showToolOutput == true)
+        OrbisDisplaySettings.shared.setShowToolOutput(false)
+        await previewConn.waitForPendingEvents()
         #expect(previewConn.showToolOutput == false)
         previewConn.shutdown()
+        OrbisDisplaySettings.shared.setShowToolOutput(true)
+        #expect(previewConn.showToolOutput == false)
     }
 
 }

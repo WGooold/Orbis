@@ -1771,6 +1771,13 @@ final class HostConnection: ObservableObject {
             chatPreferencesObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.reloadChatPreferences() }
+        } else {
+            chatPreferencesObservation = OrbisDisplaySettings.shared.$showToolOutput
+                .dropFirst()
+                .sink { [weak self] enabled in
+                    if Thread.isMainThread { MainActor.assumeIsolated { self?.applyShowToolOutput(enabled) } }
+                    else { DispatchQueue.main.async { [weak self] in self?.applyShowToolOutput(enabled) } }
+                }
         }
         notifications.send = { [weak self] in self?.transport.send($0) ?? false }
         agentState.didProject = { [weak self] runtimeId, sessionId, domains in
@@ -2059,6 +2066,7 @@ final class HostConnection: ObservableObject {
         agentState.setConnection(selectedHost, connected: false)
         notifications.setConnection(selectedHost, connected: false)
         toolContent.close(); turnFileChanges.clear(); toolInventories.clear()
+        chatPreferencesObservation?.cancel(); chatPreferencesObservation = nil
         // 账本只属于这一次运行中的连接（L7、L11）。
         ledgerConnectionOpen = false; ledgerReads = [:]
         handleLedger(ledger.expire { _ in true })
@@ -2500,8 +2508,9 @@ final class HostConnection: ObservableObject {
                                              sessionId: String, boundary: String, prefetch: SessionHistoryPrefetch?) {
         runAsyncTransaction { [weak self] in
             guard let self else { return }
+            var delegatedToEffect = false
             defer {
-                if prefetch == nil,
+                if !delegatedToEffect, prefetch == nil,
                    self.sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
                     self.historyLoading.remove(runtime.runtimeId)
                 }
@@ -2527,6 +2536,7 @@ final class HostConnection: ObservableObject {
                         self.automaticHistoryProgress[updated.scopeId] = updated
                     }
                 }
+                delegatedToEffect = true
                 self.applyReadEffect(effect, operation: operation, runtime: runtime)
             } catch { self.failRead(operation, runtime: runtime, message: L10n.tr("本地历史读取失败，请重试。")) }
         }
@@ -2655,8 +2665,10 @@ final class HostConnection: ObservableObject {
     }
 
     private func completeRemoteRead(_ syncId: String, runtime: RuntimeSummary, page: SessionHistoryPage, sourceConfirmed: Bool = false) {
+        var delegatedToEffect = false
         defer {
-            if sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
+            if !delegatedToEffect,
+               sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
                 historyLoading.remove(runtime.runtimeId)
             }
         }
@@ -2676,12 +2688,18 @@ final class HostConnection: ObservableObject {
         if sourceConfirmed, let session = runtime.sessionId {
             historyReconcileSchedules[runtime.runtimeId + "\u{0}" + session, default: ReadReconcileSchedule()].confirmed(Date())
         }
+        delegatedToEffect = true
         applyReadEffect(effect, operation: id, runtime: runtime)
     }
 
     private func applyReadEffect(_ effect: SessionReadEffect, operation: String, runtime: RuntimeSummary) {
-        guard let session = runtime.sessionId else { return }
         let kind = sessionReads.operations[operation]?.kind
+        guard let session = runtime.sessionId else {
+            if kind == .history, sessionReads.latest(historyKey: runtime.runtimeId, kind: .history)?.phase.active != true {
+                historyLoading.remove(runtime.runtimeId)
+            }
+            return
+        }
         switch effect {
         case .apply(let page):
             if kind == .prefetch {

@@ -3013,8 +3013,8 @@ internal class HostConnection(
                             else it.finishHistoryRead(operationId, HistoryReadPhase.CANCELLED) }
                     } else {
                         probe?.mark("remote_requested")
-                        handedOffToRemote = true
                         requestHistoryRange(pairedDevice, runtime, latestOp)
+                        handedOffToRemote = mutableState.value.historyReads[operationId]?.phase == HistoryReadPhase.REMOTE
                     }
                 }
             } catch (error: CancellationException) {
@@ -3028,7 +3028,7 @@ internal class HostConnection(
                 // A transferred page is owned by its REMOTE phase, not this local worker.
                 updateState { state ->
                     val phase = state.historyReads[operationId]?.phase
-                    if (phase == HistoryReadPhase.LOCAL || (!handedOffToRemote && phase == HistoryReadPhase.WAITING))
+                    if (!handedOffToRemote && (phase == HistoryReadPhase.LOCAL || phase == HistoryReadPhase.WAITING))
                         state.finishHistoryRead(operationId, HistoryReadPhase.CANCELLED)
                     else state
                 }
