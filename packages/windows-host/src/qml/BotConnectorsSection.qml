@@ -34,6 +34,73 @@ Item {
         }
     }
 
+    function connectorAccent(kind) {
+        switch (kind) {
+        case "feishu": return "#3370FF"
+        case "wecom": return "#2B7FF6"
+        case "dingtalk": return "#0089FF"
+        case "email": return "#4F6DF5"
+        case "slack": return "#E01E5A"
+        case "webhook": return "#8B5CF6"
+        default: return Theme.accent
+        }
+    }
+
+    function connectorIconSource(kind) {
+        var svg = ""
+        switch (kind) {
+        case "feishu":
+            svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                + '<path fill="#00D6B9" d="M4.2 3.4c-.5-.2-.9.3-.7.8l3.7 8.4 6.2-3.3L4.2 3.4z"/>'
+                + '<path fill="#3370FF" d="M7.2 12.6L4 19.8c-.2.5.3 1 .8.8l14.9-6.6c.6-.3.6-1.1 0-1.4l-6.3-3.3-6.2 3.3z"/>'
+                + '<path fill="#1456F0" d="M7.2 12.6l6.2-3.3 2.5 1.3-6.8 3.6-1.9-1.6z"/>'
+                + '</svg>'
+            break
+        case "wecom":
+            svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                + '<path fill="#2B7FF6" d="M10.2 3.5C5.9 3.5 2.5 6.4 2.5 10c0 2 1.1 3.8 2.8 5l-.8 2.7c-.1.4.3.7.7.5l3-1.4c.6.1 1.3.2 2 .2 4.3 0 7.7-2.9 7.7-6.5S14.5 3.5 10.2 3.5z"/>'
+                + '<path fill="#19C37D" d="M16 9.8c-3.1 0-5.6 2.1-5.6 4.7 0 2.6 2.5 4.7 5.6 4.7.6 0 1.2-.1 1.7-.2l2.3 1.1c.3.1.6-.1.5-.4l-.6-2c1.1-.9 1.7-2 1.7-3.2 0-2.6-2.5-4.7-5.6-4.7z"/>'
+                + '<circle cx="8.1" cy="9.6" r="1.15" fill="#FFFFFF"/>'
+                + '<circle cx="12.2" cy="9.6" r="1.15" fill="#FFFFFF"/>'
+                + '<circle cx="14.3" cy="14.5" r="0.95" fill="#FFFFFF"/>'
+                + '<circle cx="17.7" cy="14.5" r="0.95" fill="#FFFFFF"/>'
+                + '</svg>'
+            break
+        case "dingtalk":
+            svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                + '<circle cx="12" cy="12" r="10.2" fill="#0089FF"/>'
+                + '<path fill="#FFFFFF" d="M16.9 9.5c-.4-.1-3.3-.6-4.6-.8.3-.5.9-1.6 1.2-2.2.2-.5-.1-.9-.7-.8-1.5.4-4.7 1.8-6.4 2.6-.5.2-.6.8-.2 1.1.7.6 1.9 1.4 2.8 1.9l-2.3.5c-.5.1-.6.7-.2 1l2.7 1.6-1.4 2.7c-.2.4.2.9.7.6l4.6-2.5 1.8.4c.5.1.9-.3.7-.8l-.6-1.7 2.4-2.4c.4-.4.2-1-.5-1.2z"/>'
+                + '</svg>'
+            break
+        case "email":
+            svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                + '<rect x="2.5" y="4.8" width="19" height="14.4" rx="3.2" fill="#4F6DF5"/>'
+                + '<path fill="#93B4FF" d="M3.6 6.2l7.6 5.9c.5.4 1.1.4 1.6 0l7.6-5.9c-.4-.8-1.2-1.4-2.2-1.4H5.8c-1 0-1.8.6-2.2 1.4z"/>'
+                + '<path fill="none" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" d="M4.8 7.5l7.2 5.4 7.2-5.4"/>'
+                + '</svg>'
+            break
+        case "slack":
+            svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                + '<path fill="#E01E5A" d="M6.4 14.8a1.9 1.9 0 1 1-1.9-1.9h1.9v1.9zm1 0a1.9 1.9 0 1 1 3.8 0v4.7a1.9 1.9 0 1 1-3.8 0v-4.7z"/>'
+                + '<path fill="#36C5F0" d="M9.3 6.4a1.9 1.9 0 1 1 1.9-1.9v1.9H9.3zm0 1a1.9 1.9 0 1 1 0 3.8H4.6a1.9 1.9 0 1 1 0-3.8h4.7z"/>'
+                + '<path fill="#2EB67D" d="M17.6 9.3a1.9 1.9 0 1 1 1.9 1.9h-1.9V9.3zm-1 0a1.9 1.9 0 1 1-3.8 0V4.6a1.9 1.9 0 1 1 3.8 0v4.7z"/>'
+                + '<path fill="#ECB22E" d="M14.7 17.6a1.9 1.9 0 1 1-1.9 1.9v-1.9h1.9zm0-1a1.9 1.9 0 1 1 0-3.8h4.7a1.9 1.9 0 1 1 0 3.8h-4.7z"/>'
+                + '</svg>'
+            break
+        case "webhook":
+            svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                + '<circle cx="12" cy="6.2" r="2.7" fill="#8B5CF6"/>'
+                + '<circle cx="6.5" cy="16.8" r="2.7" fill="#A78BFA"/>'
+                + '<circle cx="17.5" cy="16.8" r="2.7" fill="#6366F1"/>'
+                + '<path fill="none" stroke="#8B5CF6" stroke-width="2" stroke-linecap="round" d="M10.7 8.5L7.8 14.3M13.3 8.5l2.9 5.8M9.2 16.8h5.6"/>'
+                + '</svg>'
+            break
+        default:
+            return ""
+        }
+        return "data:image/svg+xml," + encodeURIComponent(svg)
+    }
+
     function statusTitle(status) {
         switch (status) {
         case "connected": return "已连接"
@@ -120,342 +187,260 @@ Item {
         id: sectionCard
         anchors.left: parent.left
         anchors.right: parent.right
-        padding: 20
+        topPadding: 12
+        bottomPadding: 12
+        leftPadding: 16
+        rightPadding: 14
 
         ColumnLayout {
             id: sectionCol
             anchors.left: parent.left
             anchors.right: parent.right
-            spacing: 12
+            spacing: 10
 
             RowLayout {
                 Layout.fillWidth: true
-                spacing: 8
+                spacing: 10
 
                 Label {
-                    text: "工作渠道与邮箱"
+                    text: "工作渠道"
                     color: Theme.ink
-                    font.pixelSize: Theme.body
+                    font.pixelSize: Theme.label
                     font.weight: Font.DemiBold
                 }
 
                 Rectangle {
                     visible: section.connectors.length > 0
-                    radius: 10
+                    radius: 9
                     color: Theme.accentSoft
-                    implicitHeight: 20
-                    implicitWidth: countBadgeLbl.implicitWidth + 14
+                    implicitHeight: 18
+                    implicitWidth: countBadgeLbl.implicitWidth + 12
 
                     Label {
                         id: countBadgeLbl
                         anchors.centerIn: parent
-                        text: section.enabledCount + "/" + section.connectors.length + " 已启用"
+                        text: section.enabledCount + "/" + section.connectors.length
                         color: Theme.accent
-                        font.pixelSize: Theme.caption
-                        font.weight: Font.Medium
+                        font.pixelSize: 11
+                        font.weight: Font.DemiBold
                         font.features: ({ "tnum": 1 })
                     }
                 }
 
-                Item { Layout.fillWidth: true }
-
-                ActionButton {
-                    objectName: "addBotConnectorBtn"
-                    text: "添加渠道"
-                    primary: section.connectors.length === 0
-                    compact: true
-                    pill: true
-                    implicitHeight: 32
-                    font.pixelSize: Theme.caption
-                    enabled: section.controlsEnabled
-                    onClicked: section.openAddDialog()
-                }
-            }
-
-            ColumnLayout {
-                visible: section.connectors.length === 0
-                Layout.fillWidth: true
-                spacing: 10
-
-                Label {
-                    Layout.fillWidth: true
-                    wrapMode: Text.WordWrap
-                    text: "接入飞书、企业微信、钉钉、邮箱、Slack 或 Webhook，让 Bot 直接在你的工作软件里收发指令与汇报。"
-                    color: Theme.inkMuted
-                    font.pixelSize: Theme.caption
-                }
-
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: 8
+                // Compact icon dock when no connector is added yet
+                Row {
+                    visible: section.connectors.length === 0
+                    spacing: 6
 
                     Repeater {
                         model: editorPopup.kindOptions
 
                         AbstractButton {
-                            id: quickChannelBtn
+                            id: quickIconBtn
                             required property var modelData
                             objectName: "quickAddConnector_" + modelData.id
+                            implicitWidth: 30
                             implicitHeight: 30
-                            leftPadding: 12
-                            rightPadding: 12
+                            padding: 0
                             hoverEnabled: true
                             enabled: section.controlsEnabled
-                            HoverHandler { cursorShape: quickChannelBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            Accessible.role: Accessible.Button
+                            Accessible.name: "接入 " + modelData.label
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 250
+                            ToolTip.text: "接入 " + modelData.label
+                            HoverHandler { cursorShape: quickIconBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                             onClicked: section.openAddDialog(modelData.id)
                             background: Rectangle {
-                                radius: 15
-                                color: quickChannelBtn.down ? Theme.surfaceBase
-                                    : (quickChannelBtn.hovered ? Theme.accentSoft : Theme.surfaceLift)
+                                radius: 9
+                                color: quickIconBtn.down
+                                    ? Qt.alpha(section.connectorAccent(quickIconBtn.modelData.id), Theme.dark ? 0.26 : 0.16)
+                                    : (quickIconBtn.hovered
+                                        ? Qt.alpha(section.connectorAccent(quickIconBtn.modelData.id), Theme.dark ? 0.20 : 0.11)
+                                        : Theme.surfaceLift)
                                 border.width: 1
-                                border.color: quickChannelBtn.hovered ? Qt.alpha(Theme.accent, 0.35) : Theme.hairline
+                                border.color: quickIconBtn.hovered
+                                    ? Qt.alpha(section.connectorAccent(quickIconBtn.modelData.id), 0.42)
+                                    : Theme.hairline
                                 Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                             }
-                            contentItem: Label {
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                                text: "+ " + quickChannelBtn.modelData.label
-                                color: quickChannelBtn.hovered ? Theme.accent : Theme.ink
-                                font.pixelSize: Theme.caption
-                                font.weight: Font.Medium
-                            }
-                        }
-                    }
-                }
-            }
-
-        Repeater {
-            model: section.connectors
-
-            Rectangle {
-                id: card
-                required property var modelData
-                property bool confirmDelete: false
-
-                Layout.fillWidth: true
-                implicitHeight: cardCol.implicitHeight + 20
-                radius: Theme.radiusSm
-                color: Theme.surfaceTop
-                border.width: 1
-                border.color: modelData.status === "error" ? Qt.alpha(Theme.danger, 0.5) : Theme.hairline
-
-                ColumnLayout {
-                    id: cardCol
-                    anchors.fill: parent
-                    anchors.margins: 10
-                    spacing: 8
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        StatusDot {
-                            color: section.statusColor(card.modelData.status)
-                            idle: card.modelData.status === "idle" || card.modelData.status === "disabled"
-                            syncing: card.modelData.status === "connecting"
-                        }
-
-                        Label {
-                            text: card.modelData.label || section.kindTitle(card.modelData.kind)
-                            color: Theme.ink
-                            font.pixelSize: Theme.body
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
-                            Layout.maximumWidth: 180
-                        }
-
-                        Rectangle {
-                            radius: 8
-                            color: Theme.surfaceBase
-                            implicitHeight: 20
-                            implicitWidth: kindPillLbl.implicitWidth + 12
-                            Label {
-                                id: kindPillLbl
-                                anchors.centerIn: parent
-                                text: section.kindTitle(card.modelData.kind)
-                                color: Theme.inkMuted
-                                font.pixelSize: 11
-                            }
-                        }
-
-                        Rectangle {
-                            radius: 8
-                            color: section.isWarningBadge(card.modelData) ? Qt.alpha(Theme.warning, 0.16) : Theme.accentSoft
-                            implicitHeight: 20
-                            implicitWidth: safetyPillLbl.implicitWidth + 12
-                            Label {
-                                id: safetyPillLbl
-                                anchors.centerIn: parent
-                                text: section.safetyBadgeText(card.modelData)
-                                color: section.isWarningBadge(card.modelData) ? Theme.warning : Theme.accent
-                                font.pixelSize: 11
-                                font.weight: Font.Medium
-                            }
-                        }
-
-                        Item { Layout.fillWidth: true }
-
-                        Label {
-                            text: section.statusTitle(card.modelData.status)
-                            color: section.statusColor(card.modelData.status)
-                            font.pixelSize: Theme.caption
-                            font.weight: Font.Medium
-                        }
-
-                        Switch {
-                            checked: card.modelData.enabled === true
-                            enabled: section.controlsEnabled
-                            onToggled: {
-                                if (!section.controller) return
-                                section.controller.upsertBotConnector({
-                                    connectorId: card.modelData.id,
-                                    label: card.modelData.label,
-                                    enabled: checked,
-                                    config: card.modelData.config,
-                                    access: card.modelData.access
-                                })
-                            }
-                        }
-                    }
-
-                    Label {
-                        visible: Boolean(card.modelData.howToAsk)
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                        text: card.modelData.howToAsk || ""
-                        color: Theme.inkMuted
-                        font.pixelSize: Theme.caption
-                    }
-
-                    Label {
-                        visible: card.modelData.status === "error" && Boolean(card.modelData.statusMessage)
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                        text: card.modelData.statusMessage || ""
-                        color: Theme.danger
-                        font.pixelSize: Theme.caption
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8
-
-                        ActionButton {
-                            text: "测试"
-                            compact: true
-                            pill: true
-                            implicitHeight: 28
-                            font.pixelSize: Theme.caption
-                            enabled: section.controlsEnabled && !(section.controller && section.controller.botConnectorTestBusy)
-                            onClicked: {
-                                if (!section.controller) return
-                                section.controller.testBotConnector({ connectorId: card.modelData.id })
-                            }
-                        }
-
-                        ActionButton {
-                            text: "编辑"
-                            compact: true
-                            pill: true
-                            implicitHeight: 28
-                            font.pixelSize: Theme.caption
-                            enabled: section.controlsEnabled
-                            onClicked: section.openEditDialog(card.modelData)
-                        }
-
-                        Item { Layout.fillWidth: true }
-
-                        ActionButton {
-                            visible: !card.confirmDelete
-                            text: "删除"
-                            danger: true
-                            compact: true
-                            pill: true
-                            implicitHeight: 28
-                            font.pixelSize: Theme.caption
-                            enabled: section.controlsEnabled
-                            onClicked: card.confirmDelete = true
-                        }
-
-                        RowLayout {
-                            visible: card.confirmDelete
-                            spacing: 6
-                            ActionButton {
-                                text: "取消"
-                                compact: true
-                                pill: true
-                                implicitHeight: 28
-                                font.pixelSize: Theme.caption
-                                onClicked: card.confirmDelete = false
-                            }
-                            ActionButton {
-                                text: "确认删除"
-                                danger: true
-                                compact: true
-                                pill: true
-                                implicitHeight: 28
-                                font.pixelSize: Theme.caption
-                                enabled: section.controlsEnabled
-                                onClicked: {
-                                    card.confirmDelete = false
-                                    if (section.controller) section.controller.removeBotConnector(card.modelData.id)
+                            contentItem: Item {
+                                Image {
+                                    anchors.centerIn: parent
+                                    width: 17
+                                    height: 17
+                                    sourceSize.width: Math.max(1, Math.ceil(17 * Screen.devicePixelRatio))
+                                    sourceSize.height: Math.max(1, Math.ceil(17 * Screen.devicePixelRatio))
+                                    fillMode: Image.PreserveAspectFit
+                                    smooth: true
+                                    source: section.connectorIconSource(quickIconBtn.modelData.id)
+                                    opacity: quickIconBtn.enabled ? 1.0 : 0.45
                                 }
                             }
                         }
                     }
                 }
-            }
-        }
 
-        Rectangle {
-            visible: section.controller !== null
-                && !editorPopup.visible
-                && (section.controller.botConnectorTestBusy || Object.keys(section.controller.botConnectorTestResult || {}).length > 0)
-            Layout.fillWidth: true
-            implicitHeight: inlineTestRow.implicitHeight + 14
-            radius: Theme.radiusXs
-            color: {
-                if (section.controller && section.controller.botConnectorTestBusy) return Theme.surfaceTop
-                var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                return res.ok ? Qt.alpha(Theme.success, 0.14) : Qt.alpha(Theme.danger, 0.14)
-            }
-
-            RowLayout {
-                id: inlineTestRow
-                anchors.fill: parent
-                anchors.margins: 7
-                spacing: 8
-
-                Label {
+                // Compact configured connector pills when 1+ connectors exist
+                Flow {
+                    visible: section.connectors.length > 0
                     Layout.fillWidth: true
-                    wrapMode: Text.WordWrap
-                    font.pixelSize: Theme.caption
-                    color: {
-                        if (section.controller && section.controller.botConnectorTestBusy) return Theme.inkMuted
-                        var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                        return res.ok ? Theme.success : Theme.danger
+                    spacing: 8
+
+                    Repeater {
+                        model: section.connectors
+
+                        AbstractButton {
+                            id: connChip
+                            required property var modelData
+                            objectName: "botConnectorChip_" + (modelData.id || "")
+                            implicitHeight: 30
+                            leftPadding: 9
+                            rightPadding: 11
+                            hoverEnabled: true
+                            enabled: section.controlsEnabled
+                            ToolTip.visible: hovered
+                            ToolTip.delay: 300
+                            ToolTip.text: {
+                                var parts = [section.kindTitle(modelData.kind), section.statusTitle(modelData.status), section.safetyBadgeText(modelData)]
+                                if (modelData.status === "error" && modelData.statusMessage) parts.push(modelData.statusMessage)
+                                else if (modelData.howToAsk) parts.push(modelData.howToAsk)
+                                return parts.join(" · ")
+                            }
+                            HoverHandler { cursorShape: connChip.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            onClicked: section.openEditDialog(modelData)
+                            background: Rectangle {
+                                radius: 15
+                                color: connChip.down ? Theme.surfaceBase
+                                    : (connChip.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                border.width: 1
+                                border.color: connChip.modelData.status === "error"
+                                    ? Qt.alpha(Theme.danger, 0.55)
+                                    : (connChip.hovered ? Qt.alpha(section.connectorAccent(connChip.modelData.kind), 0.42) : Theme.hairline)
+                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                            }
+                            contentItem: Row {
+                                spacing: 6
+
+                                Image {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: 15
+                                    height: 15
+                                    sourceSize.width: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
+                                    sourceSize.height: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
+                                    fillMode: Image.PreserveAspectFit
+                                    smooth: true
+                                    source: section.connectorIconSource(connChip.modelData.kind)
+                                    opacity: connChip.modelData.enabled === true ? 1.0 : 0.45
+                                }
+
+                                StatusDot {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    color: section.statusColor(connChip.modelData.status)
+                                    idle: connChip.modelData.status === "idle" || connChip.modelData.status === "disabled"
+                                    syncing: connChip.modelData.status === "connecting"
+                                }
+
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: connChip.modelData.label || section.kindTitle(connChip.modelData.kind)
+                                    color: connChip.modelData.enabled === true ? Theme.ink : Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    font.weight: Font.Medium
+                                    elide: Text.ElideRight
+                                    width: Math.min(implicitWidth, 128)
+                                }
+
+                                Rectangle {
+                                    visible: section.isWarningBadge(connChip.modelData)
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    radius: 7
+                                    color: Qt.alpha(Theme.warning, 0.16)
+                                    implicitHeight: 16
+                                    implicitWidth: warnMiniLbl.implicitWidth + 8
+                                    Label {
+                                        id: warnMiniLbl
+                                        anchors.centerIn: parent
+                                        text: section.safetyBadgeText(connChip.modelData)
+                                        color: Theme.warning
+                                        font.pixelSize: 10
+                                        font.weight: Font.DemiBold
+                                    }
+                                }
+                            }
+                        }
                     }
-                    text: {
-                        if (section.controller && section.controller.botConnectorTestBusy) return "正在测试渠道连接..."
-                        var res = section.controller ? section.controller.botConnectorTestResult : ({})
-                        if (!res || Object.keys(res).length === 0) return ""
-                        return (res.ok ? "连接正常" : "连接失败")
-                            + (res.latencyMs !== undefined ? (" (" + res.latencyMs + " ms)") : "")
-                            + (res.detail ? (" · " + res.detail) : "")
-                    }
+                }
+
+                Item {
+                    visible: section.connectors.length === 0
+                    Layout.fillWidth: true
                 }
 
                 ActionButton {
-                    visible: section.controller && !section.controller.botConnectorTestBusy
-                    text: "关闭"
+                    objectName: "addBotConnectorBtn"
+                    text: section.connectors.length === 0 ? "接入" : "+"
                     compact: true
                     pill: true
-                    implicitHeight: 24
-                    font.pixelSize: 11
-                    onClicked: if (section.controller) section.controller.clearBotConnectorTestResult()
+                    implicitHeight: 30
+                    font.pixelSize: Theme.caption
+                    ToolTip.visible: hovered && section.connectors.length > 0
+                    ToolTip.delay: 300
+                    ToolTip.text: "添加工作渠道"
+                    enabled: section.controlsEnabled
+                    onClicked: section.openAddDialog()
                 }
             }
-        }
+
+            Rectangle {
+                visible: section.controller !== null
+                    && !editorPopup.visible
+                    && (section.controller.botConnectorTestBusy || Object.keys(section.controller.botConnectorTestResult || {}).length > 0)
+                Layout.fillWidth: true
+                implicitHeight: inlineTestRow.implicitHeight + 12
+                radius: Theme.radiusXs
+                color: {
+                    if (section.controller && section.controller.botConnectorTestBusy) return Theme.surfaceTop
+                    var res = section.controller ? section.controller.botConnectorTestResult : ({})
+                    return res.ok ? Qt.alpha(Theme.success, 0.14) : Qt.alpha(Theme.danger, 0.14)
+                }
+
+                RowLayout {
+                    id: inlineTestRow
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    spacing: 8
+
+                    Label {
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        font.pixelSize: Theme.caption
+                        color: {
+                            if (section.controller && section.controller.botConnectorTestBusy) return Theme.inkMuted
+                            var res = section.controller ? section.controller.botConnectorTestResult : ({})
+                            return res.ok ? Theme.success : Theme.danger
+                        }
+                        text: {
+                            if (section.controller && section.controller.botConnectorTestBusy) return "正在测试渠道连接..."
+                            var res = section.controller ? section.controller.botConnectorTestResult : ({})
+                            if (!res || Object.keys(res).length === 0) return ""
+                            return (res.ok ? "连接正常" : "连接失败")
+                                + (res.latencyMs !== undefined ? (" (" + res.latencyMs + " ms)") : "")
+                                + (res.detail ? (" · " + res.detail) : "")
+                        }
+                    }
+
+                    ActionButton {
+                        visible: section.controller && !section.controller.botConnectorTestBusy
+                        text: "关闭"
+                        compact: true
+                        pill: true
+                        implicitHeight: 24
+                        font.pixelSize: 11
+                        onClicked: if (section.controller) section.controller.clearBotConnectorTestResult()
+                    }
+                }
+            }
         }
     }
 
@@ -477,6 +462,7 @@ Item {
         property var editingItem: null
         property bool showAdvanced: false
         property bool showAccessPolicy: false
+        property bool confirmDelete: false
         property string validationError: ""
 
         property string labelText: ""
@@ -553,6 +539,7 @@ Item {
             validationError = ""
             showAdvanced = false
             showAccessPolicy = false
+            confirmDelete = false
             rotateSecretFlag = false
             if (section.controller) section.controller.clearBotConnectorTestResult()
 
@@ -729,9 +716,19 @@ Item {
 
             RowLayout {
                 Layout.fillWidth: true
+                spacing: 10
+                Image {
+                    Layout.preferredWidth: 20
+                    Layout.preferredHeight: 20
+                    sourceSize.width: Math.max(1, Math.ceil(20 * Screen.devicePixelRatio))
+                    sourceSize.height: Math.max(1, Math.ceil(20 * Screen.devicePixelRatio))
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                    source: section.connectorIconSource(editorPopup.kind)
+                }
                 Label {
                     Layout.fillWidth: true
-                    text: editorPopup.isEditing ? ("编辑渠道 · " + section.kindTitle(editorPopup.kind)) : "添加工作渠道或邮箱"
+                    text: editorPopup.isEditing ? ("编辑渠道 · " + section.kindTitle(editorPopup.kind)) : "接入工作渠道"
                     color: Theme.ink
                     font.pixelSize: Theme.title
                     font.weight: Font.DemiBold
@@ -769,10 +766,14 @@ Item {
                         Repeater {
                             model: editorPopup.kindOptions
                             AbstractButton {
+                                id: editorKindChip
                                 required property var modelData
                                 readonly property bool selected: editorPopup.kind === modelData.id
                                 implicitHeight: 32
-                                implicitWidth: kindChipLbl.implicitWidth + 24
+                                leftPadding: 10
+                                rightPadding: 12
+                                hoverEnabled: true
+                                HoverHandler { cursorShape: Qt.PointingHandCursor }
                                 onClicked: {
                                     editorPopup.kind = modelData.id
                                     editorPopup.validationError = ""
@@ -782,18 +783,33 @@ Item {
                                 }
                                 background: Rectangle {
                                     radius: 16
-                                    color: selected ? Theme.accent : Theme.surfaceLift
-                                    border.width: selected ? 0 : 1
-                                    border.color: Theme.hairline
+                                    color: editorKindChip.selected
+                                        ? Qt.alpha(section.connectorAccent(editorKindChip.modelData.id), Theme.dark ? 0.24 : 0.14)
+                                        : (editorKindChip.hovered ? Theme.surfaceTop : Theme.surfaceLift)
+                                    border.width: 1
+                                    border.color: editorKindChip.selected
+                                        ? Qt.alpha(section.connectorAccent(editorKindChip.modelData.id), 0.65)
+                                        : Theme.hairline
                                 }
-                                contentItem: Label {
-                                    id: kindChipLbl
-                                    horizontalAlignment: Text.AlignHCenter
-                                    verticalAlignment: Text.AlignVCenter
-                                    text: modelData.label
-                                    color: selected ? "#ffffff" : Theme.ink
-                                    font.pixelSize: Theme.caption
-                                    font.weight: selected ? Font.DemiBold : Font.Normal
+                                contentItem: Row {
+                                    spacing: 6
+                                    Image {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 15
+                                        height: 15
+                                        sourceSize.width: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
+                                        sourceSize.height: Math.max(1, Math.ceil(15 * Screen.devicePixelRatio))
+                                        fillMode: Image.PreserveAspectFit
+                                        smooth: true
+                                        source: section.connectorIconSource(editorKindChip.modelData.id)
+                                    }
+                                    Label {
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: editorKindChip.modelData.label
+                                        color: Theme.ink
+                                        font.pixelSize: Theme.caption
+                                        font.weight: editorKindChip.selected ? Font.DemiBold : Font.Normal
+                                    }
                                 }
                             }
                         }
@@ -1309,6 +1325,36 @@ Item {
                     onClicked: {
                         var p = editorPopup.buildPayload(true)
                         if (p && section.controller) section.controller.testBotConnector(p)
+                    }
+                }
+
+                ActionButton {
+                    visible: editorPopup.isEditing && !editorPopup.confirmDelete
+                    text: "删除"
+                    danger: true
+                    compact: true
+                    pill: true
+                    implicitHeight: 36
+                    font.pixelSize: Theme.label
+                    enabled: section.controlsEnabled
+                    onClicked: editorPopup.confirmDelete = true
+                }
+
+                ActionButton {
+                    visible: editorPopup.isEditing && editorPopup.confirmDelete
+                    text: "确认删除"
+                    danger: true
+                    compact: true
+                    pill: true
+                    implicitHeight: 36
+                    font.pixelSize: Theme.label
+                    enabled: section.controlsEnabled
+                    onClicked: {
+                        editorPopup.confirmDelete = false
+                        if (section.controller && editorPopup.connectorId) {
+                            section.controller.removeBotConnector(editorPopup.connectorId)
+                        }
+                        editorPopup.close()
                     }
                 }
 
