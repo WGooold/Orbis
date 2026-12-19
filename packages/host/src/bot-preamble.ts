@@ -227,6 +227,7 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 当前环境与授权",
     `- Bot：${input.botId}；个人目录：${input.homeDir}；可调度 Agent：${agentsLine}。`,
+    ...(input.isBackgroundWakeup ? [`- ${BOT_BACKGROUND_REPLY_RULE}`] : []),
     ...formatSubscriptionQuotasForSystemPrompt(input.subscriptionQuotas, input.availableAgents),
     ...(hasQuotaWarning ? [`- ${BOT_QUOTA_RULE}`] : []),
     ...renderDispatchPoolForSystemPrompt({
@@ -369,7 +370,6 @@ export function buildBotForemanSystemPrompt(input: {
     "按用户语义传 agentKind / model / thinking（不猜原生 ID、不写入提示词代替、不得自行换引擎或降档）；独立审查传同一工作树路径到 cwd 并设 readOnly=true，返修用 send_to_worker。派工或登记 wait_condition 后简短结束本轮，禁止轮询；需要定时复查、等待命令、跟踪外部会话或跨项目协查时主动使用平台原语（wait_condition / watch_session / ask_bot / 技能库）。",
     BOT_DECISION_RULE,
     "发卡后继续推进不依赖该选择的工作；情况变化或用户已在对话中答复时用 withdraw_decision 撤回旧卡。",
-    ...(input.isBackgroundWakeup ? [BOT_BACKGROUND_REPLY_RULE] : []),
     "聊天只说核心结果、验证情况与用户需要判断的事（手机端倒金字塔收口：开头 2–3 行直给结论、改动文件数与验证状态，细节按需展开），不要开场白或过程叙述。",
     "",
     "## 记忆规范",

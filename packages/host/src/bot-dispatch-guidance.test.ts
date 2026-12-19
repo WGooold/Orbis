@@ -26,9 +26,11 @@ import {
   getHarnessCapabilities,
   inferModelFamily,
   isModelAllowedInDispatchPool,
+  normalizeDispatchPoolConfig,
   renderDispatchPoolForSystemPrompt,
   truncateWorkerWakeupOutput,
 } from "./bot-dispatch-guidance.js";
+import { WorkerProgress } from "./bot-worker-progress.js";
 import { BotManager, type BotHostCallbacks } from "./bot-manager.js";
 import { BotModelResolver } from "./bot-model-resolver.js";
 import { deviceAgentView, projectAgentMessage } from "./device-agent-visibility.js";
@@ -687,4 +689,275 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
       manager.dispose();
     }
   });
+
+  it("fails closed on unknown enabledAgents, hides disallowed defaultWorker.model in prompt, and clears WorkerProgress doing on session.patch completion", () => {
+    // M1: Unknown/uninstalled agentKind in enabledAgents must fail closed to `[]`, NEVER `undefined` (allow-all)
+    expect(normalizeDispatchPoolConfig({ enabledAgents: ["uninstalledExt"] })).toEqual({
+      enabledAgents: [],
+    });
+    expect(
+      normalizeDispatchPoolConfig({
+        enabledAgents: ["codex", "uninstalledExt"],
+        allowedModels: { codex: [] },
+        defaultWorker: { agentKind: "uninstalledExt", model: "x" },
+      }),
+    ).toEqual({
+      enabledAgents: ["codex"],
+      allowedModels: { codex: [] },
+    });
+
+    // M6: renderDispatchPoolForSystemPrompt hides defaultWorker.model when disallowed by allowedModels
+    const promptLines = renderDispatchPoolForSystemPrompt({
+      dispatchableAgents: ["codex"],
+      pool: {
+        enabledAgents: ["codex"],
+        allowedModels: { codex: ["gpt-5.4"] },
+        defaultWorker: { agentKind: "codex", model: "gpt-4o-disallowed", thinking: "high" },
+      },
+    }).join("\n");
+    expect(promptLines).toContain("默认兜底工人");
+    expect(promptLines).not.toContain("gpt-4o-disallowed");
+    expect(promptLines).toContain("thinking=high");
+
+    // M6: WorkerProgress clears doing when a tool started via tool.started completes via session.patch
+    const dummyItem: any = { id: "item-wp", status: "running" };
+    const wp = new WorkerProgress(dummyItem, "s-wp", 1, "t-wp", () => false, () => true, () => {});
+    wp.observe({
+      type: "tool.started",
+      toolCallId: "tc-1",
+      toolName: "bash",
+      arguments: { command: "ls -la" },
+    } as any);
+    expect(wp.doing).toBe("正在执行 bash: ls -la");
+    wp.observe({
+      type: "session.patch",
+      sessionId: "s-wp",
+      source: { ready: true },
+      live: {
+        turn: { turnId: "t-wp" },
+        messages: [],
+        tools: [{ toolCallId: "tc-1", toolName: "bash", state: "completed" }],
+      },
+    } as any);
+    expect(wp.doing).toBeNull();
+    wp.dispose();
+  });
+
+  it("wakes compare group on manual stop_worker, reconciles queued dependsOn across Host restart, enforces dispatchPool on send_to_worker/rebuild cleanup, and handles 0-commit git repos", async () => {
+    const { root, repoDir, stateDir } = await makeTempGitRepo("orbis-adr0119-review-fixes-");
+    const zeroCommitRepo = join(root, "zero-commit-repo");
+    await mkdir(zeroCommitRepo, { recursive: true });
+    await execFileAsync("git", ["-C", zeroCommitRepo, "init", "-b", "main"]);
+
+    const { faux, resolver } = makeFauxResolver();
+    const onlineRuntimes = new Set<string>();
+    const evictedSessions = new Set<string>();
+    const closedRuntimes: Array<{ runtimeId: string; freshWorkerOnly?: boolean }> = [];
+    const sentPrompts = new Map<string, string>();
+    const wakeups: string[] = [];
+    let counter = 0;
+    let failNextRebuildSend = false;
+
+    const makeHost = (): BotHostCallbacks => ({
+      availableAgents: () => ["codex", "claude", "pi"],
+      listSessions: async () => [],
+      runtimeStatus: (runtimeId) => (runtimeId && onlineRuntimes.has(runtimeId) ? "running" : "offline"),
+      closeRuntime: async (params) => {
+        closedRuntimes.push({ runtimeId: params.runtimeId, freshWorkerOnly: params.freshWorkerOnly });
+        onlineRuntimes.delete(params.runtimeId);
+        return true;
+      },
+      activateSession: async (params) => {
+        if (params.target.type === "resume" && evictedSessions.has(params.target.sessionId)) {
+          throw new Error("Session evicted");
+        }
+        counter += 1;
+        const runtimeId = `${params.target.agentKind}:r${counter}`;
+        const sessionId = params.target.type === "resume" ? params.target.sessionId : `s${counter}`;
+        onlineRuntimes.add(runtimeId);
+        return {
+          agentKind: params.target.agentKind,
+          runtimeId,
+          sessionId,
+          ...(params.configuration?.model
+            ? { binding: { requested: { model: params.configuration.model }, confirmed: { model: params.configuration.model } } }
+            : {}),
+        };
+      },
+      sendPrompt: async (params) => {
+        if (failNextRebuildSend) {
+          failNextRebuildSend = false;
+          return false;
+        }
+        sentPrompts.set(params.runtimeId, params.text);
+        return true;
+      },
+      submitForemanPrompt: async (_botId, prompt) => {
+        wakeups.push(prompt);
+        return true;
+      },
+    });
+
+    const manager = new BotManager(stateDir, { modelResolver: resolver });
+    manager.attachHost(makeHost());
+
+    const callTool = async (mgr: BotManager, name: string, args: Record<string, unknown>) => {
+      let raw = "";
+      let isError = false;
+      faux.setResponses([
+        fauxAssistantMessage([fauxToolCall(name, args)]),
+        (ctx) => {
+          const last = ctx.messages.at(-1);
+          if (last?.role === "toolResult") {
+            isError = Boolean((last as { isError?: boolean }).isError);
+            if (last.content[0]?.type === "text") raw = last.content[0].text;
+          }
+          return fauxAssistantMessage([fauxText("ok")]);
+        },
+      ]);
+      await mgr.promptFromOwner(name, name);
+      if (isError) return { ok: false, error: raw };
+      return JSON.parse(raw);
+    };
+
+    try {
+      await manager.configure({ projectDirs: [repoDir, zeroCommitRepo] });
+
+      // 1) H1 + H2: Compare peer A completes (1/2), peer B is manually stopped -> wakes Foreman with 2/2 and passes freshWorkerOnly: true
+      const cmpA = await callTool(manager, "dispatch_worker", {
+        title: "Compare A",
+        prompt: "Solve A",
+        repoPath: repoDir,
+        agentKind: "codex",
+      });
+      const cmpB = await callTool(manager, "dispatch_worker", {
+        title: "Compare B",
+        prompt: "Solve B",
+        repoPath: repoDir,
+        agentKind: "pi",
+        relation: "compare",
+        relatedItemIds: [cmpA.itemId],
+      });
+      onlineRuntimes.delete(cmpA.runtimeId);
+      await manager.observeRuntimeUpdate({
+        runtimeId: cmpA.runtimeId,
+        sessionId: cmpA.sessionId,
+        agentKind: "codex",
+        turnId: "turn-cmp-a",
+        turnCompleted: true,
+        status: "idle",
+        lastAssistantSummary: "Compare A finished",
+      });
+      expect(wakeups).toHaveLength(0);
+
+      const stopRes = await manager.handleControl({ action: "stop_worker", itemId: cmpB.itemId });
+      expect(stopRes.status).toBe("applied");
+      expect(closedRuntimes).toContainEqual({ runtimeId: cmpB.runtimeId, freshWorkerOnly: true });
+      expect(wakeups).toHaveLength(1);
+      expect(wakeups[0]).toContain("比稿全部交卷 (2/2)");
+
+      // 2) H4 + H5: Failed continuity rebuild closes new orphan runtime, and disabling agent blocks send_to_worker
+      evictedSessions.add(cmpA.sessionId);
+      failNextRebuildSend = true;
+      const countBeforeFailedRebuild = closedRuntimes.length;
+      const failedRebuildRes = await callTool(manager, "send_to_worker", {
+        itemId: cmpA.itemId,
+        message: "Trigger failed rebuild",
+      });
+      expect(failedRebuildRes.ok).toBe(false);
+      expect(closedRuntimes.length).toBe(countBeforeFailedRebuild + 1);
+      // Old session ID is preserved on item so a subsequent retry or read_session still works
+      expect((await manager.read()).items.find((i) => i.id === cmpA.itemId)?.sessionId).toBe(cmpA.sessionId);
+
+      // Now remove codex from dispatchPool -> send_to_worker must reject!
+      const revBeforePool = (await manager.read()).revision;
+      await manager.configure({
+        expectedRevision: revBeforePool,
+        dispatchPool: { enabledAgents: ["pi", "claude"] },
+      });
+      const blockedSend = await callTool(manager, "send_to_worker", {
+        itemId: cmpA.itemId,
+        message: "Should be blocked by dispatchPool",
+      });
+      expect(blockedSend.ok).toBe(false);
+      expect(blockedSend.error).toContain("可调度池");
+
+      // Re-enable all agents for subsequent tests
+      await manager.configure({
+        expectedRevision: (await manager.read()).revision,
+        dispatchPool: null,
+      });
+
+      // 3) H6: 0-commit repo diff handoff captures untracked files instead of returning null on invalid HEAD
+      const z1 = await callTool(manager, "dispatch_worker", {
+        title: "Zero commit writer",
+        prompt: "Create initial file",
+        repoPath: zeroCommitRepo,
+        agentKind: "pi",
+        worktree: false,
+      });
+      await writeFile(join(zeroCommitRepo, "bootstrap.ts"), "export const ready = true;\n", "utf8");
+      onlineRuntimes.delete(z1.runtimeId);
+      await manager.observeRuntimeUpdate({
+        runtimeId: z1.runtimeId,
+        sessionId: z1.sessionId,
+        agentKind: "pi",
+        turnId: "turn-z1",
+        turnCompleted: true,
+        status: "idle",
+        lastAssistantSummary: "Created bootstrap.ts",
+      });
+      const z2 = await callTool(manager, "dispatch_worker", {
+        title: "Zero commit reviewer",
+        prompt: "Review bootstrap.ts",
+        repoPath: zeroCommitRepo,
+        agentKind: "claude",
+        readOnly: true,
+        relation: "review",
+        relatedItemIds: [z1.itemId],
+      });
+      expect(sentPrompts.get(z2.runtimeId)).toContain("bootstrap.ts | untracked");
+
+      // 4) H3: Queued dependsOn reconciliation on Host restart
+      const up = await callTool(manager, "dispatch_worker", {
+        title: "Pre-restart upstream",
+        prompt: "Upstream work",
+        repoPath: repoDir,
+        agentKind: "pi",
+      });
+      const down = await callTool(manager, "dispatch_worker", {
+        title: "Post-restart queued downstream",
+        prompt: "Downstream work",
+        repoPath: repoDir,
+        agentKind: "claude",
+        dependsOn: [up.itemId],
+      });
+      expect(down.status).toBe("queued");
+
+      // Simulate Host crash where upstream settled in ledger on disk BEFORE cascade activated `down`
+      manager.dispose();
+      const ledgerPath = join(stateDir, "orbis-bot.json");
+      const { readFile } = await import("node:fs/promises");
+      const rawLedger = JSON.parse(await readFile(ledgerPath, "utf8"));
+      const diskUp = rawLedger.items.find((i: any) => i.id === up.itemId);
+      diskUp.status = "completed";
+      diskUp.summary = "Finished right before crash";
+      await writeFile(ledgerPath, JSON.stringify(rawLedger, null, 2), "utf8");
+
+      const { resolver: resolver2 } = makeFauxResolver();
+      const manager2 = new BotManager(stateDir, { modelResolver: resolver2 });
+      manager2.attachHost(makeHost());
+      try {
+        await manager2.warmup();
+        const reloadedDown = (await manager2.read()).items.find((i) => i.id === down.itemId)!;
+        expect(reloadedDown.sessionId).toBeTruthy();
+        expect(reloadedDown.runtimeId).toBeTruthy();
+        expect(reloadedDown.status).toBe("running");
+      } finally {
+        manager2.dispose();
+      }
+    } finally {
+      manager.dispose();
+    }
+  }, 30_000);
 });

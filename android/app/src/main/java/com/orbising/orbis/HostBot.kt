@@ -464,6 +464,7 @@ internal fun HostBotSnapshotUi.externalEngineUnavailableReason(): String? {
 }
 
 internal const val BOT_MODEL_AUTO_SENTINEL = "__auto__"
+internal const val BOT_POOL_REFRESH_PREFIX = "host-bot-pool:"
 
 data class BotModelOptionUi(
     val id: String,
@@ -1636,6 +1637,23 @@ internal fun reduceHostBotWireMessage(
             if (reqId.startsWith(BOT_FOLDER_REQUEST_PREFIX)) {
                 val next = current.finishBotFolderSave(reqId, selectedBotId, status, b, errMessage)
                 return HostBotWireReduction(next, pendingReqId, null, false, selectedBotId)
+            }
+            if (reqId.startsWith(BOT_POOL_REFRESH_PREFIX)) {
+                val prev = current.botSnapshot
+                val merged = b?.let { snap ->
+                    if (snap.availableEngines.isEmpty() && prev != null && prev.availableEngines.isNotEmpty()) {
+                        snap.copy(availableEngines = prev.availableEngines)
+                    } else snap
+                } ?: return ignore()
+                val nextCache = current.botSnapshotsById + (merged.botId to merged)
+                val nextSnap = if (merged.botId == selectedBotId && (prev == null || merged.revision >= prev.revision)) merged else prev
+                return HostBotWireReduction(
+                    nextState = current.copy(botSnapshot = nextSnap, botSnapshotsById = nextCache),
+                    nextPendingReqId = pendingReqId,
+                    selectRuntimeId = null,
+                    deselectOldBot = false,
+                    nextSelectedBotId = selectedBotId,
+                )
             }
             // A separate watch/dismiss cannot settle the foreground request. Discard expired
             // opens even when the user has already switched back to the same Bot.

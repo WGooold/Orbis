@@ -4207,6 +4207,14 @@ struct OrbisBotSettingsSheet: View {
         .onChange(of: "\(snap?.botId ?? ""):\(snap?.revision ?? -1)") { _, _ in
             syncDraft(store.botSnapshot, forceReset: false)
         }
+        .onChange(of: snap?.dispatchPool) { _, nextPoolSnap in
+            guard let curSnap = store.botSnapshot, curSnap.botId == loadedBotId else { return }
+            let nextNorm = nextPoolSnap.map { normalizedDispatchPool($0.config, agents: $0.agents) }
+            if draftDispatchPool == savedDispatchPool {
+                draftDispatchPool = nextNorm
+            }
+            savedDispatchPool = nextNorm
+        }
         .onChange(of: store.botResultSequence) { _, nextSeq in
             guard let waitingSeq = pendingSaveResultSeq, nextSeq > waitingSeq else { return }
             pendingSaveResultSeq = nil
@@ -4371,7 +4379,7 @@ struct OrbisBotSettingsSheet: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.secondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -4383,9 +4391,9 @@ struct OrbisBotSettingsSheet: View {
                     showDispatchPoolInfo.toggle()
                 } label: {
                     Image(systemName: showDispatchPoolInfo ? "info.circle.fill" : "info.circle")
-                        .font(.system(size: 15))
+                        .font(.system(size: 16))
                         .foregroundStyle(showDispatchPoolInfo ? palette.accent : palette.secondary)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 40, height: 40)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -4426,9 +4434,9 @@ struct OrbisBotSettingsSheet: View {
                                 Text(L10n.tr(isExpanded ? "收起" : "模型"))
                                     .font(.orbisCaption(.medium))
                                     .foregroundStyle(isExpanded ? palette.accent : palette.secondary)
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 28)
-                                    .neuSurface(inset: isExpanded, radius: 14, intensity: 0.25)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 34)
+                                    .neuSurface(inset: isExpanded, radius: 17, intensity: 0.25)
                             }
                             .buttonStyle(.plain)
                         }
@@ -4465,9 +4473,9 @@ struct OrbisBotSettingsSheet: View {
                                         Text(L10n.tr("全选"))
                                             .font(.orbisCaption(.medium))
                                             .foregroundStyle(palette.secondary)
-                                            .padding(.horizontal, 10)
-                                            .frame(height: 28)
-                                            .neuSurface(inset: false, radius: 14, intensity: 0.25)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 34)
+                                            .neuSurface(inset: false, radius: 17, intensity: 0.25)
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(controlsDisabled)
@@ -4496,9 +4504,9 @@ struct OrbisBotSettingsSheet: View {
                                         Text(m.label)
                                             .font(.orbisCaption(allowed ? .semibold : .medium))
                                             .foregroundStyle(allowed ? palette.accent : palette.secondary)
-                                            .padding(.horizontal, 10)
-                                            .frame(height: 28)
-                                            .neuSurface(inset: allowed, radius: 14, intensity: allowed ? 0.45 : 0.2)
+                                            .padding(.horizontal, 12)
+                                            .frame(height: 34)
+                                            .neuSurface(inset: allowed, radius: 17, intensity: allowed ? 0.45 : 0.2)
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(controlsDisabled)
@@ -4523,7 +4531,9 @@ struct OrbisBotSettingsSheet: View {
                         ForEach(enabledKinds, id: \.self) { kind in
                             Button(AgentCatalog.botDisplayName(for: kind)) {
                                 mutateDispatchPool(snap) {
-                                    $0.defaultWorker = BotDispatchDefaultWorkerUi(agentKind: kind)
+                                    if $0.defaultWorker?.agentKind != kind {
+                                        $0.defaultWorker = BotDispatchDefaultWorkerUi(agentKind: kind)
+                                    }
                                 }
                             }
                         }
@@ -4537,8 +4547,8 @@ struct OrbisBotSettingsSheet: View {
                                 .foregroundStyle(palette.secondary)
                         }
                         .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .neuSurface(inset: false, radius: 16, intensity: 0.3)
+                        .frame(height: 36)
+                        .neuSurface(inset: false, radius: 18, intensity: 0.3)
                     }
                     .disabled(controlsDisabled)
                 }

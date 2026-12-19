@@ -336,6 +336,10 @@ Item {
     }
 
     function setDispatchPoolDefaultAgent(kindOrEmpty) {
+        const curKind = (dispatchPoolConfig && dispatchPoolConfig.defaultWorker && dispatchPoolConfig.defaultWorker.agentKind)
+            ? String(dispatchPoolConfig.defaultWorker.agentKind)
+            : ""
+        if ((kindOrEmpty || "") === curKind) return
         buildNextDispatchPool(function(draft) {
             if (!kindOrEmpty) draft.defaultWorker = null
             else draft.defaultWorker = { agentKind: kindOrEmpty }

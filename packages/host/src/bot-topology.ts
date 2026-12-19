@@ -212,7 +212,7 @@ export function buildBotTopologyGroups(
     while (kahnQueue.length > 0) {
       const cur = kahnQueue.shift()!;
       const curLayer = layerOf.get(cur) ?? 0;
-      for (const ch of childrenMap.get(chOrCur(cur)) ?? []) {
+      for (const ch of childrenMap.get(cur) ?? []) {
         const nextLayer = Math.min(16, curLayer + 1);
         layerOf.set(ch, Math.max(layerOf.get(ch) ?? 0, nextLayer));
         const deg = (inDegree.get(ch) ?? 1) - 1;
@@ -312,8 +312,4 @@ export function buildBotTopologyGroups(
   }
 
   return groups.sort((a, b) => b.updatedAt - a.updatedAt).slice(0, maxGroups);
-}
-
-function chOrCur(cur: string): string {
-  return cur;
 }

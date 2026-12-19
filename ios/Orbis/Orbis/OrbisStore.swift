@@ -5155,6 +5155,21 @@ final class HostConnection: ObservableObject {
             let snapDict = message["snapshot"] as? [String: Any]
             let hasExplicitEngines = (snapDict?["availableEngines"] as? [[String: Any]]) != nil
             let mergedSnapshot = snapDict.flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) }
+            if reqId.hasPrefix("host-bot-pool:") {
+                if let merged = mergedSnapshot {
+                    botSnapshotsById[merged.botId] = merged
+                    prefetchedBotSnapshotIds.insert(merged.botId)
+                    if merged.botId == selectedBotId {
+                        if merged.revision >= (botSnapshot?.revision ?? 0) {
+                            lastConfirmedBotAvailability = merged.enabled
+                            botSnapshot = merged
+                        }
+                    } else {
+                        mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
+                    }
+                }
+                return
+            }
             if !isOpen, let merged = mergedSnapshot, merged.botId != selectedBotId, !matchesPendingRequest {
                 botSnapshotsById[merged.botId] = merged
                 prefetchedBotSnapshotIds.insert(merged.botId)
@@ -7310,10 +7325,11 @@ final class HostConnection: ObservableObject {
         agentKind: String? = nil
     ) {
         guard connection == .secured, supportsHostBot, !action.isEmpty else { return }
+        let prefix = action == "refresh_dispatch_pool" ? "host-bot-pool:" : "host-bot-ctl:"
         _ = transport.send(
             buildHostBotControlMessage(
                 protocolVersion: orbisProtocolVersion,
-                requestId: "host-bot-ctl:" + UUID().uuidString,
+                requestId: prefix + UUID().uuidString,
                 action: action,
                 itemId: itemId,
                 groupId: groupId,

@@ -387,13 +387,15 @@ private fun OrbisBotDispatchPoolSection(
                             if (allowList != null) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
+                                        .heightIn(min = 36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
                                         .background(palette.hairline.copy(alpha = 0.45f))
                                         .clickable(enabled = enabled) {
                                             val nextMap = norm.allowedModels.orEmpty().toMutableMap().apply { remove(kind) }
                                             onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
                                         }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Text(L10n.tr("全选"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
                                 }
@@ -402,7 +404,8 @@ private fun OrbisBotDispatchPoolSection(
                                 val allowed = allowList == null || m.id in allowList
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
+                                        .heightIn(min = 36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
                                         .background(
                                             if (allowed) palette.accent.copy(alpha = 0.16f)
                                             else palette.hairline.copy(alpha = 0.35f)
@@ -416,7 +419,8 @@ private fun OrbisBotDispatchPoolSection(
                                             else nextMap[kind] = cur
                                             onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
                                         }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
                                         m.label,
@@ -446,16 +450,20 @@ private fun OrbisBotDispatchPoolSection(
                                 val chosen = curDefault == valKind
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(15.dp))
+                                        .heightIn(min = 36.dp)
+                                        .clip(RoundedCornerShape(18.dp))
                                         .background(
                                             if (chosen) palette.accent.copy(alpha = 0.16f)
                                             else palette.hairline.copy(alpha = 0.35f)
                                         )
                                         .clickable(enabled = enabled) {
-                                            val nextDw = if (valKind.isEmpty()) null else BotDispatchDefaultWorkerUi(agentKind = valKind)
-                                            onDraftChange(norm.copy(defaultWorker = nextDw))
+                                            if (curDefault != valKind) {
+                                                val nextDw = if (valKind.isEmpty()) null else BotDispatchDefaultWorkerUi(agentKind = valKind)
+                                                onDraftChange(norm.copy(defaultWorker = nextDw))
+                                            }
                                         }
                                         .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center,
                                 ) {
                                     Text(
                                         label,
@@ -4726,6 +4734,15 @@ internal fun OrbisBotSettingsSheet(
             savedDispatchPool = nextPool
             loadedBotId = snap.botId
             loadedRevision = snap.revision
+        }
+    }
+    LaunchedEffect(snap?.botId, snap?.dispatchPool) {
+        if (snap != null && snap.botId == loadedBotId) {
+            val nextPool = snap.dispatchPool?.let { normalizeDispatchPoolConfig(it.config, it.agents) }
+            if (draftDispatchPool == savedDispatchPool) {
+                draftDispatchPool = nextPool
+            }
+            savedDispatchPool = nextPool
         }
     }
     LaunchedEffect(state.botResultSequence) {

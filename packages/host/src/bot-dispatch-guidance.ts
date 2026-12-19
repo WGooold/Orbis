@@ -14,6 +14,7 @@ import { isCodexKind } from "./codex-history-catalog.js";
 import type { TopologyRelation } from "./bot-topology.js";
 
 export const WORKER_WAKEUP_OUTPUT_MAX_CHARS = 4_000;
+export const COMPARE_PEER_WAKEUP_OUTPUT_MAX_CHARS = 2_500;
 export const SOFT_BUDGET_REWORK_ROUNDS = 4;
 export const SOFT_BUDGET_TURN_DISPATCHES = 6;
 export const DEFAULT_QUOTA_EXHAUSTED_COOLDOWN_MS = 45_000;
@@ -177,45 +178,66 @@ export function catalogToPoolModelItems(
 
 export function normalizeDispatchPoolConfig(raw: unknown): BotDispatchPoolConfig | undefined {
   if (raw === null || raw === undefined) return undefined;
-  const parsed = BotDispatchPoolConfigSchema.safeParse(raw);
-  if (!parsed.success) return undefined;
-  const data = parsed.data;
+  if (typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
 
-  const enabledAgents = Array.isArray(data.enabledAgents)
-    ? [...new Set(data.enabledAgents)]
-    : undefined;
+  // Fail-closed field-by-field parsing: unknown/uninstalled agentKinds are dropped individually
+  // without wiping a restricted enabledAgents list back to `undefined` (which would fail open to allow-all).
+  let enabledAgents: AgentKind[] | undefined;
+  if (Array.isArray(rec.enabledAgents)) {
+    const valid: AgentKind[] = [];
+    for (const entry of rec.enabledAgents) {
+      if (typeof entry !== "string") continue;
+      const kp = AgentKindSchema.safeParse(entry.trim());
+      if (kp.success) valid.push(kp.data);
+    }
+    enabledAgents = [...new Set(valid)].slice(0, 16);
+  }
 
   let allowedModels: Record<string, string[]> | undefined;
-  if (data.allowedModels && typeof data.allowedModels === "object") {
+  if (rec.allowedModels && typeof rec.allowedModels === "object" && !Array.isArray(rec.allowedModels)) {
     const clean: Record<string, string[]> = {};
-    for (const [rawKind, list] of Object.entries(data.allowedModels)) {
-      const kindParsed = AgentKindSchema.safeParse(rawKind);
+    for (const [rawKind, list] of Object.entries(rec.allowedModels as Record<string, unknown>)) {
+      const kindParsed = AgentKindSchema.safeParse(rawKind.trim());
       if (!kindParsed.success || !Array.isArray(list)) continue;
-      const deduped = [...new Set(list.map((m) => m.trim()).filter(Boolean))].slice(0, 256);
+      const deduped = [
+        ...new Set(
+          list
+            .filter((m): m is string => typeof m === "string")
+            .map((m) => m.trim().slice(0, 1024))
+            .filter(Boolean),
+        ),
+      ].slice(0, 256);
       clean[kindParsed.data] = deduped;
     }
     if (Object.keys(clean).length > 0) allowedModels = clean;
   }
 
-  let defaultWorker = data.defaultWorker ?? undefined;
-  if (defaultWorker) {
-    const model = defaultWorker.model?.trim() || undefined;
-    const thinking = defaultWorker.thinking?.trim() || undefined;
-    defaultWorker = {
-      agentKind: defaultWorker.agentKind,
-      ...(model ? { model } : {}),
-      ...(thinking ? { thinking } : {}),
-    };
+  let defaultWorker: BotDispatchPoolConfig["defaultWorker"] | undefined;
+  if (rec.defaultWorker && typeof rec.defaultWorker === "object" && !Array.isArray(rec.defaultWorker)) {
+    const dw = rec.defaultWorker as Record<string, unknown>;
+    const kp = typeof dw.agentKind === "string" ? AgentKindSchema.safeParse(dw.agentKind.trim()) : null;
+    if (kp?.success) {
+      const model = typeof dw.model === "string" && dw.model.trim() ? dw.model.trim().slice(0, 1024) : undefined;
+      const thinking = typeof dw.thinking === "string" && dw.thinking.trim() ? dw.thinking.trim().slice(0, 64) : undefined;
+      defaultWorker = {
+        agentKind: kp.data,
+        ...(model ? { model } : {}),
+        ...(thinking ? { thinking } : {}),
+      };
+    }
   }
 
   if (enabledAgents === undefined && allowedModels === undefined && defaultWorker === undefined) {
     return undefined;
   }
-  return {
+  const candidate: BotDispatchPoolConfig = {
     ...(enabledAgents !== undefined ? { enabledAgents } : {}),
     ...(allowedModels !== undefined ? { allowedModels } : {}),
     ...(defaultWorker !== undefined ? { defaultWorker } : {}),
   };
+  const checked = BotDispatchPoolConfigSchema.safeParse(candidate);
+  return checked.success ? checked.data : (enabledAgents !== undefined ? { enabledAgents } : undefined);
 }
 
 export function resolveEffectiveDispatchableAgents(
@@ -274,7 +296,7 @@ export function filterCatalogByDispatchPool(
   if (allowed === undefined) return catalog;
 
   const filteredModels = catalog.models.filter((m) =>
-    allowed.some((entry) => matchesAllowedModelEntry(m.value, entry) || matchesAllowedModelEntry(m.label, entry)),
+    allowed.some((entry) => matchesAllowedModelEntry(m.value, entry)),
   );
 
   let nextDefaultModel = catalog.defaults.model;
@@ -357,7 +379,7 @@ export function renderDispatchPoolForSystemPrompt(params: {
     const visibleCached =
       allowed === undefined
         ? cached
-        : cached.filter((m) => allowed.some((entry) => matchesAllowedModelEntry(m.id, entry) || matchesAllowedModelEntry(m.label, entry)));
+        : cached.filter((m) => allowed.some((entry) => matchesAllowedModelEntry(m.id, entry)));
 
     if (visibleCached.length > 0) {
       const shown = visibleCached.slice(0, 12).map((m) => {
@@ -380,7 +402,12 @@ export function renderDispatchPoolForSystemPrompt(params: {
 
   const def = pool?.defaultWorker;
   if (def && dispatchableAgents.includes(def.agentKind)) {
-    const parts = [def.agentKind, ...(def.model ? [`model=${def.model}`] : []), ...(def.thinking ? [`thinking=${def.thinking}`] : [])];
+    const modelAllowed = def.model ? isModelAllowedInDispatchPool(def.agentKind, def.model, pool) : false;
+    const parts = [
+      def.agentKind,
+      ...(def.model && modelAllowed ? [`model=${def.model}`] : []),
+      ...(def.thinking ? [`thinking=${def.thinking}`] : []),
+    ];
     lines.push(`- 默认兜底工人（用户与记忆均未指定时采用）：${parts.join(", ")}。`);
   }
 

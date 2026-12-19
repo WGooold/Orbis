@@ -1966,10 +1966,15 @@ internal class HostConnection(
     ) {
         val c = mutableState.value
         if (c.e2eReady && c.supportsHostBot && action.isNotBlank()) {
+            val reqId = if (action == "refresh_dispatch_pool") {
+                "$BOT_POOL_REFRESH_PREFIX${connectionRequestId()}"
+            } else {
+                connectionRequestId()
+            }
             relay.sendDeviceMessage(
                 buildHostBotControlPayload(
                     PROTOCOL_VERSION,
-                    connectionRequestId(),
+                    reqId,
                     action,
                     itemId,
                     groupId,

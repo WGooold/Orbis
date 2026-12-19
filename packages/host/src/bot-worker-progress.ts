@@ -139,12 +139,14 @@ export class WorkerProgress {
           if (entry.kind === "message" && entry.message) this.#message(entry.message);
         }
         for (const tool of tools) {
+          if (tool.state === "started" || tool.state === "updated") this.#activeTools.add(tool.toolCallId);
+          else this.#activeTools.delete(tool.toolCallId);
           this.#observe(`t:${tool.toolCallId}`, tool.state);
           if (tool.state === "updated" && tool.detail != null) this.#observe(`u:${tool.toolCallId}`, eventKey(tool.detail));
         }
         const liveLabel = extractDoingActivitySummary(event);
         if (liveLabel) this.#setDoing(liveLabel);
-        else if (tools.length > 0 && tools.every(t => t.state !== "started" && t.state !== "updated")) this.#setDoing(null);
+        else if (this.#activeTools.size === 0 || (tools.length > 0 && tools.every(t => t.state !== "started" && t.state !== "updated"))) this.#setDoing(null);
         break;
       }
       case "runtime.status":
