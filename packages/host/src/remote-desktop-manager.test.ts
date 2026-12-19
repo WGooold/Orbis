@@ -577,20 +577,20 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       controlEnabled: false,
     });
 
-    // Relay auto preset: 1280px @ 12fps / 450kbps
+    // Relay auto preset: 1920px @ 24fps / 2400kbps
     expect(h.helper.startedStreams[0]).toMatchObject({
-      maxDimension: 1280,
-      maxFps: 12,
-      bitrateKbps: 450,
+      maxDimension: 1920,
+      maxFps: 24,
+      bitrateKbps: 2400,
     });
 
-    // DeviceLink switches from Relay to LAN -> automatically upgrades to 1920px @ 24fps / 1200kbps + IDR!
+    // DeviceLink switches from Relay to LAN -> automatically upgrades to 1920px @ 30fps / 5000kbps + IDR!
     h.setPath("lan");
     h.manager.handleDevicePathChanged("dev-1", "lan");
     expect(h.helper.configuredStreams.at(-1)).toMatchObject({
       maxDimension: 1920,
-      maxFps: 24,
-      bitrateKbps: 1200,
+      maxFps: 30,
+      bitrateKbps: 5000,
       requestKeyframe: true,
     });
 
@@ -611,8 +611,37 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       decodeMs: 80,
     });
     const scaledDown = h.manager.getStatus().activeDevices[0]!;
-    expect(scaledDown.targetBitrateKbps).toBeLessThan(1200);
-    expect(scaledDown.targetFps).toBeLessThan(24);
+    expect(scaledDown.targetBitrateKbps).toBeLessThan(5000);
+    expect(scaledDown.targetFps).toBeLessThan(30);
+
+    // Steady high-base-RTT ACKs (e.g. 280ms 5G Relay with 0 standing queue buildup) do NOT cascade-crush bitrate
+    const hRelay = await createHarness({ path: "relay", enableUdp: false });
+    await hRelay.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "start-5g",
+      sessionId: "orbis-desktop:5g-relay",
+      quality: "auto",
+      controlEnabled: false,
+    });
+    for (let seq = 1; seq <= 5; seq += 1) {
+      hRelay.helper.emitFrame({
+        codec: "h264",
+        keyframe: seq === 1,
+        seq,
+        timestampMs: seq * 40,
+        data: Uint8Array.from([0, 0, 0, 1, seq === 1 ? 0x65 : 0x41, seq]),
+      });
+      hRelay.advanceClock(280);
+      await hRelay.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:5g-relay",
+        lastSeq: seq,
+        decodeMs: 10,
+      });
+    }
+    expect(hRelay.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(2400);
 
     // Clear ACK after cooldown (advance clock BEFORE frame emission so frame RTT is low = 15ms!) -> steps bitrate & FPS smoothly back up
     h.advanceClock(500);
@@ -767,8 +796,8 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       const pong = decodeUdpHandshakePong(receivedUdpPackets[0]!, offer.sessionKey, offer.token);
       expect(pong.clientSeq).toBe(77);
       expect(h.manager.getStatus().activeDevices[0]!.transportMode).toBe("udp_p2p");
-      // Relay session automatically upgraded to direct 1920 @ 24fps / 1200kbps once UDP P2P activated!
-      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(1200);
+      // Relay session automatically upgraded to direct 1920 @ 30fps / 5000kbps once UDP P2P activated!
+      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(5000);
 
       // 3. Emit a multi-kilobyte keyframe (3,600 bytes payload -> 4 MTU-safe chunks <= 1200 bytes each)
       receivedUdpPackets.length = 0;

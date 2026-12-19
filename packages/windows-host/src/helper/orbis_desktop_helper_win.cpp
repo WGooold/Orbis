@@ -49,10 +49,12 @@ using std::min;
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -74,6 +76,8 @@ static const GUID kClsidCmsH264EncoderMft = {
 static const GUID kGdipEncoderQuality = {
     0x1d5be4b5, 0xfa4a, 0x452d, {0x9c, 0xdd, 0x5d, 0xb3, 0x51, 0x05, 0xe7, 0xeb}};
 constexpr UINT32 kH264ProfileBase = 66;
+constexpr UINT32 kH264ProfileMain = 77;
+constexpr UINT32 kH264ProfileHigh = 100;
 
 constexpr uint8_t kPacketKindJson = 1;
 constexpr uint8_t kPacketKindMedia = 2;
@@ -237,7 +241,7 @@ struct JsonValue {
 
 class JsonParser {
 public:
-    explicit JsonParser(const std::string& src) : s_(src) {}
+    explicit JsonParser(std::string src) : s_(std::move(src)) {}
 
     std::optional<JsonValue> parse() {
         skipWs();
@@ -249,7 +253,7 @@ public:
     }
 
 private:
-    const std::string& s_;
+    std::string s_;
     size_t pos_ = 0;
 
     void skipWs() {
@@ -657,8 +661,17 @@ std::wstring queryDesktopName(HDESK desk) {
 
 /// Switches the calling thread onto the active input desktop (e.g., WinSta0\Default or
 /// WinSta0\Winlogon during UAC / Lock Screen when running under LocalSystem).
-bool syncThreadInputDesktop() {
+/// Throttled to once per 200ms per thread unless `force` is true to avoid per-mouse-packet kernel lock churn.
+bool syncThreadInputDesktop(bool force = false) {
     thread_local HDESK sOwnedDesktop = nullptr;
+    thread_local uint64_t sLastSyncMs = 0;
+    thread_local bool sLastOk = false;
+
+    const uint64_t nowMs = monotonicMillis();
+    if (!force && sLastOk && (nowMs - sLastSyncMs < 200)) {
+        return true;
+    }
+    sLastSyncMs = nowMs;
 
     HDESK inputDesk = OpenInputDesktop(0, FALSE, GENERIC_ALL);
     if (!inputDesk) {
@@ -669,6 +682,7 @@ bool syncThreadInputDesktop() {
                 DESKTOP_HOOKCONTROL | DESKTOP_JOURNALPLAYBACK);
     }
     if (!inputDesk) {
+        sLastOk = false;
         return false;
     }
 
@@ -677,6 +691,7 @@ bool syncThreadInputDesktop() {
     const std::wstring currentName = queryDesktopName(currentDesk);
     if (!inputName.empty() && inputName == currentName) {
         CloseDesktop(inputDesk);
+        sLastOk = true;
         return true;
     }
 
@@ -685,11 +700,13 @@ bool syncThreadInputDesktop() {
             CloseDesktop(sOwnedDesktop);
         }
         sOwnedDesktop = inputDesk;
+        sLastOk = true;
         return true;
     }
 
     CloseDesktop(inputDesk);
-    return !currentName.empty();
+    sLastOk = !currentName.empty();
+    return sLastOk;
 }
 
 // ── Display Enumeration ──
@@ -819,6 +836,29 @@ std::vector<DisplayInfo> enumerateDisplays() {
     return list;
 }
 
+std::vector<DisplayInfo> enumerateDisplaysCached(bool forceRefresh = false) {
+    static std::mutex sCacheMu;
+    static std::vector<DisplayInfo> sCached;
+    static uint64_t sCachedAtMs = 0;
+
+    const uint64_t nowMs = monotonicMillis();
+    {
+        std::lock_guard<std::mutex> lock(sCacheMu);
+        if (!forceRefresh && !sCached.empty() && (nowMs - sCachedAtMs < 2000)) {
+            return sCached;
+        }
+    }
+    auto fresh = enumerateDisplays();
+    {
+        std::lock_guard<std::mutex> lock(sCacheMu);
+        if (!fresh.empty() || forceRefresh) {
+            sCached = fresh;
+            sCachedAtMs = monotonicMillis();
+        }
+        return sCached;
+    }
+}
+
 const DisplayInfo* resolveDisplay(const std::string& displayId, const std::vector<DisplayInfo>& displays) {
     if (displays.empty()) return nullptr;
     if (displayId.empty() || displayId == "primary") {
@@ -892,6 +932,7 @@ void resizeBgraBilinear(
     uint8_t* dst,
     int dstW,
     int dstH) {
+    if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) return;
     if (srcW == dstW && srcH == dstH) {
         const size_t rowBytes = static_cast<size_t>(dstW) * 4;
         for (int y = 0; y < dstH; ++y) {
@@ -902,23 +943,102 @@ void resizeBgraBilinear(
         }
         return;
     }
+
+    // Exact fixed-point (1/256 px) box / area-average integration for crisp 1px desktop text downscaling
+    if (dstW <= srcW && dstH <= srcH) {
+        struct AxisSpan {
+            int i0;
+            int i1;
+            uint32_t w0;
+            uint32_t w1;
+        };
+        auto buildSpans = [](int srcLen, int dstLen) {
+            std::vector<AxisSpan> spans(static_cast<size_t>(dstLen));
+            for (int d = 0; d < dstLen; ++d) {
+                const int64_t f0 = (static_cast<int64_t>(d) * srcLen * 256) / dstLen;
+                const int64_t f1 = (static_cast<int64_t>(d + 1) * srcLen * 256) / dstLen;
+                const int i0 = std::clamp(static_cast<int>(f0 >> 8), 0, srcLen - 1);
+                int i1 = static_cast<int>((f1 - 1) >> 8);
+                i1 = std::clamp(i1, i0, srcLen - 1);
+                if (i0 == i1) {
+                    spans[static_cast<size_t>(d)] = AxisSpan{i0, i0, static_cast<uint32_t>(std::max<int64_t>(1, f1 - f0)), 0};
+                } else {
+                    const uint32_t w0 = static_cast<uint32_t>(((static_cast<int64_t>(i0) + 1) << 8) - f0);
+                    const uint32_t w1 = static_cast<uint32_t>(f1 - (static_cast<int64_t>(i1) << 8));
+                    spans[static_cast<size_t>(d)] = AxisSpan{i0, i1, w0, w1};
+                }
+            }
+            return spans;
+        };
+
+        const auto xSpans = buildSpans(srcW, dstW);
+        const auto ySpans = buildSpans(srcH, dstH);
+
+        for (int y = 0; y < dstH; ++y) {
+            const AxisSpan& ys = ySpans[static_cast<size_t>(y)];
+            uint8_t* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4;
+            for (int x = 0; x < dstW; ++x) {
+                const AxisSpan& xs = xSpans[static_cast<size_t>(x)];
+                uint64_t sumB = 0, sumG = 0, sumR = 0, totalW = 0;
+                for (int sy = ys.i0; sy <= ys.i1; ++sy) {
+                    const uint32_t wy = (sy == ys.i0) ? ys.w0 : ((sy == ys.i1) ? ys.w1 : 256u);
+                    if (wy == 0) continue;
+                    const uint8_t* sRow = src + static_cast<size_t>(sy) * static_cast<size_t>(srcStride);
+                    for (int sx = xs.i0; sx <= xs.i1; ++sx) {
+                        const uint32_t wx = (sx == xs.i0) ? xs.w0 : ((sx == xs.i1) ? xs.w1 : 256u);
+                        const uint64_t w = static_cast<uint64_t>(wx) * static_cast<uint64_t>(wy);
+                        if (w == 0) continue;
+                        const uint8_t* p = sRow + static_cast<size_t>(sx) * 4;
+                        sumB += static_cast<uint64_t>(p[0]) * w;
+                        sumG += static_cast<uint64_t>(p[1]) * w;
+                        sumR += static_cast<uint64_t>(p[2]) * w;
+                        totalW += w;
+                    }
+                }
+                uint8_t* d = outRow + static_cast<size_t>(x) * 4;
+                if (totalW > 0) {
+                    const uint64_t half = totalW >> 1;
+                    d[0] = static_cast<uint8_t>((sumB + half) / totalW);
+                    d[1] = static_cast<uint8_t>((sumG + half) / totalW);
+                    d[2] = static_cast<uint8_t>((sumR + half) / totalW);
+                } else {
+                    const uint8_t* p = src + static_cast<size_t>(ys.i0) * static_cast<size_t>(srcStride) + static_cast<size_t>(xs.i0) * 4;
+                    d[0] = p[0];
+                    d[1] = p[1];
+                    d[2] = p[2];
+                }
+                d[3] = 0xFF;
+            }
+        }
+        return;
+    }
+
+    // Center-aligned true fractional bilinear interpolation for rare upscaling cases
     for (int y = 0; y < dstH; ++y) {
-        const int sy0 = std::min(srcH - 1, (y * srcH) / dstH);
+        const double fy = std::clamp(((y + 0.5) * srcH) / dstH - 0.5, 0.0, static_cast<double>(srcH - 1));
+        const int sy0 = static_cast<int>(fy);
         const int sy1 = std::min(srcH - 1, sy0 + 1);
+        const int wy1 = static_cast<int>((fy - sy0) * 256.0 + 0.5);
+        const int wy0 = 256 - wy1;
         const uint8_t* row0 = src + static_cast<size_t>(sy0) * static_cast<size_t>(srcStride);
         const uint8_t* row1 = src + static_cast<size_t>(sy1) * static_cast<size_t>(srcStride);
         uint8_t* outRow = dst + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4;
         for (int x = 0; x < dstW; ++x) {
-            const int sx0 = std::min(srcW - 1, (x * srcW) / dstW);
+            const double fx = std::clamp(((x + 0.5) * srcW) / dstW - 0.5, 0.0, static_cast<double>(srcW - 1));
+            const int sx0 = static_cast<int>(fx);
             const int sx1 = std::min(srcW - 1, sx0 + 1);
+            const int wx1 = static_cast<int>((fx - sx0) * 256.0 + 0.5);
+            const int wx0 = 256 - wx1;
             const uint8_t* p00 = row0 + sx0 * 4;
             const uint8_t* p10 = row0 + sx1 * 4;
             const uint8_t* p01 = row1 + sx0 * 4;
             const uint8_t* p11 = row1 + sx1 * 4;
             uint8_t* d = outRow + x * 4;
-            d[0] = static_cast<uint8_t>((p00[0] + p10[0] + p01[0] + p11[0] + 2) >> 2);
-            d[1] = static_cast<uint8_t>((p00[1] + p10[1] + p01[1] + p11[1] + 2) >> 2);
-            d[2] = static_cast<uint8_t>((p00[2] + p10[2] + p01[2] + p11[2] + 2) >> 2);
+            for (int c = 0; c < 3; ++c) {
+                const int top = p00[c] * wx0 + p10[c] * wx1;
+                const int bot = p01[c] * wx0 + p11[c] * wx1;
+                d[c] = static_cast<uint8_t>((top * wy0 + bot * wy1 + 32768) >> 16);
+            }
             d[3] = 0xFF;
         }
     }
@@ -1317,10 +1437,16 @@ private:
                 v.ulVal = 3600;
                 codecApi_->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
             }
+            {
+                VARIANT v{};
+                v.vt = VT_UI4;
+                v.ulVal = 70; // Sharp screen-text detail while staying realtime
+                codecApi_->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
+            }
         };
         setLowLatencyProps();
 
-        // Set H.264 output media type first (required by Windows H.264 MFTs)
+        // Set H.264 output media type first (prefer High/Main CABAC+8x8 for sharp desktop text, fallback Base)
         ComPtr<IMFMediaType> outType;
         if (FAILED(MFCreateMediaType(outType.put()))) return false;
         outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -1330,8 +1456,15 @@ private:
         MFSetAttributeRatio(outType.get(), MF_MT_FRAME_RATE, static_cast<UINT32>(maxFps_), 1);
         MFSetAttributeRatio(outType.get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         outType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        outType->SetUINT32(MF_MT_MPEG2_PROFILE, kH264ProfileBase);
-        if (FAILED(mft_->SetOutputType(outStreamId_, outType.get(), 0))) {
+        bool outputAccepted = false;
+        for (const UINT32 prof : {kH264ProfileHigh, kH264ProfileMain, kH264ProfileBase}) {
+            outType->SetUINT32(MF_MT_MPEG2_PROFILE, prof);
+            if (SUCCEEDED(mft_->SetOutputType(outStreamId_, outType.get(), 0))) {
+                outputAccepted = true;
+                break;
+            }
+        }
+        if (!outputAccepted) {
             return false;
         }
 
@@ -1992,7 +2125,7 @@ private:
         ci.cbSize = sizeof(ci);
         if (!GetCursorInfo(&ci)) return;
 
-        const auto displays = enumerateDisplays();
+        const auto displays = enumerateDisplaysCached(false);
         const DisplayInfo* containing = &activeDisp;
         for (const auto& d : displays) {
             if (ci.ptScreenPos.x >= d.physLeft && ci.ptScreenPos.x < d.physLeft + d.physicalWidth &&
@@ -2050,6 +2183,7 @@ private:
         uint64_t lastCursorMs = 0;
         int appliedBitrate = 0;
         int appliedFps = 0;
+        int stillRefinementRemaining = 0;
 
         while (running_.load()) {
             syncThreadInputDesktop();
@@ -2096,6 +2230,7 @@ private:
                 appliedFps = fps;
                 lastHash.reset();
                 cachedBgra.clear();
+                stillRefinementRemaining = 0;
                 forceKeyframe = true;
             } else if (h264 && (bitrate != appliedBitrate || fps != appliedFps)) {
                 h264->applyRateControl(bitrate, fps);
@@ -2156,16 +2291,26 @@ private:
             if (gotNewPixels) {
                 const uint64_t h = computeBgraHash(frameBgra.data(), outW, outH, outW * 4);
                 if (!forceKeyframe && lastHash.has_value() && *lastHash == h) {
-                    // Static screen: emit 0 frames
-                    if (!useDxgi) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    if (codec == "h264" && stillRefinementRemaining > 0 && !cachedBgra.empty()) {
+                        --stillRefinementRemaining;
+                        encodePtr = cachedBgra.data();
+                    } else {
+                        // Static screen already refined: emit 0 frames
+                        if (!useDxgi) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        }
+                        continue;
                     }
-                    continue;
+                } else {
+                    lastHash = h;
+                    cachedBgra = frameBgra;
+                    encodePtr = cachedBgra.data();
+                    stillRefinementRemaining = (codec == "h264" && !forceKeyframe) ? 4 : 2;
                 }
-                lastHash = h;
-                cachedBgra = frameBgra;
-                encodePtr = cachedBgra.data();
-            } else if (forceKeyframe && !cachedBgra.empty()) {
+            } else if ((forceKeyframe || (codec == "h264" && stillRefinementRemaining > 0)) && !cachedBgra.empty()) {
+                if (!forceKeyframe) {
+                    --stillRefinementRemaining;
+                }
                 encodePtr = cachedBgra.data();
             } else {
                 continue;
@@ -2330,6 +2475,15 @@ std::vector< std::pair<WORD, bool> > parseModifiers(const JsonValue* modVal) {
     return mods;
 }
 
+void sendInputWithDesktopRetry(std::vector<INPUT>& batch) {
+    if (batch.empty()) return;
+    UINT sent = SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
+    if (sent == 0) {
+        syncThreadInputDesktop(true);
+        SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
+    }
+}
+
 void injectUnicodeText(const std::string& utf8) {
     const std::wstring wide = utf8ToWide(utf8);
     if (wide.empty()) return;
@@ -2349,12 +2503,12 @@ void injectUnicodeText(const std::string& utf8) {
 
         // Flush on non-high-surrogate boundary every 32 characters
         if (batch.size() >= 64 && !(unit >= 0xD800 && unit <= 0xDBFF)) {
-            SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
+            sendInputWithDesktopRetry(batch);
             batch.clear();
         }
     }
     if (!batch.empty()) {
-        SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
+        sendInputWithDesktopRetry(batch);
     }
 }
 
@@ -2363,12 +2517,15 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
         outError = "invalid_events";
         return false;
     }
-    if (!syncThreadInputDesktop()) {
+    if (!syncThreadInputDesktop(false) && !syncThreadInputDesktop(true)) {
         outError = "accessibility_denied";
         return false;
     }
 
-    const auto displays = enumerateDisplays();
+    auto displays = enumerateDisplaysCached(false);
+    if (displays.empty()) {
+        displays = enumerateDisplaysCached(true);
+    }
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
@@ -2402,7 +2559,12 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             const auto* ny = ev.find("normY");
             if (nx && ny && nx->isNumber() && ny->isNumber()) {
                 const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
-                if (const DisplayInfo* disp = resolveDisplay(did, displays)) {
+                const DisplayInfo* disp = resolveDisplay(did, displays);
+                if (!disp && !did.empty()) {
+                    displays = enumerateDisplaysCached(true);
+                    disp = resolveDisplay(did, displays);
+                }
+                if (disp) {
                     const double clampedX = std::clamp(nx->asDouble(), 0.0, 1000.0);
                     const double clampedY = std::clamp(ny->asDouble(), 0.0, 1000.0);
                     targetPhysX = disp->physLeft + (clampedX / 1000.0) * std::max(1, disp->physicalWidth - 1);
@@ -2482,9 +2644,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
                 appendVkInput(batch, it->first, it->second, true);
             }
-            if (!batch.empty()) {
-                SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
-            }
+            sendInputWithDesktopRetry(batch);
             ++outApplied;
         } else if (kind == "key") {
             const std::string action = ev.find("action") ? ev.find("action")->asString() : "";
@@ -2518,9 +2678,7 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 } else {
                     continue;
                 }
-                if (!batch.empty()) {
-                    SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
-                }
+                sendInputWithDesktopRetry(batch);
                 ++outApplied;
             } else if (mods.empty() && action == "press") {
                 injectUnicodeText(key);
@@ -2701,14 +2859,118 @@ int runSelfTestEncode() {
     return 0;
 }
 
+// ── Dedicated Asynchronous Input Worker (Move Coalescing, Non-Blocking Stdin) ──
+
+bool isCoalesceableAbsoluteMoveBatch(const JsonValue& eventsVal, std::string& outDisplayId) {
+    if (!eventsVal.isArray()) return false;
+    const auto& arr = eventsVal.asArray();
+    if (arr.size() != 1 || !arr[0].isObject()) return false;
+    const auto& ev = arr[0];
+    if (!ev.find("kind") || ev.find("kind")->asString() != "mouse") return false;
+    if (!ev.find("action") || ev.find("action")->asString() != "move") return false;
+    const auto* nx = ev.find("normX");
+    const auto* ny = ev.find("normY");
+    if (!nx || !ny || !nx->isNumber() || !ny->isNumber()) return false;
+    outDisplayId = ev.find("displayId") ? ev.find("displayId")->asString() : "";
+    return true;
+}
+
+class AsyncInputWorker {
+public:
+    ~AsyncInputWorker() { stop(); }
+
+    void enqueue(JsonValue eventsVal) {
+        std::string incomingDisp;
+        const bool incomingIsAbsMove = isCoalesceableAbsoluteMoveBatch(eventsVal, incomingDisp);
+
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!started_) {
+            stopping_ = false;
+            started_ = true;
+            worker_ = std::thread(&AsyncInputWorker::run, this);
+        }
+        if (incomingIsAbsMove && !queue_.empty()) {
+            std::string tailDisp;
+            if (isCoalesceableAbsoluteMoveBatch(queue_.back(), tailDisp) && tailDisp == incomingDisp) {
+                // Overwrite stale pending move in-place (zero queue lag, never drops button/key edges)
+                queue_.back() = std::move(eventsVal);
+                cv_.notify_one();
+                return;
+            }
+        }
+        if (queue_.size() >= 128) {
+            // Evict oldest pure move if backlogged, otherwise drop oldest batch
+            bool droppedMove = false;
+            for (auto it = queue_.begin(); it != queue_.end(); ++it) {
+                std::string d;
+                if (isCoalesceableAbsoluteMoveBatch(*it, d)) {
+                    queue_.erase(it);
+                    droppedMove = true;
+                    break;
+                }
+            }
+            if (!droppedMove) {
+                queue_.pop_front();
+            }
+        }
+        queue_.push_back(std::move(eventsVal));
+        cv_.notify_one();
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!started_) return;
+            stopping_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        queue_.clear();
+        started_ = false;
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<JsonValue> queue_;
+    std::thread worker_;
+    bool started_ = false;
+    bool stopping_ = false;
+
+    void run() {
+        while (true) {
+            JsonValue nextBatch;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [&]() { return stopping_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    if (stopping_) break;
+                    continue;
+                }
+                nextBatch = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            int applied = 0;
+            std::string err;
+            applyInputEvents(nextBatch, applied, err);
+        }
+    }
+};
+
 // ── Command Dispatcher ──
 
 class HelperServer {
 public:
     explicit HelperServer(PacketWriter& writer) : writer_(writer), stream_(writer) {}
-    ~HelperServer() { stream_.stop(); }
+    ~HelperServer() { shutdown(); }
 
-    void shutdown() { stream_.stop(); }
+    void shutdown() {
+        inputWorker_.stop();
+        stream_.stop();
+    }
 
     void handleLine(const std::string& rawLine) {
         size_t start = 0;
@@ -2723,7 +2985,7 @@ public:
 
         const std::string id = parsed->find("id") ? parsed->find("id")->asString() : "";
         const std::string cmd = parsed->find("cmd") ? parsed->find("cmd")->asString() : "";
-        if (id.empty() || cmd.empty()) {
+        if (cmd.empty() || (cmd != "input" && id.empty())) {
             if (!id.empty()) writer_.sendError(id, "invalid_command");
             return;
         }
@@ -2753,14 +3015,24 @@ public:
             writer_.sendOk(id, JsonValue(std::move(res)));
         } else if (cmd == "input") {
             const auto* evs = params.find("events");
-            int applied = 0;
-            std::string err;
-            if (evs && applyInputEvents(*evs, applied, err)) {
-                JsonValue::Object res;
-                res["applied"] = applied;
-                writer_.sendOk(id, JsonValue(std::move(res)));
+            if (!evs || !evs->isArray()) {
+                if (!id.empty()) writer_.sendError(id, "invalid_events");
+                return;
+            }
+            if (id.empty()) {
+                // Fire-and-forget live stream input: zero stdin stall, coalesced on worker thread
+                inputWorker_.enqueue(*evs);
             } else {
-                writer_.sendError(id, err.empty() ? "invalid_events" : err);
+                // Synchronous RPC input (e.g. MCP desktop_mouse / desktop_keyboard): execute before replying
+                int applied = 0;
+                std::string err;
+                if (applyInputEvents(*evs, applied, err)) {
+                    JsonValue::Object res;
+                    res["applied"] = applied;
+                    writer_.sendOk(id, JsonValue(std::move(res)));
+                } else {
+                    writer_.sendError(id, err.empty() ? "invalid_events" : err);
+                }
             }
         } else if (cmd == "clipboard") {
             handleClipboard(id, params);
@@ -2772,10 +3044,11 @@ public:
 private:
     PacketWriter& writer_;
     StreamController stream_;
+    AsyncInputWorker inputWorker_;
 
     void handleProbe(const std::string& id) {
-        const bool deskOk = syncThreadInputDesktop();
-        const auto displays = enumerateDisplays();
+        const bool deskOk = syncThreadInputDesktop(true);
+        const auto displays = enumerateDisplaysCached(true);
 
         JsonValue::Array dispArr;
         for (const auto& d : displays) {

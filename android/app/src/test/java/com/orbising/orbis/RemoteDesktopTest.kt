@@ -566,6 +566,124 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun coalescesMouseMovesCancelsBeforeClickAndSuppressesRelayCursorEcho() {
+        var fakeNowMs = 10_000L
+        val sentInputs = ArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-mcc",
+            sendControl = { msg ->
+                if (msg["type"]?.jsonPrimitive?.content == "host.desktop.input") {
+                    sentInputs.add(msg)
+                }
+                true
+            },
+            isReady = { true },
+            callbackDispatcher = Dispatchers.Unconfined,
+            clockMs = { fakeNowMs },
+        )
+
+        try {
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId!!
+            val allowState = buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", 19)
+                put("platform", "win32")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", "disp-1")
+                        put("name", "MCC")
+                        put("width", 1920)
+                        put("height", 1080)
+                        put("physicalWidth", 1920)
+                        put("physicalHeight", 1080)
+                        put("scaleFactor", 1.0)
+                        put("originX", 0)
+                        put("originY", 0)
+                        put("isPrimary", true)
+                    })
+                })
+                put("supportedCodecs", buildJsonArray { add("h264") })
+                put("activeSessionId", sid)
+            }
+            assertTrue(controller.consumeControlMessage(allowState))
+            assertTrue(controller.setControlEnabled(true))
+
+            // First move sends immediately at t=10_000ms
+            controller.queueMouseMove("disp-1", normX = 520f, normY = 510f, deltaX = 20.0, deltaY = 10.0)
+            assertEquals(1, sentInputs.size)
+            assertEquals(520.0, sentInputs[0]["events"]!!.jsonArray[0].jsonObject["normX"]!!.jsonPrimitive.double, 0.01)
+
+            // Two rapid sub-16ms moves coalesce into single slot without flooding network
+            fakeNowMs = 10_005L
+            controller.queueMouseMove("disp-1", normX = 540f, normY = 520f, deltaX = 20.0, deltaY = 10.0)
+            fakeNowMs = 10_010L
+            controller.queueMouseMove("disp-1", normX = 560f, normY = 530f, deltaX = 20.0, deltaY = 10.0)
+            assertEquals(1, sentInputs.size)
+
+            // Flush delivers combined delta (40, 20) and latest coordinates (560, 530)
+            fakeNowMs = 10_018L
+            controller.flushPendingMouseMove()
+            assertEquals(2, sentInputs.size)
+            val flushedEv = sentInputs[1]["events"]!!.jsonArray[0].jsonObject
+            assertEquals(560.0, flushedEv["normX"]!!.jsonPrimitive.double, 0.01)
+            assertEquals(40.0, flushedEv["deltaX"]!!.jsonPrimitive.double, 0.01)
+
+            // Sub-16ms move followed immediately by click drops redundant pending move so click never snaps back
+            fakeNowMs = 10_022L
+            controller.queueMouseMove("disp-1", normX = 600f, normY = 610f, deltaX = 40.0, deltaY = 80.0)
+            controller.sendInputEvents(
+                listOf(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "click",
+                        button = "left",
+                        displayId = "disp-1",
+                        normX = 600.0,
+                        normY = 610.0,
+                    ),
+                ),
+            )
+            controller.flushPendingMouseMove()
+            assertEquals(3, sentInputs.size)
+            assertEquals("click", sentInputs[2]["events"]!!.jsonArray[0].jsonObject["action"]!!.jsonPrimitive.content)
+
+            // Stale host.desktop.cursor echo arriving 280ms later over Relay is suppressed (< 1500ms)
+            fakeNowMs = 10_300L
+            val staleEcho = buildJsonObject {
+                put("type", "host.desktop.cursor")
+                put("protocolVersion", 19)
+                put("sessionId", sid)
+                put("cursor", buildJsonObject {
+                    put("displayId", "disp-1")
+                    put("normX", 510.0)
+                    put("normY", 500.0)
+                    put("visible", true)
+                    put("shape", "hand")
+                })
+            }
+            assertTrue(controller.consumeControlMessage(staleEcho))
+            assertFalse(controller.shouldAcceptRemoteCursorPosition())
+            assertEquals(600f, controller.localCursorNormX, 0.01f)
+            assertEquals(610f, controller.localCursorNormY, 0.01f)
+            assertEquals("hand", controller.cursorState.value?.shape)
+
+            // After > 1500ms idle, host cursor movement syncs cleanly
+            fakeNowMs = 11_800L
+            assertTrue(controller.shouldAcceptRemoteCursorPosition())
+            assertTrue(controller.consumeControlMessage(staleEcho))
+            assertEquals(510f, controller.localCursorNormX, 0.01f)
+            assertEquals(500f, controller.localCursorNormY, 0.01f)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

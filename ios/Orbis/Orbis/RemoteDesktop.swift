@@ -2078,20 +2078,22 @@ final class RemoteDesktopController: ObservableObject {
 
     func sendTrackpadClick(button: String = "left", doubleClick: Bool = false) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
-        var batch: [RemoteDesktopInputEvent] = []
-        if let moveEv = takePendingMoveEvent() {
-            batch.append(moveEv)
-        }
+        // Click embeds authoritative localCursorNormX/Y; clear any pending move so no stale move races it.
+        moveFlushTask?.cancel()
+        moveFlushTask = nil
+        pendingMoveDeltaX = 0
+        pendingMoveDeltaY = 0
+        lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
         let mods = stickyModifiers.consume()
-        batch.append(.mouse(
+        let clickEv: RemoteDesktopInputEvent = .mouse(
             action: doubleClick ? "double_click" : "click",
             button: button,
             displayId: activeDisplay?.id,
             normX: localCursorNormX,
             normY: localCursorNormY,
             modifiers: mods
-        ))
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: batch))
+        )
+        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [clickEv]))
     }
 
     func sendTrackpadScroll(deltaX: Double, deltaY: Double) {
@@ -2118,25 +2120,25 @@ final class RemoteDesktopController: ObservableObject {
         normY: Double? = nil
     ) {
         guard controlEnabled, let sessionId = activeSessionId else { return }
-        var batch: [RemoteDesktopInputEvent] = []
-        if action == "down", let moveEv = takePendingMoveEvent() {
-            batch.append(moveEv)
-        }
+        moveFlushTask?.cancel()
+        moveFlushTask = nil
+        pendingMoveDeltaX = 0
+        pendingMoveDeltaY = 0
         let clampedX = RemoteDesktopInputGeometry.clampNorm(normX ?? localCursorNormX)
         let clampedY = RemoteDesktopInputGeometry.clampNorm(normY ?? localCursorNormY)
         localCursorNormX = clampedX
         localCursorNormY = clampedY
         lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
         let mods = action == "down" ? stickyModifiers.orderedList : (action == "up" ? stickyModifiers.consume() : stickyModifiers.orderedList)
-        batch.append(.mouse(
+        let ev: RemoteDesktopInputEvent = .mouse(
             action: action,
             button: button,
             displayId: activeDisplay?.id,
             normX: clampedX,
             normY: clampedY,
             modifiers: mods
-        ))
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: batch))
+        )
+        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
     }
 
     func sendDirectTap(normX: Double, normY: Double, button: String = "left", doubleClick: Bool = false) {
@@ -2335,9 +2337,10 @@ final class RemoteDesktopController: ObservableObject {
             return
         }
         cursorState = cursor
-        // Avoid fighting the user's active finger movement on the trackpad; sync once finger pauses >120ms.
+        // Suppress remote cursor position echo for 1.5s after local touch/trackpad activity (CrossDesk kInputActivityMs)
+        // so high-RTT Relay echoes never snap the local 0ms cursor backward while aiming or dragging.
         let now = DispatchTime.now().uptimeNanoseconds
-        if now < lastLocalMoveNs || (now - lastLocalMoveNs) > 120_000_000 {
+        if lastLocalMoveNs == 0 || now < lastLocalMoveNs || (now - lastLocalMoveNs) > 1_500_000_000 {
             localCursorNormX = cursor.normX
             localCursorNormY = cursor.normY
         }

@@ -689,19 +689,27 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
 
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        let profileStatus = VTSessionSetProperty(
+        // Prefer High profile (CABAC + 8x8 transform, 0 B-frames via AllowFrameReordering=false) for sharp desktop text
+        var profileStatus = VTSessionSetProperty(
             s,
             key: kVTCompressionPropertyKey_ProfileLevel,
-            value: kVTProfileLevel_H264_Baseline_AutoLevel
+            value: kVTProfileLevel_H264_High_AutoLevel
         )
         if profileStatus != noErr {
-            VTSessionSetProperty(
+            profileStatus = VTSessionSetProperty(
                 s,
                 key: kVTCompressionPropertyKey_ProfileLevel,
                 value: kVTProfileLevel_H264_Main_AutoLevel
             )
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         }
+        if profileStatus != noErr {
+            VTSessionSetProperty(
+                s,
+                key: kVTCompressionPropertyKey_ProfileLevel,
+                value: kVTProfileLevel_H264_Baseline_AutoLevel
+            )
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         let maxGop: Int = 3600
         let maxGopDur: Double = 300.0
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: maxGop as CFNumber)
@@ -719,7 +727,7 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
         self.bitrateKbps = max(100, min(50_000, bitrateKbps))
         self.maxFps = max(1, min(60, maxFps))
         let bps = self.bitrateKbps * 1000
-        let bytesPerSec = max(16_000, min(kMaxMediaFrameBytes - 4096, Int(Double(bps) / 8.0 * 1.5)))
+        let bytesPerSec = max(16_000, Int(Double(bps) / 8.0 * 1.5))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: self.maxFps as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
         let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1)]
@@ -917,6 +925,8 @@ private final class StreamController: @unchecked Sendable {
     private var forceKeyframePending: Bool = true
     private var minFrameIntervalMs: UInt64 = 41
     private var lastEmitMs: UInt64 = 0
+    private var stillRefinementRemaining: Int = 0
+    private var refinementGen: UInt64 = 0
 
     private var h264Encoder: H264AnnexBEncoder?
     private var scStreamRef: AnyObject?
@@ -967,6 +977,8 @@ private final class StreamController: @unchecked Sendable {
             self.lastPixelBuffer = nil
             self.forceKeyframePending = true
             self.lastEmitMs = 0
+            self.stillRefinementRemaining = 0
+            self.refinementGen &+= 1
             self.lastCursorKey = ""
 
             let (outW, outH) = computeScaledDimensions(
@@ -1071,6 +1083,8 @@ private final class StreamController: @unchecked Sendable {
                 self.lastFrameHash = nil
                 self.lastPixelBuffer = nil
                 self.forceKeyframePending = true
+                self.stillRefinementRemaining = 0
+                self.refinementGen &+= 1
                 if codec == "h264" {
                     guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: bitrateKbps, maxFps: maxFps) else {
                         active = false
@@ -1177,7 +1191,7 @@ private final class StreamController: @unchecked Sendable {
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.queueDepth = 3
-            config.showsCursor = true
+            config.showsCursor = false
 
             let bridge = SCStreamOutputBridge { [weak self] sampleBuffer in
                 guard let self = self,
@@ -1235,12 +1249,35 @@ private final class StreamController: @unchecked Sendable {
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.queueDepth = 3
-            config.showsCursor = true
+            config.showsCursor = false
             stream.updateConfiguration(config) { _ in }
         }
         if let timer = fallbackTimer {
             let intervalMs = max(16, 1000 / max(1, fps))
             timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
+        }
+    }
+
+    private func scheduleStaticRefinementLocked() {
+        guard active, codec == "h264", stillRefinementRemaining > 0 else { return }
+        refinementGen &+= 1
+        let expectedGen = refinementGen
+        let delayMs = Int(max(24, min(60, minFrameIntervalMs + 6)))
+        queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+            guard let self = self,
+                  self.active,
+                  self.refinementGen == expectedGen,
+                  self.codec == "h264",
+                  self.stillRefinementRemaining > 0,
+                  let pb = self.lastPixelBuffer else {
+                return
+            }
+            self.stillRefinementRemaining -= 1
+            self.lastEmitMs = monotonicMillis()
+            _ = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: false)
+            if self.stillRefinementRemaining > 0 {
+                self.scheduleStaticRefinementLocked()
+            }
         }
     }
 
@@ -1253,7 +1290,14 @@ private final class StreamController: @unchecked Sendable {
 
         let frameHash = computePixelBufferHash(pb)
         if !forceKeyframePending, let prevHash = lastFrameHash, prevHash == frameHash {
-            // Static screen: emit 0 frames
+            if codec == "h264", stillRefinementRemaining > 0 {
+                stillRefinementRemaining -= 1
+                lastEmitMs = nowMs
+                _ = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: false)
+                if stillRefinementRemaining > 0 {
+                    scheduleStaticRefinementLocked()
+                }
+            }
             return
         }
 
@@ -1262,9 +1306,11 @@ private final class StreamController: @unchecked Sendable {
         lastEmitMs = nowMs
         let forceIdr = forceKeyframePending
         forceKeyframePending = false
+        stillRefinementRemaining = (codec == "h264" && !forceIdr) ? 4 : 2
 
         if codec == "h264" {
             _ = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr)
+            scheduleStaticRefinementLocked()
         } else {
             guard let cgImg = makeCGImageFromPixelBuffer(pb),
                   let (jpegData, _) = encodeCGImage(cgImg, format: "jpeg", quality: quality, maxBytes: kMaxMediaFrameBytes - kOrbdHeaderBytes) else {
@@ -1868,6 +1914,10 @@ private final class HelperServer: @unchecked Sendable {
     private let writer: PacketWriter
     private let stream: StreamController
     private let inputInjector = InputInjector()
+    private let inputQueue = DispatchQueue(label: "com.orbis.desktop.helper.input", qos: .userInteractive)
+    private let coalescedMoveLock = NSLock()
+    private var pendingCoalescedMove: [String: Any]? = nil
+    private var moveDrainScheduled = false
 
     init(writer: PacketWriter) {
         self.writer = writer
@@ -1875,6 +1925,7 @@ private final class HelperServer: @unchecked Sendable {
     }
 
     func shutdown() {
+        inputQueue.sync { }
         stream.stop()
     }
 
@@ -1886,7 +1937,7 @@ private final class HelperServer: @unchecked Sendable {
             return
         }
         let id = (obj["id"] as? String) ?? ""
-        guard let cmd = obj["cmd"] as? String, !id.isEmpty else {
+        guard let cmd = obj["cmd"] as? String, (!id.isEmpty || cmd == "input") else {
             if !id.isEmpty {
                 writer.sendError(id: id, error: "invalid_command")
             }
@@ -1975,9 +2026,60 @@ private final class HelperServer: @unchecked Sendable {
         ])
     }
 
+    private func isSingleAbsMove(_ events: [[String: Any]]) -> [String: Any]? {
+        guard events.count == 1 else { return nil }
+        let ev = events[0]
+        guard (ev["kind"] as? String) == "mouse",
+              (ev["action"] as? String) == "move",
+              ev["normX"] != nil,
+              ev["normY"] != nil else {
+            return nil
+        }
+        return ev
+    }
+
     private func handleInput(id: String, params: [String: Any]) {
         guard let events = params["events"] as? [[String: Any]] else {
-            writer.sendError(id: id, error: "invalid_events")
+            if !id.isEmpty {
+                writer.sendError(id: id, error: "invalid_events")
+            }
+            return
+        }
+        if id.isEmpty {
+            if let moveEv = isSingleAbsMove(events) {
+                coalescedMoveLock.lock()
+                pendingCoalescedMove = moveEv
+                let shouldSchedule = !moveDrainScheduled
+                if shouldSchedule {
+                    moveDrainScheduled = true
+                }
+                coalescedMoveLock.unlock()
+                if shouldSchedule {
+                    inputQueue.async { [weak self] in
+                        guard let self = self else { return }
+                        self.coalescedMoveLock.lock()
+                        let latest = self.pendingCoalescedMove
+                        self.pendingCoalescedMove = nil
+                        self.moveDrainScheduled = false
+                        self.coalescedMoveLock.unlock()
+                        if let latest {
+                            _ = self.inputInjector.apply(events: [latest])
+                        }
+                    }
+                }
+            } else {
+                inputQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.coalescedMoveLock.lock()
+                    let flushedMove = self.pendingCoalescedMove
+                    self.pendingCoalescedMove = nil
+                    self.coalescedMoveLock.unlock()
+                    if let flushedMove {
+                        _ = self.inputInjector.apply(events: [flushedMove])
+                    }
+                    _ = self.inputInjector.apply(events: events)
+                }
+            }
             return
         }
         switch inputInjector.apply(events: events) {

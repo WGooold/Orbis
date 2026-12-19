@@ -54,6 +54,8 @@ internal const val REMOTE_DESKTOP_TRANSFER_PREFIX = "orbis-desktop:"
 
 internal const val REMOTE_DESKTOP_MEDIA_HEADER_BYTES = 20
 internal const val REMOTE_DESKTOP_MAX_FRAME_BYTES = 960 * 1024
+internal const val REMOTE_DESKTOP_MOVE_INTERVAL_MS = 16L
+internal const val REMOTE_DESKTOP_CURSOR_ECHO_SUPPRESS_MS = 1_500L
 
 internal const val ORBU_KIND_PROBE = 0x01
 internal const val ORBU_KIND_PONG = 0x02
@@ -1581,8 +1583,27 @@ internal class RemoteDesktopController(
     private val sendControl: (JsonObject) -> Boolean,
     private val isReady: () -> Boolean,
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
+    private data class PendingMouseMove(
+        val displayId: String?,
+        val normX: Double,
+        val normY: Double,
+        val deltaX: Double?,
+        val deltaY: Double?,
+    )
+
     private val lock = Any()
+    private val moveLock = Any()
+    private var pendingMove: PendingMouseMove? = null
+    private var moveFlushJob: Job? = null
+    private var lastMoveSentMs: Long = -1_000L
+
+    @Volatile var localCursorNormX: Float = 500f
+        private set
+    @Volatile var localCursorNormY: Float = 500f
+        private set
+    @Volatile private var lastLocalPointerActivityMs: Long = Long.MIN_VALUE
     private val mutableUi = MutableStateFlow(RemoteDesktopUiState())
     val uiState: StateFlow<RemoteDesktopUiState> = mutableUi.asStateFlow()
 
@@ -1673,6 +1694,7 @@ internal class RemoteDesktopController(
         val displayId = current.selectedDisplayId
 
         closeUdpInternal()
+        resetPendingMoveInternal(resetActivity = true)
         decoder.resetForSession(sessionId)
         mutableCursor.value = null
         mutableJpegFrame.value = null
@@ -1746,6 +1768,7 @@ internal class RemoteDesktopController(
             }
         }
         closeUdpInternal()
+        resetPendingMoveInternal(resetActivity = true)
         decoder.resetForSession(null)
         mutableCursor.value = null
         mutableJpegFrame.value = null
@@ -1763,6 +1786,9 @@ internal class RemoteDesktopController(
         if (enabled && policy != null && !policy.allowInput) {
             mutableUi.update { it.copy(controlEnabled = false, clipboardNotice = L10n.tr("电脑端未开启键鼠操控")) }
             return false
+        }
+        if (!enabled) {
+            resetPendingMoveInternal(resetActivity = false)
         }
         mutableUi.update {
             it.copy(
@@ -1844,13 +1870,164 @@ internal class RemoteDesktopController(
         mutableUi.update { if (it.stickyModifiers.isEmpty()) it else it.copy(stickyModifiers = emptySet()) }
     }
 
+    fun noteLocalCursorActivity(normX: Float, normY: Float) {
+        localCursorNormX = normX.coerceIn(0f, 1000f)
+        localCursorNormY = normY.coerceIn(0f, 1000f)
+        lastLocalPointerActivityMs = clockMs()
+    }
+
+    fun shouldAcceptRemoteCursorPosition(): Boolean {
+        val last = lastLocalPointerActivityMs
+        if (last == Long.MIN_VALUE) return true
+        return clockMs() - last > REMOTE_DESKTOP_CURSOR_ECHO_SUPPRESS_MS
+    }
+
+    private fun resetPendingMoveInternal(resetActivity: Boolean) {
+        synchronized(moveLock) {
+            moveFlushJob?.cancel()
+            moveFlushJob = null
+            pendingMove = null
+            lastMoveSentMs = -1_000L
+        }
+        if (resetActivity) {
+            lastLocalPointerActivityMs = Long.MIN_VALUE
+        }
+    }
+
+    private fun takePendingMouseMove(): RemoteDesktopInputEvent.Mouse? = synchronized(moveLock) {
+        moveFlushJob?.cancel()
+        moveFlushJob = null
+        val pending = pendingMove
+        pendingMove = null
+        if (pending == null) {
+            null
+        } else {
+            RemoteDesktopInputEvent.Mouse(
+                action = "move",
+                displayId = pending.displayId,
+                normX = pending.normX,
+                normY = pending.normY,
+                deltaX = pending.deltaX,
+                deltaY = pending.deltaY,
+            )
+        }
+    }
+
+    /**
+     * Single-slot 60Hz mouse move coalescer with a guaranteed trailing 16ms flush timer.
+     * Ensures continuous movement sends immediately at >=16ms cadence without dropping the
+     * final resting coordinate when finger movement pauses mid-gesture.
+     */
+    fun queueMouseMove(
+        displayId: String?,
+        normX: Float,
+        normY: Float,
+        deltaX: Double? = null,
+        deltaY: Double? = null,
+    ) {
+        noteLocalCursorActivity(normX, normY)
+        val current = mutableUi.value
+        val sid = current.sessionId ?: return
+        if (!current.controlEnabled || !isReady()) return
+
+        var immediateEvent: RemoteDesktopInputEvent.Mouse? = null
+        synchronized(moveLock) {
+            val prev = pendingMove
+            val mergedDeltaX = if (deltaX != null) (prev?.deltaX ?: 0.0) + deltaX else null
+            val mergedDeltaY = if (deltaY != null) (prev?.deltaY ?: 0.0) + deltaY else null
+            val merged = PendingMouseMove(
+                displayId = displayId,
+                normX = localCursorNormX.toDouble(),
+                normY = localCursorNormY.toDouble(),
+                deltaX = mergedDeltaX,
+                deltaY = mergedDeltaY,
+            )
+            val now = clockMs()
+            val elapsed = now - lastMoveSentMs
+            if (elapsed >= REMOTE_DESKTOP_MOVE_INTERVAL_MS) {
+                pendingMove = null
+                moveFlushJob?.cancel()
+                moveFlushJob = null
+                lastMoveSentMs = now
+                immediateEvent = RemoteDesktopInputEvent.Mouse(
+                    action = "move",
+                    displayId = merged.displayId,
+                    normX = merged.normX,
+                    normY = merged.normY,
+                    deltaX = merged.deltaX,
+                    deltaY = merged.deltaY,
+                )
+            } else {
+                pendingMove = merged
+                if (moveFlushJob?.isActive != true) {
+                    val waitMs = (REMOTE_DESKTOP_MOVE_INTERVAL_MS - elapsed).coerceIn(1L, REMOTE_DESKTOP_MOVE_INTERVAL_MS)
+                    moveFlushJob = scope.launch {
+                        delay(waitMs)
+                        flushPendingMouseMove()
+                    }
+                }
+            }
+        }
+
+        immediateEvent?.let { ev ->
+            sendControl(buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)))
+        }
+    }
+
+    fun flushPendingMouseMove() {
+        val current = mutableUi.value
+        val sid = current.sessionId
+        val ev: RemoteDesktopInputEvent.Mouse? = synchronized(moveLock) {
+            moveFlushJob?.cancel()
+            moveFlushJob = null
+            val pending = pendingMove ?: return@synchronized null
+            pendingMove = null
+            lastMoveSentMs = clockMs()
+            RemoteDesktopInputEvent.Mouse(
+                action = "move",
+                displayId = pending.displayId,
+                normX = pending.normX,
+                normY = pending.normY,
+                deltaX = pending.deltaX,
+                deltaY = pending.deltaY,
+            )
+        }
+        if (ev != null && sid != null && current.controlEnabled && isReady()) {
+            sendControl(buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)))
+        }
+    }
+
     fun sendInputEvents(events: List<RemoteDesktopInputEvent>, clearStickyAfter: Boolean = false) {
         val current = mutableUi.value
         val sid = current.sessionId ?: return
         if (!current.controlEnabled || events.isEmpty() || !isReady()) return
+
+        val queuedMove = takePendingMouseMove()
+        val firstEvent = events.first()
+        val firstCarriesPosition = firstEvent is RemoteDesktopInputEvent.Mouse &&
+            firstEvent.normX != null &&
+            firstEvent.normY != null
+
+        events.asReversed()
+            .firstOrNull { it is RemoteDesktopInputEvent.Mouse && it.normX != null && it.normY != null }
+            ?.let { lastMouse ->
+                val m = lastMouse as RemoteDesktopInputEvent.Mouse
+                noteLocalCursorActivity(m.normX!!.toFloat(), m.normY!!.toFloat())
+            }
+
+        val effectiveEvents = if (queuedMove != null && !firstCarriesPosition) {
+            synchronized(moveLock) { lastMoveSentMs = clockMs() }
+            ArrayList<RemoteDesktopInputEvent>(events.size + 1).apply {
+                add(queuedMove)
+                addAll(events)
+            }
+        } else {
+            events
+        }
+
         var index = 0
-        while (index < events.size) {
-            val batch = events.subList(index, minOf(index + 32, events.size))
+        while (index < effectiveEvents.size) {
+            val batch = effectiveEvents.subList(index, minOf(index + 32, effectiveEvents.size))
             sendControl(buildHostDesktopInputPayload(sessionId = sid, events = batch))
             index += 32
         }
@@ -1985,6 +2162,7 @@ internal class RemoteDesktopController(
                 val currentSid = mutableUi.value.sessionId
                 if (currentSid == null || ended.sessionId == currentSid) {
                     closeUdpInternal()
+                    resetPendingMoveInternal(resetActivity = true)
                     decoder.resetForSession(null)
                     mutableJpegFrame.value = null
                     mutableCursor.value = null
@@ -2007,6 +2185,13 @@ internal class RemoteDesktopController(
                 val cursorMsg = parseHostDesktopCursorMessage(message) ?: return true
                 if (cursorMsg.sessionId == mutableUi.value.sessionId) {
                     mutableCursor.value = cursorMsg.cursor
+                    if (
+                        cursorMatchesActiveDisplay(cursorMsg.cursor, mutableUi.value.activeDisplay?.id) &&
+                        shouldAcceptRemoteCursorPosition()
+                    ) {
+                        localCursorNormX = cursorMsg.cursor.normX.coerceIn(0f, 1000f)
+                        localCursorNormY = cursorMsg.cursor.normY.coerceIn(0f, 1000f)
+                    }
                 }
                 return true
             }

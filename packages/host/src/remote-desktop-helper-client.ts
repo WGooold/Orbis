@@ -134,6 +134,7 @@ export interface DesktopHelperDriver {
   configureStream(params: DesktopHelperStreamConfigureParams): Promise<void>;
   stopStream(): Promise<void>;
   sendInput(params: DesktopHelperInputParams): Promise<void>;
+  sendInputFast?(params: DesktopHelperInputParams): boolean;
   clipboard(params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult>;
   setCallbacks(callbacks: DesktopHelperCallbacks): void;
   stop(): Promise<void>;
@@ -544,6 +545,31 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
       events: params.events,
     });
+  }
+
+  /**
+   * Zero-wait fire-and-forget input write when the helper process is already alive.
+   * Avoids RPC id/timer allocation and stdout round-trip contention behind video frames.
+   */
+  sendInputFast(params: DesktopHelperInputParams): boolean {
+    if (this.#stoppingPromise !== undefined || !this.#child?.stdin || this.#child.stdin.destroyed) {
+      return false;
+    }
+    this.#clearIdleTimer();
+    const payload = {
+      cmd: "input",
+      params: {
+        ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
+        events: params.events,
+      },
+    };
+    try {
+      this.#child.stdin.write(`${JSON.stringify(payload)}\n`, "utf8");
+      this.#refreshIdleTimer();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async clipboard(params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult> {

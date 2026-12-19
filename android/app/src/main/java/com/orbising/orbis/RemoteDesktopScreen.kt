@@ -203,8 +203,8 @@ internal fun RemoteDesktopScreen(
         val c = controller
         if (c != null && ui.controlEnabled) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            val normX = remoteCursor?.normX?.toDouble() ?: 500.0
-            val normY = remoteCursor?.normY?.toDouble() ?: 500.0
+            val normX = c.localCursorNormX.toDouble()
+            val normY = c.localCursorNormY.toDouble()
             c.sendInputEvents(
                 listOf(
                     RemoteDesktopInputEvent.Mouse(
@@ -1144,19 +1144,22 @@ private fun RemoteDesktopViewport(
     var panX by remember(ui.selectedDisplayId) { mutableFloatStateOf(0f) }
     var panY by remember(ui.selectedDisplayId) { mutableFloatStateOf(0f) }
 
-    var localNormX by remember { mutableFloatStateOf(500f) }
-    var localNormY by remember { mutableFloatStateOf(500f) }
+    var localNormX by remember(controller) { mutableFloatStateOf(controller?.localCursorNormX ?: 500f) }
+    var localNormY by remember(controller) { mutableFloatStateOf(controller?.localCursorNormY ?: 500f) }
     var cursorShape by remember { mutableStateOf("arrow") }
     var cursorVisible by remember { mutableStateOf(true) }
-    var lastLocalTrackpadMoveMs by remember { mutableLongStateOf(0L) }
+    var lastLocalPointerMs by remember { mutableLongStateOf(0L) }
 
-    // Sync local cursor with Host cursor updates when finger is not actively moving trackpad.
+    // Sync local cursor with Host cursor updates only when user is not actively moving/clicking locally.
     LaunchedEffect(remoteCursor, ui.activeDisplay?.id) {
         val c = remoteCursor ?: return@LaunchedEffect
         if (!cursorMatchesActiveDisplay(c, ui.activeDisplay?.id)) return@LaunchedEffect
         cursorShape = c.shape
         cursorVisible = c.visible
-        if (SystemClock.uptimeMillis() - lastLocalTrackpadMoveMs > 180L) {
+        val allowPositionSync = lastLocalPointerMs == 0L ||
+            (SystemClock.uptimeMillis() - lastLocalPointerMs > REMOTE_DESKTOP_CURSOR_ECHO_SUPPRESS_MS &&
+                (controller?.shouldAcceptRemoteCursorPosition() ?: true))
+        if (allowPositionSync) {
             localNormX = c.normX.coerceIn(0f, 1000f)
             localNormY = c.normY.coerceIn(0f, 1000f)
         }
@@ -1176,6 +1179,16 @@ private fun RemoteDesktopViewport(
     val currentViewportSize by rememberUpdatedState(viewportSize)
     val currentController by rememberUpdatedState(controller)
     val doubleTapRadiusPx = with(density) { 36.dp.toPx() }
+    val trackpadMoveSlopPx = with(density) { 4.5.dp.toPx() }
+
+    val updateLocalPointer: (Float, Float) -> Unit = { nx, ny ->
+        val clampedX = nx.coerceIn(0f, 1000f)
+        val clampedY = ny.coerceIn(0f, 1000f)
+        localNormX = clampedX
+        localNormY = clampedY
+        lastLocalPointerMs = SystemClock.uptimeMillis()
+        currentController?.noteLocalCursorActivity(clampedX, clampedY)
+    }
 
     val viewportShape = if (isImmersive) RoundedCornerShape(0.dp) else RoundedCornerShape(20.dp)
 
@@ -1220,9 +1233,20 @@ private fun RemoteDesktopViewport(
                         hypot(startPos.x - lastSingleTapPos.x, startPos.y - lastSingleTapPos.y) <= doubleTapRadiusPx
 
                     val touchSlop = viewConfiguration.touchSlop
+                    val preMoveSlop = if (
+                        currentUi.controlEnabled &&
+                        currentUi.pointerMode == RemoteDesktopPointerMode.Trackpad &&
+                        !isSecondTapCandidate
+                    ) {
+                        minOf(touchSlop, trackpadMoveSlopPx)
+                    } else {
+                        touchSlop
+                    }
                     var multiTouch = false
                     var movedPastSlop = false
                     var upBeforeTimeout = false
+                    var initialMoveDelta = Offset.Zero
+                    var initialMovePosition = startPos
 
                     // Pre-slop / long-press detection window (480ms):
                     val preSlopResult = withTimeoutOrNull(480L) {
@@ -1238,9 +1262,13 @@ private fun RemoteDesktopViewport(
                                 break
                             }
                             val p = pressed.first()
-                            val dist = hypot(p.position.x - startPos.x, p.position.y - startPos.y)
-                            if (dist > touchSlop) {
+                            val dx = p.position.x - startPos.x
+                            val dy = p.position.y - startPos.y
+                            val dist = hypot(dx, dy)
+                            if (dist > preMoveSlop) {
                                 movedPastSlop = true
+                                initialMoveDelta = Offset(dx, dy)
+                                initialMovePosition = p.position
                                 p.consume()
                                 break
                             }
@@ -1262,10 +1290,10 @@ private fun RemoteDesktopViewport(
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             val (tx, ty) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
                                 mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY).also {
-                                    localNormX = it.first
-                                    localNormY = it.second
+                                    updateLocalPointer(it.first, it.second)
                                 }
                             } else {
+                                updateLocalPointer(localNormX, localNormY)
                                 localNormX to localNormY
                             }
                             activeCtrl.sendInputEvents(
@@ -1297,10 +1325,10 @@ private fun RemoteDesktopViewport(
                         if (snapshotUi.controlEnabled && activeCtrl != null) {
                             val (tx, ty) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
                                 mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY).also {
-                                    localNormX = it.first
-                                    localNormY = it.second
+                                    updateLocalPointer(it.first, it.second)
                                 }
                             } else {
+                                updateLocalPointer(localNormX, localNormY)
                                 localNormX to localNormY
                             }
                             if (isSecondTapCandidate) {
@@ -1441,10 +1469,10 @@ private fun RemoteDesktopViewport(
                     if (isRemoteDragHold) {
                         val (downNormX, downNormY) = if (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch) {
                             mapViewportPointToNormalized(startPos.x, startPos.y, vw, vh, rect, zoomScale, panX, panY).also {
-                                localNormX = it.first
-                                localNormY = it.second
+                                updateLocalPointer(it.first, it.second)
                             }
                         } else {
+                            updateLocalPointer(localNormX, localNormY)
                             localNormX to localNormY
                         }
                         activeCtrl.sendInputEvents(
@@ -1461,10 +1489,52 @@ private fun RemoteDesktopViewport(
                         )
                     }
 
-                    var lastMoveSentMs = 0L
-                    var accDeltaX = 0.0
-                    var accDeltaY = 0.0
-                    var pendingMove = false
+                    // Apply the initial pre-slop movement immediately so small strokes never lose their first delta.
+                    if (initialMoveDelta != Offset.Zero) {
+                        if (!snapshotUi.controlEnabled || (snapshotUi.pointerMode == RemoteDesktopPointerMode.DirectTouch && !isRemoteDragHold && zoomScale > 1.02f)) {
+                            val clamped = clampDesktopPan(panX + initialMoveDelta.x, panY + initialMoveDelta.y, vw, vh, currentFitRect, zoomScale)
+                            panX = clamped.first
+                            panY = clamped.second
+                        } else if (snapshotUi.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                            val dispW = snapshotUi.activeDisplay?.width ?: snapshotUi.effectiveWidth
+                            val dispH = snapshotUi.activeDisplay?.height ?: snapshotUi.effectiveHeight
+                            val step = stepTrackpadCursor(
+                                currentNormX = localNormX,
+                                currentNormY = localNormY,
+                                dragDxPx = initialMoveDelta.x,
+                                dragDyPx = initialMoveDelta.y,
+                                fitRect = currentFitRect,
+                                scale = zoomScale,
+                                displayLogicalWidth = dispW,
+                                displayLogicalHeight = dispH,
+                            )
+                            updateLocalPointer(step.normX, step.normY)
+                            activeCtrl?.queueMouseMove(
+                                displayId = displayId,
+                                normX = step.normX,
+                                normY = step.normY,
+                                deltaX = step.deltaX,
+                                deltaY = step.deltaY,
+                            )
+                        } else if (isRemoteDragHold) {
+                            val (nx, ny) = mapViewportPointToNormalized(
+                                initialMovePosition.x,
+                                initialMovePosition.y,
+                                vw,
+                                vh,
+                                currentFitRect,
+                                zoomScale,
+                                panX,
+                                panY,
+                            )
+                            updateLocalPointer(nx, ny)
+                            activeCtrl.queueMouseMove(
+                                displayId = displayId,
+                                normX = nx,
+                                normY = ny,
+                            )
+                        }
+                    }
 
                     try {
                         while (true) {
@@ -1516,31 +1586,14 @@ private fun RemoteDesktopViewport(
                                     displayLogicalWidth = dispW,
                                     displayLogicalHeight = dispH,
                                 )
-                                localNormX = step.normX
-                                localNormY = step.normY
-                                lastLocalTrackpadMoveMs = SystemClock.uptimeMillis()
-                                accDeltaX += step.deltaX
-                                accDeltaY += step.deltaY
-                                pendingMove = true
-                                val now = lastLocalTrackpadMoveMs
-                                if (now - lastMoveSentMs >= 16L && activeCtrl != null) {
-                                    activeCtrl.sendInputEvents(
-                                        listOf(
-                                            RemoteDesktopInputEvent.Mouse(
-                                                action = "move",
-                                                displayId = displayId,
-                                                normX = localNormX.toDouble(),
-                                                normY = localNormY.toDouble(),
-                                                deltaX = accDeltaX,
-                                                deltaY = accDeltaY,
-                                            ),
-                                        ),
-                                    )
-                                    accDeltaX = 0.0
-                                    accDeltaY = 0.0
-                                    pendingMove = false
-                                    lastMoveSentMs = now
-                                }
+                                updateLocalPointer(step.normX, step.normY)
+                                activeCtrl?.queueMouseMove(
+                                    displayId = displayId,
+                                    normX = step.normX,
+                                    normY = step.normY,
+                                    deltaX = step.deltaX,
+                                    deltaY = step.deltaY,
+                                )
                             } else if (isRemoteDragHold) {
                                 val (nx, ny) = mapViewportPointToNormalized(
                                     change.position.x,
@@ -1552,39 +1605,15 @@ private fun RemoteDesktopViewport(
                                     panX,
                                     panY,
                                 )
-                                localNormX = nx
-                                localNormY = ny
-                                val now = SystemClock.uptimeMillis()
-                                if (now - lastMoveSentMs >= 16L) {
-                                    activeCtrl.sendInputEvents(
-                                        listOf(
-                                            RemoteDesktopInputEvent.Mouse(
-                                                action = "move",
-                                                displayId = displayId,
-                                                normX = nx.toDouble(),
-                                                normY = ny.toDouble(),
-                                            ),
-                                        ),
-                                    )
-                                    lastMoveSentMs = now
-                                }
+                                updateLocalPointer(nx, ny)
+                                activeCtrl.queueMouseMove(
+                                    displayId = displayId,
+                                    normX = nx,
+                                    normY = ny,
+                                )
                             }
                         }
                     } finally {
-                        if (pendingMove && activeCtrl != null) {
-                            activeCtrl.sendInputEvents(
-                                listOf(
-                                    RemoteDesktopInputEvent.Mouse(
-                                        action = "move",
-                                        displayId = displayId,
-                                        normX = localNormX.toDouble(),
-                                        normY = localNormY.toDouble(),
-                                        deltaX = accDeltaX,
-                                        deltaY = accDeltaY,
-                                    ),
-                                ),
-                            )
-                        }
                         if (isRemoteDragHold) {
                             activeCtrl.sendInputEvents(
                                 listOf(
@@ -1598,6 +1627,8 @@ private fun RemoteDesktopViewport(
                                 ),
                                 clearStickyAfter = true,
                             )
+                        } else {
+                            activeCtrl?.flushPendingMouseMove()
                         }
                     }
                 }

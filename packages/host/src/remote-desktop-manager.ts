@@ -190,6 +190,13 @@ interface ActiveDesktopSession {
   currentMaxDimension: number;
   currentFps: number;
   currentBitrateKbps: number;
+  lastConfiguredBitrateKbps: number;
+  lastConfiguredFps: number;
+  baselineMinRttMs?: number | undefined;
+  lastCongestedAtMs: number;
+  lastClientPointerAtMs: number;
+  lastSentCursorShape?: RemoteDesktopCursorState["shape"] | undefined;
+  lastSentCursorVisible?: boolean | undefined;
   udp?: RemoteDesktopUdpTransport | undefined;
   remoteUdpCandidates?: RemoteDesktopUdpCandidate[] | undefined;
   inFlightFrames: InFlightFrameEntry[];
@@ -222,17 +229,17 @@ export function selectDesktopStreamProfile(opts: {
   let base: StreamTargetProfile;
   if (opts.quality === "sharp") {
     base = opts.isDirectPath
-      ? { maxDimension: 2560, maxFps: 24, bitrateKbps: 2400 }
-      : { maxDimension: 1920, maxFps: 15, bitrateKbps: 950 };
+      ? { maxDimension: 2560, maxFps: 30, bitrateKbps: 10_000 }
+      : { maxDimension: 2560, maxFps: 24, bitrateKbps: 4_000 };
   } else if (opts.quality === "fluency") {
     base = opts.isDirectPath
-      ? { maxDimension: 1280, maxFps: 30, bitrateKbps: 750 }
-      : { maxDimension: 960, maxFps: 15, bitrateKbps: 300 };
+      ? { maxDimension: 1600, maxFps: 30, bitrateKbps: 2_400 }
+      : { maxDimension: 1280, maxFps: 24, bitrateKbps: 1_100 };
   } else {
-    // "auto" preset (ADR-0117 §3): LAN / UDP P2P 1920px @ 24fps / 1200kbps; Relay 1280px @ 12fps / 450kbps
+    // "auto" preset: crisp 1080p readable desktop text (H.264 uses near-zero kbps when static)
     base = opts.isDirectPath
-      ? { maxDimension: 1920, maxFps: 24, bitrateKbps: 1200 }
-      : { maxDimension: 1280, maxFps: 12, bitrateKbps: 450 };
+      ? { maxDimension: 1920, maxFps: 30, bitrateKbps: 5_000 }
+      : { maxDimension: 1920, maxFps: 24, bitrateKbps: 2_400 };
   }
   return {
     maxDimension: opts.explicitMaxDimension ?? base.maxDimension,
@@ -690,6 +697,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
     session.currentMaxDimension = profile.maxDimension;
     session.currentFps = profile.maxFps;
     session.currentBitrateKbps = profile.bitrateKbps;
+    session.lastConfiguredBitrateKbps = profile.bitrateKbps;
+    session.lastConfiguredFps = profile.maxFps;
+    session.baselineMinRttMs = undefined;
+    session.lastCongestedAtMs = -Infinity;
     session.needsKeyframe = true;
     void this.#reconfigureHelperForActiveSessions(true);
     this.#sendStateToDevice(deviceId, session);
@@ -826,6 +837,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       currentMaxDimension: profile.maxDimension,
       currentFps: profile.maxFps,
       currentBitrateKbps: profile.bitrateKbps,
+      lastConfiguredBitrateKbps: profile.bitrateKbps,
+      lastConfiguredFps: profile.maxFps,
+      baselineMinRttMs: undefined,
+      lastCongestedAtMs: -Infinity,
+      lastClientPointerAtMs: -Infinity,
       remoteUdpCandidates: request.udpCandidates,
       inFlightFrames: [],
       lastAckedSeq: -1,
@@ -856,6 +872,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.currentMaxDimension = directProfile.maxDimension;
             session.currentFps = directProfile.maxFps;
             session.currentBitrateKbps = directProfile.bitrateKbps;
+            session.lastConfiguredBitrateKbps = directProfile.bitrateKbps;
+            session.lastConfiguredFps = directProfile.maxFps;
+            session.baselineMinRttMs = undefined;
+            session.lastCongestedAtMs = -Infinity;
             session.needsKeyframe = true;
             void this.#reconfigureHelperForActiveSessions(true);
             this.#sendStateToDevice(deviceId, session);
@@ -875,6 +895,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.currentMaxDimension = fallbackProfile.maxDimension;
             session.currentFps = fallbackProfile.maxFps;
             session.currentBitrateKbps = fallbackProfile.bitrateKbps;
+            session.lastConfiguredBitrateKbps = fallbackProfile.bitrateKbps;
+            session.lastConfiguredFps = fallbackProfile.maxFps;
+            session.baselineMinRttMs = undefined;
+            session.lastCongestedAtMs = -Infinity;
             session.needsKeyframe = true;
             void this.#reconfigureHelperForActiveSessions(true);
             this.#sendStateToDevice(deviceId, session);
@@ -1005,6 +1029,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.currentMaxDimension = profile.maxDimension;
       session.currentFps = profile.maxFps;
       session.currentBitrateKbps = profile.bitrateKbps;
+      session.lastConfiguredBitrateKbps = profile.bitrateKbps;
+      session.lastConfiguredFps = profile.maxFps;
+      session.lastCongestedAtMs = -Infinity;
     }
 
     if (forceKeyframe) {
@@ -1090,23 +1117,41 @@ export class RemoteDesktopManager implements DesktopMcpController {
   ): void {
     if (session.quality !== "auto") return;
     const hadNewDrops = session.droppedFrames > session.lastAdaptedDropCount;
-    const highDecode = ack.decodeMs !== undefined && ack.decodeMs > 45;
-    const highRtt = rttMs !== undefined && rttMs > 250;
-    const congested = hadNewDrops || highDecode || highRtt;
-
-    const clearDecode = ack.decodeMs === undefined || ack.decodeMs <= 25;
-    const clearRtt = rttMs === undefined || rttMs <= 120;
-    const clear = !hadNewDrops && clearDecode && clearRtt;
-
     session.lastAdaptedDropCount = session.droppedFrames;
+
+    // Measure standing queue delay above baseline path RTT (like nnDesk ABR) rather than raw RTT,
+    // so high-base-RTT Relay / 5G paths are never misclassified as congested when unqueued.
+    if (rttMs !== undefined) {
+      if (session.baselineMinRttMs === undefined || rttMs <= session.baselineMinRttMs) {
+        session.baselineMinRttMs = rttMs;
+      } else if (!hadNewDrops) {
+        session.baselineMinRttMs = session.baselineMinRttMs * 0.995 + rttMs * 0.005;
+      }
+    }
+    const queueDelayMs =
+      rttMs !== undefined && session.baselineMinRttMs !== undefined
+        ? Math.max(0, rttMs - session.baselineMinRttMs)
+        : 0;
+
+    const highDecode = ack.decodeMs !== undefined && ack.decodeMs > 50;
+    const highQueueDelay = queueDelayMs > 140;
+    const congested = hadNewDrops || highDecode || highQueueDelay;
+
+    const clearDecode = ack.decodeMs === undefined || ack.decodeMs <= 28;
+    const clearQueueDelay = queueDelayMs <= 60;
+    const clear = !hadNewDrops && clearDecode && clearQueueDelay;
+
+    const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, 850);
+    const fpsFloor = Math.min(session.ceilingProfile.maxFps, 12);
 
     let nextBitrate = session.currentBitrateKbps;
     let nextFps = session.currentFps;
 
-    if (congested) {
-      nextBitrate = Math.max(180, Math.round(session.currentBitrateKbps * 0.75));
-      nextFps = Math.max(6, Math.round(session.currentFps * 0.75));
-    } else if (clear && now - session.lastAdaptedAtMs >= 400) {
+    if (congested && now - session.lastCongestedAtMs >= 1_000) {
+      nextBitrate = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.78));
+      nextFps = Math.max(fpsFloor, Math.round(session.currentFps * 0.8));
+      session.lastCongestedAtMs = now;
+    } else if (!congested && clear && now - session.lastAdaptedAtMs >= 400) {
       if (session.currentBitrateKbps < session.ceilingProfile.bitrateKbps) {
         nextBitrate = Math.min(
           session.ceilingProfile.bitrateKbps,
@@ -1122,10 +1167,22 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.currentBitrateKbps = nextBitrate;
       session.currentFps = nextFps;
       session.lastAdaptedAtMs = now;
-      void this.#helper.configureStream({
-        bitrateKbps: nextBitrate,
-        maxFps: nextFps,
-      }).catch(() => {});
+
+      const relBitrateDiff =
+        Math.abs(nextBitrate - session.lastConfiguredBitrateKbps) /
+        Math.max(1, session.lastConfiguredBitrateKbps);
+      const hitBoundary =
+        (nextBitrate === session.ceilingProfile.bitrateKbps &&
+          session.lastConfiguredBitrateKbps !== nextBitrate) ||
+        (nextBitrate === bitrateFloor && session.lastConfiguredBitrateKbps !== nextBitrate);
+      if (hitBoundary || relBitrateDiff >= 0.12 || Math.abs(nextFps - session.lastConfiguredFps) >= 2) {
+        session.lastConfiguredBitrateKbps = nextBitrate;
+        session.lastConfiguredFps = nextFps;
+        void this.#helper.configureStream({
+          bitrateKbps: nextBitrate,
+          maxFps: nextFps,
+        }).catch(() => {});
+      }
     }
   }
 
@@ -1133,6 +1190,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (!this.#policy.enabled || !this.#policy.allowInput) return;
     const session = this.#sessions.get(deviceId);
     if (!session || session.sessionId !== request.sessionId || !session.controlEnabled) return;
+
+    const now = this.#now();
+    if (request.events.some((ev) => ev.kind === "mouse")) {
+      session.lastClientPointerAtMs = now;
+    }
 
     const defaultDisplay = this.#pickDisplay(session.displayId);
     const enrichedEvents: DesktopHelperEnrichedInputEvent[] = request.events.map((event) => {
@@ -1159,10 +1221,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
       };
     });
 
-    await this.#helper.sendInput({
+    const inputPayload = {
       displayId: session.displayId,
       events: enrichedEvents,
-    }).catch((err) => {
+    };
+    if (this.#helper.sendInputFast?.(inputPayload)) {
+      return;
+    }
+    await this.#helper.sendInput(inputPayload).catch((err) => {
       this.#options.log?.(`Desktop input injection failed: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
@@ -1350,7 +1416,22 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   #handleHelperCursor(cursor: RemoteDesktopCursorState): void {
     if (this.#closed || this.#sessions.size === 0) return;
+    const now = this.#now();
     for (const session of this.#sessions.values()) {
+      const shapeChanged = cursor.shape !== session.lastSentCursorShape;
+      const visibleChanged = cursor.visible !== session.lastSentCursorVisible;
+      // Suppress stale position-only cursor echoes while the user is actively moving the pointer
+      // from this device so Relay RTT echoes never fight or rubber-band the local 0ms cursor.
+      if (
+        session.controlEnabled &&
+        now - session.lastClientPointerAtMs < 1_200 &&
+        !shapeChanged &&
+        !visibleChanged
+      ) {
+        continue;
+      }
+      session.lastSentCursorShape = cursor.shape;
+      session.lastSentCursorVisible = cursor.visible;
       this.#sendToDevice(session.deviceId, {
         type: "host.desktop.cursor",
         protocolVersion: PROTOCOL_VERSION,
