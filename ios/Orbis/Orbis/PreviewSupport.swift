@@ -4167,6 +4167,7 @@ struct RemoteDesktopPreview: View {
     @StateObject private var previewDesktop = RemoteDesktopController()
     @State private var seeded = false
 
+    @StateObject private var overlay = OrbisOverlay()
     private var args: [String] { ProcessInfo.processInfo.arguments }
 
     var body: some View {
@@ -4176,9 +4177,14 @@ struct RemoteDesktopPreview: View {
             previewDesktop: previewDesktop,
             initialImmersive: args.contains("--preview-immersive"),
             initialSettingsOpen: args.contains("--preview-settings"),
-            initialGesturesOpen: args.contains("--preview-gestures")
+            initialGesturesOpen: args.contains("--preview-gestures"),
+            initialHudVisible: !args.contains("--preview-hud-hidden"),
+            initialKeysVisible: args.contains("--preview-keys"),
+            initialZoomScale: args.contains("--preview-zoom") ? 1.8 : 1.0
         )
         .environmentObject(store)
+        .environment(\.orbisAppearance, args.contains("--preview-sage") ? OrbisAppearance.sage.rawValue : OrbisAppearance.mist.rawValue)
+        .orbisOverlayHost(overlay)
         .onAppear {
             guard !seeded else { return }
             seeded = true
@@ -4190,6 +4196,25 @@ struct RemoteDesktopPreview: View {
         let desktop = previewDesktop
         let sid = "orbis-desktop:preview-session"
         desktop.send = { _ in true }
+        if args.contains("--preview-empty") {
+            desktop.consumeState([
+                "type": "host.desktop.state",
+                "protocolVersion": 19,
+                "platform": "darwin",
+                "helperAvailable": true,
+                "permissions": [
+                    "screenRecording": "granted",
+                    "accessibility": "granted",
+                ],
+                "policy": [
+                    "enabled": false,
+                    "allowInput": false,
+                    "mcpMode": "view_only",
+                ],
+                "displays": [],
+            ])
+            return
+        }
         desktop.consumeState([
             "type": "host.desktop.state",
             "protocolVersion": 19,
@@ -4273,6 +4298,10 @@ struct RemoteDesktopPreview: View {
         }
         if args.contains("--preview-direct") {
             desktop.setPointerMode(.direct)
+        }
+        if args.contains("--preview-armed") {
+            desktop.toggleModifier(.meta)
+            desktop.toggleModifier(.shift)
         }
 
         if let jpegData = Self.makeSyntheticDesktopJPEG(width: 1280, height: 720) {
