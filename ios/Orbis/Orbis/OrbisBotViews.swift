@@ -3885,6 +3885,7 @@ struct OrbisBotSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var allowDelegation = false
     @State private var savedAllowDelegation = false
     @State private var autoTidyUp = true
@@ -3920,6 +3921,8 @@ struct OrbisBotSettingsSheet: View {
     @State private var savedDispatchPool: BotDispatchPoolConfigUi?
     @State private var expandedPoolAgent: String = ""
     @State private var showDispatchPoolInfo = false
+    @State private var isRefreshingPool = false
+    @State private var poolRefreshNonce = 0
 
     private var hasUnsavedChanges: Bool {
         guard let snap = store.botSnapshot, loadedBotId == snap.botId else { return false }
@@ -4200,8 +4203,8 @@ struct OrbisBotSettingsSheet: View {
         .onAppear {
             syncDraft(snap, forceReset: true)
             store.refreshHostBot()
-            if snap?.dispatchPool != nil {
-                store.controlHostBot(action: "refresh_dispatch_pool")
+            if let pool = snap?.dispatchPool, pool.agents.contains(where: { $0.models.isEmpty }) {
+                triggerDispatchPoolRefresh()
             }
         }
         .onChange(of: "\(snap?.botId ?? ""):\(snap?.revision ?? -1)") { _, _ in
@@ -4214,6 +4217,11 @@ struct OrbisBotSettingsSheet: View {
                 draftDispatchPool = nextNorm
             }
             savedDispatchPool = nextNorm
+        }
+        .onChange(of: store.botPoolRefreshSequence) { _, _ in
+            withAnimation(reduceMotion ? nil : InteractionMotion.state) {
+                isRefreshingPool = false
+            }
         }
         .onChange(of: store.botResultSequence) { _, nextSeq in
             guard let waitingSeq = pendingSaveResultSeq, nextSeq > waitingSeq else { return }
@@ -4349,10 +4357,29 @@ struct OrbisBotSettingsSheet: View {
         return norm.allowedModels?[kind] != nil
     }
 
+    private func triggerDispatchPoolRefresh() {
+        guard store.connection == .secured, !isRefreshingPool else { return }
+        poolRefreshNonce &+= 1
+        let nonce = poolRefreshNonce
+        withAnimation(reduceMotion ? nil : InteractionMotion.state) {
+            isRefreshingPool = true
+        }
+        store.controlHostBot(action: "refresh_dispatch_pool")
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4.5))
+            if poolRefreshNonce == nonce && isRefreshingPool {
+                withAnimation(reduceMotion ? nil : InteractionMotion.state) {
+                    isRefreshingPool = false
+                }
+            }
+        }
+    }
+
     private func poolAgentModelSummary(_ agent: BotDispatchPoolCatalogAgentUi, pool: BotDispatchPoolSnapshotUi) -> String {
         guard isPoolAgentEnabled(agent.agentKind, pool: pool) else { return L10n.tr("未启用调度") }
         let norm = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
         guard let list = norm.allowedModels?[agent.agentKind] else {
+            if agent.models.isEmpty && isRefreshingPool { return L10n.tr("正在读取模型…") }
             return agent.models.isEmpty ? L10n.tr("全部模型") : L10n.tr("全部模型 ({0})", "\(agent.models.count)")
         }
         if list.isEmpty { return L10n.tr("未开放模型") }
@@ -4366,6 +4393,7 @@ struct OrbisBotSettingsSheet: View {
         let controlsDisabled = store.connection != .secured || store.botBusy || pendingSaveResultSeq != nil
         let norm = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
         let enabledKinds = norm.enabledAgents ?? []
+        let chipPad = orbisCapsuleTextPadding(height: 34)
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Text(L10n.tr("可调度 Agent 与模型"))
@@ -4374,21 +4402,30 @@ struct OrbisBotSettingsSheet: View {
                 Spacer()
                 Button {
                     OrbisHaptics.selectionChanged()
-                    store.controlHostBot(action: "refresh_dispatch_pool")
+                    triggerDispatchPoolRefresh()
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(palette.secondary)
-                        .frame(width: 40, height: 40)
-                        .contentShape(Rectangle())
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isRefreshingPool || reduceMotion)) { timeline in
+                        let angle = isRefreshingPool && !reduceMotion
+                            ? (timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9) * 360.0
+                            : 0.0
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(isRefreshingPool ? palette.accent : palette.secondary)
+                            .rotationEffect(.degrees(angle))
+                            .frame(width: 40, height: 40)
+                            .contentShape(Rectangle())
+                    }
                 }
                 .buttonStyle(.plain)
-                .disabled(controlsDisabled)
-                .accessibilityLabel(L10n.tr("刷新模型列表"))
+                .disabled(controlsDisabled || isRefreshingPool)
+                .accessibilityLabel(L10n.tr(isRefreshingPool ? "正在读取模型…" : "刷新模型列表"))
                 .accessibilityIdentifier("orbis-bot-dispatch-pool-refresh")
 
                 Button {
-                    showDispatchPoolInfo.toggle()
+                    OrbisHaptics.selectionChanged()
+                    withAnimation(reduceMotion ? nil : .orbisCollapse) {
+                        showDispatchPoolInfo.toggle()
+                    }
                 } label: {
                     Image(systemName: showDispatchPoolInfo ? "info.circle.fill" : "info.circle")
                         .font(.system(size: 16))
@@ -4407,6 +4444,7 @@ struct OrbisBotSettingsSheet: View {
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: 16), intensity: 0.3)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
             }
 
             ForEach(pool.agents) { agent in
@@ -4429,28 +4467,35 @@ struct OrbisBotSettingsSheet: View {
                         if agentOn && !agent.models.isEmpty {
                             Button {
                                 OrbisHaptics.selectionChanged()
-                                expandedPoolAgent = isExpanded ? "" : kind
+                                withAnimation(reduceMotion ? nil : .orbisCollapse) {
+                                    expandedPoolAgent = isExpanded ? "" : kind
+                                }
                             } label: {
                                 Text(L10n.tr(isExpanded ? "收起" : "模型"))
-                                    .font(.orbisCaption(.medium))
+                                    .font(.orbisCaption(isExpanded ? .semibold : .medium))
                                     .foregroundStyle(isExpanded ? palette.accent : palette.secondary)
-                                    .padding(.horizontal, 12)
+                                    .padding(.horizontal, chipPad)
                                     .frame(height: 34)
-                                    .neuSurface(inset: isExpanded, radius: 17, intensity: 0.25)
+                                    .neuSurface(inset: isExpanded, radius: 17, intensity: isExpanded ? 0.4 : 0.25)
                             }
                             .buttonStyle(.plain)
                         }
                         Toggle("", isOn: Binding(
                             get: { agentOn },
                             set: { nextOn in
-                                mutateDispatchPool(snap) { draft in
-                                    var list = draft.enabledAgents ?? []
-                                    if nextOn {
-                                        if !list.contains(kind) { list.append(kind) }
-                                    } else {
-                                        list.removeAll(where: { $0 == kind })
+                                withAnimation(reduceMotion ? nil : .orbisCollapse) {
+                                    mutateDispatchPool(snap) { draft in
+                                        var list = draft.enabledAgents ?? []
+                                        if nextOn {
+                                            if !list.contains(kind) { list.append(kind) }
+                                        } else {
+                                            list.removeAll(where: { $0 == kind })
+                                        }
+                                        draft.enabledAgents = list
                                     }
-                                    draft.enabledAgents = list
+                                    if !nextOn && expandedPoolAgent == kind {
+                                        expandedPoolAgent = ""
+                                    }
                                 }
                             }
                         ))
@@ -4462,18 +4507,20 @@ struct OrbisBotSettingsSheet: View {
 
                     if isExpanded {
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 8) {
                                 if hasPoolModelFilter(kind, pool: pool) {
                                     Button {
                                         OrbisHaptics.selectionChanged()
-                                        mutateDispatchPool(snap) { draft in
-                                            draft.allowedModels?[kind] = nil
+                                        withAnimation(reduceMotion ? nil : InteractionMotion.state) {
+                                            mutateDispatchPool(snap) { draft in
+                                                draft.allowedModels?[kind] = nil
+                                            }
                                         }
                                     } label: {
                                         Text(L10n.tr("全选"))
                                             .font(.orbisCaption(.medium))
                                             .foregroundStyle(palette.secondary)
-                                            .padding(.horizontal, 12)
+                                            .padding(.horizontal, chipPad)
                                             .frame(height: 34)
                                             .neuSurface(inset: false, radius: 17, intensity: 0.25)
                                     }
@@ -4484,27 +4531,29 @@ struct OrbisBotSettingsSheet: View {
                                     let allowed = isPoolModelAllowed(kind, modelId: m.id, pool: pool)
                                     Button {
                                         OrbisHaptics.selectionChanged()
-                                        mutateDispatchPool(snap) { draft in
-                                            let allIds = agent.models.map(\.id)
-                                            var cur = draft.allowedModels?[kind] ?? allIds
-                                            if let idx = cur.firstIndex(of: m.id) {
-                                                cur.remove(at: idx)
-                                            } else {
-                                                cur.append(m.id)
+                                        withAnimation(reduceMotion ? nil : InteractionMotion.state) {
+                                            mutateDispatchPool(snap) { draft in
+                                                let allIds = agent.models.map(\.id)
+                                                var cur = draft.allowedModels?[kind] ?? allIds
+                                                if let idx = cur.firstIndex(of: m.id) {
+                                                    cur.remove(at: idx)
+                                                } else {
+                                                    cur.append(m.id)
+                                                }
+                                                var map = draft.allowedModels ?? [:]
+                                                if !allIds.isEmpty && Set(cur) == Set(allIds) {
+                                                    map.removeValue(forKey: kind)
+                                                } else {
+                                                    map[kind] = cur
+                                                }
+                                                draft.allowedModels = map.isEmpty ? nil : map
                                             }
-                                            var map = draft.allowedModels ?? [:]
-                                            if !allIds.isEmpty && Set(cur) == Set(allIds) {
-                                                map.removeValue(forKey: kind)
-                                            } else {
-                                                map[kind] = cur
-                                            }
-                                            draft.allowedModels = map.isEmpty ? nil : map
                                         }
                                     } label: {
                                         Text(m.label)
                                             .font(.orbisCaption(allowed ? .semibold : .medium))
                                             .foregroundStyle(allowed ? palette.accent : palette.secondary)
-                                            .padding(.horizontal, 12)
+                                            .padding(.horizontal, chipPad)
                                             .frame(height: 34)
                                             .neuSurface(inset: allowed, radius: 17, intensity: allowed ? 0.45 : 0.2)
                                     }
@@ -4512,8 +4561,9 @@ struct OrbisBotSettingsSheet: View {
                                     .disabled(controlsDisabled)
                                 }
                             }
-                            .padding(.vertical, 2)
+                            .padding(.vertical, 4)
                         }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
             }

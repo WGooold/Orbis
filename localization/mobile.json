@@ -2595,5 +2595,6 @@
   "已限定 {0} 个模型": "Restricted to {0} models",
   "默认工人": "Default worker",
   "自动择优": "Auto select",
-  "刷新模型列表": "Refresh models"
+  "刷新模型列表": "Refresh models",
+  "正在读取模型…": "Loading models…"
 }

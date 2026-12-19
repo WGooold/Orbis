@@ -472,6 +472,7 @@ final class OrbisStore: ObservableObject {
     var botBusy: Bool { activeConnection.botBusy }
     var botError: String? { activeConnection.botError }
     var botResultSequence: Int { activeConnection.botResultSequence }
+    var botPoolRefreshSequence: Int { activeConnection.botPoolRefreshSequence }
     var botLastResultStatus: String? { activeConnection.botLastResultStatus }
     func refreshHostBot() { activeConnection.refreshHostBot() }
     func selectHostBot(_ botId: String) { let rev = chatScreens.captureRevision; activeConnection.selectHostBot(botId); if chatScreens.captureRevision == rev { chatScreens.refresh() } }

@@ -1029,6 +1029,7 @@ final class HostConnection: ObservableObject {
     @Published private(set) var botBusy = false
     @Published private(set) var botError: String? = nil
     @Published private(set) var botResultSequence = 0
+    @Published private(set) var botPoolRefreshSequence = 0
     @Published private(set) var botLastResultStatus: String? = nil
     private struct PendingWorkbenchClose {
         let plan: WorkbenchClosePlan
@@ -5168,6 +5169,7 @@ final class HostConnection: ObservableObject {
                         mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
                     }
                 }
+                botPoolRefreshSequence &+= 1
                 return
             }
             if !isOpen, let merged = mergedSnapshot, merged.botId != selectedBotId, !matchesPendingRequest {

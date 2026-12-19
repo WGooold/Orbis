@@ -1925,6 +1925,7 @@ enum LocalizationCatalog {
         "正在读取差异…": "Loading diff…",
         "正在读取文件清单": "Loading file list",
         "正在读取文件清单…": "Loading file list…",
+        "正在读取模型…": "Loading models…",
         "正在读取电脑资源占用…": "Reading computer resource usage…",
         "正在读取设置…": "Loading settings…",
         "正在跳转…": "Navigating…",

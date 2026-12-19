@@ -1648,7 +1648,11 @@ internal fun reduceHostBotWireMessage(
                 val nextCache = current.botSnapshotsById + (merged.botId to merged)
                 val nextSnap = if (merged.botId == selectedBotId && (prev == null || merged.revision >= prev.revision)) merged else prev
                 return HostBotWireReduction(
-                    nextState = current.copy(botSnapshot = nextSnap, botSnapshotsById = nextCache),
+                    nextState = current.copy(
+                        botSnapshot = nextSnap,
+                        botSnapshotsById = nextCache,
+                        botPoolRefreshSequence = current.botPoolRefreshSequence + 1,
+                    ),
                     nextPendingReqId = pendingReqId,
                     selectRuntimeId = null,
                     deselectOldBot = false,

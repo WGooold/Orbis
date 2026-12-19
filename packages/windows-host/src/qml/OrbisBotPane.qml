@@ -18,6 +18,9 @@ Item {
     property var expandedGroupIds: []
     property var expandedSettlementIds: []
     onLiveBotIdChanged: {
+        flushOptimisticDispatchPool()
+        optimisticDispatchPool = null
+        refreshingDispatchPool = false
         expandedGroupIds = []
         expandedSettlementIds = []
         activeCollabGroupId = ""
@@ -64,9 +67,28 @@ Item {
     readonly property bool deliveryPending: Boolean(primaryNeedsYouItem && primaryNeedsYouItem.pendingAction && String(primaryNeedsYouItem.pendingAction.requestId).startsWith("delivery-"))
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
     readonly property var workerPermissionSettings: snapshot.codexWorkerPermissionSettings || []
+    property var optimisticDispatchPool: null
+    property bool refreshingDispatchPool: false
+    readonly property bool poolControlsReady: controller !== null && controller.bridgeReady && loadedRevision >= 0 && !reading
     readonly property var dispatchPoolSnapshot: snapshot.dispatchPool || ({})
-    readonly property var dispatchPoolAgents: dispatchPoolSnapshot.agents || []
-    readonly property var dispatchPoolConfig: dispatchPoolSnapshot.config || ({})
+    readonly property var rawDispatchPoolAgents: dispatchPoolSnapshot.agents || []
+    readonly property var dispatchPoolConfig: optimisticDispatchPool !== null ? optimisticDispatchPool : (dispatchPoolSnapshot.config || ({}))
+    readonly property var dispatchPoolAgents: {
+        if (optimisticDispatchPool === null || !Array.isArray(optimisticDispatchPool.enabledAgents)) {
+            return rawDispatchPoolAgents
+        }
+        const enabledSet = {}
+        for (let i = 0; i < optimisticDispatchPool.enabledAgents.length; ++i) {
+            enabledSet[String(optimisticDispatchPool.enabledAgents[i])] = true
+        }
+        const mapped = []
+        for (let j = 0; j < rawDispatchPoolAgents.length; ++j) {
+            const a = rawDispatchPoolAgents[j]
+            if (!a) continue
+            mapped.push(Object.assign({}, a, { enabled: Boolean(enabledSet[String(a.agentKind)]) }))
+        }
+        return mapped
+    }
     readonly property var dispatchPoolDefaultOptions: {
         const opts = [{ value: "", label: "自动择优" }]
         for (let i = 0; i < dispatchPoolAgents.length; ++i) {
@@ -76,6 +98,30 @@ Item {
             }
         }
         return opts
+    }
+
+    onSnapshotChanged: {
+        if (refreshingDispatchPool && rawDispatchPoolAgents.some(a => a && a.models && a.models.length > 0)) {
+            refreshingDispatchPool = false
+            dispatchPoolRefreshTimeout.stop()
+        }
+        if (!dispatchPoolSaveTimer.running && !busyWrite && optimisticDispatchPool !== null) {
+            optimisticDispatchPool = null
+        }
+    }
+
+    Timer {
+        id: dispatchPoolSaveTimer
+        interval: 250
+        repeat: false
+        onTriggered: root.flushOptimisticDispatchPool()
+    }
+
+    Timer {
+        id: dispatchPoolRefreshTimeout
+        interval: 4500
+        repeat: false
+        onTriggered: root.refreshingDispatchPool = false
     }
     readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
     readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
@@ -245,12 +291,30 @@ Item {
         savePatch({ codexWorkerPermissions: values })
     }
 
+    function flushOptimisticDispatchPool() {
+        if (dispatchPoolSaveTimer.running) dispatchPoolSaveTimer.stop()
+        if (optimisticDispatchPool === null || !controller || loadedRevision < 0) return
+        const payload = {
+            botId: liveBotId,
+            expectedRevision: loadedRevision,
+            dispatchPool: optimisticDispatchPool
+        }
+        controller.saveBot(payload)
+    }
+
+    function requestRefreshDispatchPool() {
+        if (!controller || refreshingDispatchPool) return
+        refreshingDispatchPool = true
+        dispatchPoolRefreshTimeout.restart()
+        controller.controlBot("refresh_dispatch_pool")
+    }
+
     function buildNextDispatchPool(mutator) {
-        if (loadedBotId !== liveBotId || reading) return
+        if (loadedBotId !== liveBotId || reading || loadedRevision < 0) return
         const cfg = dispatchPoolConfig || ({})
         const enabledAgents = Array.isArray(cfg.enabledAgents)
             ? cfg.enabledAgents.slice()
-            : dispatchPoolAgents.filter(a => a && a.enabled !== false).map(a => String(a.agentKind))
+            : rawDispatchPoolAgents.filter(a => a && a.enabled !== false).map(a => String(a.agentKind))
         const allowedModels = {}
         const rawAllowed = cfg.allowedModels || ({})
         const kinds = Object.keys(rawAllowed)
@@ -280,7 +344,8 @@ Item {
         if (Object.keys(draft.allowedModels).length > 0) out.allowedModels = draft.allowedModels
         if (draft.defaultWorker && draft.defaultWorker.agentKind) out.defaultWorker = draft.defaultWorker
         else out.defaultWorker = null
-        savePatch({ dispatchPool: out })
+        optimisticDispatchPool = out
+        dispatchPoolSaveTimer.restart()
     }
 
     function toggleDispatchPoolAgent(kind) {
@@ -309,6 +374,7 @@ Item {
         const rawAllowed = (dispatchPoolConfig && dispatchPoolConfig.allowedModels) || ({})
         const list = rawAllowed[agentObj.agentKind]
         if (!Array.isArray(list)) {
+            if (models.length === 0 && refreshingDispatchPool) return "正在读取模型…"
             return models.length > 0 ? ("全部模型 (" + models.length + ")") : "全部模型"
         }
         if (list.length === 0) return "未开放模型"
@@ -4510,11 +4576,14 @@ Item {
         property string expandedPoolAgent: ""
 
         onOpened: {
-            if (root.controller && root.dispatchPoolAgents.some(a => !a.models || a.models.length === 0)) {
-                root.controller.controlBot("refresh_dispatch_pool")
+            if (root.controller && root.rawDispatchPoolAgents.some(a => !a.models || a.models.length === 0)) {
+                root.requestRefreshDispatchPool()
             }
         }
-        onClosed: if (confirmEngineSwitchDialog.visible) confirmEngineSwitchDialog.close()
+        onClosed: {
+            root.flushOptimisticDispatchPool()
+            if (confirmEngineSwitchDialog.visible) confirmEngineSwitchDialog.close()
+        }
 
         function addDirs(list) {
             settingsDirsEditor.addDirs(list)
@@ -4777,11 +4846,18 @@ Item {
                         implicitHeight: dispatchPoolCol.implicitHeight + 28
                         radius: Theme.radiusMd
                         color: Theme.surfaceLift
+                        clip: true
+                        Behavior on implicitHeight {
+                            enabled: Theme.motionEnabled && botSettingsPopup.opened
+                            NumberAnimation { duration: Theme.durCollapse; easing.type: Easing.OutCubic }
+                        }
 
                         ColumnLayout {
                             id: dispatchPoolCol
                             readonly property int orbisSurfaceLevel: 1
-                            anchors.fill: parent
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
                             anchors.margins: 14
                             spacing: 10
 
@@ -4802,24 +4878,36 @@ Item {
                                     implicitHeight: 28
                                     padding: 0
                                     hoverEnabled: true
-                                    enabled: !root.busyWrite && root.controller !== null
+                                    enabled: !root.refreshingDispatchPool && root.controller !== null && root.controller.bridgeReady
                                     Accessible.name: "刷新可调度模型列表"
                                     ToolTip.visible: hovered
                                     ToolTip.delay: 300
-                                    ToolTip.text: "刷新模型列表"
+                                    ToolTip.text: root.refreshingDispatchPool ? "正在读取模型…" : "刷新模型列表"
                                     HoverHandler { cursorShape: refreshPoolBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                                    onClicked: root.controller.controlBot("refresh_dispatch_pool")
+                                    onClicked: root.requestRefreshDispatchPool()
                                     background: Rectangle {
                                         radius: 14
-                                        color: refreshPoolBtn.hovered ? Theme.surfaceTop : "transparent"
+                                        color: root.refreshingDispatchPool ? Theme.accentSoft : (refreshPoolBtn.hovered ? Theme.surfaceTop : "transparent")
+                                        Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                     }
                                     contentItem: Item {
                                         SymbolIcon {
+                                            id: refreshPoolGlyph
                                             anchors.centerIn: parent
                                             name: "refresh"
-                                            color: Theme.inkMuted
+                                            color: root.refreshingDispatchPool ? Theme.accent : Theme.inkMuted
                                             width: 15
                                             height: 15
+                                            NumberAnimation {
+                                                target: refreshPoolGlyph
+                                                property: "rotation"
+                                                running: root.refreshingDispatchPool && Theme.motionEnabled
+                                                from: 0
+                                                to: 360
+                                                duration: Theme.durLoop
+                                                loops: Animation.Infinite
+                                                onStopped: refreshPoolGlyph.rotation = 0
+                                            }
                                         }
                                     }
                                 }
@@ -4838,6 +4926,7 @@ Item {
                                     background: Rectangle {
                                         radius: 14
                                         color: botSettingsPopup.showDispatchPoolInfo ? Theme.accentSoft : (poolInfoBtn.hovered ? Theme.surfaceTop : "transparent")
+                                        Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                     }
                                     contentItem: Item {
                                         SymbolIcon {
@@ -4851,13 +4940,29 @@ Item {
                                 }
                             }
 
-                            Label {
-                                visible: botSettingsPopup.showDispatchPoolInfo
+                            Item {
+                                id: poolInfoReveal
                                 Layout.fillWidth: true
-                                text: "勾选允许此 Bot 派工调度的编码 Agent 与模型；未启用的不会暴露给 Bot。跨任务选型偏好可在 MEMORY.md 中记录。"
-                                color: Theme.inkMuted
-                                font.pixelSize: Theme.caption
-                                wrapMode: Text.WordWrap
+                                implicitHeight: botSettingsPopup.showDispatchPoolInfo ? poolInfoLabel.implicitHeight : 0
+                                visible: implicitHeight > 0.5 || botSettingsPopup.showDispatchPoolInfo
+                                clip: true
+                                opacity: botSettingsPopup.showDispatchPoolInfo ? 1.0 : 0.0
+                                Behavior on implicitHeight {
+                                    enabled: Theme.motionEnabled
+                                    NumberAnimation { duration: Theme.durCollapse; easing.type: Easing.OutCubic }
+                                }
+                                Behavior on opacity {
+                                    enabled: Theme.motionEnabled
+                                    NumberAnimation { duration: botSettingsPopup.showDispatchPoolInfo ? Theme.durFadeIn : Theme.durFadeOut; easing.type: Easing.OutCubic }
+                                }
+                                Label {
+                                    id: poolInfoLabel
+                                    width: parent.width
+                                    text: "勾选允许此 Bot 派工调度的编码 Agent 与模型；未启用的不会暴露给 Bot。跨任务选型偏好可在 MEMORY.md 中记录。"
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    wrapMode: Text.WordWrap
+                                }
                             }
 
                             Repeater {
@@ -4870,17 +4975,18 @@ Item {
                                     readonly property var agentModels: modelData.models || []
                                     readonly property bool expanded: agentEnabled && botSettingsPopup.expandedPoolAgent === kind && agentModels.length > 0
                                     Layout.fillWidth: true
-                                    spacing: 8
+                                    spacing: 0
 
                                     RowLayout {
                                         Layout.fillWidth: true
                                         spacing: 10
 
                                         AgentMark {
-                                            width: 18
-                                            height: 18
+                                            Layout.preferredWidth: 18
+                                            Layout.preferredHeight: 18
                                             kind: poolAgentBlock.kind
                                             opacity: poolAgentBlock.agentEnabled ? 1.0 : 0.45
+                                            Behavior on opacity { enabled: Theme.motionEnabled; NumberAnimation { duration: Theme.durState } }
                                         }
 
                                         ColumnLayout {
@@ -4894,6 +5000,7 @@ Item {
                                                 font.pixelSize: Theme.label
                                                 font.weight: Font.Medium
                                                 elide: Text.ElideRight
+                                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                             }
                                             Label {
                                                 Layout.fillWidth: true
@@ -4916,9 +5023,13 @@ Item {
                                             onClicked: {
                                                 botSettingsPopup.expandedPoolAgent = poolAgentBlock.expanded ? "" : poolAgentBlock.kind
                                             }
-                                            background: Rectangle {
-                                                radius: 14
-                                                color: poolAgentBlock.expanded ? Theme.accentSoft : (expandModelsBtn.hovered ? Theme.surfaceTop : Theme.surfaceBase)
+                                            background: Surface {
+                                                anchors.fill: parent; anchors.margins: -5; margin: 5
+                                                cornerRadius: 14
+                                                inset: poolAgentBlock.expanded || expandModelsBtn.down
+                                                hovered: expandModelsBtn.hovered
+                                                focused: expandModelsBtn.activeFocus
+                                                shadowScale: 0.35
                                             }
                                             contentItem: Label {
                                                 id: expandModelsLbl
@@ -4927,80 +5038,111 @@ Item {
                                                 text: poolAgentBlock.expanded ? "收起" : "模型"
                                                 color: poolAgentBlock.expanded ? Theme.accent : Theme.inkMuted
                                                 font.pixelSize: Theme.caption
-                                                font.weight: Font.Medium
+                                                font.weight: poolAgentBlock.expanded ? Font.DemiBold : Font.Medium
+                                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                             }
                                         }
 
                                         AgentLatch {
                                             objectName: "toggleBotPoolAgent_" + poolAgentBlock.kind
                                             powered: poolAgentBlock.agentEnabled
-                                            enabled: !root.busyWrite && root.loadedRevision >= 0
+                                            enabled: root.poolControlsReady
                                             Accessible.name: root.agentDisplayName(poolAgentBlock.kind)
                                             onClicked: root.toggleDispatchPoolAgent(poolAgentBlock.kind)
                                         }
                                     }
 
-                                    Flow {
-                                        visible: poolAgentBlock.expanded
+                                    Item {
+                                        id: poolModelsReveal
+                                        readonly property real targetHeight: poolModelsFlow.implicitHeight + 14
                                         Layout.fillWidth: true
-                                        Layout.leftMargin: 28
-                                        spacing: 6
-
-                                        AbstractButton {
-                                            id: allModelsChip
-                                            visible: root.hasDispatchPoolModelFilter(poolAgentBlock.kind)
-                                            implicitHeight: 28
-                                            implicitWidth: Theme.capsuleWidth(28, allModelsLbl.implicitWidth, false, false, 0, 0)
-                                            padding: 0
-                                            enabled: !root.busyWrite && root.loadedRevision >= 0
-                                            hoverEnabled: true
-                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                            onClicked: root.resetDispatchPoolAgentModels(poolAgentBlock.kind)
-                                            background: Rectangle {
-                                                radius: 14
-                                                color: allModelsChip.hovered ? Theme.surfaceTop : Theme.surfaceBase
-                                            }
-                                            contentItem: Label {
-                                                id: allModelsLbl
-                                                horizontalAlignment: Text.AlignHCenter
-                                                verticalAlignment: Text.AlignVCenter
-                                                text: "全选"
-                                                color: Theme.inkMuted
-                                                font.pixelSize: Theme.caption
-                                                font.weight: Font.Medium
-                                            }
+                                        implicitHeight: poolAgentBlock.expanded ? targetHeight : 0
+                                        visible: implicitHeight > 0.5 || poolAgentBlock.expanded
+                                        clip: implicitHeight < targetHeight - 0.5
+                                        opacity: poolAgentBlock.expanded ? 1.0 : 0.0
+                                        Behavior on implicitHeight {
+                                            enabled: Theme.motionEnabled
+                                            NumberAnimation { duration: Theme.durCollapse; easing.type: Easing.OutCubic }
+                                        }
+                                        Behavior on opacity {
+                                            enabled: Theme.motionEnabled
+                                            NumberAnimation { duration: poolAgentBlock.expanded ? Theme.durFadeIn : Theme.durFadeOut; easing.type: Easing.OutCubic }
                                         }
 
-                                        Repeater {
-                                            model: poolAgentBlock.agentModels
-                                            delegate: AbstractButton {
-                                                id: poolModelChip
-                                                required property var modelData
-                                                readonly property string mid: String(modelData.id || "")
-                                                readonly property bool allowed: root.isDispatchPoolModelAllowed(poolAgentBlock.kind, mid)
-                                                objectName: "botPoolModelChip_" + poolAgentBlock.kind + "_" + mid
+                                        Flow {
+                                            id: poolModelsFlow
+                                            x: 28
+                                            y: 8
+                                            width: Math.max(0, parent.width - 28)
+                                            spacing: 8
+
+                                            AbstractButton {
+                                                id: allModelsChip
+                                                visible: root.hasDispatchPoolModelFilter(poolAgentBlock.kind)
                                                 implicitHeight: 28
-                                                implicitWidth: Theme.capsuleWidth(28, poolModelChipLbl.implicitWidth, false, false, 0, 0)
+                                                implicitWidth: Theme.capsuleWidth(28, allModelsLbl.implicitWidth, false, false, 0, 0)
                                                 padding: 0
-                                                enabled: !root.busyWrite && root.loadedRevision >= 0
+                                                enabled: root.poolControlsReady
                                                 hoverEnabled: true
-                                                ToolTip.visible: hovered
-                                                ToolTip.delay: 300
-                                                ToolTip.text: mid + (modelData.family ? (" · " + modelData.family) : "")
                                                 HoverHandler { cursorShape: Qt.PointingHandCursor }
-                                                onClicked: root.toggleDispatchPoolModel(poolAgentBlock.modelData, mid)
-                                                background: Rectangle {
-                                                    radius: 14
-                                                    color: poolModelChip.allowed ? Theme.accentSoft : (poolModelChip.hovered ? Theme.surfaceTop : Theme.surfaceBase)
+                                                onClicked: root.resetDispatchPoolAgentModels(poolAgentBlock.kind)
+                                                background: Surface {
+                                                    anchors.fill: parent; anchors.margins: -5; margin: 5
+                                                    cornerRadius: 14
+                                                    inset: allModelsChip.down
+                                                    hovered: allModelsChip.hovered
+                                                    focused: allModelsChip.activeFocus
+                                                    disabled: !allModelsChip.enabled
+                                                    shadowScale: 0.35
                                                 }
                                                 contentItem: Label {
-                                                    id: poolModelChipLbl
+                                                    id: allModelsLbl
                                                     horizontalAlignment: Text.AlignHCenter
                                                     verticalAlignment: Text.AlignVCenter
-                                                    text: String(poolModelChip.modelData.label || poolModelChip.mid)
-                                                    color: poolModelChip.allowed ? Theme.accent : Theme.inkMuted
+                                                    text: "全选"
+                                                    color: Theme.inkMuted
                                                     font.pixelSize: Theme.caption
-                                                    font.weight: poolModelChip.allowed ? Font.DemiBold : Font.Normal
+                                                    font.weight: Font.Medium
+                                                }
+                                            }
+
+                                            Repeater {
+                                                model: poolAgentBlock.agentModels
+                                                delegate: AbstractButton {
+                                                    id: poolModelChip
+                                                    required property var modelData
+                                                    readonly property string mid: String(modelData.id || "")
+                                                    readonly property bool allowed: root.isDispatchPoolModelAllowed(poolAgentBlock.kind, mid)
+                                                    objectName: "botPoolModelChip_" + poolAgentBlock.kind + "_" + mid
+                                                    implicitHeight: 28
+                                                    implicitWidth: Theme.capsuleWidth(28, poolModelChipLbl.implicitWidth, false, false, 0, 0)
+                                                    padding: 0
+                                                    enabled: root.poolControlsReady
+                                                    hoverEnabled: true
+                                                    ToolTip.visible: hovered
+                                                    ToolTip.delay: 300
+                                                    ToolTip.text: mid + (modelData.family ? (" · " + modelData.family) : "")
+                                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                    onClicked: root.toggleDispatchPoolModel(poolAgentBlock.modelData, mid)
+                                                    background: Surface {
+                                                        anchors.fill: parent; anchors.margins: -5; margin: 5
+                                                        cornerRadius: 14
+                                                        inset: poolModelChip.allowed || poolModelChip.down
+                                                        hovered: poolModelChip.hovered
+                                                        focused: poolModelChip.activeFocus
+                                                        disabled: !poolModelChip.enabled
+                                                        shadowScale: 0.35
+                                                    }
+                                                    contentItem: Label {
+                                                        id: poolModelChipLbl
+                                                        horizontalAlignment: Text.AlignHCenter
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        text: String(poolModelChip.modelData.label || poolModelChip.mid)
+                                                        color: !poolModelChip.enabled ? Theme.inkFaint : (poolModelChip.allowed ? Theme.accent : Theme.inkMuted)
+                                                        font.pixelSize: Theme.caption
+                                                        font.weight: poolModelChip.allowed ? Font.DemiBold : Font.Medium
+                                                        Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                                    }
                                                 }
                                             }
                                         }
@@ -5024,7 +5166,7 @@ Item {
                                     Layout.preferredWidth: 210
                                     implicitHeight: 38
                                     Accessible.name: "默认工人"
-                                    enabled: !root.busyWrite && root.loadedRevision >= 0
+                                    enabled: root.poolControlsReady
                                     model: root.dispatchPoolDefaultOptions
                                     textRole: "label"
                                     valueRole: "value"

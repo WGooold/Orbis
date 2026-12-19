@@ -272,6 +272,7 @@ private fun OrbisBotDispatchPoolSection(
     pool: BotDispatchPoolSnapshotUi,
     draft: BotDispatchPoolConfigUi?,
     expandedAgent: String,
+    refreshing: Boolean,
     enabled: Boolean,
     onExpandChange: (String) -> Unit,
     onRefresh: () -> Unit,
@@ -280,6 +281,22 @@ private fun OrbisBotDispatchPoolSection(
     val palette = LocalOrbisPalette.current
     val norm = normalizeDispatchPoolConfig(draft, pool.agents)
     val enabledKinds = norm.enabledAgents.orEmpty()
+    val loopMs = InteractionMotion.duration(InteractionMotion.Loop)
+    val refreshAngle = if (refreshing && loopMs > 0) {
+        val spin = rememberInfiniteTransition(label = "dispatchPoolRefreshSpin")
+        val deg by spin.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = loopMs, easing = androidx.compose.animation.core.LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "dispatchPoolRefreshDeg",
+        )
+        deg
+    } else 0f
+    val chipPad = botCapsuleTextPadding(34.dp)
+
     NeumorphSurface(
         modifier = Modifier.fillMaxWidth().testTag("orbis-bot-dispatch-pool"),
         shape = RoundedCornerShape(24.dp),
@@ -287,7 +304,15 @@ private fun OrbisBotDispatchPoolSection(
         contentPadding = 0.dp,
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .animateContentSize(
+                    animationSpec = tween(
+                        durationMillis = InteractionMotion.duration(InteractionMotion.Collapse),
+                        easing = InteractionMotion.ReplyEase,
+                    ),
+                ),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -302,12 +327,20 @@ private fun OrbisBotDispatchPoolSection(
                     color = palette.ink,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(
-                    onClick = onRefresh,
-                    enabled = enabled,
-                    modifier = Modifier.testTag("orbis-bot-dispatch-pool-refresh"),
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = enabled && !refreshing, onClick = onRefresh)
+                        .testTag("orbis-bot-dispatch-pool-refresh"),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text(L10n.tr("刷新模型列表"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                    androidx.compose.material3.Icon(
+                        imageVector = OrbisSymbols.Refresh,
+                        contentDescription = L10n.tr(if (refreshing) "正在读取模型…" else "刷新模型列表"),
+                        tint = if (refreshing) palette.accent else palette.muted,
+                        modifier = Modifier.size(18.dp).graphicsLayer { rotationZ = refreshAngle },
+                    )
                 }
                 InlineInfoButton(
                     message = L10n.tr("勾选允许此 Bot 派工调度的编码 Agent 与模型；未启用的不会暴露给 Bot。跨任务选型偏好可在 MEMORY.md 中记录。"),
@@ -325,7 +358,11 @@ private fun OrbisBotDispatchPoolSection(
                 val allowList = norm.allowedModels?.get(kind)
                 val summary = when {
                     !agentOn -> L10n.tr("未启用调度")
-                    allowList == null -> if (agent.models.isNotEmpty()) L10n.tr("全部模型 ({0})", "${agent.models.size}") else L10n.tr("全部模型")
+                    allowList == null -> when {
+                        agent.models.isEmpty() && refreshing -> L10n.tr("正在读取模型…")
+                        agent.models.isNotEmpty() -> L10n.tr("全部模型 ({0})", "${agent.models.size}")
+                        else -> L10n.tr("全部模型")
+                    }
                     allowList.isEmpty() -> L10n.tr("未开放模型")
                     agent.models.isNotEmpty() -> L10n.tr("已选 {0}/{1} 个模型", "${allowList.size}", "${agent.models.size}")
                     else -> L10n.tr("已限定 {0} 个模型", "${allowList.size}")
@@ -361,73 +398,101 @@ private fun OrbisBotDispatchPoolSection(
                             )
                         }
                         if (agentOn && agent.models.isNotEmpty()) {
-                            TextButton(onClick = { onExpandChange(if (isExpanded) "" else kind) }) {
-                                Text(
-                                    L10n.tr(if (isExpanded) "收起" else "模型"),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = if (isExpanded) palette.accent else palette.muted,
-                                )
+                            NeumorphSurface(
+                                modifier = Modifier.height(34.dp),
+                                shape = CircleShape,
+                                style = if (isExpanded) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                shadowScale = if (isExpanded) 0.4f else 0.25f,
+                                onClick = { onExpandChange(if (isExpanded) "" else kind) },
+                                enabled = enabled,
+                                contentPadding = 0.dp,
+                            ) {
+                                Box(
+                                    modifier = Modifier.fillMaxHeight().padding(horizontal = chipPad),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        L10n.tr(if (isExpanded) "收起" else "模型"),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (isExpanded) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (isExpanded) palette.accent else palette.muted,
+                                    )
+                                }
                             }
                         }
                         NeumorphSwitch(
                             checked = agentOn,
                             onCheckedChange = { nextOn ->
                                 val nextEnabled = if (nextOn) (enabledKinds + kind).distinct() else enabledKinds.filter { it != kind }
+                                if (!nextOn && expandedAgent == kind) onExpandChange("")
                                 onDraftChange(norm.copy(enabledAgents = nextEnabled))
                             },
                             enabled = enabled,
                             modifier = Modifier.testTag("orbis-bot-pool-toggle-$kind"),
                         )
                     }
-                    if (isExpanded) {
+                    AnimatedVisibility(
+                        visible = isExpanded,
+                        enter = fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn), easing = InteractionMotion.ReplyEase)) +
+                            expandVertically(tween(InteractionMotion.duration(InteractionMotion.Collapse), easing = InteractionMotion.ReplyEase)),
+                        exit = fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut))) +
+                            shrinkVertically(tween(InteractionMotion.duration(InteractionMotion.Exit))),
+                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             if (allowList != null) {
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 36.dp)
-                                        .clip(RoundedCornerShape(18.dp))
-                                        .background(palette.hairline.copy(alpha = 0.45f))
-                                        .clickable(enabled = enabled) {
-                                            val nextMap = norm.allowedModels.orEmpty().toMutableMap().apply { remove(kind) }
-                                            onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
+                                NeumorphSurface(
+                                    modifier = Modifier.height(34.dp),
+                                    shape = CircleShape,
+                                    style = NeumorphStyle.Raised,
+                                    shadowScale = 0.25f,
+                                    onClick = {
+                                        val nextMap = norm.allowedModels.orEmpty().toMutableMap().apply { remove(kind) }
+                                        onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
+                                    },
+                                    enabled = enabled,
+                                    contentPadding = 0.dp,
                                 ) {
-                                    Text(L10n.tr("全选"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                                    Box(
+                                        modifier = Modifier.fillMaxHeight().padding(horizontal = chipPad),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(L10n.tr("全选"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                                    }
                                 }
                             }
                             agent.models.forEach { m ->
                                 val allowed = allowList == null || m.id in allowList
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 36.dp)
-                                        .clip(RoundedCornerShape(18.dp))
-                                        .background(
-                                            if (allowed) palette.accent.copy(alpha = 0.16f)
-                                            else palette.hairline.copy(alpha = 0.35f)
-                                        )
-                                        .clickable(enabled = enabled) {
-                                            val allIds = agent.models.map { it.id }
-                                            val cur = (allowList ?: allIds).toMutableList()
-                                            if (m.id in cur) cur.remove(m.id) else cur.add(m.id)
-                                            val nextMap = norm.allowedModels.orEmpty().toMutableMap()
-                                            if (allIds.isNotEmpty() && cur.toSet() == allIds.toSet()) nextMap.remove(kind)
-                                            else nextMap[kind] = cur
-                                            onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
-                                        }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
+                                NeumorphSurface(
+                                    modifier = Modifier.height(34.dp),
+                                    shape = CircleShape,
+                                    style = if (allowed) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                    shadowScale = if (allowed) 0.45f else 0.22f,
+                                    onClick = {
+                                        val allIds = agent.models.map { it.id }
+                                        val cur = (allowList ?: allIds).toMutableList()
+                                        if (m.id in cur) cur.remove(m.id) else cur.add(m.id)
+                                        val nextMap = norm.allowedModels.orEmpty().toMutableMap()
+                                        if (allIds.isNotEmpty() && cur.toSet() == allIds.toSet()) nextMap.remove(kind)
+                                        else nextMap[kind] = cur
+                                        onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
+                                    },
+                                    enabled = enabled,
+                                    contentPadding = 0.dp,
                                 ) {
-                                    Text(
-                                        m.label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (allowed) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (allowed) palette.accent else palette.muted,
-                                    )
+                                    Box(
+                                        modifier = Modifier.fillMaxHeight().padding(horizontal = chipPad),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            m.label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (allowed) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (allowed) palette.accent else palette.muted,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -435,12 +500,18 @@ private fun OrbisBotDispatchPoolSection(
                 }
             }
 
-            if (enabledKinds.isNotEmpty()) {
-                Box(Modifier.fillMaxWidth().height(1.dp).background(palette.hairline.copy(alpha = 0.55f)))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            AnimatedVisibility(
+                visible = enabledKinds.isNotEmpty(),
+                enter = fadeIn(tween(InteractionMotion.duration(InteractionMotion.FadeIn), easing = InteractionMotion.ReplyEase)) +
+                    expandVertically(tween(InteractionMotion.duration(InteractionMotion.Collapse), easing = InteractionMotion.ReplyEase)),
+                exit = fadeOut(tween(InteractionMotion.duration(InteractionMotion.FadeOut))) +
+                    shrinkVertically(tween(InteractionMotion.duration(InteractionMotion.Exit))),
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(palette.hairline.copy(alpha = 0.55f)))
                     Text(L10n.tr("默认工人"), style = MaterialTheme.typography.labelLarge, color = palette.muted)
                     Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         val curDefault = norm.defaultWorker?.agentKind.orEmpty()
@@ -448,29 +519,31 @@ private fun OrbisBotDispatchPoolSection(
                             .plus(enabledKinds.map { it to dispatchPoolAgentLabel(it) })
                             .forEach { (valKind, label) ->
                                 val chosen = curDefault == valKind
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 36.dp)
-                                        .clip(RoundedCornerShape(18.dp))
-                                        .background(
-                                            if (chosen) palette.accent.copy(alpha = 0.16f)
-                                            else palette.hairline.copy(alpha = 0.35f)
-                                        )
-                                        .clickable(enabled = enabled) {
-                                            if (curDefault != valKind) {
-                                                val nextDw = if (valKind.isEmpty()) null else BotDispatchDefaultWorkerUi(agentKind = valKind)
-                                                onDraftChange(norm.copy(defaultWorker = nextDw))
-                                            }
+                                NeumorphSurface(
+                                    modifier = Modifier.height(34.dp),
+                                    shape = CircleShape,
+                                    style = if (chosen) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                    shadowScale = if (chosen) 0.45f else 0.22f,
+                                    onClick = {
+                                        if (curDefault != valKind) {
+                                            val nextDw = if (valKind.isEmpty()) null else BotDispatchDefaultWorkerUi(agentKind = valKind)
+                                            onDraftChange(norm.copy(defaultWorker = nextDw))
                                         }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center,
+                                    },
+                                    enabled = enabled,
+                                    contentPadding = 0.dp,
                                 ) {
-                                    Text(
-                                        label,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (chosen) palette.accent else palette.muted,
-                                    )
+                                    Box(
+                                        modifier = Modifier.fillMaxHeight().padding(horizontal = chipPad),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Medium,
+                                            color = if (chosen) palette.accent else palette.muted,
+                                        )
+                                    }
                                 }
                             }
                     }
@@ -4633,6 +4706,7 @@ internal fun OrbisBotSettingsSheet(
         mutableStateOf(snap?.dispatchPool?.config)
     }
     var expandedPoolAgent by remember(state.hostId, snap?.botId) { mutableStateOf("") }
+    var isRefreshingPool by remember(state.hostId, snap?.botId) { mutableStateOf(false) }
     val permissionSettings = snap?.codexWorkerPermissionSettings.orEmpty()
     if (editingPermissions && permissionSettings.isNotEmpty()) {
         SessionControlDialog(L10n.tr("Codex 子会话权限"), { editingPermissions = false }) {
@@ -4662,7 +4736,19 @@ internal fun OrbisBotSettingsSheet(
     LaunchedEffect(state.hostId, state.e2eReady, state.supportsHostBot) {
         if (state.e2eReady && state.supportsHostBot) {
             model.refreshHostBot()
-            if (snap?.dispatchPool != null) model.controlHostBot("refresh_dispatch_pool")
+            if (snap?.dispatchPool?.agents?.any { it.models.isEmpty() } == true) {
+                isRefreshingPool = true
+                model.controlHostBot("refresh_dispatch_pool")
+            }
+        }
+    }
+    LaunchedEffect(state.botPoolRefreshSequence) {
+        isRefreshingPool = false
+    }
+    LaunchedEffect(isRefreshingPool) {
+        if (isRefreshingPool) {
+            kotlinx.coroutines.delay(4_500L)
+            isRefreshingPool = false
         }
     }
     LaunchedEffect(snap?.botId, snap?.revision) {
@@ -4872,9 +4958,15 @@ internal fun OrbisBotSettingsSheet(
                         pool = poolSnap,
                         draft = draftDispatchPool,
                         expandedAgent = expandedPoolAgent,
+                        refreshing = isRefreshingPool,
                         enabled = state.e2eReady && !state.botBusy && pendingSaveResultSeq < 0,
                         onExpandChange = { expandedPoolAgent = it },
-                        onRefresh = { model.controlHostBot("refresh_dispatch_pool") },
+                        onRefresh = {
+                            if (!isRefreshingPool) {
+                                isRefreshingPool = true
+                                model.controlHostBot("refresh_dispatch_pool")
+                            }
+                        },
                         onDraftChange = { draftDispatchPool = normalizeDispatchPoolConfig(it, poolSnap.agents) },
                     )
                 }

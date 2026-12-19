@@ -1972,6 +1972,7 @@ internal object LocalizationCatalog {
         "正在读取差异…" to "Loading diff…",
         "正在读取文件清单" to "Loading file list",
         "正在读取文件清单…" to "Loading file list…",
+        "正在读取模型…" to "Loading models…",
         "正在读取电脑资源占用…" to "Reading computer resource usage…",
         "正在读取设置…" to "Loading settings…",
         "正在跳转…" to "Navigating…",
@@ -1997,9 +1998,9 @@ internal object LocalizationCatalog {
         "此文件类型不支持文本差异" to "Text diffs are unsupported for this file type",
         "此文件类型暂不支持文本差异。" to "Text diffs are not yet supported for this file type.",
         "此电脑在本机保存的配对和草稿将被移除。之后可以重新扫码连接。" to "This computer's pairing and drafts on this phone will be removed. You can scan again to reconnect later.",
-        "此目录没有可浏览的文件或子目录" to "No browsable files or subfolders here",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "此目录没有可浏览的文件或子目录" to "No browsable files or subfolders here",
         "此目录没有子目录" to "No subfolders here",
         "此节点没有可显示的缓存内容。" to "No cached content to display for this node.",
         "此设备暂不支持语音识别" to "Speech recognition is not supported on this device",
@@ -2149,9 +2150,9 @@ internal object LocalizationCatalog {
         "电脑未连接，请重新连接" to "Computer disconnected. Reconnect.",
         "电脑未连接，请重试" to "Computer disconnected. Try again.",
         "电脑根目录" to "Computer root directory",
-        "电脑正在切换供应商" to "Computer is switching providers",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "电脑正在切换供应商" to "Computer is switching providers",
         "电脑正在切换供应商，请等待完成后再操作。" to "Computer is switching providers. Wait for it to finish.",
         "电脑没有报任何供应商" to "The computer reported no providers",
         "电脑没有报告此 Agent 的供应商配置" to "The computer has not reported this Agent's provider configuration",
@@ -2301,9 +2302,9 @@ internal object LocalizationCatalog {
         "等待电脑连接 · 上次同步 {0}" to "Waiting for computer · Last synced {0}",
         "等待确认" to "Awaiting confirmation",
         "等待配置模型" to "Model setup needed",
-        "答案已填好，可继续修改或提交" to "Answers are ready. You can edit or submit them.",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "答案已填好，可继续修改或提交" to "Answers are ready. You can edit or submit them.",
         "筛选会话：{0}" to "Filter sessions: {0}",
         "筛选历史" to "Filter history",
         "简体中文" to "Simplified Chinese",
@@ -2453,9 +2454,9 @@ internal object LocalizationCatalog {
         "请允许麦克风权限" to "Allow microphone access",
         "请先完成当前任务和待处理交互，再调整权限" to "Finish the current task and pending interactions before changing permissions",
         "请先恢复这个已归档会话" to "Restore this archived session first",
-        "请先核对上一次启动及首句结果" to "Check the previous launch and first message before starting another session.",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "请先核对上一次启动及首句结果" to "Check the previous launch and first message before starting another session.",
         "请先绑定项目仓库。" to "Link a project repository first.",
         "请先读取并确认启动配置" to "Load and confirm the startup settings first.",
         "请先连接已配对的电脑" to "Connect to the paired computer first",
@@ -2605,9 +2606,9 @@ internal object LocalizationCatalog {
         "这台电脑的连接已停用，请联系管理员" to "Connections to this computer are disabled. Contact your administrator.",
         "这张图片里没有找到二维码" to "No QR code was found in this image",
         "这是一条还没有对话内容的记录。" to "This record has no conversation content yet.",
-        "这是旧版二维码（无端到端加密材料）：请在电脑上重新执行 orbis pair" to "Old QR code without encryption material. Run orbis pair again on the computer.",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "这是旧版二维码（无端到端加密材料）：请在电脑上重新执行 orbis pair" to "Old QR code without encryption material. Run orbis pair again on the computer.",
         "这条内容已选定其他会话" to "This item is already assigned to another session",
         "这条记录只能预览" to "This record is preview only",
         "这里修改的是当前会话的持久权限设置，不会改变其他会话或新会话默认值。允许一次（once）只批准当前操作，不会修改会话权限。" to "These changes apply to the current session's persistent permissions. They do not change other sessions or defaults for new sessions. Allow once approves only the current operation and does not change session permissions.",
@@ -2757,9 +2758,9 @@ internal object LocalizationCatalog {
         "长期记忆" to "Long-term memory",
         "长期记忆 (MEMORY.md)" to "Long-term memory (MEMORY.md)",
         "问题" to "Question",
-        "阅读操作区" to "Reading controls",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "阅读操作区" to "Reading controls",
         "队列项不是对象" to "Queue item is not an object",
         "队列项缺少投递方式" to "Queue item is missing delivery mode",
         "队列项缺少正文" to "Queue item is missing content",
