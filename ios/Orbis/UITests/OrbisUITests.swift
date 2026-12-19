@@ -7330,7 +7330,9 @@ final class OrbisUITests: XCTestCase {
             XCTAssertTrue(addBtn.waitForExistence(timeout: 6), "定时任务新建按钮应展示")
             XCTAssertGreaterThanOrEqual(addBtn.frame.height, 47.0, "新建定时任务触控高度须 >= 48pt")
 
-            let morningTitle = app.staticTexts["晨间单测巡检"].firstMatch
+            let morningRow = app.descendants(matching: .any)["bot.schedule.row.sched-morning"].firstMatch
+            XCTAssertTrue(morningRow.waitForExistence(timeout: 6))
+            let morningTitle = morningRow.staticTexts["晨间单测巡检"].firstMatch
             XCTAssertTrue(morningTitle.waitForExistence(timeout: 6))
             if !morningTitle.isHittable {
                 settingsSheet.swipeUp()

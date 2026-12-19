@@ -22,6 +22,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -288,7 +289,9 @@ class BotScheduledTasksInstrumentedTest {
             assertAllVisibleTextFreeOfMiddleDot()
 
             // Expand row to inspect run history & inline buttons
-            compose.onNodeWithText("晨间单测巡检").performScrollTo().performClick()
+            compose.onNode(hasText("晨间单测巡检") and hasAnyAncestor(hasTestTag("bot_schedule_row_sched-morning")))
+                .performScrollTo()
+                .performClick()
             compose.waitForIdle()
             val runBtn = compose.onNodeWithTag("bot_schedule_run_sched-morning").performScrollTo().assertIsDisplayed()
             assertTrue("Run Now button height >= 48dp", runBtn.fetchSemanticsNode().boundsInRoot.height >= minTouchPx)

@@ -2645,5 +2645,18 @@
   "复用当前目录": "Existing folder",
   "{0} 项启用": "{0} active",
   "分钟": "Minute",
-  "小时": "Hour"
+  "小时": "Hour",
+  "即将运行": "Up next",
+  "编辑": "Edit",
+  "日": "S",
+  "一": "M",
+  "二": "T",
+  "三": "W",
+  "四": "T",
+  "五": "F",
+  "六": "S",
+  "工作日晨检": "Weekday morning check",
+  "每日构建": "Daily build",
+  "单次提醒": "One-time reminder",
+  "前置检查": "Precheck"
 }

@@ -5184,10 +5184,79 @@ Item {
                         }
                     }
 
-                    // Group 5: Scheduled Tasks (ADR-0118)
+                    // Group 5: Scheduled Tasks — Porcelain Chronometer Console (ADR-0118 / ADR-0070)
                     Rectangle {
                         id: botSchedulesSectionRect
                         objectName: "botSchedulesSection"
+                        property string scheduleFilter: "all"
+                        readonly property var nextUpcomingSchedule: {
+                            let best = null
+                            for (let i = 0; i < root.liveSchedules.length; ++i) {
+                                const s = root.liveSchedules[i]
+                                if (!s || s.enabled !== true || !s.nextRunAt || Number(s.nextRunAt) <= 0) continue
+                                if (!best || Number(s.nextRunAt) < Number(best.nextRunAt)) best = s
+                            }
+                            return best
+                        }
+                        readonly property var filteredSchedules: {
+                            const out = []
+                            for (let i = 0; i < root.liveSchedules.length; ++i) {
+                                const s = root.liveSchedules[i]
+                                if (!s) continue
+                                if (scheduleFilter === "active" && s.enabled !== true) continue
+                                if (scheduleFilter === "paused" && s.enabled === true) continue
+                                out.push(s)
+                            }
+                            return out
+                        }
+                        function scheduleClockText(s) {
+                            if (!s) return "--:--"
+                            const kind = String(s.triggerKind || "recurring")
+                            const preset = String(s.preset || "")
+                            if (kind === "once" || preset === "once") {
+                                if (s.onceAt && Number(s.onceAt) > 0) {
+                                    const d = new Date(Number(s.onceAt))
+                                    return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0")
+                                }
+                                return "单次"
+                            }
+                            if (preset === "hourly") {
+                                return ":" + String(s.minute !== undefined && s.minute !== null ? Number(s.minute) : 0).padStart(2, "0")
+                            }
+                            if (s.hour !== undefined && s.hour !== null && s.minute !== undefined && s.minute !== null) {
+                                return String(Number(s.hour)).padStart(2, "0") + ":" + String(Number(s.minute)).padStart(2, "0")
+                            }
+                            return "CRON"
+                        }
+                        function scheduleCadenceShort(s) {
+                            if (!s) return ""
+                            const kind = String(s.triggerKind || "recurring")
+                            const preset = String(s.preset || "")
+                            if (kind === "once" || preset === "once") return "单次"
+                            if (preset === "hourly") return "每小时"
+                            if (preset === "daily") return "每天"
+                            if (preset === "weekdays") return "工作日"
+                            if (preset === "weekly") {
+                                const names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+                                const d = Number(s.dayOfWeek || 0)
+                                return "每" + (names[d >= 0 && d <= 6 ? d : 1])
+                            }
+                            return "Cron"
+                        }
+                        function isDayActiveForSchedule(s, dayIdx) {
+                            if (!s) return false
+                            const preset = String(s.preset || "")
+                            if (preset === "daily" || preset === "hourly") return true
+                            if (preset === "weekdays") return dayIdx >= 1 && dayIdx <= 5
+                            if (preset === "weekly") return Number(s.dayOfWeek || 0) === dayIdx
+                            return false
+                        }
+                        function scheduleModeLabel(s) {
+                            const ak = s && s.actionKind ? String(s.actionKind) : "foreman"
+                            if (ak === "worker") return "直派工人"
+                            if (ak === "command") return "脚本命令"
+                            return "唤醒总管"
+                        }
                         Layout.fillWidth: true
                         implicitHeight: schedulesGroupCol.implicitHeight + 28
                         radius: Theme.radiusMd
@@ -5198,8 +5267,9 @@ Item {
                             readonly property int orbisSurfaceLevel: 1
                             anchors.fill: parent
                             anchors.margins: 14
-                            spacing: 10
+                            spacing: 12
 
+                            // Header Row
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 8
@@ -5238,12 +5308,121 @@ Item {
                                     objectName: "botNewScheduleButton"
                                     text: "新建定时任务"
                                     symbol: "add"
+                                    primary: true
                                     compact: true
                                     pill: true
                                     implicitHeight: 32
                                     font.pixelSize: Theme.caption
                                     enabled: !root.busyWrite && root.loadedRevision >= 0 && root.liveSchedules.length < 32
                                     onClicked: botScheduleEditorModal.openForCreate()
+                                }
+                            }
+
+                            // Next-Up Spotlight Well (Recessed Porcelain)
+                            Item {
+                                objectName: "botSchedulesNextUpBanner"
+                                visible: botSchedulesSectionRect.nextUpcomingSchedule !== null
+                                Layout.fillWidth: true
+                                implicitHeight: 38
+
+                                Surface {
+                                    anchors.fill: parent; anchors.margins: -4; margin: 4
+                                    cornerRadius: Theme.concentricRadius(Theme.radiusMd, 14)
+                                    inset: true; shadowScale: 0.35
+                                }
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 12
+                                    anchors.rightMargin: 12
+                                    spacing: 8
+
+                                    Rectangle {
+                                        width: 7; height: 7; radius: 3.5
+                                        color: Theme.accent
+                                    }
+
+                                    Label {
+                                        text: "即将运行"
+                                        color: Theme.accent
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.DemiBold
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        text: botSchedulesSectionRect.nextUpcomingSchedule
+                                            ? String(botSchedulesSectionRect.nextUpcomingSchedule.name || "")
+                                            : ""
+                                        color: Theme.ink
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.Medium
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Label {
+                                        text: botSchedulesSectionRect.nextUpcomingSchedule
+                                            ? root.formatFriendlyScheduleTime(botSchedulesSectionRect.nextUpcomingSchedule.nextRunAt)
+                                            : ""
+                                        color: Theme.inkMuted
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.DemiBold
+                                        font.features: ({ "tnum": 1 })
+                                    }
+                                }
+                            }
+
+                            // Segmented Porcelain Filter Track (M25 depth transfer)
+                            Item {
+                                visible: root.liveSchedules.length >= 2
+                                Layout.fillWidth: true
+                                implicitHeight: 34
+
+                                Surface {
+                                    anchors.fill: parent; anchors.margins: -4; margin: 4
+                                    cornerRadius: 17; inset: true; shadowScale: 0.32
+                                }
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.margins: 3
+                                    spacing: 3
+
+                                    Repeater {
+                                        model: [
+                                            { id: "all", label: "全部" },
+                                            { id: "active", label: "已启用" },
+                                            { id: "paused", label: "已暂停" }
+                                        ]
+                                        delegate: AbstractButton {
+                                            id: filterTabBtn
+                                            required property var modelData
+                                            readonly property bool selected: botSchedulesSectionRect.scheduleFilter === modelData.id
+                                            objectName: "botScheduleFilter_" + modelData.id
+                                            Layout.fillWidth: true
+                                            Layout.fillHeight: true
+                                            padding: 0
+                                            hoverEnabled: true
+                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                            onClicked: botSchedulesSectionRect.scheduleFilter = modelData.id
+                                            background: Surface {
+                                                anchors.fill: parent; anchors.margins: -4; margin: 4
+                                                cornerRadius: 14
+                                                visible: filterTabBtn.selected
+                                                inset: false; shadowScale: 0.42
+                                            }
+                                            contentItem: Label {
+                                                horizontalAlignment: Text.AlignHCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                                text: modelData.label
+                                                color: filterTabBtn.selected ? Theme.accent : Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                font.weight: filterTabBtn.selected ? Font.DemiBold : Font.Medium
+                                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -5257,15 +5436,23 @@ Item {
                             }
 
                             Repeater {
-                                model: root.liveSchedules
-                                delegate: Rectangle {
+                                model: botSchedulesSectionRect.filteredSchedules
+                                delegate: Item {
                                     id: schedRowCard
                                     required property var modelData
                                     readonly property string schedId: modelData && modelData.id ? String(modelData.id) : ""
+                                    readonly property bool isEnabled: Boolean(modelData && modelData.enabled === true)
                                     readonly property bool isExpanded: schedId.length > 0 && root.isScheduleExpanded(schedId)
                                     readonly property string badgeText: root.scheduleBadgeText(modelData)
                                     readonly property color badgeColor: root.scheduleBadgeColor(modelData)
                                     readonly property string actionDesc: root.scheduleActionSummary(modelData)
+                                    readonly property string modeLabel: botSchedulesSectionRect.scheduleModeLabel(modelData)
+                                    readonly property string clockText: botSchedulesSectionRect.scheduleClockText(modelData)
+                                    readonly property string cadenceShort: botSchedulesSectionRect.scheduleCadenceShort(modelData)
+                                    readonly property bool showWeekDots: {
+                                        const p = modelData && modelData.preset ? String(modelData.preset) : ""
+                                        return p === "daily" || p === "weekdays" || p === "weekly"
+                                    }
                                     readonly property string precheckCmd: modelData && modelData.precheckCommand
                                         ? String(modelData.precheckCommand).trim()
                                         : ""
@@ -5280,31 +5467,84 @@ Item {
                                     }
                                     objectName: "botScheduleRow_" + schedId
                                     Layout.fillWidth: true
-                                    implicitHeight: schedRowInnerCol.implicitHeight + 20
-                                    radius: Theme.radiusSm
-                                    color: Theme.surfaceBase
+                                    implicitHeight: schedRowInnerCol.implicitHeight + 24
 
                                     function toggleExpanded() {
                                         if (schedId.length > 0) root.toggleScheduleExpanded(schedId)
+                                    }
+
+                                    Surface {
+                                        anchors.fill: parent; anchors.margins: -5; margin: 5
+                                        cornerRadius: Theme.concentricRadius(Theme.radiusMd, 6)
+                                        inset: false; shadowScale: schedRowCard.isExpanded ? 0.52 : 0.36
                                     }
 
                                     ColumnLayout {
                                         id: schedRowInnerCol
                                         readonly property int orbisSurfaceLevel: 1
                                         anchors.fill: parent
-                                        anchors.margins: 10
+                                        anchors.margins: 12
                                         spacing: 10
 
                                         RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 10
+                                            spacing: 12
 
+                                            // Left: Recessed Porcelain Chronometer Clock Well
+                                            AbstractButton {
+                                                id: schedClockWellBtn
+                                                Layout.preferredWidth: 66
+                                                Layout.preferredHeight: 54
+                                                Layout.alignment: Qt.AlignVCenter
+                                                padding: 0
+                                                hoverEnabled: true
+                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                onClicked: schedRowCard.toggleExpanded()
+                                                background: Surface {
+                                                    anchors.fill: parent; anchors.margins: -4; margin: 4
+                                                    cornerRadius: 12
+                                                    inset: true; shadowScale: 0.38
+                                                }
+                                                contentItem: Item {
+                                                    Rectangle {
+                                                        anchors.top: parent.top
+                                                        anchors.right: parent.right
+                                                        anchors.topMargin: 6
+                                                        anchors.rightMargin: 6
+                                                        width: 6; height: 6; radius: 3
+                                                        color: schedRowCard.isEnabled ? Theme.accent : "transparent"
+                                                        border.width: schedRowCard.isEnabled ? 0 : 1.5
+                                                        border.color: Theme.inkMuted
+                                                    }
+                                                    ColumnLayout {
+                                                        anchors.centerIn: parent
+                                                        spacing: 1
+                                                        Label {
+                                                            Layout.alignment: Qt.AlignHCenter
+                                                            text: schedRowCard.clockText
+                                                            color: schedRowCard.isEnabled ? Theme.ink : Theme.inkMuted
+                                                            font.pixelSize: 15
+                                                            font.weight: Font.DemiBold
+                                                            font.features: ({ "tnum": 1 })
+                                                        }
+                                                        Label {
+                                                            Layout.alignment: Qt.AlignHCenter
+                                                            text: schedRowCard.cadenceShort
+                                                            color: schedRowCard.isEnabled ? Theme.accent : Theme.inkMuted
+                                                            font.pixelSize: 10
+                                                            font.weight: Font.Medium
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Center: Title, Status, 7-Day Rhythm Strip & Metadata
                                             AbstractButton {
                                                 id: schedExpandBtn
                                                 objectName: "botScheduleExpandBtn_" + schedRowCard.schedId
                                                 Layout.fillWidth: true
                                                 Layout.minimumWidth: 0
-                                                implicitHeight: Math.max(48, schedSummaryCol.implicitHeight + 8)
+                                                implicitHeight: Math.max(54, schedSummaryCol.implicitHeight + 4)
                                                 padding: 0
                                                 hoverEnabled: true
                                                 Accessible.role: Accessible.Button
@@ -5312,30 +5552,24 @@ Item {
                                                 HoverHandler { cursorShape: Qt.PointingHandCursor }
                                                 onClicked: schedRowCard.toggleExpanded()
                                                 background: Rectangle {
-                                                    radius: Theme.radiusXs
-                                                    color: schedExpandBtn.hovered ? Qt.alpha(Theme.surfaceTop, 0.55) : "transparent"
+                                                    radius: 10
+                                                    color: schedExpandBtn.hovered ? Qt.alpha(Theme.surfaceTop, 0.45) : "transparent"
+                                                    Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
                                                 }
                                                 contentItem: ColumnLayout {
                                                     id: schedSummaryCol
-                                                    spacing: 4
+                                                    spacing: 5
 
                                                     RowLayout {
                                                         Layout.fillWidth: true
                                                         spacing: 6
-
-                                                        SymbolIcon {
-                                                            Layout.preferredWidth: 14
-                                                            Layout.preferredHeight: 14
-                                                            name: schedRowCard.isExpanded ? "keyboard_arrow_down" : "chevron_right"
-                                                            color: Theme.inkMuted
-                                                        }
 
                                                         Label {
                                                             objectName: "botScheduleTitle_" + schedRowCard.schedId
                                                             Layout.fillWidth: true
                                                             Layout.minimumWidth: 0
                                                             text: schedRowCard.modelData ? String(schedRowCard.modelData.name || "") : ""
-                                                            color: (schedRowCard.modelData && schedRowCard.modelData.enabled === true) ? Theme.ink : Theme.inkMuted
+                                                            color: schedRowCard.isEnabled ? Theme.ink : Theme.inkMuted
                                                             font.pixelSize: Theme.label
                                                             font.weight: Font.DemiBold
                                                             elide: Text.ElideRight
@@ -5344,37 +5578,101 @@ Item {
                                                         Rectangle {
                                                             objectName: "botScheduleStatusPill_" + schedRowCard.schedId
                                                             visible: schedRowCard.badgeText.length > 0
-                                                            implicitHeight: 22
-                                                            implicitWidth: Theme.capsuleWidth(22, schedBadgeLbl.implicitWidth, false, false, 0, 0)
-                                                            radius: 11
-                                                            color: Qt.alpha(schedRowCard.badgeColor, Theme.dark ? 0.22 : 0.12)
+                                                            implicitHeight: 20
+                                                            implicitWidth: Theme.capsuleWidth(20, schedBadgeLbl.implicitWidth, false, false, 0, 0)
+                                                            radius: 10
+                                                            color: Qt.alpha(schedRowCard.badgeColor, Theme.dark ? 0.22 : 0.13)
 
                                                             Label {
                                                                 id: schedBadgeLbl
                                                                 anchors.centerIn: parent
                                                                 text: schedRowCard.badgeText
                                                                 color: schedRowCard.badgeColor
-                                                                font.pixelSize: Theme.caption
+                                                                font.pixelSize: 11
                                                                 font.weight: Font.DemiBold
                                                             }
                                                         }
+
+                                                        SymbolIcon {
+                                                            Layout.preferredWidth: 14
+                                                            Layout.preferredHeight: 14
+                                                            name: "chevron_right"
+                                                            color: Theme.inkMuted
+                                                            rotation: schedRowCard.isExpanded ? 90 : 0
+                                                            Behavior on rotation { enabled: Theme.motionEnabled; NumberAnimation { duration: Theme.durState; easing.type: Easing.OutCubic } }
+                                                        }
                                                     }
 
-                                                    Label {
-                                                        objectName: "botScheduleSummary_" + schedRowCard.schedId
+                                                    // 7-Day Rhythm Strip + Mode & Next Run Metadata (Zero '·')
+                                                    RowLayout {
                                                         Layout.fillWidth: true
-                                                        Layout.leftMargin: 20
-                                                        text: root.formatScheduleRowSummary(schedRowCard.modelData)
-                                                        color: Theme.inkMuted
-                                                        font.pixelSize: Theme.caption
-                                                        font.features: ({ "tnum": 1 })
-                                                        elide: Text.ElideRight
+                                                        spacing: 6
+
+                                                        Row {
+                                                            visible: schedRowCard.showWeekDots
+                                                            spacing: 3
+                                                            Repeater {
+                                                                model: [
+                                                                    { day: 1, ch: "一" },
+                                                                    { day: 2, ch: "二" },
+                                                                    { day: 3, ch: "三" },
+                                                                    { day: 4, ch: "四" },
+                                                                    { day: 5, ch: "五" },
+                                                                    { day: 6, ch: "六" },
+                                                                    { day: 0, ch: "日" }
+                                                                ]
+                                                                delegate: Rectangle {
+                                                                    required property var modelData
+                                                                    readonly property bool activeDay: botSchedulesSectionRect.isDayActiveForSchedule(schedRowCard.modelData, modelData.day)
+                                                                    width: 18; height: 18; radius: 9
+                                                                    color: activeDay
+                                                                        ? Qt.alpha(Theme.accent, schedRowCard.isEnabled ? (Theme.dark ? 0.28 : 0.15) : 0.08)
+                                                                        : Qt.alpha(Theme.inkMuted, 0.07)
+                                                                    Label {
+                                                                        anchors.centerIn: parent
+                                                                        text: modelData.ch
+                                                                        color: activeDay
+                                                                            ? (schedRowCard.isEnabled ? Theme.accent : Theme.inkMuted)
+                                                                            : Theme.inkFaint
+                                                                        font.pixelSize: 9
+                                                                        font.weight: activeDay ? Font.DemiBold : Font.Normal
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+
+                                                        Rectangle {
+                                                            implicitHeight: 18
+                                                            implicitWidth: modePillLbl.implicitWidth + 12
+                                                            radius: 9
+                                                            color: Qt.alpha(Theme.inkMuted, Theme.dark ? 0.16 : 0.09)
+                                                            Label {
+                                                                id: modePillLbl
+                                                                anchors.centerIn: parent
+                                                                text: schedRowCard.modeLabel
+                                                                color: Theme.inkMuted
+                                                                font.pixelSize: 10
+                                                                font.weight: Font.Medium
+                                                            }
+                                                        }
+
+                                                        Label {
+                                                            objectName: "botScheduleSummary_" + schedRowCard.schedId
+                                                            Layout.fillWidth: true
+                                                            Layout.minimumWidth: 0
+                                                            text: root.formatScheduleRowSummary(schedRowCard.modelData)
+                                                            color: Theme.inkMuted
+                                                            font.pixelSize: 11
+                                                            font.features: ({ "tnum": 1 })
+                                                            elide: Text.ElideRight
+                                                        }
                                                     }
                                                 }
                                             }
 
+                                            // Right: Compact Tactile Latch
                                             Item {
-                                                Layout.preferredWidth: 64
+                                                Layout.preferredWidth: 56
                                                 Layout.preferredHeight: 48
                                                 Layout.alignment: Qt.AlignVCenter
 
@@ -5389,7 +5687,7 @@ Item {
                                                     id: schedLatch
                                                     objectName: "botScheduleToggle_" + schedRowCard.schedId
                                                     anchors.centerIn: parent
-                                                    powered: Boolean(schedRowCard.modelData && schedRowCard.modelData.enabled === true)
+                                                    powered: schedRowCard.isEnabled
                                                     enabled: !root.busyWrite && root.controller !== null && root.controller.bridgeReady && schedRowCard.schedId.length > 0
                                                     Accessible.name: (powered ? "暂停定时任务 " : "启用定时任务 ")
                                                         + String(schedRowCard.modelData ? (schedRowCard.modelData.name || "") : "")
@@ -5402,169 +5700,234 @@ Item {
                                             }
                                         }
 
-                                        ColumnLayout {
-                                            visible: schedRowCard.isExpanded
+                                        // Smooth M03 Natural Height Fold Drawer
+                                        Item {
+                                            id: schedExpandedDrawer
                                             Layout.fillWidth: true
-                                            Layout.leftMargin: 20
-                                            Layout.rightMargin: 4
-                                            spacing: 8
-
-                                            Label {
-                                                objectName: "botScheduleActionSummary_" + schedRowCard.schedId
-                                                visible: schedRowCard.actionDesc.length > 0
-                                                Layout.fillWidth: true
-                                                text: schedRowCard.actionDesc
-                                                color: Theme.ink
-                                                font.pixelSize: Theme.caption
-                                                textFormat: Text.PlainText
-                                                wrapMode: Text.WordWrap
-                                                maximumLineCount: 2
-                                                elide: Text.ElideRight
+                                            implicitHeight: schedRowCard.isExpanded ? schedExpandedCol.implicitHeight : 0
+                                            opacity: schedRowCard.isExpanded ? 1 : 0
+                                            clip: true
+                                            visible: implicitHeight > 0.5 || schedRowCard.isExpanded
+                                            Behavior on implicitHeight {
+                                                enabled: Theme.motionEnabled
+                                                NumberAnimation { duration: Theme.durExpand; easing.type: Easing.OutCubic }
                                             }
-
-                                            Label {
-                                                objectName: "botSchedulePrecheckSummary_" + schedRowCard.schedId
-                                                visible: schedRowCard.precheckCmd.length > 0
-                                                Layout.fillWidth: true
-                                                text: "前置检查  " + schedRowCard.precheckCmd
-                                                color: Theme.inkMuted
-                                                font.family: "monospace"
-                                                font.pixelSize: Theme.caption
-                                                textFormat: Text.PlainText
-                                                elide: Text.ElideRight
-                                            }
-
-                                            RowLayout {
-                                                Layout.fillWidth: true
-                                                spacing: 8
-
-                                                ActionButton {
-                                                    objectName: "botScheduleRunNow_" + schedRowCard.schedId
-                                                    text: "立即运行"
-                                                    primary: true
-                                                    compact: true
-                                                    pill: true
-                                                    implicitHeight: 30
-                                                    font.pixelSize: Theme.caption
-                                                    enabled: !root.busyWrite && root.controller !== null && root.controller.bridgeReady && schedRowCard.schedId.length > 0
-                                                    onClicked: {
-                                                        if (root.controller && schedRowCard.schedId.length > 0) {
-                                                            root.controller.runBotScheduleNow(root.liveBotId, schedRowCard.schedId)
-                                                        }
-                                                    }
-                                                }
-
-                                                ActionButton {
-                                                    objectName: "botScheduleEdit_" + schedRowCard.schedId
-                                                    text: "编辑"
-                                                    symbol: "edit"
-                                                    compact: true
-                                                    pill: true
-                                                    implicitHeight: 30
-                                                    font.pixelSize: Theme.caption
-                                                    enabled: !root.busyWrite && schedRowCard.modelData !== null
-                                                    onClicked: botScheduleEditorModal.openForEdit(schedRowCard.modelData)
-                                                }
-
-                                                Item { Layout.fillWidth: true }
-
-                                                ActionButton {
-                                                    objectName: "botScheduleDelete_" + schedRowCard.schedId
-                                                    text: "删除"
-                                                    symbol: "delete"
-                                                    danger: true
-                                                    compact: true
-                                                    pill: true
-                                                    implicitHeight: 30
-                                                    font.pixelSize: Theme.caption
-                                                    enabled: !root.busyWrite && root.controller !== null && root.controller.bridgeReady && schedRowCard.schedId.length > 0
-                                                    onClicked: {
-                                                        if (root.controller && schedRowCard.schedId.length > 0) {
-                                                            root.controller.deleteBotSchedule(root.liveBotId, schedRowCard.schedId)
-                                                        }
-                                                    }
-                                                }
+                                            Behavior on opacity {
+                                                enabled: Theme.motionEnabled
+                                                NumberAnimation { duration: Theme.durState; easing.type: Easing.OutCubic }
                                             }
 
                                             ColumnLayout {
-                                                Layout.fillWidth: true
-                                                spacing: 4
+                                                id: schedExpandedCol
+                                                width: parent.width
+                                                spacing: 10
 
-                                                Label {
-                                                    text: schedRowCard.runsList.length > 0 ? "运行记录" : "暂无运行记录"
-                                                    color: Theme.inkMuted
-                                                    font.pixelSize: Theme.caption
-                                                    font.weight: Font.DemiBold
+                                                // Recessed Payload & Precheck Well
+                                                Item {
+                                                    visible: schedRowCard.actionDesc.length > 0 || schedRowCard.precheckCmd.length > 0
+                                                    Layout.fillWidth: true
+                                                    implicitHeight: payloadWellCol.implicitHeight + 16
+
+                                                    Surface {
+                                                        anchors.fill: parent; anchors.margins: -4; margin: 4
+                                                        cornerRadius: 10; inset: true; shadowScale: 0.3
+                                                    }
+
+                                                    ColumnLayout {
+                                                        id: payloadWellCol
+                                                        anchors.fill: parent
+                                                        anchors.margins: 8
+                                                        spacing: 4
+
+                                                        Label {
+                                                            objectName: "botScheduleActionSummary_" + schedRowCard.schedId
+                                                            visible: schedRowCard.actionDesc.length > 0
+                                                            Layout.fillWidth: true
+                                                            text: schedRowCard.actionDesc
+                                                            color: Theme.ink
+                                                            font.pixelSize: Theme.caption
+                                                            textFormat: Text.PlainText
+                                                            wrapMode: Text.WordWrap
+                                                            maximumLineCount: 2
+                                                            elide: Text.ElideRight
+                                                        }
+
+                                                        Label {
+                                                            objectName: "botSchedulePrecheckSummary_" + schedRowCard.schedId
+                                                            visible: schedRowCard.precheckCmd.length > 0
+                                                            Layout.fillWidth: true
+                                                            text: "前置检查  " + schedRowCard.precheckCmd
+                                                            color: Theme.inkMuted
+                                                            font.family: "monospace"
+                                                            font.pixelSize: 11
+                                                            textFormat: Text.PlainText
+                                                            elide: Text.ElideRight
+                                                        }
+                                                    }
                                                 }
 
-                                                Repeater {
-                                                    model: schedRowCard.runsList
-                                                    delegate: Rectangle {
-                                                        id: runHistoryRow
-                                                        required property var modelData
-                                                        required property int index
-                                                        readonly property string runStatusText: root.scheduleRunStatusText(modelData ? modelData.status : "")
-                                                        readonly property color runStatusColor: root.scheduleRunStatusColor(modelData ? modelData.status : "")
-                                                        readonly property string runTriggerText: (modelData && modelData.trigger === "manual") ? "手动触发" : "定时触发"
-                                                        readonly property string runTimeText: root.formatFriendlyScheduleTime(modelData ? (modelData.startedAt || modelData.scheduledFor) : 0)
-                                                        readonly property bool hasExitCode: Boolean(modelData && modelData.exitCode !== undefined && modelData.exitCode !== null)
-                                                        readonly property string runSummaryText: modelData && modelData.summary ? String(modelData.summary).replace(/\s+/g, " ").trim() : ""
-                                                        objectName: "botScheduleRunRow_" + schedRowCard.schedId + "_" + String(modelData && modelData.runId ? modelData.runId : index)
-                                                        Layout.fillWidth: true
-                                                        implicitHeight: runRowCol.implicitHeight + 12
-                                                        radius: Theme.radiusXs
-                                                        color: Theme.surfaceLift
+                                                // Single-Row Balanced 3-Action Bar
+                                                RowLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
 
-                                                        ColumnLayout {
-                                                            id: runRowCol
-                                                            anchors.fill: parent
-                                                            anchors.margins: 6
-                                                            spacing: 2
+                                                    ActionButton {
+                                                        objectName: "botScheduleRunNow_" + schedRowCard.schedId
+                                                        text: "立即运行"
+                                                        primary: true
+                                                        compact: true
+                                                        pill: true
+                                                        implicitHeight: 32
+                                                        font.pixelSize: Theme.caption
+                                                        enabled: !root.busyWrite && root.controller !== null && root.controller.bridgeReady && schedRowCard.schedId.length > 0
+                                                        onClicked: {
+                                                            if (root.controller && schedRowCard.schedId.length > 0) {
+                                                                root.controller.runBotScheduleNow(root.liveBotId, schedRowCard.schedId)
+                                                            }
+                                                        }
+                                                    }
 
-                                                            RowLayout {
-                                                                Layout.fillWidth: true
-                                                                spacing: 8
+                                                    ActionButton {
+                                                        objectName: "botScheduleEdit_" + schedRowCard.schedId
+                                                        text: "编辑"
+                                                        symbol: "edit"
+                                                        compact: true
+                                                        pill: true
+                                                        implicitHeight: 32
+                                                        font.pixelSize: Theme.caption
+                                                        enabled: !root.busyWrite && schedRowCard.modelData !== null
+                                                        onClicked: botScheduleEditorModal.openForEdit(schedRowCard.modelData)
+                                                    }
 
-                                                                Label {
-                                                                    text: runHistoryRow.runStatusText
+                                                    Item { Layout.fillWidth: true }
+
+                                                    ActionButton {
+                                                        objectName: "botScheduleDelete_" + schedRowCard.schedId
+                                                        text: "删除"
+                                                        symbol: "delete"
+                                                        danger: true
+                                                        compact: true
+                                                        pill: true
+                                                        implicitHeight: 32
+                                                        font.pixelSize: Theme.caption
+                                                        enabled: !root.busyWrite && root.controller !== null && root.controller.bridgeReady && schedRowCard.schedId.length > 0
+                                                        onClicked: {
+                                                            if (root.controller && schedRowCard.schedId.length > 0) {
+                                                                root.controller.deleteBotSchedule(root.liveBotId, schedRowCard.schedId)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                // Porcelain Timeline Run History
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 6
+
+                                                    Label {
+                                                        text: schedRowCard.runsList.length > 0 ? "运行记录" : "暂无运行记录"
+                                                        color: Theme.inkMuted
+                                                        font.pixelSize: 11
+                                                        font.weight: Font.DemiBold
+                                                    }
+
+                                                    Repeater {
+                                                        model: schedRowCard.runsList
+                                                        delegate: RowLayout {
+                                                            id: runHistoryRow
+                                                            required property var modelData
+                                                            required property int index
+                                                            readonly property string runStatusText: root.scheduleRunStatusText(modelData ? modelData.status : "")
+                                                            readonly property color runStatusColor: root.scheduleRunStatusColor(modelData ? modelData.status : "")
+                                                            readonly property string runTriggerText: (modelData && modelData.trigger === "manual") ? "手动触发" : "定时触发"
+                                                            readonly property string runTimeText: root.formatFriendlyScheduleTime(modelData ? (modelData.startedAt || modelData.scheduledFor) : 0)
+                                                            readonly property bool hasExitCode: Boolean(modelData && modelData.exitCode !== undefined && modelData.exitCode !== null)
+                                                            readonly property string runSummaryText: modelData && modelData.summary ? String(modelData.summary).replace(/\s+/g, " ").trim() : ""
+                                                            objectName: "botScheduleRunRow_" + schedRowCard.schedId + "_" + String(modelData && modelData.runId ? modelData.runId : index)
+                                                            Layout.fillWidth: true
+                                                            spacing: 8
+
+                                                            // Timeline Rail Node
+                                                            Item {
+                                                                Layout.preferredWidth: 12
+                                                                Layout.fillHeight: true
+                                                                Rectangle {
+                                                                    visible: runHistoryRow.index < schedRowCard.runsList.length - 1
+                                                                    anchors.horizontalCenter: parent.horizontalCenter
+                                                                    anchors.top: runNodeDot.bottom
+                                                                    anchors.bottom: parent.bottom
+                                                                    anchors.bottomMargin: -8
+                                                                    width: 1.5
+                                                                    color: Qt.alpha(Theme.inkMuted, 0.22)
+                                                                }
+                                                                Rectangle {
+                                                                    id: runNodeDot
+                                                                    anchors.horizontalCenter: parent.horizontalCenter
+                                                                    anchors.top: parent.top
+                                                                    anchors.topMargin: 9
+                                                                    width: 7; height: 7; radius: 3.5
                                                                     color: runHistoryRow.runStatusColor
-                                                                    font.pixelSize: Theme.caption
-                                                                    font.weight: Font.DemiBold
-                                                                }
-
-                                                                Label {
-                                                                    text: runHistoryRow.runTriggerText
-                                                                    color: Theme.inkMuted
-                                                                    font.pixelSize: Theme.caption
-                                                                }
-
-                                                                Label {
-                                                                    visible: runHistoryRow.hasExitCode
-                                                                    text: "退出码 " + (runHistoryRow.hasExitCode ? String(runHistoryRow.modelData.exitCode) : "")
-                                                                    color: Theme.inkMuted
-                                                                    font.family: "monospace"
-                                                                    font.pixelSize: Theme.caption
-                                                                    font.features: ({ "tnum": 1 })
-                                                                }
-
-                                                                Item { Layout.fillWidth: true }
-
-                                                                Label {
-                                                                    text: runHistoryRow.runTimeText
-                                                                    color: Theme.inkMuted
-                                                                    font.pixelSize: Theme.caption
-                                                                    font.features: ({ "tnum": 1 })
                                                                 }
                                                             }
 
-                                                            Label {
-                                                                visible: runHistoryRow.runSummaryText.length > 0
+                                                            Rectangle {
                                                                 Layout.fillWidth: true
-                                                                text: runHistoryRow.runSummaryText
-                                                                color: Theme.inkMuted
-                                                                font.pixelSize: Theme.caption
-                                                                textFormat: Text.PlainText
-                                                                elide: Text.ElideRight
+                                                                implicitHeight: runRowCol.implicitHeight + 12
+                                                                radius: 8
+                                                                color: Qt.alpha(Theme.surfaceBase, 0.72)
+
+                                                                ColumnLayout {
+                                                                    id: runRowCol
+                                                                    anchors.fill: parent
+                                                                    anchors.margins: 6
+                                                                    spacing: 2
+
+                                                                    RowLayout {
+                                                                        Layout.fillWidth: true
+                                                                        spacing: 8
+
+                                                                        Label {
+                                                                            text: runHistoryRow.runStatusText
+                                                                            color: runHistoryRow.runStatusColor
+                                                                            font.pixelSize: 11
+                                                                            font.weight: Font.DemiBold
+                                                                        }
+
+                                                                        Label {
+                                                                            text: runHistoryRow.runTriggerText
+                                                                            color: Theme.inkMuted
+                                                                            font.pixelSize: 11
+                                                                        }
+
+                                                                        Label {
+                                                                            visible: runHistoryRow.hasExitCode
+                                                                            text: "退出码 " + (runHistoryRow.hasExitCode ? String(runHistoryRow.modelData.exitCode) : "")
+                                                                            color: Theme.inkMuted
+                                                                            font.family: "monospace"
+                                                                            font.pixelSize: 11
+                                                                            font.features: ({ "tnum": 1 })
+                                                                        }
+
+                                                                        Item { Layout.fillWidth: true }
+
+                                                                        Label {
+                                                                            text: runHistoryRow.runTimeText
+                                                                            color: Theme.inkMuted
+                                                                            font.pixelSize: 11
+                                                                            font.features: ({ "tnum": 1 })
+                                                                        }
+                                                                    }
+
+                                                                    Label {
+                                                                        visible: runHistoryRow.runSummaryText.length > 0
+                                                                        Layout.fillWidth: true
+                                                                        text: runHistoryRow.runSummaryText
+                                                                        color: Theme.inkMuted
+                                                                        font.pixelSize: 11
+                                                                        textFormat: Text.PlainText
+                                                                        elide: Text.ElideRight
+                                                                    }
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -5986,13 +6349,111 @@ Item {
             readonly property int orbisSurfaceLevel: 0
             spacing: 14
 
-            Label {
-                objectName: "botScheduleEditorTitle"
-                text: botScheduleEditorModal.editingScheduleId.length > 0 ? "编辑定时任务" : "新建定时任务"
-                color: Theme.ink
-                font.pixelSize: Theme.title
-                font.weight: Font.DemiBold
+            RowLayout {
                 Layout.fillWidth: true
+                spacing: 10
+
+                Label {
+                    objectName: "botScheduleEditorTitle"
+                    text: botScheduleEditorModal.editingScheduleId.length > 0 ? "编辑定时任务" : "新建定时任务"
+                    color: Theme.ink
+                    font.pixelSize: Theme.title
+                    font.weight: Font.DemiBold
+                    Layout.fillWidth: true
+                }
+            }
+
+            // Live Chronometer Preview Banner (Recessed Porcelain Well)
+            Item {
+                objectName: "botScheduleEditorPreviewBanner"
+                Layout.fillWidth: true
+                implicitHeight: 54
+
+                Surface {
+                    anchors.fill: parent; anchors.margins: -4; margin: 4
+                    cornerRadius: Theme.radiusMd; inset: true; shadowScale: 0.38
+                }
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 16
+                    anchors.rightMargin: 16
+                    spacing: 12
+
+                    Label {
+                        text: {
+                            if (botScheduleEditorModal.draftPreset === "once") return "单次"
+                            if (botScheduleEditorModal.draftPreset === "custom") return "CRON"
+                            if (botScheduleEditorModal.draftPreset === "hourly") {
+                                return ":" + String(botScheduleEditorModal.draftMinute).padStart(2, "0")
+                            }
+                            return String(botScheduleEditorModal.draftHour).padStart(2, "0")
+                                + ":" + String(botScheduleEditorModal.draftMinute).padStart(2, "0")
+                        }
+                        color: Theme.accent
+                        font.pixelSize: 22
+                        font.weight: Font.DemiBold
+                        font.features: ({ "tnum": 1 })
+                    }
+
+                    Rectangle {
+                        width: 1; height: 22
+                        color: Qt.alpha(Theme.inkMuted, 0.22)
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
+                        Label {
+                            Layout.fillWidth: true
+                            text: {
+                                const p = botScheduleEditorModal.draftPreset
+                                if (p === "hourly") return "每小时第 " + String(botScheduleEditorModal.draftMinute).padStart(2, "0") + " 分"
+                                if (p === "daily") return "每天"
+                                if (p === "weekdays") return "每个工作日"
+                                if (p === "weekly") {
+                                    const names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+                                    return "每" + names[Math.max(0, Math.min(6, botScheduleEditorModal.draftDayOfWeek))]
+                                }
+                                if (p === "once") return "单次定时触发"
+                                return "自定义 Cron 调度"
+                            }
+                            color: Theme.ink
+                            font.pixelSize: Theme.caption
+                            font.weight: Font.DemiBold
+                            elide: Text.ElideRight
+                        }
+                        Label {
+                            Layout.fillWidth: true
+                            text: {
+                                const ak = botScheduleEditorModal.draftActionKind
+                                if (ak === "worker") return "直派工人执行"
+                                if (ak === "command") return "工作区脚本命令"
+                                return "唤醒 Orbis Bot 总管"
+                            }
+                            color: Theme.inkMuted
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                        }
+                    }
+
+                    Rectangle {
+                        implicitHeight: 24
+                        implicitWidth: previewModeBadgeLbl.implicitWidth + 16
+                        radius: 12
+                        color: Qt.alpha(Theme.accent, Theme.dark ? 0.22 : 0.12)
+                        Label {
+                            id: previewModeBadgeLbl
+                            anchors.centerIn: parent
+                            text: botScheduleEditorModal.draftActionKind === "worker"
+                                ? "直派工人"
+                                : (botScheduleEditorModal.draftActionKind === "command" ? "脚本命令" : "唤醒总管")
+                            color: Theme.accent
+                            font.pixelSize: 11
+                            font.weight: Font.DemiBold
+                        }
+                    }
+                }
             }
 
             Flickable {

@@ -5079,6 +5079,58 @@ private fun BotScheduleStatusBadge(
     )
 }
 
+private fun botScheduleClockText(schedule: BotScheduleUi): String {
+    if (schedule.triggerKind == "once" || schedule.preset == "once") {
+        val ms = schedule.onceAt
+        if (ms != null && ms > 0L) {
+            val zone = runCatching { java.time.ZoneId.of(schedule.timezone.trim()) }.getOrNull() ?: java.time.ZoneId.systemDefault()
+            val dt = java.time.Instant.ofEpochMilli(ms).atZone(zone)
+            return String.format(java.util.Locale.US, "%02d:%02d", dt.hour, dt.minute)
+        }
+        return L10n.tr("单次")
+    }
+    if (schedule.preset == "hourly") {
+        return String.format(java.util.Locale.US, ":%02d", schedule.minute ?: 0)
+    }
+    if (schedule.hour != null && schedule.minute != null) {
+        return String.format(java.util.Locale.US, "%02d:%02d", schedule.hour, schedule.minute)
+    }
+    return "CRON"
+}
+
+private fun botScheduleCadenceShort(schedule: BotScheduleUi): String {
+    if (schedule.triggerKind == "once" || schedule.preset == "once") return L10n.tr("单次")
+    return when (schedule.preset) {
+        "hourly" -> L10n.tr("每小时")
+        "daily" -> L10n.tr("每天")
+        "weekdays" -> L10n.tr("工作日")
+        "weekly" -> when (schedule.dayOfWeek) {
+            0 -> L10n.tr("周日")
+            1 -> L10n.tr("周一")
+            2 -> L10n.tr("周二")
+            3 -> L10n.tr("周三")
+            4 -> L10n.tr("周四")
+            5 -> L10n.tr("周五")
+            6 -> L10n.tr("周六")
+            else -> L10n.tr("每周")
+        }
+        else -> "Cron"
+    }
+}
+
+private fun botScheduleDayActive(schedule: BotScheduleUi, day: Int): Boolean = when (schedule.preset) {
+    "daily", "hourly" -> true
+    "weekdays" -> day in 1..5
+    "weekly" -> (schedule.dayOfWeek ?: 1) == day
+    else -> false
+}
+
+private fun botScheduleModeLabel(actionKind: String): String = when (actionKind) {
+    "worker" -> L10n.tr("直派工人")
+    "command" -> L10n.tr("脚本命令")
+    else -> L10n.tr("唤醒总管")
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun OrbisBotSchedulesSection(
@@ -5092,12 +5144,23 @@ internal fun OrbisBotSchedulesSection(
 ) {
     val palette = LocalOrbisPalette.current
     val activeCount = remember(schedules) { schedules.count { it.enabled } }
+    val nextUpcoming = remember(schedules) {
+        schedules.filter { it.enabled && (it.nextRunAt ?: 0L) > 0L }.minByOrNull { it.nextRunAt ?: Long.MAX_VALUE }
+    }
+    var filterMode by remember { mutableStateOf("all") }
+    val visibleSchedules = remember(schedules, filterMode) {
+        when (filterMode) {
+            "active" -> schedules.filter { it.enabled }
+            "paused" -> schedules.filter { !it.enabled }
+            else -> schedules
+        }
+    }
     var expandedScheduleId by remember { mutableStateOf<String?>(null) }
     val controlsEnabled = state.e2eReady && !state.botBusy
 
     Column(
         modifier = Modifier.fillMaxWidth().testTag("bot_schedules_section"),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -5108,7 +5171,7 @@ internal fun OrbisBotSchedulesSection(
                 L10n.tr("定时任务"),
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
-                color = palette.muted,
+                color = palette.ink,
             )
             if (schedules.isNotEmpty()) {
                 BotStatusCapsuleBadge(
@@ -5137,6 +5200,117 @@ internal fun OrbisBotSchedulesSection(
             }
         }
 
+        // Next-Up Spotlight Banner
+        if (nextUpcoming != null && (nextUpcoming.nextRunAt ?: 0L) > 0L) {
+            NeumorphSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                style = NeumorphStyle.Pressed,
+                shadowScale = 0.32f,
+                contentPadding = 0.dp,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(palette.accent),
+                    )
+                    Text(
+                        text = L10n.tr("即将运行"),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accent,
+                    )
+                    Text(
+                        text = nextUpcoming.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = formatBotScheduleTimestamp(nextUpcoming.nextRunAt!!, nextUpcoming.timezone),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.muted,
+                    )
+                }
+            }
+        }
+
+        // Segmented Porcelain Filter Track (M25 depth transfer)
+        if (schedules.size >= 2) {
+            NeumorphSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                style = NeumorphStyle.Pressed,
+                shadowScale = 0.3f,
+                contentPadding = 3.dp,
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    listOf(
+                        "all" to L10n.tr("全部"),
+                        "active" to L10n.tr("已启用"),
+                        "paused" to L10n.tr("已暂停"),
+                    ).forEach { (key, label) ->
+                        val selected = filterMode == key
+                        if (selected) {
+                            NeumorphSurface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 36.dp),
+                                shape = RoundedCornerShape(13.dp),
+                                style = NeumorphStyle.Raised,
+                                shadowScale = 0.38f,
+                                contentPadding = 0.dp,
+                                onClick = { filterMode = key },
+                            ) {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 36.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent,
+                                    )
+                                }
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 36.dp)
+                                    .clip(RoundedCornerShape(13.dp))
+                                    .clickable(role = Role.RadioButton) { filterMode = key },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    color = palette.muted,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         NeumorphSurface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(24.dp),
@@ -5159,19 +5333,20 @@ internal fun OrbisBotSchedulesSection(
                 }
             } else {
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    schedules.forEachIndexed { index, schedule ->
+                    visibleSchedules.forEachIndexed { index, schedule ->
                         if (index > 0) {
                             Box(
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
                                     .height(1.dp)
-                                    .background(palette.hairline.copy(alpha = 0.6f)),
+                                    .background(palette.hairline.copy(alpha = 0.55f)),
                             )
                         }
                         val isExpanded = expandedScheduleId == schedule.id
+                        val showWeekDots = schedule.preset in setOf("daily", "weekdays", "weekly")
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -5181,10 +5356,56 @@ internal fun OrbisBotSchedulesSection(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = RemoteUi.TouchTarget),
+                                    .heightIn(min = 58.dp)
+                                    .padding(vertical = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
+                                // Left: Recessed Porcelain Chronometer Clock Well
+                                NeumorphSurface(
+                                    modifier = Modifier
+                                        .width(62.dp)
+                                        .height(52.dp),
+                                    shape = RoundedCornerShape(12.dp),
+                                    style = NeumorphStyle.Pressed,
+                                    shadowScale = 0.34f,
+                                    contentPadding = 0.dp,
+                                    onClick = { expandedScheduleId = if (isExpanded) null else schedule.id },
+                                ) {
+                                    Box(Modifier.fillMaxSize()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(6.dp)
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .then(
+                                                    if (schedule.enabled) Modifier.background(palette.accent)
+                                                    else Modifier.border(1.5.dp, palette.muted.copy(alpha = 0.6f), CircleShape),
+                                                ),
+                                        )
+                                        Column(
+                                            modifier = Modifier.align(Alignment.Center),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                        ) {
+                                            Text(
+                                                text = botScheduleClockText(schedule),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (schedule.enabled) palette.ink else palette.muted,
+                                                maxLines = 1,
+                                            )
+                                            Text(
+                                                text = botScheduleCadenceShort(schedule),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (schedule.enabled) palette.accent else palette.muted,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // Center: Title, Status & 7-Day Rhythm Strip
                                 Column(
                                     modifier = Modifier
                                         .weight(1f)
@@ -5193,12 +5414,12 @@ internal fun OrbisBotSchedulesSection(
                                         .clickable(role = Role.Button) {
                                             expandedScheduleId = if (isExpanded) null else schedule.id
                                         }
-                                        .padding(vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        .padding(vertical = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         Text(
                                             text = schedule.name,
@@ -5207,6 +5428,7 @@ internal fun OrbisBotSchedulesSection(
                                             color = if (schedule.enabled) palette.ink else palette.muted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
                                         BotScheduleStatusBadge(
                                             status = schedule.lastRunStatus,
@@ -5214,14 +5436,51 @@ internal fun OrbisBotSchedulesSection(
                                             autoDisabledReason = schedule.autoDisabledReason,
                                         )
                                     }
-                                    Text(
-                                        text = formatBotScheduleSummary(schedule),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = palette.muted,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    if (showWeekDots) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            listOf(
+                                                1 to L10n.tr("一"),
+                                                2 to L10n.tr("二"),
+                                                3 to L10n.tr("三"),
+                                                4 to L10n.tr("四"),
+                                                5 to L10n.tr("五"),
+                                                6 to L10n.tr("六"),
+                                                0 to L10n.tr("日"),
+                                            ).forEach { (day, ch) ->
+                                                val active = botScheduleDayActive(schedule, day)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(18.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            if (active) palette.accent.copy(alpha = if (schedule.enabled) 0.14f else 0.06f)
+                                                            else palette.muted.copy(alpha = 0.08f),
+                                                        ),
+                                                    contentAlignment = Alignment.Center,
+                                                ) {
+                                                    Text(
+                                                        text = ch,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (active) (if (schedule.enabled) palette.accent else palette.muted) else palette.muted.copy(alpha = 0.45f),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        Text(
+                                            text = formatBotScheduleSummary(schedule),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
+
                                 NeumorphSwitch(
                                     checked = schedule.enabled,
                                     onCheckedChange = { next -> onToggleSchedule(schedule, next) },
@@ -5242,13 +5501,68 @@ internal fun OrbisBotSchedulesSection(
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(top = 6.dp, bottom = 8.dp),
+                                        .padding(top = 8.dp, bottom = 6.dp),
                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    FlowRow(
+                                    // Recessed Payload & Precheck Well
+                                    val payloadText = if (schedule.actionKind == "command") schedule.command.orEmpty() else schedule.prompt.orEmpty()
+                                    if (payloadText.isNotBlank() || !schedule.precheckCommand.isNullOrBlank()) {
+                                        NeumorphSurface(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            shape = RoundedCornerShape(12.dp),
+                                            style = NeumorphStyle.Pressed,
+                                            shadowScale = 0.28f,
+                                            contentPadding = 0.dp,
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Text(
+                                                        text = botScheduleModeLabel(schedule.actionKind),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = palette.accent,
+                                                    )
+                                                    if (schedule.enabled && (schedule.nextRunAt ?: 0L) > 0L) {
+                                                        Text(
+                                                            text = formatBotScheduleTimestamp(schedule.nextRunAt!!, schedule.timezone),
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = palette.muted,
+                                                        )
+                                                    }
+                                                }
+                                                if (payloadText.isNotBlank()) {
+                                                    Text(
+                                                        text = payloadText.replace("·", " "),
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = palette.ink,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                                schedule.precheckCommand?.takeIf { it.isNotBlank() }?.let { pre ->
+                                                    Text(
+                                                        text = "${L10n.tr("前置检查")}  ${pre.replace("·", " ")}",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = palette.muted,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Single-Row Balanced 3-Action Bar (Zero 2-row wrapping!)
+                                    Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         NeumorphTextButton(
                                             text = L10n.tr("立即运行"),
@@ -5257,15 +5571,15 @@ internal fun OrbisBotSchedulesSection(
                                             filled = true,
                                             icon = OrbisSymbols.Refresh,
                                             dismissOnClick = false,
-                                            modifier = Modifier.testTag("bot_schedule_run_${schedule.id}"),
+                                            modifier = Modifier.weight(1.15f).testTag("bot_schedule_run_${schedule.id}"),
                                         )
                                         NeumorphTextButton(
-                                            text = L10n.tr("编辑定时任务"),
+                                            text = L10n.tr("编辑"),
                                             onClick = { onEditSchedule(schedule) },
                                             enabled = controlsEnabled,
                                             icon = OrbisSymbols.Edit,
                                             dismissOnClick = false,
-                                            modifier = Modifier.testTag("bot_schedule_edit_${schedule.id}"),
+                                            modifier = Modifier.weight(1f).testTag("bot_schedule_edit_${schedule.id}"),
                                         )
                                         NeumorphTextButton(
                                             text = L10n.tr("删除"),
@@ -5274,7 +5588,7 @@ internal fun OrbisBotSchedulesSection(
                                             danger = true,
                                             icon = OrbisSymbols.Delete,
                                             dismissOnClick = false,
-                                            modifier = Modifier.testTag("bot_schedule_delete_${schedule.id}"),
+                                            modifier = Modifier.weight(0.95f).testTag("bot_schedule_delete_${schedule.id}"),
                                         )
                                     }
 
@@ -5622,6 +5936,56 @@ internal fun BotScheduleEditorSheet(
                 )
             }
 
+            // Live Chronometer Preview Banner (Recessed Porcelain Well)
+            NeumorphSurface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                style = NeumorphStyle.Pressed,
+                shadowScale = 0.34f,
+                contentPadding = 0.dp,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = when (preset) {
+                            "once" -> L10n.tr("单次")
+                            "custom" -> "CRON"
+                            "hourly" -> String.format(java.util.Locale.US, ":%02d", minute)
+                            else -> String.format(java.util.Locale.US, "%02d:%02d", hour, minute)
+                        },
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.accent,
+                    )
+                    Box(Modifier.width(1.dp).height(22.dp).background(palette.hairline))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = when (preset) {
+                                "hourly" -> L10n.tr("每小时")
+                                "daily" -> L10n.tr("每天")
+                                "weekdays" -> L10n.tr("工作日")
+                                "weekly" -> listOf(L10n.tr("周日"), L10n.tr("周一"), L10n.tr("周二"), L10n.tr("周三"), L10n.tr("周四"), L10n.tr("周五"), L10n.tr("周六"))[dayOfWeek.coerceIn(0, 6)]
+                                "once" -> L10n.tr("单次")
+                                else -> L10n.tr("自定义 Cron")
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.ink,
+                        )
+                        Text(
+                            text = botScheduleModeLabel(actionKind),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.muted,
+                        )
+                    }
+                }
+            }
+
             Column(
                 modifier = Modifier
                     .weight(1f, fill = false)
@@ -5689,27 +6053,49 @@ internal fun BotScheduleEditorSheet(
                     }
                     "daily", "weekdays", "weekly" -> {
                         if (preset == "weekly") {
-                            FlowRow(
+                            // Single-Row 7-Circle Porcelain Weekday Bar (Zero 5+2 wrap!)
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 listOf(
-                                    0 to L10n.tr("周日"),
-                                    1 to L10n.tr("周一"),
-                                    2 to L10n.tr("周二"),
-                                    3 to L10n.tr("周三"),
-                                    4 to L10n.tr("周四"),
-                                    5 to L10n.tr("周五"),
-                                    6 to L10n.tr("周六"),
+                                    0 to L10n.tr("日"),
+                                    1 to L10n.tr("一"),
+                                    2 to L10n.tr("二"),
+                                    3 to L10n.tr("三"),
+                                    4 to L10n.tr("四"),
+                                    5 to L10n.tr("五"),
+                                    6 to L10n.tr("六"),
                                 ).forEach { (dow, label) ->
-                                    BotScheduleChoiceChip(
-                                        label = label,
-                                        selected = dayOfWeek == dow,
+                                    val selected = dayOfWeek == dow
+                                    NeumorphSurface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = RemoteUi.TouchTarget)
+                                            .testTag("bot_schedule_dow_$dow")
+                                            .semantics {
+                                                this.selected = selected
+                                                this.role = Role.RadioButton
+                                            },
+                                        shape = CircleShape,
+                                        style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                        shadowScale = 0.35f,
                                         enabled = controlsEnabled,
+                                        contentPadding = 0.dp,
                                         onClick = { dayOfWeek = dow },
-                                        modifier = Modifier.testTag("bot_schedule_dow_$dow"),
-                                    )
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget),
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = if (selected) palette.accent else palette.ink,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5720,27 +6106,115 @@ internal fun BotScheduleEditorSheet(
                                 fontWeight = FontWeight.SemiBold,
                                 color = palette.muted,
                             )
-                            FlowRow(
+                            // Unified Side-by-Side Porcelain Digital Clock Well (09 : 00)
+                            NeumorphSurface(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                shape = RoundedCornerShape(18.dp),
+                                style = NeumorphStyle.Pressed,
+                                shadowScale = 0.34f,
+                                contentPadding = 10.dp,
                             ) {
-                                BotScheduleTimeStepper(
-                                    label = L10n.tr("小时"),
-                                    value = hour,
-                                    range = 0..23,
-                                    enabled = controlsEnabled,
-                                    onValueChange = { hour = it },
-                                    tagPrefix = "bot_schedule_hour",
-                                )
-                                BotScheduleTimeStepper(
-                                    label = L10n.tr("分钟"),
-                                    value = minute,
-                                    range = 0..59,
-                                    enabled = controlsEnabled,
-                                    onValueChange = { minute = it },
-                                    tagPrefix = "bot_schedule_minute",
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        NeumorphSurface(
+                                            modifier = Modifier.size(RemoteUi.TouchTarget).testTag("bot_schedule_hour_dec"),
+                                            shape = CircleShape,
+                                            shadowScale = 0.34f,
+                                            enabled = controlsEnabled,
+                                            contentPadding = 0.dp,
+                                            onClick = { hour = (hour + 23) % 24 },
+                                        ) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text("−", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                                            }
+                                        }
+                                        Text(
+                                            text = String.format(java.util.Locale.US, "%02d", hour.coerceIn(0, 23)),
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.ink,
+                                            modifier = Modifier.width(38.dp).testTag("bot_schedule_hour_input"),
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        NeumorphSurface(
+                                            modifier = Modifier.size(RemoteUi.TouchTarget).testTag("bot_schedule_hour_inc"),
+                                            shape = CircleShape,
+                                            shadowScale = 0.34f,
+                                            enabled = controlsEnabled,
+                                            contentPadding = 0.dp,
+                                            onClick = { hour = (hour + 1) % 24 },
+                                        ) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text("+", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        ":",
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent,
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        NeumorphSurface(
+                                            modifier = Modifier.size(RemoteUi.TouchTarget).testTag("bot_schedule_minute_dec"),
+                                            shape = CircleShape,
+                                            shadowScale = 0.34f,
+                                            enabled = controlsEnabled,
+                                            contentPadding = 0.dp,
+                                            onClick = { minute = (minute + 59) % 60 },
+                                        ) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text("−", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                                            }
+                                        }
+                                        Text(
+                                            text = String.format(java.util.Locale.US, "%02d", minute.coerceIn(0, 59)),
+                                            style = MaterialTheme.typography.headlineSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = palette.ink,
+                                            modifier = Modifier.width(38.dp).testTag("bot_schedule_minute_input"),
+                                            textAlign = TextAlign.Center,
+                                        )
+                                        NeumorphSurface(
+                                            modifier = Modifier.size(RemoteUi.TouchTarget).testTag("bot_schedule_minute_inc"),
+                                            shape = CircleShape,
+                                            shadowScale = 0.34f,
+                                            enabled = controlsEnabled,
+                                            contentPadding = 0.dp,
+                                            onClick = { minute = (minute + 1) % 60 },
+                                        ) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Text("+", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.ink)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                listOf(9 to 0, 12 to 0, 18 to 0, 22 to 0).forEach { (h, m) ->
+                                    val active = hour == h && minute == m
+                                    BotScheduleChoiceChip(
+                                        label = String.format(java.util.Locale.US, "%02d:%02d", h, m),
+                                        selected = active,
+                                        enabled = controlsEnabled,
+                                        onClick = { hour = h; minute = m },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
                         }
                     }
