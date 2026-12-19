@@ -4921,6 +4921,16 @@ Item {
                             }
                         }
                     }
+
+                    // Group 5: Work Channels & Email Connectors (ADR-0117)
+                    BotConnectorsSection {
+                        objectName: "botSettingsConnectorsSection"
+                        Layout.fillWidth: true
+                        controller: root.controller
+                        snapshot: root.snapshot
+                        busyWrite: root.busyWrite
+                        loadedRevision: root.loadedRevision
+                    }
                 }
             }
 

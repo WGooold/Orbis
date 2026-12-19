@@ -10,6 +10,10 @@ import QRCode from "qrcode";
 import {
   AgentEnablementChoiceSchema,
   BotCodexPermissionsSchema,
+  BotConnectorAccessPolicySchema,
+  BotConnectorIdSchema,
+  BotConnectorPublicConfigSchema,
+  BotConnectorSecretPatchSchema,
   BotEngineKindSchema,
   BotMemoryTopicPatchSchema,
   AgentKindSchema,
@@ -3362,6 +3366,73 @@ export class DesktopRuntime {
       ...(typeof input.memoryEntry === "string" ? { memoryEntry: input.memoryEntry } : {}),
       ...(typeof input.force === "boolean" ? { force: input.force } : {}),
     });
+  }
+
+  async upsertBotConnector(input: Record<string, unknown>) {
+    try {
+      const config = BotConnectorPublicConfigSchema.parse(input.config);
+      const connectorId = typeof input.connectorId === "string" && input.connectorId.trim()
+        ? BotConnectorIdSchema.parse(input.connectorId.trim())
+        : undefined;
+      const access = input.access !== undefined && input.access !== null
+        ? BotConnectorAccessPolicySchema.parse(input.access)
+        : undefined;
+      const secrets = input.secrets !== undefined && input.secrets !== null
+        ? BotConnectorSecretPatchSchema.parse(input.secrets)
+        : undefined;
+      return await this.#bot.upsertConnector({
+        ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
+        ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+        ...(connectorId ? { connectorId } : {}),
+        ...(typeof input.label === "string" && input.label.trim() ? { label: input.label.trim() } : {}),
+        ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+        config,
+        ...(access ? { access } : {}),
+        ...(secrets ? { secrets } : {}),
+        ...(input.rotateSigningSecret === true ? { rotateSigningSecret: true } : {}),
+      });
+    } catch (error) {
+      if (error instanceof BotError) throw error;
+      throw new BotError(error instanceof Error ? error.message : "连接器配置校验失败");
+    }
+  }
+
+  async removeBotConnector(input: Record<string, unknown>) {
+    try {
+      const connectorId = BotConnectorIdSchema.parse(typeof input.connectorId === "string" ? input.connectorId.trim() : "");
+      return await this.#bot.removeConnector({
+        ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
+        ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
+        connectorId,
+      });
+    } catch (error) {
+      if (error instanceof BotError) throw error;
+      throw new BotError(error instanceof Error ? error.message : "删除连接器失败");
+    }
+  }
+
+  async testBotConnector(input: Record<string, unknown>) {
+    try {
+      const connectorId = typeof input.connectorId === "string" && input.connectorId.trim()
+        ? BotConnectorIdSchema.parse(input.connectorId.trim())
+        : undefined;
+      const config = input.config !== undefined && input.config !== null
+        ? BotConnectorPublicConfigSchema.parse(input.config)
+        : undefined;
+      const secrets = input.secrets !== undefined && input.secrets !== null
+        ? BotConnectorSecretPatchSchema.parse(input.secrets)
+        : undefined;
+      if (!connectorId && !config) throw new BotError("请先选择或填写连接器配置");
+      return await this.#bot.testConnector({
+        ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
+        ...(connectorId ? { connectorId } : {}),
+        ...(config ? { config } : {}),
+        ...(secrets ? { secrets } : {}),
+      });
+    } catch (error) {
+      if (error instanceof BotError) throw error;
+      throw new BotError(error instanceof Error ? error.message : "测试连接失败");
+    }
   }
 
   // The Qt pipe can disappear while the bridge is still draining unrelated command lanes.

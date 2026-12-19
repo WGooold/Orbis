@@ -9,6 +9,7 @@ internal const val AGENT_ENABLEMENT_FEATURE = "agent.enablement.v1"
 internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
 internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v2"
+internal const val HOST_FEATURE_BOT_CONNECTORS = "host.bot.connectors.v1"
 internal const val AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"
 /** ADR-0101: 移动端保留扩展管理代码但不挂载生产入口，默认不参与特性协商。 */
 internal val mobileAgentExtensionsEnabled: Boolean = false
@@ -31,6 +32,8 @@ internal fun readyAdmitsSharedWorkspace(ready: JsonObject): Boolean =
     HOST_FEATURE_SHARED_WORKSPACE in ready.features("hostFeatures")
 internal fun readyAdmitsHostBot(ready: JsonObject): Boolean =
     HOST_FEATURE_BOT in ready.features("hostFeatures") && HOST_FEATURE_BOT in ready.features("deviceFeatures")
+internal fun readyAdmitsHostBotConnectors(ready: JsonObject): Boolean =
+    HOST_FEATURE_BOT_CONNECTORS in ready.features("hostFeatures") && HOST_FEATURE_BOT_CONNECTORS in ready.features("deviceFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
     RUNTIME_CLOSE_FEATURE in ready.features("hostFeatures") && RUNTIME_CLOSE_FEATURE in ready.features("deviceFeatures")
 
@@ -63,6 +66,7 @@ internal fun requestedAgentFeatures(
         (RUNTIME_VIEW_CLOSE_FEATURE !in features || RUNTIME_VIEW_CLOSE_FEATURE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
-        (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready))) return emptyList()
+        (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready)) &&
+        (HOST_FEATURE_BOT_CONNECTORS !in features || readyAdmitsHostBotConnectors(ready))) return emptyList()
     return deviceAgentFeatures(ready, enableAgentExtensions)
 }

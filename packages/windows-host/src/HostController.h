@@ -161,6 +161,9 @@ class HostController : public QObject {
     Q_PROPERTY(QVariantMap agentExtensions READ agentExtensions NOTIFY agentExtensionsChanged)
     Q_PROPERTY(QVariantMap hostBot READ hostBot NOTIFY hostBotChanged)
     Q_PROPERTY(QString selectedBotId READ selectedBotId NOTIFY selectedBotIdChanged)
+    Q_PROPERTY(bool botConnectorTestBusy READ botConnectorTestBusy NOTIFY botConnectorTestChanged)
+    Q_PROPERTY(QVariantMap botConnectorTestResult READ botConnectorTestResult NOTIFY botConnectorTestChanged)
+    Q_PROPERTY(QString lastGeneratedWebhookSecret READ lastGeneratedWebhookSecret NOTIFY botConnectorSecretGenerated)
     Q_PROPERTY(QVariantMap tokenUsage READ tokenUsage NOTIFY tokenUsageChanged)
     Q_PROPERTY(bool tokenUsageLoading READ tokenUsageLoading NOTIFY tokenUsageChanged)
     Q_PROPERTY(QString tokenUsageError READ tokenUsageError NOTIFY tokenUsageChanged)
@@ -298,6 +301,9 @@ public:
     QVariantMap agentExtensions() const { return m_agentExtensions; }
     QVariantMap hostBot() const { return m_hostBot; }
     QString selectedBotId() const { return m_selectedBotId; }
+    bool botConnectorTestBusy() const { return m_botConnectorTestBusy; }
+    QVariantMap botConnectorTestResult() const { return m_botConnectorTestResult; }
+    QString lastGeneratedWebhookSecret() const { return m_lastGeneratedWebhookSecret; }
     QVariantMap tokenUsage() const { return m_tokenUsage; }
     bool tokenUsageLoading() const { return m_tokenUsagePending > 0; }
     QString tokenUsageError() const { return m_tokenUsageError; }
@@ -385,6 +391,11 @@ public:
     Q_INVOKABLE void createBot(const QString &name = {}, const QString &templateId = {}, const QString &soul = {}, const QString &avatarColor = {}, const QString &avatarId = {}, const QVariantList &projectDirs = {}, const QString &engineKind = {});
     Q_INVOKABLE void deleteBot(const QString &botId);
     Q_INVOKABLE void saveBot(const QVariantMap &draft);
+    Q_INVOKABLE void upsertBotConnector(const QVariantMap &payload);
+    Q_INVOKABLE void removeBotConnector(const QString &connectorId);
+    Q_INVOKABLE void testBotConnector(const QVariantMap &payload);
+    Q_INVOKABLE void clearGeneratedWebhookSecret();
+    Q_INVOKABLE void clearBotConnectorTestResult();
     Q_INVOKABLE void resetBotSession();
     Q_INVOKABLE void dismissBotItem(const QString &itemId);
     Q_INVOKABLE void clearCompletedBotItems();
@@ -479,6 +490,8 @@ signals:
     void hostBotChanged();
     void botItemPreviewReady(int generation, const QString &itemId, const QVariantMap &preview);
     void selectedBotIdChanged();
+    void botConnectorTestChanged();
+    void botConnectorSecretGenerated();
     void notification(const QString &title, const QString &body);
     void exitConfirmationRequested();
     void updateConfirmationRequested();
@@ -676,6 +689,9 @@ private:
     QHash<QString, QVariantMap> m_botSnapshots;
     QSet<QString> m_prefetchedBotIds;
     QString m_selectedBotId = QStringLiteral("default");
+    bool m_botConnectorTestBusy = false;
+    QVariantMap m_botConnectorTestResult;
+    QString m_lastGeneratedWebhookSecret;
     int m_nextId = 1, m_busy = 0, m_cooldown = 0, m_runtimeCount = 0, m_crashes = 0;
     qint64 m_downloadReceived = -1, m_downloadTotal = 0;
     qint64 m_hostUpdateReceived = -1, m_hostUpdateTotal = 0;

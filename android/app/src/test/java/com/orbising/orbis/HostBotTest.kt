@@ -1700,6 +1700,108 @@ class HostBotTest {
         assertEquals("Bot 配置已在其他端更新", reduced.nextState.botError)
     }
 
+    @Test
+    fun `ADR-0117 negotiates host bot connectors parses snapshot results and builds connector payloads`() {
+        val modernReady = buildJsonObject {
+            put("hostFeatures", buildJsonArray { add("device.features"); add(HOST_FEATURE_BOT); add(HOST_FEATURE_BOT_CONNECTORS) })
+            put("deviceFeatures", buildJsonArray { add(HOST_FEATURE_BOT); add(HOST_FEATURE_BOT_CONNECTORS) })
+        }
+        assertTrue(readyAdmitsHostBotConnectors(modernReady))
+        assertTrue(HOST_FEATURE_BOT_CONNECTORS in deviceAgentFeatures(modernReady))
+
+        val legacyReady = buildJsonObject {
+            put("hostFeatures", buildJsonArray { add("device.features"); add(HOST_FEATURE_BOT) })
+            put("deviceFeatures", buildJsonArray { add(HOST_FEATURE_BOT) })
+        }
+        assertFalse(readyAdmitsHostBotConnectors(legacyReady))
+        assertFalse(HOST_FEATURE_BOT_CONNECTORS in deviceAgentFeatures(legacyReady))
+
+        val snap = requireNotNull(
+            parseHostBotSnapshot(
+                Json.parseToJsonElement(
+                    """
+                    {
+                      "revision": 12,
+                      "enabled": true,
+                      "botId": "default",
+                      "name": "Orbis Bot",
+                      "homeDir": "/tmp/bot",
+                      "status": "idle",
+                      "items": [],
+                      "bots": [{ "id": "default", "name": "Orbis Bot", "connectorCount": 2 }],
+                      "connectors": [
+                        {
+                          "id": "feishu-main",
+                          "kind": "feishu",
+                          "label": "研发飞书",
+                          "enabled": true,
+                          "status": "connected",
+                          "howToAsk": "在飞书私聊或群聊 @Bot",
+                          "hasSecrets": true,
+                          "configuredSecretKeys": ["appSecret"],
+                          "config": { "kind": "feishu", "domain": "feishu", "appId": "cli_123", "requireGroupMention": true },
+                          "access": { "ownerIds": ["ou_owner"], "whoCanAsk": ["*"], "nonOwnerDecisionMode": "manual" },
+                          "createdAt": 1,
+                          "updatedAt": 2
+                        }
+                      ]
+                    }
+                    """.trimIndent(),
+                ).jsonObject,
+            ),
+        )
+        assertEquals(2, snap.bots.first().connectorCount)
+        assertEquals(1, snap.connectors.size)
+        assertEquals("feishu-main", snap.connectors.first().id)
+        assertEquals(listOf("*"), snap.connectors.first().access.whoCanAsk)
+
+        val upsertBlankSecrets = buildHostBotConnectorUpsertPayload(
+            v = 19,
+            reqId = "host-bot:c1",
+            expectedRevision = 12,
+            config = buildJsonObject { put("kind", "email"); put("preset", "qq"); put("address", "u@qq.com") },
+            connectorId = "mail-qq",
+            secrets = mapOf("password" to "   "),
+        )
+        assertEquals("host.bot.connector.upsert", upsertBlankSecrets["type"]?.jsonPrimitive?.content)
+        assertNull(upsertBlankSecrets["secrets"])
+
+        val removePayload = buildHostBotConnectorRemovePayload(19, "host-bot:c2", 12, "mail-qq", "default")
+        assertEquals("host.bot.connector.remove", removePayload["type"]?.jsonPrimitive?.content)
+        assertEquals("mail-qq", removePayload["connectorId"]?.jsonPrimitive?.content)
+
+        val testPayload = buildHostBotConnectorTestPayload(19, "${BOT_CONNECTOR_TEST_PREFIX}1", connectorId = "mail-qq")
+        assertEquals("host.bot.connector.test", testPayload["type"]?.jsonPrimitive?.content)
+
+        val testWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.result",
+              "requestId": "${BOT_CONNECTOR_TEST_PREFIX}1",
+              "status": "applied",
+              "connectorTest": { "connectorId": "mail-qq", "kind": "email", "ok": true, "latencyMs": 142, "detail": "IMAP/SMTP OK" }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val reducedTest = requireNotNull(reduceHostBotWireMessage(RemoteState(connectorTestBusy = true), testWire, null, "err"))
+        assertFalse(reducedTest.nextState.connectorTestBusy)
+        assertEquals(true, reducedTest.nextState.connectorTestResult?.ok)
+        assertEquals(142, reducedTest.nextState.connectorTestResult?.latencyMs)
+
+        val webhookWire = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.result",
+              "requestId": "host-bot:wh1",
+              "status": "applied",
+              "generatedSigningSecret": "whsec_one_time_123"
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val reducedWh = requireNotNull(reduceHostBotWireMessage(RemoteState(), webhookWire, "host-bot:wh1", "err"))
+        assertEquals("whsec_one_time_123", reducedWh.nextState.generatedWebhookSecret)
+    }
+
     // Multi-engine Bot backends: parse engineKind & availableEngines with legacy fallback to "orbis".
     @Test
     fun parsesBotEngineKindAndAvailableEnginesWithOrbisDefaultFallback() {

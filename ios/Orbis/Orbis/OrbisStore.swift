@@ -1006,6 +1006,10 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsHostBot = false {
         didSet { if oldValue != supportsHostBot { markHomeMetadataChanged() } }
     }
+    @Published private(set) var supportsHostBotConnectors = false
+    @Published private(set) var connectorTestBusy = false
+    @Published private(set) var connectorTestResult: BotConnectorTestResultUi? = nil
+    @Published private(set) var generatedWebhookSecret: String? = nil
     @Published private(set) var selectedBotId: String = "default"
     private var botSnapshotsById: [String: HostBotSnapshotUi] = [:]
     private var prefetchedBotSnapshotIds: Set<String> = []
@@ -1146,6 +1150,10 @@ final class HostConnection: ObservableObject {
         sharedWorkspaceMutateReqId = nil
         cancelInitialBotRead()
         supportsHostBot = false
+        supportsHostBotConnectors = false
+        connectorTestBusy = false
+        connectorTestResult = nil
+        generatedWebhookSecret = nil
         selectedBotId = "default"
         botFolderTimeout?.cancel()
         botFolderSave = nil
@@ -4731,7 +4739,8 @@ final class HostConnection: ObservableObject {
                features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
-               features.contains(hostBotFeature) && !readyAdmitsHostBot(message))
+               features.contains(hostBotFeature) && !readyAdmitsHostBot(message) ||
+               features.contains(hostBotConnectorsFeature) && !readyAdmitsHostBotConnectors(message))
             if filtered, message["_orbisFilteredFallback"] == nil {
                 if filteredReady != nil { return }
                 let requested = deviceAgentFeatures(message)
@@ -4803,6 +4812,7 @@ final class HostConnection: ObservableObject {
                 botSnapshot = nil
             }
             supportsHostBot = botAdmitted
+            supportsHostBotConnectors = botAdmitted && readyAdmitsHostBotConnectors(message)
             if botAdmitted { refreshHostBot() }
             homeDirectoryReceived = true
             // Older empty directories cannot retire an APNs alert that arrived
@@ -5138,6 +5148,21 @@ final class HostConnection: ObservableObject {
                                     error: message["message"] as? String)
                 return
             }
+            if reqId.hasPrefix("host-bot-conn-test:") {
+                connectorTestBusy = false
+                if let testRes = parseBotConnectorTestResult(message["connectorTest"] as? [String: Any]) {
+                    connectorTestResult = testRes
+                } else {
+                    let ok = (message["status"] as? String) != "error"
+                    let msg = (message["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    connectorTestResult = BotConnectorTestResultUi(
+                        ok: ok,
+                        detail: msg.isEmpty ? (ok ? L10n.tr("连接测试通过") : L10n.tr("连接测试失败")) : msg,
+                        latencyMs: nil
+                    )
+                }
+                return
+            }
             let isOpen = reqId.hasPrefix("host-bot-open:")
             if isOpen {
                 // Late results must not reselect a Bot, clear a new draft, or end a newer request.
@@ -5177,6 +5202,10 @@ final class HostConnection: ObservableObject {
                 botError = nil
                 if reqId.hasPrefix("host-bot-dec:"), let note = errMessage, !note.isEmpty {
                     setActionFeedback(note)
+                }
+                if let genSecret = (message["generatedSigningSecret"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !genSecret.isEmpty {
+                    generatedWebhookSecret = genSecret
                 }
             }
             botLastResultStatus = status
@@ -7151,6 +7180,74 @@ final class HostConnection: ObservableObject {
             return
         }
         scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
+    }
+
+    func upsertBotConnector(_ connector: [String: Any]) {
+        guard connection == .secured, supportsHostBot, supportsHostBotConnectors else { return }
+        botBusy = true
+        botError = nil
+        let reqId = "host-bot-conn-upsert:" + UUID().uuidString
+        let payload = buildHostBotConnectorUpsertMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: reqId,
+            botId: selectedBotId,
+            connector: connector
+        )
+        if !transport.send(payload) {
+            botBusy = false
+            return
+        }
+        scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
+    }
+
+    func removeBotConnector(_ connectorId: String) {
+        guard connection == .secured, supportsHostBot, supportsHostBotConnectors else { return }
+        botBusy = true
+        botError = nil
+        let reqId = "host-bot-conn-remove:" + UUID().uuidString
+        let payload = buildHostBotConnectorRemoveMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: reqId,
+            connectorId: connectorId,
+            botId: selectedBotId
+        )
+        if !transport.send(payload) {
+            botBusy = false
+            return
+        }
+        scheduleBotRequestTimeout(reqId, nanoseconds: botControlTimeoutNanoseconds, timeoutMessage: L10n.tr("操作未完成，请稍后重试"))
+    }
+
+    func testBotConnector(connectorId: String? = nil, connector: [String: Any]? = nil) {
+        guard connection == .secured, supportsHostBot, supportsHostBotConnectors else { return }
+        connectorTestBusy = true
+        connectorTestResult = nil
+        let reqId = "host-bot-conn-test:" + UUID().uuidString
+        let payload = buildHostBotConnectorTestMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: reqId,
+            botId: selectedBotId,
+            connectorId: connectorId,
+            connector: connector
+        )
+        if !transport.send(payload) {
+            connectorTestBusy = false
+            return
+        }
+        Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
+            guard let self, self.connectorTestBusy else { return }
+            self.connectorTestBusy = false
+            self.connectorTestResult = BotConnectorTestResultUi(ok: false, detail: L10n.tr("连接测试超时，请稍后重试"), latencyMs: nil)
+        }
+    }
+
+    func clearConnectorTestResult() {
+        connectorTestResult = nil
+    }
+
+    func dismissGeneratedWebhookSecret() {
+        generatedWebhookSecret = nil
     }
 
     func botFolderTarget(runtimeId: String?) -> BotFolderTarget? {

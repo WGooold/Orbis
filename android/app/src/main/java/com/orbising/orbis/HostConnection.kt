@@ -1983,6 +1983,75 @@ internal class HostConnection(
         }
     }
 
+    fun upsertBotConnector(
+        expectedRevision: Int,
+        config: JsonObject,
+        connectorId: String? = null,
+        label: String? = null,
+        enabled: Boolean? = null,
+        access: BotConnectorAccessPolicyUi? = null,
+        secrets: Map<String, String?>? = null,
+        rotateSigningSecret: Boolean = false,
+    ) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBotConnectors) return
+        val reqId = "host-bot:${connectionRequestId()}"
+        updateState { botRequests.begin(it, reqId) }
+        val sent = relay.sendDeviceMessage(
+            buildHostBotConnectorUpsertPayload(
+                PROTOCOL_VERSION, reqId, expectedRevision, config,
+                connectorId, label, enabled, access, secrets, rotateSigningSecret, selectedBotId,
+            ),
+        )
+        if (!sent) updateState { botRequests.finish(it, reqId, L10n.tr("发送渠道配置失败")) }
+    }
+
+    fun removeBotConnector(expectedRevision: Int, connectorId: String) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBotConnectors || connectorId.isBlank()) return
+        val reqId = "host-bot:${connectionRequestId()}"
+        updateState { botRequests.begin(it, reqId) }
+        val sent = relay.sendDeviceMessage(
+            buildHostBotConnectorRemovePayload(PROTOCOL_VERSION, reqId, expectedRevision, connectorId, selectedBotId),
+        )
+        if (!sent) updateState { botRequests.finish(it, reqId, L10n.tr("删除渠道失败")) }
+    }
+
+    fun testBotConnector(
+        connectorId: String? = null,
+        config: JsonObject? = null,
+        secrets: Map<String, String?>? = null,
+    ) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBotConnectors) return
+        val reqId = "$BOT_CONNECTOR_TEST_PREFIX${connectionRequestId()}"
+        updateState { it.copy(connectorTestBusy = true, connectorTestResult = null) }
+        val sent = relay.sendDeviceMessage(
+            buildHostBotConnectorTestPayload(PROTOCOL_VERSION, reqId, connectorId, config, secrets, selectedBotId),
+        )
+        if (!sent) {
+            updateState {
+                it.copy(
+                    connectorTestBusy = false,
+                    connectorTestResult = BotConnectorTestResultUi(
+                        kind = "unknown",
+                        ok = false,
+                        latencyMs = 0,
+                        detail = L10n.tr("无法发送测试请求"),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun clearConnectorTestResult() {
+        updateState { it.copy(connectorTestBusy = false, connectorTestResult = null) }
+    }
+
+    fun dismissGeneratedWebhookSecret() {
+        updateState { it.copy(generatedWebhookSecret = null) }
+    }
+
     fun refreshDiagnostics(cursor: String? = null) {
         val current = mutableState.value
         if (current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
@@ -4662,11 +4731,13 @@ internal class HostConnection(
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
                     val supportsBot = readyAdmitsHostBot(incomingMessage)
+                    val supportsBotConnectors = supportsBot && readyAdmitsHostBotConnectors(incomingMessage)
                     updateState {
                         it.copy(
                             supportsHostResources = supportsResources,
                             supportsSharedWorkspace = supportsWorkspace,
                             supportsHostBot = supportsBot,
+                            supportsHostBotConnectors = supportsBotConnectors,
                         )
                     }
                     prefetchedBotSnapshotIds.clear()
