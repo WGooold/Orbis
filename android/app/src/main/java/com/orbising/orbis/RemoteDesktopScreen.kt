@@ -1,8 +1,12 @@
 package com.orbising.orbis
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.SurfaceTexture
 import android.os.SystemClock
 import android.view.Surface
@@ -33,11 +37,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.rounded.Backspace
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -63,6 +72,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -80,10 +90,17 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -105,12 +122,82 @@ internal fun RemoteDesktopScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val haptic = LocalHapticFeedback.current
 
-    var displaySheetOpen by remember { mutableStateOf(false) }
-    var qualitySheetOpen by remember { mutableStateOf(false) }
+    var settingsSheetOpen by remember { mutableStateOf(false) }
     var clipboardSheetOpen by remember { mutableStateOf(false) }
+    var gestureGuideOpen by remember { mutableStateOf(false) }
+    var immersiveRequested by remember { mutableStateOf(false) }
+    var hudVisible by remember { mutableStateOf(true) }
     var imeBarOpen by remember { mutableStateOf(false) }
     var imeText by remember { mutableStateOf("") }
     var inlineBanner by remember { mutableStateOf<String?>(null) }
+
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val isImmersive = isLandscape || immersiveRequested
+    val hostActivity = remember(context) { context.findHostActivity() }
+
+    DisposableEffect(hostActivity) {
+        onDispose {
+            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
+
+    LaunchedEffect(isImmersive, hudVisible, imeBarOpen, settingsSheetOpen, gestureGuideOpen) {
+        if (isImmersive && hudVisible && !imeBarOpen && !settingsSheetOpen && !gestureGuideOpen) {
+            delay(4500L)
+            hudVisible = false
+        }
+    }
+
+    val toggleImmersive: () -> Unit = {
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        if (isImmersive) {
+            immersiveRequested = false
+            hudVisible = true
+            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            immersiveRequested = true
+            hudVisible = true
+            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
+    val toggleControl: () -> Unit = {
+        val c = controller
+        if (c != null) {
+            val next = !ui.controlEnabled
+            val ok = c.setControlEnabled(next)
+            if (ok) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                if (next && ui.hostState?.permissions?.accessibility == "denied") {
+                    inlineBanner = L10n.tr("需要在电脑系统设置中授予辅助功能权限")
+                } else {
+                    inlineBanner = null
+                }
+            }
+        }
+    }
+
+    val sendRightClick: () -> Unit = {
+        val c = controller
+        if (c != null && ui.controlEnabled) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            val normX = remoteCursor?.normX?.toDouble() ?: 500.0
+            val normY = remoteCursor?.normY?.toDouble() ?: 500.0
+            c.sendInputEvents(
+                listOf(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "click",
+                        button = "right",
+                        displayId = ui.activeDisplay?.id,
+                        normX = normX,
+                        normY = normY,
+                    ),
+                ),
+                clearStickyAfter = true,
+            )
+        }
+    }
 
     LaunchedEffect(ui.clipboardNotice) {
         val notice = ui.clipboardNotice ?: return@LaunchedEffect
@@ -173,176 +260,349 @@ internal fun RemoteDesktopScreen(
         pathLabel
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.surface,
-        topBar = {
-            RemoteDesktopTopBar(
-                hostName = state.hostName ?: L10n.tr("电脑"),
-                activeDisplay = activeDisplay,
-                displayCount = displays.size,
-                badgeText = badgeText,
-                streaming = ui.streaming,
-                connecting = ui.connecting,
-                connected = connected && supported,
-                controlEnabled = ui.controlEnabled,
-                quality = ui.quality,
-                onBack = onBack,
-                onOpenDisplayPicker = { if (displays.size > 1) displaySheetOpen = true },
-                onToggleControl = {
-                    val c = controller ?: return@RemoteDesktopTopBar
-                    val next = !ui.controlEnabled
-                    val ok = c.setControlEnabled(next)
-                    if (ok) {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        if (next && hostState?.permissions?.accessibility == "denied") {
-                            inlineBanner = L10n.tr("需要在电脑系统设置中授予辅助功能权限")
-                        } else {
-                            inlineBanner = null
-                        }
-                    }
-                },
-                onOpenQualityPicker = { qualitySheetOpen = true },
-            )
-        },
-    ) { padding ->
-        Column(
+    if (isImmersive) {
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
+                .background(Color(0xFF0D1016))
                 .imePadding()
                 .testTag("remote-desktop-screen"),
         ) {
-            val notice = inlineBanner
-            if (!notice.isNullOrBlank()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(palette.warning.copy(alpha = 0.14f))
-                        .clickable { inlineBanner = null }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(
-                        OrbisSymbols.Warning,
-                        contentDescription = null,
-                        tint = palette.warning,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        notice,
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Icon(
-                        OrbisSymbols.Close,
-                        contentDescription = L10n.tr("关闭"),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
+            val emptyState = resolveRemoteDesktopBlocker(
+                connected = connected,
+                supported = supported,
+                ui = ui,
+            )
+            if (emptyState != null) {
+                RemoteDesktopEmptyCard(
+                    blocker = emptyState,
+                    onRetry = {
+                        inlineBanner = null
+                        controller?.startOrResumeSession()
+                    },
+                )
+            } else {
+                RemoteDesktopViewport(
+                    ui = ui,
+                    remoteCursor = remoteCursor,
+                    jpegBitmap = jpegBitmap,
+                    controller = controller,
+                    isImmersive = true,
+                    gestureGuideOpen = gestureGuideOpen,
+                    onToggleGestureGuide = { gestureGuideOpen = !gestureGuideOpen },
+                )
             }
 
+            // Floating translucent top HUD or minimal restore grabber
             Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .padding(top = 8.dp, start = 12.dp, end = 12.dp),
             ) {
-                val emptyState = resolveRemoteDesktopBlocker(
-                    connected = connected,
-                    supported = supported,
-                    ui = ui,
-                )
-                if (emptyState != null) {
-                    RemoteDesktopEmptyCard(
-                        blocker = emptyState,
-                        onRetry = {
-                            inlineBanner = null
-                            controller?.startOrResumeSession()
-                        },
-                    )
-                } else {
-                    RemoteDesktopViewport(
-                        ui = ui,
-                        remoteCursor = remoteCursor,
-                        jpegBitmap = jpegBitmap,
-                        controller = controller,
-                    )
-                }
-            }
-
-            AnimatedVisibility(
-                visible = ui.controlEnabled && connected && supported,
-                enter = fadeIn() + expandVertically(),
-                exit = fadeOut() + shrinkVertically(),
-            ) {
-                RemoteDesktopControlDock(
-                    ui = ui,
-                    isMacHost = isMacHost,
-                    imeBarOpen = imeBarOpen,
-                    imeText = imeText,
-                    onImeTextChange = { imeText = it },
-                    onToggleImeBar = { imeBarOpen = !imeBarOpen },
-                    onSendImeText = {
-                        if (imeText.isNotEmpty()) {
-                            controller?.sendUnicodeText(imeText)
-                            imeText = ""
-                        }
-                    },
-                    onOpenClipboard = { clipboardSheetOpen = true },
-                    onSelectPointerMode = { mode ->
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        controller?.setPointerMode(mode)
-                    },
-                    onToggleModifier = { mod ->
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        controller?.toggleStickyModifier(mod)
-                    },
-                    onPressKey = { key, extraMods, consumeSticky ->
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        controller?.sendKeyPress(key, extraMods, consumeSticky)
-                    },
-                )
-            }
-        }
-    }
-
-    if (displaySheetOpen && displays.isNotEmpty()) {
-        OrbisChoiceSheet(
-            title = L10n.tr("选择显示器"),
-            onDismiss = { displaySheetOpen = false },
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                displays.forEach { disp ->
-                    val resolution = "${disp.width}×${disp.height}"
-                    val subtitle = if (disp.isPrimary) "$resolution · ${L10n.tr("主屏幕")}" else resolution
-                    ChoiceRow(
-                        title = disp.name,
-                        sub = subtitle,
-                        selected = disp.id == activeDisplay?.id,
-                        tag = "remote-desktop-display-${disp.id}",
-                        dismissOnSelect = true,
+                if (hudVisible) {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0xD812161F))
+                            .border(1.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        controller?.selectDisplay(disp.id)
-                        displaySheetOpen = false
+                        ImmersiveHudIconButton(
+                            icon = OrbisSymbols.ArrowBack,
+                            contentDescription = L10n.tr("返回"),
+                            onClick = onBack,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.1f))
+                                .clickable { settingsSheetOpen = true }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, ui.connecting)
+                            Text(
+                                badgeText,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                maxLines = 1,
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (ui.controlEnabled) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.12f))
+                                .clickable(enabled = connected && supported, onClick = toggleControl)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                if (ui.controlEnabled) L10n.tr("操控中") else L10n.tr("仅查看"),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White,
+                                maxLines = 1,
+                            )
+                        }
+                        if (ui.controlEnabled) {
+                            ImmersiveHudIconButton(
+                                icon = Icons.Rounded.Mouse,
+                                contentDescription = L10n.tr("右键"),
+                                onClick = sendRightClick,
+                            )
+                            ImmersiveHudIconButton(
+                                icon = if (imeBarOpen) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
+                                contentDescription = L10n.tr("键盘"),
+                                active = imeBarOpen,
+                                onClick = { imeBarOpen = !imeBarOpen },
+                            )
+                            ImmersiveHudIconButton(
+                                icon = OrbisSymbols.ContentCopy,
+                                contentDescription = L10n.tr("剪贴板"),
+                                onClick = { clipboardSheetOpen = true },
+                            )
+                        }
+                        ImmersiveHudIconButton(
+                            icon = Icons.Rounded.FullscreenExit,
+                            contentDescription = L10n.tr("退出全屏"),
+                            onClick = toggleImmersive,
+                        )
+                        ImmersiveHudIconButton(
+                            icon = Icons.Rounded.KeyboardArrowUp,
+                            contentDescription = L10n.tr("收起工具栏"),
+                            onClick = { hudVisible = false },
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(Color(0xB812161F))
+                            .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                            .clickable { hudVisible = true }
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, false)
+                        Box(
+                            Modifier
+                                .size(width = 24.dp, height = 3.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.65f)),
+                        )
                     }
                 }
             }
+
+            if (ui.controlEnabled && imeBarOpen && connected && supported) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .background(Color(0xDC12161F)),
+                ) {
+                    RemoteDesktopControlDock(
+                        ui = ui,
+                        isMacHost = isMacHost,
+                        imeBarOpen = imeBarOpen,
+                        imeText = imeText,
+                        onImeTextChange = { imeText = it },
+                        onToggleImeBar = { imeBarOpen = !imeBarOpen },
+                        onSendImeText = {
+                            if (imeText.isNotEmpty()) {
+                                controller?.sendUnicodeText(imeText)
+                                imeText = ""
+                            }
+                        },
+                        onRightClick = sendRightClick,
+                        onToggleLandscape = toggleImmersive,
+                        onOpenClipboard = { clipboardSheetOpen = true },
+                        onSelectPointerMode = { mode ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.setPointerMode(mode)
+                        },
+                        onToggleModifier = { mod ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.toggleStickyModifier(mod)
+                        },
+                        onPressKey = { key, extraMods, consumeSticky ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.sendKeyPress(key, extraMods, consumeSticky)
+                        },
+                    )
+                }
+            }
+        }
+    } else {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.surface,
+            topBar = {
+                RemoteDesktopTopBar(
+                    hostName = state.hostName ?: L10n.tr("电脑"),
+                    activeDisplay = activeDisplay,
+                    displayCount = displays.size,
+                    badgeText = badgeText,
+                    streaming = ui.streaming,
+                    connecting = ui.connecting,
+                    connected = connected && supported,
+                    controlEnabled = ui.controlEnabled,
+                    onBack = onBack,
+                    onOpenSettings = { settingsSheetOpen = true },
+                    onToggleControl = toggleControl,
+                    onToggleFullscreen = toggleImmersive,
+                )
+            },
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .imePadding()
+                    .testTag("remote-desktop-screen"),
+            ) {
+                val notice = inlineBanner
+                if (!notice.isNullOrBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.warning.copy(alpha = 0.14f))
+                            .clickable { inlineBanner = null }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            OrbisSymbols.Warning,
+                            contentDescription = null,
+                            tint = palette.warning,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            notice,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            OrbisSymbols.Close,
+                            contentDescription = L10n.tr("关闭"),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    val emptyState = resolveRemoteDesktopBlocker(
+                        connected = connected,
+                        supported = supported,
+                        ui = ui,
+                    )
+                    if (emptyState != null) {
+                        RemoteDesktopEmptyCard(
+                            blocker = emptyState,
+                            onRetry = {
+                                inlineBanner = null
+                                controller?.startOrResumeSession()
+                            },
+                        )
+                    } else {
+                        RemoteDesktopViewport(
+                            ui = ui,
+                            remoteCursor = remoteCursor,
+                            jpegBitmap = jpegBitmap,
+                            controller = controller,
+                            isImmersive = false,
+                            gestureGuideOpen = gestureGuideOpen,
+                            onToggleGestureGuide = { gestureGuideOpen = !gestureGuideOpen },
+                        )
+                    }
+                }
+
+                AnimatedVisibility(
+                    visible = ui.controlEnabled && connected && supported,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    RemoteDesktopControlDock(
+                        ui = ui,
+                        isMacHost = isMacHost,
+                        imeBarOpen = imeBarOpen,
+                        imeText = imeText,
+                        onImeTextChange = { imeText = it },
+                        onToggleImeBar = { imeBarOpen = !imeBarOpen },
+                        onSendImeText = {
+                            if (imeText.isNotEmpty()) {
+                                controller?.sendUnicodeText(imeText)
+                                imeText = ""
+                            }
+                        },
+                        onRightClick = sendRightClick,
+                        onToggleLandscape = toggleImmersive,
+                        onOpenClipboard = { clipboardSheetOpen = true },
+                        onSelectPointerMode = { mode ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.setPointerMode(mode)
+                        },
+                        onToggleModifier = { mod ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.toggleStickyModifier(mod)
+                        },
+                        onPressKey = { key, extraMods, consumeSticky ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.sendKeyPress(key, extraMods, consumeSticky)
+                        },
+                    )
+                }
+            }
         }
     }
 
-    if (qualitySheetOpen) {
+    if (settingsSheetOpen) {
         OrbisChoiceSheet(
-            title = L10n.tr("画质档位"),
-            onDismiss = { qualitySheetOpen = false },
+            title = L10n.tr("远程桌面设置"),
+            onDismiss = { settingsSheetOpen = false },
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (displays.isNotEmpty()) {
+                    Text(
+                        L10n.tr("选择显示器"),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    displays.forEach { disp ->
+                        val resolution = "${disp.width}×${disp.height}"
+                        val subtitle = if (disp.isPrimary) "$resolution · ${L10n.tr("主屏幕")}" else resolution
+                        ChoiceRow(
+                            title = disp.name,
+                            sub = subtitle,
+                            selected = disp.id == activeDisplay?.id,
+                            tag = "remote-desktop-display-${disp.id}",
+                            dismissOnSelect = false,
+                        ) {
+                            controller?.selectDisplay(disp.id)
+                        }
+                    }
+                }
+
+                Text(
+                    L10n.tr("画质档位"),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 listOf(
                     RemoteDesktopQualityPreset.Auto to L10n.tr("自动"),
                     RemoteDesktopQualityPreset.Sharp to L10n.tr("清晰"),
@@ -353,12 +613,22 @@ internal fun RemoteDesktopScreen(
                         sub = "",
                         selected = ui.quality == preset,
                         tag = "remote-desktop-quality-${preset.wireValue}",
-                        dismissOnSelect = true,
+                        dismissOnSelect = false,
                     ) {
                         controller?.selectQuality(preset)
-                        qualitySheetOpen = false
                     }
                 }
+
+                NeumorphActionButton(
+                    text = "${L10n.tr("重新连接")} · $badgeText",
+                    icon = OrbisSymbols.Refresh,
+                    enabled = connected && supported,
+                    modifier = Modifier.fillMaxWidth().testTag("remote-desktop-settings-reconnect"),
+                    onClick = {
+                        settingsSheetOpen = false
+                        controller?.startOrResumeSession()
+                    },
+                )
             }
         }
     }
@@ -419,6 +689,30 @@ internal fun RemoteDesktopScreen(
 }
 
 @Composable
+private fun ImmersiveHudIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(if (active) Color.White.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.1f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            icon,
+            contentDescription = contentDescription,
+            tint = Color.White,
+            modifier = Modifier.size(16.dp),
+        )
+    }
+}
+
+@Composable
 private fun RemoteDesktopTopBar(
     hostName: String,
     activeDisplay: RemoteDesktopDisplayUi?,
@@ -428,18 +722,12 @@ private fun RemoteDesktopTopBar(
     connecting: Boolean,
     connected: Boolean,
     controlEnabled: Boolean,
-    quality: RemoteDesktopQualityPreset,
     onBack: () -> Unit,
-    onOpenDisplayPicker: () -> Unit,
+    onOpenSettings: () -> Unit,
     onToggleControl: () -> Unit,
-    onOpenQualityPicker: () -> Unit,
+    onToggleFullscreen: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
-    val qualityLabel = when (quality) {
-        RemoteDesktopQualityPreset.Auto -> L10n.tr("自动")
-        RemoteDesktopQualityPreset.Sharp -> L10n.tr("清晰")
-        RemoteDesktopQualityPreset.Fluency -> L10n.tr("流畅")
-    }
     val displayLabel = when {
         activeDisplay != null && displayCount > 1 -> activeDisplay.name
         else -> hostName
@@ -461,21 +749,17 @@ private fun RemoteDesktopTopBar(
             compact = true,
         )
 
-        // Computer / Display selector pill
+        // Unified Host / Display & Live Transport Pill
         Box(
             modifier = Modifier
                 .weight(1f)
                 .heightIn(min = RemoteUi.TouchTarget)
                 .testTag("remote-desktop-display-pill")
-                .then(
-                    if (displayCount > 1) {
-                        Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Button,
-                            onClick = onOpenDisplayPicker,
-                        )
-                    } else Modifier,
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    role = Role.Button,
+                    onClick = onOpenSettings,
                 ),
             contentAlignment = Alignment.CenterStart,
         ) {
@@ -483,19 +767,19 @@ private fun RemoteDesktopTopBar(
                 shape = CircleShape,
                 shadowScale = 0.4f,
             ) {
+                val dotColor = when {
+                    !connected -> palette.danger
+                    streaming -> palette.success
+                    else -> palette.warning
+                }
                 Row(
                     modifier = Modifier
-                        .heightIn(min = 36.dp)
+                        .heightIn(min = 38.dp)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Icon(
-                        OrbisSymbols.Computer,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp),
-                    )
+                    NeumorphStatusDot(dotColor, connecting && connected)
                     Text(
                         displayLabel,
                         modifier = Modifier.weight(1f, fill = false),
@@ -503,44 +787,21 @@ private fun RemoteDesktopTopBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (displayCount > 1) {
-                        Icon(
-                            OrbisSymbols.KeyboardArrowDown,
-                            contentDescription = L10n.tr("选择显示器"),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
+                    Text(
+                        badgeText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.testTag("remote-desktop-transport-badge"),
+                    )
+                    Icon(
+                        OrbisSymbols.KeyboardArrowDown,
+                        contentDescription = L10n.tr("远程桌面设置"),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
-            }
-        }
-
-        // Live transport & codec status pill
-        NeumorphSurface(
-            shape = CircleShape,
-            shadowScale = 0.4f,
-            modifier = Modifier.testTag("remote-desktop-transport-badge"),
-        ) {
-            val dotColor = when {
-                !connected -> palette.danger
-                streaming -> palette.success
-                else -> palette.warning
-            }
-            Row(
-                modifier = Modifier
-                    .heightIn(min = 32.dp)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-                NeumorphStatusDot(dotColor, connecting && connected)
-                Text(
-                    badgeText,
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    softWrap = false,
-                )
             }
         }
 
@@ -554,14 +815,12 @@ private fun RemoteDesktopTopBar(
             onClick = onToggleControl,
         )
 
-        // Quality preset pill
-        CompactTopPillButton(
-            text = qualityLabel,
-            icon = OrbisSymbols.Tune,
-            active = quality != RemoteDesktopQualityPreset.Auto,
-            enabled = connected,
-            tag = "remote-desktop-quality-button",
-            onClick = onOpenQualityPicker,
+        NeumorphIconButton(
+            onClick = onToggleFullscreen,
+            icon = Icons.Rounded.Fullscreen,
+            contentDescription = L10n.tr("全屏"),
+            compact = true,
+            modifier = Modifier.testTag("remote-desktop-fullscreen-button"),
         )
     }
 }
@@ -729,6 +988,9 @@ private fun RemoteDesktopViewport(
     remoteCursor: RemoteDesktopCursorStateUi?,
     jpegBitmap: androidx.compose.ui.graphics.ImageBitmap?,
     controller: RemoteDesktopController?,
+    isImmersive: Boolean,
+    gestureGuideOpen: Boolean,
+    onToggleGestureGuide: () -> Unit,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -771,12 +1033,17 @@ private fun RemoteDesktopViewport(
     val currentController by rememberUpdatedState(controller)
     val doubleTapRadiusPx = with(density) { 36.dp.toPx() }
 
+    val viewportShape = if (isImmersive) RoundedCornerShape(0.dp) else RoundedCornerShape(20.dp)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(20.dp))
+            .clip(viewportShape)
             .background(Color(0xFF101318))
-            .border(1.dp, LocalOrbisPalette.current.hairline.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
+            .then(
+                if (isImmersive) Modifier
+                else Modifier.border(1.dp, LocalOrbisPalette.current.hairline.copy(alpha = 0.5f), viewportShape),
+            )
             .clipToBounds()
             .contentOwnsHorizontalDrag(enabled = true)
             .onSizeChanged { nextSize ->
@@ -1297,11 +1564,60 @@ private fun RemoteDesktopViewport(
             }
         }
 
+        // Floating gesture guide button (when controlling in portrait)
+        if (!isImmersive && ui.controlEnabled) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xCC12161F))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .clickable(onClick = onToggleGestureGuide)
+                    .testTag("remote-desktop-gesture-guide-toggle"),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    if (gestureGuideOpen) OrbisSymbols.Close else Icons.Rounded.HelpOutline,
+                    contentDescription = L10n.tr("手势说明"),
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        if (gestureGuideOpen) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(16.dp)
+                    .widthIn(max = 310.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xEB12161F))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(16.dp))
+                    .clickable(onClick = onToggleGestureGuide)
+                    .padding(14.dp)
+                    .testTag("remote-desktop-gesture-guide"),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    L10n.tr("手势说明"),
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = Color.White,
+                )
+                Text(L10n.tr("单指滑动移动光标，轻点左键"), style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.86f))
+                Text(L10n.tr("双击拖动可拖拽窗口或选中文本"), style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.86f))
+                Text(L10n.tr("双指滑动滚轮，捏合缩放画面"), style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.86f))
+                Text(L10n.tr("双指轻点或长按触发右键"), style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.86f))
+            }
+        }
+
         // Floating zoom indicator pill (tap to reset to 1.0x)
         if (zoomScale > 1.02f) {
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .align(Alignment.BottomStart)
                     .padding(10.dp)
                     .clip(CircleShape)
                     .background(Color(0xCC1B2028))
@@ -1391,6 +1707,8 @@ private fun RemoteDesktopControlDock(
     onImeTextChange: (String) -> Unit,
     onToggleImeBar: () -> Unit,
     onSendImeText: () -> Unit,
+    onRightClick: () -> Unit,
+    onToggleLandscape: () -> Unit,
     onOpenClipboard: () -> Unit,
     onSelectPointerMode: (RemoteDesktopPointerMode) -> Unit,
     onToggleModifier: (RemoteDesktopModifier) -> Unit,
@@ -1513,6 +1831,14 @@ private fun RemoteDesktopControlDock(
             }
 
             Spacer(Modifier.weight(1f))
+
+            DockToolButton(
+                label = L10n.tr("右键"),
+                icon = Icons.Rounded.Mouse,
+                active = false,
+                tag = "remote-desktop-right-click",
+                onClick = onRightClick,
+            )
 
             DockToolButton(
                 label = L10n.tr("键盘"),

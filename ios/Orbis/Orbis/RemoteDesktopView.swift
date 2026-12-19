@@ -5,16 +5,31 @@ import AVFoundation
 
 struct RemoteDesktopView: View {
     @EnvironmentObject private var store: OrbisStore
-    var body: some View {
-        RemoteDesktopSessionContent(store: store, desktop: store.remoteDesktop, onBack: onBack)
-    }
     let onBack: () -> Void
+    var previewMode: Bool = false
+    var previewDesktop: RemoteDesktopController? = nil
+    var initialImmersive: Bool = false
+    var initialSettingsOpen: Bool = false
+    var initialGesturesOpen: Bool = false
+
+    var body: some View {
+        RemoteDesktopSessionContent(
+            store: store,
+            desktop: previewDesktop ?? store.remoteDesktop,
+            onBack: onBack,
+            previewMode: previewMode,
+            initialImmersive: initialImmersive,
+            initialSettingsOpen: initialSettingsOpen,
+            initialGesturesOpen: initialGesturesOpen
+        )
+    }
 }
 
 private struct RemoteDesktopSessionContent: View {
     @ObservedObject var store: OrbisStore
     @ObservedObject var desktop: RemoteDesktopController
     let onBack: () -> Void
+    let previewMode: Bool
 
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
@@ -23,44 +38,87 @@ private struct RemoteDesktopSessionContent: View {
     @State private var zoomScale: CGFloat = 1.0
     @State private var resetZoomToken: Int = 0
     @State private var keyboardBarVisible = false
+    @State private var fullscreenKeysVisible = false
     @State private var unicodeTextDraft = ""
+    @State private var immersiveRequested: Bool
+    @State private var hudVisible = true
+    @State private var hudAutoHideTask: Task<Void, Never>?
+    @State private var settingsSheetOpen: Bool
+    @State private var gestureGuideVisible: Bool
     @FocusState private var unicodeInputFocused: Bool
 
-    private var connected: Bool { store.connection == .secured }
+    init(
+        store: OrbisStore,
+        desktop: RemoteDesktopController,
+        onBack: @escaping () -> Void,
+        previewMode: Bool = false,
+        initialImmersive: Bool = false,
+        initialSettingsOpen: Bool = false,
+        initialGesturesOpen: Bool = false
+    ) {
+        self.store = store
+        self.desktop = desktop
+        self.onBack = onBack
+        self.previewMode = previewMode
+        _immersiveRequested = State(initialValue: initialImmersive)
+        _settingsSheetOpen = State(initialValue: initialSettingsOpen)
+        _gestureGuideVisible = State(initialValue: initialGesturesOpen)
+    }
+
+    private var connected: Bool { previewMode || store.connection == .secured }
+    private var desktopSupported: Bool { previewMode || store.supportsRemoteDesktop }
     private var platform: String { desktop.stateSnapshot?.platform ?? "darwin" }
+    private var hostTitle: String {
+        if let displays = desktop.stateSnapshot?.displays, displays.count > 1, let active = desktop.activeDisplay {
+            return active.name
+        }
+        return store.selectedHost?.hostName ?? desktop.activeDisplay?.name ?? L10n.tr("电脑")
+    }
 
     var body: some View {
         let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
 
-        VStack(spacing: 0) {
-            headerBar(palette: palette)
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            let isImmersive = isLandscape || immersiveRequested
 
-            if let err = desktop.statusError, !err.isEmpty {
-                statusNoticeBar(text: err, palette: palette)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+            ZStack {
+                if isImmersive {
+                    immersiveLayout(palette: palette, isLandscape: isLandscape)
+                } else {
+                    portraitLayout(palette: palette)
+                }
             }
-
-            canvasArea(palette: palette)
-                .padding(.horizontal, 12)
-                .padding(.bottom, desktop.controlEnabled ? 8 : 12)
-
-            if desktop.controlEnabled && connected && store.supportsRemoteDesktop {
-                controlDock(palette: palette)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background((isImmersive ? Color(hex: 0x0D1016) : palette.base).ignoresSafeArea())
+            .statusBarHidden(isImmersive)
+            .onChange(of: isImmersive) { _, next in
+                if next {
+                    hudVisible = true
+                    scheduleHudAutoHide()
+                } else {
+                    hudAutoHideTask?.cancel()
+                    hudVisible = true
+                    fullscreenKeysVisible = false
+                }
             }
         }
-        .background(palette.base.ignoresSafeArea())
         .accessibilityIdentifier("remote-desktop-view")
-        .orbisTaskAfterArrival(id: "\(store.selectedHostId ?? "")|\(connected)|\(store.supportsRemoteDesktop)|\(scenePhase == .active)") {
-            guard connected, store.supportsRemoteDesktop, scenePhase == .active else { return }
+        .sheet(isPresented: $settingsSheetOpen) {
+            settingsSheet(palette: palette)
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+        }
+        .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
+            guard !previewMode else { return }
+            guard connected, desktopSupported, scenePhase == .active else { return }
             desktop.readState()
             if desktop.activeSessionId == nil {
                 _ = desktop.startSession()
             }
         }
         .onChange(of: scenePhase) { _, nextPhase in
+            guard !previewMode else { return }
             if nextPhase != .active {
                 unicodeInputFocused = false
                 keyboardBarVisible = false
@@ -68,92 +126,386 @@ private struct RemoteDesktopSessionContent: View {
             }
         }
         .onDisappear {
+            hudAutoHideTask?.cancel()
             unicodeInputFocused = false
-            desktop.stopSession()
+            restoreOrientationPreference()
+            if !previewMode {
+                desktop.stopSession()
+            }
         }
     }
 
     private func leavePage() {
+        hudAutoHideTask?.cancel()
         unicodeInputFocused = false
-        desktop.stopSession()
+        restoreOrientationPreference()
+        if !previewMode {
+            desktop.stopSession()
+        }
         onBack()
     }
 
-    // MARK: - Header
+    private func toggleImmersive(currentIsLandscape: Bool) {
+        OrbisHaptics.selectionChanged()
+        if immersiveRequested || currentIsLandscape {
+            immersiveRequested = false
+            requestOrientation(.portrait)
+        } else {
+            immersiveRequested = true
+            hudVisible = true
+            requestOrientation(.landscapeRight)
+            scheduleHudAutoHide()
+        }
+    }
+
+    private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
+        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+    }
+
+    private func restoreOrientationPreference() {
+        requestOrientation(.allButUpsideDown)
+    }
+
+    private func scheduleHudAutoHide() {
+        hudAutoHideTask?.cancel()
+        guard !previewMode else { return }
+        hudAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4.5))
+            guard !Task.isCancelled, !keyboardBarVisible, !fullscreenKeysVisible, !settingsSheetOpen, !gestureGuideVisible else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                hudVisible = false
+            }
+        }
+    }
+
+    private func revealHud() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            hudVisible = true
+        }
+        scheduleHudAutoHide()
+    }
+
+    // MARK: - Portrait Workspace Layout
 
     @ViewBuilder
-    private func headerBar(palette: OrbisPalette) -> some View {
+    private func portraitLayout(palette: OrbisPalette) -> some View {
+        VStack(spacing: 0) {
+            portraitHeaderBar(palette: palette)
+
+            if let err = desktop.statusError, !err.isEmpty {
+                statusNoticeBar(text: err, palette: palette)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+            }
+
+            canvasArea(palette: palette, isImmersive: false)
+                .padding(.horizontal, 12)
+                .padding(.bottom, desktop.controlEnabled ? 8 : 12)
+
+            if desktop.controlEnabled && connected && desktopSupported {
+                portraitControlDock(palette: palette)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func portraitHeaderBar(palette: OrbisPalette) -> some View {
         HStack(spacing: 8) {
             OrbisIconButton(symbol: "arrow.left", label: L10n.tr("返回"), action: leavePage)
                 .accessibilityIdentifier("remote-desktop-back")
 
-            if let displays = desktop.stateSnapshot?.displays, displays.count > 1 {
-                displayMenuPill(displays: displays, palette: palette)
+            // Unified Host / Display & Live Transport Pill (replaces 3 crowded pills)
+            Button {
+                OrbisHaptics.selectionChanged()
+                settingsSheetOpen = true
+            } label: {
+                let compactPath: String = {
+                    if desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P { return "P2P" }
+                    if store.activePath == "lan" { return "LAN" }
+                    return "Relay"
+                }()
+                let isFastPath = desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P || store.activePath == "lan"
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(!connected ? palette.faint : (desktop.isStreaming ? (isFastPath ? palette.success : palette.accent) : palette.warning))
+                        .frame(width: 7, height: 7)
+
+                    Text(hostTitle)
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
+                    Text(compactPath)
+                        .font(.orbisCaption(.semibold, mono: true))
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.base.opacity(0.65), in: Capsule())
+
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(palette.secondary)
+                }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 40)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .neuSurface(inset: false, radius: 14)
             }
-
-            transportBadgePill(palette: palette)
-
-            Spacer(minLength: 4)
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("远程桌面设置"))
+            .accessibilityIdentifier("remote-desktop-transport-pill")
 
             controlLatchPill(palette: palette)
 
-            qualityMenuPill(palette: palette)
+            OrbisIconButton(
+                symbol: "arrow.up.left.and.arrow.down.right",
+                label: L10n.tr("全屏"),
+                action: { toggleImmersive(currentIsLandscape: false) }
+            )
+            .accessibilityIdentifier("remote-desktop-fullscreen-toggle")
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 56)
     }
 
+    // MARK: - Landscape / Fullscreen Immersive Layout
+
     @ViewBuilder
-    private func displayMenuPill(displays: [RemoteDesktopDisplay], palette: OrbisPalette) -> some View {
-        let currentIndex = displays.firstIndex(where: { $0.id == desktop.activeDisplay?.id }).map { $0 + 1 } ?? 1
-        Menu {
-            ForEach(Array(displays.enumerated()), id: \.element.id) { index, disp in
-                Button {
-                    OrbisHaptics.selectionChanged()
-                    desktop.selectDisplay(disp.id)
-                } label: {
-                    let label = "\(index + 1) · \(disp.name) (\(disp.width)×\(disp.height))"
-                    if disp.id == desktop.activeDisplay?.id {
-                        Label(label, systemImage: "checkmark")
-                    } else {
-                        Text(label)
+    private func immersiveLayout(palette: OrbisPalette, isLandscape: Bool) -> some View {
+        ZStack {
+            canvasArea(palette: palette, isImmersive: true)
+                .ignoresSafeArea()
+
+            // Top floating translucent HUD capsule or minimal grabber handle
+            VStack(spacing: 0) {
+                if hudVisible {
+                    immersiveTopHud(palette: palette, isLandscape: isLandscape)
+                        .padding(.top, isLandscape ? 10 : 54)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                } else {
+                    Button(action: revealHud) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(desktop.isStreaming ? Color(hex: 0x34C759) : Color(hex: 0xFF9F0A))
+                                .frame(width: 6, height: 6)
+                            Capsule()
+                                .fill(Color.white.opacity(0.65))
+                                .frame(width: 28, height: 3.5)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75))
                     }
+                    .buttonStyle(.plain)
+                    .padding(.top, isLandscape ? 8 : 50)
+                    .accessibilityLabel(L10n.tr("显示工具栏"))
+                    .accessibilityIdentifier("remote-desktop-hud-reveal")
+                    .transition(.opacity)
+                }
+
+                Spacer(minLength: 0)
+
+                if desktop.controlEnabled && (keyboardBarVisible || fullscreenKeysVisible) {
+                    immersiveBottomKeyOverlay(palette: palette)
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, isLandscape ? 10 : 20)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "display.2")
-                    .font(.system(size: 13, weight: .semibold))
-                Text("\(currentIndex)")
-                    .font(.orbisCaption(.semibold))
-            }
-            .foregroundStyle(palette.text)
-            .padding(.horizontal, 10)
-            .frame(minHeight: 38)
-            .neuSurface(inset: false, radius: 14)
         }
-        .accessibilityLabel(L10n.tr("切换显示器"))
-        .accessibilityIdentifier("remote-desktop-display-switcher")
     }
 
     @ViewBuilder
-    private func transportBadgePill(palette: OrbisPalette) -> some View {
-        let label = desktop.transportBadge(activePath: store.activePath)
+    private func immersiveTopHud(palette: OrbisPalette, isLandscape: Bool) -> some View {
+        let badge = desktop.transportBadge(activePath: store.activePath)
         let isFastPath = desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P || store.activePath == "lan"
-        HStack(spacing: 5) {
-            Circle()
-                .fill(!connected ? palette.faint : (desktop.isStreaming ? (isFastPath ? palette.success : palette.accent) : palette.warning))
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.orbisCaption(.semibold, mono: true))
-                .foregroundStyle(palette.secondary)
-                .lineLimit(1)
+
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                hudIconButton(symbol: "arrow.left", label: L10n.tr("返回"), id: "remote-desktop-back") {
+                    leavePage()
+                }
+
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    settingsSheetOpen = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(desktop.isStreaming ? (isFastPath ? Color(hex: 0x34C759) : Color(hex: 0x5AC8FA)) : Color(hex: 0xFF9F0A))
+                            .frame(width: 6, height: 6)
+                        Text(badge)
+                            .font(.orbisCaption(.semibold, mono: true))
+                            .foregroundStyle(.white.opacity(0.92))
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 34)
+                    .background(Color.white.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("remote-desktop-hud-settings")
+
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    if desktop.controlEnabled {
+                        unicodeInputFocused = false
+                        keyboardBarVisible = false
+                        fullscreenKeysVisible = false
+                    }
+                    desktop.toggleControlMode()
+                    scheduleHudAutoHide()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: desktop.controlEnabled ? "hand.point.up.left.fill" : "eye")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(desktop.controlEnabled ? L10n.tr("操控") : L10n.tr("仅查看"))
+                            .font(.orbisCaption(.semibold))
+                    }
+                    .foregroundStyle(desktop.controlEnabled ? (palette.dark ? Color(hex: 0x0F172A) : Color.white) : Color.white.opacity(0.84))
+                    .padding(.horizontal, 11)
+                    .frame(height: 34)
+                    .background(desktop.controlEnabled ? palette.accent : Color.white.opacity(0.1), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("remote-desktop-control-latch")
+
+                if desktop.controlEnabled {
+                    hudIconButton(
+                        symbol: desktop.pointerMode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap",
+                        label: desktop.pointerMode.localizedTitle,
+                        active: false,
+                        id: "remote-desktop-hud-pointer"
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        desktop.setPointerMode(desktop.pointerMode == .trackpad ? .direct : .trackpad)
+                        scheduleHudAutoHide()
+                    }
+
+                    hudIconButton(
+                        symbol: "computermouse",
+                        label: L10n.tr("右键"),
+                        id: "remote-desktop-hud-right-click"
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        desktop.sendTrackpadClick(button: "right")
+                        scheduleHudAutoHide()
+                    }
+
+                    hudIconButton(
+                        symbol: "keyboard",
+                        label: L10n.tr("键盘"),
+                        active: keyboardBarVisible || fullscreenKeysVisible,
+                        id: "remote-desktop-hud-keyboard"
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        if keyboardBarVisible || fullscreenKeysVisible {
+                            keyboardBarVisible = false
+                            fullscreenKeysVisible = false
+                            unicodeInputFocused = false
+                        } else {
+                            fullscreenKeysVisible = true
+                            keyboardBarVisible = true
+                            unicodeInputFocused = true
+                        }
+                    }
+                }
+
+                hudIconButton(
+                    symbol: "arrow.down.right.and.arrow.up.left",
+                    label: L10n.tr("退出全屏"),
+                    id: "remote-desktop-fullscreen-exit"
+                ) {
+                    toggleImmersive(currentIsLandscape: isLandscape)
+                }
+
+                hudIconButton(
+                    symbol: "chevron.up",
+                    label: L10n.tr("收起工具栏"),
+                    id: "remote-desktop-hud-hide"
+                ) {
+                    hudAutoHideTask?.cancel()
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        hudVisible = false
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 34)
-        .neuSurface(inset: true, radius: 12, intensity: 0.4)
-        .accessibilityIdentifier("remote-desktop-transport-pill")
+        .background(Color(hex: 0x12161F).opacity(0.84), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        .frame(maxWidth: 680)
     }
+
+    @ViewBuilder
+    private func hudIconButton(
+        symbol: String,
+        label: String,
+        active: Bool = false,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white.opacity(active ? 1.0 : 0.88))
+                .frame(width: 34, height: 34)
+                .background(active ? Color.white.opacity(0.24) : Color.white.opacity(0.1), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
+    }
+
+    @ViewBuilder
+    private func immersiveBottomKeyOverlay(palette: OrbisPalette) -> some View {
+        VStack(spacing: 8) {
+            if keyboardBarVisible {
+                HStack(spacing: 8) {
+                    TextField(L10n.tr("输入文字发送到电脑…"), text: $unicodeTextDraft)
+                        .font(.orbisBody())
+                        .foregroundStyle(.white)
+                        .focused($unicodeInputFocused)
+                        .submitLabel(.send)
+                        .onSubmit { submitUnicodeText() }
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .accessibilityIdentifier("remote-desktop-text-input")
+
+                    Button(L10n.tr("发送")) { submitUnicodeText() }
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .frame(height: 38)
+                        .background(unicodeTextDraft.isEmpty ? Color.white.opacity(0.12) : palette.accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .disabled(unicodeTextDraft.isEmpty)
+                        .accessibilityIdentifier("remote-desktop-text-send")
+                }
+            }
+
+            keycapScrollStrip(palette: palette, darkGlass: true)
+        }
+        .padding(10)
+        .background(Color(hex: 0x12161F).opacity(0.86), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+    }
+
+    // MARK: - Shared Controls & Settings Sheet
 
     @ViewBuilder
     private func controlLatchPill(palette: OrbisPalette) -> some View {
@@ -174,41 +526,119 @@ private struct RemoteDesktopSessionContent: View {
                     .lineLimit(1)
             }
             .foregroundStyle(active ? palette.accent : palette.secondary)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 11)
             .frame(minHeight: 40)
         }
         .buttonStyle(NeuButtonStyle(selected: active, radius: 14))
-        .disabled(!connected || !store.supportsRemoteDesktop || desktop.stateSnapshot?.policy.enabled == false)
+        .disabled(!connected || !desktopSupported || desktop.stateSnapshot?.policy.enabled == false)
         .accessibilityIdentifier("remote-desktop-control-latch")
     }
 
     @ViewBuilder
-    private func qualityMenuPill(palette: OrbisPalette) -> some View {
-        Menu {
-            ForEach(RemoteDesktopQualityPreset.allCases, id: \.rawValue) { preset in
-                Button {
-                    OrbisHaptics.selectionChanged()
-                    desktop.setQuality(preset)
-                } label: {
-                    if desktop.quality == preset {
-                        Label(preset.localizedTitle, systemImage: "checkmark")
-                    } else {
-                        Text(preset.localizedTitle)
+    private func settingsSheet(palette: OrbisPalette) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if let displays = desktop.stateSnapshot?.displays, !displays.isEmpty {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(L10n.tr("选择显示器"))
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(palette.secondary)
+
+                            ForEach(Array(displays.enumerated()), id: \.element.id) { index, disp in
+                                let selected = disp.id == desktop.activeDisplay?.id
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    desktop.selectDisplay(disp.id)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "display")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(selected ? palette.accent : palette.secondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text("\(index + 1) · \(disp.name)")
+                                                .font(.orbisLabel(.semibold))
+                                                .foregroundStyle(palette.text)
+                                            Text("\(disp.width)×\(disp.height)" + (disp.isPrimary ? " · \(L10n.tr("主屏幕"))" : ""))
+                                                .font(.orbisCaption())
+                                                .foregroundStyle(palette.secondary)
+                                        }
+                                        Spacer()
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(palette.accent)
+                                        }
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .neuSurface(inset: selected, radius: 14, intensity: selected ? 0.55 : 0.45)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("remote-desktop-display-\(disp.id)")
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L10n.tr("画质档位"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+
+                        HStack(spacing: 8) {
+                            ForEach(RemoteDesktopQualityPreset.allCases, id: \.rawValue) { preset in
+                                let selected = desktop.quality == preset
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    desktop.setQuality(preset)
+                                } label: {
+                                    Text(preset.localizedTitle)
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(selected ? palette.accent : palette.text)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                }
+                                .buttonStyle(NeuButtonStyle(selected: selected, radius: 13))
+                                .accessibilityIdentifier("remote-desktop-quality-\(preset.rawValue)")
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L10n.tr("传输方式"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+
+                        HStack {
+                            Text(desktop.transportBadge(activePath: store.activePath))
+                                .font(.orbisLabel(.semibold, mono: true))
+                                .foregroundStyle(palette.text)
+                            Spacer()
+                            Button(L10n.tr("重新连接")) {
+                                OrbisHaptics.selectionChanged()
+                                settingsSheetOpen = false
+                                _ = desktop.startSession()
+                            }
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.accent)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 34)
+                            .neuSurface(inset: false, radius: 10)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .neuSurface(inset: true, radius: 14, intensity: 0.4)
                     }
                 }
+                .padding(16)
             }
-        } label: {
-            Text(desktop.quality.localizedTitle)
-                .font(.orbisLabel(.semibold))
-                .foregroundStyle(palette.text)
-                .lineLimit(1)
-                .padding(.horizontal, 11)
-                .frame(minHeight: 40)
-                .neuSurface(inset: false, radius: 14)
+            .background(palette.base.ignoresSafeArea())
+            .navigationTitle(L10n.tr("远程桌面设置"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(L10n.tr("完成")) { settingsSheetOpen = false }
+                }
+            }
         }
-        .disabled(!connected || !store.supportsRemoteDesktop)
-        .accessibilityLabel(L10n.tr("画质"))
-        .accessibilityIdentifier("remote-desktop-quality-menu")
     }
 
     @ViewBuilder
@@ -222,7 +652,7 @@ private struct RemoteDesktopSessionContent: View {
                 .foregroundStyle(palette.text)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            if connected && store.supportsRemoteDesktop && desktop.activeSessionId == nil && desktop.stateSnapshot?.policy.enabled != false {
+            if connected && desktopSupported && desktop.activeSessionId == nil && desktop.stateSnapshot?.policy.enabled != false {
                 Button(L10n.tr("重新连接")) {
                     _ = desktop.startSession()
                 }
@@ -239,14 +669,16 @@ private struct RemoteDesktopSessionContent: View {
     // MARK: - Interactive Canvas
 
     @ViewBuilder
-    private func canvasArea(palette: OrbisPalette) -> some View {
+    private func canvasArea(palette: OrbisPalette, isImmersive: Bool) -> some View {
+        let cornerRadius: CGFloat = isImmersive ? 0 : 20
+
         ZStack {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Color(hex: palette.dark ? 0x14171D : 0x1C212B))
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .fill(Color(hex: isImmersive ? 0x0D1016 : (palette.dark ? 0x12161E : 0x181D26)))
 
             if !connected {
                 OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("电脑尚未连接"))
-            } else if !store.supportsRemoteDesktop {
+            } else if !desktopSupported {
                 OrbisEmptyState(symbol: "desktopcomputer.trianglebadge.exclamationmark", title: L10n.tr("电脑端暂不支持远程桌面"))
             } else if desktop.stateSnapshot?.policy.enabled == false {
                 OrbisEmptyState(symbol: "lock.display", title: L10n.tr("电脑端未开启远程桌面"))
@@ -256,43 +688,51 @@ private struct RemoteDesktopSessionContent: View {
                     zoomScale: $zoomScale,
                     resetZoomToken: resetZoomToken
                 )
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .padding(2)
+                .clipShape(RoundedRectangle(cornerRadius: max(0, cornerRadius - 2), style: .continuous))
+                .padding(isImmersive ? 0 : 2)
 
                 if !desktop.hasReceivedFrame {
-                    VStack(spacing: 12) {
+                    VStack(spacing: 14) {
                         if desktop.isStarting {
                             ProgressView()
-                                .tint(.white.opacity(0.85))
-                            Text(L10n.tr("正在连接远程桌面…"))
-                                .font(.orbisLabel())
-                                .foregroundStyle(.white.opacity(0.82))
+                                .tint(.white.opacity(0.88))
+                                .scaleEffect(1.08)
+                            VStack(spacing: 4) {
+                                Text(hostTitle)
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                Text(L10n.tr("正在连接远程桌面…"))
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(.white.opacity(0.68))
+                            }
                         } else if desktop.activeSessionId == nil {
                             OrbisTextButton(title: L10n.tr("重新连接"), symbol: "arrow.clockwise") {
                                 _ = desktop.startSession()
                             }
                         }
                     }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Color.white.opacity(0.1), lineWidth: 0.75))
                 }
+            }
+
+            if gestureGuideVisible {
+                gestureGuideOverlay()
+                    .padding(14)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(palette.outline.opacity(0.65), lineWidth: 1)
+            if !isImmersive {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(palette.outline.opacity(0.6), lineWidth: 1)
+            }
         }
-        .overlay(alignment: .bottomTrailing) {
-            canvasFloatingControls(palette: palette)
-                .padding(10)
-        }
-        .orbisContentOwnsHorizontalDrag(true)
-        .accessibilityIdentifier("remote-desktop-canvas")
-    }
-
-    @ViewBuilder
-    private func canvasFloatingControls(palette: OrbisPalette) -> some View {
-        HStack(spacing: 8) {
+        .overlay(alignment: .bottomLeading) {
             if zoomScale > 1.02 {
                 Button {
                     OrbisHaptics.selectionChanged()
@@ -300,49 +740,123 @@ private struct RemoteDesktopSessionContent: View {
                 } label: {
                     Text(String(format: "%.1fx", locale: Locale(identifier: "en_US_POSIX"), Double(zoomScale)))
                         .font(.orbisCaption(.semibold, mono: true))
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 34)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .frame(minHeight: 32)
+                        .background(Color(hex: 0x12161F).opacity(0.8), in: Capsule())
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
                 }
-                .buttonStyle(NeuButtonStyle(selected: false, radius: 12))
+                .buttonStyle(.plain)
+                .padding(12)
                 .accessibilityLabel(L10n.tr("重置缩放"))
                 .accessibilityIdentifier("remote-desktop-zoom-reset")
             }
-
-            if desktop.controlEnabled && connected && store.supportsRemoteDesktop {
-                HStack(spacing: 4) {
-                    ForEach(RemoteDesktopPointerMode.allCases, id: \.rawValue) { mode in
-                        let selected = desktop.pointerMode == mode
-                        Button {
-                            guard !selected else { return }
-                            OrbisHaptics.selectionChanged()
-                            desktop.setPointerMode(mode)
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: mode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(mode.localizedTitle)
-                                    .font(.orbisCaption(.semibold))
-                            }
-                            .foregroundStyle(selected ? palette.accent : palette.secondary)
-                            .padding(.horizontal, 10)
-                            .frame(minHeight: 34)
-                            .neuSurface(inset: selected, radius: 10, intensity: selected ? 0.5 : 0)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("remote-desktop-mode-\(mode.rawValue)")
-                    }
-                }
-                .padding(3)
-                .neuSurface(inset: false, radius: 13)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if !isImmersive && desktop.controlEnabled && connected && desktopSupported {
+                canvasFloatingControls(palette: palette)
+                    .padding(10)
             }
+        }
+        .orbisContentOwnsHorizontalDrag(true)
+        .accessibilityIdentifier("remote-desktop-canvas")
+    }
+
+    @ViewBuilder
+    private func canvasFloatingControls(palette: OrbisPalette) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                ForEach(RemoteDesktopPointerMode.allCases, id: \.rawValue) { mode in
+                    let selected = desktop.pointerMode == mode
+                    Button {
+                        guard !selected else { return }
+                        OrbisHaptics.selectionChanged()
+                        desktop.setPointerMode(mode)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: mode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(mode.localizedTitle)
+                                .font(.orbisCaption(.semibold))
+                        }
+                        .foregroundStyle(selected ? (palette.dark ? Color(hex: 0x0F172A) : Color.white) : .white.opacity(0.68))
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 30)
+                        .background(selected ? palette.accent : Color.clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("remote-desktop-mode-\(mode.rawValue)")
+                }
+            }
+            .padding(3)
+            .background(Color(hex: 0x12161F).opacity(0.82), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+
+            Button {
+                OrbisHaptics.selectionChanged()
+                withAnimation(.easeOut(duration: 0.18)) {
+                    gestureGuideVisible.toggle()
+                }
+            } label: {
+                Image(systemName: gestureGuideVisible ? "xmark" : "questionmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .frame(width: 34, height: 34)
+                    .background(Color(hex: 0x12161F).opacity(0.82), in: Circle())
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("手势说明"))
+            .accessibilityIdentifier("remote-desktop-gesture-guide-toggle")
         }
     }
 
-    // MARK: - Compact Control Dock
+    @ViewBuilder
+    private func gestureGuideOverlay() -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n.tr("手势说明"))
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(.white)
+                Spacer()
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) { gestureGuideVisible = false }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+            }
+            gestureGuideRow(symbol: "hand.draw", text: L10n.tr("单指滑动移动光标，轻点左键"))
+            gestureGuideRow(symbol: "hand.tap", text: L10n.tr("双击拖动可拖拽窗口或选中文本"))
+            gestureGuideRow(symbol: "arrow.up.and.down", text: L10n.tr("双指滑动滚轮，捏合缩放画面"))
+            gestureGuideRow(symbol: "computermouse", text: L10n.tr("双指轻点或长按触发右键"))
+        }
+        .padding(14)
+        .frame(maxWidth: 320, alignment: .leading)
+        .background(Color(hex: 0x12161F).opacity(0.92), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.4), radius: 16, y: 6)
+        .accessibilityIdentifier("remote-desktop-gesture-guide")
+    }
 
     @ViewBuilder
-    private func controlDock(palette: OrbisPalette) -> some View {
+    private func gestureGuideRow(symbol: String, text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.75))
+                .frame(width: 18)
+            Text(text)
+                .font(.orbisCaption())
+                .foregroundStyle(.white.opacity(0.88))
+        }
+    }
+
+    // MARK: - Portrait Control Dock
+
+    @ViewBuilder
+    private func portraitControlDock(palette: OrbisPalette) -> some View {
         VStack(spacing: 8) {
             if keyboardBarVisible {
                 HStack(spacing: 8) {
@@ -381,7 +895,7 @@ private struct RemoteDesktopSessionContent: View {
                     HStack(spacing: 5) {
                         Image(systemName: keyboardBarVisible ? "keyboard.chevron.compact.down" : "keyboard")
                             .font(.system(size: 14, weight: .semibold))
-                        Text(L10n.tr("输入"))
+                        Text(L10n.tr("键盘"))
                             .font(.orbisCaption(.semibold))
                     }
                     .foregroundStyle(keyboardBarVisible ? palette.accent : palette.text)
@@ -393,12 +907,12 @@ private struct RemoteDesktopSessionContent: View {
 
                 Button {
                     OrbisHaptics.selectionChanged()
-                    _ = desktop.readHostClipboard()
+                    desktop.sendTrackpadClick(button: "right")
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.doc")
+                        Image(systemName: "computermouse")
                             .font(.system(size: 13, weight: .semibold))
-                        Text(L10n.tr("读剪贴板"))
+                        Text(L10n.tr("右键"))
                             .font(.orbisCaption(.semibold))
                     }
                     .foregroundStyle(palette.text)
@@ -406,107 +920,138 @@ private struct RemoteDesktopSessionContent: View {
                     .frame(minHeight: 38)
                 }
                 .buttonStyle(NeuButtonStyle(radius: 12))
-                .disabled(desktop.clipboardBusy)
-                .accessibilityIdentifier("remote-desktop-clipboard-read")
+                .accessibilityIdentifier("remote-desktop-right-click")
 
-                Button {
-                    OrbisHaptics.selectionChanged()
-                    _ = desktop.writeHostClipboardFromSystem()
+                Menu {
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        _ = desktop.readHostClipboard()
+                    } label: {
+                        Label(L10n.tr("读取电脑剪贴板"), systemImage: "arrow.down.doc")
+                    }
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        _ = desktop.writeHostClipboardFromSystem()
+                    } label: {
+                        Label(L10n.tr("发送手机剪贴板"), systemImage: "arrow.up.doc")
+                    }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "arrow.up.doc")
+                        Image(systemName: "doc.on.clipboard")
                             .font(.system(size: 13, weight: .semibold))
-                        Text(L10n.tr("写剪贴板"))
+                        Text(L10n.tr("剪贴板"))
                             .font(.orbisCaption(.semibold))
                     }
                     .foregroundStyle(palette.text)
                     .padding(.horizontal, 10)
                     .frame(minHeight: 38)
+                    .neuSurface(inset: false, radius: 12)
                 }
-                .buttonStyle(NeuButtonStyle(radius: 12))
                 .disabled(desktop.clipboardBusy)
-                .accessibilityIdentifier("remote-desktop-clipboard-write")
+                .accessibilityIdentifier("remote-desktop-clipboard-menu")
+
+                Spacer(minLength: 0)
 
                 if let feedback = desktop.clipboardFeedback, !feedback.isEmpty {
                     Text(feedback)
                         .font(.orbisCaption())
                         .foregroundStyle(palette.accent)
                         .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    ForEach([RemoteDesktopModifier.ctrl, .alt, .meta, .shift], id: \.rawValue) { mod in
-                        let armed = desktop.stickyModifiers.isArmed(mod)
-                        tactileKeyButton(
-                            label: mod.keycapLabel(platform: platform),
-                            selected: armed,
-                            accent: armed,
-                            palette: palette,
-                            id: "remote-desktop-mod-\(mod.rawValue)"
-                        ) {
-                            OrbisHaptics.selectionChanged()
-                            desktop.toggleModifier(mod)
+                } else {
+                    Button {
+                        toggleImmersive(currentIsLandscape: false)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "rectangle.landscape.rotate")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.tr("横屏"))
+                                .font(.orbisCaption(.semibold))
                         }
+                        .foregroundStyle(palette.secondary)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 38)
                     }
-
-                    keyStripDivider(palette: palette)
-
-                    tactileKeyButton(label: "Esc", palette: palette, id: "remote-desktop-key-esc") {
-                        desktop.sendKeyPress("Escape")
-                    }
-                    tactileKeyButton(label: "Tab", palette: palette, id: "remote-desktop-key-tab") {
-                        desktop.sendKeyPress("Tab")
-                    }
-                    tactileKeyButton(label: "⌫", palette: palette, id: "remote-desktop-key-backspace") {
-                        desktop.sendKeyPress("Backspace")
-                    }
-                    tactileKeyButton(label: "Enter", palette: palette, id: "remote-desktop-key-enter") {
-                        desktop.sendKeyPress("Enter")
-                    }
-
-                    keyStripDivider(palette: palette)
-
-                    tactileKeyButton(label: "←", palette: palette, id: "remote-desktop-key-left") {
-                        desktop.sendKeyPress("ArrowLeft")
-                    }
-                    tactileKeyButton(label: "↑", palette: palette, id: "remote-desktop-key-up") {
-                        desktop.sendKeyPress("ArrowUp")
-                    }
-                    tactileKeyButton(label: "↓", palette: palette, id: "remote-desktop-key-down") {
-                        desktop.sendKeyPress("ArrowDown")
-                    }
-                    tactileKeyButton(label: "→", palette: palette, id: "remote-desktop-key-right") {
-                        desktop.sendKeyPress("ArrowRight")
-                    }
-
-                    keyStripDivider(palette: palette)
-
-                    tactileKeyButton(label: L10n.tr("复制"), palette: palette, id: "remote-desktop-shortcut-copy") {
-                        desktop.sendShortcut("copy")
-                    }
-                    tactileKeyButton(label: L10n.tr("粘贴"), palette: palette, id: "remote-desktop-shortcut-paste") {
-                        desktop.sendShortcut("paste")
-                    }
-                    tactileKeyButton(label: L10n.tr("全选"), palette: palette, id: "remote-desktop-shortcut-select-all") {
-                        desktop.sendShortcut("select_all")
-                    }
-                    tactileKeyButton(label: L10n.tr("撤销"), palette: palette, id: "remote-desktop-shortcut-undo") {
-                        desktop.sendShortcut("undo")
-                    }
-                    tactileKeyButton(label: L10n.tr("切窗口"), palette: palette, id: "remote-desktop-shortcut-switch-window") {
-                        desktop.sendShortcut("switch_window")
-                    }
+                    .buttonStyle(NeuButtonStyle(radius: 12))
+                    .accessibilityIdentifier("remote-desktop-landscape-button")
                 }
-                .padding(.vertical, 2)
             }
+
+            keycapScrollStrip(palette: palette, darkGlass: false)
         }
         .padding(10)
         .neuSurface(inset: false, radius: 18)
         .accessibilityIdentifier("remote-desktop-control-dock")
+    }
+
+    @ViewBuilder
+    private func keycapScrollStrip(palette: OrbisPalette, darkGlass: Bool) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach([RemoteDesktopModifier.ctrl, .alt, .meta, .shift], id: \.rawValue) { mod in
+                    let armed = desktop.stickyModifiers.isArmed(mod)
+                    tactileKeyButton(
+                        label: mod.keycapLabel(platform: platform),
+                        selected: armed,
+                        accent: armed,
+                        palette: palette,
+                        darkGlass: darkGlass,
+                        id: "remote-desktop-mod-\(mod.rawValue)"
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        desktop.toggleModifier(mod)
+                    }
+                }
+
+                keyStripDivider(palette: palette, darkGlass: darkGlass)
+
+                tactileKeyButton(label: "Esc", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-esc") {
+                    desktop.sendKeyPress("Escape")
+                }
+                tactileKeyButton(label: "Tab", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-tab") {
+                    desktop.sendKeyPress("Tab")
+                }
+                tactileKeyButton(label: "⌫", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-backspace") {
+                    desktop.sendKeyPress("Backspace")
+                }
+                tactileKeyButton(label: "Enter", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-enter") {
+                    desktop.sendKeyPress("Enter")
+                }
+
+                keyStripDivider(palette: palette, darkGlass: darkGlass)
+
+                tactileKeyButton(label: "←", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-left") {
+                    desktop.sendKeyPress("ArrowLeft")
+                }
+                tactileKeyButton(label: "↑", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-up") {
+                    desktop.sendKeyPress("ArrowUp")
+                }
+                tactileKeyButton(label: "↓", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-down") {
+                    desktop.sendKeyPress("ArrowDown")
+                }
+                tactileKeyButton(label: "→", palette: palette, darkGlass: darkGlass, id: "remote-desktop-key-right") {
+                    desktop.sendKeyPress("ArrowRight")
+                }
+
+                keyStripDivider(palette: palette, darkGlass: darkGlass)
+
+                tactileKeyButton(label: L10n.tr("复制"), palette: palette, darkGlass: darkGlass, id: "remote-desktop-shortcut-copy") {
+                    desktop.sendShortcut("copy")
+                }
+                tactileKeyButton(label: L10n.tr("粘贴"), palette: palette, darkGlass: darkGlass, id: "remote-desktop-shortcut-paste") {
+                    desktop.sendShortcut("paste")
+                }
+                tactileKeyButton(label: L10n.tr("全选"), palette: palette, darkGlass: darkGlass, id: "remote-desktop-shortcut-select-all") {
+                    desktop.sendShortcut("select_all")
+                }
+                tactileKeyButton(label: L10n.tr("撤销"), palette: palette, darkGlass: darkGlass, id: "remote-desktop-shortcut-undo") {
+                    desktop.sendShortcut("undo")
+                }
+                tactileKeyButton(label: L10n.tr("切窗口"), palette: palette, darkGlass: darkGlass, id: "remote-desktop-shortcut-switch-window") {
+                    desktop.sendShortcut("switch_window")
+                }
+            }
+            .padding(.vertical, 2)
+        }
     }
 
     @ViewBuilder
@@ -515,26 +1060,41 @@ private struct RemoteDesktopSessionContent: View {
         selected: Bool = false,
         accent: Bool = false,
         palette: OrbisPalette,
+        darkGlass: Bool,
         id: String,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.orbisCaption(.semibold, mono: label.count <= 5 && label.allSatisfy(\.isASCII)))
-                .foregroundStyle(accent ? palette.accent : palette.text)
-                .lineLimit(1)
-                .padding(.horizontal, 11)
-                .frame(minWidth: 38, minHeight: 38)
+        if darkGlass {
+            Button(action: action) {
+                Text(label)
+                    .font(.orbisCaption(.semibold, mono: label.count <= 5 && label.allSatisfy(\.isASCII)))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 11)
+                    .frame(minWidth: 36, minHeight: 34)
+                    .background(selected ? palette.accent : Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(id)
+        } else {
+            Button(action: action) {
+                Text(label)
+                    .font(.orbisCaption(.semibold, mono: label.count <= 5 && label.allSatisfy(\.isASCII)))
+                    .foregroundStyle(accent ? palette.accent : palette.text)
+                    .lineLimit(1)
+                    .padding(.horizontal, 11)
+                    .frame(minWidth: 38, minHeight: 38)
+            }
+            .buttonStyle(NeuButtonStyle(selected: selected, radius: 11))
+            .accessibilityIdentifier(id)
         }
-        .buttonStyle(NeuButtonStyle(selected: selected, radius: 11))
-        .accessibilityIdentifier(id)
     }
 
     @ViewBuilder
-    private func keyStripDivider(palette: OrbisPalette) -> some View {
+    private func keyStripDivider(palette: OrbisPalette, darkGlass: Bool) -> some View {
         RoundedRectangle(cornerRadius: 1)
-            .fill(palette.outline.opacity(0.75))
-            .frame(width: 1, height: 22)
+            .fill(darkGlass ? Color.white.opacity(0.18) : palette.outline.opacity(0.75))
+            .frame(width: 1, height: 20)
             .padding(.horizontal, 2)
             .accessibilityHidden(true)
     }

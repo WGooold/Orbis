@@ -81,6 +81,9 @@ struct OrbisApp: App {
             } else if ProcessInfo.processInfo.arguments.contains("--preview-screen=feedback") {
                 ActionFeedbackPreview()
                     .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--preview-dark") ? .dark : .light)
+            } else if ProcessInfo.processInfo.arguments.contains("--preview-screen=remote-desktop") {
+                RemoteDesktopPreview().environmentObject(store)
+                    .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("--preview-dark") ? .dark : .light)
             } else {
                 appContent
             }

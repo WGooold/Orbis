@@ -4161,4 +4161,265 @@ private struct TurnChangesRequestReport: View {
             .accessibilityValue("summaries=\(changes.summaries.count);agent=\(String(describing: changes.summaryProjectionAgent));anchors=\(String(describing: transcript.changeAnchorsByRow[transcript.rows.last?.id ?? ""]))")
     }
 }
+
+struct RemoteDesktopPreview: View {
+    @EnvironmentObject private var store: OrbisStore
+    @StateObject private var previewDesktop = RemoteDesktopController()
+    @State private var seeded = false
+
+    private var args: [String] { ProcessInfo.processInfo.arguments }
+
+    var body: some View {
+        RemoteDesktopView(
+            onBack: {},
+            previewMode: true,
+            previewDesktop: previewDesktop,
+            initialImmersive: args.contains("--preview-immersive"),
+            initialSettingsOpen: args.contains("--preview-settings"),
+            initialGesturesOpen: args.contains("--preview-gestures")
+        )
+        .environmentObject(store)
+        .onAppear {
+            guard !seeded else { return }
+            seeded = true
+            seedPreviewSession()
+        }
+    }
+
+    private func seedPreviewSession() {
+        let desktop = previewDesktop
+        let sid = "orbis-desktop:preview-session"
+        desktop.send = { _ in true }
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 19,
+            "platform": "darwin",
+            "helperAvailable": true,
+            "permissions": [
+                "screenRecording": "granted",
+                "accessibility": "granted",
+            ],
+            "policy": [
+                "enabled": true,
+                "allowInput": true,
+                "mcpMode": "view_only",
+            ],
+            "displays": [
+                [
+                    "id": "display-1",
+                    "name": "Studio Display",
+                    "width": 2560,
+                    "height": 1440,
+                    "scale": 2.0,
+                    "isPrimary": true,
+                ],
+                [
+                    "id": "display-2",
+                    "name": "Built-in Retina",
+                    "width": 1728,
+                    "height": 1117,
+                    "scale": 2.0,
+                    "isPrimary": false,
+                ],
+            ],
+            "activeDisplayId": "display-1",
+            "activeSessionId": sid,
+            "activeCodec": "h264",
+            "transportMode": "udp_p2p",
+        ])
+
+        _ = desktop.startSession(displayId: "display-1")
+        let activeSid = desktop.activeSessionId ?? sid
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": 19,
+            "platform": "darwin",
+            "helperAvailable": true,
+            "permissions": [
+                "screenRecording": "granted",
+                "accessibility": "granted",
+            ],
+            "policy": [
+                "enabled": true,
+                "allowInput": true,
+                "mcpMode": "view_only",
+            ],
+            "displays": [
+                [
+                    "id": "display-1",
+                    "name": "Studio Display",
+                    "width": 2560,
+                    "height": 1440,
+                    "scale": 2.0,
+                    "isPrimary": true,
+                ],
+                [
+                    "id": "display-2",
+                    "name": "Built-in Retina",
+                    "width": 1728,
+                    "height": 1117,
+                    "scale": 2.0,
+                    "isPrimary": false,
+                ],
+            ],
+            "activeDisplayId": "display-1",
+            "activeSessionId": activeSid,
+            "activeCodec": "h264",
+            "transportMode": "udp_p2p",
+        ])
+
+        if args.contains("--preview-control") {
+            desktop.setControlEnabled(true)
+        }
+        if args.contains("--preview-direct") {
+            desktop.setPointerMode(.direct)
+        }
+
+        if let jpegData = Self.makeSyntheticDesktopJPEG(width: 1280, height: 720) {
+            let mediaFrame = RemoteDesktopMediaFrame(
+                codec: .jpeg,
+                keyframe: true,
+                width: 1280,
+                height: 720,
+                scalePercent: 100,
+                seq: 1,
+                timestampMs: 16,
+                data: jpegData
+            )
+            if let encoded = try? mediaFrame.encode() {
+                let chunk = ArtifactChunk(
+                    runtimeId: "host:desktop",
+                    transferId: activeSid,
+                    offset: 0,
+                    bytes: encoded
+                )
+                desktop.consumeArtifactChunk(chunk)
+            }
+        }
+
+        desktop.consumeCursor([
+            "type": "host.desktop.cursor",
+            "sessionId": activeSid,
+            "displayId": "display-1",
+            "normX": 620.0,
+            "normY": 440.0,
+            "shape": "arrow",
+            "visible": true,
+        ])
+    }
+
+    private static func makeSyntheticDesktopJPEG(width: Int, height: Int) -> Data? {
+        let size = CGSize(width: width, height: height)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let img = renderer.image { ctx in
+            let cg = ctx.cgContext
+            let colors = [
+                UIColor(red: 0.11, green: 0.15, blue: 0.24, alpha: 1).cgColor,
+                UIColor(red: 0.17, green: 0.22, blue: 0.34, alpha: 1).cgColor,
+                UIColor(red: 0.09, green: 0.12, blue: 0.19, alpha: 1).cgColor,
+            ] as CFArray
+            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.55, 1]) {
+                cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
+            }
+
+            UIColor(white: 0.07, alpha: 0.85).setFill()
+            cg.fill(CGRect(x: 0, y: 0, width: size.width, height: 30))
+            let menuAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
+                .foregroundColor: UIColor(white: 0.92, alpha: 1),
+            ]
+            NSString(string: "   Orbis Host   File   Edit   View   Window").draw(at: CGPoint(x: 16, y: 7), withAttributes: menuAttrs)
+            NSString(string: "P2P · H.264   15:24").draw(at: CGPoint(x: size.width - 160, y: 7), withAttributes: menuAttrs)
+
+            let winRect = CGRect(x: 72, y: 58, width: size.width - 144, height: size.height - 130)
+            let winPath = UIBezierPath(roundedRect: winRect, cornerRadius: 14)
+            UIColor(red: 0.10, green: 0.12, blue: 0.16, alpha: 0.96).setFill()
+            winPath.fill()
+            UIColor(white: 1.0, alpha: 0.12).setStroke()
+            winPath.lineWidth = 1.5
+            winPath.stroke()
+
+            let barRect = CGRect(x: winRect.minX, y: winRect.minY, width: winRect.width, height: 36)
+            UIColor(red: 0.14, green: 0.16, blue: 0.21, alpha: 1).setFill()
+            UIBezierPath(roundedRect: barRect, byRoundingCorners: [.topLeft, .topRight], cornerRadii: CGSize(width: 14, height: 14)).fill()
+            for (idx, color) in [UIColor.systemRed, UIColor.systemYellow, UIColor.systemGreen].enumerated() {
+                color.setFill()
+                cg.fillEllipse(in: CGRect(x: winRect.minX + 16 + CGFloat(idx * 20), y: winRect.minY + 12, width: 12, height: 12))
+            }
+            NSString(string: "RemoteDesktopView.swift — Orbis").draw(
+                at: CGPoint(x: winRect.midX - 110, y: winRect.minY + 10),
+                withAttributes: [.font: UIFont.monospacedSystemFont(ofSize: 13, weight: .medium), .foregroundColor: UIColor(white: 0.85, alpha: 1)]
+            )
+
+            let sideRect = CGRect(x: winRect.minX, y: winRect.minY + 36, width: 220, height: winRect.height - 36)
+            UIColor(red: 0.08, green: 0.10, blue: 0.14, alpha: 1).setFill()
+            cg.fill(sideRect)
+            let files = ["packages/protocol", "  remote-desktop.ts", "packages/host", "  remote-desktop-manager.ts", "  remote-desktop-udp.ts", "ios/Orbis", "  RemoteDesktop.swift", "  RemoteDesktopView.swift", "android/app", "  RemoteDesktopScreen.kt"]
+            for (i, line) in files.enumerated() {
+                let isSelected = line.contains("RemoteDesktopView.swift")
+                if isSelected {
+                    UIColor(red: 0.22, green: 0.44, blue: 0.86, alpha: 0.35).setFill()
+                    cg.fill(CGRect(x: sideRect.minX + 8, y: sideRect.minY + 14 + CGFloat(i * 28), width: sideRect.width - 16, height: 24))
+                }
+                NSString(string: line).draw(
+                    at: CGPoint(x: sideRect.minX + 16, y: sideRect.minY + 18 + CGFloat(i * 28)),
+                    withAttributes: [
+                        .font: UIFont.monospacedSystemFont(ofSize: 12, weight: isSelected ? .semibold : .regular),
+                        .foregroundColor: isSelected ? UIColor.white : UIColor(white: 0.72, alpha: 1),
+                    ]
+                )
+            }
+
+            let codeLines = [
+                "struct RemoteDesktopView: View {",
+                "    @ObservedObject var desktop: RemoteDesktopController",
+                "    // Hardware VideoToolbox zero-copy H.264 playback",
+                "    var body: some View {",
+                "        GeometryReader { geo in",
+                "            let isImmersive = geo.size.width > geo.size.height",
+                "            if isImmersive { immersiveLayout() }",
+                "            else { portraitLayout() }",
+                "        }",
+                "    }",
+                "}",
+            ]
+            for (i, line) in codeLines.enumerated() {
+                let color: UIColor = line.contains("//") ? UIColor(red: 0.45, green: 0.72, blue: 0.56, alpha: 1) : UIColor(red: 0.88, green: 0.91, blue: 0.97, alpha: 1)
+                NSString(string: String(format: "%2d  %@", i + 1, line)).draw(
+                    at: CGPoint(x: sideRect.maxX + 24, y: sideRect.minY + 24 + CGFloat(i * 28)),
+                    withAttributes: [.font: UIFont.monospacedSystemFont(ofSize: 15, weight: .regular), .foregroundColor: color]
+                )
+            }
+
+            let termRect = CGRect(x: sideRect.maxX + 16, y: winRect.maxY - 170, width: winRect.width - 236, height: 154)
+            UIColor(red: 0.06, green: 0.08, blue: 0.11, alpha: 1).setFill()
+            UIBezierPath(roundedRect: termRect, cornerRadius: 10).fill()
+            let termLines = [
+                "$ vitest run remote-desktop-manager.test.ts",
+                "✓ 33 passed (33)  ·  H.264 IDR/P-frame verified",
+                "$ orbis-desktop-helper --self-test-encode",
+                "{\"ok\":true,\"codec\":\"h264\",\"width\":640,\"height\":360}",
+            ]
+            for (i, line) in termLines.enumerated() {
+                let c: UIColor = line.hasPrefix("✓") ? UIColor(red: 0.30, green: 0.85, blue: 0.50, alpha: 1) : UIColor(white: 0.82, alpha: 1)
+                NSString(string: line).draw(
+                    at: CGPoint(x: termRect.minX + 16, y: termRect.minY + 16 + CGFloat(i * 28)),
+                    withAttributes: [.font: UIFont.monospacedSystemFont(ofSize: 13, weight: .medium), .foregroundColor: c]
+                )
+            }
+
+            let dockRect = CGRect(x: (size.width - 360) / 2, y: size.height - 56, width: 360, height: 44)
+            UIColor(white: 1.0, alpha: 0.16).setFill()
+            UIBezierPath(roundedRect: dockRect, cornerRadius: 14).fill()
+            let dockColors: [UIColor] = [.systemBlue, .systemTeal, .systemIndigo, .systemOrange, .systemGreen, .systemPink, .systemPurple]
+            for (i, col) in dockColors.enumerated() {
+                col.setFill()
+                UIBezierPath(roundedRect: CGRect(x: dockRect.minX + 18 + CGFloat(i * 48), y: dockRect.minY + 7, width: 30, height: 30), cornerRadius: 8).fill()
+            }
+        }
+        return img.jpegData(compressionQuality: 0.88)
+    }
+}
 #endif
