@@ -1762,6 +1762,7 @@ private func mapMacVirtualKey(_ rawKey: String) -> (code: CGKeyCode, needsShift:
     case "end": return (119, false)
     case "pageup", "pgup": return (116, false)
     case "pagedown", "pgdn": return (121, false)
+    case "insert", "ins": return (114, false)
     case "capslock": return (57, false)
     case "shift", "shiftleft": return (56, false)
     case "shiftright": return (60, false)

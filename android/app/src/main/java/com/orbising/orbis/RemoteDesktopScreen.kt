@@ -32,9 +32,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -44,6 +46,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -54,8 +57,10 @@ import androidx.compose.material.icons.rounded.Backspace
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.LockOpen
@@ -101,12 +106,15 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -133,6 +141,13 @@ private object RemoteDesktopTokens {
     val HudOnDarkMuted = Color.White.copy(alpha = 0.84f)
 }
 
+private enum class RemoteDesktopInputPanel {
+    None,
+    PcKeyboard,
+    Shortcuts,
+    SystemIme,
+}
+
 private tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findHostActivity()
@@ -148,6 +163,7 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
     var onCommitText: ((String) -> Unit)? = null
     var onSpecialKey: ((key: String, extraMods: List<RemoteDesktopModifier>) -> Unit)? = null
     var onComposingChanged: ((String) -> Unit)? = null
+    var shouldInterceptAsciiShortcut: (() -> Boolean)? = null
 
     private var composingBuffer: String = ""
 
@@ -308,7 +324,19 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
             override fun getSelectedText(flags: Int): CharSequence? = null
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                updateComposing(text?.toString().orEmpty())
+                val next = text?.toString().orEmpty()
+                if (
+                    next.length == 1 &&
+                    next[0].code in 0x21..0x7E &&
+                    shouldInterceptAsciiShortcut?.invoke() == true
+                ) {
+                    updateComposing("")
+                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.restartInput(this@RemoteDesktopDirectImeView)
+                    onCommitText?.invoke(next)
+                    return true
+                }
+                updateComposing(next)
                 return true
             }
 
@@ -383,6 +411,7 @@ internal fun RemoteDesktopScreen(
     var immersiveRequested by rememberSaveable { mutableStateOf(false) }
     var hudVisible by remember { mutableStateOf(true) }
     var wheelModeLocked by remember { mutableStateOf(false) }
+    var inputPanel by remember { mutableStateOf(RemoteDesktopInputPanel.None) }
     var imeRequested by remember { mutableStateOf(false) }
     var composingPreview by remember { mutableStateOf("") }
     var directImeView by remember { mutableStateOf<RemoteDesktopDirectImeView?>(null) }
@@ -394,14 +423,21 @@ internal fun RemoteDesktopScreen(
         if (systemImeVisible) {
             hadSystemImeVisible = true
             imeRequested = true
+            if (inputPanel != RemoteDesktopInputPanel.SystemIme) {
+                inputPanel = RemoteDesktopInputPanel.SystemIme
+            }
         } else if (hadSystemImeVisible) {
             hadSystemImeVisible = false
             imeRequested = false
             composingPreview = ""
             directImeView?.resetComposing()
+            if (inputPanel == RemoteDesktopInputPanel.SystemIme) {
+                inputPanel = RemoteDesktopInputPanel.None
+            }
         }
     }
     val imeActive = systemImeVisible || imeRequested
+    val panelOpen = inputPanel != RemoteDesktopInputPanel.None || imeActive
 
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -422,10 +458,28 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(isImmersive, hudVisible, imeActive, settingsSheetOpen, gestureGuideOpen) {
-        if (isImmersive && hudVisible && !imeActive && !settingsSheetOpen && !gestureGuideOpen) {
+    LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, gestureGuideOpen) {
+        if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !gestureGuideOpen) {
             delay(4500L)
             hudVisible = false
+        }
+    }
+
+    val selectInputPanel: (RemoteDesktopInputPanel) -> Unit = { target ->
+        if (ui.controlEnabled || target == RemoteDesktopInputPanel.None) {
+            if (target != RemoteDesktopInputPanel.None) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            if (target == RemoteDesktopInputPanel.SystemIme) {
+                inputPanel = RemoteDesktopInputPanel.SystemIme
+                imeRequested = true
+                directImeView?.showKeyboard(hostActivity)
+            } else {
+                imeRequested = false
+                composingPreview = ""
+                directImeView?.hideKeyboard(hostActivity)
+                inputPanel = target
+            }
         }
     }
 
@@ -444,13 +498,18 @@ internal fun RemoteDesktopScreen(
 
     val leaveRemoteDesktop: () -> Unit = {
         immersiveRequested = false
+        inputPanel = RemoteDesktopInputPanel.None
         directImeView?.hideKeyboard(hostActivity)
         hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         onBack()
     }
 
-    BackHandler(enabled = isImmersive) {
-        toggleImmersive()
+    BackHandler(enabled = isImmersive || (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible)) {
+        if (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible) {
+            selectInputPanel(RemoteDesktopInputPanel.None)
+        } else if (isImmersive) {
+            toggleImmersive()
+        }
     }
 
     val toggleControl: () -> Unit = {
@@ -469,17 +528,25 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    val toggleSoftKeyboard: () -> Unit = {
+    val toggleKeyboardPanel: () -> Unit = {
         if (ui.controlEnabled) {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            if (imeActive) {
-                imeRequested = false
-                composingPreview = ""
-                directImeView?.hideKeyboard(hostActivity)
+            val next = if (inputPanel == RemoteDesktopInputPanel.PcKeyboard || inputPanel == RemoteDesktopInputPanel.SystemIme || imeActive) {
+                RemoteDesktopInputPanel.None
             } else {
-                imeRequested = true
-                directImeView?.showKeyboard(hostActivity)
+                RemoteDesktopInputPanel.PcKeyboard
             }
+            selectInputPanel(next)
+        }
+    }
+
+    val toggleShortcutsPanel: () -> Unit = {
+        if (ui.controlEnabled) {
+            val next = if (inputPanel == RemoteDesktopInputPanel.Shortcuts) {
+                RemoteDesktopInputPanel.None
+            } else {
+                RemoteDesktopInputPanel.Shortcuts
+            }
+            selectInputPanel(next)
         }
     }
 
@@ -535,6 +602,7 @@ internal fun RemoteDesktopScreen(
     LaunchedEffect(ui.controlEnabled) {
         if (!ui.controlEnabled) {
             wheelModeLocked = false
+            inputPanel = RemoteDesktopInputPanel.None
             imeRequested = false
             composingPreview = ""
             directImeView?.hideKeyboard(hostActivity)
@@ -641,6 +709,7 @@ internal fun RemoteDesktopScreen(
 
     Box(Modifier.fillMaxSize()) {
     val currentControllerForIme by rememberUpdatedState(controller)
+    val currentUiForIme by rememberUpdatedState(ui)
     if (ui.controlEnabled && connected && supported) {
         AndroidView(
             modifier = Modifier
@@ -652,6 +721,9 @@ internal fun RemoteDesktopScreen(
                     v.onCommitText = { text -> currentControllerForIme?.handleDirectKeyboardText(text) }
                     v.onSpecialKey = { key, extraMods -> currentControllerForIme?.sendKeyPress(key, extraMods, consumeSticky = true) }
                     v.onComposingChanged = { composing -> composingPreview = composing }
+                    v.shouldInterceptAsciiShortcut = {
+                        currentUiForIme.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
+                    }
                     directImeView = v
                 }
             },
@@ -659,6 +731,9 @@ internal fun RemoteDesktopScreen(
                 v.onCommitText = { text -> currentControllerForIme?.handleDirectKeyboardText(text) }
                 v.onSpecialKey = { key, extraMods -> currentControllerForIme?.sendKeyPress(key, extraMods, consumeSticky = true) }
                 v.onComposingChanged = { composing -> composingPreview = composing }
+                v.shouldInterceptAsciiShortcut = {
+                    currentUiForIme.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
+                }
                 directImeView = v
             },
             onRelease = { v ->
@@ -669,7 +744,7 @@ internal fun RemoteDesktopScreen(
     }
 
     if (isImmersive) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(RemoteDesktopTokens.StageBackground)
@@ -677,209 +752,232 @@ internal fun RemoteDesktopScreen(
                 .imePadding()
                 .testTag("remote-desktop-screen"),
         ) {
-            val emptyState = resolveRemoteDesktopBlocker(
-                connected = connected,
-                supported = supported,
-                ui = ui,
-            )
-            if (emptyState != null) {
-                RemoteDesktopEmptyCard(
-                    blocker = emptyState,
-                    onRetry = {
-                        inlineBanner = null
-                        controller?.startOrResumeSession()
-                    },
-                )
-            } else {
-                RemoteDesktopViewport(
-                    ui = ui,
-                    remoteCursor = remoteCursor,
-                    jpegBitmap = jpegBitmap,
-                    controller = controller,
-                    isImmersive = true,
-                    isMacHost = isMacHost,
-                    wheelModeLocked = wheelModeLocked,
-                    onReleaseWheelMode = { wheelModeLocked = false },
-                    composingPreview = composingPreview,
-                    gestureGuideOpen = gestureGuideOpen,
-                    onToggleGestureGuide = { gestureGuideOpen = !gestureGuideOpen },
-                )
-            }
-
-            // Floating translucent top HUD or minimal restore grabber
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(top = 6.dp, start = 12.dp, end = 12.dp),
+                    .weight(1f)
+                    .fillMaxWidth(),
             ) {
-                if (hudVisible) {
-                    Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(RemoteDesktopTokens.HudGlassFill)
-                            .border(1.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        ImmersiveHudIconButton(
-                            icon = OrbisSymbols.ArrowBack,
-                            contentDescription = L10n.tr("返回"),
-                            onClick = leaveRemoteDesktop,
-                        )
+                val emptyState = resolveRemoteDesktopBlocker(
+                    connected = connected,
+                    supported = supported,
+                    ui = ui,
+                )
+                if (emptyState != null) {
+                    RemoteDesktopEmptyCard(
+                        blocker = emptyState,
+                        onRetry = {
+                            inlineBanner = null
+                            controller?.startOrResumeSession()
+                        },
+                    )
+                } else {
+                    RemoteDesktopViewport(
+                        ui = ui,
+                        remoteCursor = remoteCursor,
+                        jpegBitmap = jpegBitmap,
+                        controller = controller,
+                        isImmersive = true,
+                        isMacHost = isMacHost,
+                        wheelModeLocked = wheelModeLocked,
+                        onReleaseWheelMode = { wheelModeLocked = false },
+                        composingPreview = composingPreview,
+                        gestureGuideOpen = gestureGuideOpen,
+                        onToggleGestureGuide = { gestureGuideOpen = !gestureGuideOpen },
+                    )
+                }
+
+                // Floating translucent top HUD or minimal restore grabber
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(top = 6.dp, start = 12.dp, end = 12.dp),
+                ) {
+                    if (hudVisible) {
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(RemoteDesktopTokens.HudGlassFill)
+                                .border(1.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            ImmersiveHudIconButton(
+                                icon = OrbisSymbols.ArrowBack,
+                                contentDescription = L10n.tr("返回"),
+                                onClick = leaveRemoteDesktop,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = RemoteUi.TouchTarget)
+                                    .clickable(role = Role.Button) { settingsSheetOpen = true }
+                                    .semantics(mergeDescendants = true) {
+                                        contentDescription = "${L10n.tr("远程桌面设置")} $badgeText"
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(RemoteDesktopTokens.HudButtonFill)
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, ui.connecting)
+                                    Text(
+                                        badgeText,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = RemoteDesktopTokens.HudOnDark,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .heightIn(min = RemoteUi.TouchTarget)
+                                    .clickable(enabled = connected && supported, role = Role.Switch, onClick = toggleControl)
+                                    .semantics(mergeDescendants = true) {
+                                        selected = ui.controlEnabled
+                                        stateDescription = if (ui.controlEnabled) L10n.tr("操控中") else L10n.tr("仅查看")
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(CircleShape)
+                                        .background(if (ui.controlEnabled) MaterialTheme.colorScheme.primary else RemoteDesktopTokens.HudButtonFill)
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                ) {
+                                    Text(
+                                        if (ui.controlEnabled) L10n.tr("操控中") else L10n.tr("仅查看"),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (ui.controlEnabled) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDarkMuted,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            if (ui.controlEnabled) {
+                                ImmersiveHudIconButton(
+                                    icon = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
+                                    contentDescription = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) L10n.tr("触控板") else L10n.tr("直点"),
+                                    onClick = {
+                                        val next = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                                            RemoteDesktopPointerMode.DirectTouch
+                                        } else {
+                                            RemoteDesktopPointerMode.Trackpad
+                                        }
+                                        controller?.setPointerMode(next)
+                                    },
+                                )
+                                ImmersiveHudIconButton(
+                                    icon = Icons.Rounded.OpenWith,
+                                    contentDescription = L10n.tr("拖拽"),
+                                    active = ui.dragLocked,
+                                    onClick = toggleDragLock,
+                                )
+                                ImmersiveHudIconButton(
+                                    icon = Icons.Rounded.SwapVert,
+                                    contentDescription = L10n.tr("滚轮"),
+                                    active = wheelModeLocked,
+                                    onClick = toggleWheelMode,
+                                )
+                                ImmersiveHudIconButton(
+                                    icon = Icons.Rounded.Mouse,
+                                    contentDescription = L10n.tr("右键"),
+                                    onClick = sendRightClick,
+                                )
+                                val keyboardHudActive = inputPanel == RemoteDesktopInputPanel.PcKeyboard ||
+                                    inputPanel == RemoteDesktopInputPanel.SystemIme ||
+                                    imeActive
+                                ImmersiveHudIconButton(
+                                    icon = if (keyboardHudActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
+                                    contentDescription = L10n.tr("键盘"),
+                                    active = keyboardHudActive,
+                                    onClick = toggleKeyboardPanel,
+                                )
+                                ImmersiveHudIconButton(
+                                    icon = Icons.Rounded.GridView,
+                                    contentDescription = L10n.tr("组合键"),
+                                    active = inputPanel == RemoteDesktopInputPanel.Shortcuts,
+                                    onClick = toggleShortcutsPanel,
+                                )
+                                ImmersiveHudIconButton(
+                                    icon = if (gestureGuideOpen) OrbisSymbols.Close else Icons.Rounded.HelpOutline,
+                                    contentDescription = L10n.tr("手势说明"),
+                                    active = gestureGuideOpen,
+                                    onClick = { gestureGuideOpen = !gestureGuideOpen },
+                                )
+                            }
+                            ImmersiveHudIconButton(
+                                icon = Icons.Rounded.FullscreenExit,
+                                contentDescription = L10n.tr("退出全屏"),
+                                onClick = toggleImmersive,
+                            )
+                            ImmersiveHudIconButton(
+                                icon = Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = L10n.tr("收起工具栏"),
+                                onClick = { hudVisible = false },
+                            )
+                        }
+                    } else {
                         Box(
                             modifier = Modifier
-                                .heightIn(min = RemoteUi.TouchTarget)
-                                .clickable(role = Role.Button) { settingsSheetOpen = true }
-                                .semantics(mergeDescendants = true) {
-                                    contentDescription = "${L10n.tr("远程桌面设置")} $badgeText"
-                                },
+                                .sizeIn(minWidth = 64.dp, minHeight = RemoteUi.TouchTarget)
+                                .clickable(role = Role.Button) { hudVisible = true }
+                                .semantics { contentDescription = L10n.tr("显示工具栏") },
                             contentAlignment = Alignment.Center,
                         ) {
                             Row(
                                 modifier = Modifier
                                     .clip(CircleShape)
-                                    .background(RemoteDesktopTokens.HudButtonFill)
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    .background(RemoteDesktopTokens.HudGrabberFill)
+                                    .border(1.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
+                                    .padding(horizontal = 14.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, ui.connecting)
-                                Text(
-                                    badgeText,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = RemoteDesktopTokens.HudOnDark,
-                                    maxLines = 1,
+                                NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, false)
+                                Box(
+                                    Modifier
+                                        .size(width = 24.dp, height = 3.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.White.copy(alpha = 0.65f)),
                                 )
                             }
-                        }
-                        Box(
-                            modifier = Modifier
-                                .heightIn(min = RemoteUi.TouchTarget)
-                                .clickable(enabled = connected && supported, role = Role.Switch, onClick = toggleControl)
-                                .semantics(mergeDescendants = true) {
-                                    selected = ui.controlEnabled
-                                    stateDescription = if (ui.controlEnabled) L10n.tr("操控中") else L10n.tr("仅查看")
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(if (ui.controlEnabled) MaterialTheme.colorScheme.primary else RemoteDesktopTokens.HudButtonFill)
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                            ) {
-                                Text(
-                                    if (ui.controlEnabled) L10n.tr("操控中") else L10n.tr("仅查看"),
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = if (ui.controlEnabled) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDarkMuted,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        if (ui.controlEnabled) {
-                            ImmersiveHudIconButton(
-                                icon = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
-                                contentDescription = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) L10n.tr("触控板") else L10n.tr("直点"),
-                                onClick = {
-                                    val next = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) {
-                                        RemoteDesktopPointerMode.DirectTouch
-                                    } else {
-                                        RemoteDesktopPointerMode.Trackpad
-                                    }
-                                    controller?.setPointerMode(next)
-                                },
-                            )
-                            ImmersiveHudIconButton(
-                                icon = Icons.Rounded.OpenWith,
-                                contentDescription = L10n.tr("拖拽"),
-                                active = ui.dragLocked,
-                                onClick = toggleDragLock,
-                            )
-                            ImmersiveHudIconButton(
-                                icon = Icons.Rounded.SwapVert,
-                                contentDescription = L10n.tr("滚轮"),
-                                active = wheelModeLocked,
-                                onClick = toggleWheelMode,
-                            )
-                            ImmersiveHudIconButton(
-                                icon = Icons.Rounded.Mouse,
-                                contentDescription = L10n.tr("右键"),
-                                onClick = sendRightClick,
-                            )
-                            ImmersiveHudIconButton(
-                                icon = if (imeActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                                contentDescription = L10n.tr("键盘"),
-                                active = imeActive,
-                                onClick = toggleSoftKeyboard,
-                            )
-                            ImmersiveHudIconButton(
-                                icon = if (gestureGuideOpen) OrbisSymbols.Close else Icons.Rounded.HelpOutline,
-                                contentDescription = L10n.tr("手势说明"),
-                                active = gestureGuideOpen,
-                                onClick = { gestureGuideOpen = !gestureGuideOpen },
-                            )
-                        }
-                        ImmersiveHudIconButton(
-                            icon = Icons.Rounded.FullscreenExit,
-                            contentDescription = L10n.tr("退出全屏"),
-                            onClick = toggleImmersive,
-                        )
-                        ImmersiveHudIconButton(
-                            icon = Icons.Rounded.KeyboardArrowUp,
-                            contentDescription = L10n.tr("收起工具栏"),
-                            onClick = { hudVisible = false },
-                        )
-                    }
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .sizeIn(minWidth = 64.dp, minHeight = RemoteUi.TouchTarget)
-                            .clickable(role = Role.Button) { hudVisible = true }
-                            .semantics { contentDescription = L10n.tr("显示工具栏") },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(RemoteDesktopTokens.HudGrabberFill)
-                                .border(1.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
-                                .padding(horizontal = 14.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, false)
-                            Box(
-                                Modifier
-                                    .size(width = 24.dp, height = 3.dp)
-                                    .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.65f)),
-                            )
                         }
                     }
                 }
             }
 
-            if (ui.controlEnabled && imeActive && connected && supported) {
+            if (ui.controlEnabled && panelOpen && connected && supported) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .displayCutoutPadding()
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(16.dp))
                         .background(RemoteDesktopTokens.HudDockFill)
-                        .border(1.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(18.dp)),
+                        .border(1.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(16.dp)),
                 ) {
                     RemoteDesktopControlDock(
                         ui = ui,
                         isMacHost = isMacHost,
+                        inputPanel = if (inputPanel == RemoteDesktopInputPanel.None && imeActive) {
+                            RemoteDesktopInputPanel.SystemIme
+                        } else {
+                            inputPanel
+                        },
                         imeActive = imeActive,
                         wheelModeLocked = wheelModeLocked,
+                        isCompactHeight = true,
                         darkGlass = true,
-                        onToggleIme = toggleSoftKeyboard,
+                        onSelectInputPanel = selectInputPanel,
+                        onToggleKeyboard = toggleKeyboardPanel,
+                        onToggleShortcuts = toggleShortcutsPanel,
                         onToggleDragLock = toggleDragLock,
                         onToggleWheelMode = toggleWheelMode,
                         onRightClick = sendRightClick,
@@ -894,9 +992,21 @@ internal fun RemoteDesktopScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             controller?.toggleStickyModifier(mod)
                         },
+                        onLockModifier = { mod ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            controller?.toggleLockModifier(mod)
+                        },
+                        onClearModifiers = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.clearAllModifiers()
+                        },
                         onPressKey = { key, extraMods, consumeSticky ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             controller?.sendKeyPress(key, extraMods, consumeSticky)
+                        },
+                        onTriggerShortcut = { shortcut ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.sendShortcut(shortcut)
                         },
                     )
                 }
@@ -1009,9 +1119,17 @@ internal fun RemoteDesktopScreen(
                     RemoteDesktopControlDock(
                         ui = ui,
                         isMacHost = isMacHost,
+                        inputPanel = if (inputPanel == RemoteDesktopInputPanel.None && imeActive) {
+                            RemoteDesktopInputPanel.SystemIme
+                        } else {
+                            inputPanel
+                        },
                         imeActive = imeActive,
                         wheelModeLocked = wheelModeLocked,
-                        onToggleIme = toggleSoftKeyboard,
+                        isCompactHeight = false,
+                        onSelectInputPanel = selectInputPanel,
+                        onToggleKeyboard = toggleKeyboardPanel,
+                        onToggleShortcuts = toggleShortcutsPanel,
                         onToggleDragLock = toggleDragLock,
                         onToggleWheelMode = toggleWheelMode,
                         onRightClick = sendRightClick,
@@ -1026,9 +1144,21 @@ internal fun RemoteDesktopScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             controller?.toggleStickyModifier(mod)
                         },
+                        onLockModifier = { mod ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            controller?.toggleLockModifier(mod)
+                        },
+                        onClearModifiers = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.clearAllModifiers()
+                        },
                         onPressKey = { key, extraMods, consumeSticky ->
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             controller?.sendKeyPress(key, extraMods, consumeSticky)
+                        },
+                        onTriggerShortcut = { shortcut ->
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            controller?.sendShortcut(shortcut)
                         },
                     )
                 }
@@ -1581,6 +1711,66 @@ private fun RemoteDesktopViewport(
     val scrollLatchPx = with(density) { 7.dp.toPx() }
     val oneWheelNotchPx = with(density) { 18.dp.toPx() }.coerceAtLeast(1f)
     val minFlingSpeedPxPerMs = with(density) { 0.38.dp.toPx() }
+    val cursorFollowMarginPx = with(density) { 48.dp.toPx() }
+    val edgeDragZonePx = with(density) { 42.dp.toPx() }
+    val edgeDragMaxStepPx = with(density) { 11.dp.toPx() }
+    var directDragTouchPos by remember { mutableStateOf<Offset?>(null) }
+
+    val followCursorIfZoomed: (Float, Float) -> Unit = { nx, ny ->
+        val sz = currentViewportSize
+        if (zoomScale > 1.001f && sz.width > 0 && sz.height > 0) {
+            val nextPan = followDesktopPanToCursor(
+                normX = nx,
+                normY = ny,
+                panX = panX,
+                panY = panY,
+                viewportWidth = sz.width.toFloat(),
+                viewportHeight = sz.height.toFloat(),
+                fitRect = currentFitRect,
+                scale = zoomScale,
+                edgeMarginPx = cursorFollowMarginPx,
+            )
+            panX = nextPan.first
+            panY = nextPan.second
+        }
+    }
+
+    LaunchedEffect(directDragTouchPos != null, zoomScale > 1.02f, ui.controlEnabled, ui.pointerMode) {
+        if (!ui.controlEnabled || ui.pointerMode != RemoteDesktopPointerMode.DirectTouch || zoomScale <= 1.02f) {
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            val touch = directDragTouchPos ?: break
+            val sz = currentViewportSize
+            if (sz.width > 0 && sz.height > 0) {
+                val step = stepDirectTouchEdgeAutoPan(
+                    touchX = touch.x,
+                    touchY = touch.y,
+                    panX = panX,
+                    panY = panY,
+                    viewportWidth = sz.width.toFloat(),
+                    viewportHeight = sz.height.toFloat(),
+                    fitRect = currentFitRect,
+                    scale = zoomScale,
+                    edgeZonePx = edgeDragZonePx,
+                    maxStepPx = edgeDragMaxStepPx,
+                )
+                if (step.moved) {
+                    panX = step.panX
+                    panY = step.panY
+                    localNormX = step.normX
+                    localNormY = step.normY
+                    lastLocalPointerMs = SystemClock.uptimeMillis()
+                    currentController?.queueMouseMove(
+                        displayId = currentUi.activeDisplay?.id,
+                        normX = step.normX,
+                        normY = step.normY,
+                    )
+                }
+            }
+            delay(16L)
+        }
+    }
 
     val startScrollInertia: (
         displayId: String?,
@@ -1651,21 +1841,38 @@ private fun RemoteDesktopViewport(
             .contentOwnsHorizontalDrag(enabled = true)
             .onSizeChanged { nextSize ->
                 viewportSize = nextSize
+                val nextFit = computeFittedDesktopRect(
+                    nextSize.width.toFloat().coerceAtLeast(1f),
+                    nextSize.height.toFloat().coerceAtLeast(1f),
+                    currentUi.effectiveWidth,
+                    currentUi.effectiveHeight,
+                )
                 val clamped = clampDesktopPan(
                     panX = panX,
                     panY = panY,
                     viewportWidth = nextSize.width.toFloat(),
                     viewportHeight = nextSize.height.toFloat(),
-                    fitRect = computeFittedDesktopRect(
-                        nextSize.width.toFloat().coerceAtLeast(1f),
-                        nextSize.height.toFloat().coerceAtLeast(1f),
-                        currentUi.effectiveWidth,
-                        currentUi.effectiveHeight,
-                    ),
+                    fitRect = nextFit,
                     scale = zoomScale,
                 )
-                panX = clamped.first
-                panY = clamped.second
+                if (currentUi.controlEnabled && zoomScale > 1.001f && nextSize.width > 0 && nextSize.height > 0) {
+                    val followed = followDesktopPanToCursor(
+                        normX = localNormX,
+                        normY = localNormY,
+                        panX = clamped.first,
+                        panY = clamped.second,
+                        viewportWidth = nextSize.width.toFloat(),
+                        viewportHeight = nextSize.height.toFloat(),
+                        fitRect = nextFit,
+                        scale = zoomScale,
+                        edgeMarginPx = cursorFollowMarginPx,
+                    )
+                    panX = followed.first
+                    panY = followed.second
+                } else {
+                    panX = clamped.first
+                    panY = clamped.second
+                }
             }
             .pointerInput(Unit) {
                 var lastSingleTapUpMs = 0L
@@ -2182,6 +2389,7 @@ private fun RemoteDesktopViewport(
                                 displayLogicalHeight = dispH,
                             )
                             updateLocalPointer(step.normX, step.normY)
+                            followCursorIfZoomed(step.normX, step.normY)
                             activeCtrl?.queueMouseMove(
                                 displayId = displayId,
                                 normX = step.normX,
@@ -2190,6 +2398,7 @@ private fun RemoteDesktopViewport(
                                 deltaY = step.deltaY,
                             )
                         } else if (isRemoteDragActive) {
+                            directDragTouchPos = initialMovePosition
                             val (nx, ny) = mapViewportPointToNormalized(
                                 initialMovePosition.x,
                                 initialMovePosition.y,
@@ -2261,6 +2470,7 @@ private fun RemoteDesktopViewport(
                                     displayLogicalHeight = dispH,
                                 )
                                 updateLocalPointer(step.normX, step.normY)
+                                followCursorIfZoomed(step.normX, step.normY)
                                 activeCtrl?.queueMouseMove(
                                     displayId = displayId,
                                     normX = step.normX,
@@ -2269,6 +2479,7 @@ private fun RemoteDesktopViewport(
                                     deltaY = step.deltaY,
                                 )
                             } else if (liveDragActive) {
+                                directDragTouchPos = change.position
                                 val (nx, ny) = mapViewportPointToNormalized(
                                     change.position.x,
                                     change.position.y,
@@ -2288,6 +2499,7 @@ private fun RemoteDesktopViewport(
                             }
                         }
                     } finally {
+                        directDragTouchPos = null
                         isGestureDragging = false
                         if (isTransientRemoteDrag) {
                             activeCtrl.flushPendingMouseMove()
@@ -2499,7 +2711,9 @@ private fun RemoteDesktopViewport(
                 Text(L10n.tr("单指滑动移动光标，轻点左键"), style = MaterialTheme.typography.bodySmall, color = RemoteDesktopTokens.HudOnDarkMuted)
                 Text(L10n.tr("按住滑动、双击滑动或点「拖拽」可拖拽窗口/框选"), style = MaterialTheme.typography.bodySmall, color = RemoteDesktopTokens.HudOnDarkMuted)
                 Text(L10n.tr("双指滑动或点「滚轮」单指惯性滚动，捏合缩放"), style = MaterialTheme.typography.bodySmall, color = RemoteDesktopTokens.HudOnDarkMuted)
+                Text(L10n.tr("放大后画面自动跟随光标移动"), style = MaterialTheme.typography.bodySmall, color = RemoteDesktopTokens.HudOnDarkMuted)
                 Text(L10n.tr("双指轻点或原地长按抬起触发右键"), style = MaterialTheme.typography.bodySmall, color = RemoteDesktopTokens.HudOnDarkMuted)
+                Text(L10n.tr("点「键盘」或「组合键」可使用电脑全键盘、组合快捷键与手机输入法（长按修饰键可锁定连按）"), style = MaterialTheme.typography.bodySmall, color = RemoteDesktopTokens.HudOnDarkMuted)
             }
         }
 
@@ -2614,10 +2828,14 @@ private fun DrawScope.drawRemoteCursorGlyph(
 private fun RemoteDesktopControlDock(
     ui: RemoteDesktopUiState,
     isMacHost: Boolean,
+    inputPanel: RemoteDesktopInputPanel,
     imeActive: Boolean,
     wheelModeLocked: Boolean,
+    isCompactHeight: Boolean,
     darkGlass: Boolean = false,
-    onToggleIme: () -> Unit,
+    onSelectInputPanel: (RemoteDesktopInputPanel) -> Unit,
+    onToggleKeyboard: () -> Unit,
+    onToggleShortcuts: () -> Unit,
     onToggleDragLock: () -> Unit,
     onToggleWheelMode: () -> Unit,
     onRightClick: () -> Unit,
@@ -2625,20 +2843,32 @@ private fun RemoteDesktopControlDock(
     onOpenClipboard: () -> Unit,
     onSelectPointerMode: (RemoteDesktopPointerMode) -> Unit,
     onToggleModifier: (RemoteDesktopModifier) -> Unit,
+    onLockModifier: (RemoteDesktopModifier) -> Unit,
+    onClearModifiers: () -> Unit,
     onPressKey: (key: String, extraModifiers: List<RemoteDesktopModifier>, consumeSticky: Boolean) -> Unit,
+    onTriggerShortcut: (RemoteDesktopShortcutItem) -> Unit,
 ) {
-    val primaryShortcutModifier = if (isMacHost) RemoteDesktopModifier.Meta else RemoteDesktopModifier.Ctrl
-    val switchWindowModifier = if (isMacHost) RemoteDesktopModifier.Meta else RemoteDesktopModifier.Alt
+    val allShortcuts = remember(isMacHost) { remoteDesktopShortcuts(isMacHost) }
+    val quickStripShortcuts = remember(allShortcuts) {
+        val quickIds = listOf(
+            "copy", "paste", "cut", "save", "undo", "redo", "select_all", "find",
+            "switch_window", "close_tab", "task_manager", "force_quit", "show_desktop", "command_palette",
+        )
+        quickIds.mapNotNull { id -> allShortcuts.firstOrNull { it.id == id } }
+    }
+    val keyboardActive = inputPanel == RemoteDesktopInputPanel.PcKeyboard ||
+        inputPanel == RemoteDesktopInputPanel.SystemIme ||
+        imeActive
 
     val dockContent: @Composable () -> Unit = {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("remote-desktop-control-dock"),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 5.dp else 7.dp),
         ) {
             if (!darkGlass) {
-                // Mode & Tool Row (horizontally scrollable on narrow screens to prevent overflow)
+                // Mode & Tool Row (horizontally scrollable on narrow screens; Keyboard & Shortcuts placed upfront)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2665,6 +2895,22 @@ private fun RemoteDesktopControlDock(
                     KeyStripDivider(darkGlass = false)
 
                     DockToolButton(
+                        label = L10n.tr("键盘"),
+                        icon = if (keyboardActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
+                        active = keyboardActive,
+                        tag = "remote-desktop-ime-toggle",
+                        onClick = onToggleKeyboard,
+                    )
+
+                    DockToolButton(
+                        label = L10n.tr("组合键"),
+                        icon = Icons.Rounded.GridView,
+                        active = inputPanel == RemoteDesktopInputPanel.Shortcuts,
+                        tag = "remote-desktop-shortcuts-toggle",
+                        onClick = onToggleShortcuts,
+                    )
+
+                    DockToolButton(
                         label = L10n.tr("拖拽"),
                         icon = Icons.Rounded.OpenWith,
                         active = ui.dragLocked,
@@ -2689,14 +2935,6 @@ private fun RemoteDesktopControlDock(
                     )
 
                     DockToolButton(
-                        label = L10n.tr("键盘"),
-                        icon = if (imeActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                        active = imeActive,
-                        tag = "remote-desktop-ime-toggle",
-                        onClick = onToggleIme,
-                    )
-
-                    DockToolButton(
                         label = L10n.tr("剪贴板"),
                         icon = OrbisSymbols.ContentCopy,
                         active = false,
@@ -2714,93 +2952,127 @@ private fun RemoteDesktopControlDock(
                 }
             }
 
-            // Horizontally scrollable tactile modifier & shortcut key strip
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .contentOwnsHorizontalDrag(enabled = true)
-                    .horizontalScroll(rememberScrollState())
-                    .testTag("remote-desktop-key-strip"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                DockKeyCap(
-                    label = "Ctrl",
-                    active = RemoteDesktopModifier.Ctrl in ui.stickyModifiers,
+            if (inputPanel != RemoteDesktopInputPanel.None) {
+                RemoteDesktopInputModeHeader(
+                    activePanel = inputPanel,
+                    stickyModifiers = ui.stickyModifiers,
+                    lockedModifiers = ui.lockedModifiers,
+                    isMacHost = isMacHost,
                     darkGlass = darkGlass,
-                    tag = "remote-desktop-mod-ctrl",
-                    onClick = { onToggleModifier(RemoteDesktopModifier.Ctrl) },
+                    onSelectPanel = onSelectInputPanel,
+                    onClearModifiers = onClearModifiers,
                 )
-                DockKeyCap(
-                    label = if (isMacHost) "Opt" else "Alt",
-                    active = RemoteDesktopModifier.Alt in ui.stickyModifiers,
-                    darkGlass = darkGlass,
-                    tag = "remote-desktop-mod-alt",
-                    onClick = { onToggleModifier(RemoteDesktopModifier.Alt) },
-                )
-                DockKeyCap(
-                    label = if (isMacHost) "Cmd" else "Win",
-                    active = RemoteDesktopModifier.Meta in ui.stickyModifiers,
-                    darkGlass = darkGlass,
-                    tag = "remote-desktop-mod-meta",
-                    onClick = { onToggleModifier(RemoteDesktopModifier.Meta) },
-                )
-                DockKeyCap(
-                    label = "Shift",
-                    active = RemoteDesktopModifier.Shift in ui.stickyModifiers,
-                    darkGlass = darkGlass,
-                    tag = "remote-desktop-mod-shift",
-                    onClick = { onToggleModifier(RemoteDesktopModifier.Shift) },
-                )
+            }
 
-                KeyStripDivider(darkGlass = darkGlass)
+            when (inputPanel) {
+                RemoteDesktopInputPanel.PcKeyboard -> {
+                    RemoteDesktopPcKeyboardPanel(
+                        isMacHost = isMacHost,
+                        stickyModifiers = ui.stickyModifiers,
+                        lockedModifiers = ui.lockedModifiers,
+                        isCompactHeight = isCompactHeight,
+                        darkGlass = darkGlass,
+                        onToggleModifier = onToggleModifier,
+                        onLockModifier = onLockModifier,
+                        onPressKey = { key -> onPressKey(key, emptyList(), true) },
+                    )
+                }
+                RemoteDesktopInputPanel.Shortcuts -> {
+                    RemoteDesktopShortcutsPanel(
+                        shortcuts = allShortcuts,
+                        isCompactHeight = isCompactHeight,
+                        darkGlass = darkGlass,
+                        onTriggerShortcut = onTriggerShortcut,
+                    )
+                }
+                RemoteDesktopInputPanel.None, RemoteDesktopInputPanel.SystemIme -> {
+                    // Horizontally scrollable tactile modifier, special key & quick shortcut strip
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .contentOwnsHorizontalDrag(enabled = true)
+                            .horizontalScroll(rememberScrollState())
+                            .testTag("remote-desktop-key-strip"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        DockKeyCap(
+                            label = "Ctrl",
+                            active = RemoteDesktopModifier.Ctrl in ui.stickyModifiers,
+                            locked = RemoteDesktopModifier.Ctrl in ui.lockedModifiers,
+                            darkGlass = darkGlass,
+                            tag = "remote-desktop-mod-ctrl",
+                            onClick = { onToggleModifier(RemoteDesktopModifier.Ctrl) },
+                            onLongClick = { onLockModifier(RemoteDesktopModifier.Ctrl) },
+                        )
+                        DockKeyCap(
+                            label = if (isMacHost) "Opt" else "Alt",
+                            active = RemoteDesktopModifier.Alt in ui.stickyModifiers,
+                            locked = RemoteDesktopModifier.Alt in ui.lockedModifiers,
+                            darkGlass = darkGlass,
+                            tag = "remote-desktop-mod-alt",
+                            onClick = { onToggleModifier(RemoteDesktopModifier.Alt) },
+                            onLongClick = { onLockModifier(RemoteDesktopModifier.Alt) },
+                        )
+                        DockKeyCap(
+                            label = if (isMacHost) "Cmd" else "Win",
+                            active = RemoteDesktopModifier.Meta in ui.stickyModifiers,
+                            locked = RemoteDesktopModifier.Meta in ui.lockedModifiers,
+                            darkGlass = darkGlass,
+                            tag = "remote-desktop-mod-meta",
+                            onClick = { onToggleModifier(RemoteDesktopModifier.Meta) },
+                            onLongClick = { onLockModifier(RemoteDesktopModifier.Meta) },
+                        )
+                        DockKeyCap(
+                            label = "Shift",
+                            active = RemoteDesktopModifier.Shift in ui.stickyModifiers,
+                            locked = RemoteDesktopModifier.Shift in ui.lockedModifiers,
+                            darkGlass = darkGlass,
+                            tag = "remote-desktop-mod-shift",
+                            onClick = { onToggleModifier(RemoteDesktopModifier.Shift) },
+                            onLongClick = { onLockModifier(RemoteDesktopModifier.Shift) },
+                        )
 
-                DockKeyCap(label = "Esc", darkGlass = darkGlass, onClick = { onPressKey("Escape", emptyList(), true) })
-                DockKeyCap(label = "Tab", darkGlass = darkGlass, onClick = { onPressKey("Tab", emptyList(), true) })
-                DockKeyCap(
-                    label = "⌫",
-                    contentDescription = L10n.tr("退格"),
-                    darkGlass = darkGlass,
-                    onClick = { onPressKey("Backspace", emptyList(), true) },
-                )
-                DockKeyCap(
-                    label = "Enter",
-                    icon = Icons.AutoMirrored.Rounded.KeyboardReturn,
-                    darkGlass = darkGlass,
-                    onClick = { onPressKey("Enter", emptyList(), true) },
-                )
-                DockKeyCap(label = "←", contentDescription = "Arrow Left", darkGlass = darkGlass, onClick = { onPressKey("ArrowLeft", emptyList(), true) })
-                DockKeyCap(label = "↑", contentDescription = "Arrow Up", darkGlass = darkGlass, onClick = { onPressKey("ArrowUp", emptyList(), true) })
-                DockKeyCap(label = "↓", contentDescription = "Arrow Down", darkGlass = darkGlass, onClick = { onPressKey("ArrowDown", emptyList(), true) })
-                DockKeyCap(label = "→", contentDescription = "Arrow Right", darkGlass = darkGlass, onClick = { onPressKey("ArrowRight", emptyList(), true) })
+                        KeyStripDivider(darkGlass = darkGlass)
 
-                KeyStripDivider(darkGlass = darkGlass)
+                        DockKeyCap(label = "Esc", darkGlass = darkGlass, onClick = { onPressKey("Escape", emptyList(), true) })
+                        DockKeyCap(label = "Tab", darkGlass = darkGlass, onClick = { onPressKey("Tab", emptyList(), true) })
+                        DockKeyCap(
+                            label = "Del",
+                            contentDescription = L10n.tr("向前删除"),
+                            darkGlass = darkGlass,
+                            repeatable = true,
+                            onClick = { onPressKey("Delete", emptyList(), true) },
+                        )
+                        DockKeyCap(
+                            label = "⌫",
+                            contentDescription = L10n.tr("退格"),
+                            darkGlass = darkGlass,
+                            repeatable = true,
+                            onClick = { onPressKey("Backspace", emptyList(), true) },
+                        )
+                        DockKeyCap(
+                            label = "Enter",
+                            icon = Icons.AutoMirrored.Rounded.KeyboardReturn,
+                            darkGlass = darkGlass,
+                            onClick = { onPressKey("Enter", emptyList(), true) },
+                        )
+                        DockKeyCap(label = "←", contentDescription = "Arrow Left", darkGlass = darkGlass, repeatable = true, onClick = { onPressKey("ArrowLeft", emptyList(), true) })
+                        DockKeyCap(label = "↑", contentDescription = "Arrow Up", darkGlass = darkGlass, repeatable = true, onClick = { onPressKey("ArrowUp", emptyList(), true) })
+                        DockKeyCap(label = "↓", contentDescription = "Arrow Down", darkGlass = darkGlass, repeatable = true, onClick = { onPressKey("ArrowDown", emptyList(), true) })
+                        DockKeyCap(label = "→", contentDescription = "Arrow Right", darkGlass = darkGlass, repeatable = true, onClick = { onPressKey("ArrowRight", emptyList(), true) })
 
-                DockKeyCap(
-                    label = L10n.tr("复制"),
-                    darkGlass = darkGlass,
-                    onClick = { onPressKey("c", listOf(primaryShortcutModifier), false) },
-                )
-                DockKeyCap(
-                    label = L10n.tr("粘贴"),
-                    darkGlass = darkGlass,
-                    onClick = { onPressKey("v", listOf(primaryShortcutModifier), false) },
-                )
-                DockKeyCap(
-                    label = L10n.tr("全选"),
-                    darkGlass = darkGlass,
-                    onClick = { onPressKey("a", listOf(primaryShortcutModifier), false) },
-                )
-                DockKeyCap(
-                    label = L10n.tr("撤销"),
-                    darkGlass = darkGlass,
-                    onClick = { onPressKey("z", listOf(primaryShortcutModifier), false) },
-                )
-                DockKeyCap(
-                    label = L10n.tr("切窗口"),
-                    darkGlass = darkGlass,
-                    onClick = { onPressKey("Tab", listOf(switchWindowModifier), false) },
-                )
+                        KeyStripDivider(darkGlass = darkGlass)
+
+                        quickStripShortcuts.forEach { shortcut ->
+                            DockKeyCap(
+                                label = L10n.tr(shortcut.titleZh),
+                                darkGlass = darkGlass,
+                                onClick = { onTriggerShortcut(shortcut) },
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -2810,7 +3082,7 @@ private fun RemoteDesktopControlDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(10.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
         ) {
             dockContent()
         }
@@ -2819,16 +3091,634 @@ private fun RemoteDesktopControlDock(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 10.dp, vertical = 5.dp),
         ) {
             NeumorphSurface(
                 shape = RoundedCornerShape(18.dp),
                 shadowScale = 0.4f,
-                contentPadding = 10.dp,
+                contentPadding = 8.dp,
             ) {
                 dockContent()
             }
         }
+    }
+}
+
+@Composable
+private fun RemoteDesktopInputModeHeader(
+    activePanel: RemoteDesktopInputPanel,
+    stickyModifiers: Set<RemoteDesktopModifier>,
+    lockedModifiers: Set<RemoteDesktopModifier>,
+    isMacHost: Boolean,
+    darkGlass: Boolean,
+    onSelectPanel: (RemoteDesktopInputPanel) -> Unit,
+    onClearModifiers: () -> Unit,
+) {
+    val activeBadge = remember(stickyModifiers, lockedModifiers, isMacHost) {
+        formatActiveModifiersBadge(stickyModifiers, lockedModifiers, isMacHost)
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val inlineBadge = maxWidth >= 520.dp
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .contentOwnsHorizontalDrag(enabled = true),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf(
+                        RemoteDesktopInputPanel.PcKeyboard to L10n.tr("电脑键盘"),
+                        RemoteDesktopInputPanel.Shortcuts to L10n.tr("组合键"),
+                        RemoteDesktopInputPanel.SystemIme to L10n.tr("手机输入法"),
+                    ).forEach { (panel, title) ->
+                        val selected = activePanel == panel
+                        ModeHeaderTabPill(
+                            label = title,
+                            selected = selected,
+                            darkGlass = darkGlass,
+                            tag = "remote-desktop-tab-${panel.name.lowercase()}",
+                            onClick = { onSelectPanel(panel) },
+                        )
+                    }
+
+                    if (inlineBadge && activeBadge.isNotEmpty()) {
+                        ActiveModifiersClearPill(
+                            activeBadge = activeBadge,
+                            darkGlass = darkGlass,
+                            onClearModifiers = onClearModifiers,
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .sizeIn(minWidth = 36.dp, minHeight = 32.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (darkGlass) RemoteDesktopTokens.HudButtonFill else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                        .clickable(role = Role.Button) { onSelectPanel(RemoteDesktopInputPanel.None) }
+                        .semantics { contentDescription = L10n.tr("收起键盘") }
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("remote-desktop-collapse-panel"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = null,
+                        tint = if (darkGlass) RemoteDesktopTokens.HudOnDark else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            if (!inlineBadge && activeBadge.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    ActiveModifiersClearPill(
+                        activeBadge = activeBadge,
+                        darkGlass = darkGlass,
+                        onClearModifiers = onClearModifiers,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        L10n.tr("长按修饰键可锁定"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (darkGlass) RemoteDesktopTokens.HudOnDarkMuted else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveModifiersClearPill(
+    activeBadge: String,
+    darkGlass: Boolean,
+    onClearModifiers: () -> Unit,
+) {
+    val badgeBg = MaterialTheme.colorScheme.primary.copy(alpha = if (darkGlass) 0.30f else 0.15f)
+    val badgeFg = if (darkGlass) Color.White else MaterialTheme.colorScheme.primary
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(badgeBg)
+            .clickable(role = Role.Button, onClick = onClearModifiers)
+            .semantics { contentDescription = "${L10n.tr("清除修饰键")} $activeBadge" }
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .testTag("remote-desktop-active-modifiers-pill"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Text(
+            activeBadge,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = badgeFg,
+            maxLines = 1,
+        )
+        Icon(
+            OrbisSymbols.Close,
+            contentDescription = null,
+            tint = badgeFg,
+            modifier = Modifier.size(12.dp),
+        )
+    }
+}
+
+@Composable
+private fun ModeHeaderTabPill(
+    label: String,
+    selected: Boolean,
+    darkGlass: Boolean,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    if (darkGlass) {
+        val bg = if (selected) MaterialTheme.colorScheme.primary else RemoteDesktopTokens.HudButtonFill
+        val fg = if (selected) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDarkMuted
+        Box(
+            modifier = Modifier
+                .heightIn(min = 32.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(bg)
+                .clickable(role = Role.Tab, onClick = onClick)
+                .semantics { this.selected = selected }
+                .padding(horizontal = 11.dp, vertical = 5.dp)
+                .testTag(tag),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = fg,
+                maxLines = 1,
+            )
+        }
+    } else {
+        val fg = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+        NeumorphSurface(
+            modifier = Modifier
+                .heightIn(min = 32.dp)
+                .semantics { this.selected = selected }
+                .testTag(tag),
+            shape = RoundedCornerShape(9.dp),
+            style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+            flat = !selected,
+            selectionSelected = selected,
+            shadowScale = 0.35f,
+            onClick = onClick,
+        ) {
+            Box(
+                modifier = Modifier
+                    .heightIn(min = 32.dp)
+                    .padding(horizontal = 11.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = fg,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteDesktopPcKeyboardPanel(
+    isMacHost: Boolean,
+    stickyModifiers: Set<RemoteDesktopModifier>,
+    lockedModifiers: Set<RemoteDesktopModifier>,
+    isCompactHeight: Boolean,
+    darkGlass: Boolean,
+    onToggleModifier: (RemoteDesktopModifier) -> Unit,
+    onLockModifier: (RemoteDesktopModifier) -> Unit,
+    onPressKey: (String) -> Unit,
+) {
+    var symbolLayer by remember { mutableStateOf(false) }
+    val shiftActive = RemoteDesktopModifier.Shift in stickyModifiers
+    val fnStrip = remember(isMacHost) { remoteDesktopPcFunctionStripKeys(isMacHost) }
+    val mainRows = remember(isMacHost, symbolLayer) { remoteDesktopPcMainRows(isMacHost, symbolLayer) }
+    val rowHeight = if (isCompactHeight) 28.dp else 37.dp
+    val fnRowHeight = if (isCompactHeight) 26.dp else 32.dp
+    val rowGap = if (isCompactHeight) 3.dp else 4.dp
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("remote-desktop-pc-keyboard"),
+        verticalArrangement = Arrangement.spacedBy(rowGap),
+    ) {
+        // Scrollable top Function & Navigation strip: Esc, Tab, Del, Home, End, PgUp, PgDn, Ins, PrtSc, F1..F12
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .contentOwnsHorizontalDrag(enabled = true)
+                .horizontalScroll(rememberScrollState())
+                .testTag("remote-desktop-pc-fn-strip"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            fnStrip.forEach { spec ->
+                val sendKey = (spec.action as? RemoteDesktopPcKeyAction.SendKey)?.wireKey ?: return@forEach
+                PcVirtualKeyCap(
+                    modifier = Modifier
+                        .height(fnRowHeight)
+                        .widthIn(min = if (isCompactHeight) 38.dp else 42.dp),
+                    primaryLabel = spec.label,
+                    secondaryLabel = null,
+                    active = false,
+                    locked = false,
+                    darkGlass = darkGlass,
+                    compact = isCompactHeight,
+                    repeatable = spec.repeatable,
+                    horizontalPadding = 8.dp,
+                    contentDescription = spec.spokenZh?.let(L10n::tr) ?: spec.label,
+                    tag = "remote-desktop-pckey-${spec.id}",
+                    onPress = { onPressKey(sendKey) },
+                    onLongPress = null,
+                )
+            }
+        }
+
+        // 5 full-width weighted PC Keyboard rows
+        mainRows.forEach { rowSpecs ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 3.dp else 3.5.dp),
+            ) {
+                rowSpecs.forEach { spec ->
+                    val mod = (spec.action as? RemoteDesktopPcKeyAction.Modifier)?.modifier
+                    val isModActive = if (mod != null) {
+                        mod in stickyModifiers
+                    } else {
+                        spec.action is RemoteDesktopPcKeyAction.ToggleSymbols && symbolLayer
+                    }
+                    val isModLocked = mod != null && mod in lockedModifiers
+                    val isLetter = spec.label.length == 1 && spec.label[0] in 'a'..'z'
+                    val displayPrimary = when {
+                        spec.action is RemoteDesktopPcKeyAction.ToggleSymbols ->
+                            if (symbolLayer) "ABC" else L10n.tr("符号")
+                        spec.id == "space" -> L10n.tr("空格")
+                        isLetter -> if (shiftActive) spec.label.uppercase() else spec.label
+                        shiftActive && spec.shiftLabel != null -> spec.shiftLabel
+                        else -> spec.label
+                    }
+                    val displaySecondary = when {
+                        isLetter || spec.shiftLabel == null -> null
+                        shiftActive -> spec.label
+                        else -> spec.shiftLabel
+                    }
+
+                    PcVirtualKeyCap(
+                        modifier = Modifier
+                            .weight(spec.weight)
+                            .height(rowHeight),
+                        primaryLabel = displayPrimary,
+                        secondaryLabel = displaySecondary,
+                        active = isModActive,
+                        locked = isModLocked,
+                        darkGlass = darkGlass,
+                        compact = isCompactHeight,
+                        repeatable = spec.repeatable,
+                        contentDescription = spec.spokenZh?.let(L10n::tr) ?: displayPrimary,
+                        tag = "remote-desktop-pckey-${spec.id}",
+                        onPress = {
+                            when (val act = spec.action) {
+                                is RemoteDesktopPcKeyAction.Modifier -> onToggleModifier(act.modifier)
+                                is RemoteDesktopPcKeyAction.ToggleSymbols -> symbolLayer = !symbolLayer
+                                is RemoteDesktopPcKeyAction.SendKey -> onPressKey(act.wireKey)
+                            }
+                        },
+                        onLongPress = if (mod != null) {
+                            { onLockModifier(mod) }
+                        } else {
+                            null
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PcVirtualKeyCap(
+    modifier: Modifier,
+    primaryLabel: String,
+    secondaryLabel: String?,
+    active: Boolean,
+    locked: Boolean,
+    darkGlass: Boolean,
+    compact: Boolean,
+    repeatable: Boolean,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 2.dp,
+    contentDescription: String? = null,
+    tag: String? = null,
+    onPress: () -> Unit,
+    onLongPress: (() -> Unit)?,
+) {
+    val currentOnPress by rememberUpdatedState(onPress)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val scope = rememberCoroutineScope()
+    var isPressedDown by remember { mutableStateOf(false) }
+
+    val shape = RoundedCornerShape(if (compact) 7.dp else 8.dp)
+    val bg = when {
+        darkGlass && active -> MaterialTheme.colorScheme.primary
+        darkGlass && isPressedDown -> RemoteDesktopTokens.HudButtonActiveFill
+        darkGlass -> RemoteDesktopTokens.HudButtonFill
+        active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        isPressedDown -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)
+    }
+    val borderColor = when {
+        active -> MaterialTheme.colorScheme.primary.copy(alpha = if (darkGlass) 0.9f else 0.55f)
+        darkGlass -> RemoteDesktopTokens.HudGlassBorder
+        else -> LocalOrbisPalette.current.hairline.copy(alpha = 0.65f)
+    }
+    val fg = when {
+        darkGlass && active -> MaterialTheme.colorScheme.onPrimary
+        darkGlass -> RemoteDesktopTokens.HudOnDark
+        active -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val secondaryFg = fg.copy(alpha = 0.56f)
+
+    val interactionModifier = if (repeatable) {
+        Modifier.pointerInput(repeatable) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                isPressedDown = true
+                currentOnPress()
+                val repeatJob = scope.launch {
+                    delay(400L)
+                    while (isActive) {
+                        currentOnPress()
+                        delay(45L)
+                    }
+                }
+                try {
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        if (ev.changes.none { it.pressed }) break
+                        ev.changes.forEach { it.consume() }
+                    }
+                } finally {
+                    repeatJob.cancel()
+                    isPressedDown = false
+                }
+            }
+        }
+    } else {
+        Modifier.combinedClickable(
+            role = Role.Button,
+            onClick = { currentOnPress() },
+            onLongClick = currentOnLongPress?.let { cb -> { cb() } },
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(bg)
+            .border(0.8.dp, borderColor, shape)
+            .then(interactionModifier)
+            .semantics(mergeDescendants = true) {
+                if (contentDescription != null) this.contentDescription = contentDescription
+                if (active) this.selected = true
+                if (locked) this.stateDescription = L10n.tr("已锁定")
+            }
+            .then(if (tag != null) Modifier.testTag(tag) else Modifier)
+            .padding(horizontal = horizontalPadding),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (secondaryLabel != null && !compact) {
+            Text(
+                secondaryLabel,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 1.dp, end = 3.dp),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 8.5.sp,
+                    lineHeight = 9.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = secondaryFg,
+                maxLines = 1,
+            )
+        }
+        Text(
+            primaryLabel,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = if (compact) 11.5.sp else 13.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+            ),
+            color = fg,
+            maxLines = 1,
+            softWrap = false,
+            textAlign = TextAlign.Center,
+        )
+        if (locked) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 2.dp)
+                    .size(width = 12.dp, height = 2.5.dp)
+                    .clip(CircleShape)
+                    .background(fg),
+            )
+        }
+    }
+}
+
+@Composable
+private fun RemoteDesktopShortcutsPanel(
+    shortcuts: List<RemoteDesktopShortcutItem>,
+    isCompactHeight: Boolean,
+    darkGlass: Boolean,
+    onTriggerShortcut: (RemoteDesktopShortcutItem) -> Unit,
+) {
+    var selectedCategory by remember { mutableStateOf<RemoteDesktopShortcutCategory?>(null) }
+    val filtered = remember(shortcuts, selectedCategory) {
+        if (selectedCategory == null) shortcuts else shortcuts.filter { it.category == selectedCategory }
+    }
+    val columns = if (isCompactHeight) 5 else 4
+    val rows = remember(filtered, columns) { filtered.chunked(columns) }
+    val maxGridHeight = if (isCompactHeight) 116.dp else 184.dp
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("remote-desktop-shortcuts-panel"),
+        verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 6.dp),
+    ) {
+        // Category filter row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .contentOwnsHorizontalDrag(enabled = true)
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            val categories: List<Pair<RemoteDesktopShortcutCategory?, String>> = buildList {
+                add(null to L10n.tr("全部"))
+                RemoteDesktopShortcutCategory.entries.forEach { cat ->
+                    add(cat to L10n.tr(cat.titleZh))
+                }
+            }
+            categories.forEach { (cat, label) ->
+                val active = selectedCategory == cat
+                val chipBg = when {
+                    darkGlass && active -> RemoteDesktopTokens.HudButtonActiveFill
+                    darkGlass -> RemoteDesktopTokens.HudButtonFill.copy(alpha = 0.08f)
+                    active -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+                }
+                val chipFg = when {
+                    darkGlass && active -> Color.White
+                    darkGlass -> RemoteDesktopTokens.HudOnDarkMuted
+                    active -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(chipBg)
+                        .clickable(role = Role.Tab) { selectedCategory = cat }
+                        .semantics { selected = active }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = chipFg,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+
+        // Scrollable shortcut grid
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = maxGridHeight)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 5.dp),
+        ) {
+            rows.forEach { rowItems ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 5.dp),
+                ) {
+                    rowItems.forEach { item ->
+                        ShortcutActionTile(
+                            modifier = Modifier.weight(1f),
+                            title = L10n.tr(item.titleZh),
+                            chord = item.chordLabel,
+                            compact = isCompactHeight,
+                            darkGlass = darkGlass,
+                            tag = "remote-desktop-shortcut-${item.id}",
+                            onClick = { onTriggerShortcut(item) },
+                        )
+                    }
+                    repeat(columns - rowItems.size) {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortcutActionTile(
+    modifier: Modifier,
+    title: String,
+    chord: String,
+    compact: Boolean,
+    darkGlass: Boolean,
+    tag: String,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(9.dp)
+    val bg = if (darkGlass) {
+        RemoteDesktopTokens.HudButtonFill
+    } else {
+        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)
+    }
+    val border = if (darkGlass) {
+        RemoteDesktopTokens.HudGlassBorder
+    } else {
+        LocalOrbisPalette.current.hairline.copy(alpha = 0.65f)
+    }
+    val titleColor = if (darkGlass) RemoteDesktopTokens.HudOnDark else MaterialTheme.colorScheme.onSurface
+    val chordColor = if (darkGlass) RemoteDesktopTokens.HudOnDarkMuted.copy(alpha = 0.72f) else MaterialTheme.colorScheme.onSurfaceVariant
+
+    Column(
+        modifier = modifier
+            .heightIn(min = if (compact) 38.dp else 44.dp)
+            .clip(shape)
+            .background(bg)
+            .border(0.8.dp, border, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 5.dp, vertical = if (compact) 4.dp else 5.dp)
+            .testTag(tag),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(
+            title,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = if (compact) 11.sp else 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = titleColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            chord,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = if (compact) 9.sp else 9.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+            ),
+            color = chordColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -2927,16 +3817,55 @@ private fun DockToolButton(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DockKeyCap(
     label: String,
     active: Boolean = false,
+    locked: Boolean = false,
+    repeatable: Boolean = false,
     darkGlass: Boolean = false,
     icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
     contentDescription: String? = null,
     tag: String? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
+    val currentOnClick by rememberUpdatedState(onClick)
+    val scope = rememberCoroutineScope()
+
+    val repeatModifier = if (repeatable) {
+        Modifier.pointerInput(repeatable) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                currentOnClick()
+                val job = scope.launch {
+                    delay(400L)
+                    while (isActive) {
+                        currentOnClick()
+                        delay(45L)
+                    }
+                }
+                try {
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        if (ev.changes.none { it.pressed }) break
+                        ev.changes.forEach { it.consume() }
+                    }
+                } finally {
+                    job.cancel()
+                }
+            }
+        }
+    } else {
+        Modifier.combinedClickable(
+            role = Role.Button,
+            onClick = onClick,
+            onLongClick = onLongClick,
+        )
+    }
+
     if (darkGlass) {
         val fg = if (active) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDark
         val bg = if (active) MaterialTheme.colorScheme.primary else RemoteDesktopTokens.HudButtonFill
@@ -2945,10 +3874,11 @@ private fun DockKeyCap(
                 .sizeIn(minWidth = RemoteUi.TouchTarget, minHeight = RemoteUi.TouchTarget)
                 .clip(RoundedCornerShape(10.dp))
                 .background(bg)
-                .clickable(role = Role.Button, onClick = onClick)
+                .then(repeatModifier)
                 .semantics(mergeDescendants = true) {
                     if (contentDescription != null) this.contentDescription = contentDescription
                     if (active) this.selected = true
+                    if (locked) this.stateDescription = L10n.tr("已锁定")
                 }
                 .then(if (tag != null) Modifier.testTag(tag) else Modifier)
                 .padding(horizontal = 11.dp),
@@ -2969,6 +3899,16 @@ private fun DockKeyCap(
                     softWrap = false,
                 )
             }
+            if (locked) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 3.dp)
+                        .size(width = 12.dp, height = 2.5.dp)
+                        .clip(CircleShape)
+                        .background(fg),
+                )
+            }
         }
     } else {
         val contentColor = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
@@ -2976,9 +3916,11 @@ private fun DockKeyCap(
             modifier = Modifier
                 .widthIn(min = RemoteUi.TouchTarget)
                 .heightIn(min = RemoteUi.TouchTarget)
+                .then(repeatModifier)
                 .semantics(mergeDescendants = true) {
                     if (contentDescription != null) this.contentDescription = contentDescription
                     if (active) this.selected = true
+                    if (locked) this.stateDescription = L10n.tr("已锁定")
                 }
                 .then(if (tag != null) Modifier.testTag(tag) else Modifier),
             shape = RoundedCornerShape(10.dp),
@@ -2986,28 +3928,40 @@ private fun DockKeyCap(
             flat = !active,
             selectionSelected = if (active) true else null,
             shadowScale = 0.4f,
-            onClick = onClick,
+            onClick = null,
         ) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = RemoteUi.TouchTarget)
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-            ) {
-                if (icon != null) {
-                    Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
+            Box(contentAlignment = Alignment.Center) {
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = RemoteUi.TouchTarget)
+                        .padding(horizontal = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    if (icon != null) {
+                        Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        ),
+                        color = contentColor,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
-                Text(
-                    label,
-                    style = MaterialTheme.typography.labelMedium.copy(
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = contentColor,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+                if (locked) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 3.dp)
+                            .size(width = 12.dp, height = 2.5.dp)
+                            .clip(CircleShape)
+                            .background(contentColor),
+                    )
+                }
             }
         }
     }

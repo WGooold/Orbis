@@ -258,8 +258,13 @@ enum RemoteDesktopInputEvent: Equatable, Sendable {
 
 struct RemoteDesktopStickyModifiers: Equatable, Sendable {
     private(set) var armed: Set<RemoteDesktopModifier> = []
+    private(set) var locked: Set<RemoteDesktopModifier> = []
 
     var isEmpty: Bool { armed.isEmpty }
+
+    var hasNonShiftArmed: Bool {
+        armed.contains(.ctrl) || armed.contains(.alt) || armed.contains(.meta)
+    }
 
     var orderedList: [RemoteDesktopModifier] {
         RemoteDesktopModifier.canonicalWireOrder.filter { armed.contains($0) }
@@ -269,23 +274,240 @@ struct RemoteDesktopStickyModifiers: Equatable, Sendable {
         armed.contains(modifier)
     }
 
+    func isLocked(_ modifier: RemoteDesktopModifier) -> Bool {
+        locked.contains(modifier)
+    }
+
     mutating func toggle(_ modifier: RemoteDesktopModifier) {
         if armed.contains(modifier) {
             armed.remove(modifier)
+            locked.remove(modifier)
         } else {
             armed.insert(modifier)
         }
     }
 
+    mutating func toggleLock(_ modifier: RemoteDesktopModifier) {
+        if locked.contains(modifier) {
+            locked.remove(modifier)
+            armed.remove(modifier)
+        } else {
+            armed.insert(modifier)
+            locked.insert(modifier)
+        }
+    }
+
     mutating func consume() -> [RemoteDesktopModifier] {
         let current = orderedList
-        armed.removeAll()
+        armed = armed.intersection(locked)
         return current
     }
 
     mutating func clear() {
         armed.removeAll()
+        locked.removeAll()
     }
+
+    func badgeText(platform: String) -> String {
+        guard !armed.isEmpty else { return "" }
+        let displayOrder: [RemoteDesktopModifier] = [.ctrl, .alt, .meta, .shift]
+        return displayOrder.filter { armed.contains($0) }.map { mod in
+            let name = mod.keycapLabel(platform: platform)
+            return locked.contains(mod) ? "\(name)•" : name
+        }.joined(separator: " + ")
+    }
+}
+
+enum RemoteDesktopShortcutCategory: String, CaseIterable, Equatable, Sendable {
+    case edit
+    case system
+    case devWeb
+
+    var titleZh: String {
+        switch self {
+        case .edit: return "常用编辑"
+        case .system: return "窗口与系统"
+        case .devWeb: return "网页与开发"
+        }
+    }
+}
+
+struct RemoteDesktopShortcutItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let category: RemoteDesktopShortcutCategory
+    let titleZh: String
+    let chordLabel: String
+    let key: String
+    let modifiers: [RemoteDesktopModifier]
+}
+
+func remoteDesktopShortcuts(isMacHost: Bool) -> [RemoteDesktopShortcutItem] {
+    let primary: RemoteDesktopModifier = isMacHost ? .meta : .ctrl
+    let pLabel = isMacHost ? "⌘" : "Ctrl+"
+    let sLabel = isMacHost ? "⇧" : "Shift+"
+    var items: [RemoteDesktopShortcutItem] = [
+        RemoteDesktopShortcutItem(id: "copy", category: .edit, titleZh: "复制", chordLabel: "\(pLabel)C", key: "c", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "cut", category: .edit, titleZh: "剪切", chordLabel: "\(pLabel)X", key: "x", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "paste", category: .edit, titleZh: "粘贴", chordLabel: "\(pLabel)V", key: "v", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "select_all", category: .edit, titleZh: "全选", chordLabel: "\(pLabel)A", key: "a", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "undo", category: .edit, titleZh: "撤销", chordLabel: "\(pLabel)Z", key: "z", modifiers: [primary]),
+        isMacHost
+            ? RemoteDesktopShortcutItem(id: "redo", category: .edit, titleZh: "重做", chordLabel: "⇧⌘Z", key: "z", modifiers: [.meta, .shift])
+            : RemoteDesktopShortcutItem(id: "redo", category: .edit, titleZh: "重做", chordLabel: "Ctrl+Y", key: "y", modifiers: [.ctrl]),
+        RemoteDesktopShortcutItem(id: "save", category: .edit, titleZh: "保存", chordLabel: "\(pLabel)S", key: "s", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "find", category: .edit, titleZh: "查找", chordLabel: "\(pLabel)F", key: "f", modifiers: [primary]),
+    ]
+
+    if isMacHost {
+        items.append(contentsOf: [
+            RemoteDesktopShortcutItem(id: "switch_window", category: .system, titleZh: "切窗口", chordLabel: "⌘Tab", key: "Tab", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "mission_control", category: .system, titleZh: "调度中心", chordLabel: "⌃↑", key: "ArrowUp", modifiers: [.ctrl]),
+            RemoteDesktopShortcutItem(id: "show_desktop", category: .system, titleZh: "显示桌面", chordLabel: "F11", key: "F11", modifiers: []),
+            RemoteDesktopShortcutItem(id: "left_desktop", category: .system, titleZh: "左桌面", chordLabel: "⌃←", key: "ArrowLeft", modifiers: [.ctrl]),
+            RemoteDesktopShortcutItem(id: "right_desktop", category: .system, titleZh: "右桌面", chordLabel: "⌃→", key: "ArrowRight", modifiers: [.ctrl]),
+            RemoteDesktopShortcutItem(id: "spotlight", category: .system, titleZh: "聚焦搜索", chordLabel: "⌘Space", key: "Space", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "switch_ime", category: .system, titleZh: "切输入法", chordLabel: "⌃Space", key: "Space", modifiers: [.ctrl]),
+            RemoteDesktopShortcutItem(id: "screenshot", category: .system, titleZh: "截图", chordLabel: "⇧⌘4", key: "4", modifiers: [.meta, .shift]),
+            RemoteDesktopShortcutItem(id: "hide_app", category: .system, titleZh: "隐藏应用", chordLabel: "⌘H", key: "h", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "force_quit", category: .system, titleZh: "强制退出", chordLabel: "⌥⌘Esc", key: "Escape", modifiers: [.meta, .alt]),
+            RemoteDesktopShortcutItem(id: "close_window", category: .system, titleZh: "退出应用", chordLabel: "⌘Q", key: "q", modifiers: [.meta]),
+        ])
+    } else {
+        items.append(contentsOf: [
+            RemoteDesktopShortcutItem(id: "switch_window", category: .system, titleZh: "切窗口", chordLabel: "Alt+Tab", key: "Tab", modifiers: [.alt]),
+            RemoteDesktopShortcutItem(id: "task_view", category: .system, titleZh: "任务视图", chordLabel: "Win+Tab", key: "Tab", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "show_desktop", category: .system, titleZh: "显示桌面", chordLabel: "Win+D", key: "d", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "left_desktop", category: .system, titleZh: "左桌面", chordLabel: "Ctrl+Win+←", key: "ArrowLeft", modifiers: [.ctrl, .meta]),
+            RemoteDesktopShortcutItem(id: "right_desktop", category: .system, titleZh: "右桌面", chordLabel: "Ctrl+Win+→", key: "ArrowRight", modifiers: [.ctrl, .meta]),
+            RemoteDesktopShortcutItem(id: "explorer", category: .system, titleZh: "文件管理", chordLabel: "Win+E", key: "e", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "run_dialog", category: .system, titleZh: "运行", chordLabel: "Win+R", key: "r", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "switch_ime", category: .system, titleZh: "切输入法", chordLabel: "Win+Space", key: "Space", modifiers: [.meta]),
+            RemoteDesktopShortcutItem(id: "screenshot", category: .system, titleZh: "截图", chordLabel: "Win+Shift+S", key: "s", modifiers: [.meta, .shift]),
+            RemoteDesktopShortcutItem(id: "task_manager", category: .system, titleZh: "任务管理", chordLabel: "Ctrl+Shift+Esc", key: "Escape", modifiers: [.ctrl, .shift]),
+            RemoteDesktopShortcutItem(id: "close_window", category: .system, titleZh: "关闭窗口", chordLabel: "Alt+F4", key: "F4", modifiers: [.alt]),
+        ])
+    }
+
+    items.append(contentsOf: [
+        RemoteDesktopShortcutItem(id: "new_tab", category: .devWeb, titleZh: "新建标签", chordLabel: "\(pLabel)T", key: "t", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "close_tab", category: .devWeb, titleZh: "关闭标签", chordLabel: "\(pLabel)W", key: "w", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "reopen_tab", category: .devWeb, titleZh: "恢复标签", chordLabel: isMacHost ? "⇧⌘T" : "Ctrl+Shift+T", key: "t", modifiers: [primary, .shift]),
+        RemoteDesktopShortcutItem(id: "next_tab", category: .devWeb, titleZh: "切标签页", chordLabel: isMacHost ? "⌃Tab" : "Ctrl+Tab", key: "Tab", modifiers: [.ctrl]),
+        RemoteDesktopShortcutItem(id: "refresh", category: .devWeb, titleZh: "刷新", chordLabel: "\(pLabel)R", key: "r", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "address_bar", category: .devWeb, titleZh: "地址栏", chordLabel: "\(pLabel)L", key: "l", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "command_palette", category: .devWeb, titleZh: "命令面板", chordLabel: isMacHost ? "\(sLabel)\(pLabel)P" : "Ctrl+Shift+P", key: "p", modifiers: [primary, .shift]),
+        RemoteDesktopShortcutItem(id: "toggle_terminal", category: .devWeb, titleZh: "开关终端", chordLabel: isMacHost ? "⌃`" : "Ctrl+`", key: "`", modifiers: [.ctrl]),
+        RemoteDesktopShortcutItem(id: "toggle_comment", category: .devWeb, titleZh: "代码注释", chordLabel: "\(pLabel)/", key: "/", modifiers: [primary]),
+        RemoteDesktopShortcutItem(id: "terminal_sigint", category: .devWeb, titleZh: "终端中断", chordLabel: isMacHost ? "⌃C" : "Ctrl+C", key: "c", modifiers: [.ctrl]),
+    ])
+    return items
+}
+
+enum RemoteDesktopPcKeyAction: Equatable, Sendable {
+    case sendKey(String)
+    case modifier(RemoteDesktopModifier)
+    case toggleSymbols
+}
+
+struct RemoteDesktopPcKeySpec: Identifiable, Equatable, Sendable {
+    let id: String
+    let label: String
+    var shiftLabel: String? = nil
+    var weight: CGFloat = 1.0
+    var repeatable: Bool = false
+    let action: RemoteDesktopPcKeyAction
+    var spokenZh: String? = nil
+}
+
+func remoteDesktopPcFunctionStripKeys(isMacHost: Bool) -> [RemoteDesktopPcKeySpec] {
+    var out: [RemoteDesktopPcKeySpec] = [
+        RemoteDesktopPcKeySpec(id: "esc", label: "Esc", action: .sendKey("Escape")),
+        RemoteDesktopPcKeySpec(id: "tab", label: "Tab", action: .sendKey("Tab")),
+        RemoteDesktopPcKeySpec(id: "del", label: isMacHost ? "⌦ Del" : "Del", repeatable: true, action: .sendKey("Delete"), spokenZh: "向前删除"),
+        RemoteDesktopPcKeySpec(id: "home", label: "Home", action: .sendKey("Home")),
+        RemoteDesktopPcKeySpec(id: "end", label: "End", action: .sendKey("End")),
+        RemoteDesktopPcKeySpec(id: "pgup", label: "PgUp", repeatable: true, action: .sendKey("PageUp")),
+        RemoteDesktopPcKeySpec(id: "pgdn", label: "PgDn", repeatable: true, action: .sendKey("PageDown")),
+    ]
+    if !isMacHost {
+        out.append(RemoteDesktopPcKeySpec(id: "ins", label: "Ins", action: .sendKey("Insert")))
+        out.append(RemoteDesktopPcKeySpec(id: "prtsc", label: "PrtSc", action: .sendKey("PrintScreen")))
+    }
+    for f in 1...12 {
+        out.append(RemoteDesktopPcKeySpec(id: "f\(f)", label: "F\(f)", action: .sendKey("F\(f)")))
+    }
+    return out
+}
+
+func remoteDesktopPcMainRows(isMacHost: Bool, symbolLayer: Bool) -> [[RemoteDesktopPcKeySpec]] {
+    let digits = Array("1234567890")
+    let digitShift = Array("!@#$%^&*()")
+    var row1: [RemoteDesktopPcKeySpec] = []
+    for i in 0..<digits.count {
+        let d = String(digits[i])
+        let s = String(digitShift[i])
+        row1.append(RemoteDesktopPcKeySpec(id: "d_\(d)", label: d, shiftLabel: s, action: .sendKey(d)))
+    }
+    row1.append(RemoteDesktopPcKeySpec(id: "bksp", label: "⌫", weight: 1.3, repeatable: true, action: .sendKey("Backspace"), spokenZh: "退格"))
+
+    let row2: [RemoteDesktopPcKeySpec]
+    if !symbolLayer {
+        row2 = Array("qwertyuiop").map { ch in
+            let s = String(ch)
+            return RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), action: .sendKey(s))
+        }
+    } else {
+        row2 = ["`", "~", "-", "_", "=", "+", "[", "{", "]", "}"].enumerated().map { idx, sym in
+            RemoteDesktopPcKeySpec(id: "sym2_\(idx)", label: sym, action: .sendKey(sym))
+        }
+    }
+
+    var row3: [RemoteDesktopPcKeySpec] = []
+    if !symbolLayer {
+        for ch in "asdfghjkl" {
+            let s = String(ch)
+            row3.append(RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), action: .sendKey(s)))
+        }
+    } else {
+        for (idx, sym) in ["\\", "|", ";", ":", "'", "\"", ",", "<", "."].enumerated() {
+            row3.append(RemoteDesktopPcKeySpec(id: "sym3_\(idx)", label: sym, action: .sendKey(sym)))
+        }
+    }
+    row3.append(RemoteDesktopPcKeySpec(id: "enter", label: "↵", weight: 1.45, action: .sendKey("Enter"), spokenZh: "Enter"))
+
+    var row4: [RemoteDesktopPcKeySpec] = [
+        RemoteDesktopPcKeySpec(id: "mod_shift", label: "⇧", weight: 1.35, action: .modifier(.shift), spokenZh: "Shift")
+    ]
+    if !symbolLayer {
+        for ch in "zxcvbnm" {
+            let s = String(ch)
+            row4.append(RemoteDesktopPcKeySpec(id: "k_\(s)", label: s, shiftLabel: s.uppercased(), action: .sendKey(s)))
+        }
+        row4.append(RemoteDesktopPcKeySpec(id: "k_slash", label: "/", shiftLabel: "?", action: .sendKey("/")))
+    } else {
+        for (idx, sym) in [">", "/", "?", "!", "@", "#", "$", "%"].enumerated() {
+            row4.append(RemoteDesktopPcKeySpec(id: "sym4_\(idx)", label: sym, action: .sendKey(sym)))
+        }
+    }
+    row4.append(RemoteDesktopPcKeySpec(id: "arr_up", label: "↑", weight: 1.15, repeatable: true, action: .sendKey("ArrowUp"), spokenZh: "Arrow Up"))
+
+    var row5: [RemoteDesktopPcKeySpec] = []
+    if isMacHost {
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_ctrl", label: "Ctrl", weight: 1.15, action: .modifier(.ctrl)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_alt", label: "Opt", weight: 1.1, action: .modifier(.alt)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_meta", label: "Cmd", weight: 1.15, action: .modifier(.meta)))
+    } else {
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_ctrl", label: "Ctrl", weight: 1.15, action: .modifier(.ctrl)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_meta", label: "Win", weight: 1.1, action: .modifier(.meta)))
+        row5.append(RemoteDesktopPcKeySpec(id: "mod_alt", label: "Alt", weight: 1.1, action: .modifier(.alt)))
+    }
+    row5.append(RemoteDesktopPcKeySpec(id: "toggle_sym", label: symbolLayer ? "ABC" : "符号", weight: 1.2, action: .toggleSymbols))
+    row5.append(RemoteDesktopPcKeySpec(id: "space", label: "Space", weight: 2.65, action: .sendKey("Space"), spokenZh: "空格"))
+    row5.append(RemoteDesktopPcKeySpec(id: "arr_left", label: "←", weight: 1.05, repeatable: true, action: .sendKey("ArrowLeft"), spokenZh: "Arrow Left"))
+    row5.append(RemoteDesktopPcKeySpec(id: "arr_down", label: "↓", weight: 1.05, repeatable: true, action: .sendKey("ArrowDown"), spokenZh: "Arrow Down"))
+    row5.append(RemoteDesktopPcKeySpec(id: "arr_right", label: "→", weight: 1.05, repeatable: true, action: .sendKey("ArrowRight"), spokenZh: "Arrow Right"))
+
+    return [row1, row2, row3, row4, row5]
 }
 
 enum RemoteDesktopInputGeometry {
@@ -320,6 +542,170 @@ enum RemoteDesktopInputGeometry {
         let rawX = Double((point.x - videoRect.minX) / videoRect.width) * 1000.0
         let rawY = Double((point.y - videoRect.minY) / videoRect.height) * 1000.0
         return (clampNorm(rawX), clampNorm(rawY))
+    }
+
+    static func clampViewportTranslation(
+        _ translation: CGPoint,
+        containerSize: CGSize,
+        videoRect: CGRect,
+        scale: CGFloat
+    ) -> CGPoint {
+        let s = min(5.0, max(1.0, scale))
+        guard s > 1.001, containerSize.width > 0, containerSize.height > 0 else {
+            return .zero
+        }
+        let maxOffsetX = max(0, max((videoRect.width * s - containerSize.width) * 0.5, videoRect.width * (s - 1.0) * 0.5))
+        let maxOffsetY = max(0, max((videoRect.height * s - containerSize.height) * 0.5, videoRect.height * (s - 1.0) * 0.5))
+        return CGPoint(
+            x: min(maxOffsetX, max(-maxOffsetX, translation.x)),
+            y: min(maxOffsetY, max(-maxOffsetY, translation.y))
+        )
+    }
+
+    static func mapNormalizedToViewPoint(
+        normX: Double,
+        normY: Double,
+        containerSize: CGSize,
+        videoRect: CGRect,
+        scale: CGFloat,
+        translation: CGPoint
+    ) -> CGPoint {
+        let s = min(5.0, max(1.0, scale))
+        let cx = containerSize.width * 0.5
+        let cy = containerSize.height * 0.5
+        let u = CGFloat(clampNorm(normX) / 1000.0)
+        let v = CGFloat(clampNorm(normY) / 1000.0)
+        let bx = videoRect.minX + u * videoRect.width
+        let by = videoRect.minY + v * videoRect.height
+        return CGPoint(
+            x: cx + (bx - cx) * s + translation.x,
+            y: cy + (by - cy) * s + translation.y
+        )
+    }
+
+    static func mapViewPointToNormalized(
+        _ viewPoint: CGPoint,
+        containerSize: CGSize,
+        videoRect: CGRect,
+        scale: CGFloat,
+        translation: CGPoint
+    ) -> (normX: Double, normY: Double)? {
+        let s = min(5.0, max(1.0, scale))
+        let cx = containerSize.width * 0.5
+        let cy = containerSize.height * 0.5
+        let contentPoint = CGPoint(
+            x: cx + (viewPoint.x - cx - translation.x) / s,
+            y: cy + (viewPoint.y - cy - translation.y) / s
+        )
+        return normalizePoint(contentPoint, in: videoRect)
+    }
+
+    static func followViewportTranslationToCursor(
+        normX: Double,
+        normY: Double,
+        translation: CGPoint,
+        containerSize: CGSize,
+        videoRect: CGRect,
+        scale: CGFloat,
+        edgeMargin: CGFloat
+    ) -> CGPoint {
+        let s = min(5.0, max(1.0, scale))
+        guard s > 1.001, containerSize.width > 0, containerSize.height > 0, videoRect.width > 0, videoRect.height > 0 else {
+            return .zero
+        }
+        let vw = containerSize.width
+        let vh = containerSize.height
+        let screenPt = mapNormalizedToViewPoint(
+            normX: normX,
+            normY: normY,
+            containerSize: containerSize,
+            videoRect: videoRect,
+            scale: s,
+            translation: translation
+        )
+        let mx = min(max(0, edgeMargin), vw * 0.22)
+        let my = min(max(0, edgeMargin), vh * 0.22)
+        let minVisX = mx
+        let maxVisX = max(minVisX, vw - mx)
+        let minVisY = my
+        let maxVisY = max(minVisY, vh - my)
+
+        let maxFollowX: CGFloat = videoRect.width * s >= vw
+            ? (videoRect.width * s - vw) * 0.5
+            : max(0, min(videoRect.width * (s - 1.0) * 0.5, (vw - videoRect.width * s) * 0.5))
+        let maxFollowY: CGFloat = videoRect.height * s >= vh
+            ? (videoRect.height * s - vh) * 0.5
+            : max(0, min(videoRect.height * (s - 1.0) * 0.5, (vh - videoRect.height * s) * 0.5))
+
+        var nextX = translation.x
+        if screenPt.x < minVisX {
+            nextX = min(translation.x + (minVisX - screenPt.x), max(translation.x, maxFollowX))
+        } else if screenPt.x > maxVisX {
+            nextX = max(translation.x - (screenPt.x - maxVisX), min(translation.x, -maxFollowX))
+        }
+
+        var nextY = translation.y
+        if screenPt.y < minVisY {
+            nextY = min(translation.y + (minVisY - screenPt.y), max(translation.y, maxFollowY))
+        } else if screenPt.y > maxVisY {
+            nextY = max(translation.y - (screenPt.y - maxVisY), min(translation.y, -maxFollowY))
+        }
+
+        return clampViewportTranslation(
+            CGPoint(x: nextX, y: nextY),
+            containerSize: containerSize,
+            videoRect: videoRect,
+            scale: s
+        )
+    }
+
+    static func stepDirectTouchEdgeAutoPan(
+        touchPoint: CGPoint,
+        translation: CGPoint,
+        containerSize: CGSize,
+        videoRect: CGRect,
+        scale: CGFloat,
+        edgeZone: CGFloat,
+        maxStep: CGFloat
+    ) -> (translation: CGPoint, normX: Double, normY: Double, moved: Bool) {
+        let s = min(5.0, max(1.0, scale))
+        let vw = max(1, containerSize.width)
+        let vh = max(1, containerSize.height)
+        guard s > 1.02, videoRect.width > 0, videoRect.height > 0 else {
+            let norm = mapViewPointToNormalized(touchPoint, containerSize: containerSize, videoRect: videoRect, scale: s, translation: translation) ?? (500, 500)
+            return (translation, norm.normX, norm.normY, false)
+        }
+        let zx = min(max(1, edgeZone), vw * 0.22)
+        let zy = min(max(1, edgeZone), vh * 0.22)
+        let maxFollowX = videoRect.width * s >= vw ? (videoRect.width * s - vw) * 0.5 : 0
+        let maxFollowY = videoRect.height * s >= vh ? (videoRect.height * s - vh) * 0.5 : 0
+
+        var nextX = translation.x
+        if maxFollowX > 0 {
+            if touchPoint.x < zx {
+                let ratio = min(1.0, max(0.15, (zx - touchPoint.x) / zx))
+                nextX = min(maxFollowX, translation.x + maxStep * ratio)
+            } else if touchPoint.x > vw - zx {
+                let ratio = min(1.0, max(0.15, (touchPoint.x - (vw - zx)) / zx))
+                nextX = max(-maxFollowX, translation.x - maxStep * ratio)
+            }
+        }
+
+        var nextY = translation.y
+        if maxFollowY > 0 {
+            if touchPoint.y < zy {
+                let ratio = min(1.0, max(0.15, (zy - touchPoint.y) / zy))
+                nextY = min(maxFollowY, translation.y + maxStep * ratio)
+            } else if touchPoint.y > vh - zy {
+                let ratio = min(1.0, max(0.15, (touchPoint.y - (vh - zy)) / zy))
+                nextY = max(-maxFollowY, translation.y - maxStep * ratio)
+            }
+        }
+
+        let clamped = clampViewportTranslation(CGPoint(x: nextX, y: nextY), containerSize: containerSize, videoRect: videoRect, scale: s)
+        let norm = mapViewPointToNormalized(touchPoint, containerSize: containerSize, videoRect: videoRect, scale: s, translation: clamped) ?? (500, 500)
+        let moved = abs(clamped.x - translation.x) > 0.05 || abs(clamped.y - translation.y) > 0.05
+        return (clamped, norm.normX, norm.normY, moved)
     }
 
     static func advanceTrackpadCursor(
@@ -2051,6 +2437,14 @@ final class RemoteDesktopController: ObservableObject {
         stickyModifiers.toggle(modifier)
     }
 
+    func toggleLockModifier(_ modifier: RemoteDesktopModifier) {
+        stickyModifiers.toggleLock(modifier)
+    }
+
+    func clearAllModifiers() {
+        stickyModifiers.clear()
+    }
+
     // MARK: - Input Dispatch
 
     func sendTrackpadMove(viewDelta: CGSize, videoRectSize: CGSize) {
@@ -2206,22 +2600,14 @@ final class RemoteDesktopController: ObservableObject {
         _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
     }
 
+    func sendShortcut(_ item: RemoteDesktopShortcutItem) {
+        sendKeyPress(item.key, explicitModifiers: item.modifiers)
+    }
+
     func sendShortcut(_ kind: String) {
         let isMac = (stateSnapshot?.platform ?? "darwin") == "darwin"
-        let primary: RemoteDesktopModifier = isMac ? .meta : .ctrl
-        switch kind {
-        case "copy":
-            sendKeyPress("c", explicitModifiers: [primary])
-        case "paste":
-            sendKeyPress("v", explicitModifiers: [primary])
-        case "select_all":
-            sendKeyPress("a", explicitModifiers: [primary])
-        case "undo":
-            sendKeyPress("z", explicitModifiers: [primary])
-        case "switch_window":
-            sendKeyPress("Tab", explicitModifiers: [isMac ? .meta : .alt])
-        default:
-            break
+        if let matched = remoteDesktopShortcuts(isMacHost: isMac).first(where: { $0.id == kind }) {
+            sendShortcut(matched)
         }
     }
 
@@ -2230,10 +2616,14 @@ final class RemoteDesktopController: ObservableObject {
         if !stickyModifiers.isEmpty,
            text.count == 1,
            let scalar = text.unicodeScalars.first,
-           scalar.value >= 0x20, scalar.value <= 0x7e,
-           stickyModifiers.isArmed(.ctrl) || stickyModifiers.isArmed(.alt) || stickyModifiers.isArmed(.meta) {
-            sendKeyPress(text.lowercased())
-            return
+           scalar.value >= 0x21, scalar.value <= 0x7e {
+            let isAlnum = (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5a)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7a)
+            if stickyModifiers.hasNonShiftArmed || isAlnum {
+                sendKeyPress(text.lowercased())
+                return
+            }
         }
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -2242,7 +2632,7 @@ final class RemoteDesktopController: ObservableObject {
             sendKeyPress("Enter")
             return
         }
-        stickyModifiers.clear()
+        _ = stickyModifiers.consume()
         let lines = normalized.components(separatedBy: "\n")
         for (idx, segment) in lines.enumerated() {
             if !segment.isEmpty {

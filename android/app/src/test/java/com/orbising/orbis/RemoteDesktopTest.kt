@@ -724,6 +724,197 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun zoomedViewportFollowsCursorAndDirectTouchEdgeDragWithoutBlackBarDrift() {
+        val vw = 1000f
+        val vh = 562.5f
+        val fit = computeFittedDesktopRect(vw, vh, 1920, 1080)
+        assertEquals(1000f, fit.width, 0.01f)
+        assertEquals(562.5f, fit.height, 0.01f)
+        val scale = 2.5f
+        val margin = 50f
+
+        // 1. Central safe zone: moving cursor around center does NOT shake camera pan
+        val steady = followDesktopPanToCursor(
+            normX = 560f,
+            normY = 460f,
+            panX = 0f,
+            panY = 0f,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = fit,
+            scale = scale,
+            edgeMarginPx = margin,
+        )
+        assertEquals(0f, steady.first, 0.01f)
+        assertEquals(0f, steady.second, 0.01f)
+
+        // 2. Moving cursor past right/bottom visible border pans camera smoothly so cursor stays visible at margin
+        val pushedRightBottom = followDesktopPanToCursor(
+            normX = 820f,
+            normY = 820f,
+            panX = 0f,
+            panY = 0f,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = fit,
+            scale = scale,
+            edgeMarginPx = margin,
+        )
+        assertTrue("Expected negative panX when cursor pushes right", pushedRightBottom.first < -100f)
+        assertTrue("Expected negative panY when cursor pushes down", pushedRightBottom.second < -50f)
+        val (visX, visY) = mapNormalizedToViewportPoint(820f, 820f, vw, vh, fit, scale, pushedRightBottom.first, pushedRightBottom.second)
+        assertEquals(vw - margin, visX, 0.5f)
+        assertEquals(vh - margin, visY, 0.5f)
+
+        // 3. Physical corner (1000, 1000) stops pan cleanly at monitor boundary so cursor reaches true corner (vw, vh)
+        val atBottomRightCorner = followDesktopPanToCursor(
+            normX = 1000f,
+            normY = 1000f,
+            panX = pushedRightBottom.first,
+            panY = pushedRightBottom.second,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = fit,
+            scale = scale,
+            edgeMarginPx = margin,
+        )
+        val (cornerX, cornerY) = mapNormalizedToViewportPoint(1000f, 1000f, vw, vh, fit, scale, atBottomRightCorner.first, atBottomRightCorner.second)
+        assertEquals(vw, cornerX, 0.5f)
+        assertEquals(vh, cornerY, 0.5f)
+
+        // 4. Portrait letterboxed viewport at 2.0x zoom (height*2 = 1125 > 1000): stops at overflowMaxY = 62.5 without pulling black bars
+        val portraitFit = computeFittedDesktopRect(1000f, 1000f, 1920, 1080)
+        val topEdgePan = followDesktopPanToCursor(
+            normX = 0f,
+            normY = 0f,
+            panX = 0f,
+            panY = 0f,
+            viewportWidth = 1000f,
+            viewportHeight = 1000f,
+            fitRect = portraitFit,
+            scale = 2.0f,
+            edgeMarginPx = 60f,
+        )
+        assertEquals(500f, topEdgePan.first, 0.5f)
+        assertEquals(62.5f, topEdgePan.second, 0.5f)
+        val (tlX, tlY) = mapNormalizedToViewportPoint(0f, 0f, 1000f, 1000f, portraitFit, 2.0f, topEdgePan.first, topEdgePan.second)
+        assertEquals(0f, tlX, 0.5f)
+        assertEquals(0f, tlY, 0.5f)
+
+        // 5. DirectTouch edge drag auto-pans toward right edge when holding near x = vw - 8
+        val edgeStep = stepDirectTouchEdgeAutoPan(
+            touchX = vw - 8f,
+            touchY = vh * 0.5f,
+            panX = 0f,
+            panY = 0f,
+            viewportWidth = vw,
+            viewportHeight = vh,
+            fitRect = fit,
+            scale = scale,
+            edgeZonePx = 42f,
+            maxStepPx = 12f,
+        )
+        assertTrue(edgeStep.moved)
+        assertTrue(edgeStep.panX < 0f)
+        assertTrue(edgeStep.normX > 650f)
+    }
+
+    @Test
+    fun supportsLockedModifiersMultiKeyChordsPcKeyboardAndPlatformShortcuts() {
+        val sentInputs = ArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-win",
+            sendControl = { msg ->
+                if (msg["type"]?.jsonPrimitive?.content == "host.desktop.input") {
+                    sentInputs.add(msg)
+                }
+                true
+            },
+            isReady = { true },
+        )
+
+        try {
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", 19)
+                    put("platform", "win32")
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("displays", buildJsonArray {
+                        add(buildJsonObject {
+                            put("id", "disp-1")
+                            put("name", "MCC Display")
+                            put("width", 2560)
+                            put("height", 1600)
+                            put("physicalWidth", 2560)
+                            put("physicalHeight", 1600)
+                            put("scaleFactor", 1.5)
+                            put("originX", 0)
+                            put("originY", 0)
+                            put("isPrimary", true)
+                        })
+                    })
+                },
+            )
+            controller.startOrResumeSession()
+            assertTrue(controller.setControlEnabled(true))
+
+            // Lock Ctrl + arm one-shot Shift -> press 'p' -> sends Ctrl+Shift+P, clears Shift, keeps Ctrl locked!
+            controller.toggleLockModifier(RemoteDesktopModifier.Ctrl)
+            controller.toggleStickyModifier(RemoteDesktopModifier.Shift)
+            assertEquals("Ctrl• + Shift", formatActiveModifiersBadge(controller.uiState.value.stickyModifiers, controller.uiState.value.lockedModifiers, isMacHost = false))
+
+            controller.sendKeyPress("p")
+            val chord1 = sentInputs.last()["events"]!!.jsonArray[0].jsonObject
+            assertEquals("p", chord1["key"]!!.jsonPrimitive.content)
+            assertEquals(setOf("ctrl", "shift"), chord1["modifiers"]!!.jsonArray.map { it.jsonPrimitive.content }.toSet())
+            assertEquals(setOf(RemoteDesktopModifier.Ctrl), controller.uiState.value.stickyModifiers)
+            assertEquals(setOf(RemoteDesktopModifier.Ctrl), controller.uiState.value.lockedModifiers)
+
+            // Next key 's' still carries locked Ctrl -> Ctrl+S
+            controller.sendKeyPress("s")
+            val chord2 = sentInputs.last()["events"]!!.jsonArray[0].jsonObject
+            assertEquals("s", chord2["key"]!!.jsonPrimitive.content)
+            assertEquals(listOf("ctrl"), chord2["modifiers"]!!.jsonArray.map { it.jsonPrimitive.content })
+
+            // Single tap on locked Ctrl unlocks and disarms it
+            controller.toggleStickyModifier(RemoteDesktopModifier.Ctrl)
+            assertTrue(controller.uiState.value.stickyModifiers.isEmpty())
+            assertTrue(controller.uiState.value.lockedModifiers.isEmpty())
+
+            // Verify Windows vs macOS shortcut catalogs and PC keyboard rows
+            val winShortcuts = remoteDesktopShortcuts(isMacHost = false)
+            val macShortcuts = remoteDesktopShortcuts(isMacHost = true)
+            val winTaskMgr = winShortcuts.first { it.id == "task_manager" }
+            assertEquals("Escape", winTaskMgr.key)
+            assertEquals(listOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Shift), winTaskMgr.modifiers)
+            controller.sendShortcut(winTaskMgr)
+            val taskMgrEv = sentInputs.last()["events"]!!.jsonArray[0].jsonObject
+            assertEquals("Escape", taskMgrEv["key"]!!.jsonPrimitive.content)
+            assertEquals(setOf("ctrl", "shift"), taskMgrEv["modifiers"]!!.jsonArray.map { it.jsonPrimitive.content }.toSet())
+
+            val macForceQuit = macShortcuts.first { it.id == "force_quit" }
+            assertEquals("Escape", macForceQuit.key)
+            assertEquals(listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Alt), macForceQuit.modifiers)
+            // Terminal SIGINT on Mac must still use real Ctrl+C
+            val macSigint = macShortcuts.first { it.id == "terminal_sigint" }
+            assertEquals(listOf(RemoteDesktopModifier.Ctrl), macSigint.modifiers)
+
+            val pcFn = remoteDesktopPcFunctionStripKeys(isMacHost = false)
+            assertTrue(pcFn.any { it.id == "f12" })
+            assertTrue(pcFn.any { it.id == "del" && it.repeatable })
+            assertEquals(5, remoteDesktopPcMainRows(isMacHost = false, symbolLayer = false).size)
+            assertEquals(5, remoteDesktopPcMainRows(isMacHost = true, symbolLayer = true).size)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

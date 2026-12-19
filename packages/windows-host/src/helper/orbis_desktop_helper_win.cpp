@@ -2412,6 +2412,41 @@ std::optional<MappedWinKey> mapWinVirtualKey(const std::string& rawKey) {
             const bool shift = ((scan >> 8) & 1) != 0;
             return MappedWinKey{vk, shift, false};
         }
+        switch (ch) {
+            case '!': return MappedWinKey{'1', true, false};
+            case '@': return MappedWinKey{'2', true, false};
+            case '#': return MappedWinKey{'3', true, false};
+            case '$': return MappedWinKey{'4', true, false};
+            case '%': return MappedWinKey{'5', true, false};
+            case '^': return MappedWinKey{'6', true, false};
+            case '&': return MappedWinKey{'7', true, false};
+            case '*': return MappedWinKey{'8', true, false};
+            case '(': return MappedWinKey{'9', true, false};
+            case ')': return MappedWinKey{'0', true, false};
+            case '-': return MappedWinKey{VK_OEM_MINUS, false, false};
+            case '_': return MappedWinKey{VK_OEM_MINUS, true, false};
+            case '=': return MappedWinKey{VK_OEM_PLUS, false, false};
+            case '+': return MappedWinKey{VK_OEM_PLUS, true, false};
+            case '[': return MappedWinKey{VK_OEM_4, false, false};
+            case '{': return MappedWinKey{VK_OEM_4, true, false};
+            case ']': return MappedWinKey{VK_OEM_6, false, false};
+            case '}': return MappedWinKey{VK_OEM_6, true, false};
+            case '\\': return MappedWinKey{VK_OEM_5, false, false};
+            case '|': return MappedWinKey{VK_OEM_5, true, false};
+            case ';': return MappedWinKey{VK_OEM_1, false, false};
+            case ':': return MappedWinKey{VK_OEM_1, true, false};
+            case '\'': return MappedWinKey{VK_OEM_7, false, false};
+            case '"': return MappedWinKey{VK_OEM_7, true, false};
+            case ',': return MappedWinKey{VK_OEM_COMMA, false, false};
+            case '<': return MappedWinKey{VK_OEM_COMMA, true, false};
+            case '.': return MappedWinKey{VK_OEM_PERIOD, false, false};
+            case '>': return MappedWinKey{VK_OEM_PERIOD, true, false};
+            case '/': return MappedWinKey{VK_OEM_2, false, false};
+            case '?': return MappedWinKey{VK_OEM_2, true, false};
+            case '`': return MappedWinKey{VK_OEM_3, false, false};
+            case '~': return MappedWinKey{VK_OEM_3, true, false};
+            default: break;
+        }
     }
 
     std::string k = rawKey;
@@ -2431,6 +2466,7 @@ std::optional<MappedWinKey> mapWinVirtualKey(const std::string& rawKey) {
     if (k == "pageup" || k == "pgup") return MappedWinKey{VK_PRIOR, false, true};
     if (k == "pagedown" || k == "pgdn") return MappedWinKey{VK_NEXT, false, true};
     if (k == "insert" || k == "ins") return MappedWinKey{VK_INSERT, false, true};
+    if (k == "printscreen" || k == "prtsc" || k == "snapshot") return MappedWinKey{VK_SNAPSHOT, false, true};
     if (k == "capslock") return MappedWinKey{VK_CAPITAL, false, false};
     if (k == "shift" || k == "shiftleft") return MappedWinKey{VK_LSHIFT, false, false};
     if (k == "shiftright") return MappedWinKey{VK_RSHIFT, false, true};

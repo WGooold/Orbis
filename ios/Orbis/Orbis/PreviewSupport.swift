@@ -4179,7 +4179,9 @@ struct RemoteDesktopPreview: View {
             initialSettingsOpen: args.contains("--preview-settings"),
             initialGesturesOpen: args.contains("--preview-gestures"),
             initialHudVisible: !args.contains("--preview-hud-hidden"),
-            initialKeysVisible: args.contains("--preview-keys"),
+            initialKeysVisible: args.contains("--preview-keys") || args.contains("--preview-symbols"),
+            initialShortcutsVisible: args.contains("--preview-shortcuts"),
+            initialSymbolLayer: args.contains("--preview-symbols"),
             initialZoomScale: args.contains("--preview-zoom") ? 1.8 : 1.0
         )
         .environmentObject(store)
@@ -4195,12 +4197,13 @@ struct RemoteDesktopPreview: View {
     private func seedPreviewSession() {
         let desktop = previewDesktop
         let sid = "orbis-desktop:preview-session"
+        let hostPlatform = args.contains("--preview-win32") ? "win32" : "darwin"
         desktop.send = { _ in true }
         if args.contains("--preview-empty") {
             desktop.consumeState([
                 "type": "host.desktop.state",
                 "protocolVersion": 19,
-                "platform": "darwin",
+                "platform": hostPlatform,
                 "helperAvailable": true,
                 "permissions": [
                     "screenRecording": "granted",
@@ -4218,7 +4221,7 @@ struct RemoteDesktopPreview: View {
         desktop.consumeState([
             "type": "host.desktop.state",
             "protocolVersion": 19,
-            "platform": "darwin",
+            "platform": hostPlatform,
             "helperAvailable": true,
             "permissions": [
                 "screenRecording": "granted",
@@ -4258,7 +4261,7 @@ struct RemoteDesktopPreview: View {
         desktop.consumeState([
             "type": "host.desktop.state",
             "protocolVersion": 19,
-            "platform": "darwin",
+            "platform": hostPlatform,
             "helperAvailable": true,
             "permissions": [
                 "screenRecording": "granted",
@@ -4301,6 +4304,10 @@ struct RemoteDesktopPreview: View {
         }
         if args.contains("--preview-armed") {
             desktop.toggleModifier(.meta)
+            desktop.toggleModifier(.shift)
+        }
+        if args.contains("--preview-locked") {
+            desktop.toggleLockModifier(.ctrl)
             desktop.toggleModifier(.shift)
         }
 

@@ -723,4 +723,164 @@ struct RemoteDesktopTests {
         #expect(decodedFrame.seq == 88)
         #expect(decodedFrame.data == payload)
     }
+
+    @Test("Zoomed viewport follows cursor movement and DirectTouch edge drag without black-bar drift")
+    func zoomedViewportCursorFollowAndDirectEdgeAutoPan() {
+        let container = CGSize(width: 1000, height: 562.5)
+        let fitted = RemoteDesktopInputGeometry.fittedVideoRect(containerSize: container, videoSize: CGSize(width: 1920, height: 1080))
+        #expect(abs(fitted.width - 1000) < 0.01)
+        #expect(abs(fitted.height - 562.5) < 0.01)
+
+        let scale: CGFloat = 2.5
+        let margin: CGFloat = 50
+
+        // 1. Inside central safe zone: zero camera wobble
+        let steady = RemoteDesktopInputGeometry.followViewportTranslationToCursor(
+            normX: 550,
+            normY: 460,
+            translation: .zero,
+            containerSize: container,
+            videoRect: fitted,
+            scale: scale,
+            edgeMargin: margin
+        )
+        #expect(abs(steady.x) < 0.01)
+        #expect(abs(steady.y) < 0.01)
+
+        // 2. Pushing cursor toward bottom-right pans viewport so cursor stays visible at margin
+        let pushed = RemoteDesktopInputGeometry.followViewportTranslationToCursor(
+            normX: 820,
+            normY: 820,
+            translation: .zero,
+            containerSize: container,
+            videoRect: fitted,
+            scale: scale,
+            edgeMargin: margin
+        )
+        #expect(pushed.x < -100)
+        #expect(pushed.y < -50)
+        let visPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 820,
+            normY: 820,
+            containerSize: container,
+            videoRect: fitted,
+            scale: scale,
+            translation: pushed
+        )
+        #expect(abs(visPt.x - (container.width - margin)) < 0.5)
+        #expect(abs(visPt.y - (container.height - margin)) < 0.5)
+
+        // 3. Reaching physical corner (1000, 1000) clamps at monitor edge so cursor reaches (width, height)
+        let cornerPan = RemoteDesktopInputGeometry.followViewportTranslationToCursor(
+            normX: 1000,
+            normY: 1000,
+            translation: pushed,
+            containerSize: container,
+            videoRect: fitted,
+            scale: scale,
+            edgeMargin: margin
+        )
+        let cornerPt = RemoteDesktopInputGeometry.mapNormalizedToViewPoint(
+            normX: 1000,
+            normY: 1000,
+            containerSize: container,
+            videoRect: fitted,
+            scale: scale,
+            translation: cornerPan
+        )
+        #expect(abs(cornerPt.x - container.width) < 0.5)
+        #expect(abs(cornerPt.y - container.height) < 0.5)
+
+        // 4. DirectTouch edge drag auto-pan
+        let edgeStep = RemoteDesktopInputGeometry.stepDirectTouchEdgeAutoPan(
+            touchPoint: CGPoint(x: container.width - 8, y: container.height * 0.5),
+            translation: .zero,
+            containerSize: container,
+            videoRect: fitted,
+            scale: scale,
+            edgeZone: 42,
+            maxStep: 12
+        )
+        #expect(edgeStep.moved)
+        #expect(edgeStep.translation.x < 0)
+        #expect(edgeStep.normX > 650)
+    }
+
+    @Test("Locked & sticky multi-modifiers, PC virtual keyboard layout, and Windows/macOS combo shortcuts")
+    func lockedModifiersPcKeyboardAndPlatformShortcuts() {
+        var sent: [[String: Any]] = []
+        let desktop = RemoteDesktopController()
+        desktop.send = { msg in
+            if msg["type"] as? String == "host.desktop.input" {
+                sent.append(msg)
+            }
+            return true
+        }
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [[
+                "id": "disp-1",
+                "name": "MCC",
+                "width": 2560,
+                "height": 1600,
+                "physicalWidth": 2560,
+                "physicalHeight": 1600,
+                "scaleFactor": 1.5,
+                "originX": 0,
+                "originY": 0,
+                "isPrimary": true,
+            ]],
+            "supportedCodecs": ["h264", "jpeg"],
+        ])
+        #expect(desktop.startSession())
+        desktop.setControlEnabled(true)
+
+        // Lock Ctrl + arm one-shot Shift -> press 'p' -> sends Ctrl+Shift+P, clears Shift, keeps Ctrl locked
+        desktop.toggleLockModifier(.ctrl)
+        desktop.toggleModifier(.shift)
+        #expect(desktop.stickyModifiers.badgeText(platform: "win32") == "Ctrl• + Shift")
+
+        desktop.sendKeyPress("p")
+        let ev1 = (sent.last?["events"] as? [[String: Any]])?.first
+        #expect(ev1?["key"] as? String == "p")
+        #expect(ev1?["modifiers"] as? [String] == ["shift", "ctrl"])
+        #expect(desktop.stickyModifiers.isLocked(.ctrl))
+        #expect(!desktop.stickyModifiers.isArmed(.shift))
+
+        // Subsequent 's' keeps locked Ctrl -> Ctrl+S
+        desktop.sendKeyPress("s")
+        let ev2 = (sent.last?["events"] as? [[String: Any]])?.first
+        #expect(ev2?["key"] as? String == "s")
+        #expect(ev2?["modifiers"] as? [String] == ["ctrl"])
+
+        // Tapping locked Ctrl disarms & unlocks
+        desktop.toggleModifier(.ctrl)
+        #expect(desktop.stickyModifiers.isEmpty)
+
+        // Platform shortcuts & PC keyboard specs
+        let winShortcuts = remoteDesktopShortcuts(isMacHost: false)
+        let macShortcuts = remoteDesktopShortcuts(isMacHost: true)
+        let winTaskMgr = winShortcuts.first { $0.id == "task_manager" }
+        #expect(winTaskMgr?.key == "Escape")
+        #expect(winTaskMgr?.modifiers == [.ctrl, .shift])
+        if let winTaskMgr {
+            desktop.sendShortcut(winTaskMgr)
+        }
+        let taskEv = (sent.last?["events"] as? [[String: Any]])?.first
+        #expect(taskEv?["key"] as? String == "Escape")
+        #expect(taskEv?["modifiers"] as? [String] == ["shift", "ctrl"])
+
+        let macForceQuit = macShortcuts.first { $0.id == "force_quit" }
+        #expect(macForceQuit?.modifiers == [.meta, .alt])
+        let macSigint = macShortcuts.first { $0.id == "terminal_sigint" }
+        #expect(macSigint?.modifiers == [.ctrl])
+
+        #expect(remoteDesktopPcFunctionStripKeys(isMacHost: false).contains { $0.id == "f12" })
+        #expect(remoteDesktopPcMainRows(isMacHost: false, symbolLayer: false).count == 5)
+        #expect(remoteDesktopPcMainRows(isMacHost: true, symbolLayer: true).count == 5)
+    }
 }

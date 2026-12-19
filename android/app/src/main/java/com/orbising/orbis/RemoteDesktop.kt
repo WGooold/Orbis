@@ -44,6 +44,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** ADR-0117 runtime identifier embedded in ArtifactChunkFrame envelopes carrying desktop video frames. */
@@ -1450,6 +1451,148 @@ internal fun mapNormalizedToViewportPoint(
     return sx to sy
 }
 
+/**
+ * Edge-push camera-follow for zoomed-in remote desktop control:
+ * keeps the cursor steady inside the central safe zone (`[margin .. size - margin]`) without
+ * wobbling the background on small pointer moves, and smoothly pans the viewport whenever the
+ * cursor approaches any edge, stopping cleanly at the physical monitor boundaries.
+ */
+internal fun followDesktopPanToCursor(
+    normX: Float,
+    normY: Float,
+    panX: Float,
+    panY: Float,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    fitRect: DesktopFitRect,
+    scale: Float,
+    edgeMarginPx: Float,
+): Pair<Float, Float> {
+    val s = clampDesktopZoom(scale)
+    if (s <= 1.001f) return 0f to 0f
+    val vw = viewportWidth.coerceAtLeast(1f)
+    val vh = viewportHeight.coerceAtLeast(1f)
+    val (sx, sy) = mapNormalizedToViewportPoint(
+        normX = normX,
+        normY = normY,
+        viewportWidth = vw,
+        viewportHeight = vh,
+        fitRect = fitRect,
+        scale = s,
+        panX = panX,
+        panY = panY,
+    )
+    val mx = minOf(edgeMarginPx.coerceAtLeast(0f), vw * 0.22f)
+    val my = minOf(edgeMarginPx.coerceAtLeast(0f), vh * 0.22f)
+    val minVisX = mx
+    val maxVisX = (vw - mx).coerceAtLeast(minVisX)
+    val minVisY = my
+    val maxVisY = (vh - my).coerceAtLeast(minVisY)
+
+    val maxFollowX = if (fitRect.width * s >= vw) {
+        (fitRect.width * s - vw) / 2f
+    } else {
+        minOf(fitRect.width * (s - 1f) / 2f, (vw - fitRect.width * s) / 2f).coerceAtLeast(0f)
+    }
+    val maxFollowY = if (fitRect.height * s >= vh) {
+        (fitRect.height * s - vh) / 2f
+    } else {
+        minOf(fitRect.height * (s - 1f) / 2f, (vh - fitRect.height * s) / 2f).coerceAtLeast(0f)
+    }
+
+    var nextPanX = panX
+    if (sx < minVisX) {
+        nextPanX = minOf(panX + (minVisX - sx), maxOf(panX, maxFollowX))
+    } else if (sx > maxVisX) {
+        nextPanX = maxOf(panX - (sx - maxVisX), minOf(panX, -maxFollowX))
+    }
+
+    var nextPanY = panY
+    if (sy < minVisY) {
+        nextPanY = minOf(panY + (minVisY - sy), maxOf(panY, maxFollowY))
+    } else if (sy > maxVisY) {
+        nextPanY = maxOf(panY - (sy - maxVisY), minOf(panY, -maxFollowY))
+    }
+
+    return clampDesktopPan(
+        panX = nextPanX,
+        panY = nextPanY,
+        viewportWidth = vw,
+        viewportHeight = vh,
+        fitRect = fitRect,
+        scale = s,
+    )
+}
+
+internal data class DirectTouchEdgePanStep(
+    val panX: Float,
+    val panY: Float,
+    val normX: Float,
+    val normY: Float,
+    val moved: Boolean,
+)
+
+/**
+ * Advances viewport pan when holding or dragging near viewport borders in DirectTouch mode while zoomed in.
+ */
+internal fun stepDirectTouchEdgeAutoPan(
+    touchX: Float,
+    touchY: Float,
+    panX: Float,
+    panY: Float,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    fitRect: DesktopFitRect,
+    scale: Float,
+    edgeZonePx: Float,
+    maxStepPx: Float,
+): DirectTouchEdgePanStep {
+    val s = clampDesktopZoom(scale)
+    val vw = viewportWidth.coerceAtLeast(1f)
+    val vh = viewportHeight.coerceAtLeast(1f)
+    if (s <= 1.02f) {
+        val (nx, ny) = mapViewportPointToNormalized(touchX, touchY, vw, vh, fitRect, s, panX, panY)
+        return DirectTouchEdgePanStep(panX, panY, nx, ny, moved = false)
+    }
+    val zx = minOf(edgeZonePx.coerceAtLeast(1f), vw * 0.22f)
+    val zy = minOf(edgeZonePx.coerceAtLeast(1f), vh * 0.22f)
+    val maxFollowX = if (fitRect.width * s >= vw) (fitRect.width * s - vw) / 2f else 0f
+    val maxFollowY = if (fitRect.height * s >= vh) (fitRect.height * s - vh) / 2f else 0f
+
+    var nextPanX = panX
+    if (maxFollowX > 0f) {
+        if (touchX < zx) {
+            val ratio = ((zx - touchX) / zx).coerceIn(0.15f, 1f)
+            nextPanX = minOf(maxFollowX, panX + maxStepPx * ratio)
+        } else if (touchX > vw - zx) {
+            val ratio = ((touchX - (vw - zx)) / zx).coerceIn(0.15f, 1f)
+            nextPanX = maxOf(-maxFollowX, panX - maxStepPx * ratio)
+        }
+    }
+
+    var nextPanY = panY
+    if (maxFollowY > 0f) {
+        if (touchY < zy) {
+            val ratio = ((zy - touchY) / zy).coerceIn(0.15f, 1f)
+            nextPanY = minOf(maxFollowY, panY + maxStepPx * ratio)
+        } else if (touchY > vh - zy) {
+            val ratio = ((touchY - (vh - zy)) / zy).coerceIn(0.15f, 1f)
+            nextPanY = maxOf(-maxFollowY, panY - maxStepPx * ratio)
+        }
+    }
+
+    val clamped = clampDesktopPan(nextPanX, nextPanY, vw, vh, fitRect, s)
+    val (nx, ny) = mapViewportPointToNormalized(touchX, touchY, vw, vh, fitRect, s, clamped.first, clamped.second)
+    val didMove = abs(clamped.first - panX) > 0.05f || abs(clamped.second - panY) > 0.05f
+    return DirectTouchEdgePanStep(
+        panX = clamped.first,
+        panY = clamped.second,
+        normX = nx,
+        normY = ny,
+        moved = didMove,
+    )
+}
+
 internal data class TrackpadMoveResult(
     val normX: Float,
     val normY: Float,
@@ -1520,6 +1663,215 @@ internal fun chunkUnicodeTextEvents(
     return events
 }
 
+// ── PC Virtual Keyboard & Common Combo-Key Catalog ──
+
+internal enum class RemoteDesktopShortcutCategory(val titleZh: String) {
+    Edit("常用编辑"),
+    System("窗口与系统"),
+    DevWeb("网页与开发"),
+}
+
+internal data class RemoteDesktopShortcutItem(
+    val id: String,
+    val category: RemoteDesktopShortcutCategory,
+    val titleZh: String,
+    val chordLabel: String,
+    val key: String,
+    val modifiers: List<RemoteDesktopModifier>,
+)
+
+internal fun remoteDesktopShortcuts(isMacHost: Boolean): List<RemoteDesktopShortcutItem> {
+    val primary = if (isMacHost) RemoteDesktopModifier.Meta else RemoteDesktopModifier.Ctrl
+    val pLabel = if (isMacHost) "⌘" else "Ctrl+"
+    val sLabel = if (isMacHost) "⇧" else "Shift+"
+    return buildList {
+        // 1. Editing
+        add(RemoteDesktopShortcutItem("copy", RemoteDesktopShortcutCategory.Edit, "复制", "${pLabel}C", "c", listOf(primary)))
+        add(RemoteDesktopShortcutItem("cut", RemoteDesktopShortcutCategory.Edit, "剪切", "${pLabel}X", "x", listOf(primary)))
+        add(RemoteDesktopShortcutItem("paste", RemoteDesktopShortcutCategory.Edit, "粘贴", "${pLabel}V", "v", listOf(primary)))
+        add(RemoteDesktopShortcutItem("select_all", RemoteDesktopShortcutCategory.Edit, "全选", "${pLabel}A", "a", listOf(primary)))
+        add(RemoteDesktopShortcutItem("undo", RemoteDesktopShortcutCategory.Edit, "撤销", "${pLabel}Z", "z", listOf(primary)))
+        if (isMacHost) {
+            add(RemoteDesktopShortcutItem("redo", RemoteDesktopShortcutCategory.Edit, "重做", "⇧⌘Z", "z", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Shift)))
+        } else {
+            add(RemoteDesktopShortcutItem("redo", RemoteDesktopShortcutCategory.Edit, "重做", "Ctrl+Y", "y", listOf(RemoteDesktopModifier.Ctrl)))
+        }
+        add(RemoteDesktopShortcutItem("save", RemoteDesktopShortcutCategory.Edit, "保存", "${pLabel}S", "s", listOf(primary)))
+        add(RemoteDesktopShortcutItem("find", RemoteDesktopShortcutCategory.Edit, "查找", "${pLabel}F", "f", listOf(primary)))
+
+        // 2. Window & OS
+        if (isMacHost) {
+            add(RemoteDesktopShortcutItem("switch_window", RemoteDesktopShortcutCategory.System, "切窗口", "⌘Tab", "Tab", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("mission_control", RemoteDesktopShortcutCategory.System, "调度中心", "⌃↑", "ArrowUp", listOf(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopShortcutItem("show_desktop", RemoteDesktopShortcutCategory.System, "显示桌面", "F11", "F11", emptyList()))
+            add(RemoteDesktopShortcutItem("left_desktop", RemoteDesktopShortcutCategory.System, "左桌面", "⌃←", "ArrowLeft", listOf(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopShortcutItem("right_desktop", RemoteDesktopShortcutCategory.System, "右桌面", "⌃→", "ArrowRight", listOf(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopShortcutItem("spotlight", RemoteDesktopShortcutCategory.System, "聚焦搜索", "⌘Space", "Space", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("switch_ime", RemoteDesktopShortcutCategory.System, "切输入法", "⌃Space", "Space", listOf(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopShortcutItem("screenshot", RemoteDesktopShortcutCategory.System, "截图", "⇧⌘4", "4", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Shift)))
+            add(RemoteDesktopShortcutItem("hide_app", RemoteDesktopShortcutCategory.System, "隐藏应用", "⌘H", "h", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("force_quit", RemoteDesktopShortcutCategory.System, "强制退出", "⌥⌘Esc", "Escape", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Alt)))
+            add(RemoteDesktopShortcutItem("close_window", RemoteDesktopShortcutCategory.System, "退出应用", "⌘Q", "q", listOf(RemoteDesktopModifier.Meta)))
+        } else {
+            add(RemoteDesktopShortcutItem("switch_window", RemoteDesktopShortcutCategory.System, "切窗口", "Alt+Tab", "Tab", listOf(RemoteDesktopModifier.Alt)))
+            add(RemoteDesktopShortcutItem("task_view", RemoteDesktopShortcutCategory.System, "任务视图", "Win+Tab", "Tab", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("show_desktop", RemoteDesktopShortcutCategory.System, "显示桌面", "Win+D", "d", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("left_desktop", RemoteDesktopShortcutCategory.System, "左桌面", "Ctrl+Win+←", "ArrowLeft", listOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("right_desktop", RemoteDesktopShortcutCategory.System, "右桌面", "Ctrl+Win+→", "ArrowRight", listOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("explorer", RemoteDesktopShortcutCategory.System, "文件管理", "Win+E", "e", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("run_dialog", RemoteDesktopShortcutCategory.System, "运行", "Win+R", "r", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("switch_ime", RemoteDesktopShortcutCategory.System, "切输入法", "Win+Space", "Space", listOf(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopShortcutItem("screenshot", RemoteDesktopShortcutCategory.System, "截图", "Win+Shift+S", "s", listOf(RemoteDesktopModifier.Meta, RemoteDesktopModifier.Shift)))
+            add(RemoteDesktopShortcutItem("task_manager", RemoteDesktopShortcutCategory.System, "任务管理", "Ctrl+Shift+Esc", "Escape", listOf(RemoteDesktopModifier.Ctrl, RemoteDesktopModifier.Shift)))
+            add(RemoteDesktopShortcutItem("close_window", RemoteDesktopShortcutCategory.System, "关闭窗口", "Alt+F4", "F4", listOf(RemoteDesktopModifier.Alt)))
+        }
+
+        // 3. Browser, IDE & Terminal
+        add(RemoteDesktopShortcutItem("new_tab", RemoteDesktopShortcutCategory.DevWeb, "新建标签", "${pLabel}T", "t", listOf(primary)))
+        add(RemoteDesktopShortcutItem("close_tab", RemoteDesktopShortcutCategory.DevWeb, "关闭标签", "${pLabel}W", "w", listOf(primary)))
+        add(RemoteDesktopShortcutItem("reopen_tab", RemoteDesktopShortcutCategory.DevWeb, "恢复标签", if (isMacHost) "⇧⌘T" else "Ctrl+Shift+T", "t", listOf(primary, RemoteDesktopModifier.Shift)))
+        add(RemoteDesktopShortcutItem("next_tab", RemoteDesktopShortcutCategory.DevWeb, "切标签页", if (isMacHost) "⌃Tab" else "Ctrl+Tab", "Tab", listOf(RemoteDesktopModifier.Ctrl)))
+        add(RemoteDesktopShortcutItem("refresh", RemoteDesktopShortcutCategory.DevWeb, "刷新", "${pLabel}R", "r", listOf(primary)))
+        add(RemoteDesktopShortcutItem("address_bar", RemoteDesktopShortcutCategory.DevWeb, "地址栏", "${pLabel}L", "l", listOf(primary)))
+        add(RemoteDesktopShortcutItem("command_palette", RemoteDesktopShortcutCategory.DevWeb, "命令面板", if (isMacHost) "${sLabel}${pLabel}P" else "Ctrl+Shift+P", "p", listOf(primary, RemoteDesktopModifier.Shift)))
+        add(RemoteDesktopShortcutItem("toggle_terminal", RemoteDesktopShortcutCategory.DevWeb, "开关终端", if (isMacHost) "⌃`" else "Ctrl+`", "`", listOf(RemoteDesktopModifier.Ctrl)))
+        add(RemoteDesktopShortcutItem("toggle_comment", RemoteDesktopShortcutCategory.DevWeb, "代码注释", "${pLabel}/", "/", listOf(primary)))
+        add(RemoteDesktopShortcutItem("terminal_sigint", RemoteDesktopShortcutCategory.DevWeb, "终端中断", if (isMacHost) "⌃C" else "Ctrl+C", "c", listOf(RemoteDesktopModifier.Ctrl)))
+    }
+}
+
+internal sealed interface RemoteDesktopPcKeyAction {
+    data class SendKey(val wireKey: String) : RemoteDesktopPcKeyAction
+    data class Modifier(val modifier: RemoteDesktopModifier) : RemoteDesktopPcKeyAction
+    data object ToggleSymbols : RemoteDesktopPcKeyAction
+}
+
+internal data class RemoteDesktopPcKeySpec(
+    val id: String,
+    val label: String,
+    val shiftLabel: String? = null,
+    val weight: Float = 1f,
+    val repeatable: Boolean = false,
+    val action: RemoteDesktopPcKeyAction,
+    val spokenZh: String? = null,
+)
+
+internal fun remoteDesktopPcFunctionStripKeys(isMacHost: Boolean): List<RemoteDesktopPcKeySpec> = buildList {
+    add(RemoteDesktopPcKeySpec("esc", "Esc", action = RemoteDesktopPcKeyAction.SendKey("Escape")))
+    add(RemoteDesktopPcKeySpec("tab", "Tab", action = RemoteDesktopPcKeyAction.SendKey("Tab")))
+    add(RemoteDesktopPcKeySpec("del", if (isMacHost) "⌦ Del" else "Del", repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("Delete"), spokenZh = "向前删除"))
+    add(RemoteDesktopPcKeySpec("home", "Home", action = RemoteDesktopPcKeyAction.SendKey("Home")))
+    add(RemoteDesktopPcKeySpec("end", "End", action = RemoteDesktopPcKeyAction.SendKey("End")))
+    add(RemoteDesktopPcKeySpec("pgup", "PgUp", repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("PageUp")))
+    add(RemoteDesktopPcKeySpec("pgdn", "PgDn", repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("PageDown")))
+    if (!isMacHost) {
+        add(RemoteDesktopPcKeySpec("ins", "Ins", action = RemoteDesktopPcKeyAction.SendKey("Insert")))
+        add(RemoteDesktopPcKeySpec("prtsc", "PrtSc", action = RemoteDesktopPcKeyAction.SendKey("PrintScreen")))
+    }
+    for (f in 1..12) {
+        add(RemoteDesktopPcKeySpec("f$f", "F$f", action = RemoteDesktopPcKeyAction.SendKey("F$f")))
+    }
+}
+
+internal fun remoteDesktopPcMainRows(
+    isMacHost: Boolean,
+    symbolLayer: Boolean,
+): List<List<RemoteDesktopPcKeySpec>> {
+    val digits = "1234567890"
+    val digitShift = "!@#$%^&*()"
+    val row1 = buildList {
+        for (i in digits.indices) {
+            val d = digits[i].toString()
+            val s = digitShift[i].toString()
+            add(RemoteDesktopPcKeySpec("d_$d", d, shiftLabel = s, action = RemoteDesktopPcKeyAction.SendKey(d)))
+        }
+        add(RemoteDesktopPcKeySpec("bksp", "⌫", weight = 1.3f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("Backspace"), spokenZh = "退格"))
+    }
+
+    val row2 = if (!symbolLayer) {
+        "qwertyuiop".map { ch ->
+            val s = ch.toString()
+            RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), action = RemoteDesktopPcKeyAction.SendKey(s))
+        }
+    } else {
+        listOf("`", "~", "-", "_", "=", "+", "[", "{", "]", "}").mapIndexed { idx, sym ->
+            RemoteDesktopPcKeySpec("sym2_$idx", sym, action = RemoteDesktopPcKeyAction.SendKey(sym))
+        }
+    }
+
+    val row3 = buildList {
+        if (!symbolLayer) {
+            "asdfghjkl".forEach { ch ->
+                val s = ch.toString()
+                add(RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), action = RemoteDesktopPcKeyAction.SendKey(s)))
+            }
+        } else {
+            listOf("\\", "|", ";", ":", "'", "\"", ",", "<", ".").forEachIndexed { idx, sym ->
+                add(RemoteDesktopPcKeySpec("sym3_$idx", sym, action = RemoteDesktopPcKeyAction.SendKey(sym)))
+            }
+        }
+        add(RemoteDesktopPcKeySpec("enter", "↵", weight = 1.45f, action = RemoteDesktopPcKeyAction.SendKey("Enter"), spokenZh = "Enter"))
+    }
+
+    val row4 = buildList {
+        add(RemoteDesktopPcKeySpec("mod_shift", "⇧", weight = 1.35f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Shift), spokenZh = "Shift"))
+        if (!symbolLayer) {
+            "zxcvbnm".forEach { ch ->
+                val s = ch.toString()
+                add(RemoteDesktopPcKeySpec("k_$s", s, shiftLabel = s.uppercase(), action = RemoteDesktopPcKeyAction.SendKey(s)))
+            }
+            add(RemoteDesktopPcKeySpec("k_slash", "/", shiftLabel = "?", action = RemoteDesktopPcKeyAction.SendKey("/")))
+        } else {
+            listOf(">", "/", "?", "!", "@", "#", "$", "%").forEachIndexed { idx, sym ->
+                add(RemoteDesktopPcKeySpec("sym4_$idx", sym, action = RemoteDesktopPcKeyAction.SendKey(sym)))
+            }
+        }
+        add(RemoteDesktopPcKeySpec("arr_up", "↑", weight = 1.15f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowUp"), spokenZh = "Arrow Up"))
+    }
+
+    val row5 = buildList {
+        if (isMacHost) {
+            add(RemoteDesktopPcKeySpec("mod_ctrl", "Ctrl", weight = 1.15f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopPcKeySpec("mod_alt", "Opt", weight = 1.1f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Alt)))
+            add(RemoteDesktopPcKeySpec("mod_meta", "Cmd", weight = 1.15f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Meta)))
+        } else {
+            add(RemoteDesktopPcKeySpec("mod_ctrl", "Ctrl", weight = 1.15f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Ctrl)))
+            add(RemoteDesktopPcKeySpec("mod_meta", "Win", weight = 1.1f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Meta)))
+            add(RemoteDesktopPcKeySpec("mod_alt", "Alt", weight = 1.1f, action = RemoteDesktopPcKeyAction.Modifier(RemoteDesktopModifier.Alt)))
+        }
+        add(RemoteDesktopPcKeySpec("toggle_sym", if (symbolLayer) "ABC" else "符号", weight = 1.2f, action = RemoteDesktopPcKeyAction.ToggleSymbols))
+        add(RemoteDesktopPcKeySpec("space", "Space", weight = 2.65f, action = RemoteDesktopPcKeyAction.SendKey("Space"), spokenZh = "空格"))
+        add(RemoteDesktopPcKeySpec("arr_left", "←", weight = 1.05f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowLeft"), spokenZh = "Arrow Left"))
+        add(RemoteDesktopPcKeySpec("arr_down", "↓", weight = 1.05f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowDown"), spokenZh = "Arrow Down"))
+        add(RemoteDesktopPcKeySpec("arr_right", "→", weight = 1.05f, repeatable = true, action = RemoteDesktopPcKeyAction.SendKey("ArrowRight"), spokenZh = "Arrow Right"))
+    }
+
+    return listOf(row1, row2, row3, row4, row5)
+}
+
+internal fun formatActiveModifiersBadge(
+    modifiers: Set<RemoteDesktopModifier>,
+    lockedModifiers: Set<RemoteDesktopModifier>,
+    isMacHost: Boolean,
+): String {
+    if (modifiers.isEmpty()) return ""
+    val ordered = listOf(
+        RemoteDesktopModifier.Ctrl,
+        RemoteDesktopModifier.Alt,
+        RemoteDesktopModifier.Meta,
+        RemoteDesktopModifier.Shift,
+    ).filter { it in modifiers }
+    return ordered.joinToString(" + ") { mod ->
+        val name = when (mod) {
+            RemoteDesktopModifier.Ctrl -> "Ctrl"
+            RemoteDesktopModifier.Alt -> if (isMacHost) "Opt" else "Alt"
+            RemoteDesktopModifier.Meta -> if (isMacHost) "Cmd" else "Win"
+            RemoteDesktopModifier.Shift -> "Shift"
+        }
+        if (mod in lockedModifiers) "$name•" else name
+    }
+}
+
 // ── Per-Host Remote Desktop Session Controller ──
 
 internal data class RemoteDesktopUiState(
@@ -1533,6 +1885,7 @@ internal data class RemoteDesktopUiState(
     val dragLocked: Boolean = false,
     val pointerMode: RemoteDesktopPointerMode = RemoteDesktopPointerMode.Trackpad,
     val stickyModifiers: Set<RemoteDesktopModifier> = emptySet(),
+    val lockedModifiers: Set<RemoteDesktopModifier> = emptySet(),
     val udpMediaActive: Boolean = false,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
@@ -1721,6 +2074,7 @@ internal class RemoteDesktopController(
                 controlEnabled = control,
                 dragLocked = false,
                 stickyModifiers = emptySet(),
+                lockedModifiers = emptySet(),
                 udpMediaActive = false,
                 endedReason = null,
                 error = null,
@@ -1804,6 +2158,7 @@ internal class RemoteDesktopController(
                 controlEnabled = enabled,
                 dragLocked = if (enabled) it.dragLocked else false,
                 stickyModifiers = if (enabled) it.stickyModifiers else emptySet(),
+                lockedModifiers = if (enabled) it.lockedModifiers else emptySet(),
                 clipboardNotice = null,
             )
         }
@@ -1921,13 +2276,48 @@ internal class RemoteDesktopController(
 
     fun toggleStickyModifier(modifier: RemoteDesktopModifier) {
         mutableUi.update { current ->
-            val next = if (modifier in current.stickyModifiers) current.stickyModifiers - modifier else current.stickyModifiers + modifier
-            current.copy(stickyModifiers = next)
+            if (modifier in current.stickyModifiers) {
+                current.copy(
+                    stickyModifiers = current.stickyModifiers - modifier,
+                    lockedModifiers = current.lockedModifiers - modifier,
+                )
+            } else {
+                current.copy(stickyModifiers = current.stickyModifiers + modifier)
+            }
+        }
+    }
+
+    fun toggleLockModifier(modifier: RemoteDesktopModifier) {
+        mutableUi.update { current ->
+            if (modifier in current.lockedModifiers) {
+                current.copy(
+                    stickyModifiers = current.stickyModifiers - modifier,
+                    lockedModifiers = current.lockedModifiers - modifier,
+                )
+            } else {
+                current.copy(
+                    stickyModifiers = current.stickyModifiers + modifier,
+                    lockedModifiers = current.lockedModifiers + modifier,
+                )
+            }
         }
     }
 
     fun clearStickyModifiers() {
-        mutableUi.update { if (it.stickyModifiers.isEmpty()) it else it.copy(stickyModifiers = emptySet()) }
+        mutableUi.update { current ->
+            val remaining = current.stickyModifiers.intersect(current.lockedModifiers)
+            if (current.stickyModifiers == remaining) current else current.copy(stickyModifiers = remaining)
+        }
+    }
+
+    fun clearAllModifiers() {
+        mutableUi.update { current ->
+            if (current.stickyModifiers.isEmpty() && current.lockedModifiers.isEmpty()) {
+                current
+            } else {
+                current.copy(stickyModifiers = emptySet(), lockedModifiers = emptySet())
+            }
+        }
     }
 
     fun noteLocalCursorActivity(normX: Float, normY: Float) {
@@ -2110,6 +2500,14 @@ internal class RemoteDesktopController(
         sendInputEvents(listOf(event), clearStickyAfter = consumeSticky)
     }
 
+    fun sendShortcut(shortcut: RemoteDesktopShortcutItem) {
+        sendKeyPress(
+            key = shortcut.key,
+            extraModifiers = shortcut.modifiers,
+            consumeSticky = false,
+        )
+    }
+
     fun sendUnicodeText(text: String) {
         val chunks = chunkUnicodeTextEvents(text)
         if (chunks.isEmpty()) return
@@ -2118,7 +2516,7 @@ internal class RemoteDesktopController(
 
     /**
      * Streams committed IME / soft-keyboard text directly into the remote screen without any
-     * staging input box: respects latched sticky modifiers (Ctrl/Alt/Meta + single ASCII key)
+     * staging input box: respects latched sticky/locked modifiers (Ctrl/Alt/Meta/Shift + single ASCII key)
      * and converts embedded newlines into live Enter key presses.
      */
     fun handleDirectKeyboardText(text: String) {
@@ -2126,12 +2524,14 @@ internal class RemoteDesktopController(
         val current = mutableUi.value
         if (!current.controlEnabled || current.sessionId == null || !isReady()) return
 
-        val nonShiftSticky = current.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
-        if (nonShiftSticky && text.length == 1) {
+        if (current.stickyModifiers.isNotEmpty() && text.length == 1) {
             val ch = text[0]
             if (ch.code in 0x21..0x7E) {
-                sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
-                return
+                val nonShift = current.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
+                if (nonShift || ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9') {
+                    sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
+                    return
+                }
             }
         }
 
@@ -2242,6 +2642,8 @@ internal class RemoteDesktopController(
                         selectedDisplayId = nextDisplay,
                         controlEnabled = nextControl,
                         dragLocked = if (nextControl) current.dragLocked else false,
+                        stickyModifiers = if (nextControl) current.stickyModifiers else emptySet(),
+                        lockedModifiers = if (nextControl) current.lockedModifiers else emptySet(),
                         activeCodec = parsed.activeCodec ?: current.activeCodec,
                         udpMediaActive = nextUdpMediaActive,
                         connecting = if (!parsed.policy.enabled || parsed.permissions.screenRecording == "denied" || parsed.error != null) false else current.connecting,
@@ -2271,6 +2673,7 @@ internal class RemoteDesktopController(
                             controlEnabled = false,
                             dragLocked = false,
                             stickyModifiers = emptySet(),
+                            lockedModifiers = emptySet(),
                             udpMediaActive = false,
                             endedReason = ended.reason,
                             error = ended.error,
