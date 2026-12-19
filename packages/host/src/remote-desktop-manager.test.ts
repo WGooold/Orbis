@@ -574,6 +574,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       requestId: "start-relay",
       sessionId,
       quality: "auto",
+      controlEnabled: false,
     });
 
     // Relay auto preset: 1280px @ 12fps / 450kbps
@@ -644,6 +645,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       requestId: "start-fc",
       sessionId,
       quality: "auto",
+      controlEnabled: false,
     });
     h.helper.configuredStreams.length = 0;
 
@@ -728,6 +730,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       requestId: "req-udp",
       sessionId,
       quality: "auto",
+      controlEnabled: false,
     });
 
     const startState = h.sentMessages.find(
@@ -836,6 +839,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       requestId: "s1",
       sessionId: "orbis-desktop:panic-1",
       quality: "auto",
+      controlEnabled: false,
     });
     expect(h.manager.getStatus().activeSessionsCount).toBe(1);
 
@@ -855,6 +859,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       requestId: "s2",
       sessionId: "orbis-desktop:crash-2",
       quality: "auto",
+      controlEnabled: false,
     });
     h.helper.simulateCrash("ScreenCaptureKit stream interrupted");
     expect(h.manager.getStatus().activeSessionsCount).toBe(0);
@@ -863,6 +868,67 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       sessionId: "orbis-desktop:crash-2",
       reason: "helper_error",
       error: "ScreenCaptureKit stream interrupted",
+    });
+  });
+
+  it("cancels an in-flight async start on disconnect/stop without leaking a session or helper stream", async () => {
+    const h = await createHarness({ enableUdp: true });
+    let resolveStart!: (value: { displayId: string; codec: "h264" | "jpeg" }) => void;
+    const origStartStream = h.helper.startStream.bind(h.helper);
+    h.helper.startStream = async (params) => {
+      await origStartStream(params);
+      return new Promise((resolve) => {
+        resolveStart = resolve;
+      });
+    };
+
+    const startPromise = h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "race-start",
+      sessionId: "orbis-desktop:race-1",
+      quality: "auto",
+      controlEnabled: true,
+    });
+
+    // Wait until startStream is in flight
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(h.helper.startedStreams).toHaveLength(1);
+
+    // Disconnect device while startStream is still awaiting
+    h.manager.handleDeviceDisconnected("dev-1");
+    resolveStart({ displayId: "display-1", codec: "h264" });
+    await startPromise;
+
+    expect(h.manager.getStatus().activeSessionsCount).toBe(0);
+    expect(h.helper.stopStreamCalls).toBeGreaterThanOrEqual(1);
+    expect(
+      h.sentMessages.some(
+        (m) => m.message.type === "host.desktop.state" && m.message.requestId === "race-start",
+      ),
+    ).toBe(false);
+  });
+
+  it("includes full-display-relative region offset formula in desktop_screenshot coordinate_guide when region is set", async () => {
+    const h = await createHarness({ enableUdp: false });
+    const region = { x: 200, y: 150, width: 400, height: 300 };
+    const shot = await h.manager.mcpScreenshot({
+      display_id: "display-1",
+      region,
+    });
+    const guide = shot.metadata.coordinate_guide as {
+      normalized: { usage: string };
+      logical: { usage: string };
+      region_offset?: { display_relative: boolean; formula: string; region: typeof region };
+    };
+    expect(guide.normalized.usage).toContain("full-display-relative");
+    expect(guide.normalized.usage).toContain("x = region.x + u * region.width");
+    expect(guide.normalized.usage).toContain("norm_x = (x / 1440) * 1000");
+    expect(guide.logical.usage).toContain("full-display-relative");
+    expect(guide.region_offset).toEqual({
+      region,
+      display_relative: true,
+      formula: "x = region.x + u * region.width; y = region.y + v * region.height; norm_x = (x / 1440) * 1000; norm_y = (y / 900) * 1000",
     });
   });
 });
@@ -1058,10 +1124,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
   it("exposes desktopControl.read, setPolicy, disconnectAll and emits desktopControl events on DesktopRuntime", async () => {
     tempDir = await mkdtemp(join(tmpdir(), "orbis-desktop-runtime-rdp-"));
     const events: DesktopEvent[] = [];
-    const runtime = new DesktopRuntime((ev) => events.push(ev), tempDir, undefined, {
-      home: tempDir,
-      openClaw: false,
-    });
+    const runtime = new DesktopRuntime((ev) => events.push(ev), tempDir);
     try {
       const init = (await runtime.initialize()) as { desktopControl?: RemoteDesktopControlStatus };
       expect(init.desktopControl?.policy).toEqual({

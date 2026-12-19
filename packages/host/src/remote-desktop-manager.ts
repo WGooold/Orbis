@@ -422,6 +422,43 @@ export class RemoteDesktopManager implements DesktopMcpController {
   #mcpInFlightCount = 0;
   #mcpLastActiveAt: number | null = null;
   #closed = false;
+  #globalGeneration = 0;
+  readonly #deviceGenerations = new Map<string, number>();
+
+  #bumpDeviceGeneration(deviceId: string): number {
+    const next = (this.#deviceGenerations.get(deviceId) ?? 0) + 1;
+    this.#deviceGenerations.set(deviceId, next);
+    return next;
+  }
+
+  #bumpGlobalGeneration(): number {
+    this.#globalGeneration += 1;
+    return this.#globalGeneration;
+  }
+
+  #isStartCurrent(deviceId: string, deviceGen: number, globalGen: number): boolean {
+    return (
+      !this.#closed &&
+      this.#policy.enabled &&
+      this.#globalGeneration === globalGen &&
+      this.#deviceGenerations.get(deviceId) === deviceGen
+    );
+  }
+
+  #closeConflictingDisplaySessions(keepDeviceId: string, displayId: string): void {
+    for (const [otherId, otherSession] of [...this.#sessions.entries()]) {
+      if (otherId === keepDeviceId || otherSession.displayId === displayId) continue;
+      this.#sessions.delete(otherId);
+      otherSession.udp?.close();
+      this.#sendToDevice(otherId, {
+        type: "host.desktop.ended",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: otherSession.sessionId,
+        reason: "replaced",
+        error: `Active capture switched to display "${displayId}".`,
+      });
+    }
+  }
 
   constructor(options: RemoteDesktopManagerOptions = {}) {
     this.#options = options;
@@ -566,6 +603,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     await this.#persistPolicyToDisk();
 
     if (!next.enabled) {
+      this.#bumpGlobalGeneration();
       await this.disconnectAllSessions("disabled");
     } else if (!next.allowInput) {
       for (const session of this.#sessions.values()) {
@@ -592,6 +630,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   async disconnectAllSessions(
     reason: "stopped" | "disabled" | "disconnected" = "stopped",
   ): Promise<RemoteDesktopControlStatus> {
+    this.#bumpGlobalGeneration();
     const entries = [...this.#sessions.values()];
     this.#sessions.clear();
     this.#helperStreamDisplayId = undefined;
@@ -618,6 +657,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
    * Cleans up any active session belonging to `deviceId` upon disconnect, feature withdrawal, or revocation.
    */
   handleDeviceDisconnected(deviceId: string): void {
+    this.#bumpDeviceGeneration(deviceId);
     const session = this.#sessions.get(deviceId);
     if (!session) return;
     this.#sessions.delete(deviceId);
@@ -658,6 +698,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   async close(): Promise<void> {
     this.#closed = true;
+    this.#bumpGlobalGeneration();
     await this.disconnectAllSessions("disconnected");
   }
 
@@ -703,6 +744,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   async #handleStart(deviceId: string, request: HostDesktopStartRequest): Promise<void> {
+    const globalGen = this.#globalGeneration;
+    const deviceGen = this.#bumpDeviceGeneration(deviceId);
+
     if (!this.#policy.enabled) {
       this.#sendStateToDevice(deviceId, undefined, request.requestId, "remote_desktop_disabled");
       this.#sendToDevice(deviceId, {
@@ -716,6 +760,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     const probeError = await this.#probeHelperSafe();
+    if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+      return;
+    }
     if (probeError) {
       this.#sendStateToDevice(deviceId, undefined, request.requestId, probeError);
       this.#sendToDevice(deviceId, {
@@ -740,20 +787,6 @@ export class RemoteDesktopManager implements DesktopMcpController {
       return;
     }
 
-    const previous = this.#sessions.get(deviceId);
-    if (previous) {
-      this.#sessions.delete(deviceId);
-      previous.udp?.close();
-      if (previous.sessionId !== request.sessionId) {
-        this.#sendToDevice(deviceId, {
-          type: "host.desktop.ended",
-          protocolVersion: PROTOCOL_VERSION,
-          sessionId: previous.sessionId,
-          reason: "replaced",
-        });
-      }
-    }
-
     const targetDisplay = this.#pickDisplay(request.displayId);
     const displayId = targetDisplay?.id ?? request.displayId ?? "1";
     const quality: RemoteDesktopQualityPreset = request.quality ?? "auto";
@@ -766,15 +799,27 @@ export class RemoteDesktopManager implements DesktopMcpController {
       explicitMaxFps: request.maxFps,
     });
 
+    const supportedCodecs: RemoteDesktopCodec[] = this.#cachedSupportedCodecs.length > 0
+      ? this.#cachedSupportedCodecs
+      : ["jpeg"];
+    const filteredCodecs = request.preferredCodecs
+      ? request.preferredCodecs.filter((c) => supportedCodecs.includes(c))
+      : supportedCodecs;
+    const effectivePreferredCodecs: RemoteDesktopCodec[] = filteredCodecs.length > 0
+      ? filteredCodecs
+      : supportedCodecs.includes("jpeg")
+        ? ["jpeg"]
+        : [supportedCodecs[0]!];
+
     const session: ActiveDesktopSession = {
       deviceId,
       sessionId: request.sessionId,
       displayId,
-      codec: request.preferredCodecs?.[0] ?? "h264",
+      codec: effectivePreferredCodecs[0] ?? "jpeg",
       quality,
       explicitMaxDimension: request.maxDimension,
       explicitMaxFps: request.maxFps,
-      preferredCodecs: request.preferredCodecs,
+      preferredCodecs: effectivePreferredCodecs,
       controlEnabled: Boolean(request.controlEnabled && this.#policy.allowInput),
       transportMode: "e2ee",
       ceilingProfile: profile,
@@ -839,6 +884,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
       } catch (err) {
         this.#options.log?.(`Failed to bind RemoteDesktop UDP socket: ${err instanceof Error ? err.message : String(err)}`);
       }
+      if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+        session.udp?.close();
+        return;
+      }
     }
 
     try {
@@ -847,13 +896,24 @@ export class RemoteDesktopManager implements DesktopMcpController {
         maxDimension: session.currentMaxDimension,
         maxFps: session.currentFps,
         bitrateKbps: session.currentBitrateKbps,
-        ...(session.preferredCodecs ? { preferredCodecs: session.preferredCodecs } : {}),
+        preferredCodecs: effectivePreferredCodecs,
       });
+      if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+        session.udp?.close();
+        if (this.#sessions.size === 0) {
+          this.#helperStreamDisplayId = undefined;
+          await this.#helper.stopStream().catch(() => {});
+        }
+        return;
+      }
       session.displayId = started.displayId || session.displayId;
       session.codec = started.codec;
       this.#helperStreamDisplayId = session.displayId;
     } catch (err) {
       session.udp?.close();
+      if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+        return;
+      }
       const message = (err instanceof Error ? err.message : String(err)).slice(0, 512);
       const isPerm = /permission|denied|not authorized/i.test(message);
       this.#sendStateToDevice(deviceId, undefined, request.requestId, message);
@@ -866,6 +926,25 @@ export class RemoteDesktopManager implements DesktopMcpController {
       });
       return;
     }
+
+    // Re-check allowInput after all awaits before committing controlEnabled.
+    session.controlEnabled = Boolean(request.controlEnabled && this.#policy.allowInput);
+
+    // Close any prior session owned by this device and any other device on a different displayId.
+    const previous = this.#sessions.get(deviceId);
+    if (previous) {
+      this.#sessions.delete(deviceId);
+      previous.udp?.close();
+      if (previous.sessionId !== request.sessionId) {
+        this.#sendToDevice(deviceId, {
+          type: "host.desktop.ended",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId: previous.sessionId,
+          reason: "replaced",
+        });
+      }
+    }
+    this.#closeConflictingDisplaySessions(deviceId, session.displayId);
 
     this.#sessions.set(deviceId, session);
     // Force initial IDR keyframe right on session start.
@@ -888,6 +967,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       const target = this.#pickDisplay(request.displayId);
       session.displayId = target?.id ?? request.displayId;
       this.#helperStreamDisplayId = session.displayId;
+      this.#closeConflictingDisplaySessions(deviceId, session.displayId);
       requiresHelperUpdate = true;
       forceKeyframe = true;
     }
@@ -948,6 +1028,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
   }
 
   async #handleStop(deviceId: string, request: HostDesktopStopRequest): Promise<void> {
+    this.#bumpDeviceGeneration(deviceId);
     const session = this.#sessions.get(deviceId);
     if (!session || session.sessionId !== request.sessionId) {
       return;
@@ -1544,8 +1625,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
           normalized: {
             range_x: [0, 1000],
             range_y: [0, 1000],
-            usage:
-              `Pass display_id="${display.id}" with norm_x in [0..1000] and norm_y in [0..1000] to desktop_mouse (0,0 = top-left of this screenshot/display, 1000,1000 = bottom-right).`,
+            usage: args.region
+              ? `WARNING: desktop_mouse coordinates remain full-display-relative (NOT cropped-region-local). For a point at fractional position (u, v) in [0..1] inside the cropped image, compute logical x = region.x + u * region.width (${args.region.x} + u * ${args.region.width}), y = region.y + v * region.height (${args.region.y} + v * ${args.region.height}), then norm_x = (x / ${display.width}) * 1000, norm_y = (y / ${display.height}) * 1000 and pass display_id="${display.id}".`
+              : `Pass display_id="${display.id}" with norm_x in [0..1000] and norm_y in [0..1000] to desktop_mouse (0,0 = top-left of this screenshot/display, 1000,1000 = bottom-right).`,
           },
           logical: {
             range_x: [0, display.width],
@@ -1553,9 +1635,19 @@ export class RemoteDesktopManager implements DesktopMcpController {
             origin_x: display.originX,
             origin_y: display.originY,
             scale_factor: display.scaleFactor,
-            usage:
-              `Or pass display_id="${display.id}" with logical x in [0..${display.width}] and y in [0..${display.height}]. Host automatically applies origin (${display.originX}, ${display.originY}) and HiDPI scaleFactor (${display.scaleFactor}x).`,
+            usage: args.region
+              ? `desktop_mouse logical coordinates remain full-display-relative: x = region.x + u * region.width, y = region.y + v * region.height (with x in [0..${display.width}], y in [0..${display.height}]). Host automatically applies origin (${display.originX}, ${display.originY}) and HiDPI scaleFactor (${display.scaleFactor}x).`
+              : `Or pass display_id="${display.id}" with logical x in [0..${display.width}] and y in [0..${display.height}]. Host automatically applies origin (${display.originX}, ${display.originY}) and HiDPI scaleFactor (${display.scaleFactor}x).`,
           },
+          ...(args.region
+            ? {
+                region_offset: {
+                  region: args.region,
+                  display_relative: true,
+                  formula: `x = region.x + u * region.width; y = region.y + v * region.height; norm_x = (x / ${display.width}) * 1000; norm_y = (y / ${display.height}) * 1000`,
+                },
+              }
+            : {}),
         },
       };
 

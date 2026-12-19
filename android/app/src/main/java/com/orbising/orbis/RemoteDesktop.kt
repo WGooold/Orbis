@@ -8,6 +8,7 @@ import android.os.SystemClock
 import android.view.Surface
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1564,11 +1565,22 @@ internal data class RemoteDesktopUiState(
         get() = udpMediaActive || hostState?.transportMode == "udp_p2p"
 }
 
+internal fun cursorMatchesActiveDisplay(
+    cursor: RemoteDesktopCursorStateUi,
+    activeDisplayId: String?,
+): Boolean {
+    if (cursor.displayId.isNotEmpty() && !activeDisplayId.isNullOrEmpty()) {
+        return cursor.displayId == activeDisplayId
+    }
+    return true
+}
+
 internal class RemoteDesktopController(
     private val scope: CoroutineScope,
     val hostId: String,
     private val sendControl: (JsonObject) -> Boolean,
     private val isReady: () -> Boolean,
+    private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
     private val lock = Any()
     private val mutableUi = MutableStateFlow(RemoteDesktopUiState())
@@ -1623,6 +1635,8 @@ internal class RemoteDesktopController(
 
     fun onScreenStarted() {
         screenOpen = true
+        val current = mutableUi.value
+        if (current.sessionId != null && (current.connecting || current.streaming)) return
         if (isReady()) {
             startOrResumeSession()
         }
@@ -1913,8 +1927,16 @@ internal class RemoteDesktopController(
             return true
         }
         val media = runCatching { decodeRemoteDesktopMediaFrame(frame.data) }.getOrNull() ?: return true
+        // Media arriving over E2EE ArtifactChunkFrame means UDP P2P is not carrying the active stream.
+        if (mutableUi.value.udpMediaActive) {
+            mutableUi.update { if (it.sessionId == currentSid && it.udpMediaActive) it.copy(udpMediaActive = false) else it }
+        }
         decoder.submitFrame(currentSid, media)
         return true
+    }
+
+    private fun dispatchClipboardCallback(block: () -> Unit) {
+        scope.launch(callbackDispatcher) { block() }
     }
 
     fun consumeControlMessage(message: JsonObject): Boolean {
@@ -1923,6 +1945,9 @@ internal class RemoteDesktopController(
             "host.desktop.state" -> {
                 val parsed = parseHostDesktopStateMessage(message)
                 parsed.requestId?.let { trackedRequestIds.remove(it) }
+                val offer = parsed.udpOffer
+                val currentSid = mutableUi.value.sessionId
+                val matchesActiveSession = currentSid != null && (parsed.activeSessionId == null || parsed.activeSessionId == currentSid)
                 mutableUi.update { current ->
                     val nextControl = if (!parsed.policy.allowInput) false else current.controlEnabled
                     val nextDisplay = current.selectedDisplayId
@@ -1930,16 +1955,25 @@ internal class RemoteDesktopController(
                         ?: parsed.activeDisplayId
                         ?: parsed.displays.firstOrNull { it.isPrimary }?.id
                         ?: parsed.displays.firstOrNull()?.id
+                    val nextUdpMediaActive = if (
+                        matchesActiveSession &&
+                        parsed.transportMode == "e2ee" &&
+                        offer == null
+                    ) {
+                        false
+                    } else {
+                        current.udpMediaActive
+                    }
                     current.copy(
                         hostState = parsed,
                         selectedDisplayId = nextDisplay,
                         controlEnabled = nextControl,
                         activeCodec = parsed.activeCodec ?: current.activeCodec,
+                        udpMediaActive = nextUdpMediaActive,
                         connecting = if (!parsed.policy.enabled || parsed.permissions.screenRecording == "denied" || parsed.error != null) false else current.connecting,
-                        error = parsed.error ?: current.error,
+                        error = parsed.error,
                     )
                 }
-                val offer = parsed.udpOffer
                 val sid = mutableUi.value.sessionId
                 if (offer != null && sid != null && (parsed.activeSessionId == null || parsed.activeSessionId == sid)) {
                     udpClient?.applyOffer(offer)
@@ -1983,12 +2017,20 @@ internal class RemoteDesktopController(
                 val writeCb = pendingClipboardWrites.remove(res.requestId)
                 mutableUi.update { it.copy(clipboardBusy = false) }
                 if (readCb != null) {
-                    if (res.ok) readCb(Result.success(res.text.orEmpty()))
-                    else readCb(Result.failure(IllegalStateException(res.error ?: L10n.tr("读取电脑剪贴板失败"))))
+                    val result = if (res.ok) {
+                        Result.success(res.text.orEmpty())
+                    } else {
+                        Result.failure(IllegalStateException(res.error ?: L10n.tr("读取电脑剪贴板失败")))
+                    }
+                    dispatchClipboardCallback { readCb(result) }
                 }
                 if (writeCb != null) {
-                    if (res.ok) writeCb(Result.success(Unit))
-                    else writeCb(Result.failure(IllegalStateException(res.error ?: L10n.tr("写入电脑剪贴板失败"))))
+                    val result = if (res.ok) {
+                        Result.success(Unit)
+                    } else {
+                        Result.failure(IllegalStateException(res.error ?: L10n.tr("写入电脑剪贴板失败")))
+                    }
+                    dispatchClipboardCallback { writeCb(result) }
                 }
                 return true
             }
@@ -1998,8 +2040,14 @@ internal class RemoteDesktopController(
                 val errMsg = (message["message"] as? JsonPrimitive)?.contentOrNull
                     ?: (message["code"] as? JsonPrimitive)?.contentOrNull
                     ?: L10n.tr("远程桌面请求失败")
-                pendingClipboardReads.remove(reqId)?.invoke(Result.failure(IllegalStateException(errMsg)))
-                pendingClipboardWrites.remove(reqId)?.invoke(Result.failure(IllegalStateException(errMsg)))
+                val readCb = pendingClipboardReads.remove(reqId)
+                val writeCb = pendingClipboardWrites.remove(reqId)
+                if (readCb != null) {
+                    dispatchClipboardCallback { readCb(Result.failure(IllegalStateException(errMsg))) }
+                }
+                if (writeCb != null) {
+                    dispatchClipboardCallback { writeCb(Result.failure(IllegalStateException(errMsg))) }
+                }
                 mutableUi.update {
                     it.copy(
                         connecting = false,

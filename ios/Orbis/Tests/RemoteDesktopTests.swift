@@ -371,10 +371,16 @@ struct RemoteDesktopTests {
         final class DecodeCollector: @unchecked Sendable {
             private let lock = NSLock()
             private var acks: [(seq: Int, requestKeyframe: Bool)] = []
-            private var images: [CGImage] = []
+            private var images: [CGImage?] = []
+            private var sampleBufferCount: Int = 0
 
-            func recordImage(_ img: CGImage) {
-                lock.withLock { images.append(img) }
+            func recordFrame(_ frame: RemoteDesktopVideoDecoder.DecodedDesktopFrame) {
+                lock.withLock {
+                    images.append(frame.cgImage)
+                    if frame.displaySampleBuffer != nil {
+                        sampleBufferCount += 1
+                    }
+                }
             }
             func recordAck(seq: Int, requestKeyframe: Bool) {
                 lock.withLock { acks.append((seq, requestKeyframe)) }
@@ -382,14 +388,14 @@ struct RemoteDesktopTests {
             var ackCount: Int {
                 lock.withLock { acks.count }
             }
-            func snapshot() -> (acks: [(seq: Int, requestKeyframe: Bool)], images: [CGImage]) {
-                lock.withLock { (acks: acks, images: images) }
+            func snapshot() -> (acks: [(seq: Int, requestKeyframe: Bool)], images: [CGImage?], sampleBufferCount: Int) {
+                lock.withLock { (acks: acks, images: images, sampleBufferCount: sampleBufferCount) }
             }
         }
         let collector = DecodeCollector()
 
         decoder.onDecodedFrame = { frame in
-            collector.recordImage(frame.cgImage)
+            collector.recordFrame(frame)
         }
         decoder.onFrameAck = { _, lastSeq, _, reqKf in
             collector.recordAck(seq: lastSeq, requestKeyframe: reqKf)
@@ -450,7 +456,9 @@ struct RemoteDesktopTests {
             try await Task.sleep(for: .milliseconds(20))
         }
 
-        let (finalAcks, finalImages) = collector.snapshot()
+        let (finalAcks, finalImages, sampleBufferCount) = collector.snapshot()
+        #expect(sampleBufferCount == finalImages.count)
+        #expect(finalImages.allSatisfy { $0 == nil })
 
         #expect(finalAcks.count == 4)
         #expect(finalAcks[0].seq == 1 && finalAcks[0].requestKeyframe == true)
@@ -458,7 +466,7 @@ struct RemoteDesktopTests {
         #expect(finalAcks[2].seq == 3 && finalAcks[2].requestKeyframe == false)
         #expect(finalAcks[3].seq == 6 && finalAcks[3].requestKeyframe == true)
         #expect(finalImages.count == 2)
-        #expect(finalImages.first?.width == 64 && finalImages.first?.height == 64)
+        #expect(sampleBufferCount == 2)
     }
 
     @Test("Normalizes coordinates, clamps trackpad deltas, applies sticky modifiers and chunks Unicode text")

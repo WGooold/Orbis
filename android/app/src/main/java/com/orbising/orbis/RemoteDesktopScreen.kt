@@ -136,9 +136,6 @@ internal fun RemoteDesktopScreen(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            activeController?.onScreenStarted()
-        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             activeController?.onScreenStopped()
@@ -748,8 +745,9 @@ private fun RemoteDesktopViewport(
     var lastLocalTrackpadMoveMs by remember { mutableLongStateOf(0L) }
 
     // Sync local cursor with Host cursor updates when finger is not actively moving trackpad.
-    LaunchedEffect(remoteCursor) {
+    LaunchedEffect(remoteCursor, ui.activeDisplay?.id) {
         val c = remoteCursor ?: return@LaunchedEffect
+        if (!cursorMatchesActiveDisplay(c, ui.activeDisplay?.id)) return@LaunchedEffect
         cursorShape = c.shape
         cursorVisible = c.visible
         if (SystemClock.uptimeMillis() - lastLocalTrackpadMoveMs > 180L) {
@@ -1217,37 +1215,39 @@ private fun RemoteDesktopViewport(
                         .offset(x = leftDp, y = topDp)
                         .size(width = widthDp, height = heightDp),
                 ) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            TextureView(ctx).apply {
-                                isOpaque = false
-                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                    private var attachedSurface: Surface? = null
+                    key(controller) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    isOpaque = false
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        private var attachedSurface: Surface? = null
 
-                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                        val s = Surface(st)
-                                        attachedSurface = s
-                                        controller?.attachSurface(s)
+                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                            val s = Surface(st)
+                                            attachedSurface = s
+                                            controller?.attachSurface(s)
+                                        }
+
+                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
+
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            controller?.attachSurface(null)
+                                            attachedSurface?.release()
+                                            attachedSurface = null
+                                            return true
+                                        }
+
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                                     }
-
-                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) = Unit
-
-                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                        controller?.attachSurface(null)
-                                        attachedSurface?.release()
-                                        attachedSurface = null
-                                        return true
-                                    }
-
-                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                                 }
-                            }
-                        },
-                        onRelease = {
-                            controller?.attachSurface(null)
-                        },
-                    )
+                            },
+                            onRelease = {
+                                controller?.attachSurface(null)
+                            },
+                        )
+                    }
 
                     val bmp = jpegBitmap
                     if (bmp != null) {

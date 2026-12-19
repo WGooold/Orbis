@@ -381,7 +381,7 @@ int main(int argc, char *argv[]) {
         const bool mcpActive = controller.mcpDesktopActive();
         const bool anyDesktopActive = activeDesktopSessions > 0 || mcpActive;
         desktopStatusAction->setVisible(anyDesktopActive);
-        disconnectDesktopAction->setVisible(activeDesktopSessions > 0);
+        disconnectDesktopAction->setVisible(anyDesktopActive);
         QString desktopTip;
         if (activeDesktopSessions > 0 && mcpActive) {
             desktopTip = QStringLiteral("远程桌面活跃（%1 台设备 + MCP）").arg(activeDesktopSessions);

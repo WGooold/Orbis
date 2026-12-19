@@ -611,6 +611,8 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private var lastTwoFingerPoint: CGPoint = .zero
     private var lastSingleTapTime: TimeInterval = 0
     private var lastSingleTapLocation: CGPoint = .zero
+    private var isDragging = false
+    private var dragMode: RemoteDesktopPointerMode?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -712,8 +714,8 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        imageLayer.contents = decoded.cgImage
         if decoded.codec == .h264, let sampleBuffer = decoded.displaySampleBuffer {
+            imageLayer.contents = nil
             if videoLayer.status == .failed {
                 videoLayer.flush()
             }
@@ -722,6 +724,7 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
                 videoLayer.isHidden = false
             }
         } else {
+            imageLayer.contents = decoded.cgImage
             if !videoLayer.isHidden {
                 videoLayer.flushAndRemoveImage()
                 videoLayer.isHidden = true
@@ -887,24 +890,68 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         switch recognizer.state {
         case .began:
             lastPanPoint = loc
+            if controlEnabled {
+                switch pointerMode {
+                case .trackpad:
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
+                    if (now - lastSingleTapTime) <= 0.30 && dist <= 28 {
+                        isDragging = true
+                        dragMode = .trackpad
+                        lastSingleTapTime = 0
+                        controller?.sendMouseDragEvent(action: "down", button: "left")
+                    }
+                case .direct:
+                    let contentPoint = viewPointToContentPoint(loc)
+                    if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                        isDragging = true
+                        dragMode = .direct
+                        controller?.sendMouseDragEvent(action: "down", button: "left", normX: norm.normX, normY: norm.normY)
+                    }
+                }
+            }
         case .changed:
             let dx = loc.x - lastPanPoint.x
             let dy = loc.y - lastPanPoint.y
             lastPanPoint = loc
 
-            if controlEnabled && pointerMode == .trackpad {
+            if isDragging, dragMode == .direct, controlEnabled {
+                let contentPoint = viewPointToContentPoint(loc)
+                if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                    controller?.sendMouseDragEvent(action: "move", button: "left", normX: norm.normX, normY: norm.normY)
+                }
+            } else if controlEnabled && pointerMode == .trackpad {
                 let adjustedDelta = CGSize(width: dx / max(1.0, scale), height: dy / max(1.0, scale))
                 controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
                 if let ctrl = controller {
                     cursorNormX = ctrl.localCursorNormX
                     cursorNormY = ctrl.localCursorNormY
                     updateCursorOverlayPosition()
+                    if isDragging && dragMode == .trackpad {
+                        controller?.sendMouseDragEvent(action: "move", button: "left", normX: ctrl.localCursorNormX, normY: ctrl.localCursorNormY)
+                    }
                 }
             } else if scale > 1.01 {
                 translation.x += dx
                 translation.y += dy
                 clampTranslation()
                 applyViewportTransform()
+            }
+        case .ended, .cancelled, .failed:
+            if isDragging {
+                let mode = dragMode
+                isDragging = false
+                dragMode = nil
+                if mode == .direct {
+                    let contentPoint = viewPointToContentPoint(loc)
+                    if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                        controller?.sendMouseDragEvent(action: "up", button: "left", normX: norm.normX, normY: norm.normY)
+                    } else {
+                        controller?.sendMouseDragEvent(action: "up", button: "left")
+                    }
+                } else {
+                    controller?.sendMouseDragEvent(action: "up", button: "left")
+                }
             }
         default:
             break

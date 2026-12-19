@@ -1820,9 +1820,17 @@ public:
             outError = "unsupported_codec";
             return false;
         }
-        if (reqCodec == "h264" && !probeMfH264Supported()) {
-            outError = "h264_encoder_init_failed";
-            return false;
+        bool allowJpegFallback = true;
+        if (const auto* pref = params.find("preferredCodecs"); pref && pref->isArray()) {
+            allowJpegFallback = false;
+            for (const auto& item : pref->asArray()) {
+                std::string p = item.asString();
+                for (char& c : p) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (p == "jpeg") {
+                    allowJpegFallback = true;
+                    break;
+                }
+            }
         }
 
         const int reqMaxDim = std::clamp(params.find("maxDimension") ? params.find("maxDimension")->asInt(1920) : 1920, 320, 3840);
@@ -1830,16 +1838,31 @@ public:
         const int reqBitrate = std::clamp(params.find("bitrateKbps") ? params.find("bitrateKbps")->asInt(1200) : 1200, 100, 50000);
         const int reqQuality = std::clamp(params.find("quality") ? params.find("quality")->asInt(68) : 68, 15, 95);
 
+        auto [outW, outH] = computeScaledDimensions(disp->physicalWidth, disp->physicalHeight, reqMaxDim, true);
+        std::string activeCodec = reqCodec;
+        if (activeCodec == "h264") {
+            MfH264Encoder probeEnc(outW, outH, reqBitrate, reqFps);
+            if (!probeEnc.init()) {
+                if (allowJpegFallback) {
+                    activeCodec = "jpeg";
+                } else {
+                    outError = "h264_encoder_init_failed";
+                    return false;
+                }
+            }
+            probeEnc.shutdown();
+        }
+
         stop();
         {
             std::lock_guard<std::mutex> lock(cfgMu_);
             display_ = *disp;
-            codec_ = reqCodec;
+            codec_ = activeCodec;
+            allowJpegFallback_ = allowJpegFallback;
             maxDimension_ = reqMaxDim;
             maxFps_ = reqFps;
             bitrateKbps_ = reqBitrate;
             quality_ = reqQuality;
-            auto [outW, outH] = computeScaledDimensions(disp->physicalWidth, disp->physicalHeight, reqMaxDim, true);
             targetWidth_ = outW;
             targetHeight_ = outH;
             configGeneration_ = 1;
@@ -1854,7 +1877,7 @@ public:
         JsonValue::Object res;
         res["started"] = true;
         res["displayId"] = disp->id;
-        res["codec"] = reqCodec;
+        res["codec"] = activeCodec;
         res["width"] = targetWidth_;
         res["height"] = targetHeight_;
         res["scalePercent"] = disp->scalePercent();
@@ -1932,6 +1955,7 @@ private:
     std::mutex cfgMu_;
     DisplayInfo display_;
     std::string codec_ = "h264";
+    bool allowJpegFallback_ = true;
     int maxDimension_ = 1920;
     int maxFps_ = 24;
     int bitrateKbps_ = 1200;
@@ -2059,6 +2083,10 @@ private:
                     auto enc = std::make_unique<MfH264Encoder>(outW, outH, bitrate, fps);
                     if (enc->init()) {
                         h264 = std::move(enc);
+                    } else if (allowJpegFallback_) {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
+                        codec_ = "jpeg";
+                        codec = "jpeg";
                     }
                 }
                 appliedBitrate = bitrate;
@@ -2143,32 +2171,34 @@ private:
             lastFrameMs = monotonicMillis();
             const uint32_t ts32 = static_cast<uint32_t>(lastFrameMs & 0xFFFFFFFFULL);
 
-            if (codec == "h264" && h264) {
-                if (auto encoded = h264->encodeBgra(encodePtr, forceKeyframe)) {
-                    uint32_t curSeq = 0;
-                    {
-                        std::lock_guard<std::mutex> lock(cfgMu_);
-                        curSeq = seq_;
-                    }
-                    if (writer_.sendMedia(
-                            kCodecH264,
-                            encoded->keyframe,
-                            encoded->width,
-                            encoded->height,
-                            disp.scalePercent(),
-                            curSeq,
-                            ts32,
-                            encoded->data.data(),
-                            encoded->data.size())) {
-                        std::lock_guard<std::mutex> lock(cfgMu_);
-                        ++seq_;
-                    } else {
-                        std::lock_guard<std::mutex> lock(cfgMu_);
-                        bitrateKbps_ = std::max(150, static_cast<int>(bitrateKbps_ * 0.65));
-                        forceKeyframe_ = true;
+            if (codec == "h264") {
+                if (h264) {
+                    if (auto encoded = h264->encodeBgra(encodePtr, forceKeyframe)) {
+                        uint32_t curSeq = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(cfgMu_);
+                            curSeq = seq_;
+                        }
+                        if (writer_.sendMedia(
+                                kCodecH264,
+                                encoded->keyframe,
+                                encoded->width,
+                                encoded->height,
+                                disp.scalePercent(),
+                                curSeq,
+                                ts32,
+                                encoded->data.data(),
+                                encoded->data.size())) {
+                            std::lock_guard<std::mutex> lock(cfgMu_);
+                            ++seq_;
+                        } else {
+                            std::lock_guard<std::mutex> lock(cfgMu_);
+                            bitrateKbps_ = std::max(150, static_cast<int>(bitrateKbps_ * 0.65));
+                            forceKeyframe_ = true;
+                        }
                     }
                 }
-            } else {
+            } else if (codec == "jpeg") {
                 std::vector<uint8_t> jpegBytes;
                 if (encodeBgraWithGdiplus(
                         encodePtr,

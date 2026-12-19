@@ -4884,7 +4884,7 @@ ApplicationWindow {
                                 }
                                 ActionButton {
                                     objectName: "disconnectAllDesktopButton"
-                                    visible: host.remoteDesktopActiveCount > 0
+                                    visible: host.remoteDesktopActiveCount > 0 || host.mcpDesktopActive
                                     text: "立即断开"
                                     onClicked: host.disconnectAllDesktopSessions()
                                 }

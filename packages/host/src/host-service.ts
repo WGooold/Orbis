@@ -1120,9 +1120,11 @@ export class HostService {
         this.#sendToDevice(deviceId, message);
       },
       publishBinary: (deviceId, frame) => {
+        if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) return false;
         return this.#links.get(deviceId)?.sendBinary(frame) ?? false;
       },
       canSendBulk: (deviceId, byteLength) => {
+        if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) return false;
         return this.canSendDesktopBinary(deviceId, byteLength);
       },
       getDevicePath: (deviceId) => this.#links.get(deviceId)?.active,
@@ -2501,6 +2503,9 @@ export class HostService {
     const runtimeId = envelope.runtimeId ?? (envelope.type === "runtime.online" ? envelope.runtime?.runtimeId : undefined);
     if (runtimeId && !this.#allowsDeviceRuntime(deviceId, runtimeId)) return undefined;
     if ((envelope.type === "host.bot.snapshot" || envelope.type === "host.bot.result") && !this.#deviceHasBot(deviceId)) {
+      return undefined;
+    }
+    if (envelope.type?.startsWith("host.desktop.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
       return undefined;
     }
     const view = this.#agentView(deviceId);
@@ -4581,7 +4586,11 @@ export class HostService {
         return agents;
       },
       listReadRuntimes: async () => readRuntimes(),
-      listSessions: async () => readRuntimes().filter(r => !isBotRuntimeId(r.runtimeId) && !r.foreman).map(({ foreman: _foreman, ...row }) => row),
+      listSessions: async () => readRuntimes().filter(r => !isBotRuntimeId(r.runtimeId) && !r.foreman).map((r) => {
+        const row = { ...r };
+        Reflect.deleteProperty(row, "foreman");
+        return row as Omit<typeof r, "foreman">;
+      }),
       hostIdle: () => this.#runtimesSnapshot().every(r => r.status === "idle"),
       setSessionArchived: (target, archived, inScope, expected) => this.#archiveBotSession(target, archived, inScope, expected),
       readExchange: async ({ agentKind, sessionId, cwd, modifiedAt }) => {

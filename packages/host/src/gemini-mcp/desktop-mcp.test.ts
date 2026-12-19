@@ -332,7 +332,7 @@ describe("Desktop Control MCP Tools (Gemini MCP & Orbis Bot Foreman MCP)", () =>
     expect(dragLogical.isError).toBeUndefined();
     expect(driver.inputCalls).toHaveLength(1);
     const dragEvents = driver.inputCalls[0]!.events;
-    expect(dragEvents.map((e) => e.action)).toEqual(["move", "down", "move", "up"]);
+    expect(dragEvents.map((e) => (e.kind === "text" ? "text" : e.action))).toEqual(["move", "down", "move", "up"]);
     expect(dragEvents[0]).toMatchObject({ x: 100, y: 200, physicalX: 200, physicalY: 400 });
     expect(dragEvents[2]).toMatchObject({ x: 400, y: 500, physicalX: 800, physicalY: 1000 });
 

@@ -945,6 +945,8 @@ private final class StreamController: @unchecked Sendable {
         guard reqCodec == "h264" || reqCodec == "jpeg" else {
             return .failure(HelperError(code: "unsupported_codec"))
         }
+        let preferredCodecs = (params["preferredCodecs"] as? [String])?.map { $0.lowercased() }
+        let allowJpegFallback = preferredCodecs.map { $0.contains("jpeg") } ?? true
         let reqMaxDim = max(320, min(3840, (params["maxDimension"] as? NSNumber)?.intValue ?? 1920))
         let reqMaxFps = max(1, min(60, (params["maxFps"] as? NSNumber)?.intValue ?? 24))
         let reqBitrate = max(100, min(50_000, (params["bitrateKbps"] as? NSNumber)?.intValue ?? 1200))
@@ -952,8 +954,9 @@ private final class StreamController: @unchecked Sendable {
 
         return queue.sync { () -> Result<[String: Any], HelperError> in
             stopLocked()
+            var activeCodec = reqCodec
             self.display = targetDisplay
-            self.codec = reqCodec
+            self.codec = activeCodec
             self.maxDimension = reqMaxDim
             self.maxFps = reqMaxFps
             self.bitrateKbps = reqBitrate
@@ -975,11 +978,15 @@ private final class StreamController: @unchecked Sendable {
             self.targetWidth = outW
             self.targetHeight = outH
 
-            if reqCodec == "h264" {
-                guard let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: reqBitrate, maxFps: reqMaxFps) else {
+            if activeCodec == "h264" {
+                if let enc = makeEncoderLocked(width: outW, height: outH, bitrateKbps: reqBitrate, maxFps: reqMaxFps) {
+                    self.h264Encoder = enc
+                } else if allowJpegFallback {
+                    activeCodec = "jpeg"
+                    self.codec = "jpeg"
+                } else {
                     return .failure(HelperError(code: "h264_encoder_init_failed"))
                 }
-                self.h264Encoder = enc
             }
 
             self.active = true
@@ -990,7 +997,7 @@ private final class StreamController: @unchecked Sendable {
             return .success([
                 "started": true,
                 "displayId": targetDisplay.id,
-                "codec": reqCodec,
+                "codec": activeCodec,
                 "width": outW,
                 "height": outH,
                 "scalePercent": targetDisplay.scalePercent,

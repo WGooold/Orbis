@@ -452,6 +452,120 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun controllerFixesDoubleStartStaleErrorCursorFilterAndUdpFallback() {
+        val sentMessages = ArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val callbackDispatches = ArrayList<String>()
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-mac",
+            sendControl = { msg -> sentMessages.add(msg); true },
+            isReady = { true },
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+
+        try {
+            // [P1 #4] Repeated onScreenStarted() while connecting/streaming is a no-op (single session start).
+            controller.onScreenStarted()
+            val firstSid = controller.uiState.value.sessionId
+            assertNotNull(firstSid)
+            assertTrue(controller.uiState.value.connecting)
+            controller.onScreenStarted()
+            assertEquals(firstSid, controller.uiState.value.sessionId)
+
+            // [P1 #4] Error state set by host.desktop.state is cleared by a subsequent healthy host.desktop.state.
+            val displays = buildJsonArray {
+                add(buildJsonObject {
+                    put("id", "disp-1")
+                    put("name", "Studio Display")
+                    put("width", 2560)
+                    put("height", 1440)
+                    put("physicalWidth", 5120)
+                    put("physicalHeight", 2880)
+                    put("scaleFactor", 2.0)
+                    put("originX", 0)
+                    put("originY", 0)
+                    put("isPrimary", true)
+                })
+                add(buildJsonObject {
+                    put("id", "disp-2")
+                    put("name", "Side Display")
+                    put("width", 1920)
+                    put("height", 1080)
+                    put("physicalWidth", 1920)
+                    put("physicalHeight", 1080)
+                    put("scaleFactor", 1.0)
+                    put("originX", 2560)
+                    put("originY", 0)
+                    put("isPrimary", false)
+                })
+            }
+            val errState = buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", 19)
+                put("platform", "darwin")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", displays)
+                put("supportedCodecs", buildJsonArray { add("h264"); add("jpeg") })
+                put("activeSessionId", firstSid!!)
+                put("transportMode", "udp_p2p")
+                put("error", "temporary capture glitch")
+            }
+            assertTrue(controller.consumeControlMessage(errState))
+            assertEquals("temporary capture glitch", controller.uiState.value.error)
+
+            val healthyState = buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", 19)
+                put("platform", "darwin")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", displays)
+                put("supportedCodecs", buildJsonArray { add("h264"); add("jpeg") })
+                put("activeSessionId", firstSid)
+                put("transportMode", "e2ee")
+            }
+            assertTrue(controller.consumeControlMessage(healthyState))
+            assertNull(controller.uiState.value.error)
+            // [P2 #8] transportMode == "e2ee" without fresh udpOffer clears udpMediaActive / isUdpTransport.
+            assertFalse(controller.uiState.value.udpMediaActive)
+            assertFalse(controller.uiState.value.isUdpTransport)
+
+            // [P1 #6] Multi-monitor cursor filter rejects other display's cursor.
+            val disp1Cursor = RemoteDesktopCursorStateUi(displayId = "disp-1", normX = 500f, normY = 500f, visible = true)
+            val disp2Cursor = RemoteDesktopCursorStateUi(displayId = "disp-2", normX = 200f, normY = 200f, visible = true)
+            val blankCursor = RemoteDesktopCursorStateUi(displayId = "", normX = 100f, normY = 100f, visible = true)
+            assertTrue(cursorMatchesActiveDisplay(disp1Cursor, "disp-1"))
+            assertFalse(cursorMatchesActiveDisplay(disp2Cursor, "disp-1"))
+            assertTrue(cursorMatchesActiveDisplay(blankCursor, "disp-1"))
+
+            // [P1 #4] Clipboard result callback runs through callbackDispatcher.
+            var readResult: String? = null
+            controller.readRemoteClipboard { res ->
+                callbackDispatches.add("read")
+                readResult = res.getOrNull()
+            }
+            val clipReqId = sentMessages.last()["requestId"]!!.jsonPrimitive.content
+            val clipResult = buildJsonObject {
+                put("type", "host.desktop.clipboard.result")
+                put("protocolVersion", 19)
+                put("sessionId", firstSid)
+                put("requestId", clipReqId)
+                put("action", "read")
+                put("ok", true)
+                put("text", "hello desktop")
+            }
+            assertTrue(controller.consumeControlMessage(clipResult))
+            assertEquals("hello desktop", readResult)
+            assertEquals(listOf("read"), callbackDispatches)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

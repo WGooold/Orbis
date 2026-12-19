@@ -1261,7 +1261,7 @@ final class RemoteDesktopVideoDecoder {
         let height: Int
         let scalePercent: Int
         let decodeMs: Double
-        let cgImage: CGImage
+        let cgImage: CGImage?
         let displaySampleBuffer: CMSampleBuffer?
     }
 
@@ -1530,15 +1530,8 @@ final class RemoteDesktopVideoDecoder {
                 return
             }
 
-            var cgImageOut: CGImage?
-            let cgStatus = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImageOut)
-            guard cgStatus == noErr, let cgImage = cgImageOut else {
-                awaitingKeyframe = true
-                let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
-                onFrameAck?(sessionId, Int(frame.seq), elapsed, true)
-                return
-            }
-
+            // Keep H.264 hardware playback zero-copy via AVSampleBufferDisplayLayer;
+            // avoid per-frame CPU BGRA VTCreateCGImageFromCVPixelBuffer readback.
             let displaySB = Self.makeDisplaySampleBuffer(pixelBuffer: pixelBuffer, timestampMs: frame.timestampMs)
             awaitingKeyframe = false
             lastDecodedSeq = frame.seq
@@ -1553,7 +1546,7 @@ final class RemoteDesktopVideoDecoder {
                 height: frame.height,
                 scalePercent: frame.scalePercent,
                 decodeMs: decodeMs,
-                cgImage: cgImage,
+                cgImage: nil,
                 displaySampleBuffer: displaySB
             )
             onDecodedFrame?(out)
@@ -1789,7 +1782,11 @@ final class RemoteDesktopController: ObservableObject {
         decoder.onDecodedFrame = { [weak self] decoded in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionId == decoded.sessionId else { return }
-                self.latestFrameImage = decoded.cgImage
+                if let cgImage = decoded.cgImage {
+                    self.latestFrameImage = cgImage
+                } else if decoded.codec == .h264 {
+                    self.latestFrameImage = nil
+                }
                 self.latestDisplaySampleBuffer = decoded.displaySampleBuffer
                 self.decodedFrameCount += 1
                 if !self.isStreaming {
@@ -2067,6 +2064,8 @@ final class RemoteDesktopController: ObservableObject {
         return .mouse(
             action: "move",
             displayId: activeDisplay?.id,
+            normX: localCursorNormX,
+            normY: localCursorNormY,
             deltaX: dx,
             deltaY: dy
         )
@@ -2088,6 +2087,8 @@ final class RemoteDesktopController: ObservableObject {
             action: doubleClick ? "double_click" : "click",
             button: button,
             displayId: activeDisplay?.id,
+            normX: localCursorNormX,
+            normY: localCursorNormY,
             modifiers: mods
         ))
         _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: batch))
@@ -2101,11 +2102,41 @@ final class RemoteDesktopController: ObservableObject {
         let ev: RemoteDesktopInputEvent = .mouse(
             action: "scroll",
             displayId: activeDisplay?.id,
+            normX: localCursorNormX,
+            normY: localCursorNormY,
             scrollX: clampedX,
             scrollY: clampedY,
             modifiers: stickyModifiers.orderedList
         )
         _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
+    }
+
+    func sendMouseDragEvent(
+        action: String,
+        button: String = "left",
+        normX: Double? = nil,
+        normY: Double? = nil
+    ) {
+        guard controlEnabled, let sessionId = activeSessionId else { return }
+        var batch: [RemoteDesktopInputEvent] = []
+        if action == "down", let moveEv = takePendingMoveEvent() {
+            batch.append(moveEv)
+        }
+        let clampedX = RemoteDesktopInputGeometry.clampNorm(normX ?? localCursorNormX)
+        let clampedY = RemoteDesktopInputGeometry.clampNorm(normY ?? localCursorNormY)
+        localCursorNormX = clampedX
+        localCursorNormY = clampedY
+        lastLocalMoveNs = DispatchTime.now().uptimeNanoseconds
+        let mods = action == "down" ? stickyModifiers.orderedList : (action == "up" ? stickyModifiers.consume() : stickyModifiers.orderedList)
+        batch.append(.mouse(
+            action: action,
+            button: button,
+            displayId: activeDisplay?.id,
+            normX: clampedX,
+            normY: clampedY,
+            modifiers: mods
+        ))
+        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: batch))
     }
 
     func sendDirectTap(normX: Double, normY: Double, button: String = "left", doubleClick: Bool = false) {
@@ -2234,6 +2265,8 @@ final class RemoteDesktopController: ObservableObject {
             }
         } else if snapshot.permissions.screenRecording == "denied" {
             statusError = L10n.tr("电脑端缺少屏幕录制权限")
+        } else {
+            statusError = nil
         }
 
         if selectedDisplayId == nil || !(snapshot.displays.contains(where: { $0.id == selectedDisplayId })) {
@@ -2255,6 +2288,8 @@ final class RemoteDesktopController: ObservableObject {
             isStarting = false
             if let offer = snapshot.udpOffer, !offer.candidates.isEmpty {
                 udpClient.connect(offer: offer)
+            } else if snapshot.transportMode == .e2ee {
+                udpDirectActive = false
             }
         } else if activeSessionId != nil, let offer = snapshot.udpOffer, !offer.candidates.isEmpty {
             udpClient.connect(offer: offer)
@@ -2294,6 +2329,11 @@ final class RemoteDesktopController: ObservableObject {
     func consumeCursor(_ raw: [String: Any]) {
         guard let (sessionId, cursor) = parseHostDesktopCursorMessage(raw),
               sessionId == activeSessionId else { return }
+        if !cursor.displayId.isEmpty,
+           let activeDisplayId = activeDisplay?.id,
+           cursor.displayId != activeDisplayId {
+            return
+        }
         cursorState = cursor
         // Avoid fighting the user's active finger movement on the trackpad; sync once finger pauses >120ms.
         let now = DispatchTime.now().uptimeNanoseconds
@@ -2341,6 +2381,9 @@ final class RemoteDesktopController: ObservableObject {
               chunk.transferId == activeSessionId,
               let mediaFrame = try? RemoteDesktopMediaFrame.decode(chunk.bytes) else {
             return
+        }
+        if udpDirectActive {
+            udpDirectActive = false
         }
         decoder.enqueue(mediaFrame, sessionId: chunk.transferId)
     }

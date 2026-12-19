@@ -615,6 +615,7 @@ bool HostController::configureBridge() {
     auto env = m_qaMode ? QaActivation::processEnvironment(m_runtimeRoot, m_dataDir, m_hostStateDir)
                         : QProcessEnvironment::systemEnvironment();
     if (!m_hostStateDir.isEmpty()) env.insert("ORBIS_HOST_STATE_DIR", m_hostStateDir);
+    env.insert("ORBIS_HOST_DIR", QCoreApplication::applicationDirPath());
     m_bridge.setProcessEnvironment(env);
     m_bridge.setWorkingDirectory(m_runtimeRoot);
     m_bridge.setProgram(node);
@@ -635,7 +636,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read";
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read" || method.startsWith("desktopControl.");
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。

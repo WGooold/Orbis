@@ -286,8 +286,12 @@ export function resolveDesktopHelperExecutable(options: ResolveDesktopHelperOpti
     }
     addCandidate(join(dirname(execPath), "orbis-desktop-helper"));
     addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "orbis-desktop-helper"));
+    addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "helper-bin", "orbis-desktop-helper"));
     addCandidate(
       join(moduleDir, "..", "..", "windows-host", "build", "OrbisHost.app", "Contents", "MacOS", "orbis-desktop-helper"),
+    );
+    addCandidate(
+      join(moduleDir, "..", "..", "windows-host", "build", "Orbis Host.app", "Contents", "MacOS", "orbis-desktop-helper"),
     );
     addCandidate(join(moduleDir, "..", "..", "windows-host", "macos", "build", "orbis-desktop-helper"));
   } else if (osPlatform === "win32") {
@@ -295,12 +299,14 @@ export function resolveDesktopHelperExecutable(options: ResolveDesktopHelperOpti
       addCandidate(join(env.ORBIS_HOST_DIR.trim(), "orbis-desktop-helper.exe"));
     }
     addCandidate(join(dirname(execPath), "orbis-desktop-helper.exe"));
+    addCandidate(join(dirname(execPath), "..", "..", "orbis-desktop-helper.exe"));
     if (process.argv[1]) {
       addCandidate(join(dirname(process.argv[1]), "orbis-desktop-helper.exe"));
       addCandidate(join(dirname(process.argv[1]), "..", "orbis-desktop-helper.exe"));
     }
     addCandidate(join(moduleDir, "..", "..", "orbis-desktop-helper.exe"));
     addCandidate(join(moduleDir, "..", "..", "..", "orbis-desktop-helper.exe"));
+    addCandidate(join(moduleDir, "..", "..", "..", "..", "orbis-desktop-helper.exe"));
     addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "Release", "orbis-desktop-helper.exe"));
     addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "orbis-desktop-helper.exe"));
   } else {
