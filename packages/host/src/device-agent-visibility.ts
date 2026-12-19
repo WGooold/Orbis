@@ -187,10 +187,38 @@ function projectBotSnapshot(view: AgentView, snap: Obj): Obj {
   const items = Array.isArray(snap.items) ? snap.items.filter((row) => safeIdentity(view, row)) : [];
   const runningCount = items.filter((row) => object(row)?.status === "running").length;
   const needsYouCount = items.filter((row) => object(row)?.status === "needs_you").length;
+  const rawPool = object(snap.dispatchPool);
+  let dispatchPool: Obj | undefined;
+  if (rawPool) {
+    const rawConfig = object(rawPool.config);
+    const nextConfig = rawConfig
+      ? {
+          ...rawConfig,
+          ...(Array.isArray(rawConfig.enabledAgents)
+            ? { enabledAgents: rawConfig.enabledAgents.filter((k) => allowsAgent(view, k)) }
+            : {}),
+          ...(object(rawConfig.allowedModels)
+            ? {
+                allowedModels: Object.fromEntries(
+                  Object.entries(object(rawConfig.allowedModels)!).filter(([k]) => allowsAgent(view, k)),
+                ),
+              }
+            : {}),
+          ...(object(rawConfig.defaultWorker) && !allowsAgent(view, object(rawConfig.defaultWorker)!.agentKind)
+            ? { defaultWorker: null }
+            : {}),
+        }
+      : {};
+    const agents = Array.isArray(rawPool.agents)
+      ? rawPool.agents.filter((entry) => allowsAgent(view, object(entry)?.agentKind))
+      : [];
+    dispatchPool = { ...rawPool, config: nextConfig, agents };
+  }
   return {
     ...snap,
     availableAgents,
     ...(snap.availableEngines !== undefined ? { availableEngines } : {}),
+    ...(dispatchPool !== undefined ? { dispatchPool } : {}),
     items,
     runningCount,
     needsYouCount,

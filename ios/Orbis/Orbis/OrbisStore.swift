@@ -4731,7 +4731,8 @@ final class HostConnection: ObservableObject {
                features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
-               features.contains(hostBotFeature) && !readyAdmitsHostBot(message))
+               features.contains(hostBotFeature) && !readyAdmitsHostBot(message) ||
+               features.contains(hostBotDispatchPoolFeature) && !readyAdmitsHostBotDispatchPool(message))
             if filtered, message["_orbisFilteredFallback"] == nil {
                 if filteredReady != nil { return }
                 let requested = deviceAgentFeatures(message)
@@ -7141,12 +7142,12 @@ final class HostConnection: ObservableObject {
         scheduleBotRequestTimeout(reqId, nanoseconds: botOpenTimeoutNanoseconds, timeoutMessage: L10n.tr("唤醒 Bot 超时，请重试"))
     }
 
-    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, memoryTopics: [HostBotMemoryTopicPatch]? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil, engineKind: String? = nil) {
+    func configureHostBot(expectedRevision: Int, soul: String? = nil, memory: String? = nil, memoryTopics: [HostBotMemoryTopicPatch]? = nil, decisionMode: String? = nil, allowApprovalDelegation: Bool? = nil, autoTidyUp: Bool? = nil, lookAroundEnabled: Bool? = nil, lookAroundIntervalMinutes: Int? = nil, modelId: String? = nil, thinkingLevel: String? = nil, avatarId: String? = nil, projectDirs: [String]? = nil, codexWorkerPermissions: [String: String]? = nil, engineKind: String? = nil, dispatchPool: BotDispatchPoolConfigUi? = nil) {
         guard connection == .secured, supportsHostBot else { return }
         botBusy = true
         botError = nil
         let reqId = "host-bot-cfg:" + UUID().uuidString
-        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions, engineKind: engineKind)) {
+        if !transport.send(buildHostBotConfigureMessage(protocolVersion: orbisProtocolVersion, requestId: reqId, expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, botId: selectedBotId, codexWorkerPermissions: codexWorkerPermissions, engineKind: engineKind, dispatchPool: dispatchPool)) {
             botBusy = false
             return
         }

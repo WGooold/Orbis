@@ -14,6 +14,8 @@ export type TopologyRelation = "review" | "followup" | "compare";
 export type TopologyItemMetaHint = {
   readOnly?: boolean;
   relatedItemIds?: string[];
+  dependsOn?: string[];
+  queuedDependsOn?: string[];
   relation?: TopologyRelation;
 };
 
@@ -77,10 +79,15 @@ export function buildBotTopologyGroups(
     connect(parentId, childId);
   };
 
-  // 1. Explicit relation links from dispatch_worker metadata
+  // 1. Explicit relation / dependsOn links from dispatch_worker metadata
   const hasExplicitLinks = new Set<string>();
   for (const item of dispatched) {
     const meta = itemMeta[item.id];
+    const validDepends = (meta?.dependsOn ?? []).filter((id) => id !== item.id && byId.has(id));
+    for (const depId of validDepends) {
+      hasExplicitLinks.add(item.id);
+      addParent(item.id, depId);
+    }
     const validRelated = (meta?.relatedItemIds ?? []).filter((id) => id !== item.id && byId.has(id));
     if (validRelated.length === 0) continue;
     hasExplicitLinks.add(item.id);
@@ -223,13 +230,16 @@ export function buildBotTopologyGroups(
       const role: BotCollabRole = isReviewer ? "reviewer" : "implementer";
       const deps = (safeParents.get(t.id) ?? []).map((p) => nodeIdFor(p));
 
+      const isQueued = Boolean(meta?.queuedDependsOn?.length && t.status === "running" && !t.sessionId);
+      const nodeStatus = isQueued ? "queued" : t.status;
+
       for (const p of safeParents.get(t.id) ?? []) {
         const parentTask = byId.get(p)!;
         edges.push({
           fromNodeId: nodeIdFor(p),
           toNodeId: nodeIdFor(t.id),
           kind: "depends_on",
-          active: parentTask.status === "completed" || t.status === "running" || t.status === "completed",
+          active: !isQueued && (parentTask.status === "completed" || t.status === "running" || t.status === "completed"),
         });
       }
 
@@ -239,7 +249,7 @@ export function buildBotTopologyGroups(
         title: t.title,
         role,
         agentKind: t.agentKind,
-        status: t.status,
+        status: nodeStatus,
         layer: layerOf.get(t.id) ?? 0,
         dependsOn: deps,
         joinMode: "all",
@@ -270,7 +280,7 @@ export function buildBotTopologyGroups(
 
     const status = nodes.some((n) => n.status === "needs_you")
       ? "needs_you"
-      : nodes.some((n) => n.status === "running")
+      : nodes.some((n) => n.status === "running" || n.status === "queued")
         ? "running"
         : nodes.some((n) => n.status === "failed")
           ? "failed"

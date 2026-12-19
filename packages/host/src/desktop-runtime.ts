@@ -10,6 +10,7 @@ import QRCode from "qrcode";
 import {
   AgentEnablementChoiceSchema,
   BotCodexPermissionsSchema,
+  BotDispatchPoolConfigSchema,
   BotEngineKindSchema,
   BotMemoryTopicPatchSchema,
   AgentKindSchema,
@@ -3236,6 +3237,9 @@ export class DesktopRuntime {
   async saveBot(input: Record<string, unknown>) {
     const res = await this.#bot.configure({
       ...(input.codexWorkerPermissions === undefined ? {} : { codexWorkerPermissions: BotCodexPermissionsSchema.parse(input.codexWorkerPermissions) }),
+      ...(input.dispatchPool === undefined
+        ? {}
+        : { dispatchPool: input.dispatchPool === null ? null : BotDispatchPoolConfigSchema.parse(input.dispatchPool) }),
       ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
       ...(typeof input.expectedRevision === "number" ? { expectedRevision: input.expectedRevision } : {}),
       ...(input.avatarColor === null || typeof input.avatarColor === "string" ? { avatarColor: input.avatarColor } : {}),

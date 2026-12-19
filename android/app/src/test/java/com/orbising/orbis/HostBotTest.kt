@@ -1109,6 +1109,85 @@ class HostBotTest {
     }
 
     @Test
+    fun parsesAndSerializesBotDispatchPool() {
+        val ready = Json.parseToJsonElement(
+            """
+            {
+              "dshDesktop": null,
+              "hostFeatures": ["device.features", "host.bot.v2", "host.bot.dispatch-pool.v1"],
+              "deviceFeatures": ["host.bot.v2", "host.bot.dispatch-pool.v1"]
+            }
+            """.trimIndent()
+        ).jsonObject
+        assertTrue(HOST_FEATURE_BOT_DISPATCH_POOL in deviceAgentFeatures(ready))
+        assertTrue(readyAdmitsHostBotDispatchPool(ready))
+        assertTrue(requestedAgentFeatures(ready).isEmpty())
+
+        val raw = Json.parseToJsonElement(
+            """
+            {
+              "revision": 4,
+              "enabled": true,
+              "name": "bot",
+              "homeDir": "/tmp",
+              "status": "idle",
+              "items": [],
+              "dispatchPool": {
+                "config": {
+                  "enabledAgents": ["claude", "codex"],
+                  "allowedModels": { "codex": ["gpt-5.4"] },
+                  "defaultWorker": { "agentKind": "codex", "model": "gpt-5.4" }
+                },
+                "agents": [
+                  {
+                    "agentKind": "claude",
+                    "enabled": true,
+                    "nativeReadOnlySandbox": false,
+                    "livePermissionChange": true,
+                    "liveModelChange": true,
+                    "models": [
+                      { "id": "claude-sonnet-4-6", "label": "Sonnet 4.6", "family": "anthropic", "thinkingLevels": ["medium", "high"] }
+                    ]
+                  },
+                  {
+                    "agentKind": "codex",
+                    "enabled": true,
+                    "nativeReadOnlySandbox": true,
+                    "livePermissionChange": true,
+                    "liveModelChange": true,
+                    "models": [
+                      { "id": "gpt-5.4", "label": "GPT-5.4", "family": "openai" }
+                    ]
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val snap = parseHostBotSnapshot(raw)!!
+        assertEquals(listOf("claude", "codex"), snap.dispatchPool?.config?.enabledAgents)
+        assertEquals(listOf("gpt-5.4"), snap.dispatchPool?.config?.allowedModels?.get("codex"))
+        assertEquals("codex", snap.dispatchPool?.config?.defaultWorker?.agentKind)
+        assertEquals(2, snap.dispatchPool?.agents?.size)
+        assertEquals(true, snap.dispatchPool?.agents?.last()?.nativeReadOnlySandbox)
+
+        val payload = buildHostBotConfigurePayload(
+            v = 1,
+            rev = 4,
+            reqId = "pool-cfg",
+            dispatchPool = BotDispatchPoolConfigUi(
+                enabledAgents = listOf("claude"),
+                allowedModels = null,
+                defaultWorker = null,
+            ),
+        )
+        val poolWire = payload["dispatchPool"]?.jsonObject!!
+        assertEquals(JsonArray(listOf(JsonPrimitive("claude"))), poolWire["enabledAgents"])
+        assertEquals(kotlinx.serialization.json.JsonNull, poolWire["allowedModels"])
+        assertEquals(kotlinx.serialization.json.JsonNull, poolWire["defaultWorker"])
+    }
+
+    @Test
     fun workerPermissionsAreOptionalOpaqueAndExplicitlyResettable() {
         val raw = Json.parseToJsonElement("""{"revision":1,"enabled":true,"name":"bot","homeDir":"/tmp","status":"idle","items":[]}""").jsonObject
         assertTrue(parseHostBotSnapshot(raw)!!.codexWorkerPermissionSettings.isEmpty())

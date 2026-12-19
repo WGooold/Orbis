@@ -218,8 +218,262 @@ internal fun botStatusSummary(snap: HostBotSnapshotUi?): String {
     return L10n.tr("空闲")
 }
 
+private fun dispatchPoolAgentLabel(kind: String): String = when (kind) {
+    "claude" -> "Claude Code"
+    "codex" -> "Codex"
+    "gemini" -> "Gemini CLI"
+    "agy" -> "Antigravity"
+    "kimiCode" -> "Kimi Code"
+    "kimiCodeDesktop" -> "Kimi Desktop"
+    "opencode" -> "OpenCode"
+    "hermes" -> "Hermes"
+    "openclaw" -> "OpenClaw"
+    "cursor" -> "Cursor"
+    "qwen" -> "Qwen Code"
+    else -> kind
+}
+
+private fun normalizeDispatchPoolConfig(
+    cfg: BotDispatchPoolConfigUi?,
+    agents: List<BotDispatchPoolCatalogAgentUi>,
+): BotDispatchPoolConfigUi {
+    val validKinds = agents.map { it.agentKind }.toSet()
+    val baseEnabled = cfg?.enabledAgents ?: agents.filter { it.enabled }.map { it.agentKind }
+    val enabled = agents.map { it.agentKind }.filter { it in baseEnabled && it in validKinds }
+    val allowed = mutableMapOf<String, List<String>>()
+    cfg?.allowedModels?.forEach { (k, list) ->
+        if (k in validKinds) {
+            val allIds = agents.firstOrNull { it.agentKind == k }?.models?.map { it.id }.orEmpty()
+            if (allIds.isEmpty() || list.toSet() != allIds.toSet()) {
+                allowed[k] = list
+            }
+        }
+    }
+    var dw = cfg?.defaultWorker
+    if (dw != null) {
+        if (dw.agentKind !in enabled) {
+            dw = null
+        } else {
+            val allowList = allowed[dw.agentKind]
+            if (dw.model != null && allowList != null && dw.model !in allowList) {
+                dw = dw.copy(model = null)
+            }
+        }
+    }
+    return BotDispatchPoolConfigUi(
+        enabledAgents = enabled,
+        allowedModels = allowed.takeIf { it.isNotEmpty() },
+        defaultWorker = dw,
+    )
+}
+
 @Composable
-private fun OrbisBotEngineBadge(
+private fun OrbisBotDispatchPoolSection(
+    pool: BotDispatchPoolSnapshotUi,
+    draft: BotDispatchPoolConfigUi?,
+    expandedAgent: String,
+    enabled: Boolean,
+    onExpandChange: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onDraftChange: (BotDispatchPoolConfigUi) -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val norm = normalizeDispatchPoolConfig(draft, pool.agents)
+    val enabledKinds = norm.enabledAgents.orEmpty()
+    NeumorphSurface(
+        modifier = Modifier.fillMaxWidth().testTag("orbis-bot-dispatch-pool"),
+        shape = RoundedCornerShape(24.dp),
+        shadowScale = 0.35f,
+        contentPadding = 0.dp,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    L10n.tr("可调度 Agent 与模型"),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = onRefresh,
+                    enabled = enabled,
+                    modifier = Modifier.testTag("orbis-bot-dispatch-pool-refresh"),
+                ) {
+                    Text(L10n.tr("刷新模型列表"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                }
+                InlineInfoButton(
+                    message = L10n.tr("勾选允许此 Bot 派工调度的编码 Agent 与模型；未启用的不会暴露给 Bot。跨任务选型偏好可在 MEMORY.md 中记录。"),
+                    title = L10n.tr("可调度 Agent 与模型"),
+                    tag = "orbis-bot-dispatch-pool-info",
+                )
+            }
+
+            pool.agents.forEachIndexed { idx, agent ->
+                if (idx > 0) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(palette.hairline.copy(alpha = 0.55f)))
+                }
+                val kind = agent.agentKind
+                val agentOn = kind in enabledKinds
+                val allowList = norm.allowedModels?.get(kind)
+                val summary = when {
+                    !agentOn -> L10n.tr("未启用调度")
+                    allowList == null -> if (agent.models.isNotEmpty()) L10n.tr("全部模型 ({0})", "${agent.models.size}") else L10n.tr("全部模型")
+                    allowList.isEmpty() -> L10n.tr("未开放模型")
+                    agent.models.isNotEmpty() -> L10n.tr("已选 {0}/{1} 个模型", "${allowList.size}", "${agent.models.size}")
+                    else -> L10n.tr("已限定 {0} 个模型", "${allowList.size}")
+                }
+                val isExpanded = agentOn && expandedAgent == kind && agent.models.isNotEmpty()
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = RemoteUi.TouchTarget),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val brand = knownAgentBrand(kind)
+                        if (brand != null) {
+                            AgentIcon(
+                                brand = brand,
+                                modifier = Modifier.size(18.dp),
+                                description = null,
+                                tintOverride = if (agentOn) null else palette.faint,
+                            )
+                        }
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                dispatchPoolAgentLabel(kind),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (agentOn) palette.ink else palette.muted,
+                            )
+                            Text(
+                                summary,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (agentOn && agent.models.isNotEmpty()) {
+                            TextButton(onClick = { onExpandChange(if (isExpanded) "" else kind) }) {
+                                Text(
+                                    L10n.tr(if (isExpanded) "收起" else "模型"),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (isExpanded) palette.accent else palette.muted,
+                                )
+                            }
+                        }
+                        NeumorphSwitch(
+                            checked = agentOn,
+                            onCheckedChange = { nextOn ->
+                                val nextEnabled = if (nextOn) (enabledKinds + kind).distinct() else enabledKinds.filter { it != kind }
+                                onDraftChange(norm.copy(enabledAgents = nextEnabled))
+                            },
+                            enabled = enabled,
+                            modifier = Modifier.testTag("orbis-bot-pool-toggle-$kind"),
+                        )
+                    }
+                    if (isExpanded) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (allowList != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(palette.hairline.copy(alpha = 0.45f))
+                                        .clickable(enabled = enabled) {
+                                            val nextMap = norm.allowedModels.orEmpty().toMutableMap().apply { remove(kind) }
+                                            onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(L10n.tr("全选"), style = MaterialTheme.typography.labelMedium, color = palette.muted)
+                                }
+                            }
+                            agent.models.forEach { m ->
+                                val allowed = allowList == null || m.id in allowList
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(
+                                            if (allowed) palette.accent.copy(alpha = 0.16f)
+                                            else palette.hairline.copy(alpha = 0.35f)
+                                        )
+                                        .clickable(enabled = enabled) {
+                                            val allIds = agent.models.map { it.id }
+                                            val cur = (allowList ?: allIds).toMutableList()
+                                            if (m.id in cur) cur.remove(m.id) else cur.add(m.id)
+                                            val nextMap = norm.allowedModels.orEmpty().toMutableMap()
+                                            if (allIds.isNotEmpty() && cur.toSet() == allIds.toSet()) nextMap.remove(kind)
+                                            else nextMap[kind] = cur
+                                            onDraftChange(norm.copy(allowedModels = nextMap.takeIf { it.isNotEmpty() }))
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        m.label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (allowed) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (allowed) palette.accent else palette.muted,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (enabledKinds.isNotEmpty()) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(palette.hairline.copy(alpha = 0.55f)))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(L10n.tr("默认工人"), style = MaterialTheme.typography.labelLarge, color = palette.muted)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val curDefault = norm.defaultWorker?.agentKind.orEmpty()
+                        listOf("" to L10n.tr("自动择优"))
+                            .plus(enabledKinds.map { it to dispatchPoolAgentLabel(it) })
+                            .forEach { (valKind, label) ->
+                                val chosen = curDefault == valKind
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(15.dp))
+                                        .background(
+                                            if (chosen) palette.accent.copy(alpha = 0.16f)
+                                            else palette.hairline.copy(alpha = 0.35f)
+                                        )
+                                        .clickable(enabled = enabled) {
+                                            val nextDw = if (valKind.isEmpty()) null else BotDispatchDefaultWorkerUi(agentKind = valKind)
+                                            onDraftChange(norm.copy(defaultWorker = nextDw))
+                                        }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text(
+                                        label,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (chosen) palette.accent else palette.muted,
+                                    )
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun OrbisBotEngineBadge(
     engineKind: String,
     modifier: Modifier = Modifier,
 ) {
@@ -4364,6 +4618,13 @@ internal fun OrbisBotSettingsSheet(
         mutableStateOf(snap?.codexWorkerPermissions.orEmpty())
     }
     var editingPermissions by remember(state.hostId, snap?.botId) { mutableStateOf(false) }
+    var draftDispatchPool by remember(state.hostId, snap?.botId) {
+        mutableStateOf(snap?.dispatchPool?.config)
+    }
+    var savedDispatchPool by remember(state.hostId, snap?.botId) {
+        mutableStateOf(snap?.dispatchPool?.config)
+    }
+    var expandedPoolAgent by remember(state.hostId, snap?.botId) { mutableStateOf("") }
     val permissionSettings = snap?.codexWorkerPermissionSettings.orEmpty()
     if (editingPermissions && permissionSettings.isNotEmpty()) {
         SessionControlDialog(L10n.tr("Codex 子会话权限"), { editingPermissions = false }) {
@@ -4391,7 +4652,10 @@ internal fun OrbisBotSettingsSheet(
     val activeTopicName = activeDocKey.removePrefix("topic:").takeIf { activeDocKey.startsWith("topic:") && it.isNotEmpty() }
 
     LaunchedEffect(state.hostId, state.e2eReady, state.supportsHostBot) {
-        if (state.e2eReady && state.supportsHostBot) model.refreshHostBot()
+        if (state.e2eReady && state.supportsHostBot) {
+            model.refreshHostBot()
+            if (snap?.dispatchPool != null) model.controlHostBot("refresh_dispatch_pool")
+        }
     }
     LaunchedEffect(snap?.botId, snap?.revision) {
         if (snap != null) {
@@ -4403,6 +4667,7 @@ internal fun OrbisBotSettingsSheet(
             val nextAvatarId = resolvedBotAvatarId(snap.avatarId)
             val nextEngineKind = snap.engineKind.ifBlank { "orbis" }
             val nextPerms = snap.codexWorkerPermissions
+            val nextPool = snap.dispatchPool?.let { normalizeDispatchPoolConfig(it.config, it.agents) }
 
             if (isInitial) {
                 soulText = snap.soul
@@ -4417,6 +4682,8 @@ internal fun OrbisBotSettingsSheet(
                 autoTidyUp = snap.autoTidyUp
                 lookAroundEnabled = snap.lookAroundEnabled
                 workerPermissions = nextPerms
+                draftDispatchPool = nextPool
+                expandedPoolAgent = ""
                 editingPermissions = false
                 if (botSwitched || (activeTopicName != null && activeTopicName !in nextSavedTopics)) {
                     activeDocKey = "soul"
@@ -4433,6 +4700,7 @@ internal fun OrbisBotSettingsSheet(
                 if (autoTidyUp == savedAutoTidyUp) autoTidyUp = snap.autoTidyUp
                 if (lookAroundEnabled == savedLookAroundEnabled) lookAroundEnabled = snap.lookAroundEnabled
                 if (workerPermissions == savedWorkerPermissions) workerPermissions = nextPerms
+                if (draftDispatchPool == savedDispatchPool) draftDispatchPool = nextPool
                 draftTopics = nextTopicNames.associateWith { topic ->
                     val prevDraft = draftTopics[topic]
                     val prevSaved = savedTopics[topic]
@@ -4455,6 +4723,7 @@ internal fun OrbisBotSettingsSheet(
             savedAutoTidyUp = snap.autoTidyUp
             savedLookAroundEnabled = snap.lookAroundEnabled
             savedWorkerPermissions = nextPerms
+            savedDispatchPool = nextPool
             loadedBotId = snap.botId
             loadedRevision = snap.revision
         }
@@ -4496,7 +4765,10 @@ internal fun OrbisBotSettingsSheet(
             selectedAvatarId != savedAvatarId ||
             editedProjectDirs != savedProjectDirs ||
             selectedEngineKind != savedEngineKind ||
-            (permissionSettings.isNotEmpty() && workerPermissions != snap.codexWorkerPermissions)
+            (permissionSettings.isNotEmpty() && workerPermissions != snap.codexWorkerPermissions) ||
+            (snap.dispatchPool != null &&
+                normalizeDispatchPoolConfig(draftDispatchPool, snap.dispatchPool.agents) !=
+                normalizeDispatchPoolConfig(savedDispatchPool, snap.dispatchPool.agents))
         )
     val sheetScrollState = rememberScrollState()
 
@@ -4576,6 +4848,19 @@ internal fun OrbisBotSettingsSheet(
                     enabled = state.e2eReady && !state.botBusy,
                     onSelect = { selectedEngineKind = it },
                 )
+
+                val poolSnap = snap?.dispatchPool
+                if (poolSnap != null && poolSnap.agents.isNotEmpty()) {
+                    OrbisBotDispatchPoolSection(
+                        pool = poolSnap,
+                        draft = draftDispatchPool,
+                        expandedAgent = expandedPoolAgent,
+                        enabled = state.e2eReady && !state.botBusy && pendingSaveResultSeq < 0,
+                        onExpandChange = { expandedPoolAgent = it },
+                        onRefresh = { model.controlHostBot("refresh_dispatch_pool") },
+                        onDraftChange = { draftDispatchPool = normalizeDispatchPoolConfig(it, poolSnap.agents) },
+                    )
+                }
 
                 if (permissionSettings.isNotEmpty()) {
                     val summary = permissionSettings.mapNotNull { setting ->
@@ -4877,9 +5162,15 @@ internal fun OrbisBotSettingsSheet(
                 val permPatch = workerPermissions.takeIf { values ->
                     permissionSettings.isNotEmpty() && values != target.codexWorkerPermissions
                 }
+                val poolPatch = target.dispatchPool?.let { pool ->
+                    val normDraft = normalizeDispatchPoolConfig(draftDispatchPool, pool.agents)
+                    val normSaved = normalizeDispatchPoolConfig(savedDispatchPool, pool.agents)
+                    normDraft.takeIf { it != normSaved }
+                }
                 if (soulPatch == null && memoryPatch == null && topicPatches.isEmpty() &&
                     delegationPatch == null && tidyPatch == null && lookAroundPatch == null &&
-                    avatarPatch == null && dirsPatch == null && enginePatch == null && permPatch == null
+                    avatarPatch == null && dirsPatch == null && enginePatch == null &&
+                    permPatch == null && poolPatch == null
                 ) {
                     onDismiss()
                     return
@@ -4897,6 +5188,7 @@ internal fun OrbisBotSettingsSheet(
                     projectDirs = dirsPatch,
                     memoryTopics = topicPatches.takeIf { list -> list.isNotEmpty() },
                     engineKind = enginePatch,
+                    dispatchPool = poolPatch,
                 )
             }
             if (confirmDiscardOpen) {

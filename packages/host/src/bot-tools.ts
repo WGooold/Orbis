@@ -57,6 +57,7 @@ export interface BotForemanToolCallbacks {
     readOnly?: boolean;
     attachments?: string[];
     relatedItemIds?: string[];
+    dependsOn?: string[];
     relation?: "review" | "followup" | "compare";
   }): Promise<unknown>;
   retryWorkerConfiguration?(args: WorkerSelection & { itemId: string; agentKind?: AgentKind }): Promise<unknown>;
@@ -414,7 +415,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
-      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。单点小改、修改业务代码/配置/文档、修 Bug、深查代码库、跨文件阅读、构建或测试均必须派工，不在主工作区动手或使用底座自带子代理。传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查；按用户语义传 agentKind/model/thinking（最高档传 highest，未指定省略，不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。若目标 Agent 或模型池订阅额度已耗尽（返回 code=QUOTA_EXHAUSTED），不要盲目重试同一耗尽引擎、不得违背用户指定偷偷换引擎或静默切号，应结合 availableAlternatives（含同引擎有额度的备用订阅账号、其他模型池或可用 Agent）告知配额与重置时间，或用 propose_decision 供用户确认（确认切号后再调 switch_subscription_account）。",
+      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。分流原则：1–2 个已知文件轻量核查、简单状态命令或纯讨论直接亲自处理；单模块修改/修 Bug/构建测试单派隔离 Worktree；涉及核心逻辑/协议/架构改动完工后，传原工作树路径到 cwd 并设 readOnly=true、relation=\"review\" 派跨 family 模型的独立审查；仅当可按互不重叠的文件/目录切分时才并行派多个写工人；高不确定性选型或疑难根因排查派 2 个跨 family 模型的 readOnly=true 并行比稿（relation=\"compare\"，Host 自动隔离输出并等全齐合批唤醒）。正交选型与省额度：按操作环境选 agentKind（严格只读优先原生只读沙箱），按复杂度传 model/thinking（最高档传 highest，跑测/小改用中低档省额度，看到主力模型池 <=20% 时将非核心子任务分流至有余量池；不猜原生 ID、不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。工人 prompt 仅写三要素（目标 + 允许/禁止修改范围 + 具体验收命令或现象），Host 会自动注入工作区身份及 relatedItemIds 的前置 git diff 交接包；传 dependsOn 可让下游任务零 Token 排队等前置完成后自动接力启动。若返回 code=QUOTA_EXHAUSTED，严禁盲目重试同一耗尽引擎、不得违背用户指定偷偷换引擎或静默切号，应结合 availableAlternatives 告知配额与重置时间并用 propose_decision 请用户确认（确认切号后再调 switch_subscription_account）。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         prompt: Type.String({ minLength: 1 }),
@@ -430,14 +431,18 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         relatedItemIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
           maxItems: 8,
-          description: "可选：仅用于工作台拓扑图归组显示，填写本任务关联的前序/对比任务 itemId（如被审查的实现任务 ID）",
+          description: "可选：关联的前序或比稿任务 itemId（非 compare 模式下 Host 会自动提取前置任务的 git diff --stat 与结论摘要装配进新工人背景，并同步工作台拓扑归组）",
+        })),
+        dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
+          maxItems: 8,
+          description: "可选：前置依赖任务 itemId；若前置任务仍在运行，本任务将先排队挂起，待前置全部 completed 后由 Host 零 Token 自动拉起并注入最新 diff 交接包（前置失败或停止时自动取消排队）",
         })),
         relation: Type.Optional(Type.Union([
           Type.Literal("review"),
           Type.Literal("followup"),
           Type.Literal("compare"),
         ], {
-          description: "可选：与 relatedItemIds 的协作关系（review 审查 / followup 接力 / compare 方案对比）",
+          description: "可选：与 relatedItemIds 的协作关系（review 跨家族独立审查 / followup 前置接力 / compare 隔离并行比稿并在全齐后合批唤醒）",
         })),
       }),
       (args: Parameters<BotForemanToolCallbacks["dispatchWorker"]>[0]) => cb.dispatchWorker(args),
@@ -460,7 +465,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "send_to_worker",
       "向工人发送追加指令、答复或返工",
-      "向已有工人发送答复、纠偏或返工指令；若会话已自动释放则自动恢复原会话继续。",
+      "向已有工人发送答复、带真实报错/diff 的精准纠偏或返工指令（若原会话已释放或休眠断开，Host 会在同一工作树自动恢复或附带现有 diff 背景无感续接）；同一问题连续 2 轮返工无实质进展或发现前提有误时，应立即止损重拆或向用户确认。",
       Type.Object({
         itemId: Type.String({ minLength: 1 }),
         message: Type.String({ minLength: 1 }),

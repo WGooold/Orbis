@@ -3916,6 +3916,10 @@ struct OrbisBotSettingsSheet: View {
     @State private var confirmEngineSwitchOpen = false
     @State private var confirmDiscardOpen = false
     @State private var showCodexPermissionInfo = false
+    @State private var draftDispatchPool: BotDispatchPoolConfigUi?
+    @State private var savedDispatchPool: BotDispatchPoolConfigUi?
+    @State private var expandedPoolAgent: String = ""
+    @State private var showDispatchPoolInfo = false
 
     private var hasUnsavedChanges: Bool {
         guard let snap = store.botSnapshot, loadedBotId == snap.botId else { return false }
@@ -4017,6 +4021,10 @@ struct OrbisBotSettingsSheet: View {
                     }
                     .padding(16)
                     .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
+
+                    if let snap, let pool = snap.dispatchPool, !pool.agents.isEmpty {
+                        dispatchPoolSection(palette: palette, snap: snap, pool: pool)
+                    }
 
                     // Section 2: Permissions & Automation
                     VStack(alignment: .leading, spacing: 14) {
@@ -4192,6 +4200,9 @@ struct OrbisBotSettingsSheet: View {
         .onAppear {
             syncDraft(snap, forceReset: true)
             store.refreshHostBot()
+            if snap?.dispatchPool != nil {
+                store.controlHostBot(action: "refresh_dispatch_pool")
+            }
         }
         .onChange(of: "\(snap?.botId ?? ""):\(snap?.revision ?? -1)") { _, _ in
             syncDraft(store.botSnapshot, forceReset: false)
@@ -4270,7 +4281,271 @@ struct OrbisBotSettingsSheet: View {
             selectedAvatarId != savedAvatarId ||
             editedProjectDirs != savedProjectDirs ||
             (!snap.codexWorkerPermissionSettings.isEmpty && workerPermissions != snap.codexWorkerPermissions) ||
-            selectedEngineKind != savedEngineKind
+            selectedEngineKind != savedEngineKind ||
+            isDispatchPoolDirty(snap)
+    }
+
+    private func isDispatchPoolDirty(_ snap: HostBotSnapshotUi) -> Bool {
+        guard let pool = snap.dispatchPool else { return false }
+        return normalizedDispatchPool(draftDispatchPool, agents: pool.agents) !=
+            normalizedDispatchPool(savedDispatchPool, agents: pool.agents)
+    }
+
+    private func normalizedDispatchPool(_ cfg: BotDispatchPoolConfigUi?, agents: [BotDispatchPoolCatalogAgentUi]) -> BotDispatchPoolConfigUi {
+        let baseEnabled = cfg?.enabledAgents ?? agents.filter(\.enabled).map(\.agentKind)
+        let validKinds = Set(agents.map(\.agentKind))
+        let enabled = agents.map(\.agentKind).filter { baseEnabled.contains($0) && validKinds.contains($0) }
+        var allowed: [String: [String]] = [:]
+        if let rawAllowed = cfg?.allowedModels {
+            for (k, list) in rawAllowed where validKinds.contains(k) {
+                let agentModels = agents.first(where: { $0.agentKind == k })?.models.map(\.id) ?? []
+                if !agentModels.isEmpty && Set(list) == Set(agentModels) { continue }
+                allowed[k] = list
+            }
+        }
+        var dw = cfg?.defaultWorker
+        if let cur = dw {
+            if !enabled.contains(cur.agentKind) {
+                dw = nil
+            } else if let m = cur.model, let allowList = allowed[cur.agentKind], !allowList.contains(m) {
+                dw = BotDispatchDefaultWorkerUi(agentKind: cur.agentKind, model: nil, thinking: cur.thinking)
+            }
+        }
+        return BotDispatchPoolConfigUi(
+            enabledAgents: enabled,
+            allowedModels: allowed.isEmpty ? nil : allowed,
+            defaultWorker: dw
+        )
+    }
+
+    private func mutateDispatchPool(_ snap: HostBotSnapshotUi, _ body: (inout BotDispatchPoolConfigUi) -> Void) {
+        guard let pool = snap.dispatchPool else { return }
+        var next = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
+        body(&next)
+        draftDispatchPool = normalizedDispatchPool(next, agents: pool.agents)
+    }
+
+    private func isPoolAgentEnabled(_ kind: String, pool: BotDispatchPoolSnapshotUi) -> Bool {
+        let norm = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
+        return norm.enabledAgents?.contains(kind) ?? true
+    }
+
+    private func isPoolModelAllowed(_ kind: String, modelId: String, pool: BotDispatchPoolSnapshotUi) -> Bool {
+        let norm = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
+        guard let list = norm.allowedModels?[kind] else { return true }
+        return list.contains(modelId)
+    }
+
+    private func hasPoolModelFilter(_ kind: String, pool: BotDispatchPoolSnapshotUi) -> Bool {
+        let norm = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
+        return norm.allowedModels?[kind] != nil
+    }
+
+    private func poolAgentModelSummary(_ agent: BotDispatchPoolCatalogAgentUi, pool: BotDispatchPoolSnapshotUi) -> String {
+        guard isPoolAgentEnabled(agent.agentKind, pool: pool) else { return L10n.tr("未启用调度") }
+        let norm = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
+        guard let list = norm.allowedModels?[agent.agentKind] else {
+            return agent.models.isEmpty ? L10n.tr("全部模型") : L10n.tr("全部模型 ({0})", "\(agent.models.count)")
+        }
+        if list.isEmpty { return L10n.tr("未开放模型") }
+        return agent.models.isEmpty
+            ? L10n.tr("已限定 {0} 个模型", "\(list.count)")
+            : L10n.tr("已选 {0}/{1} 个模型", "\(list.count)", "\(agent.models.count)")
+    }
+
+    @ViewBuilder
+    private func dispatchPoolSection(palette: OrbisPalette, snap: HostBotSnapshotUi, pool: BotDispatchPoolSnapshotUi) -> some View {
+        let controlsDisabled = store.connection != .secured || store.botBusy || pendingSaveResultSeq != nil
+        let norm = normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
+        let enabledKinds = norm.enabledAgents ?? []
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(L10n.tr("可调度 Agent 与模型"))
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(palette.secondary)
+                Spacer()
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    store.controlHostBot(action: "refresh_dispatch_pool")
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(controlsDisabled)
+                .accessibilityLabel(L10n.tr("刷新模型列表"))
+                .accessibilityIdentifier("orbis-bot-dispatch-pool-refresh")
+
+                Button {
+                    showDispatchPoolInfo.toggle()
+                } label: {
+                    Image(systemName: showDispatchPoolInfo ? "info.circle.fill" : "info.circle")
+                        .font(.system(size: 15))
+                        .foregroundStyle(showDispatchPoolInfo ? palette.accent : palette.secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("查看说明"))
+            }
+
+            if showDispatchPoolInfo {
+                Text(L10n.tr("勾选允许此 Bot 派工调度的编码 Agent 与模型；未启用的不会暴露给 Bot。跨任务选型偏好可在 MEMORY.md 中记录。"))
+                    .font(.orbisCaption())
+                    .foregroundStyle(palette.secondary)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .neuSurface(inset: true, radius: orbisConcentricRadius(outer: OrbisRadius.card, inset: 16), intensity: 0.3)
+            }
+
+            ForEach(pool.agents) { agent in
+                let kind = agent.agentKind
+                let agentOn = isPoolAgentEnabled(kind, pool: pool)
+                let isExpanded = agentOn && expandedPoolAgent == kind && !agent.models.isEmpty
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        AgentEmblem(kind: kind, size: 18, recessed: false)
+                            .opacity(agentOn ? 1.0 : 0.4)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(AgentCatalog.botDisplayName(for: kind))
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(agentOn ? palette.text : palette.secondary)
+                            Text(poolAgentModelSummary(agent, pool: pool))
+                                .font(.orbisCaption())
+                                .foregroundStyle(palette.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if agentOn && !agent.models.isEmpty {
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                expandedPoolAgent = isExpanded ? "" : kind
+                            } label: {
+                                Text(L10n.tr(isExpanded ? "收起" : "模型"))
+                                    .font(.orbisCaption(.medium))
+                                    .foregroundStyle(isExpanded ? palette.accent : palette.secondary)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .neuSurface(inset: isExpanded, radius: 14, intensity: 0.25)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Toggle("", isOn: Binding(
+                            get: { agentOn },
+                            set: { nextOn in
+                                mutateDispatchPool(snap) { draft in
+                                    var list = draft.enabledAgents ?? []
+                                    if nextOn {
+                                        if !list.contains(kind) { list.append(kind) }
+                                    } else {
+                                        list.removeAll(where: { $0 == kind })
+                                    }
+                                    draft.enabledAgents = list
+                                }
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(NeuToggleStyle())
+                        .disabled(controlsDisabled)
+                        .accessibilityIdentifier("orbis-bot-pool-toggle-\(kind)")
+                    }
+
+                    if isExpanded {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                if hasPoolModelFilter(kind, pool: pool) {
+                                    Button {
+                                        OrbisHaptics.selectionChanged()
+                                        mutateDispatchPool(snap) { draft in
+                                            draft.allowedModels?[kind] = nil
+                                        }
+                                    } label: {
+                                        Text(L10n.tr("全选"))
+                                            .font(.orbisCaption(.medium))
+                                            .foregroundStyle(palette.secondary)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 28)
+                                            .neuSurface(inset: false, radius: 14, intensity: 0.25)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(controlsDisabled)
+                                }
+                                ForEach(agent.models) { m in
+                                    let allowed = isPoolModelAllowed(kind, modelId: m.id, pool: pool)
+                                    Button {
+                                        OrbisHaptics.selectionChanged()
+                                        mutateDispatchPool(snap) { draft in
+                                            let allIds = agent.models.map(\.id)
+                                            var cur = draft.allowedModels?[kind] ?? allIds
+                                            if let idx = cur.firstIndex(of: m.id) {
+                                                cur.remove(at: idx)
+                                            } else {
+                                                cur.append(m.id)
+                                            }
+                                            var map = draft.allowedModels ?? [:]
+                                            if !allIds.isEmpty && Set(cur) == Set(allIds) {
+                                                map.removeValue(forKey: kind)
+                                            } else {
+                                                map[kind] = cur
+                                            }
+                                            draft.allowedModels = map.isEmpty ? nil : map
+                                        }
+                                    } label: {
+                                        Text(m.label)
+                                            .font(.orbisCaption(allowed ? .semibold : .medium))
+                                            .foregroundStyle(allowed ? palette.accent : palette.secondary)
+                                            .padding(.horizontal, 10)
+                                            .frame(height: 28)
+                                            .neuSurface(inset: allowed, radius: 14, intensity: allowed ? 0.45 : 0.2)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(controlsDisabled)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+            }
+
+            if !enabledKinds.isEmpty {
+                HStack(spacing: 8) {
+                    Text(L10n.tr("默认工人"))
+                        .font(.orbisBody(.medium))
+                        .foregroundStyle(palette.text)
+                    Spacer()
+                    Menu {
+                        Button(L10n.tr("自动择优")) {
+                            mutateDispatchPool(snap) { $0.defaultWorker = nil }
+                        }
+                        ForEach(enabledKinds, id: \.self) { kind in
+                            Button(AgentCatalog.botDisplayName(for: kind)) {
+                                mutateDispatchPool(snap) {
+                                    $0.defaultWorker = BotDispatchDefaultWorkerUi(agentKind: kind)
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(norm.defaultWorker.map { AgentCatalog.botDisplayName(for: $0.agentKind) } ?? L10n.tr("自动择优"))
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(palette.accent)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(palette.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .neuSurface(inset: false, radius: 16, intensity: 0.3)
+                    }
+                    .disabled(controlsDisabled)
+                }
+            }
+        }
+        .padding(16)
+        .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
     }
 
     private func performSave(_ snap: HostBotSnapshotUi) {
@@ -4293,6 +4568,10 @@ struct OrbisBotSettingsSheet: View {
         let dirsPatch = editedProjectDirs != savedProjectDirs ? editedProjectDirs : nil
         let permPatch = !snap.codexWorkerPermissionSettings.isEmpty && workerPermissions != snap.codexWorkerPermissions ? workerPermissions : nil
         let enginePatch = selectedEngineKind != savedEngineKind ? selectedEngineKind : nil
+        let poolPatch: BotDispatchPoolConfigUi? = {
+            guard let pool = snap.dispatchPool, isDispatchPoolDirty(snap) else { return nil }
+            return normalizedDispatchPool(draftDispatchPool, agents: pool.agents)
+        }()
 
         pendingSaveResultSeq = store.botResultSequence
         store.configureHostBot(
@@ -4305,7 +4584,8 @@ struct OrbisBotSettingsSheet: View {
             avatarId: avatarPatch,
             projectDirs: dirsPatch,
             codexWorkerPermissions: permPatch,
-            engineKind: enginePatch
+            engineKind: enginePatch,
+            dispatchPool: poolPatch
         )
     }
 
@@ -4421,12 +4701,15 @@ struct OrbisBotSettingsSheet: View {
         let nextAvatarId = resolvedBotAvatarId(snap.avatarId)
         let nextPerms = snap.codexWorkerPermissions
         let nextEngineKind = snap.engineKind
+        let nextPool = snap.dispatchPool.map { normalizedDispatchPool($0.config, agents: $0.agents) }
 
         if isInitial {
             allowDelegation = snap.allowApprovalDelegation
             autoTidyUp = snap.autoTidyUp
             editingPermissions = false
             workerPermissions = nextPerms
+            draftDispatchPool = nextPool
+            expandedPoolAgent = ""
             soulText = snap.soul
             memoryText = snap.memory
             draftTopics = nextSavedTopics
@@ -4441,6 +4724,7 @@ struct OrbisBotSettingsSheet: View {
             if allowDelegation == savedAllowDelegation { allowDelegation = snap.allowApprovalDelegation }
             if autoTidyUp == savedAutoTidyUp { autoTidyUp = snap.autoTidyUp }
             if workerPermissions == savedWorkerPermissions { workerPermissions = nextPerms }
+            if draftDispatchPool == savedDispatchPool { draftDispatchPool = nextPool }
             if soulText == savedSoul { soulText = snap.soul }
             if memoryText == savedMemory { memoryText = snap.memory }
             if selectedAvatarId == savedAvatarId { selectedAvatarId = nextAvatarId }
@@ -4462,6 +4746,7 @@ struct OrbisBotSettingsSheet: View {
         savedAllowDelegation = snap.allowApprovalDelegation
         savedAutoTidyUp = snap.autoTidyUp
         savedWorkerPermissions = nextPerms
+        savedDispatchPool = nextPool
         savedSoul = snap.soul
         savedMemory = snap.memory
         topicNames = nextTopicNames
