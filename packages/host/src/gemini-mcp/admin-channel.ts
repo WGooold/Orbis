@@ -10,6 +10,7 @@ import { mcpPathBase, type McpToolExecutor, type McpToolResult } from "./mcp-too
 import { buildLocalIpcCertificate } from "./x509-alpn.js";
 
 export type CleanupStatus = "complete" | "failed" | "timeout";
+export const DEFAULT_ADMIN_LEASE_MS = 60_000;
 
 export interface AdminWorker {
   execute: McpToolExecutor;
@@ -95,11 +96,12 @@ function bindHost(socket: WebSocket): AdminWorker {
   let lastPong = Date.now();
   const disconnected = new AdminError("管理员执行器已断开，请在电脑上重新授权");
   const heartbeat = setInterval(() => {
-    if (Date.now() - lastPong > 20_000) socket.terminate();
+    if (Date.now() - lastPong > DEFAULT_ADMIN_LEASE_MS) socket.terminate();
     else if (socket.readyState === WebSocket.OPEN) socket.ping();
   }, 5_000);
   socket.on("pong", () => { lastPong = Date.now(); });
   socket.on("message", raw => {
+    lastPong = Date.now();
     try {
       const { id, result, stopped } = JSON.parse(raw.toString());
       if (stopping && !cleanup && (stopped === "complete" || stopped === "failed" || stopped === "timeout")) {

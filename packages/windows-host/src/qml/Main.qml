@@ -5184,10 +5184,10 @@ ApplicationWindow {
                                             font.pixelSize: 12
                                             color: host.geminiMcpAdminError ? Theme.danger : host.geminiMcpAdminEnabled ? Theme.success : Theme.inkMuted
                                             text: host.geminiMcpAdminEnabled ? "已开启（管理员） · 仅本次运行有效"
-                                                : host.geminiMcpAdminState === "requesting" ? "正在请求系统授权，远程工具已暂停"
+                                                : host.geminiMcpAdminState === "requesting" ? "正在请求系统授权，远程工具切换中…"
                                                 : host.geminiMcpAdminState === "stopping" ? "正在关闭管理员权限…"
-                                                : host.geminiMcpAdminState === "reauthorize" ? "远程工具已暂停，请打开开关重新授权"
-                                                : host.geminiMcpAdminError ? host.geminiMcpAdminError + " · 远程工具已暂停"
+                                                : host.geminiMcpAdminState === "reauthorize" ? "上次曾开启管理员 · 当前使用普通权限，可打开开关重新授权"
+                                                : host.geminiMcpAdminError ? host.geminiMcpAdminError + " · 当前使用普通权限"
                                                 : host.geminiMcpState === "ready" ? "未开启 · 使用普通权限" : "未开启 · 连接就绪后可授权"
                                         }
                                         Label {

@@ -432,7 +432,7 @@ class RemoteDesktopTest {
                 settingsOverlayOpen = true,
                 remoteDesktopOpen = true,
             )
-            assertEquals(HomeOverlayLayers(base = HomeOverlay.Settings, top = HomeOverlay.RemoteDesktop), layers)
+            assertEquals(HomeOverlayLayers(base = HomeOverlay.Settings, top = null, overlay = HomeOverlay.RemoteDesktop), layers)
             assertEquals(HomeOverlay.RemoteDesktop, layers.active)
 
             val overChatLayers = resolveHomeOverlayLayers(
@@ -447,6 +447,7 @@ class RemoteDesktopTest {
                 settingsOverlayOpen = false,
                 remoteDesktopOpen = true,
             )
+            assertEquals(HomeOverlayLayers(base = null, top = HomeOverlay.Chat, overlay = HomeOverlay.RemoteDesktop), overChatLayers)
             assertEquals(HomeOverlay.RemoteDesktop, overChatLayers.active)
 
             // Payload builders conform to protocol fields

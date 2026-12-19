@@ -1113,11 +1113,13 @@ internal fun OrbisBotTopBar(
                                 )
                             }
                             if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                                val menuFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
                                 NeumorphMenuItem(
                                     text = { Text(L10n.tr("远程桌面"), color = palette.ink, fontWeight = FontWeight.Medium) },
                                     enabled = state.e2eReady,
                                     onClick = {
                                         actionsMenuOpen = false
+                                        menuFocusManager.clearFocus()
                                         onOpenRemoteDesktop()
                                     },
                                     leadingIcon = {
@@ -1130,8 +1132,12 @@ internal fun OrbisBotTopBar(
                         }
                     }
                     if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                        val topFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
                         NeumorphIconButton(
-                            onClick = onOpenRemoteDesktop,
+                            onClick = {
+                                topFocusManager.clearFocus()
+                                onOpenRemoteDesktop()
+                            },
                             icon = OrbisSymbols.Computer,
                             contentDescription = L10n.tr("远程桌面"),
                             size = 40.dp,

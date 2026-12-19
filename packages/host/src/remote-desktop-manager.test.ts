@@ -162,6 +162,11 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
     this.receivedInputs.push(params);
   }
 
+  sendInputFast(params: DesktopHelperInputParams): boolean {
+    this.receivedInputs.push(params);
+    return true;
+  }
+
   async clipboard(params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult> {
     if (params.action === "write") {
       this.clipboardText = params.text ?? "";
@@ -1181,5 +1186,71 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     } finally {
       await runtime.close();
     }
+  });
+
+  it("automatically releases held mouse buttons when control is disabled or device disconnects mid-drag", async () => {
+    const helper = new MockDesktopHelperDriver();
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: false,
+      sendMessage: (_did, payload) => {
+        sent.push(payload);
+      },
+    });
+
+    await manager.handleDeviceMessage("dev-drag", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-drag-start",
+      sessionId: "orbis-desktop:drag-test-1",
+      controlEnabled: true,
+    });
+
+    await manager.handleDeviceMessage("dev-drag", {
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:drag-test-1",
+      events: [{ kind: "mouse", action: "down", button: "left", normX: 400, normY: 400 }],
+    });
+    expect(helper.receivedInputs).toHaveLength(1);
+    expect(helper.receivedInputs[0]!.events[0]).toMatchObject({ kind: "mouse", action: "down", button: "left" });
+
+    // Switching back to View-Only must synthesize a mouse up so Drag Lock never sticks
+    await manager.handleDeviceMessage("dev-drag", {
+      type: "host.desktop.configure",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-drag-off",
+      sessionId: "orbis-desktop:drag-test-1",
+      controlEnabled: false,
+    });
+    expect(helper.receivedInputs).toHaveLength(2);
+    expect(helper.receivedInputs[1]!.events).toEqual([
+      { kind: "mouse", action: "up", button: "left", displayId: "display-1" },
+    ]);
+
+    // Re-enable control, hold right button, then drop connection abruptly -> auto-releases right button
+    await manager.handleDeviceMessage("dev-drag", {
+      type: "host.desktop.configure",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-drag-on",
+      sessionId: "orbis-desktop:drag-test-1",
+      controlEnabled: true,
+    });
+    await manager.handleDeviceMessage("dev-drag", {
+      type: "host.desktop.input",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:drag-test-1",
+      events: [{ kind: "mouse", action: "down", button: "right", normX: 500, normY: 500 }],
+    });
+    expect(helper.receivedInputs).toHaveLength(3);
+
+    manager.handleDeviceDisconnected("dev-drag");
+    expect(helper.receivedInputs).toHaveLength(4);
+    expect(helper.receivedInputs[3]!.events).toEqual([
+      { kind: "mouse", action: "up", button: "right", displayId: "display-1" },
+    ]);
+
+    await manager.close();
   });
 });

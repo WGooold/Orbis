@@ -1305,6 +1305,8 @@ private struct RemoteDesktopSessionContent: View {
 private final class RemoteDesktopDirectUITextField: UITextField {
     var onEmptyBackspace: (() -> Void)?
 
+    override var hasText: Bool { true }
+
     override func deleteBackward() {
         if markedTextRange == nil && (text ?? "").isEmpty {
             onEmptyBackspace?()

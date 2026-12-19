@@ -290,7 +290,23 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
         outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
             EditorInfo.IME_FLAG_NO_FULLSCREEN or
             EditorInfo.IME_ACTION_NONE
+        outAttrs.initialSelStart = 1
+        outAttrs.initialSelEnd = 1
         return object : BaseInputConnection(this, false) {
+            override fun getTextBeforeCursor(length: Int, flags: Int): CharSequence {
+                if (length <= 0) return ""
+                if (composingBuffer.isNotEmpty()) {
+                    return composingBuffer.takeLast(length)
+                }
+                // Keep a 1-character virtual sentinel before cursor so Chinese/OEM IMEs (Gboard, Sogou,
+                // WeChat, Baidu, Samsung) never skip deleteSurroundingText(1, 0) on Backspace taps.
+                return " "
+            }
+
+            override fun getTextAfterCursor(length: Int, flags: Int): CharSequence = ""
+
+            override fun getSelectedText(flags: Int): CharSequence? = null
+
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 updateComposing(text?.toString().orEmpty())
                 return true
@@ -629,7 +645,7 @@ internal fun RemoteDesktopScreen(
         AndroidView(
             modifier = Modifier
                 .size(1.dp)
-                .graphicsLayer { alpha = 0f }
+                .graphicsLayer { alpha = 0.01f }
                 .testTag("remote-desktop-direct-ime-proxy"),
             factory = { ctx ->
                 RemoteDesktopDirectImeView(ctx).also { v ->
@@ -657,6 +673,7 @@ internal fun RemoteDesktopScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(RemoteDesktopTokens.StageBackground)
+                .contentOwnsHorizontalDrag(enabled = true)
                 .imePadding()
                 .testTag("remote-desktop-screen"),
         ) {

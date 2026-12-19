@@ -2475,6 +2475,11 @@ std::vector< std::pair<WORD, bool> > parseModifiers(const JsonValue* modVal) {
     return mods;
 }
 
+static std::atomic<uint8_t> gHeldMouseButtonsMask{0};
+constexpr uint8_t kHeldMouseLeft = 0x01;
+constexpr uint8_t kHeldMouseRight = 0x02;
+constexpr uint8_t kHeldMouseMiddle = 0x04;
+
 void sendInputWithDesktopRetry(std::vector<INPUT>& batch) {
     if (batch.empty()) return;
     UINT sent = SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
@@ -2482,6 +2487,25 @@ void sendInputWithDesktopRetry(std::vector<INPUT>& batch) {
         syncThreadInputDesktop(true);
         SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
     }
+}
+
+void releaseHeldMouseButtons() {
+    const uint8_t held = gHeldMouseButtonsMask.exchange(0);
+    if (held == 0) return;
+    if (!syncThreadInputDesktop(false)) {
+        syncThreadInputDesktop(true);
+    }
+    std::vector<INPUT> batch;
+    auto pushRelease = [&](DWORD flag) {
+        INPUT m{};
+        m.type = INPUT_MOUSE;
+        m.mi.dwFlags = flag;
+        batch.push_back(m);
+    };
+    if (held & kHeldMouseLeft) pushRelease(MOUSEEVENTF_LEFTUP);
+    if (held & kHeldMouseRight) pushRelease(MOUSEEVENTF_RIGHTUP);
+    if (held & kHeldMouseMiddle) pushRelease(MOUSEEVENTF_MIDDLEUP);
+    sendInputWithDesktopRetry(batch);
 }
 
 void injectUnicodeText(const std::string& utf8) {
@@ -2589,12 +2613,15 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
 
             DWORD downFlag = MOUSEEVENTF_LEFTDOWN;
             DWORD upFlag = MOUSEEVENTF_LEFTUP;
+            uint8_t buttonBit = kHeldMouseLeft;
             if (btn == "right") {
                 downFlag = MOUSEEVENTF_RIGHTDOWN;
                 upFlag = MOUSEEVENTF_RIGHTUP;
+                buttonBit = kHeldMouseRight;
             } else if (btn == "middle") {
                 downFlag = MOUSEEVENTF_MIDDLEDOWN;
                 upFlag = MOUSEEVENTF_MIDDLEUP;
+                buttonBit = kHeldMouseMiddle;
             }
 
             const auto [absX, absY] = toVirtualAbs(targetPhysX, targetPhysY);
@@ -2618,19 +2645,23 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             } else if (action == "down") {
                 if (hasPositionMove) pushMouse(kAbsFlags);
                 pushMouse(downFlag);
+                gHeldMouseButtonsMask.fetch_or(buttonBit);
             } else if (action == "up") {
                 if (hasPositionMove) pushMouse(kAbsFlags);
                 pushMouse(upFlag);
+                gHeldMouseButtonsMask.fetch_and(static_cast<uint8_t>(~buttonBit));
             } else if (action == "click") {
                 if (hasPositionMove) pushMouse(kAbsFlags);
                 pushMouse(downFlag);
                 pushMouse(upFlag);
+                gHeldMouseButtonsMask.fetch_and(static_cast<uint8_t>(~buttonBit));
             } else if (action == "double_click") {
                 if (hasPositionMove) pushMouse(kAbsFlags);
                 pushMouse(downFlag);
                 pushMouse(upFlag);
                 pushMouse(downFlag);
                 pushMouse(upFlag);
+                gHeldMouseButtonsMask.fetch_and(static_cast<uint8_t>(~buttonBit));
             } else if (action == "scroll") {
                 if (hasPositionMove) pushMouse(kAbsFlags);
                 const int sy = ev.find("scrollY") ? ev.find("scrollY")->asInt(0) : 0;
@@ -2884,43 +2915,66 @@ public:
         const bool incomingIsAbsMove = isCoalesceableAbsoluteMoveBatch(eventsVal, incomingDisp);
 
         std::lock_guard<std::mutex> lock(mu_);
-        if (!started_) {
-            stopping_ = false;
-            started_ = true;
-            worker_ = std::thread(&AsyncInputWorker::run, this);
-        }
-        if (incomingIsAbsMove && !queue_.empty()) {
+        ensureStartedLocked();
+        if (incomingIsAbsMove && !queue_.empty() && queue_.back().syncWaiter == nullptr) {
             std::string tailDisp;
-            if (isCoalesceableAbsoluteMoveBatch(queue_.back(), tailDisp) && tailDisp == incomingDisp) {
+            if (isCoalesceableAbsoluteMoveBatch(queue_.back().events, tailDisp) && tailDisp == incomingDisp) {
                 // Overwrite stale pending move in-place (zero queue lag, never drops button/key edges)
-                queue_.back() = std::move(eventsVal);
+                queue_.back().events = std::move(eventsVal);
                 cv_.notify_one();
                 return;
             }
         }
         if (queue_.size() >= 128) {
-            // Evict oldest pure move if backlogged, otherwise drop oldest batch
+            // Evict oldest pure async move if backlogged; never evict synchronous RPC items
             bool droppedMove = false;
             for (auto it = queue_.begin(); it != queue_.end(); ++it) {
                 std::string d;
-                if (isCoalesceableAbsoluteMoveBatch(*it, d)) {
+                if (it->syncWaiter == nullptr && isCoalesceableAbsoluteMoveBatch(it->events, d)) {
                     queue_.erase(it);
                     droppedMove = true;
                     break;
                 }
             }
-            if (!droppedMove) {
+            if (!droppedMove && !queue_.empty() && queue_.front().syncWaiter == nullptr) {
                 queue_.pop_front();
             }
         }
-        queue_.push_back(std::move(eventsVal));
+        queue_.push_back(WorkItem{std::move(eventsVal), nullptr, false});
+        cv_.notify_one();
+    }
+
+    bool executeSync(const JsonValue& eventsVal, int& outApplied, std::string& outError) {
+        SyncWaiter waiter;
+        {
+            std::unique_lock<std::mutex> lock(mu_);
+            ensureStartedLocked();
+            queue_.push_back(WorkItem{eventsVal, &waiter, false});
+            cv_.notify_one();
+            waiter.cv.wait(lock, [&]() { return waiter.done; });
+        }
+        outApplied = waiter.applied;
+        outError = std::move(waiter.error);
+        return waiter.ok;
+    }
+
+    void releaseButtonsAsync() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!started_) {
+            releaseHeldMouseButtons();
+            return;
+        }
+        queue_.push_back(WorkItem{JsonValue{}, nullptr, true});
         cv_.notify_one();
     }
 
     void stop() {
         {
             std::lock_guard<std::mutex> lock(mu_);
-            if (!started_) return;
+            if (!started_) {
+                releaseHeldMouseButtons();
+                return;
+            }
             stopping_ = true;
         }
         cv_.notify_all();
@@ -2928,21 +2982,52 @@ public:
             worker_.join();
         }
         std::lock_guard<std::mutex> lock(mu_);
+        for (auto& item : queue_) {
+            if (item.syncWaiter != nullptr) {
+                item.syncWaiter->ok = false;
+                item.syncWaiter->error = "helper_stopping";
+                item.syncWaiter->done = true;
+                item.syncWaiter->cv.notify_all();
+            }
+        }
         queue_.clear();
         started_ = false;
+        releaseHeldMouseButtons();
     }
 
 private:
+    struct SyncWaiter {
+        std::condition_variable cv;
+        bool done = false;
+        bool ok = false;
+        int applied = 0;
+        std::string error;
+    };
+
+    struct WorkItem {
+        JsonValue events;
+        SyncWaiter* syncWaiter = nullptr;
+        bool releaseButtonsOnly = false;
+    };
+
     std::mutex mu_;
     std::condition_variable cv_;
-    std::deque<JsonValue> queue_;
+    std::deque<WorkItem> queue_;
     std::thread worker_;
     bool started_ = false;
     bool stopping_ = false;
 
+    void ensureStartedLocked() {
+        if (!started_) {
+            stopping_ = false;
+            started_ = true;
+            worker_ = std::thread(&AsyncInputWorker::run, this);
+        }
+    }
+
     void run() {
         while (true) {
-            JsonValue nextBatch;
+            WorkItem nextItem;
             {
                 std::unique_lock<std::mutex> lock(mu_);
                 cv_.wait(lock, [&]() { return stopping_ || !queue_.empty(); });
@@ -2950,13 +3035,26 @@ private:
                     if (stopping_) break;
                     continue;
                 }
-                nextBatch = std::move(queue_.front());
+                nextItem = std::move(queue_.front());
                 queue_.pop_front();
+            }
+            if (nextItem.releaseButtonsOnly) {
+                releaseHeldMouseButtons();
+                continue;
             }
             int applied = 0;
             std::string err;
-            applyInputEvents(nextBatch, applied, err);
+            const bool ok = applyInputEvents(nextItem.events, applied, err);
+            if (nextItem.syncWaiter != nullptr) {
+                std::lock_guard<std::mutex> lock(mu_);
+                nextItem.syncWaiter->ok = ok;
+                nextItem.syncWaiter->applied = applied;
+                nextItem.syncWaiter->error = std::move(err);
+                nextItem.syncWaiter->done = true;
+                nextItem.syncWaiter->cv.notify_all();
+            }
         }
+        releaseHeldMouseButtons();
     }
 };
 
@@ -3009,6 +3107,7 @@ public:
             if (stream_.configure(params, res, err)) writer_.sendOk(id, std::move(res));
             else writer_.sendError(id, err);
         } else if (cmd == "stream.stop") {
+            inputWorker_.releaseButtonsAsync();
             stream_.stop();
             JsonValue::Object res;
             res["stopped"] = true;
@@ -3023,10 +3122,10 @@ public:
                 // Fire-and-forget live stream input: zero stdin stall, coalesced on worker thread
                 inputWorker_.enqueue(*evs);
             } else {
-                // Synchronous RPC input (e.g. MCP desktop_mouse / desktop_keyboard): execute before replying
+                // Synchronous RPC input (e.g. MCP desktop_mouse / desktop_keyboard): serialize on worker thread
                 int applied = 0;
                 std::string err;
-                if (applyInputEvents(*evs, applied, err)) {
+                if (inputWorker_.executeSync(*evs, applied, err)) {
                     JsonValue::Object res;
                     res["applied"] = applied;
                     writer_.sendOk(id, JsonValue(std::move(res)));

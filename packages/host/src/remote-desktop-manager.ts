@@ -195,6 +195,7 @@ interface ActiveDesktopSession {
   baselineMinRttMs?: number | undefined;
   lastCongestedAtMs: number;
   lastClientPointerAtMs: number;
+  heldMouseButtons: Set<"left" | "right" | "middle">;
   lastSentCursorShape?: RemoteDesktopCursorState["shape"] | undefined;
   lastSentCursorVisible?: boolean | undefined;
   udp?: RemoteDesktopUdpTransport | undefined;
@@ -452,10 +453,27 @@ export class RemoteDesktopManager implements DesktopMcpController {
     );
   }
 
+  #releaseHeldButtonsForSession(session: ActiveDesktopSession): void {
+    if (session.heldMouseButtons.size === 0) return;
+    const buttons = [...session.heldMouseButtons];
+    session.heldMouseButtons.clear();
+    const events: DesktopHelperEnrichedInputEvent[] = buttons.map((button) => ({
+      kind: "mouse" as const,
+      action: "up" as const,
+      button,
+      displayId: session.displayId,
+    }));
+    const payload = { displayId: session.displayId, events };
+    if (!this.#helper.sendInputFast?.(payload)) {
+      void this.#helper.sendInput(payload).catch(() => {});
+    }
+  }
+
   #closeConflictingDisplaySessions(keepDeviceId: string, displayId: string): void {
     for (const [otherId, otherSession] of [...this.#sessions.entries()]) {
       if (otherId === keepDeviceId || otherSession.displayId === displayId) continue;
       this.#sessions.delete(otherId);
+      this.#releaseHeldButtonsForSession(otherSession);
       otherSession.udp?.close();
       this.#sendToDevice(otherId, {
         type: "host.desktop.ended",
@@ -615,6 +633,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     } else if (!next.allowInput) {
       for (const session of this.#sessions.values()) {
         if (session.controlEnabled) {
+          this.#releaseHeldButtonsForSession(session);
           session.controlEnabled = false;
           this.#sendStateToDevice(session.deviceId, session);
         }
@@ -643,6 +662,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#helperStreamDisplayId = undefined;
 
     for (const session of entries) {
+      this.#releaseHeldButtonsForSession(session);
       session.udp?.close();
       if (reason !== "disconnected") {
         this.#sendToDevice(session.deviceId, {
@@ -668,6 +688,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const session = this.#sessions.get(deviceId);
     if (!session) return;
     this.#sessions.delete(deviceId);
+    this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
     if (this.#sessions.size === 0) {
       this.#helperStreamDisplayId = undefined;
@@ -842,6 +863,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       baselineMinRttMs: undefined,
       lastCongestedAtMs: -Infinity,
       lastClientPointerAtMs: -Infinity,
+      heldMouseButtons: new Set(),
       remoteUdpCandidates: request.udpCandidates,
       inFlightFrames: [],
       lastAckedSeq: -1,
@@ -958,6 +980,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const previous = this.#sessions.get(deviceId);
     if (previous) {
       this.#sessions.delete(deviceId);
+      this.#releaseHeldButtonsForSession(previous);
       previous.udp?.close();
       if (previous.sessionId !== request.sessionId) {
         this.#sendToDevice(deviceId, {
@@ -1010,7 +1033,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       requiresHelperUpdate = true;
     }
     if (request.controlEnabled !== undefined) {
-      session.controlEnabled = Boolean(request.controlEnabled && this.#policy.allowInput);
+      const nextControl = Boolean(request.controlEnabled && this.#policy.allowInput);
+      if (session.controlEnabled && !nextControl) {
+        this.#releaseHeldButtonsForSession(session);
+      }
+      session.controlEnabled = nextControl;
     }
     if (request.udpCandidates !== undefined) {
       session.remoteUdpCandidates = request.udpCandidates;
@@ -1061,6 +1088,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       return;
     }
     this.#sessions.delete(deviceId);
+    this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
     this.#sendToDevice(deviceId, {
       type: "host.desktop.ended",
@@ -1192,8 +1220,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (!session || session.sessionId !== request.sessionId || !session.controlEnabled) return;
 
     const now = this.#now();
-    if (request.events.some((ev) => ev.kind === "mouse")) {
-      session.lastClientPointerAtMs = now;
+    for (const ev of request.events) {
+      if (ev.kind === "mouse") {
+        session.lastClientPointerAtMs = now;
+        const btn = ev.button ?? "left";
+        if (ev.action === "down") {
+          session.heldMouseButtons.add(btn);
+        } else if (ev.action === "up" || ev.action === "click" || ev.action === "double_click") {
+          session.heldMouseButtons.delete(btn);
+        }
+      }
     }
 
     const defaultDisplay = this.#pickDisplay(session.displayId);

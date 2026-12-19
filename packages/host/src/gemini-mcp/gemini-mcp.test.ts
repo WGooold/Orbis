@@ -411,6 +411,11 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
         await worker.closed;
         await expect(worker.stop()).rejects.toThrow(/未确认/);
         expect(service.getStatus()).toMatchObject({ elevated: false, adminState: "error" });
+        const fallback = await service["toolSession"]().execute("system_info", {});
+        expect(fallback.isError).toBeFalsy();
+        expect(fallback._meta).toMatchObject({ elevated: false, adminState: "error" });
+        const fallbackBlock = fallback.content[0]!;
+        expect(fallbackBlock.type === "text" ? JSON.parse(fallbackBlock.text) : null).toMatchObject({ elevated: false });
       }
       expect(await exited).toBe(0);
       await vi.waitFor(() => {
@@ -476,7 +481,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect((await readdir(root)).some(file => file.endsWith(".orbis-mcp.tmp"))).toBe(false);
   }, 10_000);
 
-  it("pauses on desktop cancellation, including a late grant, until the explicit standard choice", async () => {
+  it("pauses only while requesting/stopping, revokes a late grant on cancellation, and falls back to standard permissions", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-admin-withdraw-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     let finish!: () => void;
@@ -489,23 +494,32 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     });
     const service = new GeminiMcpService({ dataDir: root, createAdminWorker, getRelayAuth: () => null });
     cleanups.push(() => service.stop());
+    service.restoreAdminPreference();
+    expect(service.getStatus()).toMatchObject({ elevated: false, adminState: "reauthorize" });
     await service.setEnabled(true);
+    const onStartupReauth = await service["toolSession"]().execute("system_info", {});
+    expect(onStartupReauth.isError).toBeFalsy();
+    expect(onStartupReauth._meta).toMatchObject({ elevated: false, adminState: "reauthorize" });
+
     const before = service["toolSession"]();
     const pending = service.setAdminEnabled(true);
     await vi.waitFor(() => expect(createAdminWorker).toHaveBeenCalledOnce());
+    const duringRequest = service["toolSession"]();
+    expect((await duringRequest.execute("system_info", {})).isError).toBe(true);
     const cancel = service.cancelAdminAuthorization();
     finish();
     await pending;
     expect(await cancel).toMatchObject({ elevated: false, adminState: "error", adminError: expect.stringContaining("取消") });
     expect(stop).toHaveBeenCalledOnce();
-    const paused = service["toolSession"]();
-    expect((await paused.execute("system_info", {})).isError).toBe(true);
+    for (const stale of [before, duringRequest]) expect((await stale.execute("system_info", {})).isError).toBe(true);
+    const fallbackAfterCancel = await service["toolSession"]().execute("system_info", {});
+    expect(fallbackAfterCancel.isError).toBeFalsy();
+    expect(fallbackAfterCancel._meta).toMatchObject({ elevated: false, adminState: "error" });
     expect((await service.setAdminEnabled(false)).adminState).toBe("off");
-    for (const stale of [before, paused]) expect((await stale.execute("system_info", {})).isError).toBe(true);
     expect((await service["toolSession"]().execute("system_info", {})).isError).toBeFalsy();
   });
 
-  it("remains paused but can reauthorize after a rejected worker stop", async () => {
+  it("falls back to standard permissions and can reauthorize after a rejected worker stop", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-admin-failed-stop-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const stop = vi.fn(async () => {}).mockRejectedValueOnce(new Error("private-worker-detail"));
@@ -514,10 +528,14 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     cleanups.push(() => service.stop());
     await service.setEnabled(true);
     await service.setAdminEnabled(true);
+    const elevatedSession = service["toolSession"]();
     const result = await service.setAdminEnabled(false);
     expect(result).toMatchObject({ adminState: "error", elevated: false, adminError: expect.stringContaining("清理") });
     expect(JSON.stringify(result)).not.toContain("private-worker-detail");
-    expect((await service["toolSession"]().execute("system_info", {})).isError).toBe(true);
+    expect((await elevatedSession.execute("system_info", {})).isError).toBe(true);
+    const standardFallback = await service["toolSession"]().execute("system_info", {});
+    expect(standardFallback.isError).toBeFalsy();
+    expect(standardFallback._meta).toMatchObject({ elevated: false, adminState: "error" });
     expect((await service.setAdminEnabled(true)).adminState).toBe("active");
     expect((await service.setAdminEnabled(false)).adminState).toBe("off");
     expect(stop).toHaveBeenCalledTimes(2);
@@ -945,12 +963,14 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(initResult.serverInfo).toMatchObject({ elevated: false });
     expect(prompt).not.toHaveBeenCalled();
     if (elevated) {
-      // The same OAuth client sees the new permission session without another pairing flow.
+      // The same OAuth client falls back to standard permissions if OS prompt is cancelled, and sees elevated=true once authorized.
       prompt.mockRejectedValueOnce(new AdminError("已取消系统管理员授权"));
       expect((await service.setAdminEnabled(true)).adminState).toBe("error");
-      const paused = await callMcp("tools/call", { name: "write_file", arguments: { path: join(tempDir, "blocked"), content: "x" } });
-      expect(JSON.parse(paused.body).result).toMatchObject({ isError: true, _meta: { elevated: false, adminState: "error" } });
-      await expect(stat(join(tempDir, "blocked"))).rejects.toMatchObject({ code: "ENOENT" });
+      const fallbackCall = await callMcp("tools/call", { name: "system_info", arguments: {} });
+      const fallbackResult = JSON.parse(fallbackCall.body).result;
+      expect(fallbackResult.isError).toBeFalsy();
+      expect(fallbackResult._meta).toMatchObject({ elevated: false, adminState: "error" });
+      expect(JSON.parse(fallbackResult.content[0].text)).toMatchObject({ elevated: false });
       expect(await service.setAdminEnabled(true)).toMatchObject({ adminState: "active", elevated: true, authorizedClients: 1 });
       const repeated = await callMcp("initialize");
       expect(JSON.parse(repeated.body).result.serverInfo.elevated).toBe(true);
@@ -1129,7 +1149,10 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
 
     const cmdResp = await callMcp("tools/call", {
       name: "run_command",
-      arguments: { command: "printf 'orbis-shell-ok-771'", cwd: nestedDir },
+      arguments: {
+        command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('orbis-shell-ok-771')"`,
+        cwd: nestedDir,
+      },
     });
     expect(cmdResp.status).toBe(200);
     expect(JSON.parse(JSON.parse(cmdResp.body).result.content[0].text).stdout).toBe("orbis-shell-ok-771");

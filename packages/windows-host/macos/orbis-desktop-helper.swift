@@ -1650,6 +1650,18 @@ private final class InputInjector: @unchecked Sendable {
             idx = end
         }
     }
+
+    func releaseHeldButtons() {
+        guard !heldButtons.isEmpty else { return }
+        let source = CGEventSource(stateID: .hidSystemState)
+        let pt = CGEvent(source: nil)?.location ?? .zero
+        let buttons = heldButtons
+        heldButtons.removeAll()
+        for btnName in buttons {
+            let (btn, _, upType, _) = buttonTypes(btnName)
+            postMouseEvent(source: source, type: upType, point: pt, button: btn, clickState: 1, flags: [])
+        }
+    }
 }
 
 private func mapMacVirtualKey(_ rawKey: String) -> (code: CGKeyCode, needsShift: Bool)? {
@@ -1925,7 +1937,13 @@ private final class HelperServer: @unchecked Sendable {
     }
 
     func shutdown() {
-        inputQueue.sync { }
+        inputQueue.sync {
+            self.coalescedMoveLock.lock()
+            self.pendingCoalescedMove = nil
+            self.moveDrainScheduled = false
+            self.coalescedMoveLock.unlock()
+            self.inputInjector.releaseHeldButtons()
+        }
         stream.stop()
     }
 
@@ -1961,6 +1979,9 @@ private final class HelperServer: @unchecked Sendable {
             case .failure(let err): writer.sendError(id: id, error: err.code)
             }
         case "stream.stop":
+            inputQueue.async { [weak self] in
+                self?.inputInjector.releaseHeldButtons()
+            }
             stream.stop()
             writer.sendOk(id: id, result: ["stopped": true])
         case "input":
@@ -2082,7 +2103,17 @@ private final class HelperServer: @unchecked Sendable {
             }
             return
         }
-        switch inputInjector.apply(events: events) {
+        let syncResult: Result<Int, HelperError> = inputQueue.sync {
+            self.coalescedMoveLock.lock()
+            let flushedMove = self.pendingCoalescedMove
+            self.pendingCoalescedMove = nil
+            self.coalescedMoveLock.unlock()
+            if let flushedMove {
+                _ = self.inputInjector.apply(events: [flushedMove])
+            }
+            return self.inputInjector.apply(events: events)
+        }
+        switch syncResult {
         case .success(let count):
             writer.sendOk(id: id, result: ["applied": count])
         case .failure(let err):
