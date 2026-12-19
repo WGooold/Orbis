@@ -1159,7 +1159,7 @@ Item {
                             hoverEnabled: true
                             enabled: root.loadedRevision >= 0
                             HoverHandler { cursorShape: openBotSchedulesPillBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
-                            onClicked: botSettingsPopup.open()
+                            onClicked: botSettingsPopup.openToSchedules()
                             background: Rectangle {
                                 radius: 15
                                 color: openBotSchedulesPillBtn.down ? Theme.surfaceBase : (openBotSchedulesPillBtn.hovered ? Theme.surfaceTop : Theme.surfaceLift)
@@ -4650,6 +4650,16 @@ Item {
             settingsDirsEditor.addDirs(list)
         }
 
+        function scrollToSchedules() {
+            const maxY = Math.max(0, settingsScrollFlick.contentHeight - settingsScrollFlick.height)
+            settingsScrollFlick.contentY = Math.max(0, Math.min(botSchedulesSectionRect.y, maxY))
+        }
+
+        function openToSchedules() {
+            open()
+            Qt.callLater(scrollToSchedules)
+        }
+
         background: Surface {
             anchors.fill: parent; anchors.margins: -16; margin: 16
             cornerRadius: Theme.radiusXl; shadowScale: 1; surface: Theme.surfaceBase; floatsOverModal: true
@@ -4711,6 +4721,7 @@ Item {
 
             Flickable {
                 id: settingsScrollFlick
+                objectName: "botSettingsScrollFlick"
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.min(
                     settingsScrollCol.implicitHeight,
@@ -5173,8 +5184,9 @@ Item {
                         }
                     }
 
-                    // Group 5: Scheduled Tasks (ADR-0116)
+                    // Group 5: Scheduled Tasks (ADR-0118)
                     Rectangle {
+                        id: botSchedulesSectionRect
                         objectName: "botSchedulesSection"
                         Layout.fillWidth: true
                         implicitHeight: schedulesGroupCol.implicitHeight + 28
@@ -5788,7 +5800,7 @@ Item {
         }
     }
 
-    // ─── Create / Edit Scheduled Task Modal (ADR-0116) ───────────────────────
+    // ─── Create / Edit Scheduled Task Modal (ADR-0118) ───────────────────────
     Popup {
         id: botScheduleEditorModal
         objectName: "botScheduleEditorModal"

@@ -1074,12 +1074,15 @@ internal fun resolveEffectiveBotRuntime(
 }
 
 internal const val BOT_OPEN_PREFIX = "host-bot-open:"
+internal const val BOT_SCHEDULE_REQUEST_PREFIX = "bot-sched-"
 
 private fun String.isTrackedBotRequest() = startsWith(BOT_OPEN_PREFIX) || startsWith("host-bot:")
 
-internal fun JsonObject.isTrackedBotError(): Boolean =
-    (this["type"] as? JsonPrimitive)?.contentOrNull == "protocol.error" &&
-        (this["requestId"] as? JsonPrimitive)?.contentOrNull?.isTrackedBotRequest() == true
+internal fun JsonObject.isTrackedBotError(): Boolean {
+    if ((this["type"] as? JsonPrimitive)?.contentOrNull != "protocol.error") return false
+    val reqId = (this["requestId"] as? JsonPrimitive)?.contentOrNull ?: return false
+    return reqId.isTrackedBotRequest() || reqId.startsWith(BOT_SCHEDULE_REQUEST_PREFIX)
+}
 
 // Mutate only inside HostConnection.updateState, alongside the corresponding busy/error change.
 internal class HostBotRequests {
@@ -1493,7 +1496,7 @@ internal fun buildBotScheduleUpsertJson(draft: BotScheduleUpsertDraft): JsonObje
 
 internal fun buildBotScheduleControlPayload(
     v: Int = PROTOCOL_VERSION,
-    reqId: String = "bot-sched-${UUID.randomUUID()}",
+    reqId: String = "$BOT_SCHEDULE_REQUEST_PREFIX${UUID.randomUUID()}",
     action: String,
     botId: String? = null,
     scheduleId: String? = null,
@@ -1848,8 +1851,18 @@ internal fun reduceHostBotWireMessage(
         "protocol.error" -> {
             if (!incomingMessage.isTrackedBotError()) return null
             val id = incomingMessage.getValue("requestId").jsonPrimitive.content
-            if (id != pendingReqId) return HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
             val detail = (incomingMessage["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+            if (id.startsWith(BOT_SCHEDULE_REQUEST_PREFIX)) {
+                return HostBotWireReduction(
+                    current.copy(
+                        botError = detail?.takeIf(String::isNotBlank) ?: L10n.tr("保存 Bot 设置失败"),
+                        botLastResultStatus = "error",
+                        botResultSequence = current.botResultSequence + 1,
+                    ),
+                    pendingReqId, null, false, selectedBotId,
+                )
+            }
+            if (id != pendingReqId) return HostBotWireReduction(current, pendingReqId, null, false, selectedBotId)
             HostBotWireReduction(current.copy(botBusy = false, botError = detail?.takeIf(String::isNotBlank) ?: defaultWakeError),
                 null, null, false, selectedBotId)
         }
@@ -1866,6 +1879,43 @@ internal fun reduceHostBotWireMessage(
             if (reqId.startsWith(BOT_FOLDER_REQUEST_PREFIX)) {
                 val next = current.finishBotFolderSave(reqId, selectedBotId, status, b, errMessage)
                 return HostBotWireReduction(next, pendingReqId, null, false, selectedBotId)
+            }
+            if (reqId.startsWith(BOT_SCHEDULE_REQUEST_PREFIX)) {
+                val nextBotError = when (status) {
+                    "error" -> errMessage?.takeIf(String::isNotBlank) ?: L10n.tr("保存 Bot 设置失败")
+                    "conflict" -> errMessage?.takeIf(String::isNotBlank) ?: L10n.tr("Bot 配置已在其他端更新，请重试")
+                    else -> null
+                }
+                val prevSnap = current.botSnapshot
+                val mergedResultSnap = b?.let { snap ->
+                    val cachedPrev = current.botSnapshotsById[snap.botId] ?: prevSnap?.takeIf { it.botId == snap.botId }
+                    if (snap.availableEngines.isEmpty() && cachedPrev != null && cachedPrev.availableEngines.isNotEmpty()) {
+                        snap.copy(availableEngines = cachedPrev.availableEngines)
+                    } else snap
+                }
+                val updatedCache = if (mergedResultSnap != null) {
+                    current.botSnapshotsById + (mergedResultSnap.botId to mergedResultSnap)
+                } else current.botSnapshotsById
+                val nextActiveSnap = when {
+                    mergedResultSnap == null -> prevSnap
+                    mergedResultSnap.botId == selectedBotId -> mergedResultSnap
+                    else -> prevSnap
+                }
+                return HostBotWireReduction(
+                    nextState = current.copy(
+                        botBusy = if (pendingReqId != null) current.botBusy else false,
+                        botError = nextBotError,
+                        botLastResultStatus = status,
+                        botResultSequence = current.botResultSequence + 1,
+                        botSnapshot = nextActiveSnap,
+                        lastConfirmedBotAvailability = nextActiveSnap?.enabled ?: current.lastConfirmedBotAvailability,
+                        botSnapshotsById = updatedCache,
+                    ),
+                    nextPendingReqId = pendingReqId,
+                    selectRuntimeId = null,
+                    deselectOldBot = false,
+                    nextSelectedBotId = selectedBotId,
+                )
             }
             // A separate watch/dismiss cannot settle the foreground request. Discard expired
             // opens even when the user has already switched back to the same Bot.

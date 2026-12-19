@@ -134,7 +134,7 @@ export interface BotForemanToolCallbacks {
   }): Promise<unknown>;
   toggleSkill?(args: { skill: string; enabled: boolean }): Promise<unknown>;
 
-  // 7. Scheduled tasks (ADR-0116)
+  // 7. Scheduled tasks (ADR-0118)
   scheduleList?(args: { includeDisabled?: boolean }): Promise<unknown>;
   scheduleCreate?(args: {
     name: string;

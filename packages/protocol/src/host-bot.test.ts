@@ -806,7 +806,7 @@ describe("host-bot protocol (ADR-0107 v2)", () => {
     }
   });
 
-  it("validates Bot schedules on snapshot and host.bot.control schedule actions (ADR-0116 BOT-SCHED-06)", () => {
+  it("validates Bot schedules on snapshot and host.bot.control schedule actions (ADR-0118 BOT-SCHED-06)", () => {
     expect(HOST_FEATURE_BOT_SCHEDULES).toBe("host.bot.schedules.v1");
 
     const schedule: BotSchedule = {

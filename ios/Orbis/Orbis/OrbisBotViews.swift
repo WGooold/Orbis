@@ -4686,14 +4686,10 @@ struct OrbisBotSchedulesSection: View {
                         store.toggleBotSchedule(scheduleId: schedule.id, enabled: next, botId: snap?.botId)
                     }
                 )) {
-                    Text(toggleLabel)
+                    EmptyView()
                 }
-                .labelsHidden()
-                .toggleStyle(NeuToggleStyle())
+                .toggleStyle(NeuCompactToggleStyle(label: toggleLabel))
                 .disabled(!secured)
-                .frame(minWidth: 52, minHeight: 48)
-                .contentShape(Rectangle())
-                .accessibilityLabel(toggleLabel)
                 .accessibilityIdentifier("bot.schedule.toggle.\(schedule.id)")
             }
 

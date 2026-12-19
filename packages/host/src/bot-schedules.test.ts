@@ -84,7 +84,7 @@ function createFakePower(initialWallMs: number): {
   };
 }
 
-describe("BotSchedulesManager (ADR-0116 BOT-SCHED-02 / 03 / 04)", () => {
+describe("BotSchedulesManager (ADR-0118 BOT-SCHED-02 / 03 / 04)", () => {
   it("validates upserts, enforces 32-schedule limit & projectDirs sandbox (including symlinks), and defaults cwd/precheckCwd", async () => {
     const root = await makeTempDir("bot-sched-val-");
     const homeDir = join(root, "bot-home");
@@ -687,5 +687,94 @@ describe("BotSchedulesManager (ADR-0116 BOT-SCHED-02 / 03 / 04)", () => {
     const abortedRun = await runPromise;
     expect(Date.now() - timeoutStart).toBeLessThan(3_000);
     expect(abortedRun.status).toBe("failed");
+  });
+
+  it("preserves tool-configured advanced optional fields across UI upsert edits unless explicitly cleared", async () => {
+    const workDir = await makeTempDir("bot-sched-preserve-");
+    const homeDir = join(workDir, "home");
+    const subDir = join(workDir, "sub");
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(subDir, { recursive: true });
+    const fake = createFakePower(Date.parse("2026-12-18T08:00:00Z"));
+
+    const mgr = new BotSchedulesManager({
+      botHomeDir: homeDir,
+      power: fake.power,
+      now: () => fake.power.wallNow(),
+      getProjectDirs: () => [workDir],
+      isPathWithinProjectScope: (p) => isCanonicalPathWithinRoots(p, [workDir]),
+      runForemanAction: async () => ({ ok: true }),
+      runWorkerAction: async () => ({ ok: true }),
+    });
+
+    const created = await mgr.upsert({
+      name: "深度代码审查",
+      triggerKind: "recurring",
+      preset: "weekdays",
+      hour: 9,
+      minute: 0,
+      timezone: "UTC",
+      actionKind: "worker",
+      prompt: "审查昨日提交",
+      agentKind: "claude",
+      model: "claude-opus-4-6",
+      thinking: "high",
+      worktreeMode: "isolated",
+      readOnly: true,
+      timeoutSeconds: 900,
+      notifyOnFailure: false,
+      precheckCommand: "git status --porcelain",
+      precheckCwd: subDir,
+      precheckTimeoutSeconds: 45,
+      missedRunGraceMinutes: 60,
+    });
+
+    // Simulate a compact UI edit that updates name/hour without re-specifying advanced fields:
+    const edited = await mgr.upsert({
+      id: created.id,
+      name: "深度代码审查（10点）",
+      enabled: true,
+      triggerKind: "recurring",
+      preset: "weekdays",
+      hour: 10,
+      minute: 0,
+      timezone: "UTC",
+      actionKind: "worker",
+      prompt: "审查昨日提交",
+      agentKind: "claude",
+      worktreeMode: "isolated",
+      precheckCommand: "git status --porcelain",
+    });
+
+    expect(edited.name).toBe("深度代码审查（10点）");
+    expect(edited.hour).toBe(10);
+    expect(edited.model).toBe("claude-opus-4-6");
+    expect(edited.thinking).toBe("high");
+    expect(edited.readOnly).toBe(true);
+    expect(edited.timeoutSeconds).toBe(900);
+    expect(edited.notifyOnFailure).toBe(false);
+    expect(edited.precheckCwd).toBe(subDir);
+    expect(edited.precheckTimeoutSeconds).toBe(45);
+    expect(edited.missedRunGraceMinutes).toBe(60);
+
+    // Explicit null clears nullable fields cleanly:
+    const cleared = await mgr.upsert({
+      id: created.id,
+      name: "深度代码审查（清理前置检查）",
+      triggerKind: "recurring",
+      preset: "weekdays",
+      hour: 10,
+      minute: 0,
+      timezone: "UTC",
+      actionKind: "worker",
+      prompt: "审查昨日提交",
+      model: null,
+      precheckCommand: null,
+    });
+    expect(cleared.model).toBeNull();
+    expect(cleared.precheckCommand).toBeNull();
+    expect(cleared.precheckCwd).toBeNull();
+
+    await mgr.dispose();
   });
 });

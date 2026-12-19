@@ -1,5 +1,5 @@
 /**
- * ADR-0116 (BOT-SCHED-01): Zero-dependency 5-field POSIX/vixie Cron + RFC 5545 RRULE subset
+ * ADR-0118 (BOT-SCHED-01): Zero-dependency 5-field POSIX/vixie Cron + RFC 5545 RRULE subset
  * and IANA timezone wall-clock calendar with quarter-hour offset caching and deterministic DST handling.
  */
 
@@ -116,12 +116,27 @@ export type ParsedRecurringSchedule = ParsedCron | ParsedRrule;
 
 const calendarCache = new Map<string, ScheduleCalendar>();
 
+export function normalizeTimeZone(raw: string): string {
+  const trimmed = raw.trim();
+  const offsetMatch = /^(?:GMT|UTC)([+-])(\d{1,2})(?::?(\d{2}))?$/i.exec(trimmed);
+  if (offsetMatch) {
+    const sign = offsetMatch[1]!;
+    const hh = Number(offsetMatch[2]);
+    const mm = offsetMatch[3] !== undefined ? Number(offsetMatch[3]) : 0;
+    if (hh === 0 && mm === 0) return "UTC";
+    if (hh <= 23 && mm <= 59) {
+      return `${sign}${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+    }
+  }
+  return trimmed;
+}
+
 export function isKnownTimeZone(timeZone: string): boolean {
   if (typeof timeZone !== "string") return false;
-  const trimmed = timeZone.trim();
-  if (!trimmed || trimmed.length > 64) return false;
+  const normalized = normalizeTimeZone(timeZone);
+  if (!normalized || normalized.length > 64) return false;
   try {
-    new Intl.DateTimeFormat("en-US", { timeZone: trimmed });
+    new Intl.DateTimeFormat("en-US", { timeZone: normalized });
     return true;
   } catch {
     return false;
@@ -220,7 +235,8 @@ function createZonedCalendar(timeZone: string): ScheduleCalendar {
 }
 
 export function getScheduleCalendar(timeZone?: string): ScheduleCalendar {
-  const effective = timeZone && isKnownTimeZone(timeZone) ? timeZone.trim() : resolveDefaultTimeZone();
+  const effective =
+    timeZone && isKnownTimeZone(timeZone) ? normalizeTimeZone(timeZone) : resolveDefaultTimeZone();
   let cached = calendarCache.get(effective);
   if (!cached) {
     if (calendarCache.size >= CALENDAR_CACHE_SIZE) {

@@ -24,6 +24,7 @@ import {
   isKnownTimeZone,
   latestScheduleOccurrenceAtOrBefore,
   nextScheduleOccurrenceAfter,
+  normalizeTimeZone,
   resolveDefaultTimeZone,
   validateRecurringExpression,
   type RecurringSchedulePreset,
@@ -773,9 +774,10 @@ export class BotSchedulesManager {
       }
 
       const enabled = input.enabled ?? (existing ? existing.enabled : true);
-      const timezone = (input.timezone?.trim() || existing?.timezone || resolveDefaultTimeZone());
+      const rawTimezone = input.timezone?.trim() || existing?.timezone || resolveDefaultTimeZone();
+      const timezone = normalizeTimeZone(rawTimezone);
       if (!isKnownTimeZone(timezone)) {
-        throw new BotError(`无效的 IANA 时区: "${timezone}"`);
+        throw new BotError(`无效的 IANA 时区: "${rawTimezone}"`);
       }
 
       const timeoutSeconds = assertBoundedInt(
@@ -851,7 +853,8 @@ export class BotSchedulesManager {
           throw new BotError("单次定时任务触发时间不能早于当前时间");
         }
         preset = "once";
-        deleteAfterRun = input.deleteAfterRun;
+        deleteAfterRun =
+          input.deleteAfterRun !== undefined ? input.deleteAfterRun : existing?.deleteAfterRun;
         nextRunAt = enabled ? onceAt : null;
       }
 
@@ -879,22 +882,85 @@ export class BotSchedulesManager {
         "工作目录",
         projectDirs,
       );
+      const preservedExistingCwd =
+        input.cwd === undefined &&
+        existing?.cwd &&
+        (await this.#deps.isPathWithinProjectScope(existing.cwd))
+          ? existing.cwd
+          : null;
       const cwd =
         explicitCwd ??
+        (input.cwd === null ? null : preservedExistingCwd) ??
         (actionKind === "worker" || actionKind === "command" ? defaultProjectDir : null);
 
-      const precheckCommand = input.precheckCommand?.trim()
-        ? input.precheckCommand.trim()
-        : null;
+      const precheckCommand =
+        input.precheckCommand !== undefined
+          ? input.precheckCommand?.trim()
+            ? input.precheckCommand.trim()
+            : null
+          : existing?.precheckCommand ?? null;
       const explicitPrecheckCwd = await this.#resolveAndValidatePath(
         input.precheckCwd,
         cwd ?? defaultProjectDir ?? homeDir,
         "前置检查目录",
         projectDirs,
       );
-      const precheckCwd =
-        explicitPrecheckCwd ??
-        (precheckCommand ? cwd ?? defaultProjectDir ?? homeDir : null);
+      const preservedPrecheckCwd =
+        input.precheckCwd === undefined &&
+        existing?.precheckCwd &&
+        (await this.#deps.isPathWithinProjectScope(existing.precheckCwd))
+          ? existing.precheckCwd
+          : null;
+      const precheckCwd = precheckCommand
+        ? explicitPrecheckCwd ??
+          (input.precheckCwd === null ? null : preservedPrecheckCwd) ??
+          cwd ??
+          defaultProjectDir ??
+          homeDir
+        : null;
+
+      const resolvedAgentKind =
+        actionKind === "worker"
+          ? input.agentKind !== undefined
+            ? input.agentKind
+            : existing?.agentKind
+          : null;
+      const resolvedModel =
+        actionKind === "worker"
+          ? input.model !== undefined
+            ? input.model?.trim() || null
+            : existing?.model
+          : undefined;
+      const resolvedThinking =
+        actionKind === "worker"
+          ? input.thinking !== undefined
+            ? input.thinking?.trim() || null
+            : existing?.thinking
+          : undefined;
+      const resolvedWorktreeMode =
+        actionKind === "worker"
+          ? input.worktreeMode !== undefined
+            ? input.worktreeMode
+            : existing?.worktreeMode
+          : undefined;
+      const resolvedReadOnly =
+        actionKind === "worker"
+          ? input.readOnly !== undefined
+            ? input.readOnly
+            : existing?.readOnly
+          : undefined;
+      const resolvedTimeoutSeconds =
+        timeoutSeconds !== undefined ? timeoutSeconds : existing?.timeoutSeconds;
+      const resolvedNotifyOnFailure =
+        input.notifyOnFailure !== undefined ? input.notifyOnFailure : existing?.notifyOnFailure;
+      const resolvedPrecheckTimeoutSeconds =
+        precheckTimeoutSeconds !== undefined
+          ? precheckTimeoutSeconds
+          : existing?.precheckTimeoutSeconds;
+      const resolvedMissedRunGraceMinutes =
+        missedRunGraceMinutes !== undefined
+          ? missedRunGraceMinutes
+          : existing?.missedRunGraceMinutes;
 
       const id = existing?.id ?? requestedId ?? `sched-${randomUUID().slice(0, 8)}`;
       const record: PersistedBotSchedule = {
@@ -914,17 +980,23 @@ export class BotSchedulesManager {
         prompt: actionKind === "foreman" || actionKind === "worker" ? rawPrompt : null,
         command: actionKind === "command" ? rawCommand : null,
         cwd,
-        ...(input.agentKind !== undefined ? { agentKind: input.agentKind } : {}),
-        ...(input.model !== undefined ? { model: input.model?.trim() || null } : {}),
-        ...(input.thinking !== undefined ? { thinking: input.thinking?.trim() || null } : {}),
-        ...(input.worktreeMode !== undefined ? { worktreeMode: input.worktreeMode } : {}),
-        ...(input.readOnly !== undefined ? { readOnly: input.readOnly } : {}),
-        ...(timeoutSeconds !== undefined ? { timeoutSeconds } : {}),
-        ...(input.notifyOnFailure !== undefined ? { notifyOnFailure: input.notifyOnFailure } : {}),
+        ...(resolvedAgentKind !== undefined ? { agentKind: resolvedAgentKind } : {}),
+        ...(resolvedModel !== undefined ? { model: resolvedModel } : {}),
+        ...(resolvedThinking !== undefined ? { thinking: resolvedThinking } : {}),
+        ...(resolvedWorktreeMode !== undefined ? { worktreeMode: resolvedWorktreeMode } : {}),
+        ...(resolvedReadOnly !== undefined ? { readOnly: resolvedReadOnly } : {}),
+        ...(resolvedTimeoutSeconds !== undefined ? { timeoutSeconds: resolvedTimeoutSeconds } : {}),
+        ...(resolvedNotifyOnFailure !== undefined
+          ? { notifyOnFailure: resolvedNotifyOnFailure }
+          : {}),
         precheckCommand,
         precheckCwd,
-        ...(precheckTimeoutSeconds !== undefined ? { precheckTimeoutSeconds } : {}),
-        ...(missedRunGraceMinutes !== undefined ? { missedRunGraceMinutes } : {}),
+        ...(resolvedPrecheckTimeoutSeconds !== undefined
+          ? { precheckTimeoutSeconds: resolvedPrecheckTimeoutSeconds }
+          : {}),
+        ...(resolvedMissedRunGraceMinutes !== undefined
+          ? { missedRunGraceMinutes: resolvedMissedRunGraceMinutes }
+          : {}),
         nextRunAt,
         lastRunAt: existing?.lastRunAt ?? null,
         lastRunStatus: existing?.lastRunStatus ?? null,

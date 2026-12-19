@@ -2218,7 +2218,7 @@ extension HostBotTests {
         #expect(dismissMsg["optionIds"] == nil)
     }
 
-    @Test("Negotiates host.bot.schedules.v1, re-requests filtered device.ready, and gates schedule controls against v0.1.34 Hosts (ADR-0116)")
+    @Test("Negotiates host.bot.schedules.v1, re-requests filtered device.ready, and gates schedule controls against v0.1.34 Hosts (ADR-0118)")
     @MainActor
     func botSchedulesFeatureNegotiationAndGating() async throws {
         let v0134Ready: [String: Any] = [
@@ -2275,7 +2275,7 @@ extension HostBotTests {
         #expect(store.supportsHostBotSchedules)
     }
 
-    @Test("Parses Bot schedules & recentRuns, formats summaries without middle dots, preserves schedules across background merges, and encodes control payloads (ADR-0116)")
+    @Test("Parses Bot schedules & recentRuns, formats summaries without middle dots, preserves schedules across background merges, and encodes control payloads (ADR-0118)")
     @MainActor
     func botSchedulesParsingFormattingMergingAndControlPayloads() async throws {
         let nowDate = Date(timeIntervalSince1970: 1_800_000_000)

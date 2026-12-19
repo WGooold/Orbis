@@ -9,7 +9,7 @@ import {
   validateRecurringExpression,
 } from "./bot-schedule-calendar.js";
 
-describe("bot-schedule-calendar (ADR-0116 BOT-SCHED-01)", () => {
+describe("bot-schedule-calendar (ADR-0118 BOT-SCHED-01)", () => {
   it("validates IANA timezones and resolves default timezone", () => {
     expect(isKnownTimeZone("UTC")).toBe(true);
     expect(isKnownTimeZone("Asia/Shanghai")).toBe(true);
@@ -151,5 +151,12 @@ describe("bot-schedule-calendar (ADR-0116 BOT-SCHED-01)", () => {
       "America/New_York",
     );
     expect(latestDuringFall).toBe(fallFirst);
+
+    // Android/JVM GMT±HH:MM & UTC±HH:MM offset timezone normalization
+    expect(isKnownTimeZone("GMT+00:00")).toBe(true);
+    expect(isKnownTimeZone("GMT+08:00")).toBe(true);
+    expect(isKnownTimeZone("UTC-08:00")).toBe(true);
+    const gmt8Next = nextScheduleOccurrenceAfter("0 9 * * *", shAnchor, shAnchor, "GMT+08:00");
+    expect(new Date(gmt8Next).toISOString()).toBe("2026-12-18T01:00:00.000Z");
   });
 });

@@ -2338,7 +2338,7 @@ class HostBotTest {
         )
     }
 
-    // ADR-0116 BOT-SCHED-06: Negotiates host.bot.schedules.v1 without breaking v0.1.34 Hosts,
+    // ADR-0118 BOT-SCHED-06: Negotiates host.bot.schedules.v1 without breaking v0.1.34 Hosts,
     // and tracks/resets supportsHostBotSchedules across device.ready, disconnect, and host.offline.
     @Test
     fun negotiatesHostBotSchedulesFeatureAndTracksRemoteStateSupport() {
@@ -2420,7 +2420,7 @@ class HostBotTest {
         assertFalse(legacyReduced.supportsHostBotSchedules)
     }
 
-    // ADR-0116: Parses BotSchedule & recentRuns, preserves schedules across non-selected Bot pushes,
+    // ADR-0118: Parses BotSchedule & recentRuns, preserves schedules across non-selected Bot pushes,
     // formats schedule summaries with zero middle dots, and serializes strict host.bot.control payloads.
     @Test
     fun parsesBotSchedulesPreservesNonSelectedMergesFormatsWithoutMiddleDotsAndBuildsControlPayloads() {
@@ -2697,5 +2697,57 @@ class HostBotTest {
         assertEquals("sched-ops", deleteReq["scheduleId"]?.jsonPrimitive?.content)
         assertFalse("enabled" in deleteReq)
         assertFalse("schedule" in deleteReq)
+
+        // Independent schedule control responses (bot-sched-*) apply snapshot & bump botResultSequence
+        // even when a separate foreground pendingReqId is in flight, without clobbering pendingReqId.
+        val busyState = initialState.copy(botBusy = true, botResultSequence = 4)
+        val schedResultMsg = Json.parseToJsonElement(
+            """
+            {
+              "type": "host.bot.result",
+              "requestId": "bot-sched-42",
+              "status": "applied",
+              "message": "已暂停「晨间单测巡检」",
+              "snapshot": {
+                "revision": 5,
+                "enabled": true,
+                "botId": "default",
+                "isDefault": true,
+                "name": "Orbis Bot",
+                "homeDir": "/Users/test/.orbis/bot",
+                "status": "idle",
+                "items": [],
+                "schedules": []
+              }
+            }
+            """.trimIndent(),
+        ).jsonObject
+        val reducedWhileBusy = requireNotNull(
+            reduceHostBotWireMessage(busyState, schedResultMsg, "host-bot:cfg-inflight", "err", "default"),
+        )
+        assertEquals("host-bot:cfg-inflight", reducedWhileBusy.nextPendingReqId)
+        assertTrue(reducedWhileBusy.nextState.botBusy)
+        assertEquals("applied", reducedWhileBusy.nextState.botLastResultStatus)
+        assertEquals(5, reducedWhileBusy.nextState.botResultSequence)
+        assertTrue(reducedWhileBusy.nextState.botSnapshot!!.schedules.isEmpty())
+
+        val schedProtocolErr = Json.parseToJsonElement(
+            """
+            {
+              "type": "protocol.error",
+              "requestId": "bot-sched-43",
+              "code": "invalid_request",
+              "message": "无效的周期表达式"
+            }
+            """.trimIndent(),
+        ).jsonObject
+        assertTrue(schedProtocolErr.isTrackedBotError())
+        val reducedProtocolErr = requireNotNull(
+            reduceHostBotWireMessage(reducedWhileBusy.nextState, schedProtocolErr, "host-bot:cfg-inflight", "err", "default"),
+        )
+        assertEquals("host-bot:cfg-inflight", reducedProtocolErr.nextPendingReqId)
+        assertEquals("error", reducedProtocolErr.nextState.botLastResultStatus)
+        assertEquals(6, reducedProtocolErr.nextState.botResultSequence)
+        assertEquals("无效的周期表达式", reducedProtocolErr.nextState.botError)
     }
 }

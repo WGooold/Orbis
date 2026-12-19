@@ -1975,6 +1975,14 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 
         // Verify header quick-entry pill, active badge, row summaries (no middle-dot '·'), and status pills
         QTRY_VERIFY(schedulesPillBtn->isVisible());
+        const QString schedShotDir = qEnvironmentVariable("ORBIS_BOT_SCREENSHOT_DIR");
+        auto saveSchedShot = [&](const QString &fileName) {
+            if (schedShotDir.isEmpty()) return;
+            QDir().mkpath(schedShotDir);
+            QTest::qWait(180);
+            QVERIFY2(window->grabWindow().save(schedShotDir + "/" + fileName),
+                     qPrintable("Failed to save schedule screenshot: " + fileName));
+        };
         auto *activeBadge = findVisualItem(settingsContent, "botSchedulesActiveBadge");
         QVERIFY(activeBadge && activeBadge->isVisible());
         QVERIFY(!emptyLabel->isVisible());
@@ -2007,6 +2015,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         QVERIFY(precheckSummary && precheckSummary->isVisible());
         QVERIFY(precheckSummary->property("text").toString().contains("git status --porcelain"));
         QVERIFY(runRow1 && runRow1->isVisible() && runRow0 && runRow0->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(botSettingsPopup, "scrollToSchedules"));
+        saveSchedShot(QStringLiteral("desktop-schedules-02-settings-list-and-history.png"));
 
         QVERIFY(QMetaObject::invokeMethod(runNowBtn, "clicked"));
         QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
@@ -2105,6 +2115,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         QVERIFY(QMetaObject::invokeMethod(precheckToggleBtn, "clicked"));
         QTRY_VERIFY(precheckField->isVisible());
         precheckField->setProperty("text", QStringLiteral("git rev-parse --verify HEAD"));
+        saveSchedShot(QStringLiteral("desktop-schedules-03-editor-modal.png"));
 
         QVERIFY(QMetaObject::invokeMethod(saveSchedBtn, "clicked"));
         QTRY_VERIFY(!editorModal->property("visible").toBool());
@@ -2199,6 +2210,16 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
             QCOMPARE(p.value("scheduleId").toString(), QStringLiteral("sched-morning"));
         }
         QCOMPARE(controller.hostBot().value("schedules").toList().size(), 3);
+
+        // Close Bot Settings to verify hero bar quick-entry pill ("定时任务 2") and click it to jump back to schedules
+        auto *closeBotSettingsBtn = findVisualItem(settingsContent, "closeBotSettingsBtn");
+        QVERIFY(closeBotSettingsBtn);
+        QVERIFY(QMetaObject::invokeMethod(closeBotSettingsBtn, "clicked"));
+        QTRY_VERIFY(!botSettingsPopup->property("visible").toBool());
+        QVERIFY(schedulesPillBtn->isVisible());
+        saveSchedShot(QStringLiteral("desktop-schedules-01-hero-pill.png"));
+        QVERIFY(QMetaObject::invokeMethod(schedulesPillBtn, "clicked"));
+        QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
 
         qunsetenv("ORBIS_TEST_KNOWN_DIR");
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));

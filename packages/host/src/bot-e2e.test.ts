@@ -2801,7 +2801,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     }
   });
 
-  it("supports conversational schedule_create/schedule_list, negotiated host.bot.control schedule lifecycle, and strips snapshot.schedules for v0.1.34 legacy clients (ADR-0116)", async () => {
+  it("supports conversational schedule_create/schedule_list, negotiated host.bot.control schedule lifecycle, and strips snapshot.schedules for v0.1.34 legacy clients (ADR-0118)", async () => {
     const root = await mkdtemp(join(tmpdir(), "orbis-bot-schedules-e2e-"));
     tempDirs.push(root);
     const stateDir = join(root, "host-state");

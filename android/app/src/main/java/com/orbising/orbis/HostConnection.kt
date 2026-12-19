@@ -1990,7 +1990,7 @@ internal class HostConnection(
         relay.sendDeviceMessage(
             buildBotScheduleControlPayload(
                 v = PROTOCOL_VERSION,
-                reqId = "bot-sched-${connectionRequestId()}",
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
                 action = "upsert_schedule",
                 botId = target,
                 schedule = draft,
@@ -2005,7 +2005,7 @@ internal class HostConnection(
         relay.sendDeviceMessage(
             buildBotScheduleControlPayload(
                 v = PROTOCOL_VERSION,
-                reqId = "bot-sched-${connectionRequestId()}",
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
                 action = "toggle_schedule",
                 botId = target,
                 scheduleId = scheduleId.trim(),
@@ -2021,7 +2021,7 @@ internal class HostConnection(
         relay.sendDeviceMessage(
             buildBotScheduleControlPayload(
                 v = PROTOCOL_VERSION,
-                reqId = "bot-sched-${connectionRequestId()}",
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
                 action = "delete_schedule",
                 botId = target,
                 scheduleId = scheduleId.trim(),
@@ -2036,7 +2036,7 @@ internal class HostConnection(
         relay.sendDeviceMessage(
             buildBotScheduleControlPayload(
                 v = PROTOCOL_VERSION,
-                reqId = "bot-sched-${connectionRequestId()}",
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
                 action = "run_schedule_now",
                 botId = target,
                 scheduleId = scheduleId.trim(),

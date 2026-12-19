@@ -5495,7 +5495,15 @@ internal fun BotScheduleEditorSheet(
     onSave: (BotScheduleUpsertDraft) -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
-    val defaultTz = remember { java.util.TimeZone.getDefault().id }
+    val defaultTz = remember {
+        val raw = java.util.TimeZone.getDefault().id.trim()
+        val m = Regex("^(?:GMT|UTC)([+-]\\d{2}:\\d{2})$", RegexOption.IGNORE_CASE).matchEntire(raw)
+        when {
+            raw.isEmpty() -> "UTC"
+            m != null -> if (m.groupValues[1] == "+00:00" || m.groupValues[1] == "-00:00") "UTC" else m.groupValues[1]
+            else -> raw
+        }
+    }
     var name by rememberSaveable(initial?.id) { mutableStateOf(initial?.name.orEmpty()) }
     var preset by rememberSaveable(initial?.id) {
         mutableStateOf(
@@ -6014,13 +6022,22 @@ internal fun BotScheduleEditorSheet(
                             hour = if (!isOnce && preset != "custom" && preset != "hourly") hour else null,
                             minute = if (!isOnce && preset != "custom") minute else null,
                             dayOfWeek = if (preset == "weekly") dayOfWeek else null,
+                            deleteAfterRun = if (isOnce) initial?.deleteAfterRun else null,
                             actionKind = actionKind,
                             prompt = if (actionKind == "command") (if (isEditing) "" else null) else promptText.trim(),
                             command = if (actionKind == "command") commandText.trim() else (if (isEditing) "" else null),
                             cwd = if (actionKind == "foreman") (if (isEditing) "" else null) else cwdText.trim().ifEmpty { if (isEditing) "" else null },
                             agentKind = if (actionKind == "worker") selectedAgentKind.trim().ifEmpty { if (isEditing) "" else null } else (if (isEditing) "" else null),
+                            model = if (actionKind == "worker") initial?.model else null,
+                            thinking = if (actionKind == "worker") initial?.thinking else null,
                             worktreeMode = if (actionKind == "worker") worktreeMode else null,
+                            readOnly = if (actionKind == "worker") initial?.readOnly else null,
+                            timeoutSeconds = initial?.timeoutSeconds,
+                            notifyOnFailure = initial?.notifyOnFailure,
                             precheckCommand = precheckCommandText.trim().ifEmpty { if (isEditing) "" else null },
+                            precheckCwd = if (precheckCommandText.trim().isNotEmpty()) initial?.precheckCwd else null,
+                            precheckTimeoutSeconds = initial?.precheckTimeoutSeconds,
+                            missedRunGraceMinutes = initial?.missedRunGraceMinutes,
                         )
                         pendingSaveSeq = state.botResultSequence
                         onSave(draft)

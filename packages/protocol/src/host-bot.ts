@@ -4,7 +4,7 @@ import { SessionConfigurationCatalogSchema, SessionConfigurationValuesSchema } f
 
 /** ADR-0107: Pi Core in-process multi-bot fleet, Live Workbench, deterministic controls, source-stamped botRole & desk digest. */
 export const HOST_FEATURE_BOT = "host.bot.v2" as const;
-/** ADR-0116: Negotiated Bot scheduled tasks snapshot & control extension. */
+/** ADR-0118: Negotiated Bot scheduled tasks snapshot & control extension. */
 export const HOST_FEATURE_BOT_SCHEDULES = "host.bot.schedules.v1" as const;
 /** Default primary bot identifier (seamless migration from single-bot installs). */
 export const ORBIS_DEFAULT_BOT_ID = "default" as const;
