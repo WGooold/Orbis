@@ -915,6 +915,83 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun filtersFakeIpTunCandidatesAndCoalesces60FpsAcksWithoutDelayingFirstAckOrPli() {
+        val rawCandidates = listOf(
+            RemoteDesktopUdpCandidate(address = "198.18.0.1", port = 54321, family = "ipv4"),
+            RemoteDesktopUdpCandidate(address = "198.19.12.34", port = 54321, family = "ipv4"),
+            RemoteDesktopUdpCandidate(address = "169.254.9.1", port = 54321, family = "ipv4"),
+            RemoteDesktopUdpCandidate(address = "2001:db8::1", port = 54321, family = "ipv6"),
+            RemoteDesktopUdpCandidate(address = "100.90.24.47", port = 54321, family = "ipv4"),
+            RemoteDesktopUdpCandidate(address = "192.168.1.103", port = 54321, family = "ipv4"),
+        )
+        val ranked = rankRemoteDesktopUdpCandidates(rawCandidates, allowLoopback = false)
+        assertEquals(
+            listOf("192.168.1.103", "100.90.24.47", "2001:db8::1"),
+            ranked.map { it.address },
+        )
+
+        var clockMs = 1_000L
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val emitted = ArrayList<Triple<Long, Double, Boolean>>()
+        val coalescer = RemoteDesktopAckCoalescer(
+            scope = scope,
+            nowMs = { clockMs },
+            onEmitAck = { _, seq, decodeMs, reqKf ->
+                emitted.add(Triple(seq, decodeMs, reqKf))
+            },
+        )
+        try {
+            val sid = "orbis-desktop:ack-coalesce-1"
+            // Frame 1 of session emits IMMEDIATELY (0ms delay)
+            coalescer.onFrameDecoded(sid, seq = 1L, decodeMs = 2.5, requestKeyframe = false)
+            assertEquals(1, emitted.size)
+            assertEquals(Triple(1L, 2.5, false), emitted.last())
+
+            // Frames 2..4 inside 50ms window hold until 4th frame after last ACK (seq 5) and preserve peak decodeMs!
+            clockMs += 10L
+            coalescer.onFrameDecoded(sid, seq = 2L, decodeMs = 3.0, requestKeyframe = false)
+            clockMs += 10L
+            coalescer.onFrameDecoded(sid, seq = 3L, decodeMs = 14.2, requestKeyframe = false) // peak!
+            clockMs += 10L
+            coalescer.onFrameDecoded(sid, seq = 4L, decodeMs = 2.8, requestKeyframe = false)
+            assertEquals(1, emitted.size)
+
+            clockMs += 10L
+            coalescer.onFrameDecoded(sid, seq = 5L, decodeMs = 3.1, requestKeyframe = false)
+            assertEquals(2, emitted.size)
+            assertEquals(5L, emitted.last().first)
+            assertEquals(14.2, emitted.last().second, 0.01)
+            assertFalse(emitted.last().third)
+
+            // Trailing flush acknowledges remaining frame when screen goes static
+            clockMs += 16L
+            coalescer.onFrameDecoded(sid, seq = 6L, decodeMs = 1.9, requestKeyframe = false)
+            assertEquals(2, emitted.size)
+            coalescer.flushPending()
+            assertEquals(3, emitted.size)
+            assertEquals(6L, emitted.last().first)
+
+            // PLI (requestKeyframe = true) fires immediately, and burst duplicate PLIs inside 180ms are suppressed
+            clockMs += 10L
+            coalescer.onFrameDecoded(sid, seq = 8L, decodeMs = 0.0, requestKeyframe = true)
+            assertEquals(4, emitted.size)
+            assertEquals(Triple(8L, 0.0, true), emitted.last())
+
+            clockMs += 20L
+            coalescer.onFrameDecoded(sid, seq = 9L, decodeMs = 0.0, requestKeyframe = true)
+            assertEquals(4, emitted.size)
+
+            clockMs += REMOTE_DESKTOP_PLI_MIN_INTERVAL_MS
+            coalescer.onFrameDecoded(sid, seq = 10L, decodeMs = 0.0, requestKeyframe = true)
+            assertEquals(5, emitted.size)
+            assertEquals(Triple(10L, 0.0, true), emitted.last())
+        } finally {
+            coalescer.reset()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

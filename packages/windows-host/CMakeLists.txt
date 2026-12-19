@@ -144,7 +144,7 @@ if(APPLE)
 elseif(WIN32)
   add_executable(orbis-desktop-helper src/helper/orbis_desktop_helper_win.cpp)
   target_link_libraries(orbis-desktop-helper PRIVATE
-    d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32)
+    d3d11 dxgi mfplat mfuuid mf ole32 oleaut32 uuid gdiplus gdi32 user32 shcore wtsapi32 advapi32 winmm)
 endif()
 set_source_files_properties(src/qml/Main.qml PROPERTIES QT_RESOURCE_ALIAS Main.qml)
 set_source_files_properties(src/qml/Card.qml PROPERTIES QT_RESOURCE_ALIAS Card.qml)

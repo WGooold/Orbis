@@ -883,4 +883,58 @@ struct RemoteDesktopTests {
         #expect(remoteDesktopPcMainRows(isMacHost: false, symbolLayer: false).count == 5)
         #expect(remoteDesktopPcMainRows(isMacHost: true, symbolLayer: true).count == 5)
     }
+
+    @Test("Filters Fake-IP TUN UDP candidates (198.18.0.0/15) and coalesces 60fps ACKs without delaying first ACK or PLI")
+    func filtersFakeIpTunCandidatesAndCoalescesAcks() async throws {
+        let candidates = [
+            RemoteDesktopUdpCandidate(address: "198.18.0.1", port: 54321, family: "ipv4"),
+            RemoteDesktopUdpCandidate(address: "198.19.0.2", port: 54321, family: "ipv4"),
+            RemoteDesktopUdpCandidate(address: "169.254.1.2", port: 54321, family: "ipv4"),
+            RemoteDesktopUdpCandidate(address: "2001:db8::9", port: 54321, family: "ipv6"),
+            RemoteDesktopUdpCandidate(address: "100.90.24.47", port: 54321, family: "ipv4"),
+            RemoteDesktopUdpCandidate(address: "192.168.1.103", port: 54321, family: "ipv4"),
+        ]
+        let ranked = rankRemoteDesktopUdpCandidates(candidates, allowLoopback: false)
+        #expect(ranked.map(\.address) == ["192.168.1.103", "100.90.24.47", "2001:db8::9"])
+
+        var clockMs: Int64 = 1_000
+        var emitted: [(seq: Int, decodeMs: Double, kf: Bool)] = []
+        let coalescer = RemoteDesktopAckCoalescer(nowMs: { clockMs }) { _, seq, dec, kf in
+            emitted.append((seq, dec, kf))
+        }
+        defer { coalescer.reset() }
+
+        let sid = "orbis-desktop:ios-coalesce"
+        coalescer.onFrameDecoded(sessionId: sid, seq: 1, decodeMs: 2.0, requestKeyframe: false)
+        #expect(emitted.count == 1 && emitted.last?.seq == 1)
+
+        clockMs += 10
+        coalescer.onFrameDecoded(sessionId: sid, seq: 2, decodeMs: 3.1, requestKeyframe: false)
+        clockMs += 10
+        coalescer.onFrameDecoded(sessionId: sid, seq: 3, decodeMs: 11.5, requestKeyframe: false)
+        clockMs += 10
+        coalescer.onFrameDecoded(sessionId: sid, seq: 4, decodeMs: 2.4, requestKeyframe: false)
+        #expect(emitted.count == 1)
+
+        clockMs += 10
+        coalescer.onFrameDecoded(sessionId: sid, seq: 5, decodeMs: 2.9, requestKeyframe: false)
+        #expect(emitted.count == 2)
+        #expect(emitted.last?.seq == 5)
+        #expect(abs((emitted.last?.decodeMs ?? 0) - 11.5) < 0.01)
+
+        clockMs += 12
+        coalescer.onFrameDecoded(sessionId: sid, seq: 6, decodeMs: 1.8, requestKeyframe: false)
+        coalescer.flushPending()
+        #expect(emitted.count == 3 && emitted.last?.seq == 6)
+
+        clockMs += 10
+        coalescer.onFrameDecoded(sessionId: sid, seq: 8, decodeMs: 0, requestKeyframe: true)
+        #expect(emitted.count == 4 && emitted.last?.kf == true)
+        clockMs += 30
+        coalescer.onFrameDecoded(sessionId: sid, seq: 9, decodeMs: 0, requestKeyframe: true)
+        #expect(emitted.count == 4) // PLI storm suppressed within 180ms
+        clockMs += RemoteDesktopAckCoalescer.pliMinIntervalMs
+        coalescer.onFrameDecoded(sessionId: sid, seq: 10, decodeMs: 0, requestKeyframe: true)
+        #expect(emitted.count == 5 && emitted.last?.seq == 10 && emitted.last?.kf == true)
+    }
 }

@@ -20,6 +20,8 @@ export const REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES =
   REMOTE_DESKTOP_UDP_TAG_BYTES; // 1200 bytes MTU-safe
 export const REMOTE_DESKTOP_UDP_MAX_CHUNKS = 255;
 export const DEFAULT_REMOTE_DESKTOP_UDP_LIVENESS_TIMEOUT_MS = 4_000;
+export const REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES = 2 * 1024 * 1024;
+export const REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES = 512 * 1024;
 
 export interface DiscoverUdpCandidatesOptions {
   interfaces?: ReturnType<typeof networkInterfaces>;
@@ -27,9 +29,51 @@ export interface DiscoverUdpCandidatesOptions {
   maxCandidates?: number;
 }
 
+function isVirtualBridgeInterfaceName(ifaceName: string): boolean {
+  const lower = ifaceName.trim().toLowerCase();
+  return (
+    lower.startsWith("vethernet") ||
+    lower.startsWith("docker") ||
+    lower.startsWith("br-") ||
+    lower.startsWith("virbr") ||
+    lower.startsWith("vmnet") ||
+    lower.startsWith("vboxnet") ||
+    lower.includes("wsl")
+  );
+}
+
+/**
+ * Classifies an IPv4 address for UDP P2P candidate advertisement and filters out
+ * fake-IP proxy TUN blocks (`198.18.0.0/15` used by Clash/Mihomo/Surge/Sing-box),
+ * APIPA link-local (`169.254.0.0/16`), unspecified (`0.0.0.0/8`), and multicast (`224.0.0.0/4`).
+ */
+export function classifyUdpCandidateIpv4(address: string, ifaceName = ""): { usable: boolean; rank: number } {
+  const parts = address.split(".");
+  if (parts.length !== 4) return { usable: false, rank: 99 };
+  const octets = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  const [a, b] = octets as [number, number, number, number];
+  if (octets.some((o) => o < 0 || o > 255)) return { usable: false, rank: 99 };
+
+  if (a === 127) return { usable: true, rank: 0 };
+  if (a === 0 || a >= 224) return { usable: false, rank: 99 };
+  if (a === 169 && b === 254) return { usable: false, rank: 99 };
+  // RFC 2544 benchmark block hijacked by Clash / Mihomo ("Meta: 198.18.0.1") / Surge Fake-IP TUN
+  if (a === 198 && (b === 18 || b === 19)) return { usable: false, rank: 99 };
+
+  const virtualBridge = isVirtualBridgeInterfaceName(ifaceName);
+  if (a === 192 && b === 168) return { usable: true, rank: virtualBridge ? 4 : 1 };
+  if (a === 10) return { usable: true, rank: virtualBridge ? 4 : 1 };
+  if (a === 172 && b >= 16 && b <= 31) return { usable: true, rank: virtualBridge ? 4 : 2 };
+  // Tailscale / WireGuard CGNAT (100.64.0.0/10)
+  if (a === 100 && b >= 64 && b <= 127) return { usable: true, rank: 3 };
+
+  return { usable: true, rank: 5 };
+}
+
 /**
  * Discovers local non-loopback IPv4 LAN / Tailscale interface addresses (e.g. 192.168.x.x,
- * 10.x.x.x, 172.16-31.x.x, 100.x.y.z Tailscale CGNAT) for UDP P2P candidate advertisement.
+ * 10.x.x.x, 172.16-31.x.x, 100.64-127.x.y Tailscale CGNAT) for UDP P2P candidate advertisement,
+ * filtering out virtual proxy Fake-IP TUN interfaces (`198.18.0.0/15`) and sorting LAN > Tailscale > Public.
  */
 export function discoverLocalUdpCandidates(
   port: number,
@@ -38,28 +82,40 @@ export function discoverLocalUdpCandidates(
   const ifaces = options.interfaces ?? networkInterfaces();
   const maxCandidates = Math.min(16, Math.max(1, options.maxCandidates ?? 16));
   const seen = new Set<string>();
-  const candidates: RemoteDesktopUdpCandidate[] = [];
+  const ranked: Array<{ candidate: RemoteDesktopUdpCandidate; rank: number; order: number }> = [];
+  let order = 0;
 
-  for (const entries of Object.values(ifaces)) {
+  for (const [ifaceName, entries] of Object.entries(ifaces)) {
     for (const entry of entries ?? []) {
       if (entry.family !== "IPv4") continue;
       if (entry.internal && !options.includeLoopback) continue;
-      if (entry.address.startsWith("169.254.")) continue;
       if (seen.has(entry.address)) continue;
+      const classification = classifyUdpCandidateIpv4(entry.address, ifaceName);
+      if (!classification.usable) continue;
+      if (entry.address.startsWith("127.") && !options.includeLoopback) continue;
       seen.add(entry.address);
-      candidates.push({
-        address: entry.address,
-        port,
-        family: "ipv4",
+      ranked.push({
+        candidate: {
+          address: entry.address,
+          port,
+          family: "ipv4",
+        },
+        rank: classification.rank,
+        order: order++,
       });
-      if (candidates.length >= maxCandidates) return candidates;
     }
   }
 
-  if (options.includeLoopback && !seen.has("127.0.0.1") && candidates.length < maxCandidates) {
-    candidates.push({ address: "127.0.0.1", port, family: "ipv4" });
+  if (options.includeLoopback && !seen.has("127.0.0.1")) {
+    ranked.push({
+      candidate: { address: "127.0.0.1", port, family: "ipv4" },
+      rank: 0,
+      order: order++,
+    });
   }
-  return candidates;
+
+  ranked.sort((lhs, rhs) => (lhs.rank !== rhs.rank ? lhs.rank - rhs.rank : lhs.order - rhs.order));
+  return ranked.slice(0, maxCandidates).map((item) => item.candidate);
 }
 
 function hasOrbuMagic(buf: Uint8Array): boolean {
@@ -242,7 +298,7 @@ export class UdpMediaFrameReassembler {
   readonly #inflight = new Map<number, { chunkCount: number; chunks: Array<Buffer | undefined>; received: number }>();
   readonly #maxFrames: number;
 
-  constructor(maxConcurrentFrames = 8) {
+  constructor(maxConcurrentFrames = 16) {
     this.#maxFrames = Math.max(2, maxConcurrentFrames);
   }
 
@@ -492,7 +548,11 @@ export class RemoteDesktopUdpTransport {
   }
 
   async #bind(): Promise<void> {
-    const socket = createSocket("udp4");
+    const socket = createSocket({
+      type: "udp4",
+      sendBufferSize: REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES,
+      recvBufferSize: REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES,
+    });
     const bindAddress = this.#options.bindAddress ?? "0.0.0.0";
     await new Promise<void>((resolveBind, rejectBind) => {
       const onError = (err: Error) => {
@@ -508,6 +568,12 @@ export class RemoteDesktopUdpTransport {
       socket.bind(0, bindAddress);
     });
 
+    try {
+      socket.setSendBufferSize(REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES);
+      socket.setRecvBufferSize(REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES);
+    } catch {
+      // Best-effort OS socket buffer tuning for multi-chunk 2.5K IDR bursts.
+    }
     socket.unref();
     const addr = socket.address();
     this.#boundPort = typeof addr === "object" && addr !== null ? addr.port : 0;

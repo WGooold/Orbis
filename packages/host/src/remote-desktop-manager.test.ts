@@ -59,8 +59,11 @@ import {
   encodeUdpHandshakePing,
 } from "./remote-desktop-udp.js";
 import {
+  REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT,
+  REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS,
   REMOTE_DESKTOP_POLICY_FILE,
   RemoteDesktopManager,
+  selectDesktopStreamProfile,
   type RemoteDesktopControlStatus,
 } from "./remote-desktop-manager.js";
 import { HostService } from "./host-service.js";
@@ -582,20 +585,30 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       controlEnabled: false,
     });
 
-    // Relay auto preset: 1920px @ 24fps / 2400kbps
+    // Relay auto preset: 1920px @ 30fps / 4500kbps
     expect(h.helper.startedStreams[0]).toMatchObject({
       maxDimension: 1920,
-      maxFps: 24,
-      bitrateKbps: 2400,
+      maxFps: 30,
+      bitrateKbps: 4500,
+    });
+    expect(selectDesktopStreamProfile({ quality: "sharp", isDirectPath: true })).toEqual({
+      maxDimension: 2560,
+      maxFps: 60,
+      bitrateKbps: 16_000,
+    });
+    expect(selectDesktopStreamProfile({ quality: "fluency", isDirectPath: true })).toEqual({
+      maxDimension: 1920,
+      maxFps: 60,
+      bitrateKbps: 5_000,
     });
 
-    // DeviceLink switches from Relay to LAN -> automatically upgrades to 1920px @ 30fps / 5000kbps + IDR!
+    // DeviceLink switches from Relay to LAN -> automatically upgrades to 2560px @ 60fps / 10000kbps + IDR!
     h.setPath("lan");
     h.manager.handleDevicePathChanged("dev-1", "lan");
     expect(h.helper.configuredStreams.at(-1)).toMatchObject({
-      maxDimension: 1920,
-      maxFps: 30,
-      bitrateKbps: 5000,
+      maxDimension: 2560,
+      maxFps: 60,
+      bitrateKbps: 10000,
       requestKeyframe: true,
     });
 
@@ -616,8 +629,8 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       decodeMs: 80,
     });
     const scaledDown = h.manager.getStatus().activeDevices[0]!;
-    expect(scaledDown.targetBitrateKbps).toBeLessThan(5000);
-    expect(scaledDown.targetFps).toBeLessThan(30);
+    expect(scaledDown.targetBitrateKbps).toBeLessThan(10000);
+    expect(scaledDown.targetFps).toBeLessThan(60);
 
     // Steady high-base-RTT ACKs (e.g. 280ms 5G Relay with 0 standing queue buildup) do NOT cascade-crush bitrate
     const hRelay = await createHarness({ path: "relay", enableUdp: false });
@@ -646,7 +659,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
         decodeMs: 10,
       });
     }
-    expect(hRelay.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(2400);
+    expect(hRelay.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(4500);
 
     // Clear ACK after cooldown (advance clock BEFORE frame emission so frame RTT is low = 15ms!) -> steps bitrate & FPS smoothly back up
     h.advanceClock(500);
@@ -683,76 +696,134 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     });
     h.helper.configuredStreams.length = 0;
 
-    // Send 2 frames (fills E2EE credit window = 2)
-    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: 1, timestampMs: 10, data: Uint8Array.from([1, 2, 3]) });
-    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: 2, timestampMs: 40, data: Uint8Array.from([4, 5, 6]) });
-    expect(h.sentBinaries).toHaveLength(2);
+    // Fill sliding E2EE frame credit window (REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 20)
+    for (let seq = 1; seq <= REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT; seq += 1) {
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: seq === 1,
+        seq,
+        timestampMs: seq * 16,
+        data: Uint8Array.from([seq & 0xff]),
+      });
+    }
+    expect(h.sentBinaries).toHaveLength(REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT);
 
-    // 3rd frame (H.264 P-frame) arrives while credit window is full -> DROPPED BEFORE SEALING!
-    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: 3, timestampMs: 70, data: Uint8Array.from([7, 8, 9]) });
-    expect(h.sentBinaries).toHaveLength(2);
+    // Next frame (H.264 P-frame) arrives while credit window is full -> DROPPED BEFORE SEALING!
+    const overflowSeq = REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT + 1;
+    h.helper.emitFrame({
+      codec: "h264",
+      keyframe: false,
+      seq: overflowSeq,
+      timestampMs: overflowSeq * 16,
+      data: Uint8Array.from([7, 8, 9]),
+    });
+    expect(h.sentBinaries).toHaveLength(REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT);
     expect(h.manager.getStatus().activeDevices[0]!.droppedFrames).toBe(1);
 
-    // Phone ACKs seq=2 -> credit recovers AND manager immediately requests an IDR keyframe!
+    // Phone ACKs up to REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT -> credit recovers AND manager immediately requests an IDR keyframe!
     await h.manager.handleDeviceMessage("dev-1", {
       type: "host.desktop.frame.ack",
       protocolVersion: PROTOCOL_VERSION,
       sessionId,
-      lastSeq: 2,
+      lastSeq: REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT,
     });
-    expect(h.helper.configuredStreams.some((c) => c.requestKeyframe === true)).toBe(true);
+    const idrReqCountAfterAck = h.helper.configuredStreams.filter((c) => c.requestKeyframe === true).length;
+    expect(idrReqCountAfterAck).toBe(1);
 
-    // Before helper processes RequestIDR, helper emits seq=4 which is STILL a delta P-frame (referencing dropped seq=3).
-    // Manager MUST drop seq=4 too so broken H.264 references never corrupt mobile decoder!
-    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: 4, timestampMs: 100, data: Uint8Array.from([10, 11]) });
-    expect(h.sentBinaries).toHaveLength(2);
+    // Before helper processes RequestIDR, helper emits delta P-frames (referencing dropped overflowSeq).
+    // Manager MUST drop them AND coalesce duplicate IDR requests inside REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS (no IDR storm)!
+    const staleDeltaSeq = overflowSeq + 1;
+    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: staleDeltaSeq, timestampMs: 400, data: Uint8Array.from([10, 11]) });
+    expect(h.sentBinaries).toHaveLength(REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT);
+    expect(h.helper.configuredStreams.filter((c) => c.requestKeyframe === true)).toHaveLength(1);
 
-    // Helper emits seq=5 IDR keyframe -> delivered cleanly, and subsequent seq=6 P-frame flows normally!
-    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: 5, timestampMs: 130, data: Uint8Array.from([99, 100]) });
-    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: 6, timestampMs: 160, data: Uint8Array.from([101, 102]) });
-    expect(h.sentBinaries).toHaveLength(4);
+    // After microtask flush + REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS elapses without IDR, a delta arrival cleanly triggers a fresh IDR reminder
+    await Promise.resolve();
+    await Promise.resolve();
+    h.advanceClock(REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS + 10);
+    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: staleDeltaSeq + 1, timestampMs: 640, data: Uint8Array.from([12, 13]) });
+    expect(h.helper.configuredStreams.filter((c) => c.requestKeyframe === true)).toHaveLength(2);
 
-    const decoded5 = decodeRemoteDesktopMediaFrame(decodeArtifactChunkFrame(h.sentBinaries[2]!.frame).data);
-    const decoded6 = decodeRemoteDesktopMediaFrame(decodeArtifactChunkFrame(h.sentBinaries[3]!.frame).data);
-    expect(decoded5.seq).toBe(5);
-    expect(decoded5.keyframe).toBe(true);
-    expect(decoded6.seq).toBe(6);
-    expect(decoded6.keyframe).toBe(false);
+    // Helper emits IDR keyframe -> delivered cleanly, and subsequent P-frame flows normally!
+    const recoveryIdrSeq = staleDeltaSeq + 2;
+    const postIdrDeltaSeq = staleDeltaSeq + 3;
+    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: recoveryIdrSeq, timestampMs: 660, data: Uint8Array.from([99, 100]) });
+    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: postIdrDeltaSeq, timestampMs: 680, data: Uint8Array.from([101, 102]) });
+    expect(h.sentBinaries).toHaveLength(REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT + 2);
 
-    // Also verify bulk backpressure (`canSendBulk === false`) drops before sealing and recovers via IDR
+    const decodedIdr = decodeRemoteDesktopMediaFrame(decodeArtifactChunkFrame(h.sentBinaries.at(-2)!.frame).data);
+    const decodedPost = decodeRemoteDesktopMediaFrame(decodeArtifactChunkFrame(h.sentBinaries.at(-1)!.frame).data);
+    expect(decodedIdr.seq).toBe(recoveryIdrSeq);
+    expect(decodedIdr.keyframe).toBe(true);
+    expect(decodedPost.seq).toBe(postIdrDeltaSeq);
+    expect(decodedPost.keyframe).toBe(false);
+
+    // Verify dynamic BDP byte-budget admission: empty window always admits a large 550 KiB IDR,
+    // then blocks another oversized frame while 550 KiB is still un-ACKed!
     await h.manager.handleDeviceMessage("dev-1", {
       type: "host.desktop.frame.ack",
       protocolVersion: PROTOCOL_VERSION,
       sessionId,
-      lastSeq: 6,
+      lastSeq: postIdrDeltaSeq,
+    });
+    const countBeforeBig = h.sentBinaries.length;
+    const bigIdrSeq = postIdrDeltaSeq + 1;
+    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: bigIdrSeq, timestampMs: 700, data: new Uint8Array(550 * 1024) });
+    expect(h.sentBinaries).toHaveLength(countBeforeBig + 1);
+    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: bigIdrSeq + 1, timestampMs: 716, data: new Uint8Array(64 * 1024) });
+    expect(h.sentBinaries).toHaveLength(countBeforeBig + 1); // Byte budget exceeded (< 20 frames, > ~400KB BDP)!
+
+    // Recover window via ACK, then verify bulk backpressure (`canSendBulk === false`) drops before sealing and recovers via IDR
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.frame.ack",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId,
+      lastSeq: bigIdrSeq + 1,
+    });
+    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: bigIdrSeq + 2, timestampMs: 732, data: Uint8Array.from([54]) });
+    const countAfterByteBudgetRecover = h.sentBinaries.length;
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.frame.ack",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId,
+      lastSeq: bigIdrSeq + 2,
     });
     h.setBulkRoom(false);
-    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: 7, timestampMs: 190, data: Uint8Array.from([55]) });
-    expect(h.sentBinaries).toHaveLength(4);
+    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: bigIdrSeq + 3, timestampMs: 750, data: Uint8Array.from([55]) });
+    expect(h.sentBinaries).toHaveLength(countAfterByteBudgetRecover);
     h.setBulkRoom(true);
-    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: 8, timestampMs: 220, data: Uint8Array.from([56]) });
-    expect(h.sentBinaries).toHaveLength(4); // Still waiting for IDR!
-    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: 9, timestampMs: 250, data: Uint8Array.from([57]) });
-    expect(h.sentBinaries).toHaveLength(5);
+    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: bigIdrSeq + 4, timestampMs: 770, data: Uint8Array.from([56]) });
+    expect(h.sentBinaries).toHaveLength(countAfterByteBudgetRecover); // Still waiting for IDR!
+    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: bigIdrSeq + 5, timestampMs: 790, data: Uint8Array.from([57]) });
+    expect(h.sentBinaries).toHaveLength(countAfterByteBudgetRecover + 1);
   });
 
   it("establishes authenticated UDP P2P AES-256-GCM media streaming (<= 1200B MTU chunks) and falls back to E2EE + IDR after 4s timeout", async () => {
-    // Verify LAN & Tailscale IPv4 candidate discovery filters loopback and 169.254.x.x APIPA
+    // Verify LAN & Tailscale IPv4 candidate discovery filters loopback, 169.254.x.x APIPA,
+    // AND Clash/Mihomo Fake-IP TUN (198.18.0.0/15, e.g. Meta 198.18.0.1), sorting LAN > Tailscale > WSL bridge!
     const discovered = discoverLocalUdpCandidates(54321, {
       interfaces: {
         lo0: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: true, cidr: "127.0.0.1/8" }],
-        en0: [
-          { address: "169.254.10.20", netmask: "255.255.0.0", family: "IPv4", mac: "aa:bb:cc:dd:ee:01", internal: false, cidr: "169.254.10.20/16" },
-          { address: "192.168.1.42", netmask: "255.255.255.0", family: "IPv4", mac: "aa:bb:cc:dd:ee:01", internal: false, cidr: "192.168.1.42/24" },
+        Meta: [
+          { address: "198.18.0.1", netmask: "255.254.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "198.18.0.1/15" },
+          { address: "198.19.255.1", netmask: "255.254.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "198.19.255.1/15" },
+        ],
+        "vEthernet (WSL)": [
+          { address: "172.24.80.1", netmask: "255.255.240.0", family: "IPv4", mac: "00:15:5d:01:02:03", internal: false, cidr: "172.24.80.1/20" },
         ],
         utun4: [
           { address: "100.88.12.34", netmask: "255.192.0.0", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "100.88.12.34/10" },
+        ],
+        en0: [
+          { address: "169.254.10.20", netmask: "255.255.0.0", family: "IPv4", mac: "aa:bb:cc:dd:ee:01", internal: false, cidr: "169.254.10.20/16" },
+          { address: "192.168.1.42", netmask: "255.255.255.0", family: "IPv4", mac: "aa:bb:cc:dd:ee:01", internal: false, cidr: "192.168.1.42/24" },
         ],
       },
     });
     expect(discovered).toEqual([
       { address: "192.168.1.42", port: 54321, family: "ipv4" },
       { address: "100.88.12.34", port: 54321, family: "ipv4" },
+      { address: "172.24.80.1", port: 54321, family: "ipv4" },
     ]);
 
     const h = await createHarness({ path: "relay", udpLivenessTimeoutMs: 4_000, enableUdp: true });
@@ -801,8 +872,8 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       const pong = decodeUdpHandshakePong(receivedUdpPackets[0]!, offer.sessionKey, offer.token);
       expect(pong.clientSeq).toBe(77);
       expect(h.manager.getStatus().activeDevices[0]!.transportMode).toBe("udp_p2p");
-      // Relay session automatically upgraded to direct 1920 @ 30fps / 5000kbps once UDP P2P activated!
-      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(5000);
+      // Relay session automatically upgraded to direct 2560 @ 60fps / 10000kbps once UDP P2P activated!
+      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(10000);
 
       // 3. Emit a multi-kilobyte keyframe (3,600 bytes payload -> 4 MTU-safe chunks <= 1200 bytes each)
       receivedUdpPackets.length = 0;

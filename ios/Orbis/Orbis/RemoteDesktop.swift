@@ -1466,6 +1466,63 @@ final class RemoteDesktopUdpReassembler {
     }
 }
 
+/// Classifies an IPv4 address for UDP P2P candidate probing, filtering out Clash/Mihomo/Surge
+/// Fake-IP virtual TUN (`198.18.0.0/15`), APIPA (`169.254.0.0/16`), `0.0.0.0/8`, and multicast (`224.0.0.0/4`),
+/// and ranking LAN > Tailscale > Public.
+func classifyRemoteDesktopUdpIpv4(_ address: String, allowLoopback: Bool = false) -> Int? {
+    let parts = address.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: ".", omittingEmptySubsequences: false)
+    guard parts.count == 4,
+          let a = Int(parts[0]), (0...255).contains(a),
+          let b = Int(parts[1]), (0...255).contains(b),
+          let c = Int(parts[2]), (0...255).contains(c),
+          let d = Int(parts[3]), (0...255).contains(d) else {
+        return nil
+    }
+    _ = (c, d)
+    if a == 127 { return allowLoopback ? 0 : nil }
+    if a == 0 || a >= 224 { return nil }
+    if a == 169 && b == 254 { return nil }
+    if a == 198 && (b == 18 || b == 19) { return nil } // Fake-IP proxy TUN (e.g., Meta 198.18.0.1)
+    if (a == 192 && b == 168) || a == 10 { return 1 }
+    if a == 172 && (16...31).contains(b) { return 2 }
+    if a == 100 && (64...127).contains(b) { return 3 } // Tailscale / WireGuard CGNAT
+    return 4
+}
+
+func rankRemoteDesktopUdpCandidates(
+    _ candidates: [RemoteDesktopUdpCandidate],
+    allowLoopback: Bool = true,
+    maxCount: Int = 8
+) -> [RemoteDesktopUdpCandidate] {
+    var seen = Set<String>()
+    var ranked: [(candidate: RemoteDesktopUdpCandidate, rank: Int, order: Int)] = []
+    for (idx, cand) in candidates.enumerated() {
+        guard (1...65_535).contains(cand.port) else { continue }
+        let rawAddr = cand.address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let addr = rawAddr.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawAddr
+        guard !addr.isEmpty else { continue }
+        let rank: Int
+        if cand.family.lowercased() == "ipv4" || (!addr.contains(":") && addr.contains(".")) {
+            guard let ipv4Rank = classifyRemoteDesktopUdpIpv4(addr, allowLoopback: allowLoopback) else { continue }
+            rank = ipv4Rank
+        } else {
+            let lower = addr.lowercased()
+            if lower == "::" || lower.hasPrefix("fe80:") || lower.hasPrefix("ff") { continue }
+            if lower == "::1" && !allowLoopback { continue }
+            rank = 5
+        }
+        let family = rank <= 4 ? "ipv4" : "ipv6"
+        let key = "\(family)|\(addr)|\(cand.port)"
+        guard seen.insert(key).inserted else { continue }
+        ranked.append((RemoteDesktopUdpCandidate(address: addr, port: cand.port, family: family), rank, idx))
+    }
+    ranked.sort { lhs, rhs in
+        if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+        return lhs.order < rhs.order
+    }
+    return Array(ranked.prefix(maxCount).map(\.candidate))
+}
+
 final class RemoteDesktopUdpClient {
     private let queue = DispatchQueue(label: "com.orbis.remote-desktop.udp", qos: .userInteractive)
     private let reassembler = RemoteDesktopUdpReassembler()
@@ -1498,10 +1555,8 @@ final class RemoteDesktopUdpClient {
             self.markedActive = false
             self.reassembler.reset()
 
-            let sortedCandidates = offer.candidates.prefix(8).sorted { lhs, rhs in
-                if lhs.family != rhs.family { return lhs.family == "ipv4" }
-                return lhs.port < rhs.port
-            }
+            let sortedCandidates = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 8)
+            guard !sortedCandidates.isEmpty else { return }
 
             for candidate in sortedCandidates {
                 guard (1...65_535).contains(candidate.port),
@@ -1895,7 +1950,7 @@ final class RemoteDesktopVideoDecoder {
             let decodeStatus = VTDecompressionSessionDecodeFrame(
                 session,
                 sampleBuffer: sampleBuffer,
-                flags: [],
+                flags: [._1xRealTimePlayback],
                 infoFlagsOut: &infoFlags
             ) { status, _, imageBuffer, _, _ in
                 callbackStatus = status
@@ -2112,6 +2167,107 @@ final class RemoteDesktopVideoDecoder {
 
 // MARK: - MainActor Remote Desktop Session Controller
 
+/// Coalesces outbound `host.desktop.frame.ack` messages on `ctl` (`60/sec -> ~15/sec`) while
+/// sending the first ACK of a session and `requestKeyframe = true` (throttled 180ms) immediately.
+@MainActor
+final class RemoteDesktopAckCoalescer {
+    static let coalesceFrames = 4
+    static let coalesceMaxMs: Int64 = 50
+    static let pliMinIntervalMs: Int64 = 180
+
+    private let nowMs: () -> Int64
+    private let onEmitAck: (_ sessionId: String, _ lastSeq: Int, _ decodeMs: Double, _ requestKeyframe: Bool) -> Void
+
+    private var lastAckSessionId: String?
+    private var lastSentAtMs: Int64 = Int64.min / 2
+    private var lastPliAtMs: Int64 = Int64.min / 2
+    private var framesSinceLastAck = 0
+    private var pendingSessionId: String?
+    private var pendingSeq: Int = -1
+    private var pendingMaxDecodeMs: Double = 0
+    private var flushTask: Task<Void, Never>?
+
+    init(
+        nowMs: @escaping () -> Int64 = { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) },
+        onEmitAck: @escaping (_ sessionId: String, _ lastSeq: Int, _ decodeMs: Double, _ requestKeyframe: Bool) -> Void
+    ) {
+        self.nowMs = nowMs
+        self.onEmitAck = onEmitAck
+    }
+
+    func onFrameDecoded(sessionId: String, seq: Int, decodeMs: Double, requestKeyframe: Bool) {
+        let now = nowMs()
+        if let lastSid = lastAckSessionId, lastSid != sessionId {
+            reset()
+        }
+        if requestKeyframe {
+            if lastAckSessionId != sessionId || (now - lastPliAtMs) >= Self.pliMinIntervalMs {
+                flushTask?.cancel()
+                flushTask = nil
+                pendingSessionId = nil
+                framesSinceLastAck = 0
+                lastAckSessionId = sessionId
+                lastSentAtMs = now
+                lastPliAtMs = now
+                onEmitAck(sessionId, seq, decodeMs, true)
+            }
+            return
+        }
+
+        framesSinceLastAck += 1
+        let peakDecode = pendingSessionId == sessionId ? max(pendingMaxDecodeMs, decodeMs) : decodeMs
+        let isFirstOfSession = lastAckSessionId != sessionId
+        if isFirstOfSession || framesSinceLastAck >= Self.coalesceFrames || (now - lastSentAtMs) >= Self.coalesceMaxMs {
+            flushTask?.cancel()
+            flushTask = nil
+            pendingSessionId = nil
+            pendingMaxDecodeMs = 0
+            framesSinceLastAck = 0
+            lastAckSessionId = sessionId
+            lastSentAtMs = now
+            onEmitAck(sessionId, seq, peakDecode, false)
+        } else {
+            pendingSessionId = sessionId
+            pendingSeq = max(pendingSeq, seq)
+            pendingMaxDecodeMs = peakDecode
+            if flushTask == nil {
+                let waitMs = max(10, min(Self.coalesceMaxMs, Self.coalesceMaxMs - (now - lastSentAtMs)))
+                flushTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(waitMs))
+                    guard !Task.isCancelled else { return }
+                    self?.flushPending()
+                }
+            }
+        }
+    }
+
+    func flushPending() {
+        flushTask?.cancel()
+        flushTask = nil
+        guard let sid = pendingSessionId else { return }
+        let seq = pendingSeq
+        let dec = pendingMaxDecodeMs
+        pendingSessionId = nil
+        pendingMaxDecodeMs = 0
+        framesSinceLastAck = 0
+        lastAckSessionId = sid
+        lastSentAtMs = nowMs()
+        onEmitAck(sid, seq, dec, false)
+    }
+
+    func reset() {
+        flushTask?.cancel()
+        flushTask = nil
+        lastAckSessionId = nil
+        lastSentAtMs = Int64.min / 2
+        lastPliAtMs = Int64.min / 2
+        framesSinceLastAck = 0
+        pendingSessionId = nil
+        pendingSeq = -1
+        pendingMaxDecodeMs = 0
+    }
+}
+
 @MainActor
 final class RemoteDesktopController: ObservableObject {
     @Published private(set) var stateSnapshot: HostDesktopStateSnapshot?
@@ -2148,6 +2304,16 @@ final class RemoteDesktopController: ObservableObject {
 
     private let decoder = RemoteDesktopVideoDecoder()
     private let udpClient = RemoteDesktopUdpClient()
+    private lazy var ackCoalescer = RemoteDesktopAckCoalescer { [weak self] sessionId, lastSeq, decodeMs, requestKeyframe in
+        guard let self, self.activeSessionId == sessionId else { return }
+        let ack = buildHostDesktopFrameAckMessage(
+            sessionId: sessionId,
+            lastSeq: lastSeq,
+            decodeMs: decodeMs,
+            requestKeyframe: requestKeyframe ? true : nil
+        )
+        _ = self.send?(ack)
+    }
     private var pendingClipboardRequests: [String: String] = [:]
     private var clipboardFeedbackTask: Task<Void, Never>?
     private var pendingMoveDeltaX: Double = 0
@@ -2197,13 +2363,12 @@ final class RemoteDesktopController: ObservableObject {
         decoder.onFrameAck = { [weak self] sessionId, lastSeq, decodeMs, requestKeyframe in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionId == sessionId else { return }
-                let ack = buildHostDesktopFrameAckMessage(
+                self.ackCoalescer.onFrameDecoded(
                     sessionId: sessionId,
-                    lastSeq: lastSeq,
+                    seq: lastSeq,
                     decodeMs: decodeMs,
-                    requestKeyframe: requestKeyframe ? true : nil
+                    requestKeyframe: requestKeyframe
                 )
-                _ = self.send?(ack)
             }
         }
 
@@ -2272,6 +2437,7 @@ final class RemoteDesktopController: ObservableObject {
         udpDirectActive = false
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
+        ackCoalescer.reset()
         decoder.reset(sessionId: sessionId)
 
         let reqId = "host-desktop:start:" + UUID().uuidString
@@ -2306,6 +2472,7 @@ final class RemoteDesktopController: ObservableObject {
         dragLocked = false
         moveFlushTask?.cancel()
         moveFlushTask = nil
+        ackCoalescer.reset()
         pendingMoveDeltaX = 0
         pendingMoveDeltaY = 0
         pendingClipboardRequests.removeAll()

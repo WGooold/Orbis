@@ -65,7 +65,11 @@ private const val ORBU_CONTROL_HEADER_BYTES = 8
 private const val ORBU_MEDIA_HEADER_BYTES = 12
 private const val ORBU_NONCE_BYTES = 12
 private const val ORBU_TAG_BYTES = 16
-internal const val ORBU_MAX_ACTIVE_FRAMES = 8
+internal const val ORBU_MAX_ACTIVE_FRAMES = 16
+internal const val REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES = 32
+internal const val REMOTE_DESKTOP_ACK_COALESCE_FRAMES = 4
+internal const val REMOTE_DESKTOP_ACK_COALESCE_MAX_MS = 50L
+internal const val REMOTE_DESKTOP_PLI_MIN_INTERVAL_MS = 180L
 
 internal fun isRemoteDesktopTransferId(transferId: String): Boolean =
     transferId.startsWith(REMOTE_DESKTOP_TRANSFER_PREFIX)
@@ -834,16 +838,75 @@ internal class OrbuFrameReassembler(
     }
 }
 
+/**
+ * Classifies an IPv4 address for UDP P2P candidate discovery/probing, rejecting
+ * Clash/Mihomo/Surge Fake-IP virtual TUN (`198.18.0.0/15`), APIPA (`169.254.0.0/16`),
+ * unspecified (`0.0.0.0/8`), and multicast (`224.0.0.0/4`), and ranking LAN > Tailscale > Public.
+ */
+internal fun classifyRemoteDesktopUdpIpv4(address: String, allowLoopback: Boolean = false): Int? {
+    val parts = address.trim().split('.')
+    if (parts.size != 4) return null
+    val a = parts[0].toIntOrNull() ?: return null
+    val b = parts[1].toIntOrNull() ?: return null
+    val c = parts[2].toIntOrNull() ?: return null
+    val d = parts[3].toIntOrNull() ?: return null
+    if (a !in 0..255 || b !in 0..255 || c !in 0..255 || d !in 0..255) return null
+    if (a == 127) return if (allowLoopback) 0 else null
+    if (a == 0 || a >= 224) return null
+    if (a == 169 && b == 254) return null
+    if (a == 198 && (b == 18 || b == 19)) return null // Fake-IP proxy TUN (e.g., Meta 198.18.0.1)
+    if ((a == 192 && b == 168) || a == 10) return 1
+    if (a == 172 && b in 16..31) return 2
+    if (a == 100 && b in 64..127) return 3 // Tailscale / WireGuard CGNAT
+    return 4
+}
+
+internal fun rankRemoteDesktopUdpCandidates(
+    candidates: List<RemoteDesktopUdpCandidate>,
+    allowLoopback: Boolean,
+    maxCount: Int = 16,
+): List<RemoteDesktopUdpCandidate> {
+    data class Ranked(val candidate: RemoteDesktopUdpCandidate, val rank: Int, val order: Int)
+    val seen = HashSet<String>()
+    val ranked = ArrayList<Ranked>(candidates.size)
+    candidates.forEachIndexed { idx, cand ->
+        if (cand.port !in 1..65_535) return@forEachIndexed
+        val addr = cand.address.trim().substringBefore('%')
+        if (addr.isBlank()) return@forEachIndexed
+        val key = "${cand.family.lowercase()}|$addr|${cand.port}"
+        if (!seen.add(key)) return@forEachIndexed
+        val rank = if (cand.family.equals("ipv4", ignoreCase = true) || (!addr.contains(':') && addr.contains('.'))) {
+            classifyRemoteDesktopUdpIpv4(addr, allowLoopback = allowLoopback) ?: return@forEachIndexed
+        } else {
+            val lower = addr.lowercase()
+            if (lower == "::" || lower.startsWith("fe80:") || lower.startsWith("ff")) return@forEachIndexed
+            if (lower == "::1" && !allowLoopback) return@forEachIndexed
+            5
+        }
+        ranked.add(
+            Ranked(
+                candidate = cand.copy(address = addr, family = if (rank <= 4) "ipv4" else "ipv6"),
+                rank = rank,
+                order = idx,
+            ),
+        )
+    }
+    return ranked
+        .sortedWith(compareBy<Ranked> { it.rank }.thenBy { it.order })
+        .take(maxCount)
+        .map { it.candidate }
+}
+
 internal fun discoverLocalUdpCandidates(port: Int): List<RemoteDesktopUdpCandidate> {
     if (port !in 1..65_535) return emptyList()
-    val results = ArrayList<RemoteDesktopUdpCandidate>()
+    val rawCandidates = ArrayList<RemoteDesktopUdpCandidate>()
     val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return emptyList()
-    while (interfaces.hasMoreElements() && results.size < 16) {
+    while (interfaces.hasMoreElements() && rawCandidates.size < 32) {
         val nif = interfaces.nextElement() ?: continue
         val up = runCatching { nif.isUp && !nif.isLoopback }.getOrDefault(false)
         if (!up) continue
         val addrs = nif.inetAddresses
-        while (addrs.hasMoreElements() && results.size < 16) {
+        while (addrs.hasMoreElements() && rawCandidates.size < 32) {
             val addr = addrs.nextElement() ?: continue
             if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isLinkLocalAddress || addr.isMulticastAddress) {
                 continue
@@ -851,22 +914,19 @@ internal fun discoverLocalUdpCandidates(port: Int): List<RemoteDesktopUdpCandida
             when (addr) {
                 is Inet4Address -> {
                     val host = addr.hostAddress ?: continue
-                    if (results.none { it.address == host && it.port == port }) {
-                        results.add(RemoteDesktopUdpCandidate(address = host, port = port, family = "ipv4"))
-                    }
+                    rawCandidates.add(RemoteDesktopUdpCandidate(address = host, port = port, family = "ipv4"))
                 }
                 is Inet6Address -> {
                     val raw = addr.hostAddress ?: continue
                     val clean = raw.substringBefore('%')
-                    if (clean.isNotBlank() && results.none { it.address == clean && it.port == port }) {
-                        results.add(RemoteDesktopUdpCandidate(address = clean, port = port, family = "ipv6"))
+                    if (clean.isNotBlank()) {
+                        rawCandidates.add(RemoteDesktopUdpCandidate(address = clean, port = port, family = "ipv6"))
                     }
                 }
             }
         }
     }
-    // Prefer IPv4 LAN / Tailscale addresses first for widest NAT traversal compatibility.
-    return results.sortedBy { if (it.family == "ipv4") 0 else 1 }.take(16)
+    return rankRemoteDesktopUdpCandidates(rawCandidates, allowLoopback = false, maxCount = 16)
 }
 
 internal class RemoteDesktopUdpClient(
@@ -898,7 +958,8 @@ internal class RemoteDesktopUdpClient(
             val created = runCatching {
                 DatagramSocket(0).apply {
                     reuseAddress = true
-                    runCatching { receiveBufferSize = 1024 * 1024 }
+                    runCatching { receiveBufferSize = 2 * 1024 * 1024 }
+                    runCatching { sendBufferSize = 512 * 1024 }
                 }
             }.getOrNull() ?: return emptyList()
             socket = created
@@ -927,8 +988,9 @@ internal class RemoteDesktopUdpClient(
             reassembler.clear()
             probeJob?.cancel()
             val currentSock = socket ?: return
+            val filteredCandidates = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback = true, maxCount = 16)
             probeJob = scope.launch(Dispatchers.IO) {
-                val resolved = offer.candidates.mapNotNull { cand ->
+                val resolved = filteredCandidates.mapNotNull { cand ->
                     runCatching {
                         InetSocketAddress(InetAddress.getByName(cand.address), cand.port)
                     }.getOrNull()
@@ -1097,6 +1159,7 @@ internal class RemoteDesktopDecoder(
     private var configuredHeight = 0
     private var cachedSps: ByteArray? = null
     private var cachedPps: ByteArray? = null
+    private var pendingSurfaceKeyframe: RemoteDesktopMediaFrame? = null
     private var configuredSps: ByteArray? = null
     private var configuredPps: ByteArray? = null
     private var waitingForKeyframe = true
@@ -1112,6 +1175,7 @@ internal class RemoteDesktopDecoder(
             activeSessionId = sessionId
             cachedSps = null
             cachedPps = null
+            pendingSurfaceKeyframe = null
             waitingForKeyframe = true
             lastProcessedSeq = -1L
             lastDecodedH264Seq = -1L
@@ -1131,8 +1195,16 @@ internal class RemoteDesktopDecoder(
             waitingForKeyframe = true
             lastDecodedH264Seq = -1L
             val sid = activeSessionId
-            if (nextSurface != null && nextSurface.isValid && sid != null && lastProcessedSeq >= 0L) {
-                onFrameAck(sid, lastProcessedSeq, 0.0, true)
+            if (nextSurface != null && nextSurface.isValid && sid != null) {
+                val cachedKf = pendingSurfaceKeyframe
+                pendingSurfaceKeyframe = null
+                if (cachedKf != null && cachedKf.seq == lastProcessedSeq) {
+                    // Surface finished attaching right after initial IDR arrived -> decode cached IDR immediately!
+                    lastProcessedSeq = cachedKf.seq - 1L
+                    decodeInternal(sid, cachedKf)
+                } else if (lastProcessedSeq >= 0L) {
+                    onFrameAck(sid, lastProcessedSeq, 0.0, true)
+                }
             }
         }
     }
@@ -1140,8 +1212,8 @@ internal class RemoteDesktopDecoder(
     fun submitFrame(sessionId: String, frame: RemoteDesktopMediaFrame) {
         if (closed.get()) return
         val pending = queuedTasks.incrementAndGet()
-        if (pending > 6 && !frame.keyframe && frame.codec == "h264") {
-            // Prevent queue bloat under burst arrival; decoder will detect seq gap and request IDR.
+        if (pending > REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES && !frame.keyframe && frame.codec == "h264") {
+            // Absorb normal 60fps Wi-Fi frame bursts; only shed when queue exceeds ~530ms of backlog.
             queuedTasks.decrementAndGet()
             return
         }
@@ -1203,10 +1275,14 @@ internal class RemoteDesktopDecoder(
         val sps = cachedSps
         val pps = cachedPps
         if (targetSurface == null || !targetSurface.isValid || sps == null || pps == null) {
+            if (frame.keyframe && sps != null && pps != null) {
+                pendingSurfaceKeyframe = frame
+            }
             waitingForKeyframe = true
             onFrameAck(sessionId, frame.seq, 0.0, true)
             return
         }
+        pendingSurfaceKeyframe = null
 
         val t0 = SystemClock.elapsedRealtimeNanos()
         try {
@@ -1305,6 +1381,14 @@ internal class RemoteDesktopDecoder(
                         setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     }
                     setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                    // Hardware VPU zero-reorder-buffer hints (Qualcomm / Kirin / MediaTek / Exynos):
+                    setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.qti-ext-dec-picture-order.enable", 1)
+                    setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+                    setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1)
+                    setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+                    setInteger("vendor.low-latency.enable", 1)
                 }
             }
 
@@ -1931,6 +2015,119 @@ internal fun cursorMatchesActiveDisplay(
     return true
 }
 
+/**
+ * Coalesces outbound `host.desktop.frame.ack` messages on `ctl` (`60/sec -> ~15/sec`) so
+ * ACK control traffic never contends with 60Hz pointer input, while delivering the very first
+ * frame ACK of a session and PLI (`requestKeyframe = true`, throttled 180ms) with 0ms delay.
+ */
+internal class RemoteDesktopAckCoalescer(
+    private val scope: CoroutineScope,
+    private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val onEmitAck: (sessionId: String, lastSeq: Long, decodeMs: Double, requestKeyframe: Boolean) -> Unit,
+) {
+    private val lock = Any()
+    private var lastAckSessionId: String? = null
+    private var lastSentAtMs: Long = Long.MIN_VALUE / 2
+    private var lastPliAtMs: Long = Long.MIN_VALUE / 2
+    private var framesSinceLastAck = 0
+    private var pendingSessionId: String? = null
+    private var pendingSeq: Long = -1L
+    private var pendingMaxDecodeMs: Double = 0.0
+    private var flushJob: Job? = null
+
+    fun onFrameDecoded(sessionId: String, seq: Long, decodeMs: Double, requestKeyframe: Boolean) {
+        var emitNow: Triple<Long, Double, Boolean>? = null
+        synchronized(lock) {
+            val now = nowMs()
+            if (lastAckSessionId != null && lastAckSessionId != sessionId) {
+                clearLocked()
+            }
+            if (requestKeyframe) {
+                if (lastAckSessionId != sessionId || now - lastPliAtMs >= REMOTE_DESKTOP_PLI_MIN_INTERVAL_MS) {
+                    flushJob?.cancel()
+                    flushJob = null
+                    pendingSessionId = null
+                    framesSinceLastAck = 0
+                    lastAckSessionId = sessionId
+                    lastSentAtMs = now
+                    lastPliAtMs = now
+                    emitNow = Triple(seq, decodeMs, true)
+                }
+                return@synchronized
+            }
+
+            framesSinceLastAck += 1
+            val peakDecode = if (pendingSessionId == sessionId) maxOf(pendingMaxDecodeMs, decodeMs) else decodeMs
+            val isFirstOfSession = lastAckSessionId != sessionId
+            if (
+                isFirstOfSession ||
+                framesSinceLastAck >= REMOTE_DESKTOP_ACK_COALESCE_FRAMES ||
+                now - lastSentAtMs >= REMOTE_DESKTOP_ACK_COALESCE_MAX_MS
+            ) {
+                flushJob?.cancel()
+                flushJob = null
+                pendingSessionId = null
+                pendingMaxDecodeMs = 0.0
+                framesSinceLastAck = 0
+                lastAckSessionId = sessionId
+                lastSentAtMs = now
+                emitNow = Triple(seq, peakDecode, false)
+            } else {
+                pendingSessionId = sessionId
+                pendingSeq = maxOf(pendingSeq, seq)
+                pendingMaxDecodeMs = peakDecode
+                if (flushJob?.isActive != true) {
+                    val waitMs = (REMOTE_DESKTOP_ACK_COALESCE_MAX_MS - (now - lastSentAtMs)).coerceIn(10L, REMOTE_DESKTOP_ACK_COALESCE_MAX_MS)
+                    flushJob = scope.launch {
+                        delay(waitMs)
+                        flushPending()
+                    }
+                }
+            }
+        }
+        emitNow?.let { (s, d, kf) ->
+            onEmitAck(sessionId, s, d, kf)
+        }
+    }
+
+    fun flushPending() {
+        var toFlush: Triple<String, Long, Double>? = null
+        synchronized(lock) {
+            val sid = pendingSessionId ?: return@synchronized
+            val seq = pendingSeq
+            val dec = pendingMaxDecodeMs
+            pendingSessionId = null
+            pendingMaxDecodeMs = 0.0
+            framesSinceLastAck = 0
+            lastAckSessionId = sid
+            lastSentAtMs = nowMs()
+            flushJob = null
+            toFlush = Triple(sid, seq, dec)
+        }
+        toFlush?.let { (sid, seq, dec) ->
+            onEmitAck(sid, seq, dec, false)
+        }
+    }
+
+    fun reset() {
+        synchronized(lock) {
+            clearLocked()
+        }
+    }
+
+    private fun clearLocked() {
+        flushJob?.cancel()
+        flushJob = null
+        lastAckSessionId = null
+        lastSentAtMs = Long.MIN_VALUE / 2
+        lastPliAtMs = Long.MIN_VALUE / 2
+        framesSinceLastAck = 0
+        pendingSessionId = null
+        pendingSeq = -1L
+        pendingMaxDecodeMs = 0.0
+    }
+}
+
 internal class RemoteDesktopController(
     private val scope: CoroutineScope,
     val hostId: String,
@@ -1974,8 +2171,9 @@ internal class RemoteDesktopController(
     @Volatile private var screenOpen = false
     @Volatile private var udpClient: RemoteDesktopUdpClient? = null
 
-    private val decoder = RemoteDesktopDecoder(
-        onFrameAck = { sid, seq, decodeMs, reqKeyframe ->
+    private val ackCoalescer = RemoteDesktopAckCoalescer(
+        scope = scope,
+        onEmitAck = { sid, seq, decodeMs, reqKeyframe ->
             sendControl(
                 buildHostDesktopFrameAckPayload(
                     sessionId = sid,
@@ -1984,6 +2182,12 @@ internal class RemoteDesktopController(
                     requestKeyframe = reqKeyframe.takeIf { it },
                 ),
             )
+        },
+    )
+
+    private val decoder = RemoteDesktopDecoder(
+        onFrameAck = { sid, seq, decodeMs, reqKeyframe ->
+            ackCoalescer.onFrameDecoded(sid, seq, decodeMs, reqKeyframe)
         },
         onVideoGeometry = { width, height, codec ->
             mutableUi.update { current ->
@@ -2048,6 +2252,7 @@ internal class RemoteDesktopController(
         val displayId = current.selectedDisplayId
 
         closeUdpInternal()
+        ackCoalescer.reset()
         resetPendingMoveInternal(resetActivity = true)
         decoder.resetForSession(sessionId)
         mutableCursor.value = null
@@ -2128,6 +2333,7 @@ internal class RemoteDesktopController(
             }
         }
         closeUdpInternal()
+        ackCoalescer.reset()
         resetPendingMoveInternal(resetActivity = true)
         decoder.resetForSession(null)
         mutableCursor.value = null
