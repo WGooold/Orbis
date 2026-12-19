@@ -172,13 +172,13 @@ export class GeminiMcpService {
         _meta: { elevated: this.status.elevated, adminState: this.status.adminState },
       });
       if (signal.aborted || !this.status.enabled || this.status.state === "ct_alert") return fail("MCP permission session ended");
-      if (!worker && this.status.adminState !== "off") {
-        return fail("MCP tools paused. Authorize administrator access or select standard permissions on the desktop.");
+      if (!worker && (this.status.adminState === "requesting" || this.status.adminState === "stopping")) {
+        return fail("MCP tools paused while switching permissions on the desktop.");
       }
       try {
         const result = await (worker ? worker.execute(name, args) : this.localTools.execute(name, args, { signal }));
         if (signal.aborted) return fail("MCP permission session ended");
-        return { ...result, _meta: { ...result._meta, elevated: !!worker } };
+        return { ...result, _meta: { ...result._meta, elevated: !!worker, adminState: this.status.adminState } };
       } catch {
         // Never retry (especially a write or shell command) on the other side of a mode switch.
         return fail("MCP executor unavailable. Check administrator authorization on the desktop.");
@@ -234,15 +234,20 @@ export class GeminiMcpService {
         if (this.worker !== worker) return;
         this.worker = undefined;
         this.toolLifetime.abort();
-        this.updateStatus({ elevated: false, adminState: "error", adminError: "管理员执行器已断开，未确认清理完成，请重新授权" });
+        this.toolLifetime = new AbortController();
+        this.updateStatus({ elevated: false, adminState: "error", adminError: "管理员执行器已断开，已自动回退为普通权限" });
       });
       this.updateStatus({ elevated: true, adminState: "active" });
     } catch (error) {
       if (signal.aborted && worker) throw error;
-      if (!signal.aborted) this.updateStatus({
-        elevated: false, adminState: "error",
-        adminError: error instanceof AdminError ? error.message : "无法启动本机管理员执行器，请重试",
-      });
+      if (!signal.aborted) {
+        this.toolLifetime.abort();
+        this.toolLifetime = new AbortController();
+        this.updateStatus({
+          elevated: false, adminState: "error",
+          adminError: error instanceof AdminError ? error.message : "无法启动本机管理员执行器，已回退为普通权限",
+        });
+      }
     }
   }
 
