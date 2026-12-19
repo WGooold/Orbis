@@ -585,6 +585,7 @@ private struct NavigationRoot: View, Equatable {
                             store: store,
                             onHistory: { push(.history) },
                             onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
+                            onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } },
                             onOpenFilePreview: { id in push(.filePreview(id)) },
                             onOpenWorkerItem: { item in openBotWorkerItem(item) },
                             onOpenDirectRuntime: { rt in openRuntime(rt) },
@@ -651,7 +652,8 @@ private struct NavigationRoot: View, Equatable {
             let entry = navigation.entries.last(where: { $0.page == .chat })?.id
             if facts.runtime != nil,
                let chat = ChatView(model: store.chatScreens, onBack: back, onHistory: { push(.history) },
-                   onDownloads: { push(.downloads) }, onReturnToNewSession: { openRecoveredSessionDraft(from: entry) }) {
+                   onDownloads: { push(.downloads) }, onReturnToNewSession: { openRecoveredSessionDraft(from: entry) },
+                   onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } }) {
                 chat
                     .environment(\.openChatFilePreview, { id in push(.filePreview(id)) })
                     .id(facts.target.pageIdentity)

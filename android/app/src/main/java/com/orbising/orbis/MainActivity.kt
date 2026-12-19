@@ -673,6 +673,7 @@ internal fun RemoteApp(
                             onAbandonLaunch = { openNewSessionDraft(it) },
                             onOpenBotSettings = { model.refreshHostBot(); botSettingsOpen = true },
                             onOpenDownloads = { cancelLaunchIntro(); allDownloadsOpen = true },
+                            onOpenRemoteDesktop = { cancelLaunchIntro(); remoteDesktopOpen = true },
                             onOpenWorkerItem = ::openBotWorkerItem,
                             onOpenDirectRuntime = ::openDirectRuntime,
                             onOpenExternalSession = ::openBotExternalSession,
@@ -967,6 +968,7 @@ internal fun RemoteApp(
                                     state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
                                     ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
                                         onAbandonLaunch = { openNewSessionDraft(it) },
+                                        onOpenRemoteDesktop = { remoteDesktopOpen = true },
                                         onBackOverride = ::returnFromChatOverlay)
                                 }
                                 HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
@@ -1074,11 +1076,11 @@ internal fun resolveHomeOverlayLayers(
     val top = when {
         launchIntroActive -> null
         addingHost -> HomeOverlay.Pairing
+        remoteDesktopOpen -> HomeOverlay.RemoteDesktop
         hasOfflineHistory -> HomeOverlay.OfflineHistory
         presentChatOverlay -> HomeOverlay.Chat
         allDownloadsOpen -> HomeOverlay.Downloads
         resourcesOpen -> HomeOverlay.Resources
-        remoteDesktopOpen -> HomeOverlay.RemoteDesktop
         else -> null
     }
     return HomeOverlayLayers(base = base, top = top)
@@ -2181,6 +2183,7 @@ internal fun ChatScreen(
     onOpenBotDrawer: (() -> Unit)? = null,
     showBotDrawerButton: Boolean = false,
     onOpenWorkbench: () -> Unit = {},
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     onBackOverride: (() -> Unit)? = null,
 ) {
     val runtimeId = overrideRuntimeId ?: state.selectedRuntimeId ?: return
@@ -3078,6 +3081,7 @@ internal fun ChatScreen(
                     onOpenModelConfig = if (ownsComposer && state.runtimes[runtimeId] != null) { { modelConfigurationOpen = true } } else null,
                     onOpenBotSettings = onOpenBotSettings,
                     onOpenWorkbench = onOpenWorkbench,
+                    onOpenRemoteDesktop = onOpenRemoteDesktop,
                     onToggleSharedWorkspace = if (state.supportsSharedWorkspace) {
                         {
                             sharedWorkspaceUnreadBadge = false
@@ -3145,6 +3149,15 @@ internal fun ChatScreen(
                     )
                 },
                 actions = {
+                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                        NeumorphIconButton(
+                            onClick = onOpenRemoteDesktop,
+                            icon = OrbisSymbols.Computer,
+                            contentDescription = L10n.tr("远程桌面"),
+                            size = 40.dp,
+                            modifier = Modifier.testTag("chat-remote-desktop"),
+                        )
+                    }
                     if (state.supportsSharedWorkspace) {
                         Box {
                             NeumorphIconButton(

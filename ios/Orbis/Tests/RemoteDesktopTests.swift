@@ -602,6 +602,41 @@ struct RemoteDesktopTests {
         #expect(textEv["kind"] as? String == "text")
         #expect(textEv["text"] as? String == phrase)
 
+        // Direct keyboard sticky shortcut (Ctrl + C -> key press "c") and multiline Enter streaming
+        store.remoteDesktop.toggleModifier(.ctrl)
+        store.remoteDesktop.sendText("C")
+        #expect(store.remoteDesktop.stickyModifiers.isEmpty)
+        let ctrlCMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.input" })
+        let ctrlCEv = try #require((ctrlCMsg["events"] as? [[String: Any]])?.first)
+        #expect(ctrlCEv["kind"] as? String == "key")
+        #expect(ctrlCEv["key"] as? String == "c")
+        #expect(ctrlCEv["modifiers"] as? [String] == ["ctrl"])
+
+        let beforeMultilineCount = transport.sent.count
+        store.remoteDesktop.sendText("你好\n世界")
+        let multilineInputs = transport.sent.dropFirst(beforeMultilineCount).filter { $0["type"] as? String == "host.desktop.input" }
+        #expect(multilineInputs.count == 3)
+        let firstSeg = try #require((multilineInputs[0]["events"] as? [[String: Any]])?.first)
+        let enterSeg = try #require((multilineInputs[1]["events"] as? [[String: Any]])?.first)
+        let secondSeg = try #require((multilineInputs[2]["events"] as? [[String: Any]])?.first)
+        #expect(firstSeg["text"] as? String == "你好")
+        #expect(enterSeg["kind"] as? String == "key" && enterSeg["key"] as? String == "Enter")
+        #expect(secondSeg["text"] as? String == "世界")
+
+        // Drag Lock toggle (left mouse down -> left mouse up) & auto-release on control disable
+        #expect(!store.remoteDesktop.dragLocked)
+        store.remoteDesktop.toggleDragLock()
+        #expect(store.remoteDesktop.dragLocked)
+        let dragDownMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.input" })
+        let dragDownEv = try #require((dragDownMsg["events"] as? [[String: Any]])?.first)
+        #expect(dragDownEv["action"] as? String == "down" && dragDownEv["button"] as? String == "left")
+
+        store.remoteDesktop.toggleDragLock()
+        #expect(!store.remoteDesktop.dragLocked)
+        let dragUpMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.input" })
+        let dragUpEv = try #require((dragUpMsg["events"] as? [[String: Any]])?.first)
+        #expect(dragUpEv["action"] as? String == "up" && dragUpEv["button"] as? String == "left")
+
         // Clipboard read & write sync
         #expect(store.remoteDesktop.writeHostClipboardFromSystem())
         let writeClip = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.clipboard" })

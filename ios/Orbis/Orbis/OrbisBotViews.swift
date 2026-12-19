@@ -476,6 +476,7 @@ private struct BotChatMenu: View {
     let onOpenSettings: () -> Void
     let onDownloads: () -> Void
     var onHistory: (() -> Void)? = nil
+    var onRemoteDesktop: (() -> Void)? = nil
     @Environment(\.sharedWorkspacePresentation) private var workspace
     @Environment(\.downloadFlight) private var downloadFlight
     @State private var historyOpen = false
@@ -489,6 +490,13 @@ private struct BotChatMenu: View {
                     onOpenSettings()
                 }
             ]
+            if store.supportsRemoteDesktop, let onRemoteDesktop {
+                items.append(OrbisMenuItem(title: L10n.tr("远程桌面"), symbol: "desktopcomputer",
+                                           disabled: !secured, identifier: "orbis-bot-remote-desktop-menu") {
+                    guard secured else { return }
+                    onRemoteDesktop()
+                })
+            }
             if let workspace, store.activeConnection.supportsSharedWorkspace {
                 items.append(OrbisMenuItem(title: L10n.tr("工作区"), symbol: "folder",
                                            checked: workspace.isOpen, disabled: !secured,
@@ -619,6 +627,7 @@ struct OrbisBotTopBar: View {
     let onOpenWorkbench: () -> Void
     let onDownloads: () -> Void
     var onHistory: (() -> Void)? = nil
+    var onRemoteDesktop: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
 
@@ -767,8 +776,14 @@ struct OrbisBotTopBar: View {
                 actions: liveActions,
                 onOpenSettings: onOpenSettings,
                 onDownloads: onDownloads,
-                onHistory: onHistory
+                onHistory: onHistory,
+                onRemoteDesktop: onRemoteDesktop
             )
+            if store.supportsRemoteDesktop, let onRemoteDesktop {
+                OrbisIconButton(symbol: "desktopcomputer", label: L10n.tr("远程桌面"), action: onRemoteDesktop)
+                    .disabled(store.connection != .secured)
+                    .accessibilityIdentifier("orbis-bot-remote-desktop")
+            }
             ZStack(alignment: .topTrailing) {
                 let activeTint: Color? = personal ? palette.warning : (count > 0 ? palette.accent : nil)
                 OrbisIconButton(symbol: "square.grid.2x2", label: L10n.tr("打开工作台"), tint: activeTint, action: onOpenWorkbench)
@@ -3361,6 +3376,7 @@ struct OrbisBotWorkspaceView: View {
     @ObservedObject var store: OrbisStore
     let onHistory: () -> Void
     let onDownloads: () -> Void
+    var onRemoteDesktop: (() -> Void)? = nil
     let onOpenFilePreview: (UUID) -> Void
     let onOpenWorkerItem: (BotDispatchItemUi) -> Void
     var onOpenDirectRuntime: (RuntimeSummary) -> Void = { _ in }
@@ -3407,7 +3423,8 @@ struct OrbisBotWorkspaceView: View {
                 store.refreshHostBot()
                 settingsOpen = true
             }, onOpenDrawer: onOpenDrawer, showDrawerButton: showDrawerButton,
-               onOpenWorkbench: { navigate(.workbench) }, onDownloads: onDownloads, onHistory: onHistory)
+               onOpenWorkbench: { navigate(.workbench) }, onDownloads: onDownloads,
+               onHistory: onHistory, onRemoteDesktop: onRemoteDesktop)
             OrbisBotConnectionStrip(store: store, palette: palette)
         }
     }
@@ -3440,6 +3457,7 @@ struct OrbisBotWorkspaceView: View {
             guard let rt = boundBotRuntime,
                   let chat = ChatView(model: store.chatScreens, onBack: {}, onHistory: onHistory,
                                       onDownloads: onDownloads, onReturnToNewSession: {},
+                                      onRemoteDesktop: onRemoteDesktop,
                                       customTopBar: AnyView(header(runtime: rt, palette: palette))) else {
                 return nil
             }

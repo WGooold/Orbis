@@ -1734,6 +1734,7 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var isStarting = false
     @Published private(set) var isStreaming = false
     @Published private(set) var controlEnabled = false
+    @Published private(set) var dragLocked = false
     @Published private(set) var quality: RemoteDesktopQualityPreset = .auto
     @Published private(set) var pointerMode: RemoteDesktopPointerMode = .trackpad
     @Published private(set) var stickyModifiers = RemoteDesktopStickyModifiers()
@@ -1875,6 +1876,7 @@ final class RemoteDesktopController: ObservableObject {
         activeSessionId = sessionId
         selectedDisplayId = chosenDisplay
         controlEnabled = false // Security invariant (ADR-0117 §6): always start in View-Only mode.
+        dragLocked = false
         stickyModifiers.clear()
         statusError = nil
         endedReason = nil
@@ -1905,6 +1907,17 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func stopSession(sendStop: Bool = true) {
+        if dragLocked, controlEnabled, let sessionId = activeSessionId, sendStop {
+            let upEv: RemoteDesktopInputEvent = .mouse(
+                action: "up",
+                button: "left",
+                displayId: activeDisplay?.id,
+                normX: localCursorNormX,
+                normY: localCursorNormY
+            )
+            _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [upEv]))
+        }
+        dragLocked = false
         moveFlushTask?.cancel()
         moveFlushTask = nil
         pendingMoveDeltaX = 0
@@ -1988,6 +2001,9 @@ final class RemoteDesktopController: ObservableObject {
                 statusError = nil
             }
         } else {
+            if dragLocked {
+                setDragLocked(false)
+            }
             stickyModifiers.clear()
             pendingMoveDeltaX = 0
             pendingMoveDeltaY = 0
@@ -2005,7 +2021,30 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func setPointerMode(_ mode: RemoteDesktopPointerMode) {
+        if pointerMode != mode && dragLocked {
+            setDragLocked(false)
+        }
         pointerMode = mode
+    }
+
+    func setDragLocked(_ locked: Bool) {
+        if locked {
+            guard controlEnabled, activeSessionId != nil else { return }
+            if dragLocked { return }
+            dragLocked = true
+            sendMouseDragEvent(action: "down", button: "left")
+        } else {
+            guard dragLocked else { return }
+            dragLocked = false
+            if controlEnabled && activeSessionId != nil {
+                flushPendingTrackpadMove()
+                sendMouseDragEvent(action: "up", button: "left")
+            }
+        }
+    }
+
+    func toggleDragLock() {
+        setDragLocked(!dragLocked)
     }
 
     func toggleModifier(_ modifier: RemoteDesktopModifier) {
@@ -2190,17 +2229,35 @@ final class RemoteDesktopController: ObservableObject {
         guard controlEnabled, let sessionId = activeSessionId, !text.isEmpty else { return }
         if !stickyModifiers.isEmpty,
            text.count == 1,
+           let scalar = text.unicodeScalars.first,
+           scalar.value >= 0x20, scalar.value <= 0x7e,
            stickyModifiers.isArmed(.ctrl) || stickyModifiers.isArmed(.alt) || stickyModifiers.isArmed(.meta) {
             sendKeyPress(text.lowercased())
             return
         }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        if normalized == "\n" {
+            sendKeyPress("Enter")
+            return
+        }
         stickyModifiers.clear()
-        let events = buildRemoteDesktopTextEvents(text)
-        var offset = 0
-        while offset < events.count {
-            let end = min(events.count, offset + 32)
-            _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: Array(events[offset..<end])))
-            offset = end
+        let lines = normalized.components(separatedBy: "\n")
+        for (idx, segment) in lines.enumerated() {
+            if !segment.isEmpty {
+                let events = buildRemoteDesktopTextEvents(segment)
+                var offset = 0
+                while offset < events.count {
+                    let end = min(events.count, offset + 32)
+                    _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: Array(events[offset..<end])))
+                    offset = end
+                }
+            }
+            if idx < lines.count - 1 {
+                let enterEv: RemoteDesktopInputEvent = .key(action: "press", key: "Enter")
+                _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [enterEv]))
+            }
         }
     }
 
@@ -2283,6 +2340,7 @@ final class RemoteDesktopController: ObservableObject {
 
         if controlEnabled && !snapshot.policy.allowInput {
             controlEnabled = false
+            dragLocked = false
             stickyModifiers.clear()
         }
 
@@ -2308,6 +2366,7 @@ final class RemoteDesktopController: ObservableObject {
         isStarting = false
         isStreaming = false
         controlEnabled = false
+        dragLocked = false
         stickyModifiers.clear()
         endedReason = ended.reason
         if let err = ended.error, !err.isEmpty {

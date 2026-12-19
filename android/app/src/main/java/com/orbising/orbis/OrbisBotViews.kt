@@ -849,6 +849,7 @@ internal fun OrbisBotTopBar(
     onOpenModelConfig: (() -> Unit)? = null,
     onOpenBotSettings: () -> Unit,
     onOpenWorkbench: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     onToggleSharedWorkspace: (() -> Unit)? = null,
     sharedWorkspaceOpen: Boolean = false,
     sharedWorkspaceUnread: Boolean = false,
@@ -1111,8 +1112,31 @@ internal fun OrbisBotTopBar(
                                     modifier = Modifier.testTag("orbis-bot-workspace-btn"),
                                 )
                             }
+                            if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                                NeumorphMenuItem(
+                                    text = { Text(L10n.tr("远程桌面"), color = palette.ink, fontWeight = FontWeight.Medium) },
+                                    enabled = state.e2eReady,
+                                    onClick = {
+                                        actionsMenuOpen = false
+                                        onOpenRemoteDesktop()
+                                    },
+                                    leadingIcon = {
+                                        Icon(OrbisSymbols.Computer, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                                    },
+                                    modifier = Modifier.testTag("orbis-bot-remote-desktop-menu"),
+                                )
+                            }
                             sessionMenuItems { actionsMenuOpen = false }
                         }
+                    }
+                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                        NeumorphIconButton(
+                            onClick = onOpenRemoteDesktop,
+                            icon = OrbisSymbols.Computer,
+                            contentDescription = L10n.tr("远程桌面"),
+                            size = 40.dp,
+                            modifier = Modifier.testTag("orbis-bot-remote-desktop"),
+                        )
                     }
                     val hint = when {
                         personal -> L10n.tr("工作台 {0} 项待确认", count)
@@ -3884,6 +3908,7 @@ internal fun OrbisBotWorkspaceScreen(
     onAbandonLaunch: (String) -> Unit = {},
     onOpenBotSettings: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit,
     onOpenDirectRuntime: (RuntimeSummary) -> Unit = {},
     onOpenExternalSession: ((String) -> Unit)? = null,
@@ -3981,10 +4006,11 @@ internal fun OrbisBotWorkspaceScreen(
                             onOpenBotDrawer = onOpenDrawer,
                             showBotDrawerButton = showDrawerButton,
                             onOpenWorkbench = onOpenWorkbench,
+                            onOpenRemoteDesktop = onOpenRemoteDesktop,
                         )
                     }
                 } else {
-                    OrbisBotColdChat(state, model, activeBotRuntime, phase, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton, onOpenDownloads)
+                    OrbisBotColdChat(state, model, activeBotRuntime, phase, onOpenBotSettings, onOpenWorkbench, onOpenDrawer, showDrawerButton, onOpenDownloads, onOpenRemoteDesktop)
                 }
             }
         }
@@ -4002,6 +4028,7 @@ private fun OrbisBotColdChat(
     onOpenDrawer: (() -> Unit)?,
     showDrawerButton: Boolean,
     onOpenDownloads: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
 ) {
     val palette = LocalOrbisPalette.current
     val snap = state.botSnapshot
@@ -4064,6 +4091,7 @@ private fun OrbisBotColdChat(
                             }
                         },
                         onOpenBotSettings = onOpenBotSettings,
+                        onOpenRemoteDesktop = onOpenRemoteDesktop,
                         onSelectBot = { model.selectHostBot(it) },
                         onCreateBot = { n, a, dirs, engine -> model.createHostBot(name = n, avatarId = a, projectDirs = dirs, engineKind = engine) },
                         onOpenDrawer = onOpenDrawer,

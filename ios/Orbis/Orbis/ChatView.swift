@@ -72,6 +72,7 @@ struct ChatView: View {
     let onHistory: () -> Void
     let onDownloads: () -> Void
     let onReturnToNewSession: () -> Void
+    let onRemoteDesktop: (() -> Void)?
     let customTopBar: AnyView?
     @State private var sendFlight = MessageSendFlight()
     @State private var downloadFlight = DownloadFlight()
@@ -95,11 +96,13 @@ struct ChatView: View {
 
     init?(model: ChatScreenModel, onBack: @escaping () -> Void, onHistory: @escaping () -> Void,
           onDownloads: @escaping () -> Void, onReturnToNewSession: @escaping () -> Void,
+          onRemoteDesktop: (() -> Void)? = nil,
           customTopBar: AnyView? = nil) {
         let actions = model.actions
         guard let runtime = actions.runtime else { return nil }
         self.model = model; self.actions = actions; fallbackRuntime = runtime
         self.onBack = onBack; self.onHistory = onHistory; self.onDownloads = onDownloads; self.onReturnToNewSession = onReturnToNewSession
+        self.onRemoteDesktop = onRemoteDesktop
         self.customTopBar = customTopBar
     }
     var body: some View {
@@ -130,7 +133,8 @@ struct ChatView: View {
                         } else {
                             ChatHeaderView(model: model, actions: actions, fallbackRuntime: fallbackRuntime,
                                            composerFocus: composerFocus, downloadFlight: downloadFlight,
-                                           onBack: onBack, onHistory: onHistory, onDownloads: onDownloads).equatable()
+                                           onBack: onBack, onHistory: onHistory, onDownloads: onDownloads,
+                                           onRemoteDesktop: onRemoteDesktop).equatable()
                         }
                     }
                         .opacity(headerVisible ? 1 : 0)

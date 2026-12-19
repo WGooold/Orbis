@@ -45,15 +45,14 @@ private struct RemoteDesktopSessionContent: View {
 
     @State private var zoomScale: CGFloat
     @State private var resetZoomToken: Int = 0
-    @State private var keyboardBarVisible: Bool
-    @State private var fullscreenKeysVisible: Bool
-    @State private var unicodeTextDraft = ""
+    @State private var directKeyboardActive: Bool
+    @State private var composingPreview = ""
+    @State private var wheelModeLocked = false
     @State private var immersiveRequested: Bool
     @State private var hudVisible: Bool
     @State private var hudAutoHideTask: Task<Void, Never>?
     @State private var settingsSheetOpen: Bool
     @State private var gestureGuideVisible: Bool
-    @FocusState private var unicodeInputFocused: Bool
 
     init(
         store: OrbisStore,
@@ -75,8 +74,7 @@ private struct RemoteDesktopSessionContent: View {
         _settingsSheetOpen = State(initialValue: initialSettingsOpen)
         _gestureGuideVisible = State(initialValue: initialGesturesOpen)
         _hudVisible = State(initialValue: initialHudVisible)
-        _keyboardBarVisible = State(initialValue: initialKeysVisible)
-        _fullscreenKeysVisible = State(initialValue: initialKeysVisible)
+        _directKeyboardActive = State(initialValue: initialKeysVisible)
         _zoomScale = State(initialValue: initialZoomScale)
     }
 
@@ -111,6 +109,24 @@ private struct RemoteDesktopSessionContent: View {
             let isImmersive = isLandscape || immersiveRequested
 
             ZStack {
+                RemoteDesktopDirectImeProxy(
+                    isFocused: Binding(
+                        get: { directKeyboardActive && desktop.controlEnabled && connected && desktopSupported },
+                        set: { next in
+                            directKeyboardActive = next
+                            if !next { composingPreview = "" }
+                        }
+                    ),
+                    onCommitText: { text in desktop.sendText(text) },
+                    onBackspace: { desktop.sendKeyPress("Backspace") },
+                    onPressKey: { key in desktop.sendKeyPress(key) },
+                    onComposingChanged: { preview in composingPreview = preview }
+                )
+                .frame(width: 1, height: 1)
+                .opacity(0.01)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+
                 if isImmersive {
                     immersiveLayout(palette: palette, isLandscape: isLandscape)
                 } else {
@@ -127,7 +143,6 @@ private struct RemoteDesktopSessionContent: View {
                 } else {
                     hudAutoHideTask?.cancel()
                     hudVisible = true
-                    fullscreenKeysVisible = false
                 }
             }
         }
@@ -150,14 +165,17 @@ private struct RemoteDesktopSessionContent: View {
             }
             guard !previewMode else { return }
             if nextPhase != .active {
-                unicodeInputFocused = false
-                keyboardBarVisible = false
+                directKeyboardActive = false
+                composingPreview = ""
+                wheelModeLocked = false
                 desktop.stopSession()
             }
         }
         .onDisappear {
             hudAutoHideTask?.cancel()
-            unicodeInputFocused = false
+            directKeyboardActive = false
+            composingPreview = ""
+            wheelModeLocked = false
             restoreOrientationPreference()
             if !previewMode {
                 desktop.stopSession()
@@ -167,7 +185,9 @@ private struct RemoteDesktopSessionContent: View {
 
     private func leavePage() {
         hudAutoHideTask?.cancel()
-        unicodeInputFocused = false
+        directKeyboardActive = false
+        composingPreview = ""
+        wheelModeLocked = false
         restoreOrientationPreference()
         if !previewMode {
             desktop.stopSession()
@@ -202,7 +222,7 @@ private struct RemoteDesktopSessionContent: View {
         guard !previewMode else { return }
         hudAutoHideTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(4.5))
-            guard !Task.isCancelled, !keyboardBarVisible, !fullscreenKeysVisible, !settingsSheetOpen, !gestureGuideVisible else { return }
+            guard !Task.isCancelled, !directKeyboardActive, !settingsSheetOpen, !gestureGuideVisible else { return }
             withAnimation(motionAnimation) {
                 hudVisible = false
             }
@@ -350,7 +370,7 @@ private struct RemoteDesktopSessionContent: View {
 
                 Spacer(minLength: 0)
 
-                if desktop.controlEnabled && (keyboardBarVisible || fullscreenKeysVisible) {
+                if desktop.controlEnabled && directKeyboardActive {
                     immersiveBottomKeyOverlay(palette: palette)
                         .padding(.horizontal, 16)
                         .padding(.bottom, isLandscape ? 10 : 20)
@@ -399,9 +419,9 @@ private struct RemoteDesktopSessionContent: View {
                 Button {
                     OrbisHaptics.selectionChanged()
                     if desktop.controlEnabled {
-                        unicodeInputFocused = false
-                        keyboardBarVisible = false
-                        fullscreenKeysVisible = false
+                        directKeyboardActive = false
+                        composingPreview = ""
+                        wheelModeLocked = false
                     }
                     desktop.toggleControlMode()
                     scheduleHudAutoHide()
@@ -434,7 +454,36 @@ private struct RemoteDesktopSessionContent: View {
                         id: "remote-desktop-hud-pointer"
                     ) {
                         OrbisHaptics.selectionChanged()
+                        wheelModeLocked = false
                         desktop.setPointerMode(desktop.pointerMode == .trackpad ? .direct : .trackpad)
+                        scheduleHudAutoHide()
+                    }
+
+                    hudIconButton(
+                        symbol: "arrow.up.and.down.and.arrow.left.and.right",
+                        label: L10n.tr("拖拽"),
+                        active: desktop.dragLocked,
+                        darkHud: darkHud,
+                        id: "remote-desktop-hud-drag"
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        wheelModeLocked = false
+                        desktop.toggleDragLock()
+                        scheduleHudAutoHide()
+                    }
+
+                    hudIconButton(
+                        symbol: "arrow.up.arrow.down",
+                        label: L10n.tr("滚轮"),
+                        active: wheelModeLocked,
+                        darkHud: darkHud,
+                        id: "remote-desktop-hud-wheel"
+                    ) {
+                        OrbisHaptics.selectionChanged()
+                        if !wheelModeLocked && desktop.dragLocked {
+                            desktop.setDragLocked(false)
+                        }
+                        wheelModeLocked.toggle()
                         scheduleHudAutoHide()
                     }
 
@@ -450,21 +499,16 @@ private struct RemoteDesktopSessionContent: View {
                     }
 
                     hudIconButton(
-                        symbol: "keyboard",
+                        symbol: directKeyboardActive ? "keyboard.chevron.compact.down" : "keyboard",
                         label: L10n.tr("键盘"),
-                        active: keyboardBarVisible || fullscreenKeysVisible,
+                        active: directKeyboardActive,
                         darkHud: darkHud,
                         id: "remote-desktop-hud-keyboard"
                     ) {
                         OrbisHaptics.selectionChanged()
-                        if keyboardBarVisible || fullscreenKeysVisible {
-                            keyboardBarVisible = false
-                            fullscreenKeysVisible = false
-                            unicodeInputFocused = false
-                        } else {
-                            fullscreenKeysVisible = true
-                            keyboardBarVisible = true
-                            unicodeInputFocused = true
+                        directKeyboardActive.toggle()
+                        if !directKeyboardActive {
+                            composingPreview = ""
                         }
                     }
 
@@ -539,43 +583,11 @@ private struct RemoteDesktopSessionContent: View {
     @ViewBuilder
     private func immersiveBottomKeyOverlay(palette: OrbisPalette) -> some View {
         let darkHud = darkHudPalette(for: palette)
-        VStack(spacing: 8) {
-            if keyboardBarVisible {
-                HStack(spacing: 8) {
-                    TextField(
-                        "",
-                        text: $unicodeTextDraft,
-                        prompt: Text(L10n.tr("输入文字发送到电脑…")).foregroundColor(darkHud.secondary)
-                    )
-                        .font(.orbisBody())
-                        .foregroundStyle(darkHud.text)
-                        .tint(darkHud.accent)
-                        .focused($unicodeInputFocused)
-                        .submitLabel(.send)
-                        .onSubmit { submitUnicodeText() }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .background(darkHud.lift.opacity(0.78), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .environment(\.colorScheme, .dark)
-                        .accessibilityIdentifier("remote-desktop-text-input")
-
-                    Button(L10n.tr("发送")) { submitUnicodeText() }
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(unicodeTextDraft.isEmpty ? darkHud.faint : darkHud.onAccent)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 44)
-                        .background(unicodeTextDraft.isEmpty ? darkHud.lift.opacity(0.78) : darkHud.accent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .disabled(unicodeTextDraft.isEmpty)
-                        .accessibilityIdentifier("remote-desktop-text-send")
-                }
-            }
-
-            keycapScrollStrip(palette: palette, darkGlass: true)
-        }
-        .padding(10)
-        .background(darkHud.base.opacity(0.92), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
+        keycapScrollStrip(palette: palette, darkGlass: true)
+            .padding(10)
+            .background(darkHud.base.opacity(0.92), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
+            .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
     }
 
     // MARK: - Shared Controls & Settings Sheet
@@ -586,8 +598,9 @@ private struct RemoteDesktopSessionContent: View {
         Button {
             OrbisHaptics.selectionChanged()
             if active {
-                unicodeInputFocused = false
-                keyboardBarVisible = false
+                directKeyboardActive = false
+                composingPreview = ""
+                wheelModeLocked = false
             }
             desktop.toggleControlMode()
         } label: {
@@ -787,6 +800,8 @@ private struct RemoteDesktopSessionContent: View {
             } else {
                 RemoteDesktopCanvasRepresentable(
                     desktop: desktop,
+                    isMacHost: platform == "darwin",
+                    wheelModeLocked: wheelModeLocked,
                     zoomScale: $zoomScale,
                     resetZoomToken: resetZoomToken
                 )
@@ -857,6 +872,33 @@ private struct RemoteDesktopSessionContent: View {
                 .accessibilityIdentifier("remote-desktop-zoom-reset")
             }
         }
+        .overlay(alignment: .top) {
+            let modeHint: String? = {
+                if !composingPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return composingPreview
+                }
+                if desktop.dragLocked {
+                    return L10n.tr("拖拽锁定中 · 滑动拖拽 / 轻点释放")
+                }
+                if wheelModeLocked {
+                    return L10n.tr("单指滚轮中 · 单指上下滑动滚动")
+                }
+                return nil
+            }()
+            if let modeHint {
+                Text(modeHint)
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(darkHud.text)
+                    .lineLimit(1)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .background(darkHud.base.opacity(0.88), in: Capsule())
+                    .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
+                    .padding(.top, isImmersive ? 54 : 10)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("remote-desktop-mode-pill")
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
             if !isImmersive && desktop.controlEnabled && connected && desktopSupported {
                 canvasFloatingControls(palette: palette)
@@ -870,58 +912,25 @@ private struct RemoteDesktopSessionContent: View {
     @ViewBuilder
     private func canvasFloatingControls(palette: OrbisPalette) -> some View {
         let darkHud = darkHudPalette(for: palette)
-        HStack(spacing: 4) {
-            HStack(spacing: 2) {
-                ForEach(RemoteDesktopPointerMode.allCases, id: \.rawValue) { mode in
-                    let selected = desktop.pointerMode == mode
-                    Button {
-                        guard !selected else { return }
-                        OrbisHaptics.selectionChanged()
-                        desktop.setPointerMode(mode)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: mode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap")
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(mode.localizedTitle)
-                                .font(.orbisCaption(.semibold))
-                        }
-                        .foregroundStyle(selected ? darkHud.onAccent : darkHud.secondary)
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 32)
-                        .background(selected ? darkHud.accent : Color.clear, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityIdentifier("remote-desktop-mode-\(mode.rawValue)")
-                }
+        Button {
+            OrbisHaptics.selectionChanged()
+            withAnimation(motionAnimation) {
+                gestureGuideVisible.toggle()
             }
-            .padding(.horizontal, 4)
-            .frame(height: 38)
-            .background(darkHud.base.opacity(0.88), in: Capsule())
-            .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
-
-            Button {
-                OrbisHaptics.selectionChanged()
-                withAnimation(motionAnimation) {
-                    gestureGuideVisible.toggle()
-                }
-            } label: {
-                Image(systemName: gestureGuideVisible ? "xmark" : "questionmark")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(darkHud.text)
-                    .frame(width: 36, height: 36)
-                    .background(darkHud.base.opacity(0.88), in: Circle())
-                    .overlay(Circle().strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.tr("手势说明"))
-            .accessibilityAddTraits(gestureGuideVisible ? .isSelected : [])
-            .accessibilityIdentifier("remote-desktop-gesture-guide-toggle")
+        } label: {
+            Image(systemName: gestureGuideVisible ? "xmark" : "questionmark")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(darkHud.text)
+                .frame(width: 36, height: 36)
+                .background(darkHud.base.opacity(0.88), in: Circle())
+                .overlay(Circle().strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.tr("手势说明"))
+        .accessibilityAddTraits(gestureGuideVisible ? .isSelected : [])
+        .accessibilityIdentifier("remote-desktop-gesture-guide-toggle")
     }
 
     @ViewBuilder
@@ -946,9 +955,9 @@ private struct RemoteDesktopSessionContent: View {
                 .accessibilityIdentifier("remote-desktop-gesture-guide-close")
             }
             gestureGuideRow(symbol: "hand.draw", text: L10n.tr("单指滑动移动光标，轻点左键"), darkHud: darkHud)
-            gestureGuideRow(symbol: "hand.tap", text: L10n.tr("双击拖动可拖拽窗口或选中文本"), darkHud: darkHud)
-            gestureGuideRow(symbol: "arrow.up.and.down", text: L10n.tr("双指滑动滚轮，捏合缩放画面"), darkHud: darkHud)
-            gestureGuideRow(symbol: "computermouse", text: L10n.tr("双指轻点或长按触发右键"), darkHud: darkHud)
+            gestureGuideRow(symbol: "hand.tap", text: L10n.tr("按住滑动、双击滑动或点「拖拽」可拖拽窗口/框选"), darkHud: darkHud)
+            gestureGuideRow(symbol: "arrow.up.and.down", text: L10n.tr("双指滑动或点「滚轮」单指惯性滚动，捏合缩放"), darkHud: darkHud)
+            gestureGuideRow(symbol: "computermouse", text: L10n.tr("双指轻点或原地长按抬起触发右键"), darkHud: darkHud)
         }
         .padding(14)
         .frame(maxWidth: 320, alignment: .leading)
@@ -976,111 +985,153 @@ private struct RemoteDesktopSessionContent: View {
     @ViewBuilder
     private func portraitControlDock(palette: OrbisPalette) -> some View {
         VStack(spacing: 8) {
-            if keyboardBarVisible {
-                HStack(spacing: 8) {
-                    TextField(L10n.tr("输入文字发送到电脑…"), text: $unicodeTextDraft)
-                        .font(.orbisBody())
-                        .foregroundStyle(palette.text)
-                        .focused($unicodeInputFocused)
-                        .submitLabel(.send)
-                        .onSubmit { submitUnicodeText() }
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                        .orbisField(focused: unicodeInputFocused, radius: 10)
-                        .accessibilityIdentifier("remote-desktop-text-input")
-
-                    Button {
-                        submitUnicodeText()
-                    } label: {
-                        Text(L10n.tr("发送"))
-                            .font(.orbisLabel(.semibold))
-                            .foregroundStyle(unicodeTextDraft.isEmpty ? palette.faint : palette.accent)
-                            .padding(.horizontal, 14)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(RemoteDesktopPointerMode.allCases, id: \.rawValue) { mode in
+                        let selected = desktop.pointerMode == mode
+                        Button {
+                            guard !selected else { return }
+                            OrbisHaptics.selectionChanged()
+                            wheelModeLocked = false
+                            desktop.setPointerMode(mode)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: mode == .trackpad ? "rectangle.and.hand.point.up.left" : "hand.tap")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(mode.localizedTitle)
+                                    .font(.orbisCaption(.semibold))
+                            }
+                            .foregroundStyle(selected ? palette.accent : palette.secondary)
+                            .padding(.horizontal, 11)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
+                        }
+                        .buttonStyle(NeuButtonStyle(selected: selected, radius: 10))
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .accessibilityIdentifier("remote-desktop-mode-\(mode.rawValue)")
+                    }
+
+                    keyStripDivider(palette: palette, darkGlass: false)
+
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        wheelModeLocked = false
+                        desktop.toggleDragLock()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.tr("拖拽"))
+                                .font(.orbisCaption(.semibold))
+                        }
+                        .foregroundStyle(desktop.dragLocked ? palette.accent : palette.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(NeuButtonStyle(selected: desktop.dragLocked, radius: 10))
+                    .accessibilityAddTraits(desktop.dragLocked ? .isSelected : [])
+                    .accessibilityIdentifier("remote-desktop-drag-lock")
+
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        if !wheelModeLocked && desktop.dragLocked {
+                            desktop.setDragLocked(false)
+                        }
+                        wheelModeLocked.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.tr("滚轮"))
+                                .font(.orbisCaption(.semibold))
+                        }
+                        .foregroundStyle(wheelModeLocked ? palette.accent : palette.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(NeuButtonStyle(selected: wheelModeLocked, radius: 10))
+                    .accessibilityAddTraits(wheelModeLocked ? .isSelected : [])
+                    .accessibilityIdentifier("remote-desktop-wheel-mode")
+
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        desktop.sendTrackpadClick(button: "right")
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "computermouse")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.tr("右键"))
+                                .font(.orbisCaption(.semibold))
+                        }
+                        .foregroundStyle(palette.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(NeuButtonStyle(radius: 10))
-                    .disabled(unicodeTextDraft.isEmpty)
-                    .accessibilityIdentifier("remote-desktop-text-send")
-                }
-            }
+                    .accessibilityIdentifier("remote-desktop-right-click")
 
-            HStack(spacing: 8) {
-                Button {
-                    OrbisHaptics.selectionChanged()
-                    keyboardBarVisible.toggle()
-                    unicodeInputFocused = keyboardBarVisible
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: keyboardBarVisible ? "keyboard.chevron.compact.down" : "keyboard")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text(L10n.tr("键盘"))
-                            .font(.orbisCaption(.semibold))
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        directKeyboardActive.toggle()
+                        if !directKeyboardActive {
+                            composingPreview = ""
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: directKeyboardActive ? "keyboard.chevron.compact.down" : "keyboard")
+                                .font(.system(size: 14, weight: .semibold))
+                            Text(L10n.tr("键盘"))
+                                .font(.orbisCaption(.semibold))
+                        }
+                        .foregroundStyle(directKeyboardActive ? palette.accent : palette.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(keyboardBarVisible ? palette.accent : palette.text)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(NeuButtonStyle(selected: keyboardBarVisible, radius: 8))
-                .accessibilityAddTraits(keyboardBarVisible ? .isSelected : [])
-                .accessibilityIdentifier("remote-desktop-keyboard-toggle")
+                    .buttonStyle(NeuButtonStyle(selected: directKeyboardActive, radius: 10))
+                    .accessibilityAddTraits(directKeyboardActive ? .isSelected : [])
+                    .accessibilityIdentifier("remote-desktop-keyboard-toggle")
 
-                Button {
-                    OrbisHaptics.selectionChanged()
-                    desktop.sendTrackpadClick(button: "right")
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "computermouse")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text(L10n.tr("右键"))
-                            .font(.orbisCaption(.semibold))
+                    OrbisMenuButton(
+                        accessibilityLabel: L10n.tr("剪贴板"),
+                        items: {
+                            [
+                                OrbisMenuItem(title: L10n.tr("读取电脑剪贴板"), symbol: "arrow.down.doc") {
+                                    OrbisHaptics.selectionChanged()
+                                    _ = desktop.readHostClipboard()
+                                },
+                                OrbisMenuItem(title: L10n.tr("发送手机剪贴板"), symbol: "arrow.up.doc") {
+                                    OrbisHaptics.selectionChanged()
+                                    _ = desktop.writeHostClipboardFromSystem()
+                                }
+                            ]
+                        }
+                    ) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "doc.on.clipboard")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.tr("剪贴板"))
+                                .font(.orbisCaption(.semibold))
+                        }
+                        .foregroundStyle(palette.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(palette.text)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(NeuButtonStyle(radius: 8))
-                .accessibilityIdentifier("remote-desktop-right-click")
+                    .disabled(desktop.clipboardBusy)
+                    .accessibilityIdentifier("remote-desktop-clipboard-menu")
 
-                OrbisMenuButton(
-                    accessibilityLabel: L10n.tr("剪贴板"),
-                    items: {
-                        [
-                            OrbisMenuItem(title: L10n.tr("读取电脑剪贴板"), symbol: "arrow.down.doc") {
-                                OrbisHaptics.selectionChanged()
-                                _ = desktop.readHostClipboard()
-                            },
-                            OrbisMenuItem(title: L10n.tr("发送手机剪贴板"), symbol: "arrow.up.doc") {
-                                OrbisHaptics.selectionChanged()
-                                _ = desktop.writeHostClipboardFromSystem()
-                            }
-                        ]
+                    if let feedback = desktop.clipboardFeedback, !feedback.isEmpty {
+                        Text(feedback)
+                            .font(.orbisCaption())
+                            .foregroundStyle(palette.accent)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
                     }
-                ) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "doc.on.clipboard")
-                            .font(.system(size: 13, weight: .semibold))
-                        Text(L10n.tr("剪贴板"))
-                            .font(.orbisCaption(.semibold))
-                    }
-                    .foregroundStyle(palette.text)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .disabled(desktop.clipboardBusy)
-                .accessibilityIdentifier("remote-desktop-clipboard-menu")
 
-                Spacer(minLength: 0)
-
-                if let feedback = desktop.clipboardFeedback, !feedback.isEmpty {
-                    Text(feedback)
-                        .font(.orbisCaption())
-                        .foregroundStyle(palette.accent)
-                        .lineLimit(1)
-                } else {
                     Button {
                         toggleImmersive(currentIsLandscape: false)
                     } label: {
@@ -1095,9 +1146,10 @@ private struct RemoteDesktopSessionContent: View {
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(NeuButtonStyle(radius: 8))
+                    .buttonStyle(NeuButtonStyle(radius: 10))
                     .accessibilityIdentifier("remote-desktop-landscape-button")
                 }
+                .padding(.vertical, 2)
             }
 
             keycapScrollStrip(palette: palette, darkGlass: false)
@@ -1231,12 +1283,121 @@ private struct RemoteDesktopSessionContent: View {
             .padding(.horizontal, 2)
             .accessibilityHidden(true)
     }
+}
 
-    private func submitUnicodeText() {
-        guard !unicodeTextDraft.isEmpty else { return }
-        let payload = unicodeTextDraft
-        unicodeTextDraft = ""
-        desktop.sendText(payload)
+// MARK: - Direct-to-Screen Soft Keyboard & CJK IME Proxy
+
+private final class RemoteDesktopDirectUITextField: UITextField {
+    var onEmptyBackspace: (() -> Void)?
+
+    override func deleteBackward() {
+        if markedTextRange == nil && (text ?? "").isEmpty {
+            onEmptyBackspace?()
+        } else {
+            super.deleteBackward()
+        }
+    }
+}
+
+private struct RemoteDesktopDirectImeProxy: UIViewRepresentable {
+    @Binding var isFocused: Bool
+    let onCommitText: (String) -> Void
+    let onBackspace: () -> Void
+    let onPressKey: (String) -> Void
+    let onComposingChanged: (String) -> Void
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: RemoteDesktopDirectImeProxy
+        var suppressDidEnd = false
+
+        init(parent: RemoteDesktopDirectImeProxy) {
+            self.parent = parent
+        }
+
+        @objc func editingChanged(_ field: RemoteDesktopDirectUITextField) {
+            if let markedRange = field.markedTextRange {
+                let marked = field.text(in: markedRange) ?? ""
+                parent.onComposingChanged(marked)
+                return
+            }
+            parent.onComposingChanged("")
+            if let committed = field.text, !committed.isEmpty {
+                field.text = ""
+                parent.onCommitText(committed)
+            }
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            if textField.markedTextRange == nil {
+                if let committed = textField.text, !committed.isEmpty {
+                    textField.text = ""
+                    parent.onCommitText(committed)
+                }
+                parent.onComposingChanged("")
+                parent.onPressKey("Enter")
+            }
+            return false
+        }
+
+        func textFieldDidBeginEditing(_ textField: UITextField) {
+            if !parent.isFocused {
+                DispatchQueue.main.async {
+                    self.parent.isFocused = true
+                }
+            }
+        }
+
+        func textFieldDidEndEditing(_ textField: UITextField) {
+            parent.onComposingChanged("")
+            guard !suppressDidEnd else { return }
+            if parent.isFocused {
+                DispatchQueue.main.async {
+                    self.parent.isFocused = false
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> RemoteDesktopDirectUITextField {
+        let field = RemoteDesktopDirectUITextField(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        field.autocorrectionType = .no
+        field.autocapitalizationType = .none
+        field.spellCheckingType = .no
+        field.smartQuotesType = .no
+        field.smartDashesType = .no
+        field.smartInsertDeleteType = .no
+        field.returnKeyType = .default
+        field.tintColor = .clear
+        field.textColor = .clear
+        field.backgroundColor = .clear
+        field.delegate = context.coordinator
+        field.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
+        field.onEmptyBackspace = {
+            context.coordinator.parent.onBackspace()
+        }
+        return field
+    }
+
+    func updateUIView(_ uiView: RemoteDesktopDirectUITextField, context: Context) {
+        context.coordinator.parent = self
+        uiView.onEmptyBackspace = {
+            context.coordinator.parent.onBackspace()
+        }
+        if isFocused && !uiView.isFirstResponder {
+            DispatchQueue.main.async {
+                if self.isFocused && uiView.window != nil && !uiView.isFirstResponder {
+                    _ = uiView.becomeFirstResponder()
+                }
+            }
+        } else if !isFocused && uiView.isFirstResponder {
+            context.coordinator.suppressDidEnd = true
+            uiView.resignFirstResponder()
+            context.coordinator.suppressDidEnd = false
+        }
     }
 }
 
@@ -1244,6 +1405,8 @@ private struct RemoteDesktopSessionContent: View {
 
 private struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
     @ObservedObject var desktop: RemoteDesktopController
+    let isMacHost: Bool
+    let wheelModeLocked: Bool
     @Binding var zoomScale: CGFloat
     let resetZoomToken: Int
 
@@ -1263,6 +1426,9 @@ private struct RemoteDesktopCanvasRepresentable: UIViewRepresentable {
         uiView.syncState(
             controller: desktop,
             controlEnabled: desktop.controlEnabled,
+            isMacHost: isMacHost,
+            dragLocked: desktop.dragLocked,
+            wheelModeLocked: wheelModeLocked,
             pointerMode: desktop.pointerMode,
             cursorNormX: desktop.localCursorNormX,
             cursorNormY: desktop.localCursorNormY,
@@ -1288,6 +1454,9 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private var onZoomChanged: ((CGFloat) -> Void)?
 
     private var controlEnabled = false
+    private var isMacHost = true
+    private var dragLocked = false
+    private var wheelModeLocked = false
     private var pointerMode: RemoteDesktopPointerMode = .trackpad
     private var videoSize: CGSize = CGSize(width: 1920, height: 1080)
     private var cursorNormX: Double = 500
@@ -1306,6 +1475,15 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private var lastSingleTapLocation: CGPoint = .zero
     private var isDragging = false
     private var dragMode: RemoteDesktopPointerMode?
+
+    private var longPressStartTime: TimeInterval = 0
+    private var longPressStartPoint: CGPoint = .zero
+    private var longPressLastPoint: CGPoint = .zero
+    private var longPressDragging = false
+
+    private var pendingScrollX: Double = 0
+    private var pendingScrollY: Double = 0
+    private var scrollFlingTask: Task<Void, Never>?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1357,15 +1535,26 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     }
 
     func unbind() {
+        scrollFlingTask?.cancel()
+        scrollFlingTask = nil
         controller?.onFrameRendered = nil
         controller = nil
         onZoomChanged = nil
         videoLayer.flushAndRemoveImage()
     }
 
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        scrollFlingTask?.cancel()
+        scrollFlingTask = nil
+        super.touchesBegan(touches, with: event)
+    }
+
     func syncState(
         controller: RemoteDesktopController,
         controlEnabled: Bool,
+        isMacHost: Bool,
+        dragLocked: Bool,
+        wheelModeLocked: Bool,
         pointerMode: RemoteDesktopPointerMode,
         cursorNormX: Double,
         cursorNormY: Double,
@@ -1378,6 +1567,9 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             bind(controller: controller, onZoomChanged: onZoomChanged ?? { _ in })
         }
         self.controlEnabled = controlEnabled
+        self.isMacHost = isMacHost
+        self.dragLocked = dragLocked
+        self.wheelModeLocked = wheelModeLocked
         self.pointerMode = pointerMode
         self.cursorNormX = cursorNormX
         self.cursorNormY = cursorNormY
@@ -1394,6 +1586,7 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         }
 
         cursorView.shape = cursorShape ?? .arrow
+        cursorView.dragging = dragLocked || isDragging || longPressDragging
         updateCursorOverlayPosition()
     }
 
@@ -1530,9 +1723,63 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         addGestureRecognizer(twoFingerTap)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
-        longPress.minimumPressDuration = 0.42
+        longPress.minimumPressDuration = 0.26
+        longPress.allowableMovement = 8
         longPress.numberOfTouchesRequired = 1
         addGestureRecognizer(longPress)
+    }
+
+    private var wheelGainY: Double {
+        (isMacHost ? 36.0 : 120.0) / 18.0
+    }
+
+    private var wheelGainX: Double {
+        (isMacHost ? 36.0 : -120.0) / 18.0
+    }
+
+    private func emitAccumulatedScroll(dxPts: CGFloat, dyPts: CGFloat, flushRemainder: Bool = false) {
+        guard controlEnabled else { return }
+        pendingScrollX += Double(dxPts) * wheelGainX
+        pendingScrollY += Double(dyPts) * wheelGainY
+        let sendX = Int(pendingScrollX.rounded())
+        let sendY = Int(pendingScrollY.rounded())
+        if sendX != 0 || sendY != 0 {
+            pendingScrollX -= Double(sendX)
+            pendingScrollY -= Double(sendY)
+            controller?.sendTrackpadScroll(deltaX: Double(sendX), deltaY: Double(sendY))
+        } else if flushRemainder {
+            pendingScrollX = 0
+            pendingScrollY = 0
+        }
+    }
+
+    private func startScrollInertia(velocityPtsPerSec: CGPoint) {
+        scrollFlingTask?.cancel()
+        let speed = hypot(velocityPtsPerSec.x, velocityPtsPerSec.y)
+        guard controlEnabled, speed >= 240 else { return }
+        let gainX = wheelGainX
+        let gainY = wheelGainY
+        scrollFlingTask = Task { @MainActor [weak self] in
+            var vx = Double(velocityPtsPerSec.x) * 0.016
+            var vy = Double(velocityPtsPerSec.y) * 0.016
+            var remX = 0.0
+            var remY = 0.0
+            while !Task.isCancelled, let self, self.controlEnabled, hypot(vx, vy) >= 0.9 {
+                try? await Task.sleep(for: .milliseconds(16))
+                guard !Task.isCancelled else { break }
+                remX += vx * gainX
+                remY += vy * gainY
+                let sx = Int(remX.rounded())
+                let sy = Int(remY.rounded())
+                if sx != 0 || sy != 0 {
+                    remX -= Double(sx)
+                    remY -= Double(sy)
+                    self.controller?.sendTrackpadScroll(deltaX: Double(sx), deltaY: Double(sy))
+                }
+                vx *= 0.88
+                vy *= 0.88
+            }
+        }
     }
 
     func gestureRecognizer(
@@ -1580,26 +1827,54 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
 
     @objc private func handleOneFingerPan(_ recognizer: UIPanGestureRecognizer) {
         let loc = recognizer.location(in: self)
+        if wheelModeLocked && controlEnabled {
+            switch recognizer.state {
+            case .began:
+                scrollFlingTask?.cancel()
+                pendingScrollX = 0
+                pendingScrollY = 0
+                lastPanPoint = loc
+            case .changed:
+                let dx = loc.x - lastPanPoint.x
+                let dy = loc.y - lastPanPoint.y
+                lastPanPoint = loc
+                emitAccumulatedScroll(dxPts: dx, dyPts: dy)
+            case .ended:
+                emitAccumulatedScroll(dxPts: 0, dyPts: 0, flushRemainder: true)
+                startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
+            case .cancelled, .failed:
+                pendingScrollX = 0
+                pendingScrollY = 0
+            default:
+                break
+            }
+            return
+        }
+
         switch recognizer.state {
         case .began:
             lastPanPoint = loc
-            if controlEnabled {
+            if controlEnabled && !dragLocked {
                 switch pointerMode {
                 case .trackpad:
                     let now = ProcessInfo.processInfo.systemUptime
                     let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
-                    if (now - lastSingleTapTime) <= 0.30 && dist <= 28 {
+                    if (now - lastSingleTapTime) <= 0.38 && dist <= 36 {
                         isDragging = true
                         dragMode = .trackpad
                         lastSingleTapTime = 0
+                        cursorView.dragging = true
                         controller?.sendMouseDragEvent(action: "down", button: "left")
                     }
                 case .direct:
-                    let contentPoint = viewPointToContentPoint(loc)
-                    if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
-                        isDragging = true
-                        dragMode = .direct
-                        controller?.sendMouseDragEvent(action: "down", button: "left", normX: norm.normX, normY: norm.normY)
+                    if scale <= 1.02 {
+                        let contentPoint = viewPointToContentPoint(loc)
+                        if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                            isDragging = true
+                            dragMode = .direct
+                            cursorView.dragging = true
+                            controller?.sendMouseDragEvent(action: "down", button: "left", normX: norm.normX, normY: norm.normY)
+                        }
                     }
                 }
             }
@@ -1608,7 +1883,7 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             let dy = loc.y - lastPanPoint.y
             lastPanPoint = loc
 
-            if isDragging, dragMode == .direct, controlEnabled {
+            if controlEnabled && pointerMode == .direct && (isDragging || dragLocked) {
                 let contentPoint = viewPointToContentPoint(loc)
                 if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
                     controller?.sendMouseDragEvent(action: "move", button: "left", normX: norm.normX, normY: norm.normY)
@@ -1620,9 +1895,6 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
                     cursorNormX = ctrl.localCursorNormX
                     cursorNormY = ctrl.localCursorNormY
                     updateCursorOverlayPosition()
-                    if isDragging && dragMode == .trackpad {
-                        controller?.sendMouseDragEvent(action: "move", button: "left", normX: ctrl.localCursorNormX, normY: ctrl.localCursorNormY)
-                    }
                 }
             } else if scale > 1.01 {
                 translation.x += dx
@@ -1635,6 +1907,7 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
                 let mode = dragMode
                 isDragging = false
                 dragMode = nil
+                cursorView.dragging = dragLocked
                 if mode == .direct {
                     let contentPoint = viewPointToContentPoint(loc)
                     if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
@@ -1655,6 +1928,9 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         let loc = recognizer.location(in: self)
         switch recognizer.state {
         case .began:
+            scrollFlingTask?.cancel()
+            pendingScrollX = 0
+            pendingScrollY = 0
             lastTwoFingerPoint = loc
         case .changed:
             let dx = loc.x - lastTwoFingerPoint.x
@@ -1662,13 +1938,20 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             lastTwoFingerPoint = loc
             guard !isPinching else { return }
             if controlEnabled {
-                controller?.sendTrackpadScroll(deltaX: Double(dx) * 2.2, deltaY: Double(dy) * 2.2)
+                emitAccumulatedScroll(dxPts: dx, dyPts: dy)
             } else if scale > 1.01 {
                 translation.x += dx
                 translation.y += dy
                 clampTranslation()
                 applyViewportTransform()
             }
+        case .ended:
+            guard !isPinching, controlEnabled else { return }
+            emitAccumulatedScroll(dxPts: 0, dyPts: 0, flushRemainder: true)
+            startScrollInertia(velocityPtsPerSec: recognizer.velocity(in: self))
+        case .cancelled, .failed:
+            pendingScrollX = 0
+            pendingScrollY = 0
         default:
             break
         }
@@ -1676,10 +1959,16 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
 
     @objc private func handleSingleTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, controlEnabled else { return }
+        if dragLocked {
+            OrbisHaptics.selectionChanged()
+            lastSingleTapTime = 0
+            controller?.setDragLocked(false)
+            return
+        }
         let loc = recognizer.location(in: self)
         let now = ProcessInfo.processInfo.systemUptime
         let dist = hypot(loc.x - lastSingleTapLocation.x, loc.y - lastSingleTapLocation.y)
-        let isDouble = (now - lastSingleTapTime) <= 0.27 && dist <= 22
+        let isDouble = (now - lastSingleTapTime) <= 0.34 && dist <= 32
         lastSingleTapTime = isDouble ? 0 : now
         lastSingleTapLocation = loc
 
@@ -1707,15 +1996,85 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     }
 
     @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-        guard recognizer.state == .began, controlEnabled else { return }
-        OrbisHaptics.selectionChanged()
-        switch pointerMode {
-        case .trackpad:
-            controller?.sendTrackpadClick(button: "right")
-        case .direct:
-            let contentPoint = viewPointToContentPoint(recognizer.location(in: self))
-            guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
-            controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: "right")
+        guard controlEnabled, !wheelModeLocked else { return }
+        let loc = recognizer.location(in: self)
+        switch recognizer.state {
+        case .began:
+            longPressStartTime = ProcessInfo.processInfo.systemUptime
+            longPressStartPoint = loc
+            longPressLastPoint = loc
+            longPressDragging = false
+            OrbisHaptics.selectionChanged()
+        case .changed:
+            let totalMove = hypot(loc.x - longPressStartPoint.x, loc.y - longPressStartPoint.y)
+            if !longPressDragging && totalMove >= 4.5 {
+                longPressDragging = true
+                cursorView.dragging = true
+                if !dragLocked {
+                    switch pointerMode {
+                    case .trackpad:
+                        controller?.sendMouseDragEvent(action: "down", button: "left")
+                    case .direct:
+                        let contentPoint = viewPointToContentPoint(longPressStartPoint)
+                        if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                            controller?.sendMouseDragEvent(action: "down", button: "left", normX: norm.normX, normY: norm.normY)
+                        }
+                    }
+                }
+            }
+            if longPressDragging {
+                let dx = loc.x - longPressLastPoint.x
+                let dy = loc.y - longPressLastPoint.y
+                longPressLastPoint = loc
+                switch pointerMode {
+                case .trackpad:
+                    let adjustedDelta = CGSize(width: dx / max(1.0, scale), height: dy / max(1.0, scale))
+                    controller?.sendTrackpadMove(viewDelta: adjustedDelta, videoRectSize: fittedRect.size)
+                    if let ctrl = controller {
+                        cursorNormX = ctrl.localCursorNormX
+                        cursorNormY = ctrl.localCursorNormY
+                        updateCursorOverlayPosition()
+                    }
+                case .direct:
+                    let contentPoint = viewPointToContentPoint(loc)
+                    if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                        controller?.sendMouseDragEvent(action: "move", button: "left", normX: norm.normX, normY: norm.normY)
+                    }
+                }
+            }
+        case .ended, .cancelled, .failed:
+            if longPressDragging {
+                longPressDragging = false
+                cursorView.dragging = dragLocked
+                if !dragLocked {
+                    if pointerMode == .direct {
+                        let contentPoint = viewPointToContentPoint(loc)
+                        if let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) {
+                            controller?.sendMouseDragEvent(action: "up", button: "left", normX: norm.normX, normY: norm.normY)
+                        } else {
+                            controller?.sendMouseDragEvent(action: "up", button: "left")
+                        }
+                    } else {
+                        controller?.sendMouseDragEvent(action: "up", button: "left")
+                    }
+                }
+            } else if recognizer.state == .ended {
+                let heldSeconds = ProcessInfo.processInfo.systemUptime - longPressStartTime
+                let button = heldSeconds >= 0.48 ? "right" : "left"
+                if button == "right" {
+                    OrbisHaptics.commit()
+                }
+                switch pointerMode {
+                case .trackpad:
+                    controller?.sendTrackpadClick(button: button)
+                case .direct:
+                    let contentPoint = viewPointToContentPoint(loc)
+                    guard let norm = RemoteDesktopInputGeometry.normalizePoint(contentPoint, in: fittedRect) else { return }
+                    controller?.sendDirectTap(normX: norm.normX, normY: norm.normY, button: button)
+                }
+            }
+        default:
+            break
         }
     }
 }
@@ -1726,6 +2085,14 @@ private final class RemoteDesktopCursorOverlayUIView: UIView {
     var shape: RemoteDesktopCursorShape = .arrow {
         didSet {
             if oldValue != shape {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    var dragging: Bool = false {
+        didSet {
+            if oldValue != dragging {
                 setNeedsDisplay()
             }
         }
@@ -1749,6 +2116,14 @@ private final class RemoteDesktopCursorOverlayUIView: UIView {
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         let hotspot = CGPoint(x: 12, y: 12)
+        if dragging {
+            let dragRing = UIBezierPath(ovalIn: CGRect(x: hotspot.x - 9, y: hotspot.y - 8, width: 22, height: 22))
+            UIColor(red: 0.23, green: 0.51, blue: 0.96, alpha: 0.34).setFill()
+            dragRing.fill()
+            UIColor(red: 0.38, green: 0.65, blue: 0.98, alpha: 0.85).setStroke()
+            dragRing.lineWidth = 1.4
+            dragRing.stroke()
+        }
 
         switch shape {
         case .ibeam:

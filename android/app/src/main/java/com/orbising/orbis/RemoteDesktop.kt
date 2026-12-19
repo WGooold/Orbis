@@ -1530,6 +1530,7 @@ internal data class RemoteDesktopUiState(
     val selectedDisplayId: String? = null,
     val quality: RemoteDesktopQualityPreset = RemoteDesktopQualityPreset.Auto,
     val controlEnabled: Boolean = false,
+    val dragLocked: Boolean = false,
     val pointerMode: RemoteDesktopPointerMode = RemoteDesktopPointerMode.Trackpad,
     val stickyModifiers: Set<RemoteDesktopModifier> = emptySet(),
     val udpMediaActive: Boolean = false,
@@ -1718,6 +1719,7 @@ internal class RemoteDesktopController(
                 streaming = false,
                 connecting = true,
                 controlEnabled = control,
+                dragLocked = false,
                 stickyModifiers = emptySet(),
                 udpMediaActive = false,
                 endedReason = null,
@@ -1754,6 +1756,9 @@ internal class RemoteDesktopController(
     }
 
     fun stopSession(sendStop: Boolean = true, preservePreferences: Boolean = false) {
+        if (mutableUi.value.dragLocked) {
+            setDragLocked(false)
+        }
         val prevSessionId: String?
         synchronized(lock) {
             prevSessionId = mutableUi.value.sessionId
@@ -1764,6 +1769,7 @@ internal class RemoteDesktopController(
                     quality = if (preservePreferences) current.quality else RemoteDesktopQualityPreset.Auto,
                     pointerMode = if (preservePreferences) current.pointerMode else RemoteDesktopPointerMode.Trackpad,
                     controlEnabled = false,
+                    dragLocked = false,
                 )
             }
         }
@@ -1788,11 +1794,15 @@ internal class RemoteDesktopController(
             return false
         }
         if (!enabled) {
+            if (current.dragLocked) {
+                setDragLocked(false)
+            }
             resetPendingMoveInternal(resetActivity = false)
         }
         mutableUi.update {
             it.copy(
                 controlEnabled = enabled,
+                dragLocked = if (enabled) it.dragLocked else false,
                 stickyModifiers = if (enabled) it.stickyModifiers else emptySet(),
                 clipboardNotice = null,
             )
@@ -1856,8 +1866,58 @@ internal class RemoteDesktopController(
     }
 
     fun setPointerMode(mode: RemoteDesktopPointerMode) {
+        if (mutableUi.value.dragLocked && mutableUi.value.pointerMode != mode) {
+            setDragLocked(false)
+        }
         mutableUi.update { it.copy(pointerMode = mode) }
     }
+
+    fun setDragLocked(
+        locked: Boolean,
+        displayId: String? = mutableUi.value.activeDisplay?.id,
+    ): Boolean {
+        val current = mutableUi.value
+        if (locked) {
+            if (!current.controlEnabled || current.sessionId == null || !isReady()) return false
+            if (current.dragLocked) return true
+            mutableUi.update { it.copy(dragLocked = true) }
+            val stickyMods = current.stickyModifiers.map { it.wireName }.takeIf { it.isNotEmpty() }
+            sendInputEvents(
+                listOf(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "down",
+                        button = "left",
+                        displayId = displayId,
+                        normX = localCursorNormX.toDouble(),
+                        normY = localCursorNormY.toDouble(),
+                        modifiers = stickyMods,
+                    ),
+                ),
+            )
+            return true
+        } else {
+            if (!current.dragLocked) return false
+            mutableUi.update { it.copy(dragLocked = false) }
+            if (current.controlEnabled && current.sessionId != null && isReady()) {
+                sendInputEvents(
+                    listOf(
+                        RemoteDesktopInputEvent.Mouse(
+                            action = "up",
+                            button = "left",
+                            displayId = displayId,
+                            normX = localCursorNormX.toDouble(),
+                            normY = localCursorNormY.toDouble(),
+                        ),
+                    ),
+                    clearStickyAfter = true,
+                )
+            }
+            return true
+        }
+    }
+
+    fun toggleDragLock(displayId: String? = mutableUi.value.activeDisplay?.id): Boolean =
+        setDragLocked(!mutableUi.value.dragLocked, displayId = displayId)
 
     fun toggleStickyModifier(modifier: RemoteDesktopModifier) {
         mutableUi.update { current ->
@@ -2056,6 +2116,42 @@ internal class RemoteDesktopController(
         sendInputEvents(chunks, clearStickyAfter = true)
     }
 
+    /**
+     * Streams committed IME / soft-keyboard text directly into the remote screen without any
+     * staging input box: respects latched sticky modifiers (Ctrl/Alt/Meta + single ASCII key)
+     * and converts embedded newlines into live Enter key presses.
+     */
+    fun handleDirectKeyboardText(text: String) {
+        if (text.isEmpty()) return
+        val current = mutableUi.value
+        if (!current.controlEnabled || current.sessionId == null || !isReady()) return
+
+        val nonShiftSticky = current.stickyModifiers.any { it != RemoteDesktopModifier.Shift }
+        if (nonShiftSticky && text.length == 1) {
+            val ch = text[0]
+            if (ch.code in 0x21..0x7E) {
+                sendKeyPress(ch.lowercaseChar().toString(), consumeSticky = true)
+                return
+            }
+        }
+
+        val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+        if ('\n' !in normalized) {
+            sendUnicodeText(normalized)
+            return
+        }
+
+        val parts = normalized.split('\n')
+        for (i in parts.indices) {
+            if (parts[i].isNotEmpty()) {
+                sendUnicodeText(parts[i])
+            }
+            if (i < parts.lastIndex) {
+                sendKeyPress("Enter", consumeSticky = true)
+            }
+        }
+    }
+
     fun readRemoteClipboard(onResult: (Result<String>) -> Unit) {
         val sid = mutableUi.value.sessionId
         if (sid == null || !isReady()) {
@@ -2145,6 +2241,7 @@ internal class RemoteDesktopController(
                         hostState = parsed,
                         selectedDisplayId = nextDisplay,
                         controlEnabled = nextControl,
+                        dragLocked = if (nextControl) current.dragLocked else false,
                         activeCodec = parsed.activeCodec ?: current.activeCodec,
                         udpMediaActive = nextUdpMediaActive,
                         connecting = if (!parsed.policy.enabled || parsed.permissions.screenRecording == "denied" || parsed.error != null) false else current.connecting,
@@ -2172,6 +2269,7 @@ internal class RemoteDesktopController(
                             streaming = false,
                             connecting = false,
                             controlEnabled = false,
+                            dragLocked = false,
                             stickyModifiers = emptySet(),
                             udpMediaActive = false,
                             endedReason = ended.reason,

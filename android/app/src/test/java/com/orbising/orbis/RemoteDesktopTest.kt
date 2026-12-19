@@ -419,7 +419,7 @@ class RemoteDesktopTest {
             assertTrue(controller.setControlEnabled(true))
             assertTrue(controller.uiState.value.controlEnabled)
 
-            // HomeOverlay.RemoteDesktop mounts over Settings cleanly
+            // HomeOverlay.RemoteDesktop mounts over Settings AND over an open Chat session cleanly (returning back to Chat!)
             val layers = resolveHomeOverlayLayers(
                 launchIntroActive = false,
                 addingHost = false,
@@ -434,6 +434,20 @@ class RemoteDesktopTest {
             )
             assertEquals(HomeOverlayLayers(base = HomeOverlay.Settings, top = HomeOverlay.RemoteDesktop), layers)
             assertEquals(HomeOverlay.RemoteDesktop, layers.active)
+
+            val overChatLayers = resolveHomeOverlayLayers(
+                launchIntroActive = false,
+                addingHost = false,
+                hasOfflineHistory = false,
+                presentChatOverlay = true,
+                allDownloadsOpen = false,
+                resourcesOpen = false,
+                sessionsOverlayOpen = false,
+                providersOverlayOpen = false,
+                settingsOverlayOpen = false,
+                remoteDesktopOpen = true,
+            )
+            assertEquals(HomeOverlay.RemoteDesktop, overChatLayers.active)
 
             // Payload builders conform to protocol fields
             val ack = buildHostDesktopFrameAckPayload(
@@ -678,6 +692,31 @@ class RemoteDesktopTest {
             assertTrue(controller.consumeControlMessage(staleEcho))
             assertEquals(510f, controller.localCursorNormX, 0.01f)
             assertEquals(500f, controller.localCursorNormY, 0.01f)
+
+            // Drag lock latches left mouse down across multiple strokes and releases cleanly
+            val beforeDragCount = sentInputs.size
+            assertTrue(controller.toggleDragLock("disp-1"))
+            assertTrue(controller.uiState.value.dragLocked)
+            assertEquals("down", sentInputs[beforeDragCount]["events"]!!.jsonArray[0].jsonObject["action"]!!.jsonPrimitive.content)
+            assertTrue(controller.toggleDragLock("disp-1"))
+            assertFalse(controller.uiState.value.dragLocked)
+            assertEquals("up", sentInputs[beforeDragCount + 1]["events"]!!.jsonArray[0].jsonObject["action"]!!.jsonPrimitive.content)
+
+            // Direct keyboard input: Ctrl + c sends key press with modifier; Chinese/multiline text streams directly + Enter
+            controller.toggleStickyModifier(RemoteDesktopModifier.Ctrl)
+            val beforeKeyCount = sentInputs.size
+            controller.handleDirectKeyboardText("C")
+            val ctrlCEv = sentInputs[beforeKeyCount]["events"]!!.jsonArray[0].jsonObject
+            assertEquals("key", ctrlCEv["kind"]!!.jsonPrimitive.content)
+            assertEquals("c", ctrlCEv["key"]!!.jsonPrimitive.content)
+            assertEquals("ctrl", ctrlCEv["modifiers"]!!.jsonArray[0].jsonPrimitive.content)
+            assertTrue(controller.uiState.value.stickyModifiers.isEmpty())
+
+            controller.handleDirectKeyboardText("你好\n世界")
+            assertEquals("text", sentInputs[beforeKeyCount + 1]["events"]!!.jsonArray[0].jsonObject["kind"]!!.jsonPrimitive.content)
+            assertEquals("你好", sentInputs[beforeKeyCount + 1]["events"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
+            assertEquals("Enter", sentInputs[beforeKeyCount + 2]["events"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+            assertEquals("世界", sentInputs[beforeKeyCount + 3]["events"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
         } finally {
             controller.close()
             scope.cancel()

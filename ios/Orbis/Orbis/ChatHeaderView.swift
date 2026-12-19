@@ -341,6 +341,7 @@ struct ChatHeaderView: View, Equatable {
     let onBack: () -> Void
     let onHistory: () -> Void
     let onDownloads: () -> Void
+    var onRemoteDesktop: (() -> Void)? = nil
     @State private var runtimeInfoOpen = false
     private var facts: ChatHeaderState { model.header }
     private var runtime: RuntimeSummary { facts.runtime ?? fallbackRuntime }
@@ -400,6 +401,13 @@ struct ChatHeaderView: View, Equatable {
                 .accessibilityHint(runtime.agentKind == "opencode" ? L10n.tr("会话配置") : L10n.tr("模型与深度")).accessibilityIdentifier("chat-title")
                 .accessibilityAddTraits(.isButton)
         } trailing: {
+            if actions.connection.supportsRemoteDesktop, let onRemoteDesktop {
+                OrbisIconButton(symbol: "desktopcomputer", label: L10n.tr("远程桌面")) {
+                    composerFocus.focused = false
+                    onRemoteDesktop()
+                }
+                .accessibilityIdentifier("chat-remote-desktop")
+            }
             if actions.connection.supportsSharedWorkspace, let wsState = sharedWorkspaceState {
                 SharedWorkspaceHeaderButton(state: wsState, accent: botChatIdentity != nil ? p.accent : p.agent(kind)) {
                     composerFocus.focused = false
