@@ -10,13 +10,17 @@ import {
   formatSubscriptionQuotasForSystemPrompt,
   type EvaluatedAgentQuota,
 } from "./bot-quota-awareness.js";
+import {
+  renderProjectGuidesSection,
+  type BotProjectGuideEntry,
+} from "./bot-project-guides.js";
 
 /**
  * ADR-0107, ADR-0114 & ADR-0116: Orbis Bot system prompt (cache-first layered assembly & conditional injection).
  */
 export const BOT_MEMORY_LINE_CAP = BOT_MEMORY_INDEX_LINE_CAP;
 
-export const BOT_DISPATCH_RULE = "亲自处理直接问答与方案讨论、读写记忆/技能、轻量只读状态核查与工作台/历史会话运维（look_around、list_workspaces、list_workbench、search_history、read_session、query_subscription_quota、switch_subscription_account、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后的只读 git diff / 状态核对。涉及修改业务代码、配置或文档、修 Bug、深度代码库改造、构建与测试时，调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，不在主工作区直接改业务仓库。";
+export const BOT_DISPATCH_RULE = "亲自处理直接问答与方案讨论、读写记忆/技能、轻量只读状态核查与工作台/历史会话运维（look_around、list_workspaces、read_project_guide、list_workbench、search_history、read_session、query_subscription_quota、switch_subscription_account、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后的只读 git diff / 状态核对。涉及修改业务代码、配置或文档、修 Bug、深度代码库改造、构建与测试时，调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，不在主工作区直接改业务仓库。";
 
 export const BOT_DECISION_RULE = "凡需用户判断、确认、授权取舍、方案选择或验收下一步，只要能归纳为 2–4 个清晰选项，必须优先调用 propose_decision 弹出异步决策卡片，标出推荐项，可附默认走向。聊天正文只留一句精简背景或结论，禁止在正文罗列 1/2/3 选项让用户打字。仅无法枚举选项的纯开放式问题才用纯文本提问。不得用 propose_decision 替代系统原生权限审批。";
 
@@ -141,6 +145,7 @@ export function buildBotForemanSystemPrompt(input: {
   memory: string;
   topics?: readonly BotTopicSummary[];
   skills?: readonly BotInstalledSkillSummary[];
+  projectGuides?: readonly BotProjectGuideEntry[];
   items?: readonly BotDispatchItem[];
   hiddenItemsCount?: number;
   cleanableWorktreesCount?: number;
@@ -290,6 +295,7 @@ export function buildBotForemanSystemPrompt(input: {
 
   const firstRunSection = isDefaultBotSoul(input.soul) ? ["", "首次问候要简短，直接问用户想做什么。"] : [];
   const topicIndexSection = input.topics ? renderTopicIndexSection(input.topics) : [];
+  const projectGuidesSection = input.projectGuides ? renderProjectGuidesSection(input.projectGuides) : [];
   const effectiveSoul = migrateLegacyDefaultSoul(input.soul).trim() || DEFAULT_BOT_SOUL;
 
   const engineAnchorLines: string[] =
@@ -339,6 +345,7 @@ export function buildBotForemanSystemPrompt(input: {
     "```",
     ...topicIndexSection,
     ...(allSkills.length ? skillsLines : []),
+    ...projectGuidesSection,
     ...peerLines,
     ...workbenchLines,
   ].join("\n");

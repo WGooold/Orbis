@@ -438,6 +438,7 @@ describe("bot-mcp-server", () => {
     const noop = vi.fn(async () => ({}));
     const fullCallbacks: BotForemanToolCallbacks = {
       listWorkspaces: noop,
+      readProjectGuide: noop,
       searchHistory: noop,
       readSession: noop,
       setSessionsArchived: noop,

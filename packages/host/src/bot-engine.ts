@@ -145,6 +145,7 @@ export interface BotEngineAdapter {
 /** Exact foreman tool names produced by `createBotForemanTools` (`bot-tools.ts`). */
 export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "list_workspaces",
+  "read_project_guide",
   "search_history",
   "read_session",
   "set_sessions_archived",

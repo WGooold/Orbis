@@ -141,6 +141,10 @@ import {
   BOT_DECISION_RULE,
 } from "./bot-preamble.js";
 import {
+  loadProjectGuidesForDirs,
+  syncIgnoredProjectGuidesToWorktree,
+} from "./bot-project-guides.js";
+import {
   BotQuotaAwarenessCache,
   dispatchableSubscriptionAgents,
   evaluateDispatchQuotaDecision,
@@ -2688,6 +2692,7 @@ export class BotManager {
       cb ? cb.listSessions().catch(() => [] as readonly BotSessionSummary[]) : Promise.resolve([] as readonly BotSessionSummary[]),
       this.#getDispatchableQuotaMap(initialDispatchable),
     ]);
+    const projectGuides = await loadProjectGuidesForDirs(ledger.projectDirs ?? []).catch(() => []);
     const now = Date.now();
     const decisions = ledger.asyncDecisions ?? [];
     let decisionsDirty = expireOpenAsyncDecisions(decisions, now);
@@ -2786,6 +2791,7 @@ export class BotManager {
           ...(s.description ? { description: s.description } : {}),
           ...(s.builtin ? { builtin: true } : {}),
         })),
+      ...(projectGuides.length > 0 ? { projectGuides } : {}),
       items: visibleItems,
       hiddenItemsCount,
       cleanableWorktreesCount,
@@ -2923,6 +2929,36 @@ export class BotManager {
         return {
           workspaces: discovered.slice(0, limit ?? 16).map((repoPath) => ({
             repoPath, name: basename(repoPath) || "workspace", branch: null, dirtyCount: null, lastActiveAt: Date.now(), agents: [],
+          })),
+        };
+      },
+
+      readProjectGuide: async ({ repoPath }) => {
+        const ledger = await this.#loadLedger();
+        const resolved = await this.#resolveProjectRepoInput(repoPath, ledger);
+        if (!resolved.ok) throw new BotError(resolved.error);
+        const entries = await loadProjectGuidesForDirs([resolved.repoPath]);
+        const entry = entries[0];
+        if (!entry || entry.files.length === 0) {
+          return {
+            repoPath: resolved.repoPath,
+            repoName: pathBasename(resolved.repoPath),
+            found: false,
+            files: [],
+            message: "该目录根目录未发现 AGENTS.md、CLAUDE.md、AGENTS.override.md 或 CLAUDE.local.md。",
+          };
+        }
+        return {
+          repoPath: entry.repoPath,
+          repoName: entry.repoName,
+          found: true,
+          files: entry.files.map((f) => ({
+            fileName: f.fileName,
+            lines: f.lines,
+            bytes: f.bytes,
+            headings: f.headings,
+            ...(f.truncated ? { truncated: true } : {}),
+            content: f.content,
           })),
         };
       },
@@ -7318,7 +7354,10 @@ async function ensureGitWorktree(repoPath: string, wtRoot: string, branch: strin
   const inFlight = worktreeCreationLocks.get(targetDir);
   if (inFlight) return inFlight;
   const task = (async () => {
-    if (await stat(targetDir).then((s) => s.isDirectory(), () => false)) return targetDir;
+    if (await stat(targetDir).then((s) => s.isDirectory(), () => false)) {
+      await syncIgnoredProjectGuidesToWorktree(repoPath, targetDir);
+      return targetDir;
+    }
     await mkdir(wtRoot, { recursive: true });
     const hasRef = await execFileAsync("git", ["-C", repoPath, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`]).then(() => true, () => false);
     const args = hasRef
@@ -7327,9 +7366,13 @@ async function ensureGitWorktree(repoPath: string, wtRoot: string, branch: strin
     try {
       await execFileAsync("git", args);
     } catch (err) {
-      if (await stat(targetDir).then((s) => s.isDirectory(), () => false)) return targetDir;
+      if (await stat(targetDir).then((s) => s.isDirectory(), () => false)) {
+        await syncIgnoredProjectGuidesToWorktree(repoPath, targetDir);
+        return targetDir;
+      }
       throw err;
     }
+    await syncIgnoredProjectGuidesToWorktree(repoPath, targetDir);
     return targetDir;
   })();
   worktreeCreationLocks.set(targetDir, task);

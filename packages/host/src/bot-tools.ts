@@ -18,6 +18,7 @@ export const MAX_BOT_ARCHIVE_BATCH = 20;
 export interface BotForemanToolCallbacks {
   // 1. Sensing, history & workbench view management
   listWorkspaces(args: { refreshGit?: boolean; limit?: number }): Promise<unknown>;
+  readProjectGuide?(args: { repoPath?: string }): Promise<unknown>;
   searchHistory(args: BotHistorySearchQuery): Promise<unknown>;
   readSession(args: { sessionId: string; agentKind?: AgentKind; maxMessages?: number; maxBytes?: number }): Promise<unknown>;
   setSessionsArchived(args: { sessions: BotSessionTarget[]; archived: boolean }): Promise<unknown>;
@@ -207,6 +208,26 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       (args: { refreshGit?: boolean; limit?: number }) => cb.listWorkspaces(args),
       "safe",
     ),
+    ...(cb.readProjectGuide
+      ? [
+          makeTool(
+            "read_project_guide",
+            "读取项目开发规范",
+            "读取指定绑定项目根目录的 AGENTS.md、CLAUDE.md 及本机覆盖文件 AGENTS.override.md / CLAUDE.local.md（自动对软链与相同内容去重）。当 Bot 绑定了多个项目或项目规范仅以索引形式呈现时，在做方案判断、审查或派工前先调用此工具获取完整仓库约定；单项目可省略 repoPath，多项目可传末级目录名或绝对路径。",
+            Type.Object({
+              repoPath: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  maxLength: 4096,
+                  description: "可选：目标项目仓库绝对路径或已绑定目录的末级目录名；单绑定项目时可省略",
+                }),
+              ),
+            }),
+            (args: { repoPath?: string }) => cb.readProjectGuide!(args),
+            "safe",
+          ),
+        ]
+      : []),
     makeTool(
       "search_history",
       "检索跨 Agent 历史会话",
