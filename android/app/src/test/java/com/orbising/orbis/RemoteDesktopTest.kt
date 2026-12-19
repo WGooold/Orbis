@@ -341,7 +341,9 @@ class RemoteDesktopTest {
             val decodedProbe = decodeOrbuPacket(sessionKey, probePkt.data, probePkt.length) as? OrbuDecodedPacket.Control
             assertNotNull(decodedProbe)
             assertEquals(ORBU_KIND_PROBE, decodedProbe!!.kind)
-            assertEquals(token, decodedProbe.plaintext.toString(Charsets.UTF_8))
+            val tokenBytes = token.toByteArray(Charsets.UTF_8)
+            assertEquals(tokenBytes.size + 4, decodedProbe.plaintext.size)
+            assertEquals(token, decodedProbe.plaintext.copyOfRange(0, tokenBytes.size).toString(Charsets.UTF_8))
 
             // Reply with kind=2 pong + 3-chunk kind=3 ORBD frame
             val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, sessionKey, decodedProbe.plaintext)
@@ -990,6 +992,49 @@ class RemoteDesktopTest {
             coalescer.reset()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun `stats tracker measures fps, idle decay, rtt smoothing, and formats telemetry label`() {
+        var now = 1_000L
+        val tracker = RemoteDesktopStatsTracker(nowMs = { now })
+
+        // First frame initializes window
+        assertEquals(null, tracker.recordFrame())
+        // Early estimate after >= 400ms and >= 2 frames
+        now = 1_500L
+        assertEquals(4, tracker.recordFrame())
+
+        // Roll across 1s window with steady ~60fps ticks
+        now = 2_000L
+        tracker.reset()
+        assertEquals(null, tracker.recordFrame(2_000L))
+        var latest: Int? = null
+        for (i in 1..60) {
+            tracker.recordFrame(2_000L + i * 16L)?.let { latest = it }
+        }
+        assertNotNull(latest)
+        // Complete a >=1000ms window
+        val flushed = tracker.recordFrame(3_000L)
+        assertNotNull(flushed)
+        assertTrue((flushed ?: 0) in 58..64)
+
+        // Idle decay drops FPS to 0 after 2s without frames
+        assertEquals(null, tracker.sampleIdleFps(4_500L))
+        assertEquals(0, tracker.sampleIdleFps(5_100L))
+
+        // RTT smoothing and clamping
+        assertEquals(12, tracker.recordRttMs(12))
+        assertEquals(14, tracker.recordRttMs(20)) // (12*3 + 20 + 2)/4 = 14
+        assertEquals(90, tracker.recordRttMs(90)) // jump > 30 snaps directly
+        assertEquals(9_999, tracker.recordRttMs(50_000))
+        assertEquals(0, tracker.recordRttMs(-10))
+
+        // Formatting
+        assertEquals("2560×1600 · 60 fps · 12 ms", formatRemoteDesktopTelemetryLabel(2560, 1600, 60, 12))
+        assertEquals("1920×1080 · 30 fps", formatRemoteDesktopTelemetryLabel(1920, 1080, 30, null))
+        assertEquals("1440×900", formatRemoteDesktopTelemetryLabel(1440, 900, null, null))
+        assertEquals(null, formatRemoteDesktopTelemetryLabel(0, 0, null, null))
     }
 
     private fun assertThrowsIllegalArg(block: () -> Unit) {

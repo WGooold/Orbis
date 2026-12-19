@@ -937,4 +937,50 @@ struct RemoteDesktopTests {
         coalescer.onFrameDecoded(sessionId: sid, seq: 10, decodeMs: 0, requestKeyframe: true)
         #expect(emitted.count == 5 && emitted.last?.seq == 10 && emitted.last?.kf == true)
     }
+
+    @Test
+    func statsTrackerAndTelemetryLabel() throws {
+        let tracker = RemoteDesktopStatsTracker()
+        #expect(tracker.recordFrame(atMs: 1_000) == nil)
+        #expect(tracker.recordFrame(atMs: 1_500) == 4)
+
+        tracker.reset()
+        #expect(tracker.recordFrame(atMs: 2_000) == nil)
+        for i in 1...60 {
+            _ = tracker.recordFrame(atMs: 2_000 + Int64(i * 16))
+        }
+        let flushed = try #require(tracker.recordFrame(atMs: 3_000))
+        #expect((58...64).contains(flushed))
+
+        #expect(tracker.sampleIdleFps(atMs: 4_500) == nil)
+        #expect(tracker.sampleIdleFps(atMs: 5_100) == 0)
+
+        #expect(tracker.recordRttMs(12) == 12)
+        #expect(tracker.recordRttMs(20) == 14)
+        #expect(tracker.recordRttMs(90) == 90)
+        #expect(tracker.recordRttMs(50_000) == 9_999)
+        #expect(tracker.recordRttMs(-5) == 0)
+
+        #expect(formatRemoteDesktopTelemetryLabel(width: 2560, height: 1600, fps: 60, rttMs: 12) == "2560×1600 · 60 fps · 12 ms")
+        #expect(formatRemoteDesktopTelemetryLabel(width: 1920, height: 1080, fps: 30, rttMs: nil) == "1920×1080 · 30 fps")
+        #expect(formatRemoteDesktopTelemetryLabel(width: 1440, height: 900, fps: nil, rttMs: nil) == "1440×900")
+        #expect(formatRemoteDesktopTelemetryLabel(width: 0, height: 0, fps: nil, rttMs: nil) == nil)
+
+        // Verify ORBU ping/pong echoes 4-byte uint32 clientSeq for RTT measurement.
+        let key = SymmetricKey(data: Data(repeating: 0x42, count: 32))
+        let packet = try RemoteDesktopUdpPacket.encodePing(
+            token: "tok-1234567890ab",
+            key: key,
+            clientSeq: 0x01020304,
+            packetType: RemoteDesktopUdpPacket.pongType
+        )
+        let decoded = try RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+            packet,
+            expectedType: RemoteDesktopUdpPacket.pongType,
+            key: key,
+            expectedToken: "tok-1234567890ab"
+        )
+        #expect(decoded.token == "tok-1234567890ab")
+        #expect(decoded.clientSeq == 0x01020304)
+    }
 }

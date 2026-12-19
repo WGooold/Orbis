@@ -2656,6 +2656,57 @@ private fun RemoteDesktopViewport(
             }
         }
 
+        // Floating live telemetry badge (resolution · fps · latency)
+        val telemetryText = if (ui.streaming) {
+            formatRemoteDesktopTelemetryLabel(
+                width = ui.effectiveWidth,
+                height = ui.effectiveHeight,
+                fps = ui.fps,
+                rttMs = ui.rttMs,
+            )
+        } else {
+            null
+        }
+        if (telemetryText != null) {
+            val latencyDotColor = when {
+                ui.rttMs == null -> Color.White.copy(alpha = 0.55f)
+                ui.rttMs < 40 -> Color(0xFF4ADE80)
+                ui.rttMs <= 100 -> Color(0xFFFBBF24)
+                else -> Color(0xFFF87171)
+            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(horizontal = 8.dp, vertical = 8.dp)
+                    .clip(CircleShape)
+                    .background(RemoteDesktopTokens.HudGlassFill.copy(alpha = 0.78f))
+                    .border(0.75.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .testTag("remote-desktop-stats-pill"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(latencyDotColor),
+                )
+                Text(
+                    telemetryText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = RemoteDesktopTokens.HudOnDark.copy(alpha = 0.92f),
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+        }
+
         // Floating gesture guide button (when controlling in portrait)
         if (!isImmersive && ui.controlEnabled) {
             Box(

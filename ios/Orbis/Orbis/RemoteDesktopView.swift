@@ -1012,6 +1012,42 @@ private struct RemoteDesktopSessionContent: View {
                     .accessibilityIdentifier("remote-desktop-mode-pill")
             }
         }
+        .overlay(alignment: .bottomLeading) {
+            let resolvedSize = desktop.frameSize.width > 0 && desktop.frameSize.height > 0
+                ? desktop.frameSize
+                : CGSize(width: desktop.activeDisplay?.width ?? 0, height: desktop.activeDisplay?.height ?? 0)
+            if desktop.isStreaming,
+               let telemetryText = formatRemoteDesktopTelemetryLabel(
+                width: Int(resolvedSize.width.rounded()),
+                height: Int(resolvedSize.height.rounded()),
+                fps: desktop.fps,
+                rttMs: desktop.rttMs
+               ) {
+                let latencyColor: Color = {
+                    guard let rtt = desktop.rttMs else { return Color.white.opacity(0.55) }
+                    if rtt < 40 { return Color(red: 0.29, green: 0.87, blue: 0.50) }
+                    if rtt <= 100 { return Color(red: 0.98, green: 0.75, blue: 0.14) }
+                    return Color(red: 0.97, green: 0.44, blue: 0.44)
+                }()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(latencyColor)
+                        .frame(width: 6, height: 6)
+                    Text(telemetryText)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(darkHud.text.opacity(0.92))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(darkHud.base.opacity(0.78), in: Capsule())
+                .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.7), lineWidth: 0.75))
+                .padding(8)
+                .allowsHitTesting(false)
+                .accessibilityIdentifier("remote-desktop-stats-pill")
+            }
+        }
         .overlay(alignment: .bottomTrailing) {
             if !isImmersive && desktop.controlEnabled && connected && desktopSupported {
                 canvasFloatingControls(palette: palette)

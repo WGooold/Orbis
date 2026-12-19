@@ -1231,17 +1231,22 @@ enum RemoteDesktopUdpPacket {
         return SymmetricKey(data: keyData)
     }
 
-    /// `"ORBU" + 0x01 + 0x00,0x00,0x00 + 12B nonce + AES.GCM.seal(tokenBytes, using: key, nonce: nonce, authenticating: header[0..<8]).ciphertext+tag`
+    /// `"ORBU" + 0x01 + 0x00,0x00,0x00 + 12B nonce + AES.GCM.seal(tokenBytes[+uint32BE(clientSeq)], using: key, nonce: nonce, authenticating: header[0..<8]).ciphertext+tag`
     static func encodePing(
         token: String,
         key: SymmetricKey,
+        clientSeq: UInt32? = nil,
         packetType: UInt8 = pingType,
         nonce: AES.GCM.Nonce? = nil
     ) throws -> Data {
         let header = Data(remoteDesktopUdpMagic + [packetType, 0x00, 0x00, 0x00])
         let actualNonce = nonce ?? AES.GCM.Nonce()
-        let tokenBytes = Data(token.utf8)
-        let sealed = try AES.GCM.seal(tokenBytes, using: key, nonce: actualNonce, authenticating: header)
+        var plaintext = Data(token.utf8)
+        if let clientSeq {
+            var be = clientSeq.bigEndian
+            withUnsafeBytes(of: &be) { plaintext.append(contentsOf: $0) }
+        }
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: actualNonce, authenticating: header)
         var out = Data(capacity: 8 + 12 + sealed.ciphertext.count + sealed.tag.count)
         out.append(header)
         out.append(contentsOf: actualNonce)
@@ -1250,12 +1255,12 @@ enum RemoteDesktopUdpPacket {
         return out
     }
 
-    static func decodeHandshake(
+    static func decodeHandshakeWithSeq(
         _ packet: Data,
         expectedType: UInt8 = pingType,
         key: SymmetricKey,
-        expectedToken: String? = nil
-    ) throws -> String {
+        expectedToken: String
+    ) throws -> (token: String, clientSeq: UInt32?) {
         guard packet.count >= 8 + 12 + 16 else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
@@ -1278,15 +1283,54 @@ enum RemoteDesktopUdpPacket {
         let nonce = try AES.GCM.Nonce(data: nonceData)
         let sealed = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
         let opened = try AES.GCM.open(sealed, using: key, authenticating: header)
+        let expectedBytes = Data(expectedToken.utf8)
+        if opened == expectedBytes {
+            return (expectedToken, nil)
+        }
+        if opened.count == expectedBytes.count + 4 && opened.prefix(expectedBytes.count) == expectedBytes {
+            let tail = opened.suffix(4)
+            let seq = tail.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            return (expectedToken, seq)
+        }
+        throw RemoteDesktopProtocolError.invalidUdpPacket
+    }
+
+    static func decodeHandshake(
+        _ packet: Data,
+        expectedType: UInt8 = pingType,
+        key: SymmetricKey,
+        expectedToken: String? = nil
+    ) throws -> String {
         if let expectedToken {
-            let expectedBytes = Data(expectedToken.utf8)
-            // Host pong appends 4-byte uint32 BE clientSeq after the UTF-8 token.
-            if opened == expectedBytes ||
-                (opened.count == expectedBytes.count + 4 && opened.prefix(expectedBytes.count) == expectedBytes) {
-                return expectedToken
-            }
+            return try decodeHandshakeWithSeq(
+                packet,
+                expectedType: expectedType,
+                key: key,
+                expectedToken: expectedToken
+            ).token
+        }
+        guard packet.count >= 8 + 12 + 16 else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
+        let s = packet.startIndex
+        guard packet[s] == remoteDesktopUdpMagic[0],
+              packet[s + 1] == remoteDesktopUdpMagic[1],
+              packet[s + 2] == remoteDesktopUdpMagic[2],
+              packet[s + 3] == remoteDesktopUdpMagic[3],
+              packet[s + 4] == expectedType,
+              packet[s + 5] == 0x00,
+              packet[s + 6] == 0x00,
+              packet[s + 7] == 0x00 else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = packet.subdata(in: s..<(s + 8))
+        let nonceData = packet.subdata(in: (s + 8)..<(s + 20))
+        let tagStart = packet.endIndex - 16
+        let ciphertext = packet.subdata(in: (s + 20)..<tagStart)
+        let tag = packet.subdata(in: tagStart..<packet.endIndex)
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let sealed = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+        let opened = try AES.GCM.open(sealed, using: key, authenticating: header)
         guard let token = String(data: opened, encoding: .utf8) else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
@@ -1531,11 +1575,14 @@ final class RemoteDesktopUdpClient {
     private var symmetricKey: SymmetricKey?
     private var pingTimer: DispatchSourceTimer?
     private var pingCount = 0
+    private var nextPingSeq: UInt32 = 1
+    private var pingSentAtNs: [UInt32: UInt64] = [:]
     private var markedActive = false
     private var stopped = true
 
     var onMediaFrame: ((RemoteDesktopMediaFrame) -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
+    var onRttMs: ((Int) -> Void)?
 
     func connect(offer: RemoteDesktopUdpOffer) {
         queue.async { [weak self] in
@@ -1608,7 +1655,16 @@ final class RemoteDesktopUdpClient {
     }
 
     private func sendPing(on conn: NWConnection, token: String, key: SymmetricKey) {
-        guard let packet = try? RemoteDesktopUdpPacket.encodePing(token: token, key: key) else { return }
+        let seq = nextPingSeq
+        nextPingSeq &+= 1
+        if nextPingSeq == 0 { nextPingSeq = 1 }
+        guard let packet = try? RemoteDesktopUdpPacket.encodePing(token: token, key: key, clientSeq: seq) else { return }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        pingSentAtNs[seq] = nowNs
+        if pingSentAtNs.count > 32 {
+            let cutoff = nowNs > 10_000_000_000 ? nowNs - 10_000_000_000 : 0
+            pingSentAtNs = pingSentAtNs.filter { $0.value >= cutoff }
+        }
         conn.send(content: packet, completion: .contentProcessed { _ in })
     }
 
@@ -1635,12 +1691,19 @@ final class RemoteDesktopUdpClient {
         }
         let kind = data[s + 4]
         if kind == RemoteDesktopUdpPacket.pongType {
-            if let tok = try? RemoteDesktopUdpPacket.decodeHandshake(
+            if let decoded = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
                 data,
                 expectedType: RemoteDesktopUdpPacket.pongType,
                 key: key,
                 expectedToken: expectedToken
-            ), tok == expectedToken {
+            ), decoded.token == expectedToken {
+                if let seq = decoded.clientSeq, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
+                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                    if nowNs >= sentAtNs {
+                        let rtt = min(9_999, max(0, Int((nowNs - sentAtNs) / 1_000_000)))
+                        onRttMs?(rtt)
+                    }
+                }
                 noteActive()
             }
             return
@@ -2167,6 +2230,101 @@ final class RemoteDesktopVideoDecoder {
 
 // MARK: - MainActor Remote Desktop Session Controller
 
+final class RemoteDesktopStatsTracker {
+    private let lock = NSLock()
+    private var windowStartMs: Int64?
+    private var lastFrameAtMs: Int64?
+    private var frameCount: Int = 0
+    private var currentFps: Int?
+    private var currentRttMs: Int?
+
+    static func defaultNowMs() -> Int64 {
+        Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    }
+
+    func recordFrame(atMs: Int64 = defaultNowMs()) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        lastFrameAtMs = atMs
+        guard let start = windowStartMs, atMs >= start else {
+            windowStartMs = atMs
+            frameCount = 1
+            return currentFps
+        }
+        frameCount += 1
+        let elapsed = atMs - start
+        if elapsed >= 1_000 {
+            let measured = max(1, min(240, Int(((Double(frameCount) * 1_000.0) / Double(elapsed)).rounded())))
+            currentFps = measured
+            windowStartMs = atMs
+            frameCount = 0
+            return measured
+        }
+        if currentFps == nil && elapsed >= 400 && frameCount >= 2 {
+            let early = max(1, min(240, Int(((Double(frameCount) * 1_000.0) / Double(elapsed)).rounded())))
+            currentFps = early
+            return early
+        }
+        return nil
+    }
+
+    func sampleIdleFps(atMs: Int64 = defaultNowMs()) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let last = lastFrameAtMs else { return nil }
+        if atMs - last >= 2_000 && currentFps != 0 {
+            currentFps = 0
+            windowStartMs = nil
+            frameCount = 0
+            return 0
+        }
+        return nil
+    }
+
+    func recordRttMs(_ sampleMs: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let clamped = max(0, min(9_999, sampleMs))
+        let next: Int
+        if let prev = currentRttMs, abs(clamped - prev) <= 30 {
+            next = (prev * 3 + clamped + 2) / 4
+        } else {
+            next = clamped
+        }
+        currentRttMs = next
+        return next
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        windowStartMs = nil
+        lastFrameAtMs = nil
+        frameCount = 0
+        currentFps = nil
+        currentRttMs = nil
+    }
+}
+
+func formatRemoteDesktopTelemetryLabel(
+    width: Int,
+    height: Int,
+    fps: Int?,
+    rttMs: Int?
+) -> String? {
+    var parts: [String] = []
+    if width > 0 && height > 0 {
+        parts.append("\(width)×\(height)")
+    }
+    if let fps {
+        parts.append("\(fps) fps")
+    }
+    if let rttMs {
+        parts.append("\(rttMs) ms")
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
 /// Coalesces outbound `host.desktop.frame.ack` messages on `ctl` (`60/sec -> ~15/sec`) while
 /// sending the first ACK of a session and `requestKeyframe = true` (throttled 180ms) immediately.
 @MainActor
@@ -2286,6 +2444,8 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var activeCodec: RemoteDesktopCodec?
     @Published private(set) var udpDirectActive = false
     @Published private(set) var frameSize: CGSize = .zero
+    @Published private(set) var fps: Int?
+    @Published private(set) var rttMs: Int?
     @Published private(set) var hasReceivedFrame = false
     @Published private(set) var statusError: String?
     @Published private(set) var endedReason: String?
@@ -2304,6 +2464,10 @@ final class RemoteDesktopController: ObservableObject {
 
     private let decoder = RemoteDesktopVideoDecoder()
     private let udpClient = RemoteDesktopUdpClient()
+    private let statsTracker = RemoteDesktopStatsTracker()
+    private var pendingStateReadSentAtMs: [String: Int64] = [:]
+    private var lastUdpRttAtMs: Int64 = -1_000_000
+    private var telemetryTask: Task<Void, Never>?
     private lazy var ackCoalescer = RemoteDesktopAckCoalescer { [weak self] sessionId, lastSeq, decodeMs, requestKeyframe in
         guard let self, self.activeSessionId == sessionId else { return }
         let ack = buildHostDesktopFrameAckMessage(
@@ -2363,6 +2527,9 @@ final class RemoteDesktopController: ObservableObject {
         decoder.onFrameAck = { [weak self] sessionId, lastSeq, decodeMs, requestKeyframe in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionId == sessionId else { return }
+                if let measuredFps = self.statsTracker.recordFrame(), self.fps != measuredFps {
+                    self.fps = measuredFps
+                }
                 self.ackCoalescer.onFrameDecoded(
                     sessionId: sessionId,
                     seq: lastSeq,
@@ -2385,6 +2552,17 @@ final class RemoteDesktopController: ObservableObject {
                 guard let self else { return }
                 if self.udpDirectActive != active {
                     self.udpDirectActive = active
+                }
+            }
+        }
+
+        udpClient.onRttMs = { [weak self] sampleMs in
+            DispatchQueue.main.async {
+                guard let self, self.activeSessionId != nil else { return }
+                self.lastUdpRttAtMs = RemoteDesktopStatsTracker.defaultNowMs()
+                let smoothed = self.statsTracker.recordRttMs(sampleMs)
+                if self.rttMs != smoothed {
+                    self.rttMs = smoothed
                 }
             }
         }
@@ -2435,6 +2613,29 @@ final class RemoteDesktopController: ObservableObject {
         isStreaming = false
         hasReceivedFrame = false
         udpDirectActive = false
+        fps = nil
+        rttMs = nil
+        statsTracker.reset()
+        pendingStateReadSentAtMs.removeAll()
+        lastUdpRttAtMs = -1_000_000
+        telemetryTask?.cancel()
+        telemetryTask = Task { @MainActor [weak self] in
+            var tick = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.activeSessionId == sessionId else { break }
+                tick += 1
+                if let idleFps = self.statsTracker.sampleIdleFps(), self.isStreaming, self.fps != idleFps {
+                    self.fps = idleFps
+                }
+                let udpFresh = (RemoteDesktopStatsTracker.defaultNowMs() - self.lastUdpRttAtMs) < 5_000
+                if !udpFresh && tick % 3 == 0 {
+                    let pingReqId = "host-desktop:state:" + UUID().uuidString
+                    self.pendingStateReadSentAtMs[pingReqId] = RemoteDesktopStatsTracker.defaultNowMs()
+                    _ = self.send?(buildHostDesktopStateReadMessage(requestId: pingReqId))
+                }
+            }
+        }
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
         ackCoalescer.reset()
@@ -2473,6 +2674,13 @@ final class RemoteDesktopController: ObservableObject {
         moveFlushTask?.cancel()
         moveFlushTask = nil
         ackCoalescer.reset()
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        statsTracker.reset()
+        pendingStateReadSentAtMs.removeAll()
+        lastUdpRttAtMs = -1_000_000
+        fps = nil
+        rttMs = nil
         pendingMoveDeltaX = 0
         pendingMoveDeltaY = 0
         pendingClipboardRequests.removeAll()
@@ -2871,6 +3079,15 @@ final class RemoteDesktopController: ObservableObject {
 
     func consumeState(_ raw: [String: Any]) {
         guard let snapshot = parseHostDesktopStateMessage(raw) else { return }
+        if let reqId = snapshot.requestId, let sentAt = pendingStateReadSentAtMs.removeValue(forKey: reqId) {
+            let nowMs = RemoteDesktopStatsTracker.defaultNowMs()
+            if (nowMs - lastUdpRttAtMs) >= 5_000 && nowMs >= sentAt {
+                let fallbackRtt = statsTracker.recordRttMs(Int(min(9_999, nowMs - sentAt)))
+                if rttMs != fallbackRtt {
+                    rttMs = fallbackRtt
+                }
+            }
+        }
         stateSnapshot = snapshot
         if let err = snapshot.error, !err.isEmpty {
             statusError = err

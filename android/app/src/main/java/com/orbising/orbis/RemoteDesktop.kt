@@ -933,10 +933,13 @@ internal class RemoteDesktopUdpClient(
     private val scope: CoroutineScope,
     private val onUdpActive: () -> Unit,
     private val onMediaFrame: (RemoteDesktopMediaFrame) -> Unit,
+    private val onRttMs: (Int) -> Unit = {},
 ) {
     private val lock = Any()
     private val closed = AtomicBoolean(false)
     private val reassembler = OrbuFrameReassembler(ORBU_MAX_ACTIVE_FRAMES)
+    private val probeSeq = java.util.concurrent.atomic.AtomicInteger(1)
+    private val probeSentAtMs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
     @Volatile private var socket: DatagramSocket? = null
     @Volatile private var localCandidates: List<RemoteDesktopUdpCandidate> = emptyList()
     @Volatile private var sessionKeyBytes: ByteArray? = null
@@ -1001,9 +1004,21 @@ internal class RemoteDesktopUdpClient(
                 while (isActive && !closed.get() && !currentSock.isClosed) {
                     val activeKey = sessionKeyBytes ?: break
                     val activeToken = tokenBytes ?: break
+                    val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
+                    val pingPlaintext = ByteArray(activeToken.size + 4)
+                    activeToken.copyInto(pingPlaintext, 0)
+                    ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
+                        .order(ByteOrder.BIG_ENDIAN)
+                        .putInt(seq.toInt())
                     val probeBytes = runCatching {
-                        encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, activeToken)
+                        encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
                     }.getOrNull() ?: break
+                    val sentAt = SystemClock.elapsedRealtime()
+                    probeSentAtMs[seq] = sentAt
+                    if (probeSentAtMs.size > 32) {
+                        val cutoff = sentAt - 10_000L
+                        probeSentAtMs.entries.removeIf { it.value < cutoff }
+                    }
                     val peer = verifiedPeer
                     if (peer != null) {
                         runCatching {
@@ -1017,7 +1032,7 @@ internal class RemoteDesktopUdpClient(
                         }
                     }
                     attempt += 1
-                    delay(if (attempt <= 5 && verifiedPeer == null) 220L else 2_500L)
+                    delay(if (attempt <= 5 && verifiedPeer == null) 220L else 2_000L)
                 }
             }
         }
@@ -1049,6 +1064,16 @@ internal class RemoteDesktopUdpClient(
                                 (decoded.plaintext.size == expected.size + 4 &&
                                     decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)))
                         ) {
+                            if (decoded.plaintext.size == expected.size + 4) {
+                                val echoedSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
+                                    .order(ByteOrder.BIG_ENDIAN)
+                                    .int.toLong() and 0xFFFFFFFFL
+                                val sentAt = probeSentAtMs.remove(echoedSeq)
+                                if (sentAt != null) {
+                                    val rtt = (SystemClock.elapsedRealtime() - sentAt).coerceIn(0L, 9_999L).toInt()
+                                    onRttMs(rtt)
+                                }
+                            }
                             verifiedPeer = packet.socketAddress
                             if (!signaledActive) {
                                 signaledActive = true
@@ -1973,6 +1998,8 @@ internal data class RemoteDesktopUiState(
     val udpMediaActive: Boolean = false,
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
+    val fps: Int? = null,
+    val rttMs: Int? = null,
     val activeCodec: String? = null,
     val endedReason: String? = null,
     val error: String? = null,
@@ -2003,6 +2030,92 @@ internal data class RemoteDesktopUiState(
 
     val isUdpTransport: Boolean
         get() = udpMediaActive || hostState?.transportMode == "udp_p2p"
+}
+
+internal class RemoteDesktopStatsTracker(
+    private val nowMs: () -> Long = { SystemClock.elapsedRealtime() },
+) {
+    private val lock = Any()
+    private var windowStartMs: Long? = null
+    private var lastFrameAtMs: Long? = null
+    private var frameCount: Int = 0
+    private var currentFps: Int? = null
+    private var currentRttMs: Int? = null
+
+    fun recordFrame(atMs: Long = nowMs()): Int? = synchronized(lock) {
+        lastFrameAtMs = atMs
+        val start = windowStartMs
+        if (start == null || atMs < start) {
+            windowStartMs = atMs
+            frameCount = 1
+            return currentFps
+        }
+        frameCount += 1
+        val elapsed = atMs - start
+        if (elapsed >= 1_000L) {
+            val measured = ((frameCount * 1_000.0) / elapsed.toDouble()).roundToInt().coerceIn(1, 240)
+            currentFps = measured
+            windowStartMs = atMs
+            frameCount = 0
+            return measured
+        }
+        if (currentFps == null && elapsed >= 400L && frameCount >= 2) {
+            val early = ((frameCount * 1_000.0) / elapsed.toDouble()).roundToInt().coerceIn(1, 240)
+            currentFps = early
+            return early
+        }
+        return null
+    }
+
+    fun sampleIdleFps(atMs: Long = nowMs()): Int? = synchronized(lock) {
+        val last = lastFrameAtMs ?: return null
+        if (atMs - last >= 2_000L && currentFps != 0) {
+            currentFps = 0
+            windowStartMs = null
+            frameCount = 0
+            return 0
+        }
+        return null
+    }
+
+    fun recordRttMs(sampleMs: Int): Int = synchronized(lock) {
+        val clamped = sampleMs.coerceIn(0, 9_999)
+        val prev = currentRttMs
+        val next = if (prev == null || kotlin.math.abs(clamped - prev) > 30) {
+            clamped
+        } else {
+            (prev * 3 + clamped + 2) / 4
+        }
+        currentRttMs = next
+        return next
+    }
+
+    fun reset() = synchronized(lock) {
+        windowStartMs = null
+        lastFrameAtMs = null
+        frameCount = 0
+        currentFps = null
+        currentRttMs = null
+    }
+}
+
+internal fun formatRemoteDesktopTelemetryLabel(
+    width: Int,
+    height: Int,
+    fps: Int?,
+    rttMs: Int?,
+): String? {
+    val parts = ArrayList<String>(3)
+    if (width > 0 && height > 0) {
+        parts.add("${width}×${height}")
+    }
+    if (fps != null) {
+        parts.add("$fps fps")
+    }
+    if (rttMs != null) {
+        parts.add("$rttMs ms")
+    }
+    return if (parts.isEmpty()) null else parts.joinToString(" · ")
 }
 
 internal fun cursorMatchesActiveDisplay(
@@ -2170,6 +2283,10 @@ internal class RemoteDesktopController(
 
     @Volatile private var screenOpen = false
     @Volatile private var udpClient: RemoteDesktopUdpClient? = null
+    private val statsTracker = RemoteDesktopStatsTracker()
+    private val pendingStateReadSentAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    @Volatile private var lastUdpRttAtMs: Long = Long.MIN_VALUE / 2
+    private var telemetryJob: Job? = null
 
     private val ackCoalescer = RemoteDesktopAckCoalescer(
         scope = scope,
@@ -2187,6 +2304,15 @@ internal class RemoteDesktopController(
 
     private val decoder = RemoteDesktopDecoder(
         onFrameAck = { sid, seq, decodeMs, reqKeyframe ->
+            statsTracker.recordFrame()?.let { measuredFps ->
+                mutableUi.update { current ->
+                    if (current.sessionId == sid && current.fps != measuredFps) {
+                        current.copy(fps = measuredFps)
+                    } else {
+                        current
+                    }
+                }
+            }
             ackCoalescer.onFrameDecoded(sid, seq, decodeMs, reqKeyframe)
         },
         onVideoGeometry = { width, height, codec ->
@@ -2252,6 +2378,11 @@ internal class RemoteDesktopController(
         val displayId = current.selectedDisplayId
 
         closeUdpInternal()
+        telemetryJob?.cancel()
+        telemetryJob = null
+        statsTracker.reset()
+        pendingStateReadSentAtMs.clear()
+        lastUdpRttAtMs = Long.MIN_VALUE / 2
         ackCoalescer.reset()
         resetPendingMoveInternal(resetActivity = true)
         decoder.resetForSession(sessionId)
@@ -2268,6 +2399,17 @@ internal class RemoteDesktopController(
                     decoder.submitFrame(sessionId, mediaFrame)
                 }
             },
+            onRttMs = { sampleMs ->
+                lastUdpRttAtMs = SystemClock.elapsedRealtime()
+                val smoothed = statsTracker.recordRttMs(sampleMs)
+                mutableUi.update { current ->
+                    if (current.sessionId == sessionId && current.rttMs != smoothed) {
+                        current.copy(rttMs = smoothed)
+                    } else {
+                        current
+                    }
+                }
+            },
         )
         udpClient = nextUdp
 
@@ -2281,10 +2423,36 @@ internal class RemoteDesktopController(
                 stickyModifiers = emptySet(),
                 lockedModifiers = emptySet(),
                 udpMediaActive = false,
+                fps = null,
+                rttMs = null,
                 endedReason = null,
                 error = null,
                 clipboardNotice = null,
             )
+        }
+
+        telemetryJob = scope.launch(Dispatchers.IO) {
+            var tick = 0
+            while (isActive && mutableUi.value.sessionId == sessionId) {
+                delay(1_000L)
+                tick += 1
+                statsTracker.sampleIdleFps()?.let { idleFps ->
+                    mutableUi.update { current ->
+                        if (current.sessionId == sessionId && current.streaming && current.fps != idleFps) {
+                            current.copy(fps = idleFps)
+                        } else {
+                            current
+                        }
+                    }
+                }
+                val udpFresh = (SystemClock.elapsedRealtime() - lastUdpRttAtMs) < 5_000L
+                if (!udpFresh && tick % 3 == 0 && isReady()) {
+                    val pingReqId = connectionRequestId()
+                    trackedRequestIds.add(pingReqId)
+                    pendingStateReadSentAtMs[pingReqId] = SystemClock.elapsedRealtime()
+                    sendControl(buildHostDesktopStateReadPayload(requestId = pingReqId))
+                }
+            }
         }
 
         scope.launch(Dispatchers.IO) {
@@ -2294,6 +2462,7 @@ internal class RemoteDesktopController(
             val startReqId = connectionRequestId()
             trackedRequestIds.add(stateReqId)
             trackedRequestIds.add(startReqId)
+            pendingStateReadSentAtMs[stateReqId] = SystemClock.elapsedRealtime()
             sendControl(buildHostDesktopStateReadPayload(requestId = stateReqId))
             val sent = sendControl(
                 buildHostDesktopStartPayload(
@@ -2333,6 +2502,11 @@ internal class RemoteDesktopController(
             }
         }
         closeUdpInternal()
+        telemetryJob?.cancel()
+        telemetryJob = null
+        statsTracker.reset()
+        pendingStateReadSentAtMs.clear()
+        lastUdpRttAtMs = Long.MIN_VALUE / 2
         ackCoalescer.reset()
         resetPendingMoveInternal(resetActivity = true)
         decoder.resetForSession(null)
@@ -2823,7 +2997,16 @@ internal class RemoteDesktopController(
         when (type) {
             "host.desktop.state" -> {
                 val parsed = parseHostDesktopStateMessage(message)
-                parsed.requestId?.let { trackedRequestIds.remove(it) }
+                val stateSentAt = parsed.requestId?.let { reqId ->
+                    trackedRequestIds.remove(reqId)
+                    pendingStateReadSentAtMs.remove(reqId)
+                }
+                val now = SystemClock.elapsedRealtime()
+                val fallbackRttMs = if (stateSentAt != null && (now - lastUdpRttAtMs) >= 5_000L) {
+                    statsTracker.recordRttMs((now - stateSentAt).coerceIn(0L, 9_999L).toInt())
+                } else {
+                    null
+                }
                 val offer = parsed.udpOffer
                 val currentSid = mutableUi.value.sessionId
                 val matchesActiveSession = currentSid != null && (parsed.activeSessionId == null || parsed.activeSessionId == currentSid)
@@ -2852,6 +3035,7 @@ internal class RemoteDesktopController(
                         lockedModifiers = if (nextControl) current.lockedModifiers else emptySet(),
                         activeCodec = parsed.activeCodec ?: current.activeCodec,
                         udpMediaActive = nextUdpMediaActive,
+                        rttMs = fallbackRttMs ?: current.rttMs,
                         connecting = if (!parsed.policy.enabled || parsed.permissions.screenRecording == "denied" || parsed.error != null) false else current.connecting,
                         error = parsed.error,
                     )
