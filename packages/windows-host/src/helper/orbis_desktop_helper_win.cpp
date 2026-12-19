@@ -1288,7 +1288,10 @@ private:
             }
         }
 
-        mft_->QueryInterface(__uuidof(ICodecAPI), reinterpret_cast<void**>(codecApi_.put()));
+        static const IID kIidICodecAPI = {
+            0x901db4c7, 0x31ce, 0x41a2, {0x85, 0xdc, 0x8f, 0xa0, 0xbf, 0x41, 0xb8, 0xda}
+        };
+        mft_->QueryInterface(kIidICodecAPI, reinterpret_cast<void**>(codecApi_.put()));
         auto setLowLatencyProps = [&]() {
             if (!codecApi_) return;
             {
