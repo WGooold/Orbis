@@ -1,8 +1,9 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import Orbis.Host
 
-Rectangle {
+Item {
     id: section
     property var controller: null
     property var snapshot: ({})
@@ -19,9 +20,7 @@ Rectangle {
     }
     readonly property bool controlsEnabled: !busyWrite && loadedRevision >= 0 && controller !== null
 
-    implicitHeight: sectionCol.implicitHeight + 28
-    radius: Theme.radiusMd
-    color: Theme.surfaceLift
+    implicitHeight: sectionCard.implicitHeight
 
     function kindTitle(kind) {
         switch (kind) {
@@ -97,8 +96,8 @@ Rectangle {
             || preset === "tencent_exmail" || preset === "aliyun_qiye" || preset === "feishu_mail"
     }
 
-    function openAddDialog() {
-        editorPopup.loadDraft(null)
+    function openAddDialog(initialKind) {
+        editorPopup.loadDraft(null, initialKind)
         editorPopup.open()
     }
 
@@ -117,87 +116,113 @@ Rectangle {
         }
     }
 
-    ColumnLayout {
-        id: sectionCol
-        readonly property int orbisSurfaceLevel: 1
-        anchors.fill: parent
-        anchors.margins: 14
-        spacing: 12
+    Card {
+        id: sectionCard
+        anchors.left: parent.left
+        anchors.right: parent.right
+        padding: 20
 
-        RowLayout {
-            Layout.fillWidth: true
-            spacing: 8
+        ColumnLayout {
+            id: sectionCol
+            anchors.left: parent.left
+            anchors.right: parent.right
+            spacing: 12
 
-            Label {
-                text: "工作渠道与邮箱"
-                color: Theme.inkMuted
-                font.pixelSize: Theme.label
-                font.weight: Font.DemiBold
-            }
-
-            Rectangle {
-                visible: section.connectors.length > 0
-                radius: 10
-                color: Theme.accentSoft
-                implicitHeight: 20
-                implicitWidth: countBadgeLbl.implicitWidth + 14
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
 
                 Label {
-                    id: countBadgeLbl
-                    anchors.centerIn: parent
-                    text: section.enabledCount + "/" + section.connectors.length + " 已启用"
-                    color: Theme.accent
+                    text: "工作渠道与邮箱"
+                    color: Theme.ink
+                    font.pixelSize: Theme.body
+                    font.weight: Font.DemiBold
+                }
+
+                Rectangle {
+                    visible: section.connectors.length > 0
+                    radius: 10
+                    color: Theme.accentSoft
+                    implicitHeight: 20
+                    implicitWidth: countBadgeLbl.implicitWidth + 14
+
+                    Label {
+                        id: countBadgeLbl
+                        anchors.centerIn: parent
+                        text: section.enabledCount + "/" + section.connectors.length + " 已启用"
+                        color: Theme.accent
+                        font.pixelSize: Theme.caption
+                        font.weight: Font.Medium
+                        font.features: ({ "tnum": 1 })
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                ActionButton {
+                    objectName: "addBotConnectorBtn"
+                    text: "添加渠道"
+                    primary: section.connectors.length === 0
+                    compact: true
+                    pill: true
+                    implicitHeight: 32
                     font.pixelSize: Theme.caption
-                    font.weight: Font.Medium
+                    enabled: section.controlsEnabled
+                    onClicked: section.openAddDialog()
                 }
             }
-
-            Item { Layout.fillWidth: true }
-
-            ActionButton {
-                objectName: "addBotConnectorBtn"
-                text: "添加渠道"
-                compact: true
-                pill: true
-                implicitHeight: 30
-                font.pixelSize: Theme.caption
-                enabled: section.controlsEnabled
-                onClicked: section.openAddDialog()
-            }
-        }
-
-        Rectangle {
-            visible: section.connectors.length === 0
-            Layout.fillWidth: true
-            implicitHeight: emptyCol.implicitHeight + 20
-            radius: Theme.radiusSm
-            color: Theme.surfaceTop
-            border.width: 1
-            border.color: Theme.hairline
 
             ColumnLayout {
-                id: emptyCol
-                anchors.fill: parent
-                anchors.margins: 10
-                spacing: 4
-
-                Label {
-                    Layout.fillWidth: true
-                    text: "暂未接入外部渠道"
-                    color: Theme.ink
-                    font.pixelSize: Theme.label
-                    font.weight: Font.Medium
-                }
+                visible: section.connectors.length === 0
+                Layout.fillWidth: true
+                spacing: 10
 
                 Label {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
-                    text: "接入飞书、企业微信、钉钉、邮箱、Slack 或 Webhook，让 Bot 跨渠道接收指令与汇报。"
+                    text: "接入飞书、企业微信、钉钉、邮箱、Slack 或 Webhook，让 Bot 直接在你的工作软件里收发指令与汇报。"
                     color: Theme.inkMuted
                     font.pixelSize: Theme.caption
                 }
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Repeater {
+                        model: editorPopup.kindOptions
+
+                        AbstractButton {
+                            id: quickChannelBtn
+                            required property var modelData
+                            objectName: "quickAddConnector_" + modelData.id
+                            implicitHeight: 30
+                            leftPadding: 12
+                            rightPadding: 12
+                            hoverEnabled: true
+                            enabled: section.controlsEnabled
+                            HoverHandler { cursorShape: quickChannelBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                            onClicked: section.openAddDialog(modelData.id)
+                            background: Rectangle {
+                                radius: 15
+                                color: quickChannelBtn.down ? Theme.surfaceBase
+                                    : (quickChannelBtn.hovered ? Theme.accentSoft : Theme.surfaceLift)
+                                border.width: 1
+                                border.color: quickChannelBtn.hovered ? Qt.alpha(Theme.accent, 0.35) : Theme.hairline
+                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                            }
+                            contentItem: Label {
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                                text: "+ " + quickChannelBtn.modelData.label
+                                color: quickChannelBtn.hovered ? Theme.accent : Theme.ink
+                                font.pixelSize: Theme.caption
+                                font.weight: Font.Medium
+                            }
+                        }
+                    }
+                }
             }
-        }
 
         Repeater {
             model: section.connectors
@@ -431,6 +456,7 @@ Rectangle {
                 }
             }
         }
+        }
     }
 
     Popup {
@@ -523,7 +549,7 @@ Rectangle {
             { id: "custom", label: "自定义 IMAP/SMTP" }
         ]
 
-        function loadDraft(item) {
+        function loadDraft(item, initialKind) {
             validationError = ""
             showAdvanced = false
             showAccessPolicy = false
@@ -537,7 +563,7 @@ Rectangle {
                 isEditing = false
                 editingItem = null
                 connectorId = ""
-                kind = "feishu"
+                kind = initialKind || "feishu"
                 labelText = ""
                 enabledVal = true
                 feishuDomain = "feishu"; feishuAppId = ""; feishuMention = true
