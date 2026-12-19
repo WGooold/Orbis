@@ -200,20 +200,35 @@ private struct RemoteDesktopSessionContent: View {
         if immersiveRequested || currentIsLandscape {
             immersiveRequested = false
             requestOrientation(.portrait)
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(550))
+                guard !immersiveRequested else { return }
+                OrbisAppDelegate.orientationLock = .allButUpsideDown
+                activeWindowScene()?.windows.first(where: \.isKeyWindow)?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
         } else {
             immersiveRequested = true
             hudVisible = true
-            requestOrientation(.landscapeRight)
+            requestOrientation(.landscape)
             scheduleHudAutoHide()
         }
     }
 
+    private func activeWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    }
+
     private func requestOrientation(_ mask: UIInterfaceOrientationMask) {
-        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene else { return }
+        OrbisAppDelegate.orientationLock = mask
+        guard let windowScene = activeWindowScene() else { return }
+        let rootVC = windowScene.windows.first(where: \.isKeyWindow)?.rootViewController ?? windowScene.windows.first?.rootViewController
+        rootVC?.setNeedsUpdateOfSupportedInterfaceOrientations()
         windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 
     private func restoreOrientationPreference() {
+        immersiveRequested = false
         requestOrientation(.allButUpsideDown)
     }
 

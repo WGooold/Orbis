@@ -784,9 +784,11 @@ internal fun RemoteApp(
     val basePage = overlayLayers.base
     val topPage = overlayLayers.top
     val page = overlayLayers.active
+    val remoteDesktopLandscape = page == HomeOverlay.RemoteDesktop &&
+        androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
     OrbisSystemBars(
-        surface = MaterialTheme.colorScheme.surface,
-        darkTheme = LocalOrbisDarkTheme.current,
+        surface = if (remoteDesktopLandscape) androidx.compose.ui.graphics.Color(0xFF0D1016) else MaterialTheme.colorScheme.surface,
+        darkTheme = if (remoteDesktopLandscape) true else LocalOrbisDarkTheme.current,
     )
     when {
         !appearsPaired -> PairingScreen(
@@ -802,7 +804,7 @@ internal fun RemoteApp(
             } else null,
         )
         else -> RemoteAppShellFrame(
-            permanentDirectory = permanentDirectory,
+            permanentDirectory = permanentDirectory && page != HomeOverlay.RemoteDesktop,
             sidebar = {
                 RemoteAppPermanentDirectory(
                     effectiveBotMode = effectiveBotMode,
@@ -835,7 +837,7 @@ internal fun RemoteApp(
                 )
             },
             main = {
-                val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing }
+                val visibleBanner = state.feedback.banner?.takeIf { page != HomeOverlay.Pairing && page != HomeOverlay.RemoteDesktop }
                 val bannerTransition = remember { MutableTransitionState(visibleBanner != null) }
                 bannerTransition.targetState = visibleBanner != null
                 val bannerOccupiesTop = bannerTransition.currentState || bannerTransition.targetState

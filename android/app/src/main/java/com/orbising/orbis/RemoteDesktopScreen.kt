@@ -8,22 +8,26 @@ import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.os.SystemClock
 import android.text.InputType
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -360,7 +364,7 @@ internal fun RemoteDesktopScreen(
     var settingsSheetOpen by remember { mutableStateOf(false) }
     var clipboardSheetOpen by remember { mutableStateOf(false) }
     var gestureGuideOpen by remember { mutableStateOf(false) }
-    var immersiveRequested by remember { mutableStateOf(false) }
+    var immersiveRequested by rememberSaveable { mutableStateOf(false) }
     var hudVisible by remember { mutableStateOf(true) }
     var wheelModeLocked by remember { mutableStateOf(false) }
     var imeRequested by remember { mutableStateOf(false) }
@@ -388,9 +392,17 @@ internal fun RemoteDesktopScreen(
     val isImmersive = isLandscape || immersiveRequested
     val hostActivity = remember(context) { context.findHostActivity() }
 
+    LaunchedEffect(hostActivity, immersiveRequested) {
+        if (immersiveRequested) {
+            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
     DisposableEffect(hostActivity) {
         onDispose {
-            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            if (hostActivity != null && !hostActivity.isChangingConfigurations) {
+                hostActivity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
         }
     }
 
@@ -412,6 +424,17 @@ internal fun RemoteDesktopScreen(
             hudVisible = true
             hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
+    }
+
+    val leaveRemoteDesktop: () -> Unit = {
+        immersiveRequested = false
+        directImeView?.hideKeyboard(hostActivity)
+        hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        onBack()
+    }
+
+    BackHandler(enabled = isImmersive) {
+        toggleImmersive()
     }
 
     val toggleControl: () -> Unit = {
@@ -503,19 +526,25 @@ internal fun RemoteDesktopScreen(
     }
 
     // Lifecycle safety: immediately stop stream on background / screen lock, resume cleanly on foreground.
-    DisposableEffect(lifecycleOwner, controller) {
+    DisposableEffect(lifecycleOwner, controller, hostActivity) {
         val activeController = controller
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> activeController?.onScreenStarted()
-                Lifecycle.Event.ON_STOP -> activeController?.onScreenStopped()
+                Lifecycle.Event.ON_STOP -> {
+                    if (hostActivity?.isChangingConfigurations != true) {
+                        activeController?.onScreenStopped()
+                    }
+                }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            activeController?.onScreenStopped()
+            if (hostActivity?.isChangingConfigurations != true) {
+                activeController?.onScreenStopped()
+            }
         }
     }
 
@@ -553,22 +582,48 @@ internal fun RemoteDesktopScreen(
     val hostView = LocalView.current
     DisposableEffect(hostActivity, hostView, isImmersive) {
         val window = hostActivity?.window
+        val defaultDecorFits = Build.VERSION.SDK_INT < 35
+        val prevCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && window != null) {
+            window.attributes.layoutInDisplayCutoutMode
+        } else {
+            0
+        }
         if (window != null) {
             val insetsController = WindowCompat.getInsetsController(window, hostView)
             if (isImmersive) {
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = window.attributes
+                    if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        window.attributes = lp
+                    }
+                }
                 insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 insetsController.hide(WindowInsetsCompat.Type.systemBars())
             } else {
+                WindowCompat.setDecorFitsSystemWindows(window, defaultDecorFits)
                 insetsController.show(WindowInsetsCompat.Type.systemBars())
             }
         }
         onDispose {
-            hostActivity?.window?.let { win ->
-                WindowCompat.getInsetsController(win, hostView).show(WindowInsetsCompat.Type.systemBars())
+            if (hostActivity != null && !hostActivity.isChangingConfigurations) {
+                hostActivity.window?.let { win ->
+                    WindowCompat.setDecorFitsSystemWindows(win, defaultDecorFits)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val lp = win.attributes
+                        if (lp.layoutInDisplayCutoutMode != prevCutoutMode) {
+                            lp.layoutInDisplayCutoutMode = prevCutoutMode
+                            win.attributes = lp
+                        }
+                    }
+                    WindowCompat.getInsetsController(win, hostView).show(WindowInsetsCompat.Type.systemBars())
+                }
             }
         }
     }
 
+    Box(Modifier.fillMaxSize()) {
     val currentControllerForIme by rememberUpdatedState(controller)
     if (ui.controlEnabled && connected && supported) {
         AndroidView(
@@ -639,6 +694,7 @@ internal fun RemoteDesktopScreen(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
+                    .displayCutoutPadding()
                     .padding(top = 6.dp, start = 12.dp, end = 12.dp),
             ) {
                 if (hudVisible) {
@@ -655,7 +711,7 @@ internal fun RemoteDesktopScreen(
                         ImmersiveHudIconButton(
                             icon = OrbisSymbols.ArrowBack,
                             contentDescription = L10n.tr("返回"),
-                            onClick = onBack,
+                            onClick = leaveRemoteDesktop,
                         )
                         Box(
                             modifier = Modifier
@@ -842,7 +898,7 @@ internal fun RemoteDesktopScreen(
                     connecting = ui.connecting,
                     connected = connected && supported,
                     controlEnabled = ui.controlEnabled,
-                    onBack = onBack,
+                    onBack = leaveRemoteDesktop,
                     onOpenSettings = { settingsSheetOpen = true },
                     onToggleControl = toggleControl,
                     onToggleFullscreen = toggleImmersive,
@@ -1121,6 +1177,7 @@ internal fun RemoteDesktopScreen(
                 )
             }
         }
+    }
     }
 }
 

@@ -572,6 +572,9 @@ import Network
 
 @MainActor
 final class OrbisAppDelegate: NSObject, UIApplicationDelegate {
+    #if canImport(UIKit)
+    static var orientationLock: UIInterfaceOrientationMask = .allButUpsideDown
+    #endif
     static let pushEnvironment = PushRegistrationEnvironment.load()
     static let pushRegistration = PushRegistrationCoordinator(environment: pushEnvironment,
         loadRetired: { try await Task.detached { try SecureStore.shared.pendingPushRemovals() }.value },
@@ -622,6 +625,11 @@ final class OrbisAppDelegate: NSObject, UIApplicationDelegate {
     nonisolated func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
         // APNs may be unavailable in simulator or misconfigured signing; local notifications remain independent.
     }
+    #if canImport(UIKit)
+    func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        Self.orientationLock
+    }
+    #endif
 }
 
 /// Defaults to notifications after the system grants permission. iOS suspension still

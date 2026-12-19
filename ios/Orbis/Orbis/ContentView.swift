@@ -133,7 +133,7 @@ private struct NavigationRoot: View, Equatable {
                 // transition's frames (PERF-10). Each phase re-arms the safety limit; a finger drag
                 // always ends in a release or cancel, so it may hold longer.
                 VStack(spacing: 0) {
-                    if let notice = visibleBanner {
+                    if let notice = visibleBanner, navigation.pages.last != .remoteDesktop {
                         feedbackNotice(notice, error: true)
                             .padding(.horizontal, 16).padding(.vertical, 6)
                             .frame(maxWidth: 720)
@@ -153,7 +153,7 @@ private struct NavigationRoot: View, Equatable {
                         rootPages
                     } page: { page in
                         pageView(page)
-                            .frame(maxWidth: 720).frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .frame(maxWidth: page == .remoteDesktop ? .infinity : 720).frame(maxWidth: .infinity, maxHeight: .infinity)
                             .foregroundStyle(OrbisPalette(scheme).text)
                             .background(OrbisPalette(scheme).base.ignoresSafeArea())
                     }
@@ -199,7 +199,7 @@ private struct NavigationRoot: View, Equatable {
         .environment(\.orbisPersistentDirectory, persistentDirectory)
         .animation(reduceMotion ? nil : InteractionMotion.panel, value: visualStyle)
         .modifier(SessionDrawerModifier(isOpen: $drawerOpen,
-                                        hasHost: !facts.pairings.isEmpty,
+                                        hasHost: !facts.pairings.isEmpty && navigation.pages.last != .remoteDesktop,
                                         edgeSwipeEnabled: navigation.pages.isEmpty && rootTab == primaryHomeTab &&
                                             (rootTab != .bot || botPage == .chat) && !facts.pairings.isEmpty && !facts.pairing,
                                         recessContent: effectiveBotMode,
