@@ -7535,7 +7535,9 @@ export class HostService {
     // Features belong to the App process on the other end; a new handshake may be a different (older) build.
     const previousView = this.#agentView(deviceId);
     const previousUnifiedCodex = this.#unifiedCodex(deviceId);
-    const preservedSessionP2p = kind === "p2p" && this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P) === true;
+    const preservedSessionP2p =
+      (kind === "p2p" || kind === "lan") &&
+      this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P) === true;
     this.#deviceFeatures.delete(deviceId);
     if (preservedSessionP2p) {
       this.#deviceFeatures.set(deviceId, new Set([HOST_FEATURE_SESSION_P2P]));

@@ -1,9 +1,15 @@
 package com.orbising.orbis
 
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -170,5 +176,157 @@ class SessionP2pTransportTest {
         assertEquals("P2P", transportPathLabel("p2p"))
         assertEquals(StatusTone.Good, connectionMethodTone(p2pState))
         assertEquals("KCP", connectionProtocolText(p2pState))
+    }
+
+    @Test
+    fun liveMultiMachineKotlinRelayClientToWindowsHostP2pKcp() {
+        val cfgPath = System.getenv("ORBIS_LIVE_P2P_CONFIG")
+        org.junit.Assume.assumeTrue("Set ORBIS_LIVE_P2P_CONFIG for live multi-machine P2P test", !cfgPath.isNullOrBlank())
+
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val cfg = json.parseToJsonElement(java.io.File(cfgPath!!).readText()).jsonObject
+        val mccHost = cfg["mccHost"]!!.let { (it as JsonPrimitive).content }
+        val mccCtrlPort = cfg["mccCtrlPort"]!!.let { (it as JsonPrimitive).content.toInt() }
+        val winHost = cfg["winHost"]!!.let { (it as JsonPrimitive).content }
+        val winCtrlPort = cfg["winCtrlPort"]!!.let { (it as JsonPrimitive).content.toInt() }
+
+        val http = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
+        fun httpCall(host: String, port: Int, path: String, bodyJson: String? = null): JsonObject {
+            val url = okhttp3.HttpUrl.Builder()
+                .scheme("http")
+                .host(host)
+                .port(port)
+                .encodedPath(path.substringBefore("?"))
+                .encodedQuery(path.substringAfter("?", "").ifEmpty { null })
+                .build()
+            val reqBuilder = okhttp3.Request.Builder().url(url)
+            if (bodyJson != null) {
+                val media = "application/json; charset=utf-8".toMediaType()
+                reqBuilder.post(bodyJson.toRequestBody(media))
+            }
+            http.newCall(reqBuilder.build()).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                assertTrue("HTTP $path failed: $text", resp.isSuccessful)
+                return json.parseToJsonElement(text).jsonObject
+            }
+        }
+
+        val winInfo = httpCall(winHost, winCtrlPort, "/identity")
+        val hostId = (winInfo["hostId"] as JsonPrimitive).content
+        val pskB64 = (winInfo["psks"]!!.jsonObject["phone-kotlin"] as JsonPrimitive).content
+        val psk = java.util.Base64.getUrlDecoder().decode(pskB64)
+
+        val relayInit = httpCall(mccHost, mccCtrlPort, "/relay/init", """{"hostId":"$hostId"}""")
+        val relayUrl = (relayInit["relayUrl"] as JsonPrimitive).content
+
+        httpCall(
+            winHost,
+            winCtrlPort,
+            "/configure",
+            """{"relayUrl":"$relayUrl","lanEnabled":false,"interfaceProfile":"all","bindAddress":"0.0.0.0","bindAddress6":"::","enableIpv6":true,"stunServers":[{"host":"$mccHost","port":34780},{"host":"$mccHost","port":34781}]}""",
+        )
+
+        val client = RelayClient(http)
+        val currentPath = AtomicReference<String?>(null)
+        val burstQueue = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
+        client.onPathChanged = { path, _ -> currentPath.set(path) }
+
+        val tStartNs = System.nanoTime()
+        try {
+            client.connect(
+                DeviceCredential(relayUrl, "phone-kotlin", "cred-phone-kotlin"),
+                onMessage = { text: String, _: String? ->
+                    val obj = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return@connect
+                    val type = (obj["type"] as? JsonPrimitive)?.content
+                    if (type == "device.ready") {
+                        val devFeatures = (obj["deviceFeatures"] as? JsonArray)
+                            ?.mapNotNull { (it as? JsonPrimitive)?.content }
+                            .orEmpty()
+                        if (HOST_FEATURE_SESSION_P2P !in devFeatures) {
+                            val req = requestedAgentFeatures(obj)
+                            client.sendDeviceMessage(
+                                buildJsonObject {
+                                    put("type", "device.features")
+                                    put("protocolVersion", PROTOCOL_VERSION)
+                                    put("features", buildJsonArray { req.forEach { add(JsonPrimitive(it)) } })
+                                },
+                            )
+                        }
+                    } else if (type == "p2p.live.bulk_sync") {
+                        burstQueue.offer(obj)
+                    }
+                },
+                onBinaryMessage = {},
+                onOpen = {},
+                onClosed = {},
+                e2eOptions = E2eConnectOptions(
+                    hostId = hostId,
+                    deviceId = "phone-kotlin",
+                    deviceKeyPair = X25519KeyPair.generate(),
+                    pskRoot = psk,
+                ),
+            )
+
+            // 1. Wait for RelayClient + SessionP2pTransport to punch and upgrade to `"p2p"`!
+            val deadline1 = System.nanoTime() + 8_000_000_000L
+            while (currentPath.get() != "p2p" && System.nanoTime() < deadline1) {
+                Thread.sleep(25)
+            }
+            assertEquals("p2p", currentPath.get())
+            val upgradeMs = (System.nanoTime() - tStartNs) / 1_000_000.0
+
+            // 2. Receive 256 KiB multi-piece burst over P2P KCP and verify SHA-256!
+            val tBurstNs = System.nanoTime()
+            val burstResp = httpCall(
+                winHost,
+                winCtrlPort,
+                "/burst",
+                """{"deviceId":"phone-kotlin","sizeBytes":262144,"burstId":"kotlin-live-256k","channel":"msg"}""",
+            )
+            val expectedSha = (burstResp["sha256"] as JsonPrimitive).content
+            val delivered = burstQueue.poll(8, java.util.concurrent.TimeUnit.SECONDS)
+            assertNotNull("Timed out waiting for 256 KiB P2P burst on Kotlin client", delivered)
+            val blob = (delivered!!["blob"] as JsonPrimitive).content
+            val actualSha = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(blob.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            assertEquals(expectedSha, actualSha)
+            val transferMs = (System.nanoTime() - tBurstNs) / 1_000_000.0
+
+            // 3. Foreground -> Background (`setForegroundActive(false)`) -> immediate Relay fallback!
+            val tBgNs = System.nanoTime()
+            client.setForegroundActive(false)
+            val deadline3 = System.nanoTime() + 3_000_000_000L
+            while (currentPath.get() != "relay" && System.nanoTime() < deadline3) {
+                Thread.sleep(20)
+            }
+            assertEquals("relay", currentPath.get())
+            val bgFallbackMs = (System.nanoTime() - tBgNs) / 1_000_000.0
+
+            // 4. Background -> Foreground (`setForegroundActive(true)`) -> automatic re-punch to `"p2p"`!
+            val tFgNs = System.nanoTime()
+            client.setForegroundActive(true)
+            val deadline4 = System.nanoTime() + 8_000_000_000L
+            while (currentPath.get() != "p2p" && System.nanoTime() < deadline4) {
+                Thread.sleep(25)
+            }
+            assertEquals("p2p", currentPath.get())
+            val fgRepunchMs = (System.nanoTime() - tFgNs) / 1_000_000.0
+
+            println(
+                "KOTLIN_LIVE_P2P_RESULT upgradeMs=%.1f transfer256KMs=%.1f bgFallbackMs=%.1f fgRepunchMs=%.1f".format(
+                    upgradeMs,
+                    transferMs,
+                    bgFallbackMs,
+                    fgRepunchMs,
+                ),
+            )
+        } finally {
+            client.disconnect()
+        }
     }
 }

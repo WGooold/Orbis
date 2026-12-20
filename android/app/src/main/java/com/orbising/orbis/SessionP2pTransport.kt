@@ -48,7 +48,8 @@ private const val KCP_MIN_RTO_MS = 30
 private const val KCP_INITIAL_RTO_MS = 120
 private const val KCP_MAX_RTO_MS = 2_000
 private const val KCP_FASTACK_LIMIT = 5
-private const val KCP_THRESH_MIN = 2
+private const val KCP_THRESH_MIN = 8
+private const val KCP_CWND_FLOOR = 12
 
 private fun timeDiff32(later: Int, earlier: Int): Int = later - earlier
 
@@ -64,7 +65,7 @@ internal class SessionP2pKcp(
     val rcvWnd: Int = 256,
     val intervalMs: Int = 10,
     val fastResend: Int = 2,
-    val deadLink: Int = 12,
+    val deadLink: Int = 20,
     val noCongestionControl: Boolean = false,
     private val onOutput: (ByteArray) -> Unit,
 ) {
@@ -375,20 +376,21 @@ internal class SessionP2pKcp(
         flushOut()
 
         if (!noCongestionControl) {
+            val floor = min(sndWnd, KCP_CWND_FLOOR)
             if (fastRetransmitted) {
                 val inflight = max(0, timeDiff32(sndNxt, sndUna))
-                ssthresh = max(KCP_THRESH_MIN, inflight / 2)
-                cwnd = ssthresh + fastResend
+                ssthresh = max(KCP_THRESH_MIN, (inflight * 3) / 4)
+                cwnd = max(floor, ssthresh + fastResend)
                 incr = cwnd * mss
             }
             if (timedOut) {
                 ssthresh = max(KCP_THRESH_MIN, cwndEff / 2)
-                cwnd = 1
-                incr = mss
+                cwnd = max(floor, ssthresh)
+                incr = cwnd * mss
             }
-            if (cwnd < 1) {
-                cwnd = 1
-                incr = mss
+            if (cwnd < floor) {
+                cwnd = floor
+                incr = cwnd * mss
             }
         }
     }

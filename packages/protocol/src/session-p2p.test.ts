@@ -279,7 +279,7 @@ describe("ADR-0122 Session P2P KCP & signaling contracts", () => {
     expect(receivedCtl).toEqual(expectedCtl);
 
     // Drain final trailing ACKs and confirm zero residual pending bytes
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < 40 && senderKcp.pendingBytes > 0; i += 1) {
       nowMs += 15;
       while (wire.length > 0) {
         const pkt = wire.shift()!;

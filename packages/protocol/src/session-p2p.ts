@@ -99,14 +99,15 @@ export const KCP_INITIAL_RTO_MS = 120;
 export const KCP_MAX_RTO_MS = 2_000;
 export const KCP_DEFAULT_FAST_RESEND = 2;
 export const KCP_FASTACK_LIMIT = 5;
-export const KCP_DEFAULT_DEAD_LINK = 12;
+export const KCP_DEFAULT_DEAD_LINK = 20;
 
 const KCP_ASK_SEND = 1;
 const KCP_ASK_TELL = 2;
 const KCP_PROBE_INIT_MS = 7_000;
 const KCP_PROBE_LIMIT_MS = 120_000;
-const KCP_THRESH_INIT = 2;
-const KCP_THRESH_MIN = 2;
+const KCP_THRESH_INIT = 16;
+const KCP_THRESH_MIN = 8;
+const KCP_CWND_FLOOR = 12;
 
 export interface KcpSessionOptions {
   conv: number;
@@ -519,22 +520,26 @@ export class KcpSession {
 
     flushOut();
 
-    // 5. AIMD congestion window backoff (`nc = 0`)
+    // 5. Wireless-resilient AIMD congestion window backoff (`nc = 0`):
+    //    Maintains a bounded floor (`min(sndWnd, 12)` segments = ~13.6 KiB) so 5G/Wi-Fi
+    //    random loss & jitter never collapse `cwnd` to 1 (which starves `fastack >= 2`
+    //    single-RTT fast retransmit), while `OutboundChannelMux` caps backlog at 64 KiB.
     if (!this.noCongestionControl) {
+      const floor = Math.min(this.sndWnd, KCP_CWND_FLOOR);
       if (fastRetransmitted) {
         const inflight = Math.max(0, timeDiff32(this.#sndNxt, this.#sndUna));
-        this.#ssthresh = Math.max(KCP_THRESH_MIN, Math.floor(inflight / 2));
-        this.#cwnd = this.#ssthresh + this.fastResend;
+        this.#ssthresh = Math.max(KCP_THRESH_MIN, Math.floor((inflight * 3) / 4));
+        this.#cwnd = Math.max(floor, this.#ssthresh + this.fastResend);
         this.#incr = this.#cwnd * this.mss;
       }
       if (timedOut) {
         this.#ssthresh = Math.max(KCP_THRESH_MIN, Math.floor(cwndEff / 2));
-        this.#cwnd = 1;
-        this.#incr = this.mss;
+        this.#cwnd = Math.max(floor, this.#ssthresh);
+        this.#incr = this.#cwnd * this.mss;
       }
-      if (this.#cwnd < 1) {
-        this.#cwnd = 1;
-        this.#incr = this.mss;
+      if (this.#cwnd < floor) {
+        this.#cwnd = floor;
+        this.#incr = this.#cwnd * this.mss;
       }
     }
   }

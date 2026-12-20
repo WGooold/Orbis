@@ -88,7 +88,7 @@ Host（TypeScript）、Android（Kotlin）与 iOS（Swift）内置字节级严�
 核心传输与拥塞参数固定如下：
 
 - **极速重传与平滑 RTO**：`nodelay = 1`，内部刷新粒度 `interval = 10ms`（**按需事件驱动定时器：当待发队列、在途未确认段与待回 ACK 均为空时自动停表休眠，空闲 CPU 开销为 0**），`fastresend = 2`（收到 2 个跨越某序号的后续 ACK 立即快速重传，无需等待 RTO 到期），`minRto = 30ms`（RTO 超时按 `1.5x` 温和退避，上限 `2,000ms`）；
-- **强制启用拥塞窗口（`nc = 0`）**：发送窗口 `sndWnd = 256`（`~285 KiB`）、接收窗口 `rcvWnd = 256`（`~285 KiB`），维护慢启动阈值 `ssthresh` 与拥塞窗口 `cwnd`（AIMD 增减），严禁关闭流控盲目喷包；
+- **强制启用无线抗损拥塞窗口（`nc = 0`，Wireless-Resilient AIMD）**：发送窗口 `sndWnd = 256`（`~285 KiB`）、接收窗口 `rcvWnd = 256`（`~285 KiB`），维护慢启动阈值 `ssthresh` 与拥塞窗口 `cwnd`（快恢复按 `0.75x` 温和退避，RTO 超时退避保留 `cwnd >= min(sndWnd, 12)` 即 `~13.6 KiB` 在途保底窗口，既严禁关闭流控盲目喷包，又防止 5G 弱网随机丢包/乱序将 `cwnd` 压至 `1` 导致 `fastack >= 2` 单 RTT 快重传饥饿）；
 - **同包段聚合（Segment Coalescing）**：同一 `flush` 周期内产生的多条 `24 B` `ACK` 段与小 `PUSH` 段自动拼装进同一个 `<= 1164 B` 明文缓冲后执行一次 `ORBU` AES-GCM 封包发送，显著降低数据包速率（PPS）与系统调用开销。
 
 #### 3.3 `v2.frame` 长度前缀定界与 `OutboundChannelMux` `64 KiB` 水位联动
@@ -105,7 +105,7 @@ Host（TypeScript）、Android（Kotlin）与 iOS（Swift）内置字节级严�
   - 移动端仅在 **App 处于前台活跃态 + Host 与客户端均支持 `"host.p2p.v1"` + `lan` 未就绪** 时启动 `P2pSessionTransport`；
   - 一旦 App 退入后台（iOS `willResignActive` / `didEnterBackground`，Android Activity/App 退后台）或本地 `lan` WebSocket 握手就绪，客户端立即经 `ctl` 发送 `host.p2p.close` 并销毁本地 UDP 套接字，零后台心跳唤醒耗电；切回前台后自动重新打洞并在 `~250ms` 内无感升回 `"p2p"`。
 - **黑洞快切与业务连续性**：
-  - 当 KCP 单段重传次数达到 `deadLink = 12`，或有在途未确认数据且连续 `2,400ms` 无入站进展（空闲期 `6,000ms` `PING/PONG` 超时），本端立即判定 `"p2p"` 路径失效并执行 `detach("p2p")`；
+  - 当 KCP 单段重传次数达到 `deadLink = 20`，或有在途未确认数据且连续 `2,400ms` 无入站进展（空闲期 `6,000ms` `PING/PONG` 超时），本端立即判定 `"p2p"` 路径失效并执行 `detach("p2p")`；直连路径（`lan` / `p2p`）在已认证会话内切换时保留已协商的 `"host.p2p.v1"` 能力标记，确保手机在 Wi-Fi 边缘瞬断闪切时能立即重打洞升回 `"p2p"`；
   - `PathSelector` 立即回落至一直保持长连接的 `"relay"` 路径，Host 自动触发 `#scheduleBootstrapReplay` 补发状态，正在进行的 `session.sync`（[ADR-0037](0037-session-sync-transaction-contract.md)）与文件分片读写（[ADR-0005](0005-receiver-driven-range-download.md)）按既有幂等事务机制自动续传，用户会话无感知不断线。
 - **UI 状态标识（遵循 ADR-0051）**：
   - `activePath == "p2p"` 时，移动端顶栏连接胶囊与设置连接详情页展示 `"P2P"`（与局域网一致采用成功绿点色调，协议显示 `KCP` 及实测 `RTT ms`），胶囊预留等宽占位避免路径切换抖动。

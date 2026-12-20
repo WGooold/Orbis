@@ -60,7 +60,8 @@ final class SessionP2PKcp {
     private static let initialRtoMs: UInt32 = 120
     private static let maxRtoMs: UInt32 = 2_000
     private static let fastackLimit: Int = 5
-    private static let threshMin: UInt32 = 2
+    private static let threshMin: UInt32 = 8
+    private static let cwndFloor: UInt32 = 12
 
     private struct SendSegment {
         let sn: UInt32
@@ -128,7 +129,7 @@ final class SessionP2PKcp {
         rcvWnd: UInt32 = 256,
         intervalMs: UInt32 = 10,
         fastResend: Int = 2,
-        deadLink: Int = 12,
+        deadLink: Int = 20,
         noCongestionControl: Bool = false,
         onOutput: @escaping (Data) -> Void
     ) {
@@ -410,20 +411,21 @@ final class SessionP2PKcp {
         flushOut()
 
         if !noCongestionControl {
+            let floor = min(sndWnd, Self.cwndFloor)
             if fastRetransmitted {
                 let inflight = sndNxt &- sndUna
-                ssthresh = max(Self.threshMin, inflight / 2)
-                cwnd = ssthresh + UInt32(fastResend)
+                ssthresh = max(Self.threshMin, (inflight * 3) / 4)
+                cwnd = max(floor, ssthresh + UInt32(fastResend))
                 incr = Int(cwnd) * mss
             }
             if timedOut {
-                ssthresh = max(Self.threshMin, cwnd / 2)
-                cwnd = 1
-                incr = mss
+                ssthresh = max(Self.threshMin, cwndEff / 2)
+                cwnd = max(floor, ssthresh)
+                incr = Int(cwnd) * mss
             }
-            if cwnd < 1 {
-                cwnd = 1
-                incr = mss
+            if cwnd < floor {
+                cwnd = floor
+                incr = Int(cwnd) * mss
             }
         }
     }

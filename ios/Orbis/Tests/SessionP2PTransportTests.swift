@@ -157,4 +157,148 @@ struct SessionP2PTransportTests {
         #expect(readyAdmitsSessionP2P(both))
         #expect(pathTitle("p2p") == "P2P")
     }
+
+    @Test(
+        "Live multi-machine Swift RelayTransport <-> MCC Relay <-> WIN Windows 11 HostService P2P KCP e2e",
+        .enabled(if: ProcessInfo.processInfo.environment["ORBIS_LIVE_P2P_CONFIG"] != nil)
+    )
+    @MainActor
+    func liveMultiMachineSwiftToWindowsHostP2PKcp() async throws {
+        let cfgPath = try #require(ProcessInfo.processInfo.environment["ORBIS_LIVE_P2P_CONFIG"])
+        let cfgData = try Data(contentsOf: URL(fileURLWithPath: cfgPath))
+        let cfg = try #require(JSONSerialization.jsonObject(with: cfgData) as? [String: Any])
+        let mccHost = try #require(cfg["mccHost"] as? String)
+        let mccCtrlPort = try #require(cfg["mccCtrlPort"] as? Int)
+        let winHost = try #require(cfg["winHost"] as? String)
+        let winCtrlPort = try #require(cfg["winCtrlPort"] as? Int)
+
+        func httpCall(_ host: String, _ port: Int, _ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> [String: Any] {
+            var comps = URLComponents()
+            comps.scheme = "http"
+            comps.host = host
+            comps.port = port
+            let parts = path.split(separator: "?", maxSplits: 1)
+            comps.path = String(parts[0])
+            if parts.count == 2 { comps.query = String(parts[1]) }
+            var req = URLRequest(url: try #require(comps.url))
+            req.httpMethod = method
+            if let body {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            }
+            let (data, _) = try await URLSession.shared.data(for: req)
+            return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        let winInfo = try await httpCall(winHost, winCtrlPort, "/identity")
+        let hostId = try #require(winInfo["hostId"] as? String)
+        let hostPub = (winInfo["hostPub"] as? String) ?? DeviceIdentity.generate().publicText
+        let psks = try #require(winInfo["psks"] as? [String: Any])
+        let pskRoot = try #require(psks["phone-swift"] as? String)
+
+        let relayInit = try await httpCall(mccHost, mccCtrlPort, "/relay/init", method: "POST", body: ["hostId": hostId])
+        let relayUrl = try #require(relayInit["relayUrl"] as? String)
+
+        _ = try await httpCall(winHost, winCtrlPort, "/configure", method: "POST", body: [
+            "relayUrl": relayUrl,
+            "lanEnabled": false,
+            "interfaceProfile": "all",
+            "bindAddress": "0.0.0.0",
+            "bindAddress6": "::",
+            "enableIpv6": true,
+            "stunServers": [
+                ["host": mccHost, "port": 34780],
+                ["host": mccHost, "port": 34781],
+            ],
+        ])
+
+        let pairing = HostPairing(
+            hostId: hostId,
+            hostName: "Orbis WIN Live",
+            hostPub: hostPub,
+            pskRoot: pskRoot,
+            relay: RelayCredential(relayUrl: relayUrl, deviceId: "phone-swift", credential: "cred-phone-swift"),
+            lan: []
+        )
+        let identity = DeviceIdentity.generate()
+        let transport = RelayTransport()
+        defer { transport.disconnect() }
+
+        var currentPath: String?
+        var deliveredBurst: [String: Any]?
+        var sentFeatures = false
+        let tStart = ContinuousClock.now
+
+        transport.connect(
+            pairing: pairing,
+            identity: identity,
+            receive: { message, _ in
+                let type = message["type"] as? String
+                if type == "device.ready" {
+                    let devFeatures = message["deviceFeatures"] as? [String] ?? []
+                    if !sentFeatures || !devFeatures.contains(hostSessionP2PFeature) {
+                        sentFeatures = true
+                        _ = transport.send([
+                            "type": "device.features",
+                            "protocolVersion": orbisProtocolVersion,
+                            "features": deviceAgentFeatures(message),
+                        ])
+                    }
+                } else if type == "device.path" {
+                    currentPath = message["path"] as? String
+                } else if type == "p2p.live.bulk_sync" {
+                    deliveredBurst = message
+                }
+            },
+            state: { _, _ in }
+        )
+
+        // 1. Wait for real Darwin IP_BOUND_IF / CERNET2 IPv6 hole-punch + SessionP2PKcp HS1..HS3 upgrade!
+        let deadline1 = ContinuousClock.now + .seconds(8)
+        while currentPath != "p2p" && ContinuousClock.now < deadline1 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(currentPath == "p2p")
+        let upgradeDuration = tStart.duration(to: ContinuousClock.now)
+
+        // 2. Receive 256 KiB multi-piece payload over P2P KCP and verify SHA-256!
+        let tBurst = ContinuousClock.now
+        let burstResp = try await httpCall(winHost, winCtrlPort, "/burst", method: "POST", body: [
+            "deviceId": "phone-swift",
+            "sizeBytes": 262_144,
+            "burstId": "swift-live-256k",
+            "channel": "msg",
+        ])
+        let expectedSha = try #require(burstResp["sha256"] as? String)
+        let deadline2 = ContinuousClock.now + .seconds(8)
+        while deliveredBurst == nil && ContinuousClock.now < deadline2 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let blob = try #require(deliveredBurst?["blob"] as? String)
+        let digest = SHA256.hash(data: Data(blob.utf8)).map { String(format: "%02x", $0) }.joined()
+        #expect(digest == expectedSha)
+        let transferDuration = tBurst.duration(to: ContinuousClock.now)
+
+        // 3. Foreground -> Background (`setForegroundActive(false)`) -> immediate 0ms fallback to Relay!
+        let tBg = ContinuousClock.now
+        transport.setForegroundActive(false)
+        let deadline3 = ContinuousClock.now + .seconds(3)
+        while currentPath != "relay" && ContinuousClock.now < deadline3 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        #expect(currentPath == "relay")
+        let bgFallbackDuration = tBg.duration(to: ContinuousClock.now)
+
+        // 4. Background -> Foreground (`setForegroundActive(true)`) -> automatic re-punch back to P2P!
+        let tFg = ContinuousClock.now
+        transport.setForegroundActive(true)
+        let deadline4 = ContinuousClock.now + .seconds(8)
+        while currentPath != "p2p" && ContinuousClock.now < deadline4 {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        #expect(currentPath == "p2p")
+        let fgRepunchDuration = tFg.duration(to: ContinuousClock.now)
+
+        print("SWIFT_LIVE_P2P_RESULT upgrade=\(upgradeDuration) transfer256K=\(transferDuration) bgFallback=\(bgFallbackDuration) fgRepunch=\(fgRepunchDuration)")
+    }
 }
