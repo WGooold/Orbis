@@ -13,17 +13,26 @@ import {
 import { BotManager } from "../bot-manager.js";
 import { handleBotMcpJsonRpc } from "../bot-mcp-server.js";
 import type {
+  DesktopHelperAnnotateParams,
+  DesktopHelperAnnotateResult,
   DesktopHelperCallbacks,
   DesktopHelperClipboardParams,
   DesktopHelperClipboardResult,
   DesktopHelperDriver,
   DesktopHelperInputParams,
+  DesktopHelperInspectParams,
+  DesktopHelperInspectResult,
   DesktopHelperProbeResult,
+  DesktopHelperReleaseInputsParams,
+  DesktopHelperReleaseInputsResult,
   DesktopHelperScreenshotParams,
   DesktopHelperScreenshotResult,
   DesktopHelperStreamConfigureParams,
   DesktopHelperStreamStartParams,
   DesktopHelperStreamStartResult,
+  DesktopHelperWindowInfo,
+  DesktopHelperWindowsParams,
+  DesktopHelperWindowsResult,
 } from "../remote-desktop-helper-client.js";
 import {
   DEFAULT_DESKTOP_MCP_MAX_DIMENSION,
@@ -71,7 +80,40 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
   clipboardValue = "hello-clipboard";
   screenshotCalls: DesktopHelperScreenshotParams[] = [];
   inputCalls: DesktopHelperInputParams[] = [];
+  annotateCalls: DesktopHelperAnnotateParams[] = [];
+  releaseCalls: DesktopHelperReleaseInputsParams[] = [];
+  windowsCalls: DesktopHelperWindowsParams[] = [];
+  inspectCalls: DesktopHelperInspectParams[] = [];
   oversizedFirstScreenshot = false;
+  frameGeneration = 1;
+  autoAdvanceFrameAfterShots = 0;
+  lastPhysicalInputAgeMs = 15_000;
+  sessionLocked = false;
+  failNativePress = false;
+  mockWindows: DesktopHelperWindowInfo[] = [
+    {
+      windowId: "win-101",
+      pid: 4242,
+      appName: "Chrome",
+      bundleId: "com.google.Chrome",
+      title: "Orbis Console - Google Chrome",
+      displayId: "main-retina",
+      bounds: { x: 40, y: 60, width: 1200, height: 800 },
+      isFocused: true,
+      isMinimized: false,
+    },
+    {
+      windowId: "win-202",
+      pid: 5151,
+      appName: "Terminal",
+      bundleId: "com.apple.Terminal",
+      title: "zsh — /Volumes/WD1TB/Orbis",
+      displayId: "ext-hidpi",
+      bounds: { x: 1600, y: -40, width: 900, height: 640 },
+      isFocused: false,
+      isMinimized: false,
+    },
+  ];
 
   setCallbacks(callbacks: DesktopHelperCallbacks): void {
     void callbacks;
@@ -83,19 +125,27 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
       displays: structuredClone(this.displays),
       permissions: { ...this.permissions },
       supportedCodecs: ["h264", "jpeg"],
+      sessionLocked: this.sessionLocked,
+      lastPhysicalInputAgeMs: this.lastPhysicalInputAgeMs,
+      frontmostWindow: this.mockWindows.find((w) => w.isFocused) ?? this.mockWindows[0],
+      capabilities: ["ocr", "windows", "inspect", "annotate", "release_inputs", "uipi_probe", "secure_field_guard"],
     };
   }
 
   async screenshot(params: DesktopHelperScreenshotParams): Promise<DesktopHelperScreenshotResult> {
     this.isRunning = true;
     this.screenshotCalls.push(params);
+    if (this.autoAdvanceFrameAfterShots > 0 && this.screenshotCalls.length > this.autoAdvanceFrameAfterShots) {
+      this.frameGeneration += 1;
+    }
     const display = this.displays.find((d) => d.id === params.displayId) ?? this.displays[0]!;
     const shouldOversize = this.oversizedFirstScreenshot && this.screenshotCalls.length === 1;
     const rawBytes = shouldOversize
       ? Buffer.alloc(MAX_DESKTOP_MCP_IMAGE_BYTES + 128 * 1024, 0x7a)
-      : Buffer.from(`jpeg-shot-${display.id}-q${params.quality ?? 82}-dim${params.maxDimension ?? 1568}`);
+      : Buffer.from(`jpeg-shot-${display.id}-gen${this.frameGeneration}-q${params.quality ?? 82}-dim${params.maxDimension ?? 1568}`);
     const maxDim = params.maxDimension ?? DEFAULT_DESKTOP_MCP_MAX_DIMENSION;
     const scale = Math.min(1, maxDim / Math.max(display.physicalWidth, display.physicalHeight));
+    const frameHash = `000000000000000${this.frameGeneration.toString(16)}`.slice(-16);
     return {
       displayId: display.id,
       mimeType: params.format === "png" ? "image/png" : "image/jpeg",
@@ -107,6 +157,20 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
       scaleFactor: display.scaleFactor,
       originX: display.originX,
       originY: display.originY,
+      frameHash,
+      ...(params.ocr
+        ? {
+            ocrBlocks: [
+              {
+                text: "Submit Deploy",
+                confidence: 0.98,
+                normX: 500,
+                normY: 400,
+                bounds: { x: 700, y: 380, width: 112, height: 32 },
+              },
+            ],
+          }
+        : {}),
     };
   }
 
@@ -130,6 +194,116 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
       return {};
     }
     return { text: this.clipboardValue };
+  }
+
+  async releaseInputs(params: DesktopHelperReleaseInputsParams = {}): Promise<DesktopHelperReleaseInputsResult> {
+    this.releaseCalls.push(params);
+    return {
+      released: true,
+      clearedAnnotations: params.clearAnnotations !== false,
+    };
+  }
+
+  async windows(params: DesktopHelperWindowsParams): Promise<DesktopHelperWindowsResult> {
+    this.windowsCalls.push(params);
+    if (params.action === "list") {
+      return { ok: true, action: "list", windows: structuredClone(this.mockWindows) };
+    }
+    if (params.action === "open_url") {
+      return { ok: true, action: "open_url", url: params.url };
+    }
+    if (params.action === "launch_app") {
+      return { ok: true, action: "launch_app", app: params.app };
+    }
+    const target = this.mockWindows.find(
+      (w) =>
+        (params.windowId !== undefined && w.windowId === String(params.windowId)) ||
+        (params.pid !== undefined && w.pid === params.pid) ||
+        (params.appName !== undefined && w.appName.toLowerCase().includes(params.appName.toLowerCase())) ||
+        (params.title !== undefined && w.title.toLowerCase().includes(params.title.toLowerCase())),
+    );
+    if (!target) {
+      throw new Error("window_not_found");
+    }
+    if (params.action === "activate") {
+      for (const w of this.mockWindows) w.isFocused = w.windowId === target.windowId;
+    }
+    return { ok: true, action: params.action, window: structuredClone(target) };
+  }
+
+  async inspect(params: DesktopHelperInspectParams): Promise<DesktopHelperInspectResult> {
+    this.inspectCalls.push(params);
+    const win = this.mockWindows[0]!;
+    if (params.action === "tree") {
+      const allNodes = [
+        {
+          path: "0.1",
+          depth: 2,
+          role: "AXButton",
+          title: "Deploy Now",
+          enabled: true,
+          focused: false,
+          bounds: { x: 300, y: 200, width: 112, height: 40 },
+          actions: ["AXPress"],
+        },
+        {
+          path: "0.2",
+          depth: 2,
+          role: "AXTextField",
+          title: "Search Filter",
+          value: "",
+          enabled: true,
+          focused: true,
+          bounds: { x: 300, y: 120, width: 240, height: 32 },
+        },
+        {
+          path: "0.3",
+          depth: 2,
+          role: "AXSecureTextField",
+          title: "API Password",
+          value: "[REDACTED_SECURE]",
+          isSecure: true,
+          enabled: true,
+          focused: false,
+          bounds: { x: 300, y: 260, width: 240, height: 32 },
+        },
+      ];
+      const q = (params.query ?? "").trim().toLowerCase();
+      const filtered = q
+        ? allNodes.filter((n) => n.title.toLowerCase().includes(q) || n.role.toLowerCase().includes(q))
+        : allNodes;
+      return {
+        ok: true,
+        action: "tree",
+        window: structuredClone(win),
+        dialogScoped: false,
+        truncated: false,
+        nodes: filtered,
+      };
+    }
+    if (params.action === "press" && this.failNativePress) {
+      throw new Error("element_action_failed");
+    }
+    return {
+      ok: true,
+      action: params.action,
+      path: params.elementPath ?? "0.1",
+      role: params.expectedRole ?? "AXButton",
+      title: params.expectedTitle ?? "Deploy Now",
+    };
+  }
+
+  async annotate(params: DesktopHelperAnnotateParams): Promise<DesktopHelperAnnotateResult> {
+    this.annotateCalls.push(params);
+    const cleared = params.clear === true || !params.shapes || params.shapes.length === 0;
+    return {
+      ok: true,
+      displayId: params.displayId ?? "main-retina",
+      shapesCount: cleared ? 0 : (params.shapes?.length ?? 0),
+      cleared,
+      ttlMs: cleared ? 0 : (params.ttlMs ?? 4_000),
+      captureExcluded: true,
+    };
   }
 
   async stop(): Promise<void> {
@@ -188,13 +362,19 @@ describe("Desktop Control MCP Tools (Gemini MCP & Orbis Bot Foreman MCP)", () =>
     }
   });
 
-  it("registers all 5 desktop_* tools in Gemini MCP_TOOL_DEFINITIONS and Orbis Bot Foreman BOT_FOREMAN_TOOL_NAMES", () => {
+  it("registers all 11 desktop_* tools in Gemini MCP_TOOL_DEFINITIONS and Orbis Bot Foreman BOT_FOREMAN_TOOL_NAMES", () => {
     const expectedTools = [
       "desktop_list_displays",
       "desktop_screenshot",
       "desktop_mouse",
       "desktop_keyboard",
       "desktop_clipboard",
+      "desktop_windows",
+      "desktop_inspect",
+      "desktop_annotate",
+      "desktop_wait",
+      "desktop_batch",
+      "desktop_stop",
     ];
     for (const name of expectedTools) {
       const def = MCP_TOOL_DEFINITIONS.find((t) => t.name === name);
@@ -488,5 +668,268 @@ describe("Desktop Control MCP Tools (Gemini MCP & Orbis Bot Foreman MCP)", () =>
       scale_factor: 2,
       logical_bounds: { origin_x: 0, origin_y: 0, width: 1512, height: 982 },
     });
+  });
+
+  it("supports Skydive-style observation_id delta skipping, cropped-region [0..1000] auto-projection, zoom, OCR, and dry_run", async () => {
+    const driver = new MockMcpDesktopDriver();
+    const desktop = new RemoteDesktopManager({ helper: driver, udpOptions: false });
+    managers.push(desktop);
+
+    // 1. Capture cropped region with OCR + zoom
+    const cropRegion = { x: 300, y: 100, width: 400, height: 200 };
+    const shot1 = await executeLocalMcpTool(
+      "desktop_screenshot",
+      {
+        display_id: "main-retina",
+        region: cropRegion,
+        include_ocr: true,
+        zoom: true,
+      },
+      { desktopControl: desktop },
+    );
+    expect(shot1.isError).toBeUndefined();
+    expect(shot1.content[0]?.type).toBe("image");
+    const meta1 = JSON.parse((shot1.content[1] as { type: "text"; text: string }).text);
+    expect(typeof meta1.observation_id).toBe("string");
+    expect(meta1.unchanged).toBe(false);
+    expect(meta1.zoom).toBe(true);
+    expect(meta1.ocr_blocks).toHaveLength(1);
+
+    // 2. Passing since_observation_id when frameHash is unchanged omits image block (0 wasted vision tokens)
+    const shotUnchanged = await executeLocalMcpTool(
+      "desktop_screenshot",
+      {
+        display_id: "main-retina",
+        region: cropRegion,
+        since_observation_id: meta1.observation_id,
+      },
+      { desktopControl: desktop },
+    );
+    expect(shotUnchanged.isError).toBeUndefined();
+    expect(shotUnchanged.content).toHaveLength(1);
+    expect(shotUnchanged.content[0]?.type).toBe("text");
+    expect(JSON.parse((shotUnchanged.content[0] as { type: "text"; text: string }).text).unchanged).toBe(true);
+
+    // 3. Clicking with observation_id projects cropped-region [500, 500] -> logical (300 + 200, 100 + 100) = (500, 200)
+    const dryClick = await executeLocalMcpTool(
+      "desktop_mouse",
+      {
+        action: "click",
+        observation_id: meta1.observation_id,
+        norm_x: 500,
+        norm_y: 500,
+        dry_run: true,
+      },
+      { desktopControl: desktop },
+    );
+    expect(dryClick.isError).toBeUndefined();
+    expect(driver.inputCalls).toHaveLength(0);
+    const dryParsed = JSON.parse((dryClick.content[0] as { type: "text"; text: string }).text);
+    expect(dryParsed).toMatchObject({
+      ok: true,
+      mode: "dry_run",
+      display_id: "main-retina",
+      point: { displayX: 500, displayY: 200, physicalX: 1000, physicalY: 400 },
+    });
+
+    const liveClick = await executeLocalMcpTool(
+      "desktop_mouse",
+      {
+        action: "click",
+        observation_id: meta1.observation_id,
+        norm_x: 500,
+        norm_y: 500,
+      },
+      { desktopControl: desktop },
+    );
+    expect(liveClick.isError).toBeUndefined();
+    expect(driver.inputCalls).toHaveLength(1);
+    expect(driver.inputCalls[0]!.events[0]).toMatchObject({
+      displayX: 500,
+      displayY: 200,
+      physicalX: 1000,
+      physicalY: 400,
+    });
+  });
+
+  it("supports desktop_windows, desktop_inspect (with password redaction & fallback_click), and view_only desktop_annotate", async () => {
+    const driver = new MockMcpDesktopDriver();
+    const desktop = new RemoteDesktopManager({ helper: driver, udpOptions: false });
+    managers.push(desktop);
+
+    // 1. In view_only mode: windows list, inspect tree, and Skydive Guide overlay annotations all succeed!
+    await desktop.setPolicy({ mcpMode: "view_only" });
+
+    const winList = await executeLocalMcpTool("desktop_windows", { action: "list" }, { desktopControl: desktop });
+    expect(winList.isError).toBeUndefined();
+    expect(JSON.parse((winList.content[0] as { type: "text"; text: string }).text).count).toBe(2);
+
+    const winActivateDenied = await executeLocalMcpTool(
+      "desktop_windows",
+      { action: "activate", app_name: "Terminal" },
+      { desktopControl: desktop },
+    );
+    expect(winActivateDenied.isError).toBe(true);
+
+    const treeRes = await executeLocalMcpTool("desktop_inspect", { action: "tree" }, { desktopControl: desktop });
+    expect(treeRes.isError).toBeUndefined();
+    const tree = JSON.parse((treeRes.content[0] as { type: "text"; text: string }).text);
+    expect(tree.snapshot_id).toMatch(/^snap_/);
+    expect(tree.elements).toHaveLength(3);
+    expect(tree.elements[0]).toMatchObject({ id: "e1", role: "AXButton", title: "Deploy Now" });
+    expect(tree.elements[2]).toMatchObject({
+      id: "e3",
+      role: "AXSecureTextField",
+      value: "[REDACTED_SECURE]",
+      isSecure: true,
+    });
+
+    // Highlight element e1 directly on the capture-excluded Skydive Guide overlay while still in view_only mode!
+    const guideAnnot = await executeLocalMcpTool(
+      "desktop_annotate",
+      {
+        ttl_ms: 3000,
+        shapes: [
+          {
+            kind: "circle",
+            snapshot_id: tree.snapshot_id,
+            element_id: "e1",
+            color: "amber",
+            label: "Click Deploy Now",
+          },
+        ],
+      },
+      { desktopControl: desktop },
+    );
+    expect(guideAnnot.isError).toBeUndefined();
+    expect(JSON.parse((guideAnnot.content[0] as { type: "text"; text: string }).text)).toMatchObject({
+      ok: true,
+      shapes_count: 1,
+      capture_excluded: true,
+    });
+    expect(driver.annotateCalls[0]!.shapes?.[0]).toMatchObject({
+      kind: "circle",
+      x: 356,
+      y: 220,
+      color: "amber",
+      label: "Click Deploy Now",
+    });
+
+    // 2. Switch to full_control: refuse set_value on secure password field e3, support fallback_click on e1, and reject file:// open_url
+    await desktop.setPolicy({ mcpMode: "full_control" });
+
+    const secureSet = await executeLocalMcpTool(
+      "desktop_inspect",
+      {
+        action: "set_value",
+        snapshot_id: tree.snapshot_id,
+        element_id: "e3",
+        value: "secret123",
+      },
+      { desktopControl: desktop },
+    );
+    expect(secureSet.isError).toBe(true);
+    expect((secureSet.content[0] as { type: "text"; text: string }).text).toContain("secure password field");
+
+    driver.failNativePress = true;
+    const fallbackPress = await executeLocalMcpTool(
+      "desktop_inspect",
+      {
+        action: "press",
+        snapshot_id: tree.snapshot_id,
+        element_id: "e1",
+        fallback_click: true,
+      },
+      { desktopControl: desktop },
+    );
+    expect(fallbackPress.isError).toBeUndefined();
+    expect(JSON.parse((fallbackPress.content[0] as { type: "text"; text: string }).text).method).toBe(
+      "fallback_coordinate_click",
+    );
+    expect(driver.inputCalls).toHaveLength(1);
+
+    const badUrl = await executeLocalMcpTool(
+      "desktop_windows",
+      { action: "open_url", url: "file:///etc/passwd" },
+      { desktopControl: desktop },
+    );
+    expect(badUrl.isError).toBe(true);
+  });
+
+  it("executes desktop_batch with observe_after/wait_after in one round-trip, halts on physical human input takeover, and preempts via desktop_stop", async () => {
+    const driver = new MockMcpDesktopDriver();
+    driver.autoAdvanceFrameAfterShots = 1;
+    const desktop = new RemoteDesktopManager({ helper: driver, udpOptions: false });
+    managers.push(desktop);
+
+    // 1. Multi-step act + wait_after='changed' + observe_after=true in a single call
+    const batchRes = await executeLocalMcpTool(
+      "desktop_batch",
+      {
+        interval_ms: 0,
+        observe_after: true,
+        wait_after: { condition: "changed", timeout_ms: 1000 },
+        steps: [
+          { type: "window", action: "activate", app_name: "Chrome" },
+          { type: "mouse", action: "click", display_id: "main-retina", norm_x: 200, norm_y: 100 },
+          { type: "keyboard", action: "type", text: "orbising.com", target_window: "Chrome" },
+          { type: "keyboard", action: "press", key: "Enter" },
+        ],
+      },
+      { desktopControl: desktop },
+    );
+    expect(batchRes.isError).toBeUndefined();
+    expect(batchRes.content[0]?.type).toBe("image");
+    const batchSummary = JSON.parse((batchRes.content[1] as { type: "text"; text: string }).text);
+    expect(batchSummary).toMatchObject({
+      ok: true,
+      completed_steps: 4,
+      total_steps: 4,
+      wait_after: { condition: "changed", matched: true },
+    });
+
+    // 2. Physical user mouse takeover (<1200ms idle) halts multi-step batch safely and releases held inputs
+    driver.lastPhysicalInputAgeMs = 150;
+    driver.releaseCalls.length = 0;
+    const humanPreempted = await executeLocalMcpTool(
+      "desktop_batch",
+      {
+        interval_ms: 0,
+        steps: [
+          { type: "mouse", action: "move", display_id: "main-retina", norm_x: 100, norm_y: 100 },
+          { type: "mouse", action: "click", display_id: "main-retina", norm_x: 300, norm_y: 300 },
+        ],
+      },
+      { desktopControl: desktop },
+    );
+    expect(humanPreempted.isError).toBe(true);
+    const humanSummary = JSON.parse((humanPreempted.content[0] as { type: "text"; text: string }).text);
+    expect(humanSummary).toMatchObject({
+      ok: false,
+      completed_steps: 1,
+      total_steps: 2,
+      stopped_reason: "human_input_takeover",
+    });
+    expect(driver.releaseCalls.length).toBeGreaterThanOrEqual(1);
+
+    // 3. Out-of-band desktop_stop preempts an in-flight desktop_wait immediately (<50ms) and clears annotations
+    driver.lastPhysicalInputAgeMs = 15_000;
+    driver.autoAdvanceFrameAfterShots = 0; // Frame stays static so wait('changed') blocks until preempted
+    const pendingWait = executeLocalMcpTool(
+      "desktop_wait",
+      { condition: "changed", timeout_ms: 10_000, poll_ms: 200 },
+      { desktopControl: desktop },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    const stopRes = await executeLocalMcpTool("desktop_stop", { clear_annotations: true }, { desktopControl: desktop });
+    expect(stopRes.isError).toBeUndefined();
+    expect(JSON.parse((stopRes.content[0] as { type: "text"; text: string }).text)).toMatchObject({
+      ok: true,
+      preempted_in_flight: true,
+      released_inputs: true,
+      cleared_annotations: true,
+    });
+    const abortedWait = await pendingWait;
+    expect(abortedWait.isError).toBe(true);
   });
 });

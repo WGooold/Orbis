@@ -3731,6 +3731,36 @@ export class BotManager {
         if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
         return desktop.mcpClipboard(args);
       },
+      desktopWindows: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop?.mcpWindows) throw new BotError("当前 Host 未挂载桌面窗口管理服务");
+        return desktop.mcpWindows(args);
+      },
+      desktopInspect: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop?.mcpInspect) throw new BotError("当前 Host 未挂载桌面无障碍检查服务");
+        return desktop.mcpInspect(args);
+      },
+      desktopAnnotate: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop?.mcpAnnotate) throw new BotError("当前 Host 未挂载桌面视觉标注服务");
+        return desktop.mcpAnnotate(args);
+      },
+      desktopWait: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop?.mcpWait) throw new BotError("当前 Host 未挂载桌面状态等待服务");
+        return desktop.mcpWait(args);
+      },
+      desktopBatch: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop?.mcpBatch) throw new BotError("当前 Host 未挂载桌面批量连招服务");
+        return desktop.mcpBatch(args);
+      },
+      desktopStop: async (args) => {
+        const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
+        if (!desktop?.mcpStop) throw new BotError("当前 Host 未挂载桌面急停服务");
+        return desktop.mcpStop(args);
+      },
     };
   }
 

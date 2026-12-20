@@ -32,11 +32,44 @@ import {
 } from "@orbis/protocol";
 import {
   RemoteDesktopHelperClient,
+  type DesktopHelperAnnotateShape,
   type DesktopHelperDriver,
   type DesktopHelperEnrichedInputEvent,
   type DesktopHelperScreenshotRegion,
+  type DesktopHelperWindowInfo,
   type RemoteDesktopHelperClientOptions,
 } from "./remote-desktop-helper-client.js";
+import {
+  DEFAULT_HUMAN_TAKEOVER_IDLE_THRESHOLD_MS,
+  DesktopInspectSnapshotStore,
+  DesktopObservationStore,
+  DesktopPreemptiveStopController,
+  computeImageFallbackHash,
+  normalizeRegionToDisplayLocal,
+  projectRegionCoordinatesToFullDisplay,
+  type DesktopMcpAnnotateArgs,
+  type DesktopMcpAnnotateShapeInput,
+  type DesktopMcpBatchArgs,
+  type DesktopMcpBatchOutput,
+  type DesktopMcpBatchStep,
+  type DesktopMcpInspectArgs,
+  type DesktopMcpStopArgs,
+  type DesktopMcpWaitArgs,
+  type DesktopMcpWaitOutput,
+  type DesktopMcpWindowsArgs,
+} from "./desktop-mcp-runtime.js";
+export type {
+  DesktopMcpAnnotateArgs,
+  DesktopMcpAnnotateShapeInput,
+  DesktopMcpBatchArgs,
+  DesktopMcpBatchOutput,
+  DesktopMcpBatchStep,
+  DesktopMcpInspectArgs,
+  DesktopMcpStopArgs,
+  DesktopMcpWaitArgs,
+  DesktopMcpWaitOutput,
+  DesktopMcpWindowsArgs,
+} from "./desktop-mcp-runtime.js";
 import {
   RemoteDesktopUdpTransport,
   type RemoteDesktopUdpTransportOptions,
@@ -123,6 +156,7 @@ export interface RemoteDesktopManagerOptions extends Partial<RemoteDesktopHostTr
 }
 
 export interface DesktopMcpScreenshotOutput {
+  unchanged?: boolean;
   imageBase64: string;
   mimeType: "image/jpeg" | "image/png";
   metadata: Record<string, unknown>;
@@ -131,6 +165,8 @@ export interface DesktopMcpScreenshotOutput {
 export interface DesktopMcpMouseArgs {
   action: "move" | "click" | "double_click" | "down" | "up" | "drag" | "scroll";
   display_id?: string;
+  observation_id?: string;
+  region?: DesktopHelperScreenshotRegion;
   norm_x?: number;
   norm_y?: number;
   x?: number;
@@ -139,10 +175,13 @@ export interface DesktopMcpMouseArgs {
   end_norm_y?: number;
   end_x?: number;
   end_y?: number;
+  duration_ms?: number;
+  steps?: number;
   button?: "left" | "right" | "middle";
   scroll_x?: number;
   scroll_y?: number;
   modifiers?: string[];
+  dry_run?: boolean;
 }
 
 export interface DesktopMcpKeyboardArgs {
@@ -151,6 +190,9 @@ export interface DesktopMcpKeyboardArgs {
   key?: string;
   keys?: string[];
   modifiers?: string[];
+  target_window?: string;
+  allow_secure_field?: boolean;
+  dry_run?: boolean;
 }
 
 export interface DesktopMcpClipboardArgs {
@@ -164,6 +206,10 @@ export interface DesktopMcpScreenshotArgs {
   max_dimension?: number;
   format?: "jpeg" | "png";
   quality?: number;
+  since_observation_id?: string;
+  zoom?: boolean;
+  include_ocr?: boolean;
+  show_cursor?: boolean;
 }
 
 export interface DesktopMcpController {
@@ -172,6 +218,12 @@ export interface DesktopMcpController {
   mcpMouse(args: DesktopMcpMouseArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
   mcpKeyboard(args: DesktopMcpKeyboardArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
   mcpClipboard(args: DesktopMcpClipboardArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  mcpWindows?(args: DesktopMcpWindowsArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  mcpInspect?(args: DesktopMcpInspectArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  mcpAnnotate?(args: DesktopMcpAnnotateArgs, signal?: AbortSignal): Promise<Record<string, unknown>>;
+  mcpWait?(args: DesktopMcpWaitArgs, signal?: AbortSignal): Promise<DesktopMcpWaitOutput>;
+  mcpBatch?(args: DesktopMcpBatchArgs, signal?: AbortSignal): Promise<DesktopMcpBatchOutput>;
+  mcpStop?(args?: DesktopMcpStopArgs): Promise<Record<string, unknown>>;
 }
 
 type CanonicalModifier = "shift" | "ctrl" | "alt" | "meta";
@@ -499,6 +551,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
   readonly #startingSessions = new Map<string, ActiveDesktopSession>();
   readonly #pendingStartConfigures = new Map<string, HostDesktopConfigureRequest[]>();
   readonly #preStartConfigures = new Map<string, { atMs: number; requests: HostDesktopConfigureRequest[] }>();
+  readonly #observations = new DesktopObservationStore();
+  readonly #inspectSnapshots = new DesktopInspectSnapshotStore();
+  readonly #stopController = new DesktopPreemptiveStopController();
 
   #prunePreStartConfigures(now = this.#now()): void {
     for (const [key, entry] of this.#preStartConfigures.entries()) {
@@ -2252,10 +2307,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
         mcp_mode: this.#policy.mcpMode,
         permissions: probed.permissions,
         displays: probed.displays,
+        ...(typeof probed.sessionLocked === "boolean" ? { session_locked: probed.sessionLocked } : {}),
+        ...(typeof probed.lastPhysicalInputAgeMs === "number"
+          ? { last_physical_input_age_ms: probed.lastPhysicalInputAgeMs }
+          : {}),
+        ...(probed.frontmostWindow ? { frontmost_window: probed.frontmostWindow } : {}),
+        ...(probed.capabilities ? { capabilities: probed.capabilities } : {}),
         coordinate_guide: {
           normalized_range: [0, 1000],
           description:
-            "Pass norm_x and norm_y in [0..1000] relative to display_id (0,0 = top-left, 1000,1000 = bottom-right, invariant to Retina/HiDPI scaleFactor), or pass display-relative logical points (x, y) in [0..width, 0..height] on display_id.",
+            "Pass norm_x and norm_y in [0..1000] relative to display_id (0,0 = top-left, 1000,1000 = bottom-right, invariant to Retina/HiDPI scaleFactor), or pass observation_id from desktop_screenshot to use cropped-region-local [0..1000] coordinates automatically.",
         },
       };
     });
@@ -2274,19 +2335,6 @@ export class RemoteDesktopManager implements DesktopMcpController {
         throw new Error("Screen recording permission is denied on this computer.");
       }
 
-      const rawMaxDim = typeof args.max_dimension === "number" && Number.isFinite(args.max_dimension)
-        ? Math.floor(args.max_dimension)
-        : DEFAULT_DESKTOP_MCP_MAX_DIMENSION;
-      const maxDimension = Math.min(
-        Math.max(rawMaxDim, MIN_DESKTOP_MCP_MAX_DIMENSION),
-        MAX_DESKTOP_MCP_MAX_DIMENSION,
-      );
-      const requestedFormat: "jpeg" | "png" = args.format === "png" ? "png" : "jpeg";
-      const rawQuality = typeof args.quality === "number" && Number.isFinite(args.quality)
-        ? Math.floor(args.quality)
-        : 82;
-      const requestedQuality = Math.min(100, Math.max(1, rawQuality));
-
       if (args.region) {
         const { x, y, width, height } = args.region;
         if (
@@ -2298,16 +2346,34 @@ export class RemoteDesktopManager implements DesktopMcpController {
         }
       }
 
+      const defaultDim = args.zoom ? MAX_DESKTOP_MCP_MAX_DIMENSION : DEFAULT_DESKTOP_MCP_MAX_DIMENSION;
+      const rawMaxDim = typeof args.max_dimension === "number" && Number.isFinite(args.max_dimension)
+        ? Math.floor(args.max_dimension)
+        : defaultDim;
+      const maxDimension = Math.min(
+        Math.max(rawMaxDim, MIN_DESKTOP_MCP_MAX_DIMENSION),
+        MAX_DESKTOP_MCP_MAX_DIMENSION,
+      );
+      const requestedFormat: "jpeg" | "png" = args.format === "png" ? "png" : (args.zoom ? "png" : "jpeg");
+      const rawQuality = typeof args.quality === "number" && Number.isFinite(args.quality)
+        ? Math.floor(args.quality)
+        : 82;
+      const requestedQuality = Math.min(100, Math.max(1, rawQuality));
+
       let shot = await this.#helper.screenshot({
         displayId: display.id,
         ...(args.region ? { region: args.region } : {}),
         maxDimension,
         format: requestedFormat,
         quality: requestedQuality,
+        ...(args.include_ocr ? { ocr: true } : {}),
+        ...(args.show_cursor !== undefined ? { showCursor: args.show_cursor } : {}),
       });
       signal?.throwIfAborted();
 
       let imageBuf = Buffer.from(shot.dataBase64, "base64");
+      const initialHash = shot.frameHash ?? computeImageFallbackHash(imageBuf);
+      const initialOcr = shot.ocrBlocks;
       let recompressed = false;
 
       if (imageBuf.byteLength > MAX_DESKTOP_MCP_IMAGE_BYTES) {
@@ -2325,6 +2391,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             maxDimension: step.dim,
             format: "jpeg",
             quality: step.quality,
+            ...(args.show_cursor !== undefined ? { showCursor: args.show_cursor } : {}),
           });
           imageBuf = Buffer.from(shot.dataBase64, "base64");
           recompressed = true;
@@ -2338,7 +2405,41 @@ export class RemoteDesktopManager implements DesktopMcpController {
         );
       }
 
+      const nowMs = this.#now();
+      const frameHash = shot.frameHash ?? initialHash;
+      const obs = this.#observations.issue(
+        {
+          displayId: display.id,
+          originX: display.originX,
+          originY: display.originY,
+          displayWidth: display.width,
+          displayHeight: display.height,
+          scaleFactor: display.scaleFactor,
+          ...(args.region ? { region: args.region } : {}),
+          frameHash,
+          imageWidth: shot.width,
+          imageHeight: shot.height,
+        },
+        nowMs,
+      );
+
+      const prevObs = args.since_observation_id
+        ? this.#observations.peek(args.since_observation_id, nowMs)
+        : undefined;
+      const unchanged =
+        prevObs !== undefined &&
+        prevObs.displayId === display.id &&
+        prevObs.frameHash === frameHash &&
+        JSON.stringify(prevObs.region ?? null) === JSON.stringify(args.region ?? null);
+
+      const ocrBlocks = shot.ocrBlocks ?? initialOcr;
+
       const metadata: Record<string, unknown> = {
+        observation_id: obs.observationId,
+        frame_hash: frameHash,
+        unchanged,
+        ...(args.since_observation_id ? { since_observation_id: args.since_observation_id } : {}),
+        ...(args.zoom ? { zoom: true } : {}),
         display_id: display.id,
         display_name: display.name,
         is_primary: display.isPrimary,
@@ -2360,13 +2461,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
         },
         scale_factor: display.scaleFactor,
         ...(args.region ? { region: args.region } : {}),
+        ...(ocrBlocks ? { ocr_blocks: ocrBlocks } : {}),
         coordinate_guide: {
           normalized: {
             range_x: [0, 1000],
             range_y: [0, 1000],
             usage: args.region
-              ? `WARNING: desktop_mouse coordinates remain full-display-relative (NOT cropped-region-local). For a point at fractional position (u, v) in [0..1] inside the cropped image, compute logical x = region.x + u * region.width (${args.region.x} + u * ${args.region.width}), y = region.y + v * region.height (${args.region.y} + v * ${args.region.height}), then norm_x = (x / ${display.width}) * 1000, norm_y = (y / ${display.height}) * 1000 and pass display_id="${display.id}".`
-              : `Pass display_id="${display.id}" with norm_x in [0..1000] and norm_y in [0..1000] to desktop_mouse (0,0 = top-left of this screenshot/display, 1000,1000 = bottom-right).`,
+              ? `WARNING: desktop_mouse coordinates remain full-display-relative (NOT cropped-region-local) UNLESS you pass observation_id="${obs.observationId}". Without observation_id, for a point at fractional position (u, v) in [0..1] inside the cropped image, compute logical x = region.x + u * region.width (${args.region.x} + u * ${args.region.width}), y = region.y + v * region.height (${args.region.y} + v * ${args.region.height}), then norm_x = (x / ${display.width}) * 1000, norm_y = (y / ${display.height}) * 1000 and pass display_id="${display.id}".`
+              : `Pass display_id="${display.id}" (or observation_id="${obs.observationId}") with norm_x in [0..1000] and norm_y in [0..1000] to desktop_mouse (0,0 = top-left of this screenshot/display, 1000,1000 = bottom-right).`,
           },
           logical: {
             range_x: [0, display.width],
@@ -2385,47 +2487,96 @@ export class RemoteDesktopManager implements DesktopMcpController {
                   display_relative: true,
                   formula: `x = region.x + u * region.width; y = region.y + v * region.height; norm_x = (x / ${display.width}) * 1000; norm_y = (y / ${display.height}) * 1000`,
                 },
+                observation_scoped: {
+                  observation_id: obs.observationId,
+                  usage: `Pass observation_id="${obs.observationId}" with norm_x/norm_y in [0..1000] relative directly to this cropped image; Host projects back to full display automatically.`,
+                },
               }
             : {}),
         },
       };
 
       return {
-        imageBase64: imageBuf.toString("base64"),
+        unchanged,
+        imageBase64: unchanged ? "" : imageBuf.toString("base64"),
         mimeType: shot.mimeType,
         metadata,
       };
     });
   }
 
+  #resolveScopedContext(
+    displayId: string | undefined,
+    observationId: string | undefined,
+    explicitRegion: DesktopHelperScreenshotRegion | undefined,
+    displays: RemoteDesktopDisplay[],
+  ): { display: RemoteDesktopDisplay; region: DesktopHelperScreenshotRegion | undefined } {
+    const nowMs = this.#now();
+    if (observationId && observationId.trim()) {
+      const peeked = this.#observations.peek(observationId, nowMs);
+      const targetDispId = displayId?.trim() || peeked?.displayId;
+      const disp = targetDispId
+        ? displays.find((d) => d.id === targetDispId)
+        : (displays.find((d) => d.isPrimary) ?? displays[0]);
+      if (!disp) {
+        throw new Error(`Unknown display_id '${String(targetDispId)}' referenced by observation.`);
+      }
+      const validObs = this.#observations.getValid(observationId, nowMs, disp);
+      return {
+        display: disp,
+        region: explicitRegion ?? validObs.region,
+      };
+    }
+    const disp = displayId && displayId.trim()
+      ? displays.find((d) => d.id === displayId.trim())
+      : (displays.find((d) => d.isPrimary) ?? displays[0]);
+    if (!disp) {
+      const known = displays.map((d) => d.id).join(", ");
+      throw new Error(`Unknown display_id '${String(displayId)}'. Available displays: ${known}`);
+    }
+    return { display: disp, region: explicitRegion };
+  }
+
   async mcpMouse(args: DesktopMcpMouseArgs, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.#withMcpActivity(async () => {
       signal?.throwIfAborted();
-      this.#assertMcpControlAllowed("desktop_mouse");
+      if (!args.dry_run) {
+        this.#assertMcpControlAllowed("desktop_mouse");
+      } else {
+        this.#assertMcpViewAllowed();
+      }
 
       const validActions = new Set(["move", "click", "double_click", "down", "up", "drag", "scroll"]);
       if (!validActions.has(args.action)) {
         throw new Error(`Unsupported mouse action: ${String(args.action)}`);
       }
 
-      const display = await this.#requireDisplayForMcp(args.display_id);
+      await this.#requireDisplayForMcp(undefined);
+      const { display, region: scopedRegion } = this.#resolveScopedContext(
+        args.display_id,
+        args.observation_id,
+        args.region,
+        this.#cachedDisplays,
+      );
       const button: "left" | "right" | "middle" =
         args.button === "right" || args.button === "middle" ? args.button : "left";
       const modifiers = normalizeModifiersList(args.modifiers);
 
-      const startPoint = resolveDisplayCoordinates(display, {
+      const projectedStart = projectRegionCoordinatesToFullDisplay(display, scopedRegion, {
         normX: args.norm_x,
         normY: args.norm_y,
         x: args.x,
         y: args.y,
       });
-
-      const endPoint = resolveDisplayCoordinates(display, {
+      const projectedEnd = projectRegionCoordinatesToFullDisplay(display, scopedRegion, {
         normX: args.end_norm_x,
         normY: args.end_norm_y,
         x: args.end_x,
         y: args.end_y,
       });
+
+      const startPoint = resolveDisplayCoordinates(display, projectedStart);
+      const endPoint = resolveDisplayCoordinates(display, projectedEnd);
 
       if (args.action === "move" && !startPoint) {
         throw new Error("desktop_mouse action='move' requires (norm_x, norm_y) or logical (x, y)");
@@ -2434,6 +2585,21 @@ export class RemoteDesktopManager implements DesktopMcpController {
         throw new Error(
           "desktop_mouse action='drag' requires both start ((norm_x, norm_y) or (x, y)) and end ((end_norm_x, end_norm_y) or (end_x, end_y)) coordinates",
         );
+      }
+
+      if (args.dry_run) {
+        return {
+          ok: true,
+          mode: "dry_run",
+          action: args.action,
+          display_id: display.id,
+          button,
+          ...(args.observation_id ? { observation_id: args.observation_id } : {}),
+          ...(scopedRegion ? { region: scopedRegion } : {}),
+          ...(modifiers.length > 0 ? { modifiers } : {}),
+          ...(startPoint ? { point: startPoint } : {}),
+          ...(endPoint ? { end_point: endPoint } : {}),
+        };
       }
 
       type MouseCoordFields = {
@@ -2471,12 +2637,37 @@ export class RemoteDesktopManager implements DesktopMcpController {
       const events: DesktopHelperEnrichedInputEvent[] = [];
 
       if (args.action === "drag") {
-        events.push(
-          { kind: "mouse", action: "move", ...withCoords(startPoint), ...modField },
-          { kind: "mouse", action: "down", button, ...withCoords(startPoint), ...modField },
-          { kind: "mouse", action: "move", ...withCoords(endPoint), ...modField },
-          { kind: "mouse", action: "up", button, ...withCoords(endPoint), ...modField },
-        );
+        if (args.duration_ms !== undefined || args.steps !== undefined) {
+          events.push({
+            kind: "mouse",
+            action: "drag",
+            button,
+            ...withCoords(startPoint),
+            ...(endPoint
+              ? {
+                  endNormX: endPoint.normX,
+                  endNormY: endPoint.normY,
+                  endX: endPoint.globalX,
+                  endY: endPoint.globalY,
+                  endDisplayId: display.id,
+                }
+              : {}),
+            ...(typeof args.duration_ms === "number" && Number.isFinite(args.duration_ms)
+              ? { durationMs: Math.max(24, Math.min(5_000, Math.round(args.duration_ms))) }
+              : {}),
+            ...(typeof args.steps === "number" && Number.isFinite(args.steps)
+              ? { steps: Math.max(4, Math.min(48, Math.round(args.steps))) }
+              : {}),
+            ...modField,
+          });
+        } else {
+          events.push(
+            { kind: "mouse", action: "move", ...withCoords(startPoint), ...modField },
+            { kind: "mouse", action: "down", button, ...withCoords(startPoint), ...modField },
+            { kind: "mouse", action: "move", ...withCoords(endPoint), ...modField },
+            { kind: "mouse", action: "up", button, ...withCoords(endPoint), ...modField },
+          );
+        }
       } else if (args.action === "scroll") {
         const scrollX = typeof args.scroll_x === "number" && Number.isFinite(args.scroll_x) ? args.scroll_x : 0;
         const scrollY = typeof args.scroll_y === "number" && Number.isFinite(args.scroll_y) ? args.scroll_y : 0;
@@ -2494,7 +2685,6 @@ export class RemoteDesktopManager implements DesktopMcpController {
       } else if (args.action === "move") {
         events.push({ kind: "mouse", action: "move", ...withCoords(startPoint), ...modField });
       } else {
-        // click | double_click | down | up
         events.push({
           kind: "mouse",
           action: args.action,
@@ -2514,6 +2704,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         action: args.action,
         display_id: display.id,
         button,
+        ...(args.observation_id ? { observation_id: args.observation_id } : {}),
         ...(modifiers.length > 0 ? { modifiers } : {}),
         ...(startPoint ? { point: startPoint } : {}),
         ...(endPoint ? { end_point: endPoint } : {}),
@@ -2524,9 +2715,24 @@ export class RemoteDesktopManager implements DesktopMcpController {
   async mcpKeyboard(args: DesktopMcpKeyboardArgs, signal?: AbortSignal): Promise<Record<string, unknown>> {
     return this.#withMcpActivity(async () => {
       signal?.throwIfAborted();
-      this.#assertMcpControlAllowed("desktop_keyboard");
+      if (!args.dry_run) {
+        this.#assertMcpControlAllowed("desktop_keyboard");
+      } else {
+        this.#assertMcpViewAllowed();
+      }
 
       const events: DesktopHelperEnrichedInputEvent[] = [];
+
+      const ensureTargetWindowIfNeeded = async () => {
+        if (args.dry_run || !args.target_window || !args.target_window.trim()) return;
+        if (!this.#helper.windows) {
+          throw new Error("Target window guard is not supported by the active desktop helper.");
+        }
+        await this.#helper.windows({
+          action: "activate",
+          title: args.target_window.trim(),
+        });
+      };
 
       if (args.action === "type") {
         if (typeof args.text !== "string" || args.text.length === 0) {
@@ -2535,25 +2741,36 @@ export class RemoteDesktopManager implements DesktopMcpController {
         if (args.text.length > 16_384) {
           throw new Error("desktop_keyboard text exceeds 16384 character single-call limit");
         }
-        // Split cleanly along Unicode code points into <= 4096-char RemoteDesktopInputEvent chunks.
         const chars = [...args.text];
+        if (args.dry_run) {
+          return {
+            ok: true,
+            mode: "dry_run",
+            action: "type",
+            characters: chars.length,
+            ...(args.target_window ? { target_window: args.target_window } : {}),
+          };
+        }
+        await ensureTargetWindowIfNeeded();
+        const allowSecure = args.allow_secure_field === true;
         let chunk = "";
         for (const ch of chars) {
           if (chunk.length + ch.length > 4096) {
-            events.push({ kind: "text", text: chunk });
+            events.push({ kind: "text", text: chunk, ...(allowSecure ? { allowSecureField: true } : {}) });
             chunk = ch;
           } else {
             chunk += ch;
           }
         }
         if (chunk.length > 0) {
-          events.push({ kind: "text", text: chunk });
+          events.push({ kind: "text", text: chunk, ...(allowSecure ? { allowSecureField: true } : {}) });
         }
         await this.#helper.sendInput({ events });
         return {
           ok: true,
           action: "type",
           characters: chars.length,
+          ...(args.target_window ? { target_window: args.target_window } : {}),
         };
       }
 
@@ -2563,6 +2780,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
           throw new Error("desktop_keyboard action='press' requires a non-empty key");
         }
         const modifiers = normalizeModifiersList(args.modifiers);
+        if (args.dry_run) {
+          return {
+            ok: true,
+            mode: "dry_run",
+            action: "press",
+            key,
+            ...(modifiers.length > 0 ? { modifiers } : {}),
+            ...(args.target_window ? { target_window: args.target_window } : {}),
+          };
+        }
+        await ensureTargetWindowIfNeeded();
         events.push({
           kind: "key",
           action: "press",
@@ -2575,6 +2803,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
           action: "press",
           key,
           ...(modifiers.length > 0 ? { modifiers } : {}),
+          ...(args.target_window ? { target_window: args.target_window } : {}),
         };
       }
 
@@ -2615,6 +2844,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
         }
         const primaryKey = nonModifiers[0]!;
         const modifiers = [...modifiersSet];
+        if (args.dry_run) {
+          return {
+            ok: true,
+            mode: "dry_run",
+            action: "hotkey",
+            key: primaryKey,
+            modifiers,
+            ...(args.target_window ? { target_window: args.target_window } : {}),
+          };
+        }
+        await ensureTargetWindowIfNeeded();
         events.push({
           kind: "key",
           action: "press",
@@ -2627,6 +2867,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
           action: "hotkey",
           key: primaryKey,
           modifiers,
+          ...(args.target_window ? { target_window: args.target_window } : {}),
         };
       }
 
@@ -2660,5 +2901,847 @@ export class RemoteDesktopManager implements DesktopMcpController {
       }
       throw new Error(`Unsupported clipboard action: ${String(args.action)}`);
     });
+  }
+
+  // ── Skydive-Inspired Extended Desktop MCP Primitives (ADR-0123) ──
+
+  async mcpWindows(args: DesktopMcpWindowsArgs, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      const action = args.action ?? "list";
+      if (action === "list") {
+        this.#assertMcpViewAllowed();
+      } else {
+        this.#assertMcpControlAllowed(`desktop_windows ${action}`);
+      }
+      if (!this.#helper.windows) {
+        throw new Error("desktop_windows is not supported by the active desktop helper.");
+      }
+      if (action === "open_url") {
+        const url = typeof args.url === "string" ? args.url.trim() : "";
+        if (!/^https?:\/\//i.test(url)) {
+          throw new Error("desktop_windows action='open_url' requires an http:// or https:// URL");
+        }
+      }
+      if (action === "launch_app" && (!args.app || !args.app.trim())) {
+        throw new Error("desktop_windows action='launch_app' requires a non-empty app name or path");
+      }
+      const res = await this.#helper.windows({
+        action,
+        ...(args.window_id !== undefined ? { windowId: args.window_id } : {}),
+        ...(args.pid !== undefined ? { pid: args.pid } : {}),
+        ...(args.app_name !== undefined ? { appName: args.app_name } : {}),
+        ...(args.title !== undefined ? { title: args.title } : {}),
+        ...(args.include_minimized !== undefined ? { includeMinimized: args.include_minimized } : {}),
+        ...(args.bounds !== undefined ? { bounds: args.bounds } : {}),
+        ...(args.url !== undefined ? { url: args.url } : {}),
+        ...(args.app !== undefined ? { app: args.app } : {}),
+      });
+      return {
+        ok: true,
+        action,
+        ...(res.windows ? { count: res.windows.length, windows: res.windows } : {}),
+        ...(res.window ? { window: res.window } : {}),
+        ...(res.appliedBounds ? { applied_bounds: res.appliedBounds } : {}),
+        ...(res.url ? { url: res.url } : {}),
+        ...(res.app ? { app: res.app } : {}),
+      };
+    });
+  }
+
+  async mcpInspect(args: DesktopMcpInspectArgs = {}, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      const action = args.action ?? "tree";
+      if (action === "tree") {
+        this.#assertMcpViewAllowed();
+      } else {
+        this.#assertMcpControlAllowed(`desktop_inspect ${action}`);
+      }
+      if (!this.#helper.inspect) {
+        throw new Error("desktop_inspect is not supported by the active desktop helper.");
+      }
+
+      if (action === "tree") {
+        const primaryDisplay = await this.#requireDisplayForMcp(undefined);
+        const res = await this.#helper.inspect({
+          action: "tree",
+          ...(args.window_id !== undefined ? { windowId: args.window_id } : {}),
+          ...(args.pid !== undefined ? { pid: args.pid } : {}),
+          ...(args.app_name !== undefined ? { appName: args.app_name } : {}),
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.max_depth !== undefined ? { maxDepth: args.max_depth } : {}),
+          ...(args.max_nodes !== undefined ? { maxNodes: args.max_nodes } : {}),
+          ...(args.query !== undefined ? { query: args.query } : {}),
+        });
+        const win: DesktopHelperWindowInfo = res.window ?? {
+          windowId: "0",
+          pid: args.pid ?? 0,
+          appName: args.app_name ?? "",
+          title: args.title ?? "",
+          bounds: { x: 0, y: 0, width: primaryDisplay.width, height: primaryDisplay.height },
+          isFocused: true,
+          isMinimized: false,
+        };
+        const targetDisplay = win.displayId
+          ? (this.#cachedDisplays.find((d) => d.id === win.displayId) ?? primaryDisplay)
+          : primaryDisplay;
+        const snapshot = this.#inspectSnapshots.issue(
+          {
+            display: targetDisplay,
+            window: win,
+            dialogScoped: res.dialogScoped === true,
+            truncated: res.truncated === true,
+            rawNodes: res.nodes ?? [],
+          },
+          this.#now(),
+        );
+        return {
+          ok: true,
+          snapshot_id: snapshot.snapshotId,
+          display_id: snapshot.displayId,
+          window: snapshot.window,
+          dialog_scoped: snapshot.dialogScoped,
+          truncated: snapshot.truncated,
+          element_count: snapshot.elements.length,
+          elements: snapshot.elements,
+          usage: `Pass snapshot_id="${snapshot.snapshotId}" and element_id (e.g. "e1") to desktop_inspect (action='press' | 'focus' | 'set_value') or desktop_annotate.`,
+        };
+      }
+
+      if (!args.snapshot_id || !args.element_id) {
+        throw new Error(`desktop_inspect action='${action}' requires snapshot_id and element_id (e.g. 'e1')`);
+      }
+      if (action === "set_value" && typeof args.value !== "string") {
+        throw new Error("desktop_inspect action='set_value' requires a string value");
+      }
+      const { snapshot, element } = this.#inspectSnapshots.resolveElement(
+        args.snapshot_id,
+        args.element_id,
+        this.#now(),
+      );
+      if (action === "set_value" && element.isSecure) {
+        throw new Error("Refusing to set_value on a secure password field.");
+      }
+
+      try {
+        const res = await this.#helper.inspect({
+          action,
+          windowId: snapshot.window.windowId,
+          pid: snapshot.window.pid,
+          elementPath: element.path,
+          expectedRole: element.role,
+          ...(element.title ? { expectedTitle: element.title } : {}),
+          ...(action === "set_value" && args.value !== undefined ? { value: args.value } : {}),
+        });
+        return {
+          ok: true,
+          action,
+          snapshot_id: snapshot.snapshotId,
+          element_id: element.id,
+          role: res.role ?? element.role,
+          title: res.title ?? element.title,
+        };
+      } catch (err) {
+        if (
+          action === "press" &&
+          args.fallback_click &&
+          element.normX !== undefined &&
+          element.normY !== undefined
+        ) {
+          await this.mcpMouse(
+            {
+              action: "click",
+              display_id: snapshot.displayId,
+              norm_x: element.normX,
+              norm_y: element.normY,
+            },
+            signal,
+          );
+          return {
+            ok: true,
+            action: "press",
+            method: "fallback_coordinate_click",
+            snapshot_id: snapshot.snapshotId,
+            element_id: element.id,
+            norm_x: element.normX,
+            norm_y: element.normY,
+          };
+        }
+        throw err;
+      }
+    });
+  }
+
+  async mcpAnnotate(args: DesktopMcpAnnotateArgs = {}, signal?: AbortSignal): Promise<Record<string, unknown>> {
+    return this.#withMcpActivity(async () => {
+      signal?.throwIfAborted();
+      // Allowed in BOTH view_only (Skydive Visual Tutor / Guide mode) and full_control!
+      this.#assertMcpViewAllowed();
+      if (!this.#helper.annotate) {
+        throw new Error("desktop_annotate is not supported by the active desktop helper.");
+      }
+
+      await this.#requireDisplayForMcp(undefined);
+      const { display, region: scopedRegion } = this.#resolveScopedContext(
+        args.display_id,
+        args.observation_id,
+        args.region,
+        this.#cachedDisplays,
+      );
+
+      const rawShapes = args.shapes ?? [];
+      if (args.clear || rawShapes.length === 0) {
+        const cleared = await this.#helper.annotate({
+          displayId: display.id,
+          clear: true,
+          shapes: [],
+        });
+        return {
+          ok: true,
+          display_id: cleared.displayId,
+          cleared: true,
+          shapes_count: 0,
+          capture_excluded: cleared.captureExcluded,
+        };
+      }
+
+      const resolvedShapes: DesktopHelperAnnotateShape[] = [];
+      for (const s of rawShapes.slice(0, 24)) {
+        if (s.snapshot_id && s.element_id) {
+          const { element } = this.#inspectSnapshots.resolveElement(s.snapshot_id, s.element_id, this.#now());
+          const b = element.displayLocalBounds;
+          if (!b) {
+            throw new Error(`Element '${s.element_id}' has no screen bounds to annotate.`);
+          }
+          if (s.kind === "box") {
+            resolvedShapes.push({
+              kind: "box",
+              x: b.x,
+              y: b.y,
+              width: b.width,
+              height: b.height,
+              ...(s.color ? { color: s.color } : {}),
+              ...(s.label ? { label: s.label } : {}),
+            });
+          } else {
+            const cx = b.x + b.width * 0.5;
+            const cy = b.y + b.height * 0.5;
+            resolvedShapes.push({
+              kind: s.kind === "label" ? "label" : "circle",
+              x: cx,
+              y: cy,
+              radius: s.radius ?? Math.max(18, Math.min(96, Math.max(b.width, b.height) * 0.55)),
+              ...(s.color ? { color: s.color } : {}),
+              ...(s.label ? { label: s.label } : {}),
+            });
+          }
+          continue;
+        }
+
+        const projStart = projectRegionCoordinatesToFullDisplay(display, scopedRegion, {
+          normX: s.norm_x,
+          normY: s.norm_y,
+          x: s.x,
+          y: s.y,
+        });
+        const pt = resolveDisplayCoordinates(display, projStart);
+        if (!pt) {
+          throw new Error(`Annotation shape '${s.kind}' requires (norm_x, norm_y), logical (x, y), or (snapshot_id, element_id)`);
+        }
+
+        const activeReg = scopedRegion ? normalizeRegionToDisplayLocal(scopedRegion, display) : undefined;
+        const baseW = activeReg ? activeReg.width : display.width;
+        const baseH = activeReg ? activeReg.height : display.height;
+        const width = s.width !== undefined
+          ? s.width
+          : s.norm_width !== undefined
+            ? (s.norm_width / 1000) * baseW
+            : 96;
+        const height = s.height !== undefined
+          ? s.height
+          : s.norm_height !== undefined
+            ? (s.norm_height / 1000) * baseH
+            : 48;
+
+        let toX = pt.displayX + 48;
+        let toY = pt.displayY + 48;
+        if (s.kind === "arrow") {
+          const projEnd = projectRegionCoordinatesToFullDisplay(display, scopedRegion, {
+            normX: s.end_norm_x,
+            normY: s.end_norm_y,
+            x: s.end_x,
+            y: s.end_y,
+          });
+          const endPt = resolveDisplayCoordinates(display, projEnd);
+          if (!endPt) {
+            throw new Error("Annotation shape 'arrow' requires end coordinates (end_norm_x/end_norm_y or end_x/end_y)");
+          }
+          toX = endPt.displayX;
+          toY = endPt.displayY;
+        }
+
+        resolvedShapes.push({
+          kind: s.kind,
+          x: pt.displayX,
+          y: pt.displayY,
+          width,
+          height,
+          radius: s.radius ?? 28,
+          toX,
+          toY,
+          ...(s.color ? { color: s.color } : {}),
+          ...(s.label ? { label: s.label } : {}),
+        });
+      }
+
+      const ttlMs = typeof args.ttl_ms === "number" && Number.isFinite(args.ttl_ms)
+        ? Math.max(250, Math.min(30_000, Math.round(args.ttl_ms)))
+        : 4_000;
+      const out = await this.#helper.annotate({
+        displayId: display.id,
+        clear: false,
+        ttlMs,
+        shapes: resolvedShapes,
+      });
+      return {
+        ok: out.ok,
+        display_id: out.displayId,
+        shapes_count: out.shapesCount,
+        cleared: out.cleared,
+        ttl_ms: out.ttlMs,
+        capture_excluded: out.captureExcluded,
+      };
+    });
+  }
+
+  async mcpWait(args: DesktopMcpWaitArgs, signal?: AbortSignal): Promise<DesktopMcpWaitOutput> {
+    return this.#withMcpActivity(async () => {
+      this.#assertMcpViewAllowed();
+      const { signal: opSignal, release } = this.#stopController.register(signal);
+      try {
+        opSignal.throwIfAborted();
+        const timeoutMs = Math.max(0, Math.min(25_000, Math.round(args.timeout_ms ?? 4_000)));
+        const stableMs = Math.max(80, Math.min(5_000, Math.round(args.stable_ms ?? 350)));
+        const pollMs = Math.max(40, Math.min(1_000, Math.round(args.poll_ms ?? 140)));
+        const startedAt = this.#now();
+
+        await this.#requireDisplayForMcp(undefined);
+        const { display, region: scopedRegion } = this.#resolveScopedContext(
+          args.display_id,
+          args.observation_id,
+          args.region,
+          this.#cachedDisplays,
+        );
+
+        const sleepAbortable = (ms: number) =>
+          new Promise<void>((resolveSleep, rejectSleep) => {
+            if (opSignal.aborted) {
+              rejectSleep(opSignal.reason ?? new Error("Aborted"));
+              return;
+            }
+            const timer = setTimeout(() => {
+              opSignal.removeEventListener("abort", onAbort);
+              resolveSleep();
+            }, ms);
+            const onAbort = () => {
+              clearTimeout(timer);
+              rejectSleep(opSignal.reason ?? new Error("Aborted"));
+            };
+            opSignal.addEventListener("abort", onAbort, { once: true });
+          });
+
+        if (args.condition === "ui_present" || args.condition === "ui_absent") {
+          const needleText = (args.text ?? "").trim().toLowerCase();
+          const needleRole = (args.role ?? "").trim().toLowerCase();
+          if (!needleText && !needleRole) {
+            throw new Error(`desktop_wait condition='${args.condition}' requires text and/or role`);
+          }
+          if (!this.#helper.inspect && !this.#helper.windows) {
+            throw new Error("desktop_wait UI condition requires helper inspect or windows support.");
+          }
+
+          let matched = false;
+          let matchedSummary: Record<string, unknown> | undefined;
+          while (true) {
+            opSignal.throwIfAborted();
+            let foundNow = false;
+            if (this.#helper.inspect) {
+              try {
+                const tree = await this.#helper.inspect({
+                  action: "tree",
+                  ...(args.pid !== undefined ? { pid: args.pid } : {}),
+                  ...(args.app_name !== undefined ? { appName: args.app_name } : {}),
+                  ...(needleText ? { query: needleText } : {}),
+                  maxNodes: 150,
+                });
+                const hit = (tree.nodes ?? []).find((n) => {
+                  const roleOk = !needleRole || n.role.toLowerCase().includes(needleRole);
+                  const textOk =
+                    !needleText ||
+                    n.title.toLowerCase().includes(needleText) ||
+                    (n.value ?? "").toLowerCase().includes(needleText) ||
+                    (n.description ?? "").toLowerCase().includes(needleText);
+                  return roleOk && textOk;
+                });
+                if (hit) {
+                  foundNow = true;
+                  matchedSummary = { role: hit.role, title: hit.title, path: hit.path };
+                }
+              } catch {
+                // Window may not exist yet while waiting for ui_present
+              }
+            }
+            if (!foundNow && this.#helper.windows && needleText) {
+              const wins = await this.#helper.windows({ action: "list" });
+              const winHit = (wins.windows ?? []).find(
+                (w) =>
+                  w.title.toLowerCase().includes(needleText) ||
+                  w.appName.toLowerCase().includes(needleText),
+              );
+              if (winHit && (!needleRole || needleRole === "window")) {
+                foundNow = true;
+                matchedSummary = { window_id: winHit.windowId, title: winHit.title, app_name: winHit.appName };
+              }
+            }
+
+            if ((args.condition === "ui_present" && foundNow) || (args.condition === "ui_absent" && !foundNow)) {
+              matched = true;
+              break;
+            }
+            if (this.#now() - startedAt >= timeoutMs) {
+              break;
+            }
+            await sleepAbortable(pollMs);
+          }
+
+          const elapsedMs = Math.max(0, this.#now() - startedAt);
+          if (args.include_screenshot) {
+            const shot = await this.mcpScreenshot(
+              {
+                display_id: display.id,
+                ...(scopedRegion ? { region: scopedRegion } : {}),
+              },
+              opSignal,
+            );
+            return {
+              matched,
+              timedOut: !matched,
+              elapsedMs,
+              condition: args.condition,
+              imageBase64: shot.imageBase64,
+              mimeType: shot.mimeType,
+              metadata: {
+                ...shot.metadata,
+                wait_matched: matched,
+                wait_timed_out: !matched,
+                elapsed_ms: elapsedMs,
+                ...(matchedSummary ? { matched_element: matchedSummary } : {}),
+              },
+            };
+          }
+          return {
+            matched,
+            timedOut: !matched,
+            elapsedMs,
+            condition: args.condition,
+            metadata: {
+              ok: true,
+              condition: args.condition,
+              matched,
+              timed_out: !matched,
+              elapsed_ms: elapsedMs,
+              ...(matchedSummary ? { matched_element: matchedSummary } : {}),
+            },
+          };
+        }
+
+        // Visual pixel hash condition: 'changed' | 'stable'
+        const captureQuickFrame = async () => {
+          const raw = await this.#helper.screenshot({
+            displayId: display.id,
+            ...(scopedRegion ? { region: scopedRegion } : {}),
+            maxDimension: DEFAULT_DESKTOP_MCP_MAX_DIMENSION,
+            format: "jpeg",
+            quality: 80,
+          });
+          const buf = Buffer.from(raw.dataBase64, "base64");
+          const hash = raw.frameHash ?? computeImageFallbackHash(buf);
+          return { raw, buf, hash };
+        };
+
+        const baselineObs = args.observation_id
+          ? this.#observations.peek(args.observation_id, startedAt)
+          : undefined;
+        let baselineHash = baselineObs?.frameHash;
+        let latestCapture = await captureQuickFrame();
+        if (!baselineHash) {
+          baselineHash = latestCapture.hash;
+        }
+
+        let matched = false;
+        let stableSinceMs = this.#now();
+        let prevHash = latestCapture.hash;
+
+        while (true) {
+          opSignal.throwIfAborted();
+          if (args.condition === "changed") {
+            if (latestCapture.hash !== baselineHash) {
+              matched = true;
+              break;
+            }
+          } else {
+            // 'stable'
+            const now = this.#now();
+            if (latestCapture.hash !== prevHash) {
+              prevHash = latestCapture.hash;
+              stableSinceMs = now;
+            } else if (now - stableSinceMs >= stableMs) {
+              matched = true;
+              break;
+            }
+          }
+
+          if (this.#now() - startedAt >= timeoutMs) {
+            break;
+          }
+          await sleepAbortable(pollMs);
+          latestCapture = await captureQuickFrame();
+        }
+
+        const elapsedMs = Math.max(0, this.#now() - startedAt);
+        const includeShot = args.include_screenshot !== false;
+        if (!includeShot) {
+          return {
+            matched,
+            timedOut: !matched,
+            elapsedMs,
+            condition: args.condition,
+            metadata: {
+              ok: true,
+              condition: args.condition,
+              matched,
+              timed_out: !matched,
+              elapsed_ms: elapsedMs,
+              frame_hash: latestCapture.hash,
+            },
+          };
+        }
+
+        const finalShot = await this.mcpScreenshot(
+          {
+            display_id: display.id,
+            ...(scopedRegion ? { region: scopedRegion } : {}),
+          },
+          opSignal,
+        );
+        return {
+          matched,
+          timedOut: !matched,
+          elapsedMs,
+          condition: args.condition,
+          imageBase64: finalShot.imageBase64,
+          mimeType: finalShot.mimeType,
+          metadata: {
+            ...finalShot.metadata,
+            wait_condition: args.condition,
+            wait_matched: matched,
+            wait_timed_out: !matched,
+            elapsed_ms: elapsedMs,
+          },
+        };
+      } finally {
+        release();
+      }
+    });
+  }
+
+  async mcpBatch(args: DesktopMcpBatchArgs, signal?: AbortSignal): Promise<DesktopMcpBatchOutput> {
+    return this.#withMcpActivity(async () => {
+      const steps = Array.isArray(args.steps) ? args.steps : [];
+      if (steps.length === 0 || steps.length > 16) {
+        throw new Error("desktop_batch requires between 1 and 16 steps");
+      }
+      const dryRun = args.dry_run === true;
+      if (dryRun) {
+        this.#assertMcpViewAllowed();
+      } else {
+        const hasMutating = steps.some((s) => s.type !== "annotate" && s.type !== "wait");
+        if (hasMutating) {
+          this.#assertMcpControlAllowed("desktop_batch");
+        } else {
+          this.#assertMcpViewAllowed();
+        }
+      }
+
+      // Upfront validation of every step before injecting any OS input (munim-computer-use / CrossDesk rule)
+      for (let i = 0; i < steps.length; i += 1) {
+        const st = steps[i]!;
+        if (!st || typeof st !== "object" || typeof st.type !== "string") {
+          throw new Error(`Step ${i + 1}: invalid step object`);
+        }
+        if (st.type === "wait") {
+          if (typeof st.wait_ms !== "number" || !Number.isFinite(st.wait_ms) || st.wait_ms < 0 || st.wait_ms > 10_000) {
+            throw new Error(`Step ${i + 1}: wait_ms must be between 0 and 10000`);
+          }
+        } else if (st.type === "mouse") {
+          if (!st.action) throw new Error(`Step ${i + 1}: mouse step requires action`);
+        } else if (st.type === "keyboard") {
+          if (!st.action) throw new Error(`Step ${i + 1}: keyboard step requires action`);
+        } else if (st.type === "window") {
+          if (!st.action) throw new Error(`Step ${i + 1}: window step requires action`);
+        } else if (st.type === "inspect_action") {
+          if (!st.snapshot_id || !st.element_id) {
+            throw new Error(`Step ${i + 1}: inspect_action requires snapshot_id and element_id`);
+          }
+        } else if (st.type !== "annotate") {
+          throw new Error(`Step ${i + 1}: unsupported step type '${String((st as { type?: unknown }).type)}'`);
+        }
+      }
+
+      const { signal: opSignal, release } = this.#stopController.register(signal);
+      try {
+        const intervalMs = Math.max(0, Math.min(1_000, Math.round(args.interval_ms ?? 80)));
+        const respectHuman = args.respect_human_input !== false;
+        const stepResults: Array<Record<string, unknown>> = [];
+        let completedSteps = 0;
+        let stoppedReason: string | undefined;
+
+        const sleepAbortable = (ms: number) =>
+          new Promise<void>((resolveSleep, rejectSleep) => {
+            if (ms <= 0) {
+              resolveSleep();
+              return;
+            }
+            if (opSignal.aborted) {
+              rejectSleep(opSignal.reason ?? new Error("Aborted"));
+              return;
+            }
+            const timer = setTimeout(() => {
+              opSignal.removeEventListener("abort", onAbort);
+              resolveSleep();
+            }, ms);
+            const onAbort = () => {
+              clearTimeout(timer);
+              rejectSleep(opSignal.reason ?? new Error("Aborted"));
+            };
+            opSignal.addEventListener("abort", onAbort, { once: true });
+          });
+
+        for (let i = 0; i < steps.length; i += 1) {
+          if (opSignal.aborted) {
+            stoppedReason = "preempted_by_stop";
+            await this.#helper.releaseInputs?.({ clearAnnotations: false }).catch(() => {});
+            break;
+          }
+
+          if (!dryRun && respectHuman && i > 0) {
+            const probed = await this.#helper.probe();
+            if (
+              typeof probed.lastPhysicalInputAgeMs === "number" &&
+              probed.lastPhysicalInputAgeMs < DEFAULT_HUMAN_TAKEOVER_IDLE_THRESHOLD_MS
+            ) {
+              stoppedReason = "human_input_takeover";
+              await this.#helper.releaseInputs?.({ clearAnnotations: false }).catch(() => {});
+              break;
+            }
+          }
+
+          const st = steps[i]!;
+          const t0 = this.#now();
+          try {
+            let res: Record<string, unknown>;
+            if (st.type === "mouse") {
+              const { type: _omit, ...mouseRest } = st;
+              void _omit;
+              const mouseDisplayId = st.display_id ?? args.display_id;
+              const mouseObsId = st.observation_id ?? args.observation_id;
+              const mouseRegion = st.region ?? args.region;
+              res = await this.mcpMouse(
+                {
+                  ...mouseRest,
+                  ...(mouseDisplayId !== undefined ? { display_id: mouseDisplayId } : {}),
+                  ...(mouseObsId !== undefined ? { observation_id: mouseObsId } : {}),
+                  ...(mouseRegion !== undefined ? { region: mouseRegion } : {}),
+                  dry_run: dryRun,
+                },
+                opSignal,
+              );
+            } else if (st.type === "keyboard") {
+              const { type: _omit, ...keyRest } = st;
+              void _omit;
+              res = await this.mcpKeyboard({ ...keyRest, dry_run: dryRun }, opSignal);
+            } else if (st.type === "window") {
+              const { type: _omit, ...winRest } = st;
+              void _omit;
+              res = dryRun
+                ? { ok: true, mode: "dry_run", type: "window", action: st.action }
+                : await this.mcpWindows(winRest, opSignal);
+            } else if (st.type === "inspect_action") {
+              const { type: _omit, ...inspRest } = st;
+              void _omit;
+              res = dryRun
+                ? { ok: true, mode: "dry_run", type: "inspect_action", action: st.action, element_id: st.element_id }
+                : await this.mcpInspect(inspRest, opSignal);
+            } else if (st.type === "annotate") {
+              const { type: _omit, ...annRest } = st;
+              void _omit;
+              const annDisplayId = st.display_id ?? args.display_id;
+              res = dryRun
+                ? { ok: true, mode: "dry_run", type: "annotate", shapes_count: st.shapes?.length ?? 0 }
+                : await this.mcpAnnotate(
+                    {
+                      ...annRest,
+                      ...(annDisplayId !== undefined ? { display_id: annDisplayId } : {}),
+                      ...(args.observation_id !== undefined ? { observation_id: args.observation_id } : {}),
+                      ...(args.region !== undefined ? { region: args.region } : {}),
+                    },
+                    opSignal,
+                  );
+            } else {
+              if (!dryRun) {
+                await sleepAbortable(st.wait_ms);
+              }
+              res = { ok: true, action: "wait", wait_ms: st.wait_ms };
+            }
+
+            completedSteps += 1;
+            stepResults.push({
+              step: i + 1,
+              type: st.type,
+              ok: true,
+              elapsed_ms: Math.max(0, this.#now() - t0),
+              result: res,
+            });
+          } catch (err) {
+            stoppedReason = err instanceof Error ? err.message : String(err);
+            stepResults.push({
+              step: i + 1,
+              type: st.type,
+              ok: false,
+              elapsed_ms: Math.max(0, this.#now() - t0),
+              error: stoppedReason,
+            });
+            if (!dryRun) {
+              await this.#helper.releaseInputs?.({ clearAnnotations: false }).catch(() => {});
+            }
+            break;
+          }
+
+          if (!dryRun && i + 1 < steps.length && intervalMs > 0 && st.type !== "wait") {
+            await sleepAbortable(intervalMs);
+          }
+        }
+
+        const allOk = completedSteps === steps.length && !stoppedReason;
+
+        if (!dryRun && (args.wait_after || args.observe_after)) {
+          if (args.wait_after) {
+            const waited = await this.mcpWait(
+              {
+                condition: args.wait_after.condition,
+                ...(args.display_id !== undefined ? { display_id: args.display_id } : {}),
+                ...(args.observation_id !== undefined ? { observation_id: args.observation_id } : {}),
+                ...(args.region !== undefined ? { region: args.region } : {}),
+                timeout_ms: args.wait_after.timeout_ms ?? 1_500,
+                stable_ms: args.wait_after.stable_ms ?? 250,
+                ...(args.wait_after.text !== undefined ? { text: args.wait_after.text } : {}),
+                ...(args.wait_after.role !== undefined ? { role: args.wait_after.role } : {}),
+                include_screenshot: args.observe_after !== false,
+              },
+              opSignal,
+            );
+            return {
+              ok: allOk,
+              dryRun: false,
+              completedSteps,
+              totalSteps: steps.length,
+              ...(stoppedReason ? { stoppedReason } : {}),
+              ...(waited.imageBase64 ? { imageBase64: waited.imageBase64, mimeType: waited.mimeType } : {}),
+              summary: {
+                ok: allOk,
+                completed_steps: completedSteps,
+                total_steps: steps.length,
+                ...(stoppedReason ? { stopped_reason: stoppedReason } : {}),
+                steps: stepResults,
+                wait_after: {
+                  condition: waited.condition,
+                  matched: waited.matched,
+                  timed_out: waited.timedOut,
+                  elapsed_ms: waited.elapsedMs,
+                },
+                observation: waited.metadata,
+              },
+            };
+          }
+
+          const shot = await this.mcpScreenshot(
+            {
+              ...(args.display_id !== undefined ? { display_id: args.display_id } : {}),
+              ...(args.region ? { region: args.region } : {}),
+            },
+            opSignal,
+          );
+          return {
+            ok: allOk,
+            dryRun: false,
+            completedSteps,
+            totalSteps: steps.length,
+            ...(stoppedReason ? { stoppedReason } : {}),
+            imageBase64: shot.imageBase64,
+            mimeType: shot.mimeType,
+            summary: {
+              ok: allOk,
+              completed_steps: completedSteps,
+              total_steps: steps.length,
+              ...(stoppedReason ? { stopped_reason: stoppedReason } : {}),
+              steps: stepResults,
+              observation: shot.metadata,
+            },
+          };
+        }
+
+        return {
+          ok: allOk,
+          dryRun,
+          completedSteps,
+          totalSteps: steps.length,
+          ...(stoppedReason ? { stoppedReason } : {}),
+          summary: {
+            ok: allOk,
+            mode: dryRun ? "dry_run" : "live",
+            completed_steps: completedSteps,
+            total_steps: steps.length,
+            ...(stoppedReason ? { stopped_reason: stoppedReason } : {}),
+            steps: stepResults,
+          },
+        };
+      } finally {
+        release();
+      }
+    });
+  }
+
+  async mcpStop(args: DesktopMcpStopArgs = {}): Promise<Record<string, unknown>> {
+    await this.ensureLoaded();
+    this.#assertMcpViewAllowed();
+    const { preemptedInFlight, stoppedCount } = this.#stopController.preempt();
+    const clearAnnotations = args.clear_annotations !== false;
+    let released = false;
+    if (this.#helper.releaseInputs) {
+      try {
+        const res = await this.#helper.releaseInputs({ clearAnnotations });
+        released = res.released;
+      } catch {
+        released = false;
+      }
+    }
+    return {
+      ok: true,
+      preempted_in_flight: preemptedInFlight,
+      stopped_count: stoppedCount,
+      released_inputs: released,
+      cleared_annotations: clearAnnotations,
+    };
   }
 }

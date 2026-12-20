@@ -482,6 +482,12 @@ describe("bot-mcp-server", () => {
       desktopMouse: noop,
       desktopKeyboard: noop,
       desktopClipboard: noop,
+      desktopWindows: noop,
+      desktopInspect: noop,
+      desktopAnnotate: noop,
+      desktopWait: noop,
+      desktopBatch: noop,
+      desktopStop: noop,
     };
     const generatedTools = createBotForemanTools(fullCallbacks);
     const generatedNames = generatedTools.map((t) => t.name);

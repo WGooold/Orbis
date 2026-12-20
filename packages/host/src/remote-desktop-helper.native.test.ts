@@ -70,6 +70,19 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
       expect(["granted", "denied", "unknown"]).toContain(probed.permissions.screenRecording);
       expect(["granted", "denied", "unknown"]).toContain(probed.permissions.accessibility);
       expect(Array.isArray(probed.displays)).toBe(true);
+      expect(typeof probed.sessionLocked).toBe("boolean");
+      expect(probed.capabilities).toEqual(
+        expect.arrayContaining(["ocr", "windows", "inspect", "annotate", "release_inputs"]),
+      );
+
+      const wins = await client.windows({ action: "list" });
+      expect(Array.isArray(wins.windows)).toBe(true);
+
+      const cleared = await client.annotate({ clear: true, shapes: [] });
+      expect(cleared).toMatchObject({ ok: true, cleared: true, captureExcluded: true });
+
+      const released = await client.releaseInputs({ clearAnnotations: true });
+      expect(released).toMatchObject({ released: true, clearedAnnotations: true });
 
       // Verify idle reaper shuts down the helper automatically for 0-byte idle footprint.
       await new Promise((r) => setTimeout(r, 260));

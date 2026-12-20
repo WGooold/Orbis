@@ -8,11 +8,19 @@ import Type from "typebox";
 import type { ProposeAsyncDecisionInput } from "./bot-async-decisions.js";
 import type { BotHistorySearchQuery, BotSessionTarget } from "./bot-history.js";
 import type {
+  DesktopMcpAnnotateArgs,
+  DesktopMcpBatchArgs,
+  DesktopMcpBatchOutput,
   DesktopMcpClipboardArgs,
+  DesktopMcpInspectArgs,
   DesktopMcpKeyboardArgs,
   DesktopMcpMouseArgs,
   DesktopMcpScreenshotArgs,
   DesktopMcpScreenshotOutput,
+  DesktopMcpStopArgs,
+  DesktopMcpWaitArgs,
+  DesktopMcpWaitOutput,
+  DesktopMcpWindowsArgs,
 } from "./remote-desktop-manager.js";
 
 export const MAX_BOT_ARCHIVE_BATCH = 20;
@@ -136,12 +144,18 @@ export interface BotForemanToolCallbacks {
   }): Promise<unknown>;
   toggleSkill?(args: { skill: string; enabled: boolean }): Promise<unknown>;
 
-  // 7. Desktop GUI Sensing & Input Control (ADR-0120)
+  // 7. Desktop GUI Sensing, Accessibility, Overlay Annotation & Input Control (ADR-0120 / ADR-0123)
   desktopListDisplays?(): Promise<unknown>;
   desktopScreenshot?(args: DesktopMcpScreenshotArgs): Promise<DesktopMcpScreenshotOutput | unknown>;
   desktopMouse?(args: DesktopMcpMouseArgs): Promise<unknown>;
   desktopKeyboard?(args: DesktopMcpKeyboardArgs): Promise<unknown>;
   desktopClipboard?(args: DesktopMcpClipboardArgs): Promise<unknown>;
+  desktopWindows?(args: DesktopMcpWindowsArgs): Promise<unknown>;
+  desktopInspect?(args: DesktopMcpInspectArgs): Promise<unknown>;
+  desktopAnnotate?(args: DesktopMcpAnnotateArgs): Promise<unknown>;
+  desktopWait?(args: DesktopMcpWaitArgs): Promise<DesktopMcpWaitOutput | unknown>;
+  desktopBatch?(args: DesktopMcpBatchArgs): Promise<DesktopMcpBatchOutput | unknown>;
+  desktopStop?(args?: DesktopMcpStopArgs): Promise<unknown>;
 }
 
 function toToolResult(payload: unknown): { content: [{ type: "text"; text: string }]; details: unknown } {
@@ -861,6 +875,10 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               max_dimension: Type.Optional(Type.Integer({ minimum: 64, maximum: 4096, description: "输出长边像素上限，默认 1568" })),
               format: Type.Optional(Type.Union([Type.Literal("jpeg"), Type.Literal("png")])),
               quality: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+              since_observation_id: Type.Optional(Type.String({ description: "传入上一次 observation_id，若画面未变则跳过图像传输" })),
+              zoom: Type.Optional(Type.Boolean({ description: "为 true 时按原始物理像素高清放大截取（最高 4096px PNG）" })),
+              include_ocr: Type.Optional(Type.Boolean({ description: "为 true 时附带端侧 OCR 文本与 [0..1000] 坐标框" })),
+              show_cursor: Type.Optional(Type.Boolean({ description: "是否在截图中绘制系统鼠标光标（默认 true）" })),
             }),
             replay: "safe" as const,
             async execute(_toolCallId: string, params: unknown) {
@@ -875,6 +893,12 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
                 typeof (out as DesktopMcpScreenshotOutput).mimeType === "string"
               ) {
                 const shot = out as DesktopMcpScreenshotOutput;
+                if (shot.unchanged || !shot.imageBase64) {
+                  return {
+                    content: [{ type: "text" as const, text: JSON.stringify(shot.metadata ?? {}, null, 2) }],
+                    details: shot.metadata ?? {},
+                  };
+                }
                 return {
                   content: [
                     { type: "image" as const, data: shot.imageBase64, mimeType: shot.mimeType },
@@ -893,7 +917,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "desktop_mouse",
             "控制电脑桌面鼠标",
-            "在本机显示器上执行鼠标操作（move / click / double_click / down / up / drag / scroll），支持 0..1000 归一化坐标 (norm_x, norm_y) 或显示器逻辑坐标 (x, y)，自动换算多屏 origin 与 Retina/HiDPI 缩放。",
+            "在本机显示器上执行鼠标操作（move / click / double_click / down / up / drag / scroll），支持 0..1000 归一化坐标、observation_id 裁剪图局部 0..1000 自动投射、平滑拖拽 duration_ms/steps 与 dry_run 预演。",
             Type.Object({
               action: Type.Union([
                 Type.Literal("move"),
@@ -905,6 +929,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
                 Type.Literal("scroll"),
               ]),
               display_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              observation_id: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
               norm_x: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
               norm_y: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
               x: Type.Optional(Type.Number()),
@@ -913,10 +938,13 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               end_norm_y: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
               end_x: Type.Optional(Type.Number()),
               end_y: Type.Optional(Type.Number()),
+              duration_ms: Type.Optional(Type.Integer({ minimum: 24, maximum: 5000 })),
+              steps: Type.Optional(Type.Integer({ minimum: 4, maximum: 48 })),
               button: Type.Optional(Type.Union([Type.Literal("left"), Type.Literal("right"), Type.Literal("middle")])),
               scroll_x: Type.Optional(Type.Number()),
               scroll_y: Type.Optional(Type.Number()),
               modifiers: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { maxItems: 4 })),
+              dry_run: Type.Optional(Type.Boolean()),
             }),
             (args: DesktopMcpMouseArgs) => cb.desktopMouse!(args),
           ),
@@ -927,7 +955,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
           makeTool(
             "desktop_keyboard",
             "控制电脑桌面键盘",
-            "向本机桌面发送键盘输入：type 直接输入任意中英文 Unicode 字符串，press 按下单键，hotkey 发送组合快捷键（如 ['cmd', 'c'] 或 ['ctrl', 'shift', 'p']）。",
+            "向本机桌面发送键盘输入：type 直接输入中英文 Unicode 文本（默认拒绝向密码框输入明文），press 按下单键，hotkey 发送组合快捷键，可选 target_window 前置聚焦目标窗口与 dry_run。",
             Type.Object({
               action: Type.Union([
                 Type.Literal("type"),
@@ -938,6 +966,9 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               key: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
               keys: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 64 }), { maxItems: 8 })),
               modifiers: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 32 }), { maxItems: 4 })),
+              target_window: Type.Optional(Type.String({ minLength: 1, maxLength: 256 })),
+              allow_secure_field: Type.Optional(Type.Boolean()),
+              dry_run: Type.Optional(Type.Boolean()),
             }),
             (args: DesktopMcpKeyboardArgs) => cb.desktopKeyboard!(args),
           ),
@@ -954,6 +985,248 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
               text: Type.Optional(Type.String()),
             }),
             (args: DesktopMcpClipboardArgs) => cb.desktopClipboard!(args),
+          ),
+        ]
+      : []),
+    ...(cb.desktopWindows
+      ? [
+          makeTool(
+            "desktop_windows",
+            "枚举与管理桌面窗口及应用",
+            "列出当前打开的桌面窗口（list），或激活前置（activate）、最小化（minimize）、恢复（restore）、关闭（close）、移动缩放（move_resize）指定窗口，以及打开 HTTP(S) 链接（open_url）或启动应用（launch_app）。",
+            Type.Object({
+              action: Type.Union([
+                Type.Literal("list"),
+                Type.Literal("activate"),
+                Type.Literal("minimize"),
+                Type.Literal("restore"),
+                Type.Literal("close"),
+                Type.Literal("move_resize"),
+                Type.Literal("open_url"),
+                Type.Literal("launch_app"),
+              ]),
+              window_id: Type.Optional(Type.String()),
+              pid: Type.Optional(Type.Integer({ minimum: 1 })),
+              app_name: Type.Optional(Type.String()),
+              title: Type.Optional(Type.String()),
+              include_minimized: Type.Optional(Type.Boolean()),
+              bounds: Type.Optional(
+                Type.Object({
+                  x: Type.Optional(Type.Number()),
+                  y: Type.Optional(Type.Number()),
+                  width: Type.Optional(Type.Number()),
+                  height: Type.Optional(Type.Number()),
+                }),
+              ),
+              url: Type.Optional(Type.String()),
+              app: Type.Optional(Type.String()),
+            }),
+            (args: DesktopMcpWindowsArgs) => cb.desktopWindows!(args),
+          ),
+        ]
+      : []),
+    ...(cb.desktopInspect
+      ? [
+          makeTool(
+            "desktop_inspect",
+            "读取无障碍 UI 控件树并按元素 ID 操作",
+            "读取目标窗口的原生 Accessibility / UI Automation 控件树（action='tree'，返回 e1..eN 元素 ID、角色、标题、逻辑坐标与 0..1000 归一化中心点，自动解锁 Electron 控件树并脱敏密码框），或通过 snapshot_id + element_id 直接点击（press）、聚焦（focus）、设值（set_value）。",
+            Type.Object({
+              action: Type.Optional(
+                Type.Union([
+                  Type.Literal("tree"),
+                  Type.Literal("press"),
+                  Type.Literal("focus"),
+                  Type.Literal("set_value"),
+                ]),
+              ),
+              window_id: Type.Optional(Type.String()),
+              pid: Type.Optional(Type.Integer({ minimum: 1 })),
+              app_name: Type.Optional(Type.String()),
+              title: Type.Optional(Type.String()),
+              max_depth: Type.Optional(Type.Integer({ minimum: 1, maximum: 16 })),
+              max_nodes: Type.Optional(Type.Integer({ minimum: 1, maximum: 250 })),
+              query: Type.Optional(Type.String()),
+              snapshot_id: Type.Optional(Type.String()),
+              element_id: Type.Optional(Type.String()),
+              value: Type.Optional(Type.String()),
+              fallback_click: Type.Optional(Type.Boolean()),
+            }),
+            (args: DesktopMcpInspectArgs) => cb.desktopInspect!(args),
+          ),
+        ]
+      : []),
+    ...(cb.desktopAnnotate
+      ? [
+          makeTool(
+            "desktop_annotate",
+            "在桌面绘制 Skydive 穿透式视觉标注",
+            "在真实桌面上绘制鼠标穿透且截屏自动隐身（capture-excluded）的视觉高亮标注（circle / box / arrow / label，或 clear=true 清空），可在仅查看模式下指引用户点击位置，到期自动淡出。",
+            Type.Object({
+              display_id: Type.Optional(Type.String()),
+              observation_id: Type.Optional(Type.String()),
+              clear: Type.Optional(Type.Boolean()),
+              ttl_ms: Type.Optional(Type.Integer({ minimum: 250, maximum: 30000 })),
+              shapes: Type.Optional(
+                Type.Array(
+                  Type.Object({
+                    kind: Type.Union([
+                      Type.Literal("circle"),
+                      Type.Literal("box"),
+                      Type.Literal("arrow"),
+                      Type.Literal("label"),
+                    ]),
+                    norm_x: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+                    norm_y: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+                    x: Type.Optional(Type.Number()),
+                    y: Type.Optional(Type.Number()),
+                    end_norm_x: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+                    end_norm_y: Type.Optional(Type.Number({ minimum: 0, maximum: 1000 })),
+                    end_x: Type.Optional(Type.Number()),
+                    end_y: Type.Optional(Type.Number()),
+                    width: Type.Optional(Type.Number()),
+                    height: Type.Optional(Type.Number()),
+                    norm_width: Type.Optional(Type.Number()),
+                    norm_height: Type.Optional(Type.Number()),
+                    radius: Type.Optional(Type.Number()),
+                    snapshot_id: Type.Optional(Type.String()),
+                    element_id: Type.Optional(Type.String()),
+                    color: Type.Optional(
+                      Type.Union([
+                        Type.Literal("blue"),
+                        Type.Literal("red"),
+                        Type.Literal("green"),
+                        Type.Literal("amber"),
+                        Type.Literal("purple"),
+                        Type.Literal("white"),
+                      ]),
+                    ),
+                    label: Type.Optional(Type.String()),
+                  }),
+                  { maxItems: 24 },
+                ),
+              ),
+            }),
+            (args: DesktopMcpAnnotateArgs) => cb.desktopAnnotate!(args),
+            "safe",
+          ),
+        ]
+      : []),
+    ...(cb.desktopWait
+      ? [
+          {
+            name: "desktop_wait",
+            label: "等待桌面画面变化稳定或控件出现",
+            description:
+              "等待画面区域像素变化（changed）、动画静止稳定（stable），或等待指定文本/角色的 UI 控件/窗口出现（ui_present）或消失（ui_absent），完成后可直接带回最新截图。",
+            parameters: Type.Object({
+              condition: Type.Union([
+                Type.Literal("changed"),
+                Type.Literal("stable"),
+                Type.Literal("ui_present"),
+                Type.Literal("ui_absent"),
+              ]),
+              display_id: Type.Optional(Type.String()),
+              observation_id: Type.Optional(Type.String()),
+              region: Type.Optional(
+                Type.Object({
+                  x: Type.Number(),
+                  y: Type.Number(),
+                  width: Type.Number({ exclusiveMinimum: 0 }),
+                  height: Type.Number({ exclusiveMinimum: 0 }),
+                }),
+              ),
+              timeout_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 25000 })),
+              stable_ms: Type.Optional(Type.Integer({ minimum: 80, maximum: 5000 })),
+              poll_ms: Type.Optional(Type.Integer({ minimum: 40, maximum: 1000 })),
+              text: Type.Optional(Type.String()),
+              role: Type.Optional(Type.String()),
+              app_name: Type.Optional(Type.String()),
+              pid: Type.Optional(Type.Integer({ minimum: 1 })),
+              include_screenshot: Type.Optional(Type.Boolean()),
+            }),
+            replay: "safe" as const,
+            async execute(_toolCallId: string, params: unknown) {
+              const out = await cb.desktopWait!((params ?? {}) as DesktopMcpWaitArgs);
+              if (out && typeof out === "object" && "metadata" in out) {
+                const w = out as DesktopMcpWaitOutput;
+                if (w.imageBase64 && w.mimeType) {
+                  return {
+                    content: [
+                      { type: "image" as const, data: w.imageBase64, mimeType: w.mimeType },
+                      { type: "text" as const, text: JSON.stringify(w.metadata, null, 2) },
+                    ],
+                    details: w.metadata,
+                  };
+                }
+                return toToolResult(w.metadata);
+              }
+              return toToolResult(out);
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
+    ...(cb.desktopBatch
+      ? [
+          {
+            name: "desktop_batch",
+            label: "批量执行多步桌面连招并观察结果",
+            description:
+              "在单次调用内顺序执行 1-16 步桌面操作（mouse / keyboard / window / inspect_action / annotate / wait），遇失败、本机用户物理动鼠标抢占或 desktop_stop 立即中止并释放按键；支持 dry_run 预演、wait_after 等待稳定及 observe_after=true 直接带回动作后新截图。",
+            parameters: Type.Object({
+              steps: Type.Array(Type.Record(Type.String(), Type.Any()), { minItems: 1, maxItems: 16 }),
+              display_id: Type.Optional(Type.String()),
+              observation_id: Type.Optional(Type.String()),
+              interval_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 1000 })),
+              dry_run: Type.Optional(Type.Boolean()),
+              respect_human_input: Type.Optional(Type.Boolean()),
+              observe_after: Type.Optional(Type.Boolean()),
+              wait_after: Type.Optional(
+                Type.Object({
+                  condition: Type.Union([
+                    Type.Literal("changed"),
+                    Type.Literal("stable"),
+                    Type.Literal("ui_present"),
+                    Type.Literal("ui_absent"),
+                  ]),
+                  timeout_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 25000 })),
+                  stable_ms: Type.Optional(Type.Integer({ minimum: 80, maximum: 5000 })),
+                  text: Type.Optional(Type.String()),
+                  role: Type.Optional(Type.String()),
+                }),
+              ),
+            }),
+            replay: "never" as const,
+            async execute(_toolCallId: string, params: unknown) {
+              const out = await cb.desktopBatch!((params ?? {}) as DesktopMcpBatchArgs);
+              if (out && typeof out === "object" && "summary" in out) {
+                const b = out as DesktopMcpBatchOutput;
+                if (b.imageBase64 && b.mimeType) {
+                  return {
+                    content: [
+                      { type: "image" as const, data: b.imageBase64, mimeType: b.mimeType },
+                      { type: "text" as const, text: JSON.stringify(b.summary, null, 2) },
+                    ],
+                    details: b.summary,
+                  };
+                }
+                return toToolResult(b.summary);
+              }
+              return toToolResult(out);
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
+    ...(cb.desktopStop
+      ? [
+          makeTool(
+            "desktop_stop",
+            "紧急停止桌面自动化并释放输入",
+            "毫秒级抢占中止正在执行的 desktop_batch 或 desktop_wait，释放所有挂起的鼠标键和键盘修饰键，并清除桌面标注。",
+            Type.Object({
+              clear_annotations: Type.Optional(Type.Boolean()),
+            }),
+            (args: DesktopMcpStopArgs) => cb.desktopStop!(args),
           ),
         ]
       : []),

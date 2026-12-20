@@ -189,6 +189,12 @@ export const BOT_FOREMAN_TOOL_NAMES: ReadonlySet<string> = new Set([
   "desktop_mouse",
   "desktop_keyboard",
   "desktop_clipboard",
+  "desktop_windows",
+  "desktop_inspect",
+  "desktop_annotate",
+  "desktop_wait",
+  "desktop_batch",
+  "desktop_stop",
 ]);
 
 const ORBIS_MCP_SERVER_NAME_RE = /^orbis[-_]bot(?:[-_][0-9a-f]{6,64})?$/i;

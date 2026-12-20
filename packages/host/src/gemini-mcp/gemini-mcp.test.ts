@@ -999,11 +999,17 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     };
     expect(listed.result.tools.map((t) => t.name).sort()).toEqual([
       "command_job",
+      "desktop_annotate",
+      "desktop_batch",
       "desktop_clipboard",
+      "desktop_inspect",
       "desktop_keyboard",
       "desktop_list_displays",
       "desktop_mouse",
       "desktop_screenshot",
+      "desktop_stop",
+      "desktop_wait",
+      "desktop_windows",
       "edit_file",
       "list_directory",
       "read_file",
@@ -1020,6 +1026,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     expect(readOnlyNames).toEqual([
       "desktop_list_displays",
       "desktop_screenshot",
+      "desktop_wait",
       "list_directory",
       "read_file",
       "read_image",

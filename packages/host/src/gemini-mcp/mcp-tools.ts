@@ -9,11 +9,17 @@ import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import {
   RemoteDesktopManager,
+  type DesktopMcpAnnotateArgs,
+  type DesktopMcpBatchArgs,
   type DesktopMcpClipboardArgs,
   type DesktopMcpController,
+  type DesktopMcpInspectArgs,
   type DesktopMcpKeyboardArgs,
   type DesktopMcpMouseArgs,
   type DesktopMcpScreenshotArgs,
+  type DesktopMcpStopArgs,
+  type DesktopMcpWaitArgs,
+  type DesktopMcpWindowsArgs,
 } from "../remote-desktop-manager.js";
 
 const execFileAsync = promisify(execFile);
@@ -278,7 +284,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "desktop_screenshot",
     description:
-      "Capture a screenshot of a local display (or logical rectangle region) as an MCP image content block (auto-scaled within max_dimension=1568 and <=2.5 MiB) alongside logical bounds and 0..1000 normalized coordinate mapping metadata.",
+      "Capture a screenshot of a local display (or logical rectangle region) as an MCP image content block (auto-scaled within max_dimension=1568 and <=2.5 MiB) alongside observation_id, frame_hash, logical bounds, 0..1000 coordinate mapping metadata, and optional on-device OCR blocks. Pass since_observation_id to skip re-sending unchanged images, or zoom=true for full physical-pixel inspection.",
     annotations: {
       title: "Capture Desktop Screenshot",
       readOnlyHint: true,
@@ -307,13 +313,29 @@ export const MCP_TOOL_DEFINITIONS = [
         },
         format: { type: "string", enum: ["jpeg", "png"], description: "Output image format (default jpeg)" },
         quality: { type: "number", description: "Optional JPEG quality 1-100 (default 82)" },
+        since_observation_id: {
+          type: "string",
+          description: "Optional prior observation_id; omits image payload when frame_hash is unchanged",
+        },
+        zoom: {
+          type: "boolean",
+          description: "When true, captures at full physical pixel resolution (up to 4096px PNG) for tiny UI text",
+        },
+        include_ocr: {
+          type: "boolean",
+          description: "When true, extracts visible text blocks with [0..1000] and logical bounding boxes",
+        },
+        show_cursor: {
+          type: "boolean",
+          description: "Include live system cursor in screenshot (default true)",
+        },
       },
     },
   },
   {
     name: "desktop_mouse",
     description:
-      "Perform mouse actions on a local display (move, click, double_click, down, up, drag, scroll). Supports BOTH normalized [0..1000] coordinates (norm_x, norm_y) and display-relative logical coordinates (x, y) on display_id with automatic Retina/HiDPI and multi-monitor origin scaling.",
+      "Perform mouse actions on a local display (move, click, double_click, down, up, drag, scroll). Supports normalized [0..1000] coordinates (norm_x, norm_y), display-relative logical coordinates (x, y), and observation_id-scoped cropped-region [0..1000] auto-projection, plus smooth interpolated drag (duration_ms/steps) and dry_run planning.",
     annotations: {
       title: "Control Desktop Mouse",
       readOnlyHint: false,
@@ -330,14 +352,20 @@ export const MCP_TOOL_DEFINITIONS = [
           description: "Mouse operation to execute",
         },
         display_id: { type: "string", description: "Optional target display ID (defaults to primary display)" },
-        norm_x: { type: "number", description: "Normalized horizontal coordinate in [0..1000] on display_id" },
-        norm_y: { type: "number", description: "Normalized vertical coordinate in [0..1000] on display_id" },
+        observation_id: {
+          type: "string",
+          description: "Optional observation_id from desktop_screenshot; auto-maps cropped-region [0..1000] coordinates",
+        },
+        norm_x: { type: "number", description: "Normalized horizontal coordinate in [0..1000]" },
+        norm_y: { type: "number", description: "Normalized vertical coordinate in [0..1000]" },
         x: { type: "number", description: "Display-relative logical horizontal coordinate in [0..width]" },
         y: { type: "number", description: "Display-relative logical vertical coordinate in [0..height]" },
         end_norm_x: { type: "number", description: "Drag end normalized horizontal coordinate in [0..1000]" },
         end_norm_y: { type: "number", description: "Drag end normalized vertical coordinate in [0..1000]" },
         end_x: { type: "number", description: "Drag end display-relative logical horizontal coordinate" },
         end_y: { type: "number", description: "Drag end display-relative logical vertical coordinate" },
+        duration_ms: { type: "number", description: "Optional smooth drag duration in ms (24-5000)" },
+        steps: { type: "number", description: "Optional smooth drag interpolation step count (4-48)" },
         button: { type: "string", enum: ["left", "right", "middle"], description: "Mouse button (default left)" },
         scroll_x: { type: "number", description: "Horizontal scroll delta when action='scroll'" },
         scroll_y: { type: "number", description: "Vertical scroll delta when action='scroll'" },
@@ -346,6 +374,10 @@ export const MCP_TOOL_DEFINITIONS = [
           items: { type: "string" },
           description: "Optional modifier keys held during mouse action (shift, ctrl, alt, meta/cmd/win)",
         },
+        dry_run: {
+          type: "boolean",
+          description: "Validate and return resolved coordinates without injecting OS input",
+        },
       },
       required: ["action"],
     },
@@ -353,7 +385,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "desktop_keyboard",
     description:
-      "Send keyboard input to the local desktop: type arbitrary Unicode text strings (including CJK/multilingual), press a single key, or trigger hotkey combinations such as ['cmd', 'c'] or ['ctrl', 'shift', 'p'].",
+      "Send keyboard input to the local desktop: type arbitrary Unicode text strings (including CJK/multilingual, refusing password fields by default), press a single key, or trigger hotkey combinations such as ['cmd', 'c'] or ['ctrl', 'shift', 'p'], with optional target_window focus guard and dry_run.",
     annotations: {
       title: "Control Desktop Keyboard",
       readOnlyHint: false,
@@ -381,6 +413,18 @@ export const MCP_TOOL_DEFINITIONS = [
           items: { type: "string" },
           description: "Optional modifier keys (shift, ctrl, alt/opt, meta/cmd/win)",
         },
+        target_window: {
+          type: "string",
+          description: "Optional window title/app substring to focus before sending keys",
+        },
+        allow_secure_field: {
+          type: "boolean",
+          description: "Allow typing into password fields (default false for safety)",
+        },
+        dry_run: {
+          type: "boolean",
+          description: "Validate keyboard payload without injecting OS keystrokes",
+        },
       },
       required: ["action"],
     },
@@ -404,6 +448,241 @@ export const MCP_TOOL_DEFINITIONS = [
       required: ["action"],
     },
   },
+  {
+    name: "desktop_windows",
+    description:
+      "List visible application windows (with window_id, pid, app_name, title, display_id, logical bounds, focus/minimized state) or activate, minimize, restore, close, move/resize a window, launch an application, or open an http(s) URL.",
+    annotations: {
+      title: "Inspect or Manage Desktop Windows",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["list", "activate", "minimize", "restore", "close", "move_resize", "open_url", "launch_app"],
+          description: "Window operation (default 'list')",
+        },
+        window_id: { type: "string", description: "Target window ID from desktop_windows list" },
+        pid: { type: "number", description: "Target process ID" },
+        app_name: { type: "string", description: "Target application name or bundle ID substring" },
+        title: { type: "string", description: "Target window title substring" },
+        include_minimized: { type: "boolean", description: "Include minimized/offscreen windows when listing" },
+        bounds: {
+          type: "object",
+          description: "Target logical bounds { x, y, width, height } for action='move_resize'",
+          properties: {
+            x: { type: "number" },
+            y: { type: "number" },
+            width: { type: "number" },
+            height: { type: "number" },
+          },
+        },
+        url: { type: "string", description: "HTTP or HTTPS URL to open when action='open_url'" },
+        app: { type: "string", description: "Application name, bundle ID, or executable path when action='launch_app'" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "desktop_inspect",
+    description:
+      "Inspect the native Accessibility / UI Automation tree of a window (returning compact e1..eN element IDs, roles, titles, redacted password flags, logical bounds, and [0..1000] coordinates with dialog-first pruning and Electron AX unlock), or press, focus, or set_value on an element by snapshot_id + element_id.",
+    annotations: {
+      title: "Inspect or Act on Accessibility UI Tree",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["tree", "press", "focus", "set_value"],
+          description: "Inspect UI tree (default 'tree') or act on an inspected element",
+        },
+        window_id: { type: "string", description: "Optional target window ID (defaults to frontmost window)" },
+        pid: { type: "number", description: "Optional target process ID" },
+        app_name: { type: "string", description: "Optional target application name substring" },
+        title: { type: "string", description: "Optional target window title substring" },
+        max_depth: { type: "number", description: "Max accessibility tree depth (default 8, range 1-16)" },
+        max_nodes: { type: "number", description: "Max elements returned (default 120, range 1-250)" },
+        query: { type: "string", description: "Optional case-insensitive filter across role/title/value" },
+        snapshot_id: { type: "string", description: "snapshot_id returned by action='tree' (valid 30s)" },
+        element_id: { type: "string", description: "Element ID such as 'e1' from snapshot_id" },
+        value: { type: "string", description: "Text value to set when action='set_value' (refuses password fields)" },
+        fallback_click: {
+          type: "boolean",
+          description: "Fall back to clicking element center coordinates if native AX press is unsupported",
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_annotate",
+    description:
+      "Draw Skydive-style click-through, capture-excluded visual annotations (circle, box, arrow, label) on top of the live desktop screen to guide the user or highlight UI targets without taking over the cursor. Works in both view_only and full_control modes; auto-fades after ttl_ms.",
+    annotations: {
+      title: "Draw Click-Through Desktop Annotations",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        display_id: { type: "string", description: "Optional target display ID" },
+        observation_id: { type: "string", description: "Optional observation_id for cropped-region coordinate projection" },
+        clear: { type: "boolean", description: "Clear all active screen annotations immediately" },
+        ttl_ms: { type: "number", description: "Auto-hide duration in milliseconds (default 4000, range 250-30000)" },
+        shapes: {
+          type: "array",
+          description: "Up to 24 annotation shapes to render on the click-through overlay",
+          items: {
+            type: "object",
+            properties: {
+              kind: { type: "string", enum: ["circle", "box", "arrow", "label"] },
+              norm_x: { type: "number" },
+              norm_y: { type: "number" },
+              x: { type: "number" },
+              y: { type: "number" },
+              end_norm_x: { type: "number" },
+              end_norm_y: { type: "number" },
+              end_x: { type: "number" },
+              end_y: { type: "number" },
+              width: { type: "number" },
+              height: { type: "number" },
+              norm_width: { type: "number" },
+              norm_height: { type: "number" },
+              radius: { type: "number" },
+              snapshot_id: { type: "string", description: "Optional snapshot_id to highlight an inspected UI element directly" },
+              element_id: { type: "string", description: "Optional element_id (e.g. 'e3') from snapshot_id" },
+              color: { type: "string", enum: ["blue", "red", "green", "amber", "purple", "white"] },
+              label: { type: "string", description: "Optional caption pill shown beside the shape" },
+            },
+            required: ["kind"],
+          },
+        },
+      },
+    },
+  },
+  {
+    name: "desktop_wait",
+    description:
+      "Wait for a desktop region to visually change ('changed') or finish animating ('stable'), or wait for a native UI element/window matching text/role to appear ('ui_present') or disappear ('ui_absent'), returning a fresh screenshot on completion.",
+    annotations: {
+      title: "Wait for Desktop Visual or UI State",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        condition: {
+          type: "string",
+          enum: ["changed", "stable", "ui_present", "ui_absent"],
+          description: "Visual or UI condition to wait for",
+        },
+        display_id: { type: "string" },
+        observation_id: { type: "string", description: "Optional baseline observation_id from desktop_screenshot" },
+        region: {
+          type: "object",
+          properties: {
+            x: { type: "number" },
+            y: { type: "number" },
+            width: { type: "number" },
+            height: { type: "number" },
+          },
+          required: ["x", "y", "width", "height"],
+        },
+        timeout_ms: { type: "number", description: "Max wait timeout in ms (default 4000, max 25000)" },
+        stable_ms: { type: "number", description: "Required quiet duration for 'stable' in ms (default 350)" },
+        poll_ms: { type: "number", description: "Polling interval in ms (default 140)" },
+        text: { type: "string", description: "Substring to match when condition is 'ui_present' or 'ui_absent'" },
+        role: { type: "string", description: "Role substring to match when condition is 'ui_present' or 'ui_absent'" },
+        app_name: { type: "string" },
+        pid: { type: "number" },
+        include_screenshot: { type: "boolean", description: "Include fresh screenshot image block (default true for visual waits)" },
+      },
+      required: ["condition"],
+    },
+  },
+  {
+    name: "desktop_batch",
+    description:
+      "Execute a validated 1-16 step desktop action sequence (mouse, keyboard, window, inspect_action, annotate, wait) in a single round-trip. Stops immediately on the first failed step, physical human pointer takeover, or desktop_stop, and optionally waits for UI/pixel settling and returns a fresh screenshot (observe_after=true).",
+    annotations: {
+      title: "Execute Multi-Step Desktop Batch & Observe",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        steps: {
+          type: "array",
+          minItems: 1,
+          maxItems: 16,
+          description: "Ordered steps: each object specifies type ('mouse' | 'keyboard' | 'window' | 'inspect_action' | 'annotate' | 'wait') and its corresponding fields",
+          items: { type: "object" },
+        },
+        display_id: { type: "string", description: "Default display_id for steps in this batch" },
+        observation_id: { type: "string", description: "Default observation_id for cropped-region coordinate projection" },
+        interval_ms: { type: "number", description: "Delay between steps in ms (default 80, range 0-1000)" },
+        dry_run: { type: "boolean", description: "Validate and plan all steps without sending OS input" },
+        respect_human_input: {
+          type: "boolean",
+          description: "Pause/abort batch immediately if physical user mouse/keyboard input is detected (default true)",
+        },
+        observe_after: {
+          type: "boolean",
+          description: "Capture and attach a fresh screenshot in the same response after steps finish",
+        },
+        wait_after: {
+          type: "object",
+          description: "Optional visual or UI settling condition before capturing the post-batch observation",
+          properties: {
+            condition: { type: "string", enum: ["changed", "stable", "ui_present", "ui_absent"] },
+            timeout_ms: { type: "number" },
+            stable_ms: { type: "number" },
+            text: { type: "string" },
+            role: { type: "string" },
+          },
+          required: ["condition"],
+        },
+      },
+      required: ["steps"],
+    },
+  },
+  {
+    name: "desktop_stop",
+    description:
+      "Immediately preempt and cancel any in-flight desktop_batch or desktop_wait operation (<15ms), release all held mouse buttons and keyboard modifiers, and optionally clear screen annotations.",
+    annotations: {
+      title: "Emergency Stop Desktop Automation",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        clear_annotations: { type: "boolean", description: "Also clear screen overlay annotations (default true)" },
+      },
+    },
+  },
 ] as const;
 
 export const DESKTOP_MCP_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -412,6 +691,12 @@ export const DESKTOP_MCP_TOOL_NAMES: ReadonlySet<string> = new Set([
   "desktop_mouse",
   "desktop_keyboard",
   "desktop_clipboard",
+  "desktop_windows",
+  "desktop_inspect",
+  "desktop_annotate",
+  "desktop_wait",
+  "desktop_batch",
+  "desktop_stop",
 ]);
 
 export function isDesktopMcpToolName(name: string): boolean {
@@ -1651,8 +1936,18 @@ export async function executeLocalMcpTool(
         ...(typeof args.max_dimension === "number" ? { max_dimension: args.max_dimension } : {}),
         ...(args.format === "png" || args.format === "jpeg" ? { format: args.format } : {}),
         ...(typeof args.quality === "number" ? { quality: args.quality } : {}),
+        ...(typeof args.since_observation_id === "string" ? { since_observation_id: args.since_observation_id } : {}),
+        ...(typeof args.zoom === "boolean" ? { zoom: args.zoom } : {}),
+        ...(typeof args.include_ocr === "boolean" ? { include_ocr: args.include_ocr } : {}),
+        ...(typeof args.show_cursor === "boolean" ? { show_cursor: args.show_cursor } : {}),
       };
       const shot = await desktop.mcpScreenshot(shotArgs, context.signal);
+      if (shot.unchanged || !shot.imageBase64) {
+        return {
+          content: [{ type: "text", text: JSON.stringify(shot.metadata, null, 2) }],
+          _meta: shot.metadata,
+        };
+      }
       return {
         content: [
           { type: "image", data: shot.imageBase64, mimeType: shot.mimeType },
@@ -1667,9 +1962,16 @@ export async function executeLocalMcpTool(
       if (typeof args.action !== "string") {
         throw new Error("desktop_mouse requires an action");
       }
+      const regionRaw = args.region;
+      const region =
+        regionRaw && typeof regionRaw === "object" && !Array.isArray(regionRaw)
+          ? (regionRaw as DesktopMcpMouseArgs["region"])
+          : undefined;
       const mouseArgs: DesktopMcpMouseArgs = {
         action: args.action as DesktopMcpMouseArgs["action"],
         ...(typeof args.display_id === "string" ? { display_id: args.display_id } : {}),
+        ...(typeof args.observation_id === "string" ? { observation_id: args.observation_id } : {}),
+        ...(region ? { region } : {}),
         ...(typeof args.norm_x === "number" ? { norm_x: args.norm_x } : {}),
         ...(typeof args.norm_y === "number" ? { norm_y: args.norm_y } : {}),
         ...(typeof args.x === "number" ? { x: args.x } : {}),
@@ -1678,6 +1980,8 @@ export async function executeLocalMcpTool(
         ...(typeof args.end_norm_y === "number" ? { end_norm_y: args.end_norm_y } : {}),
         ...(typeof args.end_x === "number" ? { end_x: args.end_x } : {}),
         ...(typeof args.end_y === "number" ? { end_y: args.end_y } : {}),
+        ...(typeof args.duration_ms === "number" ? { duration_ms: args.duration_ms } : {}),
+        ...(typeof args.steps === "number" ? { steps: args.steps } : {}),
         ...(args.button === "left" || args.button === "right" || args.button === "middle"
           ? { button: args.button }
           : {}),
@@ -1686,6 +1990,7 @@ export async function executeLocalMcpTool(
         ...(Array.isArray(args.modifiers)
           ? { modifiers: args.modifiers.filter((m): m is string => typeof m === "string") }
           : {}),
+        ...(typeof args.dry_run === "boolean" ? { dry_run: args.dry_run } : {}),
       };
       const result = await desktop.mcpMouse(mouseArgs, context.signal);
       return {
@@ -1709,6 +2014,9 @@ export async function executeLocalMcpTool(
         ...(Array.isArray(args.modifiers)
           ? { modifiers: args.modifiers.filter((m): m is string => typeof m === "string") }
           : {}),
+        ...(typeof args.target_window === "string" ? { target_window: args.target_window } : {}),
+        ...(typeof args.allow_secure_field === "boolean" ? { allow_secure_field: args.allow_secure_field } : {}),
+        ...(typeof args.dry_run === "boolean" ? { dry_run: args.dry_run } : {}),
       };
       const result = await desktop.mcpKeyboard(keyArgs, context.signal);
       return {
@@ -1727,6 +2035,99 @@ export async function executeLocalMcpTool(
         ...(typeof args.text === "string" ? { text: args.text } : {}),
       };
       const result = await desktop.mcpClipboard(clipArgs, context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
+      };
+    }
+
+    if (name === "desktop_windows") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (!desktop.mcpWindows) {
+        throw new Error("desktop_windows is not available on this Host desktop controller");
+      }
+      if (typeof args.action !== "string") {
+        throw new Error("desktop_windows requires an action");
+      }
+      const result = await desktop.mcpWindows(args as unknown as DesktopMcpWindowsArgs, context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
+      };
+    }
+
+    if (name === "desktop_inspect") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (!desktop.mcpInspect) {
+        throw new Error("desktop_inspect is not available on this Host desktop controller");
+      }
+      const result = await desktop.mcpInspect(args as unknown as DesktopMcpInspectArgs, context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
+      };
+    }
+
+    if (name === "desktop_annotate") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (!desktop.mcpAnnotate) {
+        throw new Error("desktop_annotate is not available on this Host desktop controller");
+      }
+      const result = await desktop.mcpAnnotate(args as unknown as DesktopMcpAnnotateArgs, context.signal);
+      return {
+        content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+        _meta: result,
+      };
+    }
+
+    if (name === "desktop_wait") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (!desktop.mcpWait) {
+        throw new Error("desktop_wait is not available on this Host desktop controller");
+      }
+      if (typeof args.condition !== "string") {
+        throw new Error("desktop_wait requires a condition");
+      }
+      const waited = await desktop.mcpWait(args as unknown as DesktopMcpWaitArgs, context.signal);
+      if (waited.imageBase64 && waited.mimeType) {
+        return {
+          content: [
+            { type: "image", data: waited.imageBase64, mimeType: waited.mimeType },
+            { type: "text", text: JSON.stringify(waited.metadata, null, 2) },
+          ],
+          _meta: waited.metadata,
+        };
+      }
+      return {
+        content: [{ type: "text", text: JSON.stringify(waited.metadata, null, 2) }],
+        _meta: waited.metadata,
+      };
+    }
+
+    if (name === "desktop_batch") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (!desktop.mcpBatch) {
+        throw new Error("desktop_batch is not available on this Host desktop controller");
+      }
+      const batchOut = await desktop.mcpBatch(args as unknown as DesktopMcpBatchArgs, context.signal);
+      const blocks: Array<{ type: "image"; data: string; mimeType: string } | { type: "text"; text: string }> = [];
+      if (batchOut.imageBase64 && batchOut.mimeType) {
+        blocks.push({ type: "image", data: batchOut.imageBase64, mimeType: batchOut.mimeType });
+      }
+      blocks.push({ type: "text", text: JSON.stringify(batchOut.summary, null, 2) });
+      return {
+        content: blocks,
+        _meta: batchOut.summary,
+        ...(!batchOut.ok ? { isError: true } : {}),
+      };
+    }
+
+    if (name === "desktop_stop") {
+      const desktop = context.desktopControl ?? getFallbackDesktopController();
+      if (!desktop.mcpStop) {
+        throw new Error("desktop_stop is not available on this Host desktop controller");
+      }
+      const result = await desktop.mcpStop(args as unknown as DesktopMcpStopArgs);
       return {
         content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
         _meta: result,

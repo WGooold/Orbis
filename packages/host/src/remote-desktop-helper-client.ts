@@ -34,12 +34,50 @@ export type DesktopHelperCommandName =
   | "stream.configure"
   | "stream.stop"
   | "input"
-  | "clipboard";
+  | "input.release"
+  | "clipboard"
+  | "windows"
+  | "inspect"
+  | "annotate";
+
+export interface DesktopHelperWindowBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopHelperWindowInfo {
+  windowId: string;
+  pid: number;
+  appName: string;
+  bundleId?: string;
+  exePath?: string;
+  title: string;
+  displayId?: string;
+  bounds: DesktopHelperWindowBounds;
+  isFocused: boolean;
+  isMinimized: boolean;
+  layer?: number;
+  isSecureFieldFocused?: boolean;
+}
+
+export interface DesktopHelperOcrBlock {
+  text: string;
+  confidence: number;
+  normX: number;
+  normY: number;
+  bounds: DesktopHelperWindowBounds;
+}
 
 export interface DesktopHelperProbeResult {
   displays: RemoteDesktopDisplay[];
   permissions: RemoteDesktopPermissions;
   supportedCodecs: RemoteDesktopCodec[];
+  sessionLocked?: boolean;
+  lastPhysicalInputAgeMs?: number;
+  frontmostWindow?: DesktopHelperWindowInfo;
+  capabilities?: string[];
 }
 
 export interface DesktopHelperScreenshotRegion {
@@ -55,6 +93,8 @@ export interface DesktopHelperScreenshotParams {
   maxDimension?: number;
   format?: "jpeg" | "png";
   quality?: number;
+  ocr?: boolean;
+  showCursor?: boolean;
 }
 
 export interface DesktopHelperScreenshotResult {
@@ -68,6 +108,8 @@ export interface DesktopHelperScreenshotResult {
   scaleFactor: number;
   originX: number;
   originY: number;
+  frameHash?: string;
+  ocrBlocks?: DesktopHelperOcrBlock[];
 }
 
 export interface DesktopHelperStreamStartParams {
@@ -95,11 +137,28 @@ export interface DesktopHelperStreamConfigureParams {
   audio?: boolean;
 }
 
-export type DesktopHelperEnrichedInputEvent = RemoteDesktopInputEvent & {
+export type DesktopHelperEnrichedInputEvent = (RemoteDesktopInputEvent | {
+  kind: "mouse";
+  action: "drag";
+  button?: "left" | "right" | "middle";
+  displayId?: string;
+  normX?: number;
+  normY?: number;
+  endNormX?: number;
+  endNormY?: number;
+  endDisplayId?: string;
+  durationMs?: number;
+  steps?: number;
+  modifiers?: Array<"shift" | "ctrl" | "alt" | "meta">;
+}) & {
   /** Global virtual-desktop logical X coordinate when resolved by Host. */
   x?: number;
   /** Global virtual-desktop logical Y coordinate when resolved by Host. */
   y?: number;
+  /** Global virtual-desktop logical end X coordinate for drag. */
+  endX?: number;
+  /** Global virtual-desktop logical end Y coordinate for drag. */
+  endY?: number;
   /** Display-local logical X coordinate when resolved by Host. */
   displayX?: number;
   /** Display-local logical Y coordinate when resolved by Host. */
@@ -109,7 +168,127 @@ export type DesktopHelperEnrichedInputEvent = RemoteDesktopInputEvent & {
   /** Display-local physical pixel Y coordinate when resolved by Host. */
   physicalY?: number;
   scaleFactor?: number;
+  endNormX?: number;
+  endNormY?: number;
+  endDisplayId?: string;
+  durationMs?: number;
+  steps?: number;
+  allowSecureField?: boolean;
 };
+
+export interface DesktopHelperReleaseInputsParams {
+  clearAnnotations?: boolean;
+}
+
+export interface DesktopHelperReleaseInputsResult {
+  released: boolean;
+  clearedAnnotations: boolean;
+}
+
+export type DesktopHelperWindowsAction =
+  | "list"
+  | "activate"
+  | "minimize"
+  | "restore"
+  | "close"
+  | "move_resize"
+  | "open_url"
+  | "launch_app";
+
+export interface DesktopHelperWindowsParams {
+  action: DesktopHelperWindowsAction;
+  windowId?: string | number;
+  pid?: number;
+  appName?: string;
+  title?: string;
+  includeMinimized?: boolean;
+  bounds?: Partial<DesktopHelperWindowBounds>;
+  url?: string;
+  app?: string;
+}
+
+export interface DesktopHelperWindowsResult {
+  ok?: boolean;
+  action?: string;
+  windows?: DesktopHelperWindowInfo[];
+  window?: DesktopHelperWindowInfo;
+  appliedBounds?: DesktopHelperWindowBounds;
+  url?: string;
+  app?: string;
+}
+
+export type DesktopHelperInspectAction = "tree" | "press" | "focus" | "set_value";
+
+export interface DesktopHelperInspectNode {
+  path: string;
+  depth: number;
+  role: string;
+  subrole?: string;
+  title: string;
+  description?: string;
+  value?: string;
+  isSecure?: boolean;
+  enabled: boolean;
+  focused: boolean;
+  bounds?: DesktopHelperWindowBounds;
+  actions?: string[];
+}
+
+export interface DesktopHelperInspectParams {
+  action: DesktopHelperInspectAction;
+  windowId?: string | number;
+  pid?: number;
+  appName?: string;
+  title?: string;
+  maxDepth?: number;
+  maxNodes?: number;
+  query?: string;
+  elementPath?: string;
+  expectedRole?: string;
+  expectedTitle?: string;
+  value?: string;
+}
+
+export interface DesktopHelperInspectResult {
+  ok?: boolean;
+  action?: string;
+  window?: DesktopHelperWindowInfo;
+  dialogScoped?: boolean;
+  truncated?: boolean;
+  nodes?: DesktopHelperInspectNode[];
+  path?: string;
+  role?: string;
+  title?: string;
+}
+
+export interface DesktopHelperAnnotateShape {
+  kind: "circle" | "box" | "arrow" | "label";
+  x: number;
+  y: number;
+  width?: number;
+  height?: number;
+  radius?: number;
+  toX?: number;
+  toY?: number;
+  color?: string;
+  label?: string;
+}
+
+export interface DesktopHelperAnnotateParams {
+  displayId?: string;
+  clear?: boolean;
+  ttlMs?: number;
+  shapes?: DesktopHelperAnnotateShape[];
+}
+
+export interface DesktopHelperAnnotateResult {
+  ok: boolean;
+  displayId: string;
+  shapesCount: number;
+  cleared: boolean;
+  ttlMs: number;
+  captureExcluded: boolean;
+}
 
 export interface DesktopHelperInputParams {
   displayId?: string;
@@ -141,7 +320,11 @@ export interface DesktopHelperDriver {
   stopStream(): Promise<void>;
   sendInput(params: DesktopHelperInputParams): Promise<void>;
   sendInputFast?(params: DesktopHelperInputParams): boolean;
+  releaseInputs?(params?: DesktopHelperReleaseInputsParams): Promise<DesktopHelperReleaseInputsResult>;
   clipboard(params: DesktopHelperClipboardParams): Promise<DesktopHelperClipboardResult>;
+  windows?(params: DesktopHelperWindowsParams): Promise<DesktopHelperWindowsResult>;
+  inspect?(params: DesktopHelperInspectParams): Promise<DesktopHelperInspectResult>;
+  annotate?(params: DesktopHelperAnnotateParams): Promise<DesktopHelperAnnotateResult>;
   setCallbacks(callbacks: DesktopHelperCallbacks): void;
   stop(): Promise<void>;
 }
@@ -366,6 +549,76 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function parseHelperBounds(raw: unknown): DesktopHelperWindowBounds | undefined {
+  if (!isRecord(raw)) return undefined;
+  const x = typeof raw.x === "number" && Number.isFinite(raw.x) ? Math.round(raw.x) : undefined;
+  const y = typeof raw.y === "number" && Number.isFinite(raw.y) ? Math.round(raw.y) : undefined;
+  const width = typeof raw.width === "number" && Number.isFinite(raw.width) ? Math.max(1, Math.round(raw.width)) : undefined;
+  const height = typeof raw.height === "number" && Number.isFinite(raw.height) ? Math.max(1, Math.round(raw.height)) : undefined;
+  if (x === undefined || y === undefined || width === undefined || height === undefined) return undefined;
+  return { x, y, width, height };
+}
+
+function parseHelperWindowInfo(raw: unknown): DesktopHelperWindowInfo | undefined {
+  if (!isRecord(raw)) return undefined;
+  const windowId = typeof raw.windowId === "string"
+    ? raw.windowId
+    : typeof raw.windowId === "number"
+      ? String(Math.round(raw.windowId))
+      : "";
+  const pid = typeof raw.pid === "number" && Number.isFinite(raw.pid) ? Math.round(raw.pid) : 0;
+  const bounds = parseHelperBounds(raw.bounds) ?? { x: 0, y: 0, width: 1, height: 1 };
+  if (!windowId && pid <= 0) return undefined;
+  return {
+    windowId: windowId || String(pid),
+    pid,
+    appName: typeof raw.appName === "string" ? raw.appName : "",
+    ...(typeof raw.bundleId === "string" && raw.bundleId ? { bundleId: raw.bundleId } : {}),
+    ...(typeof raw.exePath === "string" && raw.exePath ? { exePath: raw.exePath } : {}),
+    title: typeof raw.title === "string" ? raw.title : "",
+    ...(typeof raw.displayId === "string" && raw.displayId ? { displayId: raw.displayId } : {}),
+    bounds,
+    isFocused: raw.isFocused === true,
+    isMinimized: raw.isMinimized === true,
+    ...(typeof raw.layer === "number" && Number.isFinite(raw.layer) ? { layer: Math.round(raw.layer) } : {}),
+    ...(typeof raw.isSecureFieldFocused === "boolean" ? { isSecureFieldFocused: raw.isSecureFieldFocused } : {}),
+  };
+}
+
+function parseHelperOcrBlock(raw: unknown): DesktopHelperOcrBlock | undefined {
+  if (!isRecord(raw) || typeof raw.text !== "string" || !raw.text.trim()) return undefined;
+  const bounds = parseHelperBounds(raw.bounds) ?? { x: 0, y: 0, width: 1, height: 1 };
+  return {
+    text: raw.text,
+    confidence: typeof raw.confidence === "number" && Number.isFinite(raw.confidence) ? raw.confidence : 1,
+    normX: typeof raw.normX === "number" && Number.isFinite(raw.normX) ? raw.normX : 0,
+    normY: typeof raw.normY === "number" && Number.isFinite(raw.normY) ? raw.normY : 0,
+    bounds,
+  };
+}
+
+function parseHelperInspectNode(raw: unknown): DesktopHelperInspectNode | undefined {
+  if (!isRecord(raw) || typeof raw.path !== "string" || !raw.path) return undefined;
+  const bounds = parseHelperBounds(raw.bounds);
+  const actions = Array.isArray(raw.actions)
+    ? raw.actions.filter((a): a is string => typeof a === "string")
+    : undefined;
+  return {
+    path: raw.path,
+    depth: typeof raw.depth === "number" && Number.isFinite(raw.depth) ? Math.max(0, Math.round(raw.depth)) : 0,
+    role: typeof raw.role === "string" && raw.role ? raw.role : "Unknown",
+    ...(typeof raw.subrole === "string" && raw.subrole ? { subrole: raw.subrole } : {}),
+    title: typeof raw.title === "string" ? raw.title : "",
+    ...(typeof raw.description === "string" && raw.description ? { description: raw.description } : {}),
+    ...(typeof raw.value === "string" && raw.value ? { value: raw.value } : {}),
+    ...(raw.isSecure === true ? { isSecure: true } : {}),
+    enabled: raw.enabled !== false,
+    focused: raw.focused === true,
+    ...(bounds ? { bounds } : {}),
+    ...(actions && actions.length > 0 ? { actions } : {}),
+  };
+}
+
 /**
  * On-demand client for `orbis-desktop-helper`.
  * Spawns the native helper process only when needed and kills it after `idleTimeoutMs`
@@ -418,10 +671,21 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const supportedCodecs: RemoteDesktopCodec[] = rawCodecs.filter(
       (c): c is RemoteDesktopCodec => c === "h264" || c === "jpeg",
     );
+    const rawCaps = Array.isArray(obj.capabilities) ? obj.capabilities : undefined;
+    const capabilities = rawCaps?.filter((c): c is string => typeof c === "string");
+    const frontmostWindow = isRecord(obj.frontmostWindow)
+      ? parseHelperWindowInfo(obj.frontmostWindow)
+      : undefined;
     return {
       displays,
       permissions,
       supportedCodecs: supportedCodecs.length > 0 ? supportedCodecs : ["h264", "jpeg"],
+      ...(typeof obj.sessionLocked === "boolean" ? { sessionLocked: obj.sessionLocked } : {}),
+      ...(typeof obj.lastPhysicalInputAgeMs === "number" && Number.isFinite(obj.lastPhysicalInputAgeMs)
+        ? { lastPhysicalInputAgeMs: Math.max(0, Math.round(obj.lastPhysicalInputAgeMs)) }
+        : {}),
+      ...(frontmostWindow ? { frontmostWindow } : {}),
+      ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
     };
   }
 
@@ -432,6 +696,8 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.maxDimension !== undefined ? { maxDimension: params.maxDimension } : {}),
       ...(params.format !== undefined ? { format: params.format } : {}),
       ...(params.quality !== undefined ? { quality: params.quality } : {}),
+      ...(params.ocr !== undefined ? { ocr: params.ocr } : {}),
+      ...(params.showCursor !== undefined ? { showCursor: params.showCursor } : {}),
     });
     if (!isRecord(raw)) {
       throw new Error("Invalid screenshot response from orbis-desktop-helper");
@@ -486,6 +752,13 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
           ? nestedDisplay.id
           : (params.displayId ?? "1");
 
+    const frameHash = typeof raw.frameHash === "string" && raw.frameHash.trim()
+      ? raw.frameHash.trim()
+      : undefined;
+    const ocrBlocks = Array.isArray(raw.ocrBlocks)
+      ? raw.ocrBlocks.map(parseHelperOcrBlock).filter((b): b is DesktopHelperOcrBlock => b !== undefined)
+      : undefined;
+
     return {
       displayId,
       mimeType,
@@ -497,6 +770,8 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       scaleFactor,
       originX,
       originY,
+      ...(frameHash ? { frameHash } : {}),
+      ...(ocrBlocks ? { ocrBlocks } : {}),
     };
   }
 
@@ -597,6 +872,97 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const obj = isRecord(raw) ? raw : {};
     return {
       ...(typeof obj.text === "string" ? { text: obj.text } : {}),
+    };
+  }
+
+  async releaseInputs(params: DesktopHelperReleaseInputsParams = {}): Promise<DesktopHelperReleaseInputsResult> {
+    const raw = await this.#call("input.release", {
+      ...(params.clearAnnotations !== undefined ? { clearAnnotations: params.clearAnnotations } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    return {
+      released: obj.released !== false,
+      clearedAnnotations: obj.clearedAnnotations !== false,
+    };
+  }
+
+  async windows(params: DesktopHelperWindowsParams): Promise<DesktopHelperWindowsResult> {
+    const raw = await this.#call("windows", {
+      action: params.action,
+      ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      ...(params.appName !== undefined ? { appName: params.appName } : {}),
+      ...(params.title !== undefined ? { title: params.title } : {}),
+      ...(params.includeMinimized !== undefined ? { includeMinimized: params.includeMinimized } : {}),
+      ...(params.bounds !== undefined ? { bounds: params.bounds } : {}),
+      ...(params.url !== undefined ? { url: params.url } : {}),
+      ...(params.app !== undefined ? { app: params.app } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const windows = Array.isArray(obj.windows)
+      ? obj.windows.map(parseHelperWindowInfo).filter((w): w is DesktopHelperWindowInfo => w !== undefined)
+      : undefined;
+    const window = isRecord(obj.window) ? parseHelperWindowInfo(obj.window) : undefined;
+    const appliedBounds = isRecord(obj.appliedBounds) ? parseHelperBounds(obj.appliedBounds) : undefined;
+    return {
+      ...(typeof obj.ok === "boolean" ? { ok: obj.ok } : {}),
+      ...(typeof obj.action === "string" ? { action: obj.action } : {}),
+      ...(windows ? { windows } : {}),
+      ...(window ? { window } : {}),
+      ...(appliedBounds ? { appliedBounds } : {}),
+      ...(typeof obj.url === "string" ? { url: obj.url } : {}),
+      ...(typeof obj.app === "string" ? { app: obj.app } : {}),
+    };
+  }
+
+  async inspect(params: DesktopHelperInspectParams): Promise<DesktopHelperInspectResult> {
+    const raw = await this.#call("inspect", {
+      action: params.action,
+      ...(params.windowId !== undefined ? { windowId: params.windowId } : {}),
+      ...(params.pid !== undefined ? { pid: params.pid } : {}),
+      ...(params.appName !== undefined ? { appName: params.appName } : {}),
+      ...(params.title !== undefined ? { title: params.title } : {}),
+      ...(params.maxDepth !== undefined ? { maxDepth: params.maxDepth } : {}),
+      ...(params.maxNodes !== undefined ? { maxNodes: params.maxNodes } : {}),
+      ...(params.query !== undefined ? { query: params.query } : {}),
+      ...(params.elementPath !== undefined ? { elementPath: params.elementPath } : {}),
+      ...(params.expectedRole !== undefined ? { expectedRole: params.expectedRole } : {}),
+      ...(params.expectedTitle !== undefined ? { expectedTitle: params.expectedTitle } : {}),
+      ...(params.value !== undefined ? { value: params.value } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    const window = isRecord(obj.window) ? parseHelperWindowInfo(obj.window) : undefined;
+    const nodes = Array.isArray(obj.nodes)
+      ? obj.nodes.map(parseHelperInspectNode).filter((n): n is DesktopHelperInspectNode => n !== undefined)
+      : undefined;
+    return {
+      ...(typeof obj.ok === "boolean" ? { ok: obj.ok } : {}),
+      ...(typeof obj.action === "string" ? { action: obj.action } : {}),
+      ...(window ? { window } : {}),
+      ...(typeof obj.dialogScoped === "boolean" ? { dialogScoped: obj.dialogScoped } : {}),
+      ...(typeof obj.truncated === "boolean" ? { truncated: obj.truncated } : {}),
+      ...(nodes ? { nodes } : {}),
+      ...(typeof obj.path === "string" ? { path: obj.path } : {}),
+      ...(typeof obj.role === "string" ? { role: obj.role } : {}),
+      ...(typeof obj.title === "string" ? { title: obj.title } : {}),
+    };
+  }
+
+  async annotate(params: DesktopHelperAnnotateParams): Promise<DesktopHelperAnnotateResult> {
+    const raw = await this.#call("annotate", {
+      ...(params.displayId !== undefined ? { displayId: params.displayId } : {}),
+      ...(params.clear !== undefined ? { clear: params.clear } : {}),
+      ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      ...(params.shapes !== undefined ? { shapes: params.shapes } : {}),
+    });
+    const obj = isRecord(raw) ? raw : {};
+    return {
+      ok: obj.ok !== false,
+      displayId: typeof obj.displayId === "string" ? obj.displayId : (params.displayId ?? "primary"),
+      shapesCount: typeof obj.shapesCount === "number" ? Math.max(0, Math.round(obj.shapesCount)) : 0,
+      cleared: obj.cleared === true,
+      ttlMs: typeof obj.ttlMs === "number" ? Math.max(0, Math.round(obj.ttlMs)) : 0,
+      captureExcluded: obj.captureExcluded !== false,
     };
   }
 

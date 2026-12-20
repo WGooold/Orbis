@@ -40,6 +40,7 @@
 #include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <oleacc.h>
 
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
@@ -56,6 +57,7 @@ using std::min;
 #include <fcntl.h>
 #include <io.h>
 
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -66,6 +68,7 @@ using std::min;
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <iomanip>
 #include <map>
 #include <memory>
@@ -4044,12 +4047,223 @@ std::optional<MappedWinKey> mapWinVirtualKey(const std::string& rawKey) {
         return MappedWinKey{VK_LWIN, false, true};
     }
     if (k == "metaright") return MappedWinKey{VK_RWIN, false, true};
-    for (int f = 1; f <= 12; ++f) {
+    for (int f = 1; f <= 24; ++f) {
         if (k == "f" + std::to_string(f)) {
             return MappedWinKey{static_cast<WORD>(VK_F1 + (f - 1)), false, false};
         }
     }
+    if (k == "scrolllock" || k == "scroll_lock") return MappedWinKey{VK_SCROLL, false, false};
+    if (k == "pause") return MappedWinKey{VK_PAUSE, false, false};
+    if (k == "numlock" || k == "num_lock") return MappedWinKey{VK_NUMLOCK, false, true};
+    for (int n = 0; n <= 9; ++n) {
+        if (k == "numpad" + std::to_string(n)) {
+            return MappedWinKey{static_cast<WORD>(VK_NUMPAD0 + n), false, false};
+        }
+    }
+    if (k == "numpadmultiply" || k == "multiply") return MappedWinKey{VK_MULTIPLY, false, false};
+    if (k == "numpadadd" || k == "add") return MappedWinKey{VK_ADD, false, false};
+    if (k == "numpadsubtract" || k == "subtract") return MappedWinKey{VK_SUBTRACT, false, false};
+    if (k == "numpaddecimal" || k == "decimal") return MappedWinKey{VK_DECIMAL, false, false};
+    if (k == "numpaddivide" || k == "divide") return MappedWinKey{VK_DIVIDE, false, true};
+    if (k == "numpadenter") return MappedWinKey{VK_RETURN, false, true};
+    if (k == "volumeup" || k == "volume_up") return MappedWinKey{VK_VOLUME_UP, false, true};
+    if (k == "volumedown" || k == "volume_down") return MappedWinKey{VK_VOLUME_DOWN, false, true};
+    if (k == "volumemute" || k == "volume_mute" || k == "mute") return MappedWinKey{VK_VOLUME_MUTE, false, true};
+    if (k == "mediaplaypause" || k == "media_play_pause") return MappedWinKey{VK_MEDIA_PLAY_PAUSE, false, true};
+    if (k == "medianext" || k == "media_next") return MappedWinKey{VK_MEDIA_NEXT_TRACK, false, true};
+    if (k == "mediaprevious" || k == "media_previous") return MappedWinKey{VK_MEDIA_PREV_TRACK, false, true};
+    if (k == "mediastop" || k == "media_stop") return MappedWinKey{VK_MEDIA_STOP, false, true};
+    if (k == "contextmenu" || k == "menu" || k == "apps") return MappedWinKey{VK_APPS, false, true};
     return std::nullopt;
+}
+
+constexpr ULONG_PTR kOrbisExtraInfoTag = static_cast<ULONG_PTR>(0x4F524253ULL); // "ORBS"
+static std::atomic<uint64_t> gLastInjectedTickMs{0};
+
+int getPhysicalInputIdleMs() {
+    LASTINPUTINFO lii{};
+    lii.cbSize = sizeof(lii);
+    if (!GetLastInputInfo(&lii)) return 3'600'000;
+    const DWORD nowTick = GetTickCount();
+    const DWORD rawIdle = nowTick - lii.dwTime;
+    const uint64_t lastInj = gLastInjectedTickMs.load(std::memory_order_relaxed);
+    if (lastInj > 0) {
+        const uint64_t now64 = GetTickCount64();
+        const int64_t sinceInj = static_cast<int64_t>(now64 >= lastInj ? (now64 - lastInj) : 0);
+        if (std::abs(static_cast<int64_t>(rawIdle) - sinceInj) <= 110) {
+            return static_cast<int>(std::max<int64_t>(rawIdle, 5000));
+        }
+    }
+    return static_cast<int>(std::min<DWORD>(rawIdle, 3'600'000));
+}
+
+// ── Windows UIPI Silent-Drop Probe (nnDesk win_sendinput_uipi.rs + CrossDesk pattern) ──
+
+struct WinProcPrivilege {
+    DWORD integrityRid = 0x2000; // Medium default
+    bool uiAccess = false;
+    bool valid = false;
+};
+
+WinProcPrivilege queryProcessTokenPrivilege(HANDLE hProcess) {
+    WinProcPrivilege out{};
+    HANDLE hToken = nullptr;
+    if (!OpenProcessToken(hProcess, TOKEN_QUERY, &hToken) || !hToken) {
+        return out;
+    }
+    alignas(TOKEN_MANDATORY_LABEL) BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+    DWORD retLen = 0;
+    if (GetTokenInformation(hToken, TokenIntegrityLevel, buf, sizeof(buf), &retLen)) {
+        const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf);
+        if (tml->Label.Sid && IsValidSid(tml->Label.Sid)) {
+            const UCHAR count = *GetSidSubAuthorityCount(tml->Label.Sid);
+            if (count > 0) {
+                out.integrityRid = *GetSidSubAuthority(tml->Label.Sid, count - 1);
+                out.valid = true;
+            }
+        }
+    }
+    DWORD uiAcc = 0;
+    DWORD uiLen = 0;
+    if (GetTokenInformation(hToken, TokenUIAccess, &uiAcc, sizeof(uiAcc), &uiLen)) {
+        out.uiAccess = (uiAcc != 0);
+    }
+    CloseHandle(hToken);
+    return out;
+}
+
+const WinProcPrivilege& getSelfPrivilege() {
+    static const WinProcPrivilege kSelf = queryProcessTokenPrivilege(GetCurrentProcess());
+    return kSelf;
+}
+
+bool isHwndBlockedByUipi(HWND hwnd) {
+    if (!hwnd) return false;
+    const auto& self = getSelfPrivilege();
+    if (!self.valid || self.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID || self.uiAccess) {
+        return false;
+    }
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(root, &pid) || pid == 0 || pid == GetCurrentProcessId()) {
+        return false;
+    }
+
+    struct CacheEntry {
+        DWORD pid = 0;
+        bool blocked = false;
+        uint64_t expiresMs = 0;
+    };
+    static std::mutex sCacheMu;
+    static std::array<CacheEntry, 32> sCache{};
+    static size_t sCursor = 0;
+
+    const uint64_t nowMs = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lock(sCacheMu);
+        for (const auto& e : sCache) {
+            if (e.pid == pid && nowMs < e.expiresMs) {
+                return e.blocked;
+            }
+        }
+    }
+
+    bool blocked = false;
+    uint64_t ttlMs = 5000;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        if (GetLastError() == ERROR_ACCESS_DENIED) {
+            blocked = true;
+        }
+        ttlMs = 600;
+    } else {
+        const auto target = queryProcessTokenPrivilege(hProc);
+        CloseHandle(hProc);
+        if (!target.valid) {
+            if (GetLastError() == ERROR_ACCESS_DENIED) blocked = true;
+            ttlMs = 600;
+        } else if (target.integrityRid > self.integrityRid ||
+                   (target.integrityRid == self.integrityRid && target.uiAccess && !self.uiAccess)) {
+            blocked = true;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(sCacheMu);
+        sCache[sCursor++ % sCache.size()] = CacheEntry{pid, blocked, nowMs + ttlMs};
+    }
+    return blocked;
+}
+
+bool isDualUipiBlocked(const POINT* mouseTarget) {
+    const auto& self = getSelfPrivilege();
+    if (!self.valid || self.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID || self.uiAccess) {
+        return false;
+    }
+    if (mouseTarget != nullptr) {
+        HWND hit = WindowFromPoint(*mouseTarget);
+        if (hit && isHwndBlockedByUipi(hit)) return true;
+    }
+    HWND fg = GetForegroundWindow();
+    if (fg && isHwndBlockedByUipi(fg)) return true;
+    return false;
+}
+
+// Dynamic oleacc.dll loader (zero extra link flags required for MinGW / CMake)
+using FnAccessibleObjectFromWindow = HRESULT(WINAPI*)(HWND, DWORD, REFIID, void**);
+using FnAccessibleChildren = HRESULT(WINAPI*)(IAccessible*, LONG, LONG, VARIANT*, LONG*);
+
+struct OleAccApi {
+    FnAccessibleObjectFromWindow fromWindow = nullptr;
+    FnAccessibleChildren children = nullptr;
+};
+
+const OleAccApi& getOleAccApi() {
+    static const OleAccApi kApi = []() {
+        OleAccApi api{};
+        HMODULE mod = LoadLibraryW(L"oleacc.dll");
+        if (mod) {
+            api.fromWindow = reinterpret_cast<FnAccessibleObjectFromWindow>(GetProcAddress(mod, "AccessibleObjectFromWindow"));
+            api.children = reinterpret_cast<FnAccessibleChildren>(GetProcAddress(mod, "AccessibleChildren"));
+        }
+        return api;
+    }();
+    return kApi;
+}
+
+bool isWinFocusedPasswordField() {
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (!GetGUIThreadInfo(0, &gti) || !gti.hwndFocus) {
+        return false;
+    }
+    const LONG style = GetWindowLongW(gti.hwndFocus, GWL_STYLE);
+    if ((style & ES_PASSWORD) != 0) {
+        return true;
+    }
+    DWORD_PTR pwdChar = 0;
+    if (SendMessageTimeoutW(gti.hwndFocus, EM_GETPASSWORDCHAR, 0, 0, SMTO_ABORTIFHUNG, 40, &pwdChar) && pwdChar != 0) {
+        return true;
+    }
+    const auto& accApi = getOleAccApi();
+    if (accApi.fromWindow) {
+        ComPtr<IAccessible> acc;
+        if (SUCCEEDED(accApi.fromWindow(gti.hwndFocus, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible, reinterpret_cast<void**>(acc.put()))) && acc) {
+            VARIANT varSelf{};
+            varSelf.vt = VT_I4;
+            varSelf.lVal = CHILDID_SELF;
+            VARIANT varState{};
+            VariantInit(&varState);
+            if (SUCCEEDED(acc->get_accState(varSelf, &varState)) && varState.vt == VT_I4) {
+                const bool prot = (varState.lVal & STATE_SYSTEM_PROTECTED) != 0;
+                VariantClear(&varState);
+                if (prot) return true;
+            }
+            VariantClear(&varState);
+        }
+    }
+    return false;
 }
 
 void appendVkInput(std::vector<INPUT>& batch, WORD vk, bool extended, bool keyUp) {
@@ -4058,6 +4272,7 @@ void appendVkInput(std::vector<INPUT>& batch, WORD vk, bool extended, bool keyUp
     in.ki.wVk = vk;
     in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
     in.ki.dwFlags = (keyUp ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
+    in.ki.dwExtraInfo = kOrbisExtraInfoTag;
     batch.push_back(in);
 }
 
@@ -4081,19 +4296,43 @@ static std::atomic<uint8_t> gHeldMouseButtonsMask{0};
 constexpr uint8_t kHeldMouseLeft = 0x01;
 constexpr uint8_t kHeldMouseRight = 0x02;
 constexpr uint8_t kHeldMouseMiddle = 0x04;
+static std::mutex gHeldKeysMu;
+static std::vector<std::pair<WORD, bool>> gHeldVirtualKeys;
+
+void trackHeldKeyDown(WORD vk, bool extended) {
+    std::lock_guard<std::mutex> lock(gHeldKeysMu);
+    for (const auto& p : gHeldVirtualKeys) {
+        if (p.first == vk) return;
+    }
+    gHeldVirtualKeys.emplace_back(vk, extended);
+}
+
+void trackHeldKeyUp(WORD vk) {
+    std::lock_guard<std::mutex> lock(gHeldKeysMu);
+    gHeldVirtualKeys.erase(
+        std::remove_if(gHeldVirtualKeys.begin(), gHeldVirtualKeys.end(), [&](const auto& p) { return p.first == vk; }),
+        gHeldVirtualKeys.end());
+}
 
 void sendInputWithDesktopRetry(std::vector<INPUT>& batch) {
     if (batch.empty()) return;
+    gLastInjectedTickMs.store(GetTickCount64(), std::memory_order_relaxed);
     UINT sent = SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
     if (sent == 0) {
         syncThreadInputDesktop(true);
+        gLastInjectedTickMs.store(GetTickCount64(), std::memory_order_relaxed);
         SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
     }
 }
 
 void releaseHeldMouseButtons() {
     const uint8_t held = gHeldMouseButtonsMask.exchange(0);
-    if (held == 0) return;
+    std::vector<std::pair<WORD, bool>> heldKeys;
+    {
+        std::lock_guard<std::mutex> lock(gHeldKeysMu);
+        heldKeys.swap(gHeldVirtualKeys);
+    }
+    if (held == 0 && heldKeys.empty()) return;
     if (!syncThreadInputDesktop(false)) {
         syncThreadInputDesktop(true);
     }
@@ -4102,11 +4341,15 @@ void releaseHeldMouseButtons() {
         INPUT m{};
         m.type = INPUT_MOUSE;
         m.mi.dwFlags = flag;
+        m.mi.dwExtraInfo = kOrbisExtraInfoTag;
         batch.push_back(m);
     };
     if (held & kHeldMouseLeft) pushRelease(MOUSEEVENTF_LEFTUP);
     if (held & kHeldMouseRight) pushRelease(MOUSEEVENTF_RIGHTUP);
     if (held & kHeldMouseMiddle) pushRelease(MOUSEEVENTF_MIDDLEUP);
+    for (auto it = heldKeys.rbegin(); it != heldKeys.rend(); ++it) {
+        appendVkInput(batch, it->first, it->second, true);
+    }
     sendInputWithDesktopRetry(batch);
 }
 
@@ -4121,6 +4364,7 @@ void injectUnicodeText(const std::string& utf8) {
         down.ki.wVk = 0;
         down.ki.wScan = static_cast<WORD>(unit);
         down.ki.dwFlags = KEYEVENTF_UNICODE;
+        down.ki.dwExtraInfo = kOrbisExtraInfoTag;
         batch.push_back(down);
 
         INPUT up = down;
@@ -4227,18 +4471,27 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             }
 
             const auto [absX, absY] = toVirtualAbs(targetPhysX, targetPhysY);
+            const POINT hitPt{static_cast<LONG>(std::lround(targetPhysX)), static_cast<LONG>(std::lround(targetPhysY))};
+            if (isDualUipiBlocked(&hitPt)) {
+                outError = "uipi_permission_denied";
+                return false;
+            }
             const auto mods = parseModifiers(ev.find("modifiers"));
             std::vector<INPUT> batch;
             for (const auto& [vk, ext] : mods) appendVkInput(batch, vk, ext, false);
 
-            auto pushMouse = [&](DWORD flags, DWORD mouseData = 0) {
+            auto pushMouseAt = [&](LONG mx, LONG my, DWORD flags, DWORD mouseData = 0) {
                 INPUT m{};
                 m.type = INPUT_MOUSE;
-                m.mi.dx = absX;
-                m.mi.dy = absY;
+                m.mi.dx = mx;
+                m.mi.dy = my;
                 m.mi.mouseData = mouseData;
                 m.mi.dwFlags = flags;
+                m.mi.dwExtraInfo = kOrbisExtraInfoTag;
                 batch.push_back(m);
+            };
+            auto pushMouse = [&](DWORD flags, DWORD mouseData = 0) {
+                pushMouseAt(absX, absY, flags, mouseData);
             };
 
             constexpr DWORD kAbsFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
@@ -4264,6 +4517,48 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 pushMouse(downFlag);
                 pushMouse(upFlag);
                 gHeldMouseButtonsMask.fetch_and(static_cast<uint8_t>(~buttonBit));
+            } else if (action == "drag") {
+                double endPhysX = targetPhysX;
+                double endPhysY = targetPhysY;
+                const auto* enx = ev.find("endNormX");
+                const auto* eny = ev.find("endNormY");
+                if (enx && eny && enx->isNumber() && eny->isNumber()) {
+                    const std::string edid = ev.find("endDisplayId")
+                        ? ev.find("endDisplayId")->asString()
+                        : (ev.find("displayId") ? ev.find("displayId")->asString() : "");
+                    const DisplayInfo* edisp = resolveDisplay(edid, displays);
+                    if (edisp) {
+                        endPhysX = edisp->physLeft + (std::clamp(enx->asDouble(), 0.0, 1000.0) / 1000.0) * std::max(1, edisp->physicalWidth - 1);
+                        endPhysY = edisp->physTop + (std::clamp(eny->asDouble(), 0.0, 1000.0) / 1000.0) * std::max(1, edisp->physicalHeight - 1);
+                    }
+                }
+                const int durationMs = std::clamp(ev.find("durationMs") ? ev.find("durationMs")->asInt(160) : 160, 24, 5000);
+                const int steps = std::clamp(ev.find("steps") ? ev.find("steps")->asInt(std::max(6, durationMs / 16)) : std::max(6, durationMs / 16), 4, 48);
+                const int stepSleepMs = std::max(2, durationMs / steps);
+
+                pushMouse(kAbsFlags);
+                pushMouse(downFlag);
+                gHeldMouseButtonsMask.fetch_or(buttonBit);
+                sendInputWithDesktopRetry(batch);
+                batch.clear();
+                std::this_thread::sleep_for(std::chrono::milliseconds(12));
+
+                for (int s = 1; s <= steps; ++s) {
+                    const double t = static_cast<double>(s) / static_cast<double>(steps);
+                    const double ix = targetPhysX + (endPhysX - targetPhysX) * t;
+                    const double iy = targetPhysY + (endPhysY - targetPhysY) * t;
+                    const auto [iax, iay] = toVirtualAbs(ix, iy);
+                    pushMouseAt(iax, iay, kAbsFlags);
+                    sendInputWithDesktopRetry(batch);
+                    batch.clear();
+                    if (s < steps) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(stepSleepMs));
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                const auto [eax, eay] = toVirtualAbs(endPhysX, endPhysY);
+                pushMouseAt(eax, eay, upFlag);
+                gHeldMouseButtonsMask.fetch_and(static_cast<uint8_t>(~buttonBit));
             } else if (action == "scroll") {
                 if (hasPositionMove) pushMouse(kAbsFlags);
                 const int sy = ev.find("scrollY") ? ev.find("scrollY")->asInt(0) : 0;
@@ -4280,6 +4575,10 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
             sendInputWithDesktopRetry(batch);
             ++outApplied;
         } else if (kind == "key") {
+            if (isDualUipiBlocked(nullptr)) {
+                outError = "uipi_permission_denied";
+                return false;
+            }
             const std::string action = ev.find("action") ? ev.find("action")->asString() : "";
             const std::string key = ev.find("key") ? ev.find("key")->asString() : "";
             if (key.empty()) continue;
@@ -4294,12 +4593,18 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 }
                 std::vector<INPUT> batch;
                 if (action == "down") {
-                    for (const auto& [vk, ext] : mods) appendVkInput(batch, vk, ext, false);
+                    for (const auto& [vk, ext] : mods) {
+                        appendVkInput(batch, vk, ext, false);
+                        trackHeldKeyDown(vk, ext);
+                    }
                     appendVkInput(batch, mapped->vk, mapped->extended, false);
+                    trackHeldKeyDown(mapped->vk, mapped->extended);
                 } else if (action == "up") {
                     appendVkInput(batch, mapped->vk, mapped->extended, true);
+                    trackHeldKeyUp(mapped->vk);
                     for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
                         appendVkInput(batch, it->first, it->second, true);
+                        trackHeldKeyUp(it->first);
                     }
                 } else if (action == "press") {
                     for (const auto& [vk, ext] : mods) appendVkInput(batch, vk, ext, false);
@@ -4318,6 +4623,15 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 ++outApplied;
             }
         } else if (kind == "text") {
+            if (isDualUipiBlocked(nullptr)) {
+                outError = "uipi_permission_denied";
+                return false;
+            }
+            const bool allowSecure = ev.find("allowSecureField") ? ev.find("allowSecureField")->asBool(false) : false;
+            if (!allowSecure && isWinFocusedPasswordField()) {
+                outError = "secure_field_refused";
+                return false;
+            }
             const std::string text = ev.find("text") ? ev.find("text")->asString() : "";
             if (!text.empty()) {
                 injectUnicodeText(text);
@@ -4509,6 +4823,1151 @@ int runSelfTestEncode() {
     return 0;
 }
 
+// ── Windows Cursor Composite, Window Manager, MSAA Accessibility & Skydive Overlay ──
+
+std::string formatHex64(uint64_t val) {
+    char buf[24]{};
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(val));
+    return std::string(buf);
+}
+
+void compositeWin32CursorIntoBgra(
+    std::vector<uint8_t>& bgra,
+    int dstW,
+    int dstH,
+    int srcPhysX,
+    int srcPhysY,
+    int srcPhysW,
+    int srcPhysH) {
+    if (bgra.size() < static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4 ||
+        srcPhysW <= 0 || srcPhysH <= 0 || dstW <= 0 || dstH <= 0) {
+        return;
+    }
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || (ci.flags & CURSOR_SHOWING) == 0 || !ci.hCursor) {
+        return;
+    }
+    ICONINFO ii{};
+    int hotX = 0;
+    int hotY = 0;
+    if (GetIconInfo(ci.hCursor, &ii)) {
+        hotX = static_cast<int>(ii.xHotspot);
+        hotY = static_cast<int>(ii.yHotspot);
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    }
+    const double scaleX = static_cast<double>(dstW) / static_cast<double>(srcPhysW);
+    const double scaleY = static_cast<double>(dstH) / static_cast<double>(srcPhysH);
+    const int drawX = static_cast<int>(std::lround((ci.ptScreenPos.x - hotX - srcPhysX) * scaleX));
+    const int drawY = static_cast<int>(std::lround((ci.ptScreenPos.y - hotY - srcPhysY) * scaleY));
+    const int curW = std::max(12, static_cast<int>(std::lround(GetSystemMetrics(SM_CXCURSOR) * scaleX)));
+    const int curH = std::max(12, static_cast<int>(std::lround(GetSystemMetrics(SM_CYCURSOR) * scaleY)));
+    if (drawX + curW < 0 || drawY + curH < 0 || drawX >= dstW || drawY >= dstH) {
+        return;
+    }
+
+    HDC screenDc = GetDC(nullptr);
+    if (!screenDc) return;
+    HDC memDc = CreateCompatibleDC(screenDc);
+    if (!memDc) {
+        ReleaseDC(nullptr, screenDc);
+        return;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = dstW;
+    bmi.bmiHeader.biHeight = -dstH;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib && bits) {
+        std::memcpy(bits, bgra.data(), bgra.size());
+        HGDIOBJ old = SelectObject(memDc, dib);
+        DrawIconEx(memDc, drawX, drawY, ci.hCursor, curW, curH, 0, nullptr, DI_NORMAL);
+        std::memcpy(bgra.data(), bits, bgra.size());
+        for (size_t i = 3; i < bgra.size(); i += 4) bgra[i] = 0xFF;
+        SelectObject(memDc, old);
+    }
+    if (dib) DeleteObject(dib);
+    DeleteDC(memDc);
+    ReleaseDC(nullptr, screenDc);
+}
+
+bool isWinWindowCloaked(HWND hwnd) {
+    using FnDwmGetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
+    static const FnDwmGetWindowAttribute sDwmGetAttr = []() -> FnDwmGetWindowAttribute {
+        HMODULE mod = LoadLibraryW(L"dwmapi.dll");
+        return mod ? reinterpret_cast<FnDwmGetWindowAttribute>(GetProcAddress(mod, "DwmGetWindowAttribute")) : nullptr;
+    }();
+    if (!sDwmGetAttr) return false;
+    DWORD cloaked = 0;
+    constexpr DWORD kDwmwaCloaked = 14;
+    if (SUCCEEDED(sDwmGetAttr(hwnd, kDwmwaCloaked, &cloaked, sizeof(cloaked)))) {
+        return cloaked != 0;
+    }
+    return false;
+}
+
+std::string toLowerAscii(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+struct WinWindowRecord {
+    HWND hwnd = nullptr;
+    std::string windowId;
+    DWORD pid = 0;
+    std::string appName;
+    std::string exePath;
+    std::string title;
+    std::string displayId;
+    int logicalX = 0;
+    int logicalY = 0;
+    int logicalW = 0;
+    int logicalH = 0;
+    bool isFocused = false;
+    bool isMinimized = false;
+
+    JsonValue toJson() const {
+        JsonValue::Object b;
+        b["x"] = logicalX;
+        b["y"] = logicalY;
+        b["width"] = logicalW;
+        b["height"] = logicalH;
+
+        JsonValue::Object obj;
+        obj["windowId"] = windowId;
+        obj["pid"] = static_cast<int64_t>(pid);
+        obj["appName"] = appName;
+        if (!exePath.empty()) obj["exePath"] = exePath;
+        obj["title"] = title;
+        if (!displayId.empty()) obj["displayId"] = displayId;
+        obj["bounds"] = JsonValue(std::move(b));
+        obj["isFocused"] = isFocused;
+        obj["isMinimized"] = isMinimized;
+        return JsonValue(std::move(obj));
+    }
+};
+
+std::vector<WinWindowRecord> enumerateWinWindows(bool includeMinimized) {
+    syncThreadInputDesktop();
+    const auto displays = enumerateDisplaysCached(false);
+    const HWND fg = GetForegroundWindow();
+    const DWORD selfPid = GetCurrentProcessId();
+
+    struct EnumCtx {
+        const std::vector<DisplayInfo>* displays;
+        HWND fg;
+        DWORD selfPid;
+        bool includeMinimized;
+        std::vector<WinWindowRecord> out;
+    } ctx{&displays, fg, selfPid, includeMinimized, {}};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            auto& c = *reinterpret_cast<EnumCtx*>(lParam);
+            if (c.out.size() >= 128) return FALSE;
+            if (!IsWindowVisible(hwnd)) return TRUE;
+            if (isWinWindowCloaked(hwnd)) return TRUE;
+            const LONG exStyle = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return TRUE;
+            if (GetWindow(hwnd, GW_OWNER) != nullptr && (exStyle & WS_EX_APPWINDOW) == 0) return TRUE;
+
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == 0 || pid == c.selfPid) return TRUE;
+
+            const bool iconic = IsIconic(hwnd) != FALSE;
+            if (iconic && !c.includeMinimized) return TRUE;
+
+            RECT rc{};
+            if (!GetWindowRect(hwnd, &rc)) return TRUE;
+            const int pw = rc.right - rc.left;
+            const int ph = rc.bottom - rc.top;
+            if (!iconic && (pw < 32 || ph < 24)) return TRUE;
+
+            wchar_t titleBuf[512]{};
+            const int tLen = GetWindowTextW(hwnd, titleBuf, 511);
+            std::string title = tLen > 0 ? wideToUtf8(std::wstring(titleBuf, tLen)) : "";
+
+            std::string exePath;
+            std::string appName;
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+            if (hProc) {
+                wchar_t pathBuf[1024]{};
+                DWORD pathLen = 1023;
+                if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &pathLen) && pathLen > 0) {
+                    exePath = wideToUtf8(std::wstring(pathBuf, pathLen));
+                    const size_t slash = exePath.find_last_of("\\/");
+                    appName = (slash != std::string::npos) ? exePath.substr(slash + 1) : exePath;
+                }
+                CloseHandle(hProc);
+            }
+            if (title.empty() && appName.empty()) return TRUE;
+
+            const DisplayInfo* disp = nullptr;
+            const int cx = (rc.left + rc.right) / 2;
+            const int cy = (rc.top + rc.bottom) / 2;
+            for (const auto& d : *c.displays) {
+                if (cx >= d.physLeft && cx < d.physLeft + d.physicalWidth &&
+                    cy >= d.physTop && cy < d.physTop + d.physicalHeight) {
+                    disp = &d;
+                    break;
+                }
+            }
+            if (!disp && !c.displays->empty()) disp = &(*c.displays)[0];
+
+            WinWindowRecord rec;
+            rec.hwnd = hwnd;
+            rec.windowId = std::to_string(reinterpret_cast<uintptr_t>(hwnd));
+            rec.pid = pid;
+            rec.appName = appName;
+            rec.exePath = exePath;
+            rec.title = title;
+            rec.isFocused = (hwnd == c.fg);
+            rec.isMinimized = iconic;
+            if (disp && disp->scaleFactor > 0.0) {
+                rec.displayId = disp->id;
+                rec.logicalX = disp->originX + static_cast<int>(std::lround((rc.left - disp->physLeft) / disp->scaleFactor));
+                rec.logicalY = disp->originY + static_cast<int>(std::lround((rc.top - disp->physTop) / disp->scaleFactor));
+                rec.logicalW = std::max(1, static_cast<int>(std::lround(pw / disp->scaleFactor)));
+                rec.logicalH = std::max(1, static_cast<int>(std::lround(ph / disp->scaleFactor)));
+            } else {
+                rec.logicalX = rc.left;
+                rec.logicalY = rc.top;
+                rec.logicalW = std::max(1, pw);
+                rec.logicalH = std::max(1, ph);
+            }
+            c.out.push_back(std::move(rec));
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.out;
+}
+
+const WinWindowRecord* matchWinWindow(const JsonValue& params, const std::vector<WinWindowRecord>& windows) {
+    std::string reqId;
+    if (const auto* wid = params.find("windowId")) {
+        reqId = wid->isString() ? wid->asString() : (wid->isNumber() ? std::to_string(static_cast<uint64_t>(wid->asDouble())) : "");
+    }
+    const int reqPid = params.find("pid") ? params.find("pid")->asInt(0) : 0;
+    const std::string reqApp = params.find("appName") ? toLowerAscii(params.find("appName")->asString()) : "";
+    const std::string reqTitle = params.find("title") ? toLowerAscii(params.find("title")->asString()) : "";
+
+    if (!reqId.empty()) {
+        for (const auto& w : windows) {
+            if (w.windowId == reqId) return &w;
+        }
+    }
+    for (const auto& w : windows) {
+        if (reqPid > 0 && static_cast<int>(w.pid) != reqPid) continue;
+        if (!reqApp.empty() && toLowerAscii(w.appName).find(reqApp) == std::string::npos &&
+            toLowerAscii(w.exePath).find(reqApp) == std::string::npos) {
+            continue;
+        }
+        if (!reqTitle.empty() && toLowerAscii(w.title).find(reqTitle) == std::string::npos &&
+            toLowerAscii(w.appName).find(reqTitle) == std::string::npos) {
+            continue;
+        }
+        if (reqPid > 0 || !reqApp.empty() || !reqTitle.empty()) {
+            return &w;
+        }
+    }
+    return nullptr;
+}
+
+bool dynamicShellExecuteOpen(const std::wstring& target) {
+    using FnShellExecuteW = HINSTANCE(WINAPI*)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
+    static const FnShellExecuteW sShellExec = []() -> FnShellExecuteW {
+        HMODULE mod = LoadLibraryW(L"shell32.dll");
+        return mod ? reinterpret_cast<FnShellExecuteW>(GetProcAddress(mod, "ShellExecuteW")) : nullptr;
+    }();
+    if (!sShellExec) return false;
+    const auto res = reinterpret_cast<INT_PTR>(sShellExec(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    return res > 32;
+}
+
+bool handleWinWindowsCommand(const JsonValue& params, JsonValue& outResult, std::string& outError) {
+    const std::string action = toLowerAscii(params.find("action") ? params.find("action")->asString("list") : "list");
+    if (action == "list") {
+        const bool incMin = params.find("includeMinimized") ? params.find("includeMinimized")->asBool(false) : false;
+        const auto wins = enumerateWinWindows(incMin);
+        JsonValue::Array arr;
+        for (const auto& w : wins) arr.push_back(w.toJson());
+        JsonValue::Object res;
+        res["windows"] = JsonValue(std::move(arr));
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+    if (action == "open_url") {
+        const std::string url = params.find("url") ? params.find("url")->asString() : "";
+        const std::string lower = toLowerAscii(url);
+        if (lower.rfind("http://", 0) != 0 && lower.rfind("https://", 0) != 0) {
+            outError = "invalid_http_url";
+            return false;
+        }
+        if (!dynamicShellExecuteOpen(utf8ToWide(url))) {
+            outError = "open_url_failed";
+            return false;
+        }
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["action"] = "open_url";
+        res["url"] = url;
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+    if (action == "launch_app") {
+        const std::string app = params.find("app") ? params.find("app")->asString() : "";
+        if (app.empty()) {
+            outError = "invalid_app_target";
+            return false;
+        }
+        if (!dynamicShellExecuteOpen(utf8ToWide(app))) {
+            outError = "launch_app_failed";
+            return false;
+        }
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["action"] = "launch_app";
+        res["app"] = app;
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+
+    const auto wins = enumerateWinWindows(true);
+    const WinWindowRecord* target = matchWinWindow(params, wins);
+    if (!target || !target->hwnd) {
+        outError = "window_not_found";
+        return false;
+    }
+    if (isHwndBlockedByUipi(target->hwnd)) {
+        outError = "uipi_permission_denied";
+        return false;
+    }
+
+    if (action == "activate" || action == "restore") {
+        if (IsIconic(target->hwnd)) {
+            ShowWindow(target->hwnd, SW_RESTORE);
+        } else {
+            ShowWindow(target->hwnd, SW_SHOW);
+        }
+        HWND fg = GetForegroundWindow();
+        const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        const DWORD curThread = GetCurrentThreadId();
+        bool attached = false;
+        if (fgThread != 0 && fgThread != curThread) {
+            attached = AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+        }
+        BringWindowToTop(target->hwnd);
+        SetForegroundWindow(target->hwnd);
+        if (attached) {
+            AttachThreadInput(curThread, fgThread, FALSE);
+        }
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["action"] = action;
+        res["window"] = target->toJson();
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+    if (action == "minimize") {
+        ShowWindow(target->hwnd, SW_MINIMIZE);
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["action"] = "minimize";
+        res["window"] = target->toJson();
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+    if (action == "close") {
+        PostMessageW(target->hwnd, WM_CLOSE, 0, 0);
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["action"] = "close";
+        res["window"] = target->toJson();
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+    if (action == "move_resize") {
+        const auto* b = params.find("bounds");
+        if (!b || !b->isObject()) {
+            outError = "invalid_bounds";
+            return false;
+        }
+        const auto displays = enumerateDisplaysCached(false);
+        const DisplayInfo* disp = resolveDisplay(target->displayId, displays);
+        const double sf = (disp && disp->scaleFactor > 0.0) ? disp->scaleFactor : 1.0;
+        const int lx = b->find("x") ? b->find("x")->asInt(target->logicalX) : target->logicalX;
+        const int ly = b->find("y") ? b->find("y")->asInt(target->logicalY) : target->logicalY;
+        const int lw = std::max(64, b->find("width") ? b->find("width")->asInt(target->logicalW) : target->logicalW);
+        const int lh = std::max(48, b->find("height") ? b->find("height")->asInt(target->logicalH) : target->logicalH);
+        const int px = disp ? (disp->physLeft + static_cast<int>(std::lround((lx - disp->originX) * sf))) : lx;
+        const int py = disp ? (disp->physTop + static_cast<int>(std::lround((ly - disp->originY) * sf))) : ly;
+        const int pw = std::max(64, static_cast<int>(std::lround(lw * sf)));
+        const int ph = std::max(48, static_cast<int>(std::lround(lh * sf)));
+        if (!SetWindowPos(target->hwnd, nullptr, px, py, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE)) {
+            outError = "window_action_failed";
+            return false;
+        }
+        JsonValue::Object applied;
+        applied["x"] = lx;
+        applied["y"] = ly;
+        applied["width"] = lw;
+        applied["height"] = lh;
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["action"] = "move_resize";
+        res["window"] = target->toJson();
+        res["appliedBounds"] = JsonValue(std::move(applied));
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+    outError = "unsupported_window_action";
+    return false;
+}
+
+std::string bstrToUtf8AndFree(BSTR b) {
+    if (!b) return "";
+    const UINT len = SysStringLen(b);
+    std::string out = len > 0 ? wideToUtf8(std::wstring(b, len)) : "";
+    SysFreeString(b);
+    return out;
+}
+
+std::string accRoleToName(LONG roleId) {
+    switch (roleId) {
+        case ROLE_SYSTEM_WINDOW: return "Window";
+        case ROLE_SYSTEM_DIALOG: return "Dialog";
+        case ROLE_SYSTEM_PUSHBUTTON: return "Button";
+        case ROLE_SYSTEM_CHECKBUTTON: return "CheckBox";
+        case ROLE_SYSTEM_RADIOBUTTON: return "RadioButton";
+        case ROLE_SYSTEM_COMBOBOX: return "ComboBox";
+        case ROLE_SYSTEM_TEXT: return "TextField";
+        case ROLE_SYSTEM_STATICTEXT: return "StaticText";
+        case ROLE_SYSTEM_LINK: return "Link";
+        case ROLE_SYSTEM_MENUITEM: return "MenuItem";
+        case ROLE_SYSTEM_MENUBAR: return "MenuBar";
+        case ROLE_SYSTEM_MENUPOPUP: return "MenuPopup";
+        case ROLE_SYSTEM_PAGETAB: return "Tab";
+        case ROLE_SYSTEM_PAGETABLIST: return "TabList";
+        case ROLE_SYSTEM_LIST: return "List";
+        case ROLE_SYSTEM_LISTITEM: return "ListItem";
+        case ROLE_SYSTEM_OUTLINE: return "Tree";
+        case ROLE_SYSTEM_OUTLINEITEM: return "TreeItem";
+        case ROLE_SYSTEM_TOOLBAR: return "ToolBar";
+        case ROLE_SYSTEM_SLIDER: return "Slider";
+        case ROLE_SYSTEM_DOCUMENT: return "Document";
+        case ROLE_SYSTEM_PANE: return "Pane";
+        case ROLE_SYSTEM_GROUPING: return "Group";
+        default: return "Control(" + std::to_string(roleId) + ")";
+    }
+}
+
+struct AccNodeResolved {
+    ComPtr<IAccessible> acc;
+    VARIANT childVar{};
+    std::string role;
+    std::string title;
+    bool isSecure = false;
+    ~AccNodeResolved() { VariantClear(&childVar); }
+};
+
+void readAccNodeProps(
+    IAccessible* acc,
+    const VARIANT& childId,
+    std::string& outRole,
+    std::string& outTitle,
+    std::string& outVal,
+    std::string& outAction,
+    bool& outEnabled,
+    bool& outFocused,
+    bool& outInvisible,
+    bool& outSecure,
+    RECT& outPhysRect,
+    bool& outHasRect) {
+    VARIANT vRole{};
+    VariantInit(&vRole);
+    if (SUCCEEDED(acc->get_accRole(childId, &vRole))) {
+        if (vRole.vt == VT_I4) outRole = accRoleToName(vRole.lVal);
+        else if (vRole.vt == VT_BSTR && vRole.bstrVal) outRole = wideToUtf8(std::wstring(vRole.bstrVal, SysStringLen(vRole.bstrVal)));
+    }
+    VariantClear(&vRole);
+    if (outRole.empty()) outRole = "Control";
+
+    BSTR bName = nullptr;
+    if (SUCCEEDED(acc->get_accName(childId, &bName)) && bName) {
+        outTitle = bstrToUtf8AndFree(bName);
+    }
+
+    VARIANT vState{};
+    VariantInit(&vState);
+    LONG stateBits = 0;
+    if (SUCCEEDED(acc->get_accState(childId, &vState)) && vState.vt == VT_I4) {
+        stateBits = vState.lVal;
+    }
+    VariantClear(&vState);
+    outEnabled = (stateBits & STATE_SYSTEM_UNAVAILABLE) == 0;
+    outFocused = (stateBits & STATE_SYSTEM_FOCUSED) != 0;
+    outInvisible = (stateBits & STATE_SYSTEM_INVISIBLE) != 0;
+    outSecure = (stateBits & STATE_SYSTEM_PROTECTED) != 0;
+
+    if (outSecure) {
+        outVal = "[REDACTED_SECURE]";
+    } else {
+        BSTR bVal = nullptr;
+        if (SUCCEEDED(acc->get_accValue(childId, &bVal)) && bVal) {
+            outVal = bstrToUtf8AndFree(bVal);
+            if (outVal.size() > 240) outVal = outVal.substr(0, 240) + "...";
+        }
+    }
+
+    BSTR bAct = nullptr;
+    if (SUCCEEDED(acc->get_accDefaultAction(childId, &bAct)) && bAct) {
+        outAction = bstrToUtf8AndFree(bAct);
+    }
+
+    LONG px = 0, py = 0, pw = 0, ph = 0;
+    if (SUCCEEDED(acc->accLocation(&px, &py, &pw, &ph, childId)) && pw > 0 && ph > 0) {
+        outPhysRect = RECT{px, py, px + pw, py + ph};
+        outHasRect = true;
+    } else {
+        outHasRect = false;
+    }
+}
+
+bool resolveAccNodeByPath(IAccessible* rootAcc, const std::string& path, AccNodeResolved& outNode) {
+    const auto& api = getOleAccApi();
+    if (!rootAcc || !api.children || path.empty()) return false;
+
+    std::vector<int> indices;
+    size_t pos = 0;
+    while (pos < path.size()) {
+        const size_t dot = path.find('.', pos);
+        const std::string tok = path.substr(pos, dot == std::string::npos ? std::string::npos : (dot - pos));
+        if (tok.empty()) return false;
+        indices.push_back(std::atoi(tok.c_str()));
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    if (indices.empty()) return false;
+
+    ComPtr<IAccessible> cur;
+    rootAcc->AddRef();
+    cur.attach(rootAcc);
+
+    for (size_t depth = 0; depth < indices.size(); ++depth) {
+        LONG count = 0;
+        if (FAILED(cur->get_accChildCount(&count)) || count <= 0) return false;
+        const LONG fetchCount = std::min<LONG>(count, 96);
+        const int idx = indices[depth];
+        if (idx < 0 || idx >= fetchCount) return false;
+
+        std::vector<VARIANT> vars(static_cast<size_t>(fetchCount));
+        for (auto& v : vars) VariantInit(&v);
+        LONG obtained = 0;
+        const HRESULT hr = api.children(cur.get(), 0, fetchCount, vars.data(), &obtained);
+        if (FAILED(hr) || idx >= obtained) {
+            for (auto& v : vars) VariantClear(&v);
+            return false;
+        }
+
+        const bool isLeaf = (depth + 1 == indices.size());
+        VARIANT picked = vars[static_cast<size_t>(idx)];
+        vars[static_cast<size_t>(idx)].vt = VT_EMPTY;
+        for (auto& v : vars) VariantClear(&v);
+
+        if (picked.vt == VT_DISPATCH && picked.pdispVal) {
+            ComPtr<IAccessible> childAcc;
+            const HRESULT qhr = picked.pdispVal->QueryInterface(IID_IAccessible, reinterpret_cast<void**>(childAcc.put()));
+            VariantClear(&picked);
+            if (FAILED(qhr) || !childAcc) return false;
+            cur = std::move(childAcc);
+            if (isLeaf) {
+                outNode.acc = std::move(cur);
+                VariantInit(&outNode.childVar);
+                outNode.childVar.vt = VT_I4;
+                outNode.childVar.lVal = CHILDID_SELF;
+            }
+        } else if (picked.vt == VT_I4 && isLeaf) {
+            outNode.acc = std::move(cur);
+            outNode.childVar = picked;
+        } else {
+            VariantClear(&picked);
+            return false;
+        }
+    }
+
+    if (!outNode.acc) return false;
+    std::string val, act;
+    bool en = true, foc = false, inv = false, hasR = false;
+    RECT rc{};
+    readAccNodeProps(outNode.acc.get(), outNode.childVar, outNode.role, outNode.title, val, act, en, foc, inv, outNode.isSecure, rc, hasR);
+    return true;
+}
+
+bool handleWinInspectCommand(const JsonValue& params, JsonValue& outResult, std::string& outError) {
+    const auto& api = getOleAccApi();
+    if (!api.fromWindow || !api.children) {
+        outError = "accessibility_unavailable";
+        return false;
+    }
+    const std::string action = toLowerAscii(params.find("action") ? params.find("action")->asString("tree") : "tree");
+    const auto wins = enumerateWinWindows(true);
+    const bool hasSel = params.find("windowId") || params.find("pid") || params.find("appName") || params.find("title");
+    const WinWindowRecord* target = hasSel ? matchWinWindow(params, wins) : nullptr;
+    if (!target && !hasSel) {
+        for (const auto& w : wins) {
+            if (w.isFocused) { target = &w; break; }
+        }
+        if (!target && !wins.empty()) target = &wins[0];
+    }
+    if (!target || !target->hwnd) {
+        outError = "window_not_found";
+        return false;
+    }
+    if (action != "tree" && isHwndBlockedByUipi(target->hwnd)) {
+        outError = "uipi_permission_denied";
+        return false;
+    }
+
+    ComPtr<IAccessible> rootAcc;
+    if (FAILED(api.fromWindow(target->hwnd, static_cast<DWORD>(OBJID_WINDOW), IID_IAccessible, reinterpret_cast<void**>(rootAcc.put()))) || !rootAcc) {
+        outError = "accessibility_denied";
+        return false;
+    }
+
+    const auto displays = enumerateDisplaysCached(false);
+    const DisplayInfo* disp = resolveDisplay(target->displayId, displays);
+    const double sf = (disp && disp->scaleFactor > 0.0) ? disp->scaleFactor : 1.0;
+
+    if (action == "tree") {
+        const int maxDepth = std::clamp(params.find("maxDepth") ? params.find("maxDepth")->asInt(8) : 8, 1, 16);
+        const int maxNodes = std::clamp(params.find("maxNodes") ? params.find("maxNodes")->asInt(120) : 120, 1, 250);
+        const std::string query = params.find("query") ? toLowerAscii(params.find("query")->asString()) : "";
+
+        JsonValue::Array nodes;
+        bool truncated = false;
+
+        auto physToLogicalBounds = [&](const RECT& rc) -> JsonValue {
+            JsonValue::Object b;
+            if (disp) {
+                b["x"] = disp->originX + static_cast<int>(std::lround((rc.left - disp->physLeft) / sf));
+                b["y"] = disp->originY + static_cast<int>(std::lround((rc.top - disp->physTop) / sf));
+                b["width"] = std::max(1, static_cast<int>(std::lround((rc.right - rc.left) / sf)));
+                b["height"] = std::max(1, static_cast<int>(std::lround((rc.bottom - rc.top) / sf)));
+            } else {
+                b["x"] = static_cast<int>(rc.left);
+                b["y"] = static_cast<int>(rc.top);
+                b["width"] = std::max(1, static_cast<int>(rc.right - rc.left));
+                b["height"] = std::max(1, static_cast<int>(rc.bottom - rc.top));
+            }
+            return JsonValue(std::move(b));
+        };
+
+        auto emitIfMatches = [&](IAccessible* acc, const VARIANT& cid, const std::string& path, int depth) -> bool {
+            std::string role, title, val, defAct;
+            bool enabled = true, focused = false, invisible = false, secure = false, hasRect = false;
+            RECT rc{};
+            readAccNodeProps(acc, cid, role, title, val, defAct, enabled, focused, invisible, secure, rc, hasRect);
+            if (invisible) return false;
+            const bool meaningful = !title.empty() || !val.empty() || !defAct.empty() || focused || secure;
+            const bool qMatch = query.empty() ||
+                toLowerAscii(role).find(query) != std::string::npos ||
+                toLowerAscii(title).find(query) != std::string::npos ||
+                toLowerAscii(val).find(query) != std::string::npos;
+            if (!path.empty() && meaningful && qMatch) {
+                JsonValue::Object nd;
+                nd["path"] = path;
+                nd["depth"] = depth;
+                nd["role"] = role;
+                nd["title"] = title;
+                nd["enabled"] = enabled;
+                nd["focused"] = focused;
+                if (!val.empty()) nd["value"] = val;
+                if (secure) nd["isSecure"] = true;
+                if (!defAct.empty()) {
+                    JsonValue::Array acts;
+                    acts.emplace_back(defAct);
+                    nd["actions"] = JsonValue(std::move(acts));
+                }
+                if (hasRect) nd["bounds"] = physToLogicalBounds(rc);
+                nodes.emplace_back(std::move(nd));
+            }
+            return true;
+        };
+
+        std::function<void(IAccessible*, const std::string&, int)> walk = [&](IAccessible* acc, const std::string& path, int depth) {
+            if (static_cast<int>(nodes.size()) >= maxNodes) {
+                truncated = true;
+                return;
+            }
+            VARIANT selfVar{};
+            selfVar.vt = VT_I4;
+            selfVar.lVal = CHILDID_SELF;
+            if (!emitIfMatches(acc, selfVar, path, depth)) return;
+            if (depth >= maxDepth) return;
+
+            LONG count = 0;
+            if (FAILED(acc->get_accChildCount(&count)) || count <= 0) return;
+            const LONG fetchCount = std::min<LONG>(count, 96);
+            std::vector<VARIANT> vars(static_cast<size_t>(fetchCount));
+            for (auto& v : vars) VariantInit(&v);
+            LONG obtained = 0;
+            if (SUCCEEDED(api.children(acc, 0, fetchCount, vars.data(), &obtained))) {
+                for (LONG i = 0; i < obtained; ++i) {
+                    if (static_cast<int>(nodes.size()) >= maxNodes) {
+                        truncated = true;
+                        break;
+                    }
+                    const std::string childPath = path.empty() ? std::to_string(i) : (path + "." + std::to_string(i));
+                    if (vars[static_cast<size_t>(i)].vt == VT_DISPATCH && vars[static_cast<size_t>(i)].pdispVal) {
+                        ComPtr<IAccessible> childAcc;
+                        if (SUCCEEDED(vars[static_cast<size_t>(i)].pdispVal->QueryInterface(IID_IAccessible, reinterpret_cast<void**>(childAcc.put()))) && childAcc) {
+                            walk(childAcc.get(), childPath, depth + 1);
+                        }
+                    } else if (vars[static_cast<size_t>(i)].vt == VT_I4) {
+                        emitIfMatches(acc, vars[static_cast<size_t>(i)], childPath, depth + 1);
+                    }
+                }
+            }
+            for (auto& v : vars) VariantClear(&v);
+        };
+
+        walk(rootAcc.get(), "", 0);
+        JsonValue::Object res;
+        res["window"] = target->toJson();
+        res["dialogScoped"] = false;
+        res["truncated"] = truncated;
+        res["nodes"] = JsonValue(std::move(nodes));
+        outResult = JsonValue(std::move(res));
+        return true;
+    }
+
+    const std::string path = params.find("elementPath") ? params.find("elementPath")->asString() : "";
+    AccNodeResolved resolved;
+    if (!resolveAccNodeByPath(rootAcc.get(), path, resolved)) {
+        outError = "element_not_found";
+        return false;
+    }
+    const std::string expRole = params.find("expectedRole") ? params.find("expectedRole")->asString() : "";
+    const std::string expTitle = params.find("expectedTitle") ? params.find("expectedTitle")->asString() : "";
+    if (!expRole.empty() && expRole != resolved.role) {
+        outError = "element_stale_mismatch";
+        return false;
+    }
+    if (!expTitle.empty() && expTitle != resolved.title) {
+        outError = "element_stale_mismatch";
+        return false;
+    }
+
+    if (action == "press") {
+        if (FAILED(resolved.acc->accDoDefaultAction(resolved.childVar))) {
+            outError = "element_action_failed";
+            return false;
+        }
+    } else if (action == "focus") {
+        if (FAILED(resolved.acc->accSelect(SELFLAG_TAKEFOCUS, resolved.childVar))) {
+            outError = "element_action_failed";
+            return false;
+        }
+    } else if (action == "set_value") {
+        if (resolved.isSecure) {
+            outError = "secure_field_refused";
+            return false;
+        }
+        const std::wstring wval = utf8ToWide(params.find("value") ? params.find("value")->asString() : "");
+        BSTR bval = SysAllocStringLen(wval.data(), static_cast<UINT>(wval.size()));
+        const HRESULT hr = resolved.acc->put_accValue(resolved.childVar, bval);
+        if (bval) SysFreeString(bval);
+        if (FAILED(hr)) {
+            outError = "element_action_failed";
+            return false;
+        }
+    } else {
+        outError = "unsupported_inspect_action";
+        return false;
+    }
+
+    JsonValue::Object res;
+    res["ok"] = true;
+    res["action"] = action;
+    res["path"] = path;
+    res["role"] = resolved.role;
+    res["title"] = resolved.title;
+    outResult = JsonValue(std::move(res));
+    return true;
+}
+
+JsonValue::Array collectWinVisibleTextBlocks(const DisplayInfo& disp, int srcPhysX, int srcPhysY, int srcPhysW, int srcPhysH) {
+    JsonValue::Array blocks;
+    const auto& api = getOleAccApi();
+    if (!api.fromWindow || !api.children) return blocks;
+    const auto wins = enumerateWinWindows(false);
+    const RECT clip{srcPhysX, srcPhysY, srcPhysX + srcPhysW, srcPhysY + srcPhysH};
+    const double sf = disp.scaleFactor > 0.0 ? disp.scaleFactor : 1.0;
+
+    for (const auto& w : wins) {
+        if (blocks.size() >= 160) break;
+        ComPtr<IAccessible> rootAcc;
+        if (FAILED(api.fromWindow(w.hwnd, static_cast<DWORD>(OBJID_WINDOW), IID_IAccessible, reinterpret_cast<void**>(rootAcc.put()))) || !rootAcc) {
+            continue;
+        }
+        std::function<void(IAccessible*, int)> collect = [&](IAccessible* acc, int depth) {
+            if (blocks.size() >= 160 || depth > 7) return;
+            auto tryAdd = [&](const VARIANT& cid) {
+                std::string role, title, val, act;
+                bool en = true, foc = false, inv = false, sec = false, hasR = false;
+                RECT rc{};
+                readAccNodeProps(acc, cid, role, title, val, act, en, foc, inv, sec, rc, hasR);
+                if (inv || !hasR) return;
+                RECT inter{};
+                if (!IntersectRect(&inter, &rc, &clip)) return;
+                const std::string text = !title.empty() ? title : (!sec ? val : "");
+                if (text.empty()) return;
+                const double lx = (rc.left - disp.physLeft) / sf;
+                const double ly = (rc.top - disp.physTop) / sf;
+                const double lw = std::max(1.0, (rc.right - rc.left) / sf);
+                const double lh = std::max(1.0, (rc.bottom - rc.top) / sf);
+                const double normX = std::clamp(((lx + lw * 0.5) / std::max(1, disp.width)) * 1000.0, 0.0, 1000.0);
+                const double normY = std::clamp(((ly + lh * 0.5) / std::max(1, disp.height)) * 1000.0, 0.0, 1000.0);
+                JsonValue::Object b;
+                b["x"] = static_cast<int>(std::lround(lx));
+                b["y"] = static_cast<int>(std::lround(ly));
+                b["width"] = static_cast<int>(std::lround(lw));
+                b["height"] = static_cast<int>(std::lround(lh));
+                JsonValue::Object item;
+                item["text"] = text;
+                item["confidence"] = 0.99;
+                item["normX"] = std::round(normX * 10.0) / 10.0;
+                item["normY"] = std::round(normY * 10.0) / 10.0;
+                item["bounds"] = JsonValue(std::move(b));
+                blocks.emplace_back(std::move(item));
+            };
+
+            VARIANT selfVar{};
+            selfVar.vt = VT_I4;
+            selfVar.lVal = CHILDID_SELF;
+            tryAdd(selfVar);
+
+            LONG count = 0;
+            if (FAILED(acc->get_accChildCount(&count)) || count <= 0) return;
+            const LONG fetchCount = std::min<LONG>(count, 64);
+            std::vector<VARIANT> vars(static_cast<size_t>(fetchCount));
+            for (auto& v : vars) VariantInit(&v);
+            LONG obtained = 0;
+            if (SUCCEEDED(api.children(acc, 0, fetchCount, vars.data(), &obtained))) {
+                for (LONG i = 0; i < obtained && blocks.size() < 160; ++i) {
+                    if (vars[static_cast<size_t>(i)].vt == VT_DISPATCH && vars[static_cast<size_t>(i)].pdispVal) {
+                        ComPtr<IAccessible> childAcc;
+                        if (SUCCEEDED(vars[static_cast<size_t>(i)].pdispVal->QueryInterface(IID_IAccessible, reinterpret_cast<void**>(childAcc.put()))) && childAcc) {
+                            collect(childAcc.get(), depth + 1);
+                        }
+                    } else if (vars[static_cast<size_t>(i)].vt == VT_I4) {
+                        tryAdd(vars[static_cast<size_t>(i)]);
+                    }
+                }
+            }
+            for (auto& v : vars) VariantClear(&v);
+        };
+        collect(rootAcc.get(), 0);
+    }
+    return blocks;
+}
+
+class WinOverlayAnnotationController {
+public:
+    ~WinOverlayAnnotationController() { stop(); }
+
+    JsonValue update(const DisplayInfo& disp, const JsonValue::Array& rawShapes, bool clear, int ttlMs) {
+        if (clear || rawShapes.empty()) {
+            clearAll();
+            JsonValue::Object res;
+            res["ok"] = true;
+            res["displayId"] = disp.id;
+            res["shapesCount"] = 0;
+            res["cleared"] = true;
+            res["ttlMs"] = 0;
+            res["captureExcluded"] = true;
+            return JsonValue(std::move(res));
+        }
+
+        const int clampedTtl = std::clamp(ttlMs, 250, 30000);
+        const double sf = disp.scaleFactor > 0.0 ? disp.scaleFactor : 1.0;
+        std::vector<Shape> shapes;
+        for (size_t i = 0; i < rawShapes.size() && i < 24; ++i) {
+            const auto& it = rawShapes[i];
+            if (!it.isObject()) continue;
+            Shape s;
+            s.kind = toLowerAscii(it.find("kind") ? it.find("kind")->asString("circle") : "circle");
+            s.x = static_cast<float>((it.find("x") ? it.find("x")->asDouble(0.0) : 0.0) * sf);
+            s.y = static_cast<float>((it.find("y") ? it.find("y")->asDouble(0.0) : 0.0) * sf);
+            s.w = static_cast<float>((it.find("width") ? it.find("width")->asDouble(80.0) : 80.0) * sf);
+            s.h = static_cast<float>((it.find("height") ? it.find("height")->asDouble(40.0) : 40.0) * sf);
+            s.r = static_cast<float>((it.find("radius") ? it.find("radius")->asDouble(28.0) : 28.0) * sf);
+            s.toX = static_cast<float>((it.find("toX") ? it.find("toX")->asDouble(0.0) : 0.0) * sf);
+            s.toY = static_cast<float>((it.find("toY") ? it.find("toY")->asDouble(0.0) : 0.0) * sf);
+            s.color = parseColor(it.find("color") ? it.find("color")->asString("blue") : "blue");
+            s.label = utf8ToWide(it.find("label") ? it.find("label")->asString() : "");
+            if (s.label.size() > 120) s.label.resize(120);
+            shapes.push_back(std::move(s));
+        }
+
+        ensureThreadStarted();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            pendingLeft_ = disp.physLeft;
+            pendingTop_ = disp.physTop;
+            pendingW_ = disp.physicalWidth;
+            pendingH_ = disp.physicalHeight;
+            pendingTtlMs_ = clampedTtl;
+            pendingClear_ = false;
+            pendingShapes_ = shapes;
+        }
+        if (hwnd_) PostMessageW(hwnd_, WM_APP + 1, 0, 0);
+
+        JsonValue::Object res;
+        res["ok"] = true;
+        res["displayId"] = disp.id;
+        res["shapesCount"] = static_cast<int>(shapes.size());
+        res["cleared"] = false;
+        res["ttlMs"] = clampedTtl;
+        res["captureExcluded"] = true;
+        return JsonValue(std::move(res));
+    }
+
+    void clearAll() {
+        std::lock_guard<std::mutex> lock(mu_);
+        pendingClear_ = true;
+        pendingShapes_.clear();
+        if (hwnd_) PostMessageW(hwnd_, WM_APP + 1, 0, 0);
+    }
+
+    void stop() {
+        HWND h = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            h = hwnd_;
+            hwnd_ = nullptr;
+        }
+        if (h) PostMessageW(h, WM_CLOSE, 0, 0);
+        if (thread_.joinable()) thread_.join();
+        started_ = false;
+    }
+
+private:
+    struct Shape {
+        std::string kind;
+        float x = 0, y = 0, w = 80, h = 40, r = 28, toX = 0, toY = 0;
+        Gdiplus::Color color{255, 53, 115, 245};
+        std::wstring label;
+    };
+
+    std::mutex mu_;
+    std::condition_variable readyCv_;
+    std::thread thread_;
+    bool started_ = false;
+    HWND hwnd_ = nullptr;
+    int pendingLeft_ = 0, pendingTop_ = 0, pendingW_ = 0, pendingH_ = 0, pendingTtlMs_ = 4000;
+    bool pendingClear_ = false;
+    std::vector<Shape> pendingShapes_;
+
+    static Gdiplus::Color parseColor(const std::string& raw) {
+        const std::string c = toLowerAscii(raw);
+        if (c == "red") return Gdiplus::Color(255, 239, 68, 68);
+        if (c == "green") return Gdiplus::Color(255, 34, 197, 94);
+        if (c == "amber" || c == "yellow" || c == "orange") return Gdiplus::Color(255, 245, 158, 11);
+        if (c == "purple" || c == "violet") return Gdiplus::Color(255, 139, 92, 246);
+        if (c == "white") return Gdiplus::Color(255, 250, 250, 250);
+        return Gdiplus::Color(255, 53, 115, 245);
+    }
+
+    void ensureThreadStarted() {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (started_) return;
+        started_ = true;
+        thread_ = std::thread([this]() { runLoop(); });
+        readyCv_.wait_for(lock, std::chrono::milliseconds(1500), [&]() { return hwnd_ != nullptr; });
+    }
+
+    static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_NCCREATE) {
+            const auto* cs = reinterpret_cast<const CREATESTRUCTW*>(lp);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+            return TRUE;
+        }
+        auto* self = reinterpret_cast<WinOverlayAnnotationController*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (msg == WM_APP + 1 && self) {
+            self->applyPendingOnGuiThread(hwnd);
+            return 0;
+        }
+        if (msg == WM_TIMER && wp == 1) {
+            KillTimer(hwnd, 1);
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        if (msg == WM_DESTROY) {
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+
+    void runLoop() {
+        syncThreadInputDesktop(true);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = &WinOverlayAnnotationController::wndProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"OrbisSkydiveOverlayWnd";
+        RegisterClassExW(&wc);
+
+        HWND h = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            wc.lpszClassName,
+            L"",
+            WS_POPUP,
+            0, 0, 16, 16,
+            nullptr, nullptr, wc.hInstance, this);
+        if (h) {
+            constexpr DWORD kWdaExcludeFromCapture = 0x00000011;
+            SetWindowDisplayAffinity(h, kWdaExcludeFromCapture);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            hwnd_ = h;
+        }
+        readyCv_.notify_all();
+        if (!h) return;
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    void applyPendingOnGuiThread(HWND hwnd) {
+        int left = 0, top = 0, w = 0, h = 0, ttl = 4000;
+        bool clear = false;
+        std::vector<Shape> shapes;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            left = pendingLeft_;
+            top = pendingTop_;
+            w = pendingW_;
+            h = pendingH_;
+            ttl = pendingTtlMs_;
+            clear = pendingClear_;
+            shapes = pendingShapes_;
+        }
+        KillTimer(hwnd, 1);
+        if (clear || shapes.empty() || w <= 0 || h <= 0) {
+            ShowWindow(hwnd, SW_HIDE);
+            return;
+        }
+
+        HDC screenDc = GetDC(nullptr);
+        if (!screenDc) return;
+        HDC memDc = CreateCompatibleDC(screenDc);
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (dib && bits) {
+            std::memset(bits, 0, static_cast<size_t>(w) * static_cast<size_t>(h) * 4);
+            HGDIOBJ old = SelectObject(memDc, dib);
+            {
+                Gdiplus::Graphics g(memDc);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+                Gdiplus::Font font(L"Segoe UI", 11.0f, Gdiplus::FontStyleBold, Gdiplus::UnitPoint);
+                Gdiplus::SolidBrush whiteText(Gdiplus::Color(255, 255, 255, 255));
+                Gdiplus::Pen whiteOutline(Gdiplus::Color(230, 255, 255, 255), 5.0f);
+                whiteOutline.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+
+                for (const auto& s : shapes) {
+                    Gdiplus::Pen pen(s.color, 3.0f);
+                    pen.SetLineCap(Gdiplus::LineCapRound, Gdiplus::LineCapRound, Gdiplus::DashCapRound);
+                    Gdiplus::SolidBrush fill(Gdiplus::Color(38, s.color.GetR(), s.color.GetG(), s.color.GetB()));
+                    Gdiplus::SolidBrush solid(s.color);
+                    float bx = s.x;
+                    float by = s.y;
+
+                    if (s.kind == "circle") {
+                        const float r = std::max(8.0f, s.r);
+                        g.FillEllipse(&fill, s.x - r, s.y - r, r * 2.0f, r * 2.0f);
+                        g.DrawEllipse(&whiteOutline, s.x - r, s.y - r, r * 2.0f, r * 2.0f);
+                        g.DrawEllipse(&pen, s.x - r, s.y - r, r * 2.0f, r * 2.0f);
+                        g.FillEllipse(&solid, s.x - 4.0f, s.y - 4.0f, 8.0f, 8.0f);
+                        bx = s.x + r + 8.0f;
+                        by = s.y - 14.0f;
+                    } else if (s.kind == "box") {
+                        const float rw = std::max(8.0f, s.w);
+                        const float rh = std::max(8.0f, s.h);
+                        g.FillRectangle(&fill, s.x, s.y, rw, rh);
+                        g.DrawRectangle(&whiteOutline, s.x, s.y, rw, rh);
+                        g.DrawRectangle(&pen, s.x, s.y, rw, rh);
+                        bx = s.x;
+                        by = std::max(4.0f, s.y - 30.0f);
+                    } else if (s.kind == "arrow") {
+                        const float ang = std::atan2(s.toY - s.y, s.toX - s.x);
+                        const float hl = 16.0f;
+                        const float ha = 0.5235988f;
+                        const Gdiplus::PointF p1(s.toX - hl * std::cos(ang - ha), s.toY - hl * std::sin(ang - ha));
+                        const Gdiplus::PointF p2(s.toX - hl * std::cos(ang + ha), s.toY - hl * std::sin(ang + ha));
+                        g.DrawLine(&whiteOutline, s.x, s.y, s.toX, s.toY);
+                        g.DrawLine(&whiteOutline, p1.X, p1.Y, s.toX, s.toY);
+                        g.DrawLine(&whiteOutline, p2.X, p2.Y, s.toX, s.toY);
+                        g.DrawLine(&pen, s.x, s.y, s.toX, s.toY);
+                        g.DrawLine(&pen, p1.X, p1.Y, s.toX, s.toY);
+                        g.DrawLine(&pen, p2.X, p2.Y, s.toX, s.toY);
+                        bx = s.x + 8.0f;
+                        by = std::max(4.0f, s.y - 28.0f);
+                    }
+
+                    if (!s.label.empty()) {
+                        Gdiplus::RectF layout(0, 0, 600, 80);
+                        Gdiplus::RectF measured;
+                        g.MeasureString(s.label.c_str(), -1, &font, layout, &measured);
+                        const float pw = measured.Width + 16.0f;
+                        const float ph = measured.Height + 8.0f;
+                        const float cx = std::clamp(bx, 4.0f, std::max(4.0f, w - pw - 4.0f));
+                        const float cy = std::clamp(by, 4.0f, std::max(4.0f, h - ph - 4.0f));
+                        Gdiplus::SolidBrush pillBg(Gdiplus::Color(240, s.color.GetR(), s.color.GetG(), s.color.GetB()));
+                        g.FillRectangle(&pillBg, cx, cy, pw, ph);
+                        g.DrawString(s.label.c_str(), -1, &font, Gdiplus::PointF(cx + 8.0f, cy + 4.0f), &whiteText);
+                    }
+                }
+            }
+
+            POINT ptDst{left, top};
+            SIZE szWnd{w, h};
+            POINT ptSrc{0, 0};
+            BLENDFUNCTION bf{};
+            bf.BlendOp = AC_SRC_OVER;
+            bf.SourceConstantAlpha = 255;
+            bf.AlphaFormat = AC_SRC_ALPHA;
+            SetWindowPos(hwnd, HWND_TOPMOST, left, top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            UpdateLayeredWindow(hwnd, screenDc, &ptDst, &szWnd, memDc, &ptSrc, 0, &bf, ULW_ALPHA);
+            SetTimer(hwnd, 1, static_cast<UINT>(ttl), nullptr);
+            SelectObject(memDc, old);
+        }
+        if (dib) DeleteObject(dib);
+        DeleteDC(memDc);
+        ReleaseDC(nullptr, screenDc);
+    }
+};
+
 // ── Dedicated Asynchronous Input Worker (Move Coalescing, Non-Blocking Stdin) ──
 
 bool isCoalesceableAbsoluteMoveBatch(const JsonValue& eventsVal, std::string& outDisplayId) {
@@ -4686,6 +6145,7 @@ public:
 
     void shutdown() {
         inputWorker_.stop();
+        overlay_.stop();
         stream_.stop();
     }
 
@@ -4752,8 +6212,28 @@ public:
                     writer_.sendError(id, err.empty() ? "invalid_events" : err);
                 }
             }
+        } else if (cmd == "input.release") {
+            const bool clearAnnot = params.find("clearAnnotations") ? params.find("clearAnnotations")->asBool(true) : true;
+            inputWorker_.releaseButtonsAsync();
+            if (clearAnnot) overlay_.clearAll();
+            JsonValue::Object res;
+            res["released"] = true;
+            res["clearedAnnotations"] = clearAnnot;
+            writer_.sendOk(id, JsonValue(std::move(res)));
         } else if (cmd == "clipboard") {
             handleClipboard(id, params);
+        } else if (cmd == "windows") {
+            JsonValue res;
+            std::string err;
+            if (handleWinWindowsCommand(params, res, err)) writer_.sendOk(id, std::move(res));
+            else writer_.sendError(id, err.empty() ? "window_action_failed" : err);
+        } else if (cmd == "inspect") {
+            JsonValue res;
+            std::string err;
+            if (handleWinInspectCommand(params, res, err)) writer_.sendOk(id, std::move(res));
+            else writer_.sendError(id, err.empty() ? "inspect_failed" : err);
+        } else if (cmd == "annotate") {
+            handleAnnotate(id, params);
         } else {
             writer_.sendError(id, "unknown_command");
         }
@@ -4763,6 +6243,33 @@ private:
     PacketWriter& writer_;
     StreamController stream_;
     AsyncInputWorker inputWorker_;
+    WinOverlayAnnotationController overlay_;
+
+    void handleAnnotate(const std::string& id, const JsonValue& params) {
+        const bool clear = params.find("clear") ? params.find("clear")->asBool(false) : false;
+        const auto* shapesVal = params.find("shapes");
+        if (clear || !shapesVal || !shapesVal->isArray() || shapesVal->asArray().empty()) {
+            overlay_.clearAll();
+            JsonValue::Object res;
+            res["ok"] = true;
+            res["displayId"] = params.find("displayId") ? params.find("displayId")->asString("primary") : "primary";
+            res["shapesCount"] = 0;
+            res["cleared"] = true;
+            res["ttlMs"] = 0;
+            res["captureExcluded"] = true;
+            writer_.sendOk(id, JsonValue(std::move(res)));
+            return;
+        }
+        const auto displays = enumerateDisplays();
+        const std::string did = params.find("displayId") ? params.find("displayId")->asString() : "";
+        const DisplayInfo* disp = resolveDisplay(did, displays);
+        if (!disp) {
+            writer_.sendError(id, "display_not_found");
+            return;
+        }
+        const int ttlMs = params.find("ttlMs") ? params.find("ttlMs")->asInt(4000) : 4000;
+        writer_.sendOk(id, overlay_.update(*disp, shapesVal->asArray(), clear, ttlMs));
+    }
 
     void handleProbe(const std::string& id) {
         const bool deskOk = syncThreadInputDesktop(true);
@@ -4783,11 +6290,39 @@ private:
         perms["screenRecording"] = (deskOk && !displays.empty()) ? "granted" : "denied";
         perms["accessibility"] = deskOk ? "granted" : "denied";
 
+        JsonValue::Array caps;
+        caps.emplace_back("ocr");
+        caps.emplace_back("windows");
+        caps.emplace_back("inspect");
+        caps.emplace_back("annotate");
+        caps.emplace_back("release_inputs");
+        caps.emplace_back("uipi_probe");
+        caps.emplace_back("secure_field_guard");
+
         JsonValue::Object res;
         res["platform"] = "win32";
         res["permissions"] = JsonValue(std::move(perms));
         res["supportedCodecs"] = JsonValue(std::move(codecs));
         res["displays"] = JsonValue(std::move(dispArr));
+        res["sessionLocked"] = !deskOk;
+        res["lastPhysicalInputAgeMs"] = getPhysicalInputIdleMs();
+        res["capabilities"] = JsonValue(std::move(caps));
+        if (deskOk) {
+            const auto wins = enumerateWinWindows(false);
+            const WinWindowRecord* front = nullptr;
+            for (const auto& w : wins) {
+                if (w.isFocused) { front = &w; break; }
+            }
+            if (!front && !wins.empty()) front = &wins[0];
+            if (front) {
+                JsonValue fw = front->toJson();
+                if (fw.isObject()) {
+                    auto obj = fw.asObject();
+                    obj["isSecureFieldFocused"] = isWinFocusedPasswordField();
+                    res["frontmostWindow"] = JsonValue(std::move(obj));
+                }
+            }
+        }
         writer_.sendOk(id, JsonValue(std::move(res)));
     }
 
@@ -4869,6 +6404,13 @@ private:
             return;
         }
 
+        const bool showCursor = params.find("showCursor") ? params.find("showCursor")->asBool(true) : true;
+        if (showCursor) {
+            compositeWin32CursorIntoBgra(bgra, outW, outH, srcPhysX, srcPhysY, srcPhysW, srcPhysH);
+        }
+        const std::string frameHash = formatHex64(computeBgraHash(bgra.data(), outW, outH, outW * 4));
+        const bool wantOcr = params.find("ocr") ? params.find("ocr")->asBool(false) : false;
+
         const bool isPng = (fmt == "png");
         std::vector<uint8_t> encoded;
         if (!encodeBgraWithGdiplus(bgra.data(), outW, outH, outW * 4, isPng, quality, kMaxScreenshotBytes, encoded)) {
@@ -4881,7 +6423,11 @@ private:
         res["dataBase64"] = base64Encode(encoded.data(), encoded.size());
         res["width"] = outW;
         res["height"] = outH;
+        res["frameHash"] = frameHash;
         res["display"] = disp->toJson();
+        if (wantOcr) {
+            res["ocrBlocks"] = JsonValue(collectWinVisibleTextBlocks(*disp, srcPhysX, srcPhysY, srcPhysW, srcPhysH));
+        }
         writer_.sendOk(id, JsonValue(std::move(res)));
     }
 
