@@ -201,4 +201,48 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     const snrDb = 10 * Math.log10(signalEnergy / Math.max(1, noiseEnergy));
     expect(snrDb).toBeGreaterThan(28);
   });
+
+  it("accepts 4K/120fps Direct/P2P high-refresh clientMaxFps, display refreshHz, and 60-100 Mbps state telemetry", () => {
+    const start = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-4k-120",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      quality: "sharp",
+      maxDimension: 4096,
+      maxFps: 120,
+      clientMaxFps: 120,
+    });
+    expect(start.type === "host.desktop.start" && start.clientMaxFps).toBe(120);
+
+    const state = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "win32",
+      policy: { enabled: true, allowInput: true, mcpMode: "full_control" },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [
+        {
+          id: "DISPLAY1",
+          name: "4K 144Hz Display",
+          width: 2560,
+          height: 1440,
+          physicalWidth: 3840,
+          physicalHeight: 2160,
+          scaleFactor: 1.5,
+          originX: 0,
+          originY: 0,
+          isPrimary: true,
+          refreshHz: 144,
+        },
+      ],
+      supportedCodecs: ["h264", "jpeg"],
+      transportMode: "udp_p2p",
+      targetBitrateKbps: 60_000,
+      targetFps: 120,
+    });
+    expect(state.type === "host.desktop.state" && state.targetFps).toBe(120);
+    expect(state.type === "host.desktop.state" && state.targetBitrateKbps).toBe(60_000);
+    expect(state.type === "host.desktop.state" && state.displays[0]?.refreshHz).toBe(144);
+  });
 });

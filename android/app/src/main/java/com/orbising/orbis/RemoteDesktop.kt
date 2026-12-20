@@ -127,6 +127,7 @@ internal data class RemoteDesktopDisplayUi(
     val originX: Int,
     val originY: Int,
     val isPrimary: Boolean,
+    val refreshHz: Int? = null,
 )
 
 internal data class RemoteDesktopPermissionsUi(
@@ -284,6 +285,7 @@ internal fun buildHostDesktopStartPayload(
     quality: RemoteDesktopQualityPreset = RemoteDesktopQualityPreset.Auto,
     maxDimension: Int? = null,
     maxFps: Int? = null,
+    clientMaxFps: Int? = null,
     preferredCodecs: List<String>? = listOf("h264", "jpeg"),
     controlEnabled: Boolean = true,
     audioEnabled: Boolean? = null,
@@ -301,8 +303,9 @@ internal fun buildHostDesktopStartPayload(
         put("sessionId", sessionId)
         displayId?.takeIf { it.isNotBlank() }?.let { put("displayId", it) }
         put("quality", quality.wireValue)
-        maxDimension?.let { put("maxDimension", it.coerceIn(320, 3840)) }
-        maxFps?.let { put("maxFps", it.coerceIn(1, 60)) }
+        maxDimension?.let { put("maxDimension", it.coerceIn(320, 4096)) }
+        maxFps?.let { put("maxFps", it.coerceIn(1, 120)) }
+        clientMaxFps?.let { put("clientMaxFps", it.coerceIn(30, 120)) }
         preferredCodecs?.filter { it == "h264" || it == "jpeg" }?.distinct()?.take(2)
             ?.takeIf { it.isNotEmpty() }
             ?.let { codecs -> put("preferredCodecs", JsonArray(codecs.map(::JsonPrimitive))) }
@@ -326,6 +329,7 @@ internal fun buildHostDesktopConfigurePayload(
     quality: RemoteDesktopQualityPreset? = null,
     maxDimension: Int? = null,
     maxFps: Int? = null,
+    clientMaxFps: Int? = null,
     controlEnabled: Boolean? = null,
     audioEnabled: Boolean? = null,
     requestKeyframe: Boolean? = null,
@@ -339,8 +343,9 @@ internal fun buildHostDesktopConfigurePayload(
     put("sessionId", sessionId)
     displayId?.takeIf { it.isNotBlank() }?.let { put("displayId", it) }
     quality?.let { put("quality", it.wireValue) }
-    maxDimension?.let { put("maxDimension", it.coerceIn(320, 3840)) }
-    maxFps?.let { put("maxFps", it.coerceIn(1, 60)) }
+    maxDimension?.let { put("maxDimension", it.coerceIn(320, 4096)) }
+    maxFps?.let { put("maxFps", it.coerceIn(1, 120)) }
+    clientMaxFps?.let { put("clientMaxFps", it.coerceIn(30, 120)) }
     controlEnabled?.let { put("controlEnabled", it) }
     audioEnabled?.let { put("audioEnabled", it) }
     requestKeyframe?.let { put("requestKeyframe", it) }
@@ -465,6 +470,7 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
             originX = d.int("originX", 0),
             originY = d.int("originY", 0),
             isPrimary = d.bool("isPrimary", false),
+            refreshHz = (d["refreshHz"] as? JsonPrimitive)?.intOrNull?.takeIf { it in 1..500 },
         )
     }
 
@@ -936,9 +942,12 @@ internal fun encodeOrbuDirectControlPacket(
     return out
 }
 
+internal const val ORBU_NACK_FLAG_WIDE_INDEX = 0x01
+internal const val ORBU_MAX_CHUNKS = 4095
+
 /**
  * Splits an `"ORBD"` media payload into MTU-safe `"ORBU"` `kind = 3` AES-256-GCM datagrams:
- * `"ORBU" + 0x03 + chunkIdx + chunkCount + 0x00 + frameSeq(4B BE) + 12B nonce + ciphertext+16B tag`,
+ * `"ORBU" + 0x03 + chunkIdxLo + chunkCountLo + ((chunkIdxHi<<4)|chunkCountHi) + frameSeq(4B BE) + 12B nonce + ciphertext+16B tag`,
  * with `AAD = header[0..12]`.
  */
 internal fun encodeOrbuMediaPackets(
@@ -952,7 +961,7 @@ internal fun encodeOrbuMediaPackets(
     }
     require(maxChunkBytes >= 64) { "maxChunkBytes too small" }
     val chunkCount = (orbdPayload.size + maxChunkBytes - 1) / maxChunkBytes
-    require(chunkCount in 1..255) { "ORBU chunkCount exceeds uint8" }
+    require(chunkCount in 1..ORBU_MAX_CHUNKS) { "ORBU chunkCount exceeds 12-bit ceiling" }
     val packets = ArrayList<ByteArray>(chunkCount)
     for (idx in 0 until chunkCount) {
         val start = idx * maxChunkBytes
@@ -964,9 +973,9 @@ internal fun encodeOrbuMediaPackets(
         aad[2] = 'B'.code.toByte()
         aad[3] = 'U'.code.toByte()
         aad[4] = ORBU_KIND_MEDIA.toByte()
-        aad[5] = idx.toByte()
-        aad[6] = chunkCount.toByte()
-        aad[7] = 0
+        aad[5] = (idx and 0xFF).toByte()
+        aad[6] = (chunkCount and 0xFF).toByte()
+        aad[7] = ((((idx ushr 8) and 0x0F) shl 4) or ((chunkCount ushr 8) and 0x0F)).toByte()
         ByteBuffer.wrap(aad).order(ByteOrder.BIG_ENDIAN).putInt(8, (frameSeq and 0xFFFFFFFFL).toInt())
         val nonce = Crypto.randomBytes(ORBU_NONCE_BYTES)
         val sealed = Crypto.sealAead(sessionKey, nonce, aad, slice)
@@ -1019,6 +1028,8 @@ internal fun encodeOrbuNackPacket(
     val entries = missing.take(ORBU_MAX_NACK_ENTRIES)
     require(entries.isNotEmpty()) { "ORBU NACK requires at least 1 missing chunk" }
     require(nonce.size == ORBU_NONCE_BYTES) { "nonce must be 12 bytes" }
+    val wideIndex = entries.any { it.chunkIdx > 255 }
+    val entryBytes = if (wideIndex) 6 else 5
     val aad = byteArrayOf(
         'O'.code.toByte(),
         'R'.code.toByte(),
@@ -1026,17 +1037,22 @@ internal fun encodeOrbuNackPacket(
         'U'.code.toByte(),
         ORBU_KIND_NACK.toByte(),
         entries.size.toByte(),
-        0,
+        (if (wideIndex) ORBU_NACK_FLAG_WIDE_INDEX else 0).toByte(),
         0,
     )
-    val plaintext = ByteArray(tokenBytes.size + entries.size * 5)
+    val plaintext = ByteArray(tokenBytes.size + entries.size * entryBytes)
     tokenBytes.copyInto(plaintext, 0)
     val buf = ByteBuffer.wrap(plaintext).order(ByteOrder.BIG_ENDIAN)
     var offset = tokenBytes.size
     for (item in entries) {
+        require(item.chunkIdx in 0 until ORBU_MAX_CHUNKS) { "ORBU NACK chunkIdx out of 12-bit bounds" }
         buf.putInt(offset, (item.frameSeq and 0xFFFFFFFFL).toInt())
-        plaintext[offset + 4] = (item.chunkIdx and 0xFF).toByte()
-        offset += 5
+        if (wideIndex) {
+            buf.putShort(offset + 4, (item.chunkIdx and 0xFFFF).toShort())
+        } else {
+            plaintext[offset + 4] = (item.chunkIdx and 0xFF).toByte()
+        }
+        offset += entryBytes
     }
     val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
     val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
@@ -1055,33 +1071,37 @@ internal fun decodeOrbuNackPacket(
     if (length < ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES + 5 || length > packet.size) {
         return null
     }
+    val flags = packet[6].toInt() and 0xFF
     if (
         packet[0] != 'O'.code.toByte() ||
         packet[1] != 'R'.code.toByte() ||
         packet[2] != 'B'.code.toByte() ||
         packet[3] != 'U'.code.toByte() ||
         (packet[4].toInt() and 0xFF) != ORBU_KIND_NACK ||
-        packet[6].toInt() != 0 ||
+        (flags != 0 && flags != ORBU_NACK_FLAG_WIDE_INDEX) ||
         packet[7].toInt() != 0
     ) {
         return null
     }
     val count = packet[5].toInt() and 0xFF
     if (count !in 1..ORBU_MAX_NACK_ENTRIES) return null
+    val wideIndex = flags == ORBU_NACK_FLAG_WIDE_INDEX
+    val entryBytes = if (wideIndex) 6 else 5
     val aad = packet.copyOfRange(0, ORBU_CONTROL_HEADER_BYTES)
     val nonce = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
     val sealed = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES, length)
     val plain = runCatching { Crypto.openAead(sessionKey, nonce, aad, sealed) }.getOrNull() ?: return null
-    if (plain.size != expectedTokenBytes.size + count * 5) return null
+    if (plain.size != expectedTokenBytes.size + count * entryBytes) return null
     if (!plain.copyOfRange(0, expectedTokenBytes.size).contentEquals(expectedTokenBytes)) return null
     val buf = ByteBuffer.wrap(plain).order(ByteOrder.BIG_ENDIAN)
     val out = ArrayList<OrbuChunkRef>(count)
     var offset = expectedTokenBytes.size
     for (i in 0 until count) {
         val seq = buf.getInt(offset).toLong() and 0xFFFFFFFFL
-        val idx = plain[offset + 4].toInt() and 0xFF
+        val idx = if (wideIndex) (buf.getShort(offset + 4).toInt() and 0xFFFF) else (plain[offset + 4].toInt() and 0xFF)
+        if (idx >= ORBU_MAX_CHUNKS) return null
         out.add(OrbuChunkRef(frameSeq = seq, chunkIdx = idx))
-        offset += 5
+        offset += entryBytes
     }
     return out
 }
@@ -1125,9 +1145,10 @@ internal fun decodeOrbuPacket(
         }
         ORBU_KIND_MEDIA -> {
             if (length < ORBU_MEDIA_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES + 1) return null
-            val chunkIdx = packet[5].toInt() and 0xFF
-            val chunkCount = packet[6].toInt() and 0xFF
-            if (chunkCount < 1 || chunkIdx >= chunkCount) return null
+            val hi = packet[7].toInt() and 0xFF
+            val chunkIdx = (((hi ushr 4) and 0x0F) shl 8) or (packet[5].toInt() and 0xFF)
+            val chunkCount = ((hi and 0x0F) shl 8) or (packet[6].toInt() and 0xFF)
+            if (chunkCount !in 1..ORBU_MAX_CHUNKS || chunkIdx >= chunkCount) return null
             val frameSeq = ByteBuffer.wrap(packet, 8, 4).order(ByteOrder.BIG_ENDIAN).int.toLong() and 0xFFFFFFFFL
             val aad = packet.copyOfRange(0, ORBU_MEDIA_HEADER_BYTES)
             val nonce = packet.copyOfRange(ORBU_MEDIA_HEADER_BYTES, ORBU_MEDIA_HEADER_BYTES + ORBU_NONCE_BYTES)
@@ -1268,7 +1289,11 @@ internal class OrbuFrameReassembler(
             val missingTotal = partial.chunkCount - partial.receivedCount
             if (missingTotal <= 0) continue
             val newerArrived = latestFrameSeq > seq && (latestFrameSeq - seq) <= 8L
-            val maxRecoverableMissing = if (partial.chunkCount > 24) 64 else 8
+            val maxRecoverableMissing = if (partial.chunkCount > 24) {
+                minOf(128, maxOf(24, kotlin.math.ceil(partial.chunkCount * 0.2).toInt()))
+            } else {
+                12
+            }
             if (newerArrived && missingTotal > maxRecoverableMissing) continue
             val tailReceived = partial.chunks[partial.chunkCount - 1] != null
             val scanLimit = if (newerArrived || tailReceived) partial.chunkCount - 1 else partial.highestIdx - 1
@@ -1780,8 +1805,8 @@ internal class RemoteDesktopUdpClient(
             val created = runCatching {
                 DatagramSocket(0).apply {
                     reuseAddress = true
-                    runCatching { receiveBufferSize = 2 * 1024 * 1024 }
-                    runCatching { sendBufferSize = 512 * 1024 }
+                    runCatching { receiveBufferSize = 4 * 1024 * 1024 }
+                    runCatching { sendBufferSize = 1024 * 1024 }
                 }
             }.getOrNull() ?: return emptyList()
             val boundPhysical = bindPhysicalSocket?.invoke(created) == true
@@ -1789,8 +1814,8 @@ internal class RemoteDesktopUdpClient(
                 runCatching {
                     DatagramSocket(0).apply {
                         reuseAddress = true
-                        runCatching { receiveBufferSize = 1024 * 1024 }
-                        runCatching { sendBufferSize = 512 * 1024 }
+                        runCatching { receiveBufferSize = 2 * 1024 * 1024 }
+                        runCatching { sendBufferSize = 1024 * 1024 }
                     }
                 }.getOrNull()
             } else {
@@ -3801,8 +3826,28 @@ internal class RemoteDesktopController(
     @Volatile private var surfaceEpochCounter = 0
     @Volatile private var needsFreshSurfaceOnNextStart = false
     @Volatile private var userRequestedViewOnly = false
+    @Volatile private var clientDisplayMaxFps: Int = 60
     @Volatile private var startDispatchedSessionId: String? = null
     @Volatile private var healedControlSessionId: String? = null
+
+    fun updateClientDisplayRefreshHz(rawHz: Float) {
+        if (!rawHz.isFinite() || rawHz <= 0f) return
+        val clamped = kotlin.math.round(rawHz).toInt().coerceIn(60, 120)
+        if (clamped == clientDisplayMaxFps) return
+        clientDisplayMaxFps = clamped
+        val sid = mutableUi.value.sessionId
+        if (sid != null && startDispatchedSessionId == sid && isReady()) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControl(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    clientMaxFps = clamped,
+                ),
+            )
+        }
+    }
 
     private fun resolveDesiredControl(policy: RemoteDesktopPolicyUi? = mutableUi.value.hostState?.policy): Boolean =
         !userRequestedViewOnly && (policy?.allowInput != false)
@@ -4136,6 +4181,7 @@ internal class RemoteDesktopController(
                     requestId = startReqId,
                     displayId = effectiveDisplayId,
                     quality = effectiveQuality,
+                    clientMaxFps = clientDisplayMaxFps,
                     preferredCodecs = listOf("h264", "jpeg"),
                     controlEnabled = effectiveControl,
                     audioEnabled = effectiveAudio,

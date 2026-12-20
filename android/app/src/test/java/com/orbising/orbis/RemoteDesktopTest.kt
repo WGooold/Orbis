@@ -1390,6 +1390,50 @@ class RemoteDesktopTest {
             }
             assertNotNull("Expected 150-chunk IDR keyframe to complete after NACK retransmission", completedBigIdr)
             assertTrue(completedBigIdr!!.contentEquals(bigIdr))
+
+            // 4K/120fps P2P wide 12-bit ORBU (> 255 chunks) + 16-bit wide NACK round-trip
+            val start4k = buildHostDesktopStartPayload(
+                sessionId = "orbis-desktop:4k-120-test-session",
+                quality = RemoteDesktopQualityPreset.Sharp,
+                maxDimension = 4096,
+                maxFps = 120,
+                clientMaxFps = 120,
+            )
+            assertEquals("4096", start4k["maxDimension"]?.toString()?.trim('"'))
+            assertEquals("120", start4k["maxFps"]?.toString()?.trim('"'))
+            assertEquals("120", start4k["clientMaxFps"]?.toString()?.trim('"'))
+
+            val key4k = ByteArray(32) { (it * 13 + 5).toByte() }
+            val token4k = "orbis-4k-wide-nack".encodeToByteArray()
+            val payload4k = ByteArray(320 * 1000) { ((it * 17) and 0xFF).toByte() } // 320 chunks (> 255!)
+            val pkts4k = encodeOrbuMediaPackets(key4k, frameSeq = 1200L, orbdPayload = payload4k, maxChunkBytes = 1000)
+            assertEquals(320, pkts4k.size)
+
+            val wideReasm = OrbuFrameReassembler(maxActiveFrames = 8)
+            val dropped4k = setOf(4, 255, 256, 318)
+            for ((idx, pkt) in pkts4k.withIndex()) {
+                val dec = decodeOrbuPacket(key4k, pkt) as? OrbuDecodedPacket.MediaChunk
+                assertNotNull(dec)
+                assertEquals(idx, dec!!.chunkIdx)
+                assertEquals(320, dec.chunkCount)
+                if (idx !in dropped4k) {
+                    assertNull(wideReasm.offer(dec))
+                }
+            }
+            val wideRefs = wideReasm.drainPendingNacks(nowMs = 20_000L)
+            assertEquals(dropped4k, wideRefs.map { it.chunkIdx }.toSet())
+            val wideNackPkt = encodeOrbuNackPacket(key4k, token4k, wideRefs)
+            assertEquals(ORBU_NACK_FLAG_WIDE_INDEX, wideNackPkt[6].toInt() and 0xFF)
+            val decodedWideRefs = decodeOrbuNackPacket(key4k, token4k, wideNackPkt)
+            assertEquals(wideRefs, decodedWideRefs)
+
+            var assembled4k: ByteArray? = null
+            for (ref in decodedWideRefs!!) {
+                val dec = decodeOrbuPacket(key4k, pkts4k[ref.chunkIdx]) as OrbuDecodedPacket.MediaChunk
+                assembled4k = wideReasm.offer(dec) ?: assembled4k
+            }
+            assertNotNull(assembled4k)
+            assertTrue(assembled4k!!.contentEquals(payload4k))
         } finally {
             controller.close()
             scope.cancel()

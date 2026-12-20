@@ -122,6 +122,7 @@ struct RemoteDesktopDisplay: Identifiable, Equatable, Sendable {
     let originX: Int
     let originY: Int
     let isPrimary: Bool
+    var refreshHz: Int? = nil
 }
 
 struct RemoteDesktopPermissions: Equatable, Sendable {
@@ -822,6 +823,16 @@ func buildHostDesktopStateReadMessage(
     ]
 }
 
+func detectClientDisplayMaxFps() -> Int {
+    #if canImport(UIKit)
+    let hz = UIScreen.main.maximumFramesPerSecond
+    if hz > 0 {
+        return min(120, max(60, hz))
+    }
+    #endif
+    return 60
+}
+
 func buildHostDesktopStartMessage(
     protocolVersion: Int = orbisProtocolVersion,
     requestId: String,
@@ -830,6 +841,7 @@ func buildHostDesktopStartMessage(
     quality: RemoteDesktopQualityPreset = .auto,
     maxDimension: Int? = nil,
     maxFps: Int? = nil,
+    clientMaxFps: Int? = nil,
     preferredCodecs: [RemoteDesktopCodec]? = [.h264, .jpeg],
     controlEnabled: Bool = true,
     audioEnabled: Bool? = nil,
@@ -852,10 +864,13 @@ func buildHostDesktopStartMessage(
         msg["displayId"] = displayId
     }
     if let maxDimension {
-        msg["maxDimension"] = min(3840, max(320, maxDimension))
+        msg["maxDimension"] = min(4096, max(320, maxDimension))
     }
     if let maxFps {
-        msg["maxFps"] = min(60, max(1, maxFps))
+        msg["maxFps"] = min(120, max(1, maxFps))
+    }
+    if let clientMaxFps {
+        msg["clientMaxFps"] = min(120, max(30, clientMaxFps))
     }
     if let preferredCodecs, !preferredCodecs.isEmpty {
         msg["preferredCodecs"] = Array(preferredCodecs.prefix(2)).map(\.rawValue)
@@ -880,6 +895,7 @@ func buildHostDesktopConfigureMessage(
     quality: RemoteDesktopQualityPreset? = nil,
     maxDimension: Int? = nil,
     maxFps: Int? = nil,
+    clientMaxFps: Int? = nil,
     controlEnabled: Bool? = nil,
     audioEnabled: Bool? = nil,
     requestKeyframe: Bool? = nil,
@@ -895,8 +911,9 @@ func buildHostDesktopConfigureMessage(
     ]
     if let displayId, !displayId.isEmpty { msg["displayId"] = displayId }
     if let quality { msg["quality"] = quality.rawValue }
-    if let maxDimension { msg["maxDimension"] = min(3840, max(320, maxDimension)) }
-    if let maxFps { msg["maxFps"] = min(60, max(1, maxFps)) }
+    if let maxDimension { msg["maxDimension"] = min(4096, max(320, maxDimension)) }
+    if let maxFps { msg["maxFps"] = min(120, max(1, maxFps)) }
+    if let clientMaxFps { msg["clientMaxFps"] = min(120, max(30, clientMaxFps)) }
     if let controlEnabled { msg["controlEnabled"] = controlEnabled }
     if let audioEnabled { msg["audioEnabled"] = audioEnabled }
     if let requestKeyframe { msg["requestKeyframe"] = requestKeyframe }
@@ -1049,7 +1066,8 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
             scaleFactor: scale,
             originX: rdInt(d["originX"]),
             originY: rdInt(d["originY"]),
-            isPrimary: d["isPrimary"] as? Bool ?? false
+            isPrimary: d["isPrimary"] as? Bool ?? false,
+            refreshHz: rdOptionalInt(d["refreshHz"])
         )
     }
 
@@ -1478,13 +1496,25 @@ enum RemoteDesktopUdpPacket {
     static let controlType: UInt8 = 0x06
     static let controlAckType: UInt8 = 0x07
     static let controlFlagRequiresAck: UInt8 = 0x01
+    static let nackFlagWideIndex: UInt8 = 0x01
+    static let maxChunks = 4095
     static let maxDatagramBytes = 1200
     static let maxNackEntries = 16
-    static let maxChunkRetransmits = 2
+    static let maxChunkRetransmits = 3
 
     struct ChunkRef: Equatable, Hashable, Sendable {
         let frameSeq: UInt32
-        let chunkIndex: UInt8
+        let chunkIndex: Int
+
+        init(frameSeq: UInt32, chunkIndex: Int) {
+            self.frameSeq = frameSeq
+            self.chunkIndex = chunkIndex
+        }
+
+        init(frameSeq: UInt32, chunkIndex: UInt8) {
+            self.frameSeq = frameSeq
+            self.chunkIndex = Int(chunkIndex)
+        }
     }
 
     struct MediaChunk: Equatable, Sendable {
@@ -1639,24 +1669,24 @@ enum RemoteDesktopUdpPacket {
         return out
     }
 
-    /// `"ORBU" + 0x03 + chunkIdx + chunkCount + 0x00 + frameSeq(4B BE) + 12B nonce + ciphertext+16B tag`
+    /// `"ORBU" + 0x03 + chunkIdxLo + chunkCountLo + ((chunkIdxHi<<4)|chunkCountHi) + frameSeq(4B BE) + 12B nonce + ciphertext+16B tag`
     static func encodeMediaChunk(
         frameSeq: UInt32,
-        chunkIndex: UInt8,
-        chunkCount: UInt8,
+        chunkIndex: Int,
+        chunkCount: Int,
         payload: Data,
         key: SymmetricKey,
         nonce: AES.GCM.Nonce? = nil
     ) throws -> Data {
-        guard chunkCount >= 1, chunkIndex < chunkCount else {
+        guard chunkCount >= 1, chunkCount <= maxChunks, chunkIndex >= 0, chunkIndex < chunkCount else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
         var header = Data(capacity: 12)
         header.append(contentsOf: remoteDesktopUdpMagic)
         header.append(mediaChunkType)
-        header.append(chunkIndex)
-        header.append(chunkCount)
-        header.append(0x00)
+        header.append(UInt8(chunkIndex & 0xff))
+        header.append(UInt8(chunkCount & 0xff))
+        header.append(UInt8((((chunkIndex >> 8) & 0x0f) << 4) | ((chunkCount >> 8) & 0x0f)))
         header.append(UInt8((frameSeq >> 24) & 0xff))
         header.append(UInt8((frameSeq >> 16) & 0xff))
         header.append(UInt8((frameSeq >> 8) & 0xff))
@@ -1672,6 +1702,24 @@ enum RemoteDesktopUdpPacket {
         return out
     }
 
+    static func encodeMediaChunk(
+        frameSeq: UInt32,
+        chunkIndex: UInt8,
+        chunkCount: UInt8,
+        payload: Data,
+        key: SymmetricKey,
+        nonce: AES.GCM.Nonce? = nil
+    ) throws -> Data {
+        try encodeMediaChunk(
+            frameSeq: frameSeq,
+            chunkIndex: Int(chunkIndex),
+            chunkCount: Int(chunkCount),
+            payload: payload,
+            key: key,
+            nonce: nonce
+        )
+    }
+
     static func decodeMediaChunk(_ packet: Data, key: SymmetricKey) throws -> MediaChunk {
         guard packet.count >= 12 + 12 + 16 else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
@@ -1684,9 +1732,10 @@ enum RemoteDesktopUdpPacket {
               packet[s + 4] == mediaChunkType else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
-        let chunkIdx = Int(packet[s + 5])
-        let chunkCount = Int(packet[s + 6])
-        guard chunkCount >= 1, chunkIdx < chunkCount, packet[s + 7] == 0x00 else {
+        let hi = Int(packet[s + 7])
+        let chunkIdx = (((hi >> 4) & 0x0f) << 8) | Int(packet[s + 5])
+        let chunkCount = ((hi & 0x0f) << 8) | Int(packet[s + 6])
+        guard chunkCount >= 1, chunkCount <= maxChunks, chunkIdx < chunkCount else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
         let frameSeq = (UInt32(packet[s + 8]) << 24)
@@ -1749,7 +1798,7 @@ enum RemoteDesktopUdpPacket {
         return try AES.GCM.open(sealed, using: key, authenticating: header)
     }
 
-    /// `"ORBU" + 0x05 + count(1..16) + 0x00,0x00 + 12B nonce + AES.GCM.seal(tokenUtf8 + count*(frameSeq:4B BE + chunkIndex:1B))`
+    /// `"ORBU" + 0x05 + count(1..16) + flags(0x00=u8|0x01=u16BE) + 0x00 + 12B nonce + AES.GCM.seal(tokenUtf8 + count*(frameSeq:4B BE + chunkIndex:1B|2B))`
     static func encodeNack(
         token: String,
         key: SymmetricKey,
@@ -1760,16 +1809,27 @@ enum RemoteDesktopUdpPacket {
         guard !entries.isEmpty else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
-        let header = Data(remoteDesktopUdpMagic + [nackType, UInt8(entries.count), 0x00, 0x00])
+        let wideIndex = entries.contains { $0.chunkIndex > 255 }
+        let entryBytes = wideIndex ? 6 : 5
+        let flags: UInt8 = wideIndex ? nackFlagWideIndex : 0x00
+        let header = Data(remoteDesktopUdpMagic + [nackType, UInt8(entries.count), flags, 0x00])
         let actualNonce = nonce ?? AES.GCM.Nonce()
         var plaintext = Data(token.utf8)
-        plaintext.reserveCapacity(plaintext.count + entries.count * 5)
+        plaintext.reserveCapacity(plaintext.count + entries.count * entryBytes)
         for item in entries {
+            guard item.chunkIndex >= 0, item.chunkIndex < maxChunks else {
+                throw RemoteDesktopProtocolError.invalidUdpPacket
+            }
             plaintext.append(UInt8((item.frameSeq >> 24) & 0xff))
             plaintext.append(UInt8((item.frameSeq >> 16) & 0xff))
             plaintext.append(UInt8((item.frameSeq >> 8) & 0xff))
             plaintext.append(UInt8(item.frameSeq & 0xff))
-            plaintext.append(item.chunkIndex)
+            if wideIndex {
+                plaintext.append(UInt8((item.chunkIndex >> 8) & 0xff))
+                plaintext.append(UInt8(item.chunkIndex & 0xff))
+            } else {
+                plaintext.append(UInt8(item.chunkIndex & 0xff))
+            }
         }
         let sealed = try AES.GCM.seal(plaintext, using: key, nonce: actualNonce, authenticating: header)
         var out = Data(capacity: 8 + 12 + sealed.ciphertext.count + sealed.tag.count)
@@ -1790,16 +1850,19 @@ enum RemoteDesktopUdpPacket {
         }
         let s = packet.startIndex
         let count = Int(packet[s + 5])
+        let flags = packet[s + 6]
         guard packet[s] == remoteDesktopUdpMagic[0],
               packet[s + 1] == remoteDesktopUdpMagic[1],
               packet[s + 2] == remoteDesktopUdpMagic[2],
               packet[s + 3] == remoteDesktopUdpMagic[3],
               packet[s + 4] == nackType,
               (1...maxNackEntries).contains(count),
-              packet[s + 6] == 0x00,
+              (flags == 0x00 || flags == nackFlagWideIndex),
               packet[s + 7] == 0x00 else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
+        let wideIndex = (flags == nackFlagWideIndex)
+        let entryBytes = wideIndex ? 6 : 5
         let header = packet.subdata(in: s..<(s + 8))
         let nonceData = packet.subdata(in: (s + 8)..<(s + 20))
         let tagStart = packet.endIndex - 16
@@ -1809,7 +1872,7 @@ enum RemoteDesktopUdpPacket {
         let sealed = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
         let opened = try AES.GCM.open(sealed, using: key, authenticating: header)
         let tokenBytes = Data(expectedToken.utf8)
-        guard opened.count == tokenBytes.count + count * 5,
+        guard opened.count == tokenBytes.count + count * entryBytes,
               opened.prefix(tokenBytes.count) == tokenBytes else {
             throw RemoteDesktopProtocolError.invalidUdpPacket
         }
@@ -1817,12 +1880,18 @@ enum RemoteDesktopUdpPacket {
         refs.reserveCapacity(count)
         let base = opened.startIndex + tokenBytes.count
         for i in 0..<count {
-            let off = base + i * 5
+            let off = base + i * entryBytes
             let seq = (UInt32(opened[off]) << 24)
                 | (UInt32(opened[off + 1]) << 16)
                 | (UInt32(opened[off + 2]) << 8)
                 | UInt32(opened[off + 3])
-            refs.append(ChunkRef(frameSeq: seq, chunkIndex: opened[off + 4]))
+            let chunkIdx = wideIndex
+                ? ((Int(opened[off + 4]) << 8) | Int(opened[off + 5]))
+                : Int(opened[off + 4])
+            guard chunkIdx < maxChunks else {
+                throw RemoteDesktopProtocolError.invalidUdpPacket
+            }
+            refs.append(ChunkRef(frameSeq: seq, chunkIndex: chunkIdx))
         }
         return refs
     }
@@ -1953,7 +2022,9 @@ final class RemoteDesktopUdpReassembler {
             } else {
                 newerArrived = false
             }
-            let maxRecoverableMissing = entry.chunkCount > 24 ? 64 : 8
+            let maxRecoverableMissing = entry.chunkCount > 24
+                ? min(128, max(24, Int((Double(entry.chunkCount) * 0.2).rounded(.up))))
+                : 12
             if newerArrived && missingTotal > maxRecoverableMissing {
                 continue
             }
@@ -1970,7 +2041,7 @@ final class RemoteDesktopUdpReassembler {
                 entry.nackCounts[idx] = sentCount + 1
                 entry.lastNackedAtNs[idx] = nowNs
                 mutated = true
-                out.append(RemoteDesktopUdpPacket.ChunkRef(frameSeq: seq, chunkIndex: UInt8(idx)))
+                out.append(RemoteDesktopUdpPacket.ChunkRef(frameSeq: seq, chunkIndex: idx))
                 if out.count >= RemoteDesktopUdpPacket.maxNackEntries {
                     partials[seq] = entry
                     return out
@@ -2628,8 +2699,8 @@ final class RemoteDesktopUdpClient {
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         var one: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var rcvBuf: Int32 = 2 * 1024 * 1024
-        var sndBuf: Int32 = 512 * 1024
+        var rcvBuf: Int32 = 4 * 1024 * 1024
+        var sndBuf: Int32 = 1024 * 1024
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
         if isIPv6 {
@@ -4422,6 +4493,7 @@ final class RemoteDesktopController: ObservableObject {
             sessionId: sessionId,
             displayId: chosenDisplay,
             quality: quality,
+            clientMaxFps: detectClientDisplayMaxFps(),
             preferredCodecs: [.h264, .jpeg],
             controlEnabled: effectiveControl,
             audioEnabled: audioEnabled

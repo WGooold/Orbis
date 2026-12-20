@@ -3546,6 +3546,14 @@ private fun RemoteDesktopViewport(
                                                 runCatching { prev.release() }
                                             }
                                             val s = Surface(st)
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                val maxHz = display?.supportedModes?.maxOfOrNull { it.refreshRate }
+                                                    ?: display?.refreshRate
+                                                    ?: 60f
+                                                val targetRate = maxHz.coerceIn(60f, 120f)
+                                                runCatching { s.setFrameRate(targetRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+                                                currentController?.updateClientDisplayRefreshHz(targetRate)
+                                            }
                                             slot.surface = s
                                             slot.texture = st
                                             currentController?.attachSurface(s)
@@ -3579,10 +3587,24 @@ private fun RemoteDesktopViewport(
                                             runCatching { cur.release() }
                                         }
                                         val fresh = Surface(st)
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                            val maxHz = tv.display?.supportedModes?.maxOfOrNull { it.refreshRate }
+                                                ?: tv.display?.refreshRate
+                                                ?: 60f
+                                            val targetRate = maxHz.coerceIn(60f, 120f)
+                                            runCatching { fresh.setFrameRate(targetRate, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT) }
+                                            currentController?.updateClientDisplayRefreshHz(targetRate)
+                                        }
                                         slot.surface = fresh
                                         slot.texture = st
                                         currentController?.attachSurface(fresh)
                                     } else {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                            val maxHz = tv.display?.supportedModes?.maxOfOrNull { it.refreshRate }
+                                                ?: tv.display?.refreshRate
+                                                ?: 60f
+                                            currentController?.updateClientDisplayRefreshHz(maxHz.coerceIn(60f, 120f))
+                                        }
                                         currentController?.ensureSurfaceAttached(cur)
                                     }
                                 }

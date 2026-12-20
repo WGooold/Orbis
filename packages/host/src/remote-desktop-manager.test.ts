@@ -619,23 +619,47 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       bitrateKbps: 2500,
     });
     expect(selectDesktopStreamProfile({ quality: "sharp", isDirectPath: true })).toEqual({
-      maxDimension: 2560,
+      maxDimension: 3840,
       maxFps: 60,
-      bitrateKbps: 16_000,
+      bitrateKbps: 48_000,
     });
     expect(selectDesktopStreamProfile({ quality: "fluency", isDirectPath: true })).toEqual({
-      maxDimension: 1920,
+      maxDimension: 2560,
       maxFps: 60,
-      bitrateKbps: 5_000,
+      bitrateKbps: 18_000,
+    });
+    expect(
+      selectDesktopStreamProfile({
+        quality: "auto",
+        isDirectPath: true,
+        clientMaxFps: 120,
+        hostDisplayRefreshHz: 144,
+      }),
+    ).toEqual({
+      maxDimension: 3840,
+      maxFps: 120,
+      bitrateKbps: 40_000,
+    });
+    expect(
+      selectDesktopStreamProfile({
+        quality: "sharp",
+        isDirectPath: true,
+        clientMaxFps: 120,
+        hostDisplayRefreshHz: 60,
+      }),
+    ).toEqual({
+      maxDimension: 3840,
+      maxFps: 60,
+      bitrateKbps: 48_000,
     });
 
-    // DeviceLink switches from Relay to LAN -> automatically upgrades to 2560px @ 60fps / 10000kbps + IDR!
+    // DeviceLink switches from Relay to LAN -> automatically upgrades to native 3840px @ 60fps / 32000kbps + IDR!
     h.setPath("lan");
     h.manager.handleDevicePathChanged("dev-1", "lan");
     expect(h.helper.configuredStreams.at(-1)).toMatchObject({
-      maxDimension: 2560,
+      maxDimension: 3840,
       maxFps: 60,
-      bitrateKbps: 10000,
+      bitrateKbps: 32_000,
       requestKeyframe: true,
     });
 
@@ -656,7 +680,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       decodeMs: 80,
     });
     const scaledDown = h.manager.getStatus().activeDevices[0]!;
-    expect(scaledDown.targetBitrateKbps).toBeLessThan(10000);
+    expect(scaledDown.targetBitrateKbps).toBeLessThan(32_000);
     expect(scaledDown.targetFps).toBeLessThan(60);
 
     // Steady high-base-RTT ACKs (e.g. 280ms 5G Relay with 0 standing queue buildup) do NOT cascade-crush bitrate
@@ -912,8 +936,8 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       const pong = decodeUdpHandshakePong(receivedUdpPackets[0]!, offer.sessionKey, offer.token);
       expect(pong.clientSeq).toBe(77);
       expect(h.manager.getStatus().activeDevices[0]!.transportMode).toBe("udp_p2p");
-      // Relay session automatically upgraded to direct 2560 @ 60fps / 10000kbps once UDP P2P activated!
-      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(10000);
+      // Relay session automatically upgraded to direct native 4K (3840) @ 60fps / 32000kbps once UDP P2P activated!
+      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(32_000);
 
       // 3. Emit a multi-kilobyte keyframe (3,600 bytes payload -> 4 MTU-safe chunks <= 1200 bytes each)
       receivedUdpPackets.length = 0;
@@ -1306,7 +1330,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 2), targetPort, "127.0.0.1");
       await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
       expect(h.manager.getStatus().activeDevices[0]?.targetFps).toBe(60);
-      expect(h.manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(10_000);
+      expect(h.manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(32_000);
     } finally {
       phoneUdp.close();
       await h.manager.close();
@@ -2021,6 +2045,59 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       });
       await vi.waitFor(() => expect(mobilePackets.filter((p) => p[4] === 3).length).toBe(1));
       expect(sentBinaries.length).toBe(binariesBeforeRescue + 1);
+
+      // 3. Upgrade to 120fps ProMotion (`clientMaxFps: 120` + `quality: "sharp"`) and verify a 530-chunk (~615 KB)
+      // 4K IDR keyframe (> 255 chunks!) transmits natively over 12-bit ORBU UDP P2P + recovers high-index chunk #480 via 16-bit wide NACK!
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-upgrade-4k-120",
+        sessionId,
+        quality: "sharp",
+        clientMaxFps: 120,
+      });
+      expect(manager.getStatus().activeDevices[0]?.targetFps).toBe(120);
+      expect(manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(60_000);
+
+      mobilePackets.length = 0;
+      const binariesBefore4k = sentBinaries.length;
+      const huge4kIdrBytes = randomBytes(529 * 1160 + 600); // 530 chunks (> 255 uint8 limit!)
+      const rawHuge4kIdr = helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 207,
+        timestampMs: 1_300,
+        data: huge4kIdrBytes,
+      });
+      await vi.waitFor(() => expect(mobilePackets.filter((p) => p[4] === 3).length).toBe(530));
+      // Zero fallback to E2EE WebSocket for 615 KB 4K IDR!
+      expect(sentBinaries.length).toBe(binariesBefore4k);
+
+      const wideReassembler = new UdpMediaFrameReassembler();
+      const wideDropped = new Set([5, 310, 480]);
+      for (const pkt of mobilePackets.filter((p) => p[4] === 3)) {
+        const chunk = decodeUdpMediaChunk(pkt, offer.sessionKey);
+        expect(chunk.chunkCount).toBe(530);
+        if (wideDropped.has(chunk.chunkIndex)) continue;
+        expect(wideReassembler.push(chunk)).toBeUndefined();
+      }
+      const wideMissing = wideReassembler.drainMissingChunks(208);
+      expect(wideMissing).toEqual([
+        { frameSeq: 207, chunkIndex: 5 },
+        { frameSeq: 207, chunkIndex: 310 },
+        { frameSeq: 207, chunkIndex: 480 },
+      ]);
+      const wideNack = encodeUdpChunkNack(offer.sessionKey, offer.token, wideMissing);
+      expect(wideNack[6]).toBe(1); // 16-bit wide index flag set automatically when chunkIndex > 255
+      mobilePackets.length = 0;
+      mobileSock.send(wideNack, cand.port, cand.address);
+      await vi.waitFor(() => expect(mobilePackets.filter((p) => p[4] === 3).length).toBe(3));
+      let assembled4k: Buffer | undefined;
+      for (const rtx of mobilePackets.filter((p) => p[4] === 3)) {
+        assembled4k = wideReassembler.push(decodeUdpMediaChunk(rtx, offer.sessionKey)) ?? assembled4k;
+      }
+      expect(assembled4k).toBeDefined();
+      expect(Buffer.compare(assembled4k!, Buffer.from(rawHuge4kIdr))).toBe(0);
     } finally {
       mobileSock.close();
       await manager.close();

@@ -1269,4 +1269,64 @@ struct RemoteDesktopTests {
         #expect(rttMs != nil)
         #expect(deliveredFrame == expectedFrame)
     }
+
+    @Test("12-bit ORBU media chunks (> 255 slices) and 16-bit wide NACK round-trip for 4K/120fps P2P frames")
+    func wide12BitOrbuAnd16BitNackRoundTrip() throws {
+        let keyBytes = Data((0..<32).map { UInt8(($0 * 19 + 7) & 0xff) })
+        let key = SymmetricKey(data: keyBytes)
+        let token = "orbis-4k-120fps-token"
+
+        let startMsg = buildHostDesktopStartMessage(
+            requestId: "req-4k",
+            sessionId: "orbis-desktop:4k-120fps-session",
+            quality: .sharp,
+            maxDimension: 4096,
+            maxFps: 120,
+            clientMaxFps: 120
+        )
+        #expect(startMsg["maxDimension"] as? Int == 4096)
+        #expect(startMsg["maxFps"] as? Int == 120)
+        #expect(startMsg["clientMaxFps"] as? Int == 120)
+
+        let chunkCount = 320
+        var original = Data(capacity: chunkCount * 400)
+        let reassembler = RemoteDesktopUdpReassembler(maxInFlightFrames: 8)
+        let dropped: Set<Int> = [3, 255, 256, 318]
+        var cachedPackets: [Int: Data] = [:]
+
+        for idx in 0..<chunkCount {
+            let slice = Data((0..<400).map { UInt8((idx + $0) & 0xff) })
+            original.append(slice)
+            let pkt = try RemoteDesktopUdpPacket.encodeMediaChunk(
+                frameSeq: 909,
+                chunkIndex: idx,
+                chunkCount: chunkCount,
+                payload: slice,
+                key: key
+            )
+            cachedPackets[idx] = pkt
+            let decoded = try RemoteDesktopUdpPacket.decodeMediaChunk(pkt, key: key)
+            #expect(decoded.chunkIndex == idx)
+            #expect(decoded.chunkCount == chunkCount)
+            if !dropped.contains(idx) {
+                #expect(reassembler.ingest(decoded, nowNs: 1_000_000) == nil)
+            }
+        }
+
+        let missing = reassembler.drainPendingNacks(nowNs: 2_000_000)
+        #expect(Set(missing.map(\.chunkIndex)) == dropped)
+
+        let wideNackPkt = try RemoteDesktopUdpPacket.encodeNack(token: token, key: key, missing: missing)
+        #expect(wideNackPkt[6] == RemoteDesktopUdpPacket.nackFlagWideIndex)
+        let decodedRefs = try RemoteDesktopUdpPacket.decodeNack(wideNackPkt, key: key, expectedToken: token)
+        #expect(decodedRefs == missing)
+
+        var completed: Data?
+        for ref in decodedRefs {
+            let pkt = try #require(cachedPackets[ref.chunkIndex])
+            let decoded = try RemoteDesktopUdpPacket.decodeMediaChunk(pkt, key: key)
+            completed = reassembler.ingest(decoded, nowNs: 3_000_000)?.data ?? completed
+        }
+        #expect(completed == original)
+    }
 }

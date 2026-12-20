@@ -86,30 +86,30 @@ Orbis 已提供对本机 Coding Agent 会话、工具审批、共享工作区与
 | --- | --- | --- | --- | --- |
 | `1` | `PING` | `8B`：`"ORBU"` + `1` + `0x00*3` | `token` + 可选 `4B uint32BE` 探测毫秒戳 | 双向打洞探测、对端鉴权锁定与主动 RTT 测量 |
 | `2` | `PONG` | `8B`：`"ORBU"` + `2` + `0x00*3` | `token` + 回显 `4B uint32BE` 探测毫秒戳 | 确认双向可达、回算 UDP RTT 并触发最优路径提名 |
-| `3` | `MEDIA` | `12B`：`"ORBU"` + `3` + `chunkIndex(u8)` + `chunkCount(u8)` + `0x00` + `frameSeq(u32BE)` | 单分片 `<= 1160 B` 的 `"ORBD"` 切片（整包 `<= 1200 B`，单帧最多 `255` 片） | 免 IP 分片的零队头阻塞视频帧传输 |
+| `3` | `MEDIA` | `12B`：`"ORBU"` + `3` + `chunkIdxLo(u8)` + `chunkCountLo(u8)` + `((chunkIdxHi<<4)\|chunkCountHi)(u8)` + `frameSeq(u32BE)` | 单分片 `<= 1160 B` 的 `"ORBD"` 切片（整包 `<= 1200 B`，12-bit 分片上限 `4095` 片，`<=255` 片时第 7 字节恒为 `0x00` 向后兼容） | 免 IP 分片的 4K 原生大帧零队头阻塞视频传输 + 大帧 `1ms` 微步 Pacer |
 | `4` | `AUDIO` | `8B`：`"ORBU"` + `4` + `0x00*3` | 单个完整 `"ORBA"` 音频包 | 独立于视频帧重组的原子低延迟音频投递 |
-| `5` | `NACK` | `8B`：`"ORBU"` + `5` + `count(u8, 1..16)` + `0x00*2` | `token` + `count * (frameSeq(u32BE) + chunkIndex(u8))` | 客户端向 Host 请求精确重传缺失的视频分片 |
+| `5` | `NACK` | `8B`：`"ORBU"` + `5` + `count(u8, 1..16)` + `flags(0x00=u8\|0x01=u16BE)` + `0x00` | `token` + `count * (frameSeq(u32BE) + chunkIndex(u8\|u16BE))` | 客户端向 Host 请求精确重传缺失的视频分片（自适应 8-bit/16-bit 索引） |
 
 #### 3.4 双通道隔离与 BDP 自适应滑动窗口
 
 - **E2EE 承载与客户端入站双车道（Inbound Dual Lanes）**：当走 LAN WebSocket 或 Relay E2EE 通道时，`"ORBD"` 与 `"ORBA"` 封装于 `ArtifactChunkFrame`（`runtimeId = "host:desktop"`，`transferId = sessionId`），复用 `outbound-mux.ts` `bulk` 通道与 `piece.ts` `8 KiB` 写入切片（ADR-0010）。Android（`InboundFrameLanes.kt`）与 iOS（`WebSocketTransport.swift`）在底层将二进制桌面媒体帧分流至独立的专用队列解密与解码，绝不阻塞 `ctl` / `msg` JSON 信令与 `frame.ack` 回传。
-- **BDP 自适应在途窗口与软拥塞降码率**：
-  - 在途帧上限 `48` 帧（`REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 48`、`REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT = 48`），字节预算按 `max(960 KiB [E2EE] / 1536 KiB [UDP], targetBitrate * 0.65s)` 动态计算（硬上限 `4 MiB`，超时陈旧帧 `2400ms` 自动清理）；
-  - 当在途字节超过窗口 `65%` 或 RTT 较基线膨胀时，Host 先平滑下调编码器目标码率（保持 P 帧连续不断流）；仅在窗口 `100%` 耗尽或底层 `canSendBulk` 水位满时才在封帧前丢弃新 P 帧并置 `needsKeyframe = true`（关键帧最小间隔 `180ms`，彻底根除 IDR 风暴）。
-- **画质与帧率档位矩阵**：
+- **BDP 自适应在途窗口、全档位抗抖动 ABR 与 `IdleHold` 静帧冻结**：
+  - 在途帧上限：E2EE `48` 帧（`REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 48`，字节窗口封顶 `1 MiB` 防止 TCP 缓冲膨胀）、UDP P2P `96` 帧（`REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT = 96`，字节窗口 `max(2.5 MiB, targetBitrate * 0.35s)`，上限 `8 MiB`，超时陈旧帧 `2400ms` 自动清理）；
+  - 全档位（`auto` / `sharp` / `fluency`）统一运行基于持续排队延迟（`queueDelayMs = rtt - baselineMinRtt`，直连抗 Wi-Fi AWDL 抖动门限 `<= 50ms`）与在途水位（E2EE `65%` / UDP `72%`）的软拥塞降码率保护，并在连续静止保活帧达 `2s` 时进入 `IdleHold` 冻结盲目上探；仅在窗口 `100%` 耗尽或底层 `canSendBulk` 水位满时才在封帧前丢弃新 P 帧并置 `needsKeyframe = true`（关键帧最小间隔 `180ms`）。
+- **画质与帧率档位矩阵（客户端通过 `clientMaxFps` 上报 ProMotion / Android 90–120Hz 高刷能力，Host 结合显示器 `refreshHz` 在直连下自动协商 `60..120 fps`）**：
 
 | 档位（`quality`） | 直连路径（LAN / Tailscale / UDP P2P） | 中继路径（Relay E2EE） | 适用场景 |
 | --- | --- | --- | --- |
-| `auto`（默认） | `2560px @ 60fps / 10.0 Mbps` | `1600px @ 30fps / 2.5 Mbps` | 默认自动平衡，中继仅约 `415 KB/s` E2EE 流量，稳态满 `30/30 fps` |
-| `sharp`（清晰） | `2560px @ 60fps / 16.0 Mbps` | `1920px @ 30fps / 3.8 Mbps` | 代码精读与高分屏细小文字核对 |
-| `fluency`（流畅） | `1920px @ 60fps / 5.0 Mbps` | `1280px @ 30fps / 1.5 Mbps` | 弱网蜂窝移动环境或省流操控 |
+| `auto`（默认） | **`3840px`（原生 4K/Retina）@ `60..120fps` / `32..40 Mbps`** | `1600px @ 30fps / 2.5 Mbps` | 默认自动：打洞直连不砍 4K 分辨率并对齐高刷屏，中继稳态满 `30/30 fps` |
+| `sharp`（清晰） | **`3840px`（原生 4K/Retina）@ `60..120fps` / `48..60 Mbps`** | `1920px @ 30fps / 3.8 Mbps` | 代码精读、高分屏细小文字核对与双指无损放大 |
+| `fluency`（流畅） | **`2560px` @ `60..120fps` / `18..22.5 Mbps`** | `1280px @ 30fps / 1.5 Mbps` | 跨运营商广域网 P2P 高刷操控或弱网蜂窝移动环境 |
 
 ### 4. 国内与高校校园网（CERNET / CERNET2）P2P 打洞、快速切换与双端口 STUN 架构
 
 #### 4.1 独立双栈套接字、物理网卡显式绑定绕过代理 TUN 与候选地址清洗排序
 
 - **独立 `udp4` + `udp6`（`ipv6Only: true`）双栈与物理网卡防 TUN 劫持绑定**：
-  - Host、Android 与 iOS 均分别建立独立 IPv4 与纯 IPv6（`IPV6_V6ONLY = 1`）未连接 UDP 套接字，规避双栈映射套接字在多网卡下 `::ffff:` 端口不一致问题，并统一配置 `2 MiB` 发送缓冲 / `512 KiB` 接收缓冲吸收突发分片；
+  - Host、Android 与 iOS 均分别建立独立 IPv4 与纯 IPv6（`IPV6_V6ONLY = 1`）未连接 UDP 套接字，规避双栈映射套接字在多网卡下 `::ffff:` 端口不一致问题，并统一配置 `4 MiB` 发送/接收缓冲吸收 4K/120fps 大帧突发分片；
   - **内核路由表零包探测 + 多网卡/双路径自适应防 TUN 劫持绑定（零机器特化）**：为兼容无 VPN 普通用户、多网卡主机（如同时存在内网专线网卡、外网 Wi-Fi、VMware `VMnet*`、VirtualBox Host-Only）、全流量代理 TUN（Clash / Mihomo / Sing-box / Surge `gvisor`）以及真实三层组网 VPN（Tailscale、WireGuard、ZeroTier、企业 OpenVPN/AnyConnect）：
     1. **Host（Node `dgram`）**：先通过零报文 UDP `connect()` 查询操作系统内核路由表（FIB）确定真实默认网关所在的物理网卡 IPv4（天然避开 VMware/VirtualBox 虚拟桥接网卡或无外网的次级内网卡排序陷阱）；仅当默认路由被用户态代理 TUN（`198.18.0.0/15`、Sing-box `172.19.0.1/30`、`Meta`/`Mihomo`/`Clash`/`Sing-box`）劫持时回退绑定最高优先级物理网卡，并为其余物理网卡及三层组网 VPN（`Tailscale`、`WireGuard`、`ZeroTier`、企业 `utun`/`tun`）各自绑定独立辅助 `udp4` 套接字；所有物理套接字并行参与 STUN 探测，入站握手自动记录接收套接字（`rxSocket`）对称回包；
     2. **Android（`ConnectivityManager`）**：声明 `ACCESS_NETWORK_STATE`；当系统无活跃 `TRANSPORT_VPN` 时完全采用原生单 `DatagramSocket` 交由系统多路径路由，零额外句柄开销；仅当检测到活跃 VPN 时，将主 `DatagramSocket` 绑定至 `NET_CAPABILITY_NOT_VPN + NET_CAPABILITY_INTERNET` 物理网络绕过代理 TUN 打洞，同时保留未绑定辅助 `overlaySocket` 在探测阶段对 RFC1918 / CGNAT 候选执行物理 + VPN 双路径并发 Happy-Eyeballs 探测；
@@ -156,9 +156,9 @@ Orbis 已提供对本机 Coding Agent 会话、工具审批、共享工作区与
 
 #### 4.4 选择性分片重传（Selective NACK）、`360ms` 快速无感回退与 `ICE Restart`
 
-- **96 分片环形重传缓存与选择性 NACK（`"ORBU" kind=5`）**：
-  - Host 维护最近 `96` 个已加密 `"ORBU" kind=3` 视频分片的环形缓存；
-  - 客户端重组器检测到帧内分片乱序空洞或新帧到达且旧帧缺失 `<= 8` 片时，立即发送 `kind=5` NACK（每片最多重传 `2` 次），并在客户端对非关键帧保留最多 `30ms` 乱序等待窗口；分片补齐即无损送入硬解器，避免单包微丢包触发整帧花屏或高代价 IDR 重编；若整帧突发丢包 `> 8` 片或 `30ms` 未补齐，则直接通过 `frame.ack(requestKeyframe=true)` 请求新 IDR。
+- **2048 分片环形重传缓存、大帧 `1ms` 微步 Pacer 与 16-bit 选择性 NACK（`"ORBU" kind=5`）**：
+  - Host 维护最近 `2048` 个已加密 `"ORBU" kind=3` 视频分片（约 `2.3 MiB`）的环形缓存，并对超过 `48` 分片的 4K IDR / 全屏滚动大帧按每 `1ms` `64` 片的微步 Pacer 平滑发出（新帧到达前自动冲刷前帧尾批，杜绝帧间乱序与浅路由突发丢包）；
+  - 客户端重组器检测到帧内分片乱序空洞或新帧到达且旧帧缺失在可恢复窗口内（小帧 `<= 12` 片，大帧最高 `128` 片）时，立即发送 `kind=5` NACK（每片最多重传 `3` 次，`chunkIndex > 255` 时自动置 `flags = 0x01` 启用 16-bit 宽索引）；分片补齐即无损送入硬解器，避免微丢包触发高代价 4K IDR 重编；超出可恢复窗口则通过 `frame.ack(requestKeyframe=true)` 请求新 IDR（连续 `>= 2` 次 PLI 未恢复时自动借道无损 E2EE 救援单帧 IDR）。
 - **双计时器快速故障回退（Sub-400ms Active-Stream Stall Failover）**：
   - 活跃推流期：当 UDP 路径连续积压 `>= 4` 帧未获客户端 `frame.ack` 且距上次确认已超 `360ms`（如 Wi-Fi 突然断流或 NAT 映射失效），Host 无需苦等数秒心跳超时，立即在 `< 400ms` 内无感切回 E2EE（LAN / Relay）通道并强制编码一帧新 IDR；客户端同样设有 `900ms` 活跃媒体看门狗主动发 `PING` 探测；
   - 画面静止空闲期：维持 `4000ms` 宽松保活超时，零误切。
