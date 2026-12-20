@@ -40,6 +40,7 @@ export type PathSink = ((envelope: EnvelopeV2) => void) & {
   backlog?: () => number;
   channelBacklog?: (channel: EnvelopeChannel) => number;
   supportsHistoryStreams?: () => boolean;
+  onDrain?: (listener: (() => void) | undefined) => void;
 };
 
 export const SESSION_SYNC_WIRE_LIMIT_BYTES = 12 * 1024 * 1024;
@@ -371,8 +372,15 @@ export class DeviceLink {
   }
 
   attach(kind: PathKind, sink: PathSink): void {
+    const previous = this.#sinks.get(kind);
+    if (previous !== undefined && previous !== sink) {
+      previous.onDrain?.(undefined);
+    }
     this.#sinks.set(kind, sink);
     if (!this.#muxes.has(kind)) this.#muxes.set(kind, this.#createMux(kind));
+    sink.onDrain?.(() => {
+      this.#muxes.get(kind)?.notifyDrained();
+    });
   }
 
   #lastStaleReportAt = 0;
@@ -487,6 +495,8 @@ export class DeviceLink {
    * 连同出站出口与会话一并摘除；如果它正是生效路径，选路器会**立刻**换到剩下的最优路径——不等采样。
    */
   detach(kind: PathKind): void {
+    const oldSink = this.#sinks.get(kind);
+    oldSink?.onDrain?.(undefined);
     this.#sinks.delete(kind);
     this.resetSession(kind);
   }
@@ -513,7 +523,7 @@ export class DeviceLink {
         }
       }
     }
-    const outcome = session.handle(complete, kind === "lan" ? lanVersion : undefined);
+    const outcome = session.handle(complete, kind === "lan" || kind === "p2p" ? lanVersion : undefined);
     if (outcome.kind === "handshake-reply") {
       if (this.#options.compatible) {
         this.#announce(this.#selector.markUnavailable(kind));

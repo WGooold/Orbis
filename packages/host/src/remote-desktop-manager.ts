@@ -789,7 +789,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       natKind: session.remoteUdpNatKind,
       portDelta: session.remoteUdpPortDelta,
     });
-    const isDirect = session.transportMode === "udp_p2p" || nextPath === "lan";
+    const isDirect = session.transportMode === "udp_p2p" || nextPath === "lan" || nextPath === "p2p";
     const profile = selectDesktopStreamProfile({
       quality: session.quality,
       isDirectPath: isDirect,

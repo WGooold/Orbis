@@ -509,11 +509,21 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         codexUnifiedHistoryFeature,
         hostResourcesFeature,
         hostRemoteDesktopFeature,
+        hostSessionP2PFeature,
         hostSharedWorkspaceFeature,
         hostBotFeature,
     ]
     if includeExtensions { supported.append(agentExtensionsFeature) }
     return ["agent.dshDesktop"] + supported.filter { advertised.contains($0) }
+}
+
+func pathTitle(_ path: String?) -> String {
+    switch path {
+    case "lan": return L10n.tr("局域网")
+    case "p2p": return "P2P"
+    case "relay": return L10n.tr("中继")
+    default: return L10n.tr("尚未确认")
+    }
 }
 
 let agyFeature = "agent.agy"

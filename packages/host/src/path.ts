@@ -4,6 +4,7 @@ import type { PathKind } from "@orbis/protocol";
 /** 生效路径的中文说法，给日志与界面用（§14 B4 显示的就是这两个词）。 */
 export const PATH_LABELS: Record<PathKind, string> = {
   lan: "LAN 直连",
+  p2p: "P2P 直连",
   relay: "中继",
 };
 
@@ -74,7 +75,7 @@ export class PathSelector {
   }
 
   #ordered(): PathKind[] {
-    return (["lan", "relay"] as const).filter((kind) => this.#available.has(kind));
+    return (["lan", "p2p", "relay"] as const).filter((kind) => this.#available.has(kind));
   }
 
   #best(): PathKind | undefined {

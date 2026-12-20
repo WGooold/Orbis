@@ -35,6 +35,7 @@ internal fun deviceAgentFeatures(
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_REMOTE_DESKTOP,
+        HOST_FEATURE_SESSION_P2P,
         HOST_FEATURE_BOT,
     ).filter { it in advertised }
 }

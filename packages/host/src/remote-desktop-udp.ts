@@ -30,6 +30,7 @@ export const REMOTE_DESKTOP_UDP_KIND_AUDIO = 4 as const;
 export const REMOTE_DESKTOP_UDP_KIND_NACK = 5 as const;
 export const REMOTE_DESKTOP_UDP_KIND_CONTROL = 6 as const;
 export const REMOTE_DESKTOP_UDP_KIND_CONTROL_ACK = 7 as const;
+export const REMOTE_DESKTOP_UDP_KIND_KCP = 8 as const;
 export const REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK = 0x01 as const;
 export const REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX = 0x01 as const;
 
@@ -1252,6 +1253,87 @@ export function decodeUdpAudioDatagram(
 }
 
 /**
+ * Encrypts a compound KCP datagram (`24..1164 B`) inside an `"ORBU"` `kind=8` AES-256-GCM UDP packet (`<= 1200 B`).
+ */
+export function encodeUdpKcpDatagram(
+  sessionKeyBase64Url: string | Uint8Array,
+  compoundKcpBytes: Uint8Array,
+): Buffer {
+  const key = typeof sessionKeyBase64Url === "string"
+    ? Buffer.from(sessionKeyBase64Url, "base64url")
+    : Buffer.from(sessionKeyBase64Url);
+  if (key.length !== 32) {
+    throw new Error("UDP session key must be 32 bytes");
+  }
+  const maxPlaintext =
+    REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES -
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES -
+    REMOTE_DESKTOP_UDP_NONCE_BYTES -
+    REMOTE_DESKTOP_UDP_TAG_BYTES;
+  if (compoundKcpBytes.byteLength < 24 || compoundKcpBytes.byteLength > maxPlaintext) {
+    throw new Error(`Invalid ORBU KCP payload byte length: ${compoundKcpBytes.byteLength}`);
+  }
+  const header = Buffer.alloc(REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
+  header.set(REMOTE_DESKTOP_UDP_MAGIC, 0);
+  header[4] = REMOTE_DESKTOP_UDP_KIND_KCP;
+
+  const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
+  const cipher = createCipheriv("aes-256-gcm", key, nonce);
+  cipher.setAAD(header);
+  const encrypted = Buffer.concat([cipher.update(compoundKcpBytes), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return Buffer.concat([header, nonce, encrypted, tag]);
+}
+
+/**
+ * Verifies and decrypts an `"ORBU"` `kind=8` AES-256-GCM KCP datagram.
+ */
+export function decodeUdpKcpDatagram(
+  datagram: Uint8Array,
+  sessionKeyBase64Url: string | Uint8Array,
+): Buffer {
+  const key = typeof sessionKeyBase64Url === "string"
+    ? Buffer.from(sessionKeyBase64Url, "base64url")
+    : Buffer.from(sessionKeyBase64Url);
+  if (key.length !== 32) throw new Error("UDP session key must be 32 bytes");
+  const buf = Buffer.isBuffer(datagram)
+    ? datagram
+    : Buffer.from(datagram.buffer, datagram.byteOffset, datagram.byteLength);
+  const minBytes =
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES +
+    REMOTE_DESKTOP_UDP_NONCE_BYTES +
+    24 +
+    REMOTE_DESKTOP_UDP_TAG_BYTES;
+  if (
+    buf.length < minBytes ||
+    buf.length > REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES ||
+    !hasOrbuMagic(buf) ||
+    buf[4] !== REMOTE_DESKTOP_UDP_KIND_KCP ||
+    buf[5] !== 0 ||
+    buf[6] !== 0 ||
+    buf[7] !== 0
+  ) {
+    throw new Error("Invalid ORBU KCP datagram header");
+  }
+  const header = buf.subarray(0, REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
+  const nonce = buf.subarray(
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES,
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES,
+  );
+  const tagStart = buf.length - REMOTE_DESKTOP_UDP_TAG_BYTES;
+  const ciphertext = buf.subarray(
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES,
+    tagStart,
+  );
+  const tag = buf.subarray(tagStart);
+
+  const decipher = createDecipheriv("aes-256-gcm", key, nonce);
+  decipher.setAAD(header);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+}
+
+/**
  * Reassembles authenticated `"ORBU"` `kind=3` media chunks back into complete `"ORBD"` frames,
  * tracking out-of-order chunk gaps for selective single-packet NACK retransmission.
  */
@@ -1425,6 +1507,8 @@ export interface RemoteDesktopUdpTransportOptions {
   onCandidatesUpdated?: (offer: RemoteDesktopUdpOffer) => void;
   /** Invoked when an authenticated direct UDP control packet (`input` / `frame.ack`) arrives from the peer. */
   onControlMessage?: (payload: unknown, meta: { seq: number; requiresAck: boolean }) => void;
+  /** Invoked when an authenticated `"ORBU"` `kind=8` KCP datagram arrives from the peer (ADR-0122). */
+  onKcpPacket?: (compoundKcp: Buffer, peer: RemoteDesktopUdpPeerEndpoint) => void;
   /** Invoked when UDP liveness expires (4s with no valid ping or UDP frame ACK) or socket errors. */
   onFallback?: (reason: "liveness_timeout" | "socket_error") => void;
   /** Optional low-level outbound datagram router hook used by the packet-level Campus/ISP NAT Matrix Lab. */
@@ -2198,6 +2282,22 @@ export class RemoteDesktopUdpTransport {
     }
   }
 
+  /**
+   * Encrypts and sends a compound KCP datagram (`ORBU kind=8`) to the currently nominated UDP peer.
+   */
+  sendKcpDatagram(compoundKcpBytes: Uint8Array): boolean {
+    if (!this.#active || this.#closed || !this.#peer) return false;
+    const socket = this.#socketForAddress(this.#peer.address);
+    if (!socket) return false;
+    try {
+      const packet = encodeUdpKcpDatagram(this.#key, compoundKcpBytes);
+      this.#transmitDatagram(socket, packet, this.#peer.port, this.#peer.address);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Evaluates both 4s idle liveness and sub-400ms active-stream stall failover immediately. */
   checkLiveness(): boolean {
     if (!this.#active || this.#closed) return false;
@@ -2863,12 +2963,15 @@ export class RemoteDesktopUdpTransport {
       kind !== REMOTE_DESKTOP_UDP_KIND_PING &&
       kind !== REMOTE_DESKTOP_UDP_KIND_PONG &&
       kind !== REMOTE_DESKTOP_UDP_KIND_NACK &&
-      kind !== REMOTE_DESKTOP_UDP_KIND_CONTROL
+      kind !== REMOTE_DESKTOP_UDP_KIND_CONTROL &&
+      kind !== REMOTE_DESKTOP_UDP_KIND_KCP
     ) {
       return;
     }
     if (
-      (kind === REMOTE_DESKTOP_UDP_KIND_PING || kind === REMOTE_DESKTOP_UDP_KIND_PONG) &&
+      (kind === REMOTE_DESKTOP_UDP_KIND_PING ||
+        kind === REMOTE_DESKTOP_UDP_KIND_PONG ||
+        kind === REMOTE_DESKTOP_UDP_KIND_KCP) &&
       (msg[5] !== 0 || msg[6] !== 0 || msg[7] !== 0)
     ) {
       return;
@@ -2912,6 +3015,37 @@ export class RemoteDesktopUdpTransport {
       plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
     } catch {
       // Unauthenticated / tampered UDP packet; silently drop.
+      return;
+    }
+
+    if (kind === REMOTE_DESKTOP_UDP_KIND_KCP) {
+      if (plaintext.length < 24) return;
+      const now = this.#now();
+      const wasActive = this.#active;
+      const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
+        ? rinfo.address.slice(7)
+        : rinfo.address;
+      const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
+      const shouldNominate =
+        !this.#active ||
+        !this.#peer ||
+        (this.#peer.address === cleanAddr && this.#peer.port === rinfo.port) ||
+        now - this.#lastVerifiedAt >= 1_200 ||
+        candidatePathPriorityRank(cleanAddr) <= candidatePathPriorityRank(this.#peer.address);
+      if (shouldNominate) {
+        const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
+        this.#peer = { address: cleanAddr, port: rinfo.port, family };
+        if (rxSocket) this.#activePeerSocket = rxSocket;
+        this.#lastVerifiedAt = now;
+        this.#active = true;
+        this.#clearPunchBurstTimers();
+        if (!wasActive || peerChanged) {
+          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
+        }
+      } else {
+        this.#lastVerifiedAt = now;
+      }
+      this.#options.onKcpPacket?.(plaintext, { address: cleanAddr, port: rinfo.port, family });
       return;
     }
 

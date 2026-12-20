@@ -71,6 +71,7 @@ internal const val ORBU_KIND_AUDIO = 0x04
 internal const val ORBU_KIND_NACK = 0x05
 internal const val ORBU_KIND_CONTROL = 0x06
 internal const val ORBU_KIND_CONTROL_ACK = 0x07
+internal const val ORBU_KIND_KCP = 0x08
 internal const val ORBU_CONTROL_FLAG_REQUIRES_ACK = 0x01
 internal const val ORBU_MAX_NACK_ENTRIES = 16
 internal const val ORBU_MAX_CHUNK_RETRANSMITS = 3
@@ -867,6 +868,7 @@ internal sealed interface OrbuDecodedPacket {
         val payload: ByteArray,
     ) : OrbuDecodedPacket
     data class Audio(val orbaPayload: ByteArray) : OrbuDecodedPacket
+    data class Kcp(val compoundKcp: ByteArray) : OrbuDecodedPacket
 }
 
 /**
@@ -894,6 +896,37 @@ internal fun encodeOrbuControlPacket(
         0,
     )
     val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
+    val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
+    aad.copyInto(out, 0)
+    nonce.copyInto(out, ORBU_CONTROL_HEADER_BYTES)
+    sealed.copyInto(out, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+    return out
+}
+
+/**
+ * Encrypts a compound KCP datagram (`24..1164 B`) inside an `"ORBU"` `kind = 8` AES-256-GCM UDP packet (`<= 1200 B`).
+ */
+internal fun encodeOrbuKcpPacket(
+    sessionKey: ByteArray,
+    compoundKcp: ByteArray,
+    nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
+): ByteArray {
+    val maxPlaintext = ORBU_MAX_DATAGRAM_BYTES - ORBU_CONTROL_HEADER_BYTES - ORBU_NONCE_BYTES - ORBU_TAG_BYTES
+    require(compoundKcp.size in 24..maxPlaintext) {
+        "invalid ORBU KCP payload byte length: ${compoundKcp.size}"
+    }
+    require(nonce.size == ORBU_NONCE_BYTES) { "nonce must be 12 bytes" }
+    val aad = byteArrayOf(
+        'O'.code.toByte(),
+        'R'.code.toByte(),
+        'B'.code.toByte(),
+        'U'.code.toByte(),
+        ORBU_KIND_KCP.toByte(),
+        0,
+        0,
+        0,
+    )
+    val sealed = Crypto.sealAead(sessionKey, nonce, aad, compoundKcp)
     val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
     aad.copyInto(out, 0)
     nonce.copyInto(out, ORBU_CONTROL_HEADER_BYTES)
@@ -1177,6 +1210,23 @@ internal fun decodeOrbuPacket(
             val plain = runCatching { Crypto.openAead(sessionKey, nonce, aad, sealed) }.getOrNull() ?: return null
             if (!isRemoteDesktopAudioPacket(plain)) return null
             OrbuDecodedPacket.Audio(orbaPayload = plain)
+        }
+        ORBU_KIND_KCP -> {
+            if (
+                length < ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES + 24 ||
+                length > ORBU_MAX_DATAGRAM_BYTES ||
+                packet[5].toInt() != 0 ||
+                packet[6].toInt() != 0 ||
+                packet[7].toInt() != 0
+            ) {
+                return null
+            }
+            val aad = packet.copyOfRange(0, ORBU_CONTROL_HEADER_BYTES)
+            val nonce = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+            val sealed = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES, length)
+            val plain = runCatching { Crypto.openAead(sessionKey, nonce, aad, sealed) }.getOrNull() ?: return null
+            if (plain.size < 24) return null
+            OrbuDecodedPacket.Kcp(compoundKcp = plain)
         }
         else -> null
     }
@@ -1739,6 +1789,7 @@ internal class RemoteDesktopUdpClient(
     private val onUdpActive: () -> Unit,
     private val onMediaFrame: (RemoteDesktopMediaFrame) -> Unit,
     private val onAudioPacket: (RemoteDesktopAudioPacket) -> Unit = {},
+    private val onKcpPacket: (ByteArray) -> Unit = {},
     private val onRttMs: (Int) -> Unit = {},
     private val onUdpInactive: () -> Unit = {},
     private val onSrflxUpdated: (candidates: List<RemoteDesktopUdpCandidate>, natKind: String, portDelta: Int?) -> Unit = { _, _, _ -> },
@@ -1746,6 +1797,8 @@ internal class RemoteDesktopUdpClient(
     private val relayUrl: String? = null,
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
+    private val stallTimeoutMs: Long = REMOTE_DESKTOP_UDP_CLIENT_STALL_MS,
+    private val steadyKeepaliveTicks: Int = 2,
 ) {
     private data class HeldMediaFrame(
         val frame: RemoteDesktopMediaFrame,
@@ -2025,7 +2078,7 @@ internal class RemoteDesktopUdpClient(
                     if (
                         signaledActive.get() &&
                         lastInboundMs > 0L &&
-                        now - lastInboundMs >= REMOTE_DESKTOP_UDP_CLIENT_STALL_MS
+                        now - lastInboundMs >= stallTimeoutMs
                     ) {
                         verifiedPeer = null
                         if (signaledActive.compareAndSet(true, false)) {
@@ -2037,12 +2090,13 @@ internal class RemoteDesktopUdpClient(
                     val activeKey = sessionKeyBytes ?: break
                     val activeToken = tokenBytes ?: break
                     val isCurrentlyActive = signaledActive.get()
+                    val keepaliveMod = steadyKeepaliveTicks.coerceAtLeast(1)
                     val shouldSendProbe = when {
                         !isCurrentlyActive && burstRemaining > 0 -> {
                             burstRemaining -= 1
                             true
                         }
-                        isCurrentlyActive -> (tick % 2) == 0 // ~440ms steady keepalive + RTT probe (tolerates 4+ lost 5G packets within 1.8s stall window)
+                        isCurrentlyActive -> (tick % keepaliveMod) == 0
                         else -> (tick % 36) == 0 || (tick % 36) == 1 // ~8s background Relay->P2P upgrade re-probe
                     }
 
@@ -2101,6 +2155,14 @@ internal class RemoteDesktopUdpClient(
 
     fun isMediaActive(): Boolean =
         !closed.get() && signaledActive.get() && verifiedPeer != null
+
+    fun sendKcpDatagram(compoundKcp: ByteArray): Boolean {
+        if (closed.get() || !signaledActive.get() || verifiedPeer == null) return false
+        val key = sessionKeyBytes ?: return false
+        val pktBytes = runCatching { encodeOrbuKcpPacket(key, compoundKcp) }.getOrNull() ?: return false
+        dispatchControlDatagram(pktBytes)
+        return true
+    }
 
     fun canSendDirectControl(): Boolean =
         !closed.get() &&
@@ -2404,6 +2466,10 @@ internal class RemoteDesktopUdpClient(
                         noteVerifiedInbound(sock, packet.socketAddress, now)
                         val audio = runCatching { decodeRemoteDesktopAudioPacket(decoded.orbaPayload) }.getOrNull() ?: continue
                         onAudioPacket(audio)
+                    }
+                    is OrbuDecodedPacket.Kcp -> {
+                        noteVerifiedInbound(sock, packet.socketAddress, now)
+                        onKcpPacket(decoded.compoundKcp)
                     }
                 }
             }

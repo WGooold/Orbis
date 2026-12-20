@@ -797,7 +797,7 @@ func formatRemoteDesktopTransportBadge(
     codec: RemoteDesktopCodec?
 ) -> String {
     let route: String
-    if udpDirectActive || transportMode == .udpP2P {
+    if udpDirectActive || transportMode == .udpP2P || activePath == "p2p" {
         route = "P2P"
     } else if activePath == "lan" {
         route = "LAN"
@@ -1495,6 +1495,7 @@ enum RemoteDesktopUdpPacket {
     static let nackType: UInt8 = 0x05
     static let controlType: UInt8 = 0x06
     static let controlAckType: UInt8 = 0x07
+    static let kcpType: UInt8 = 0x08
     static let controlFlagRequiresAck: UInt8 = 0x01
     static let nackFlagWideIndex: UInt8 = 0x01
     static let maxChunks = 4095
@@ -1669,7 +1670,57 @@ enum RemoteDesktopUdpPacket {
         return out
     }
 
-    /// `"ORBU" + 0x03 + chunkIdxLo + chunkCountLo + ((chunkIdxHi<<4)|chunkCountHi) + frameSeq(4B BE) + 12B nonce + ciphertext+16B tag`
+    /// `"ORBU" + 0x08 + 0x00,0x00,0x00 + 12B nonce + AES.GCM.seal(compoundKcpBytes)` (`<= 1200B`)
+    static func encodeKcpDatagram(
+        _ compoundKcp: Data,
+        key: SymmetricKey,
+        nonce: AES.GCM.Nonce? = nil
+    ) throws -> Data {
+        let totalLen = 8 + 12 + compoundKcp.count + 16
+        guard compoundKcp.count >= 24, totalLen <= maxDatagramBytes else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = Data(remoteDesktopUdpMagic + [kcpType, 0x00, 0x00, 0x00])
+        let actualNonce = nonce ?? AES.GCM.Nonce()
+        let sealed = try AES.GCM.seal(compoundKcp, using: key, nonce: actualNonce, authenticating: header)
+        var out = Data(capacity: totalLen)
+        out.append(header)
+        out.append(contentsOf: actualNonce)
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
+    static func decodeKcpDatagram(_ packet: Data, key: SymmetricKey) throws -> Data {
+        guard packet.count >= 8 + 12 + 24 + 16, packet.count <= maxDatagramBytes else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let s = packet.startIndex
+        guard packet[s] == remoteDesktopUdpMagic[0],
+              packet[s + 1] == remoteDesktopUdpMagic[1],
+              packet[s + 2] == remoteDesktopUdpMagic[2],
+              packet[s + 3] == remoteDesktopUdpMagic[3],
+              packet[s + 4] == kcpType,
+              packet[s + 5] == 0x00,
+              packet[s + 6] == 0x00,
+              packet[s + 7] == 0x00 else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = packet.subdata(in: s..<(s + 8))
+        let nonceData = packet.subdata(in: (s + 8)..<(s + 20))
+        let tagStart = packet.endIndex - 16
+        let ciphertext = packet.subdata(in: (s + 20)..<tagStart)
+        let tag = packet.subdata(in: tagStart..<packet.endIndex)
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let sealed = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+        let opened = try AES.GCM.open(sealed, using: key, authenticating: header)
+        guard opened.count >= 24 else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        return opened
+    }
+
+    /// `"ORBU" + 0x03 + chunkIdxLo + chunkCountLo + ((chunkIdxHi<<4)|chunkCountHi) + frameSeq(4B BE) + 12B nonce + ciphertext+16B tag"`
     static func encodeMediaChunk(
         frameSeq: UInt32,
         chunkIndex: Int,
@@ -2402,10 +2453,13 @@ final class RemoteDesktopUdpClient {
 
     var onMediaFrame: ((RemoteDesktopMediaFrame) -> Void)?
     var onAudioPacket: ((RemoteDesktopAudioPacket) -> Void)?
+    var onKcpPacket: ((Data) -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
     var onRttMs: ((Int) -> Void)?
     var onLocalCandidatesRefreshed: (([RemoteDesktopUdpCandidate], String, Int?) -> Void)?
     var relayUrlProvider: (() -> String?)?
+    var livenessTimeoutNs: UInt64 = clientLivenessTimeoutNs
+    var steadyKeepaliveTickInterval: Int = 2
 
     func connect(offer: RemoteDesktopUdpOffer) {
         queue.async { [weak self] in
@@ -2453,6 +2507,49 @@ final class RemoteDesktopUdpClient {
     func restartProbing() {
         queue.async { [weak self] in
             self?.rebuildAndReprobeOnQueue()
+        }
+    }
+
+    /// Binds physical + IPv6 UDP sockets ahead of `host.p2p.open`, triggers STUN discovery,
+    /// and collects initial local + `srflx` candidates within `maxWaitMs` while reusing the exact
+    /// same bound sockets when `connect(offer:)` arrives.
+    func prepareInitialCandidates(
+        maxWaitMs: Int = 140,
+        completion: @escaping ([RemoteDesktopUdpCandidate], String, Int?) -> Void
+    ) {
+        queue.async { [weak self] in
+            guard let self else {
+                completion([], "unknown", nil)
+                return
+            }
+            if self.stopped || (self.sock4 < 0 && self.sock6 < 0) {
+                self.stopped = false
+                self.bindSocketsOnQueue()
+            }
+            if !self.srflxSamples.isEmpty || self.sock4 < 0 || maxWaitMs <= 0 {
+                completion(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
+                return
+            }
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(maxWaitMs)) { [weak self] in
+                guard let self, !self.stopped else {
+                    completion([], "unknown", nil)
+                    return
+                }
+                completion(self.currentMergedCandidatesOnQueue(), self.detectedNatKind, self.detectedPortDelta)
+            }
+        }
+    }
+
+    func sendKcpDatagram(_ compoundKcp: Data) {
+        queue.async { [weak self] in
+            guard let self,
+                  !self.stopped,
+                  let peer = self.verifiedPeer,
+                  let key = self.symmetricKey,
+                  let packet = try? RemoteDesktopUdpPacket.encodeKcpDatagram(compoundKcp, key: key) else {
+                return
+            }
+            self.sendRaw(packet, to: peer, isProbing: false)
         }
     }
 
@@ -2803,7 +2900,7 @@ final class RemoteDesktopUdpClient {
         launchStunDiscoveryAsync()
     }
 
-    private func emitLocalCandidatesIfChanged() {
+    private func currentMergedCandidatesOnQueue() -> [RemoteDesktopUdpCandidate] {
         var merged = discoverLocalRemoteDesktopUdpCandidates(
             port: boundPort4,
             ipv6Port: boundPort6,
@@ -2817,6 +2914,11 @@ final class RemoteDesktopUdpClient {
             }
             if merged.count >= 16 { break }
         }
+        return merged
+    }
+
+    private func emitLocalCandidatesIfChanged() {
+        let merged = currentMergedCandidatesOnQueue()
         guard !merged.isEmpty else { return }
         let sig = merged.map { "\($0.family):\($0.address):\($0.port)" }.joined(separator: ",")
             + "|\(detectedNatKind)|\(detectedPortDelta ?? 0)"
@@ -3019,7 +3121,7 @@ final class RemoteDesktopUdpClient {
             if self.markedActive,
                self.lastInboundAtNs > 0,
                nowNs > self.lastInboundAtNs,
-               (nowNs - self.lastInboundAtNs) >= Self.clientLivenessTimeoutNs {
+               (nowNs - self.lastInboundAtNs) >= self.livenessTimeoutNs {
                 self.markedActive = false
                 self.verifiedPeer = nil
                 self.verifiedSockFd = -1
@@ -3029,7 +3131,8 @@ final class RemoteDesktopUdpClient {
 
             self.pingCount += 1
             if self.markedActive {
-                if (self.pingCount % 2) == 0 {
+                let keepaliveInterval = max(1, self.steadyKeepaliveTickInterval)
+                if (self.pingCount % keepaliveInterval) == 0 {
                     if let peer = self.verifiedPeer {
                         self.sendPing(to: [peer])
                     } else {
@@ -3218,6 +3321,13 @@ final class RemoteDesktopUdpClient {
                let audioPacket = try? RemoteDesktopAudioPacket.decode(orbaData) {
                 noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
                 onAudioPacket?(audioPacket)
+            }
+            return
+        }
+        if kind == RemoteDesktopUdpPacket.kcpType {
+            if let kcpPayload = try? RemoteDesktopUdpPacket.decodeKcpDatagram(data, key: key) {
+                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+                onKcpPacket?(kcpPayload)
             }
             return
         }

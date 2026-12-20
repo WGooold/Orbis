@@ -108,6 +108,7 @@ import {
   HOST_FEATURE_RESOURCES,
   HOST_FEATURE_SHARED_WORKSPACE,
   HOST_FEATURE_REMOTE_DESKTOP,
+  HOST_FEATURE_SESSION_P2P,
   MESSAGE_FILE_PREFIX,
   DEVICE_FEATURE_EXPLICIT_TUI,
   AGENT_ENABLEMENT_FEATURE,
@@ -172,6 +173,7 @@ import { HostStateFacts, providerSwitchingFact } from "./host-state-facts.js";
 import { HostDownloadService, hostArtifactIndexPath } from "./artifact-download.js";
 import { normalizeDeviceRequest } from "./device-protocol.js";
 import { RemoteDesktopManager, isHostDesktopDeviceRequest } from "./remote-desktop-manager.js";
+import { SessionP2pManager, isHostP2pDeviceRequest, type SessionP2pManagerOptions } from "./session-p2p-manager.js";
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
 import { encodeDeviceMessage, omitRuntimeSendNow, projectCompactDeviceMessage, type DeviceMessageProjectionOptions } from "./device-message-projection.js";
@@ -427,6 +429,7 @@ export type HostServiceOptions = {
   extensionManager?: ExtensionManager;
   sharedWorkspaceManager?: SharedWorkspaceManager;
   remoteDesktopManager?: RemoteDesktopManager;
+  sessionP2pUdpOptions?: SessionP2pManagerOptions["udpOptions"];
   imageThumbnails?: ImageThumbnailService;
   botManager?: BotManager | BotFleetManager;
   prepareLocalAgent?: (kind: "pi" | "claude", lease: AgentLifecycleLease) => Promise<void>;
@@ -550,6 +553,7 @@ export class HostService {
   readonly #sharedWorkspaceManager = new SharedWorkspaceManager();
   readonly #remoteDesktopManager: RemoteDesktopManager;
   readonly #ownsRemoteDesktopManager: boolean;
+  readonly #sessionP2pManager: SessionP2pManager;
   readonly #imageThumbnails = new ImageThumbnailService();
   readonly #thumbnailInFlight = new Map<string, number>();
   #hermes: HermesHostConnection | undefined;
@@ -1140,6 +1144,33 @@ export class HostService {
       getDevicePath: (deviceId) => this.#links.get(deviceId)?.active,
       getDeviceLabel: (deviceId) => findActiveDeviceRecord(this.#store, deviceId)?.label,
       getRelayUrl: () => this.#options.relayUrl,
+    });
+    this.#sessionP2pManager = new SessionP2pManager({
+      resolveDevice: (deviceId) => findActiveDeviceRecord(this.#store, deviceId),
+      onEnvelope: (deviceId, envelope, sink, protocolVersion) => {
+        try {
+          const link = this.#requireLink(deviceId);
+          link.attach("p2p", sink);
+          link.handle("p2p", envelope, protocolVersion);
+        } catch (error) {
+          this.#options.onDeviceError?.(deviceId, error);
+          this.#options.log?.(`P2P 上处理 ${deviceId} 的帧失败：${describeError(error)}`);
+        }
+      },
+      onDeviceOffline: (deviceId) => {
+        this.#links.get(deviceId)?.detach("p2p");
+      },
+      sendSignaling: (deviceId, message) => {
+        const link = this.#links.get(deviceId);
+        if (link?.paths.includes("relay")) {
+          this.#sendToDeviceOn(deviceId, "relay", message);
+        } else {
+          this.#sendToDevice(deviceId, message);
+        }
+      },
+      getRelayUrl: () => this.#options.relayUrl,
+      ...(options.sessionP2pUdpOptions === undefined ? {} : { udpOptions: options.sessionP2pUdpOptions }),
+      ...(options.log === undefined ? {} : { log: options.log }),
     });
     void this.#downloads.load().then(() => this.refreshHostFacts());
     this.#sessionSync = new SessionSyncTasks({
@@ -2519,6 +2550,9 @@ export class HostService {
     if (envelope.type?.startsWith("host.desktop.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) {
       return undefined;
     }
+    if (envelope.type?.startsWith("host.p2p.") && !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P)) {
+      return undefined;
+    }
     const view = this.#agentView(deviceId);
     const category = message as { type?: string; kind?: AgentKind };
     const unified = this.#unifiedCodex(deviceId);
@@ -2536,7 +2570,7 @@ export class HostService {
     }
     // Policy visibility never changes the set of parsers negotiated by this device.
     const ready = message as { type?: string; deviceFeatures?: string[] };
-    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP)) && ready.type === "device.ready" ? {
+    const projected = (this.#managedPolicy || this.#options.extensionManager || this.#options.botManager || this.#unifiedCodex(deviceId) || this.#deviceFeatures.get(deviceId)?.has(RUNTIME_CLOSE_FEATURE) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P)) && ready.type === "device.ready" ? {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
@@ -2815,6 +2849,7 @@ export class HostService {
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_REMOTE_DESKTOP,
+        HOST_FEATURE_SESSION_P2P,
         ...(this.#options.preferAutoSessionSpawn === true ? [HOST_FEATURE_SESSION_SPAWN_AUTO] : []),
         DEVICE_FEATURE_EXPLICIT_TUI,
         DEVICE_FEATURE_MESSAGE_RENDER,
@@ -2830,7 +2865,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -5418,6 +5453,7 @@ export class HostService {
         await this.#remoteDesktopManager.disconnectAllSessions("disconnected").catch(() => undefined);
         this.#remoteDesktopManager.attachHostTransport(undefined);
       }
+      this.#sessionP2pManager.closeAll();
       if (this.#managedPolicy) await this.#managedAgents.reconcile(this.#managedPolicy, false);
       else await this.#stopManagedOpenClaw();
       await stoppedOpenCode;
@@ -5555,6 +5591,7 @@ export class HostService {
     const changed = revokeDeviceRecord(this.#store, deviceId);
     if (!changed) return false;
     this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+    this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
     this.#fileChanges.releaseDevice(deviceId); this.#changeSubscribers.delete(deviceId);
     this.#downloads.releaseDevice(deviceId);
@@ -5697,6 +5734,10 @@ export class HostService {
       if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
         this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
       }
+      const sessionP2pChanged = !!previous?.has(HOST_FEATURE_SESSION_P2P) !== message.features.includes(HOST_FEATURE_SESSION_P2P);
+      if (previous?.has(HOST_FEATURE_SESSION_P2P) && !message.features.includes(HOST_FEATURE_SESSION_P2P)) {
+        this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
+      }
       const allowedRuntimesBefore = new Set(this.#runtimesSnapshot().filter(r => this.#allowsDeviceRuntime(deviceId, r.runtimeId)).map(r => r.runtimeId));
       const managementChanged = !!this.#managedPolicy && (!!previous?.has(AGENT_ENABLEMENT_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_FEATURE) ||
         !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||
@@ -5709,7 +5750,7 @@ export class HostService {
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
       if (message.features.includes(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) this.#cancelBootstrapReplay(deviceId);
       const after = this.#agentView(deviceId);
-      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
+      if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
       this.#resetAgentView(deviceId);
       this.#sendToDevice(deviceId, { type: "device.ready", ...this.#deviceReadyPayload(deviceId) });
@@ -5980,6 +6021,16 @@ export class HostService {
         return;
       }
       void this.#remoteDesktopManager.handleDeviceMessage(deviceId, message).catch(error => {
+        this.#options.onDeviceError?.(deviceId, error);
+      });
+      return;
+    }
+    if (isHostP2pDeviceRequest(message)) {
+      if (!this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P)) {
+        this.#rejectAgentFeature(deviceId, message as { requestId?: unknown; commandId?: unknown });
+        return;
+      }
+      void this.#sessionP2pManager.handleMessage(deviceId, message).catch(error => {
         this.#options.onDeviceError?.(deviceId, error);
       });
       return;
@@ -7484,8 +7535,15 @@ export class HostService {
     // Features belong to the App process on the other end; a new handshake may be a different (older) build.
     const previousView = this.#agentView(deviceId);
     const previousUnifiedCodex = this.#unifiedCodex(deviceId);
+    const preservedSessionP2p = kind === "p2p" && this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P) === true;
     this.#deviceFeatures.delete(deviceId);
+    if (preservedSessionP2p) {
+      this.#deviceFeatures.set(deviceId, new Set([HOST_FEATURE_SESSION_P2P]));
+    }
     this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+    if (kind !== "p2p") {
+      this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
+    }
     if (previousUnifiedCodex || previousView !== this.#agentView(deviceId)) this.#deviceViewEpochs.set(deviceId, randomUUID());
     this.#fieldTraffic.release(deviceId);
     this.#toolContentService.releaseDevice(deviceId); this.#toolInventory.closeOwner(deviceId);
@@ -7547,6 +7605,7 @@ export class HostService {
     );
     if (change.to === undefined) {
       this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+      this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
       this.#sessionSync.clearDevice(deviceId);
       this.#dropPendingLivePatches(deviceId);
       return;

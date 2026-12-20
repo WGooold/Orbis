@@ -1806,6 +1806,7 @@ struct ConnectionPill: View {
                 // or background sync does not move the capsule's leading edge.
                 if secured && !stateLabel && !failed {
                     Text(L10n.tr("局域网")).hidden().accessibilityHidden(true)
+                    Text("P2P").hidden().accessibilityHidden(true)
                     Text(L10n.tr("中继")).hidden().accessibilityHidden(true)
                 }
                 OrbisMotionText(title).foregroundStyle(secured && failed ? p.error : p.secondary)

@@ -1422,11 +1422,6 @@ struct StatusRow: View {
     }
 }
 
-func pathTitle(_ path: String?) -> String {
-    switch path { case "lan": return L10n.tr("局域网"); case "relay": return L10n.tr("中继"); default: return L10n.tr("尚未确认") }
-}
-
-
 private struct OrbisDialSweep: View, Animatable {
     var progress: Double
     let tint: Color

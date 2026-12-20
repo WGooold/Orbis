@@ -149,7 +149,12 @@ internal class HostConnection(
         private set
 
     val hostId: String get() = pairing.hostId
-    private val relay = RelayClient()
+    private val relay = RelayClient(
+        bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
+        resolveOnPhysicalNetwork = { host ->
+            runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
+        },
+    )
     val browserPreview = ChatFilePreview(scope, hostId, relay::sendFilePreviewControl, ::filePreviewPressure)
     val imageThumbnails = ChatImageThumbnails(scope, relay::sendFilePreviewControl)
     internal val remoteDesktop: RemoteDesktopController = RemoteDesktopController(
@@ -163,7 +168,7 @@ internal class HostConnection(
         },
         isReady = {
             val cur = mutableState.value
-            cur.e2eReady && cur.supportsRemoteDesktop && (cur.connection == RelayConnection.ONLINE || cur.path == "lan")
+            cur.e2eReady && cur.supportsRemoteDesktop && (cur.connection == RelayConnection.ONLINE || cur.path == "lan" || cur.path == "p2p")
         },
         relayUrlProvider = { pairing.relayUrl },
         bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
@@ -4238,6 +4243,7 @@ internal class HostConnection(
 
     internal fun setTransferFeedbackScope(downloads: Boolean, uploadIds: Set<String>) { transferFeedbackScope = TransferFeedbackScope(downloads, uploadIds) }
     fun setFeedbackVisible(visible: Boolean) {
+        relay.setForegroundActive(visible)
         if (!visible) {
             browserPreview.close()
             remoteDesktop.stopSession(sendStop = true, preservePreferences = true)

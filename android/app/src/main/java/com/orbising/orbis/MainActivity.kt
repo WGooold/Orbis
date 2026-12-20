@@ -5126,6 +5126,7 @@ internal fun statusAdvice(state: RemoteState, pairing: PairingStatus): String? =
 
 internal fun transportPathLabel(path: String?): String? = when (path) {
     "lan" -> L10n.tr("局域网")
+    "p2p" -> "P2P"
     "relay" -> L10n.tr("中继")
     else -> null
 }
@@ -5138,14 +5139,17 @@ internal fun connectionMethodText(state: RemoteState): String =
     transportPathLabel(state.path)
         ?: if (state.connection == RelayConnection.ONLINE) L10n.tr("中继") else L10n.tr("尚未确认")
 
-/** 局域网路径使用成功色，中继使用普通状态色。 */
+/** 局域网与 P2P 直连路径使用成功色，中继使用普通状态色。 */
 internal fun connectionMethodTone(state: RemoteState): StatusTone = when (state.path) {
-    "lan" -> StatusTone.Good
+    "lan", "p2p" -> StatusTone.Good
     else -> StatusTone.Neutral
 }
 
-internal fun connectionProtocolText(state: RemoteState): String =
-    if (state.e2eReady) "WS" else L10n.tr("暂不可用")
+internal fun connectionProtocolText(state: RemoteState): String = when {
+    !state.e2eReady -> L10n.tr("暂不可用")
+    state.path == "p2p" -> "KCP"
+    else -> "WS"
+}
 
 internal fun connectionLatencyText(state: RemoteState): String =
     state.pathRttMs?.takeIf { state.e2eReady && it >= 0 }?.let { "$it ms" } ?: L10n.tr("暂不可用")

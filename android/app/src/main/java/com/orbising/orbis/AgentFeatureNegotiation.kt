@@ -9,6 +9,7 @@ internal const val AGENT_ENABLEMENT_FEATURE = "agent.enablement.v1"
 internal const val HOST_FEATURE_RESOURCES = "host.resources.v1"
 internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1"
 internal const val HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1"
+internal const val HOST_FEATURE_SESSION_P2P = "host.p2p.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v2"
 internal const val AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"
 /** ADR-0101: 移动端保留扩展管理代码但不挂载生产入口，默认不参与特性协商。 */
@@ -32,6 +33,8 @@ internal fun readyAdmitsSharedWorkspace(ready: JsonObject): Boolean =
     HOST_FEATURE_SHARED_WORKSPACE in ready.features("hostFeatures")
 internal fun readyAdmitsRemoteDesktop(ready: JsonObject): Boolean =
     HOST_FEATURE_REMOTE_DESKTOP in ready.features("hostFeatures") && HOST_FEATURE_REMOTE_DESKTOP in ready.features("deviceFeatures")
+internal fun readyAdmitsSessionP2p(ready: JsonObject): Boolean =
+    HOST_FEATURE_SESSION_P2P in ready.features("hostFeatures") && HOST_FEATURE_SESSION_P2P in ready.features("deviceFeatures")
 internal fun readyAdmitsHostBot(ready: JsonObject): Boolean =
     HOST_FEATURE_BOT in ready.features("hostFeatures") && HOST_FEATURE_BOT in ready.features("deviceFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
@@ -67,6 +70,7 @@ internal fun requestedAgentFeatures(
         (HOST_FEATURE_RESOURCES !in features || HOST_FEATURE_RESOURCES in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_REMOTE_DESKTOP !in features || readyAdmitsRemoteDesktop(ready)) &&
+        (HOST_FEATURE_SESSION_P2P !in features || readyAdmitsSessionP2p(ready)) &&
         (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready))) return emptyList()
     return deviceAgentFeatures(ready, enableAgentExtensions)
 }

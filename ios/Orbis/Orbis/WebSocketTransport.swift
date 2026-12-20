@@ -75,7 +75,7 @@ actor OutboundFrameEncoder {
 /// Preserves invocation order while encoding on a worker. Reset generations invalidate queued
 /// work after reconnect/path replacement, and admission stays bounded by item count.
 @MainActor
-private final class OutboundEncodingQueue {
+final class OutboundEncodingQueue {
     private let encoder = OutboundFrameEncoder()
     private var tail: Task<Void, Never>?
     private var tailID: UUID?
@@ -130,6 +130,7 @@ protocol OrbisTransport: AnyObject {
     var allowsExternalImports: Bool { get }
     @discardableResult func sendFilePreviewControl(_ object: [String: Any]) -> Bool
     @discardableResult func sendBinary(_ data: Data) -> Bool
+    func setForegroundActive(_ active: Bool)
 }
 
 extension OrbisTransport {
@@ -138,6 +139,7 @@ extension OrbisTransport {
     var allowsExternalImports: Bool { true } // Injected transports are also gated by the Store's authenticated ready.
     func sendFilePreviewControl(_ object: [String: Any]) -> Bool { send(object) }
     @discardableResult func sendBinary(_ data: Data) -> Bool { false }
+    func setForegroundActive(_ active: Bool) {}
 }
 
 /// One instance per path/handshake generation. No mutable cipher or reassembly state crosses
@@ -225,6 +227,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var relayFilePreviewFeatures: Set<String> = []
     var allowsExternalImports: Bool {
         if activePath == "lan", let lan, lan.isReady { return lan.allowsExternalImports }
+        if activePath == "p2p", let p2p, p2p.isReady { return p2p.allowsExternalImports }
         return bootstrapReady && relayAllowsExternalImports
     }
     private var credential: RelayCredential?
@@ -246,9 +249,13 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var pairingContinuation: CheckedContinuation<Void, Error>?
     private var pairingGeneration = UUID()
     private var outbound: [(text: String, channel: String?, completion: ((Error?) -> Void)?)] = []
-    private var hasDirectPath: Bool { lan?.isReady == true }
+    private var hasDirectPath: Bool { lan?.isReady == true || p2p?.isReady == true }
     private var lan: LANTransport?
     private var lanEndpoints: [LANEndpoint] = []
+    private var p2p: P2PSessionTransport?
+    private var p2pRetryTask: Task<Void, Never>?
+    private var foregroundActive = true
+    private var sessionP2PNegotiated = false
     private var activePath: String?
     private let inbound = InboundFrameLanes()
     private var deliveryTask: Task<Void, Never>?
@@ -335,6 +342,9 @@ final class RelayTransport: NSObject, OrbisTransport {
         let oldLAN = lan
         lan = nil; lanEndpoints = []; activePath = nil
         oldLAN?.close()
+        p2pRetryTask?.cancel(); p2pRetryTask = nil
+        stopP2PTransport(sendCloseNotice: false, reason: "disconnect")
+        sessionP2PNegotiated = false
         reconnectTask?.cancel(); reconnectTask = nil
         timeoutTask?.cancel(); timeoutTask = nil
         let pending = pairingContinuation
@@ -350,6 +360,11 @@ final class RelayTransport: NSObject, OrbisTransport {
 
     private func resetChannel() {
         bootstrapReady = false; relayAllowsExternalImports = false; relayFilePreviewFeatures = []
+        sessionP2PNegotiated = false
+        p2pRetryTask?.cancel(); p2pRetryTask = nil
+        if p2p?.isReady != true {
+            stopP2PTransport(sendCloseNotice: false, reason: "relay_reset")
+        }
         socket?.setBusinessReady(false)
         outboundGeneration = UUID()
         channel = nil
@@ -362,9 +377,21 @@ final class RelayTransport: NSObject, OrbisTransport {
         if socket == nil { sending = false }
     }
 
+    func setForegroundActive(_ active: Bool) {
+        guard foregroundActive != active else { return }
+        foregroundActive = active
+        if !active {
+            p2pRetryTask?.cancel(); p2pRetryTask = nil
+            stopP2PTransport(sendCloseNotice: true, reason: "background")
+        } else {
+            reconcileP2PTransport()
+        }
+    }
+
     @discardableResult
     func send(_ object: [String: Any]) -> Bool {
         if activePath == "lan", let lan, lan.isReady { return lan.send(object) }
+        if activePath == "p2p", let p2p, p2p.isReady { return p2p.send(object) }
         return sendRelay(object)
     }
 
@@ -376,6 +403,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             : command?["previewFormat"] != nil ? ChatFilePreview.nativeFeature : command?["web"] != nil ? ChatFilePreview.webFeature : nil
         func allows(_ features: Set<String>) -> Bool { required.map(features.contains) ?? !features.isEmpty }
         if activePath == "lan", let lan, lan.isReady { return allows(lan.filePreviewFeatures) && lan.send(object) }
+        if activePath == "p2p", let p2p, p2p.isReady { return allows(p2p.filePreviewFeatures) && p2p.send(object) }
         return allows(relayFilePreviewFeatures) && sendRelay(object)
     }
 
@@ -500,6 +528,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     @discardableResult
     func sendBinary(_ data: Data) -> Bool {
         if activePath == "lan", let lan, lan.isReady { return lan.sendBinary(data) }
+        if activePath == "p2p", let p2p, p2p.isReady { return p2p.sendBinary(data) }
         guard socket != nil, bootstrapReady else { return false }
         return queueEncrypted(data, kind: "bin", lane: "bulk")
     }
@@ -663,12 +692,12 @@ final class RelayTransport: NSObject, OrbisTransport {
     }
 
 
-    fileprivate static func externalImportCapability(_ ready: [String: Any]) -> Bool {
+    static func externalImportCapability(_ ready: [String: Any]) -> Bool {
         ready["protocolVersion"] as? Int == orbisProtocolVersion &&
             (ready["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true
     }
 
-    fileprivate static func filePreviewFeatures(_ ready: [String: Any], deviceID: String) -> Set<String> {
+    static func filePreviewFeatures(_ ready: [String: Any], deviceID: String) -> Set<String> {
         guard ready["type"] as? String == "device.ready", sessionInteger(ready["protocolVersion"]) == Int64(orbisProtocolVersion),
               ready["deviceId"] as? String == deviceID else { return [] }
         return Set(ready["hostFeatures"] as? [String] ?? []).intersection([ChatFilePreview.webFeature, ChatFilePreview.nativeFeature, ChatFilePreview.thumbnailFeature])
@@ -701,11 +730,82 @@ final class RelayTransport: NSObject, OrbisTransport {
         }
         direct.state = { [weak self, weak direct] ready in
             guard let self, let direct, self.lan === direct else { return }
-            if !ready, self.activePath == "lan" { self.activePath = nil }
-            self.stateHandler?(ready || self.channel != nil ? .secured : .offline, nil)
+            if ready {
+                self.p2pRetryTask?.cancel(); self.p2pRetryTask = nil
+                self.stopP2PTransport(sendCloseNotice: true, reason: "lan_ready")
+            } else {
+                if self.activePath == "lan" { self.activePath = nil }
+                self.reconcileP2PTransport()
+            }
+            self.stateHandler?(self.hasDirectPath || self.channel != nil ? .secured : .offline, nil)
         }
         lan = direct
         direct.start()
+    }
+
+    private func reconcileP2PTransport() {
+        guard foregroundActive,
+              sessionP2PNegotiated,
+              bootstrapReady,
+              channel != nil,
+              lan?.isReady != true,
+              activePath != "lan",
+              p2p == nil,
+              let pairing,
+              let root = try? Base64URL.decodeFixed(pairing.pskRoot, bytes: 32, label: "pskRoot") else {
+            return
+        }
+        p2pRetryTask?.cancel(); p2pRetryTask = nil
+        let directP2P = P2PSessionTransport(
+            hostId: hostId,
+            deviceId: fromId,
+            root: root,
+            relayUrl: credential?.relayUrl
+        )
+        directP2P.sendRelaySignaling = { [weak self] payload in
+            _ = self?.sendRelay(payload)
+        }
+        directP2P.receive = { [weak self, weak directP2P] data, channel, binary, message in
+            guard let self, let directP2P, self.p2p === directP2P else { return }
+            if binary {
+                self.deliver(data, channel: channel, binary: true)
+            } else if let message, channel != "ctl" || !self.handlePathControl(message) {
+                self.deliver(data, channel: channel, message: message)
+            }
+        }
+        directP2P.state = { [weak self, weak directP2P] ready in
+            guard let self, let directP2P, self.p2p === directP2P else { return }
+            if ready {
+                self.p2pRetryTask?.cancel(); self.p2pRetryTask = nil
+                self.stateHandler?(.secured, nil)
+            } else {
+                let wasEstablished = directP2P.hadEstablishedSession
+                self.p2p = nil
+                if self.activePath == "p2p" { self.activePath = nil }
+                self.stateHandler?(self.hasDirectPath || self.channel != nil ? .secured : .offline, nil)
+                self.scheduleP2PRetry(afterSeconds: wasEstablished ? 3 : 12)
+            }
+        }
+        p2p = directP2P
+        directP2P.start()
+    }
+
+    private func scheduleP2PRetry(afterSeconds seconds: UInt64) {
+        p2pRetryTask?.cancel()
+        guard foregroundActive, sessionP2PNegotiated, lan?.isReady != true else { return }
+        p2pRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: seconds * 1_000_000_000) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.p2pRetryTask = nil
+            self.reconcileP2PTransport()
+        }
+    }
+
+    private func stopP2PTransport(sendCloseNotice: Bool, reason: String) {
+        guard let existing = p2p else { return }
+        p2p = nil
+        if activePath == "p2p" { activePath = nil }
+        existing.close(sendCloseNotice: sendCloseNotice, reason: reason)
     }
 
     /// Only called with plaintext that passed E2E authentication on a Path.
@@ -721,10 +821,36 @@ final class RelayTransport: NSObject, OrbisTransport {
             return true
         case "device.path":
             guard message["protocolVersion"] as? Int == orbisProtocolVersion,
-                  let path = message["path"] as? String, ["lan", "relay"].contains(path) else { return true }
+                  let path = message["path"] as? String, ["lan", "p2p", "relay"].contains(path) else { return true }
             activePath = path
             receiveHandler?(message, "ctl")
             return true
+        case "host.p2p.offer":
+            guard message["protocolVersion"] as? Int == orbisProtocolVersion else { return true }
+            p2p?.handleOffer(message)
+            return true
+        case "host.p2p.candidates":
+            guard message["protocolVersion"] as? Int == orbisProtocolVersion else { return true }
+            p2p?.handleCandidates(message)
+            return true
+        case "host.p2p.close":
+            guard message["protocolVersion"] as? Int == orbisProtocolVersion else { return true }
+            let sid = message["sessionId"] as? String
+            if sid == nil || p2p?.sessionId == sid {
+                stopP2PTransport(sendCloseNotice: false, reason: "remote_close")
+            }
+            return true
+        case "device.ready":
+            let hostFeatures = message["hostFeatures"] as? [String] ?? []
+            if !hostFeatures.contains(hostSessionP2PFeature) {
+                sessionP2PNegotiated = false
+                p2pRetryTask?.cancel(); p2pRetryTask = nil
+                stopP2PTransport(sendCloseNotice: false, reason: "unsupported")
+            } else if readyAdmitsSessionP2P(message) {
+                sessionP2PNegotiated = true
+                reconcileP2PTransport()
+            }
+            return false
         default: return false
         }
     }

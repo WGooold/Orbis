@@ -475,6 +475,7 @@ final class HostConnection: ObservableObject {
     func dismissFeedbackToast() { toastTimeout?.cancel(); toastTimeout = nil; feedback.dismissToast() }
     func setFeedbackForeground(_ active: Bool) {
         feedback.setForeground(active)
+        transport.setForegroundActive(active)
         if !active { transfers.browserPreview.close(); toastTimeout?.cancel(); toastTimeout = nil }
     }
     func clearFeedbackScope(preservingConnectionConditions: Bool = false) {
@@ -4752,6 +4753,7 @@ final class HostConnection: ObservableObject {
                features.contains(runtimeViewCloseFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(runtimeViewCloseFeature) ||
                features.contains(hostResourcesFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostResourcesFeature) ||
                features.contains(hostRemoteDesktopFeature) && !readyAdmitsRemoteDesktop(message) ||
+               features.contains(hostSessionP2PFeature) && !readyAdmitsSessionP2P(message) ||
                features.contains(hostSharedWorkspaceFeature) && !(message["deviceFeatures"] as? [String] ?? []).contains(hostSharedWorkspaceFeature) ||
                features.contains(hostBotFeature) && !readyAdmitsHostBot(message))
             if filtered, message["_orbisFilteredFallback"] == nil {
@@ -4937,7 +4939,7 @@ final class HostConnection: ObservableObject {
                 }
             }
         case "device.path":
-            guard let path = message["path"] as? String, ["lan", "relay"].contains(path) else { return }
+            guard let path = message["path"] as? String, ["lan", "p2p", "relay"].contains(path) else { return }
             activePath = path
             pathRTT = (message["rttMs"] as? NSNumber)?.doubleValue
             updateSyncing()

@@ -27,6 +27,8 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.URI
 import java.io.IOException
 import java.util.UUID
@@ -149,6 +151,8 @@ class RelayClient internal constructor(
         .build(),
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val socketFactory: (Request, RelaySocketListener) -> RelaySocketConnection = { request, listener -> RelaySocket(http, request, listener) },
+    private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
 ) {
     private val consentHttp = http.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val relayLock = Any()
@@ -164,6 +168,10 @@ class RelayClient internal constructor(
     private var relayReconnect: Job? = null
     @Volatile private var lan: LanTransport? = null
     @Volatile private var lanEndpoints: List<LanEndpoint> = emptyList()
+    @Volatile private var p2p: SessionP2pTransport? = null
+    @Volatile private var currentRelayUrl: String? = null
+    @Volatile private var foregroundActive: Boolean = true
+    @Volatile private var sessionP2pNegotiated: Boolean = false
     var onLanEndpointsChanged: ((List<LanEndpoint>) -> Unit)? = null
 
     /**
@@ -209,7 +217,74 @@ class RelayClient internal constructor(
     /** 加密通道此刻是否可用（HS 走完、可以收发 data 帧）。 */
     fun hasE2eChannel(): Boolean {
         val state = e2e ?: return false
-        return synchronized(state.lock) { state.bootstrapReady } || lan?.isReady == true
+        return synchronized(state.lock) { state.bootstrapReady } || lan?.isReady == true || p2p?.isReady == true
+    }
+
+    /**
+     * ADR-0122 §4: Foreground-on-demand P2P lifecycle.
+     * Enters zero-battery sleep when backgrounded (`host.p2p.close(reason="background")`, 0ms Relay fallback)
+     * and re-punches automatically upon returning to foreground when local LAN is unavailable.
+     */
+    fun setForegroundActive(active: Boolean) {
+        synchronized(relayLock) {
+            if (foregroundActive == active) return
+            foregroundActive = active
+            if (!active) {
+                stopP2pTransportLocked(sendCloseNotice = true, reason = "background")
+            } else {
+                reconcileP2pTransportLocked()
+            }
+        }
+    }
+
+    private fun stopP2pTransportLocked(sendCloseNotice: Boolean, reason: String) {
+        val old = p2p
+        p2p = null
+        if (activePath == "p2p") activePath = null
+        old?.close(sendCloseNotice = sendCloseNotice, reason = reason)
+    }
+
+    private fun reconcileP2pTransportLocked() {
+        val state = e2e
+        val psk = state?.options?.pskRoot
+        val relayReady = state != null && synchronized(state.lock) { state.bootstrapReady }
+        if (!foregroundActive || !sessionP2pNegotiated || !relayReady || psk == null || lan?.isReady == true) {
+            if (lan?.isReady == true && p2p != null) {
+                stopP2pTransportLocked(sendCloseNotice = true, reason = "lan_ready")
+            }
+            return
+        }
+        if (p2p != null) return
+        val transport = SessionP2pTransport(
+            hostId = state!!.options.hostId,
+            deviceId = state.options.deviceId,
+            pskRoot = psk,
+            relayUrl = currentRelayUrl,
+            bindPhysicalSocket = bindPhysicalSocket,
+            resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
+            sendRelaySignaling = { sig ->
+                if (e2e === state) {
+                    sendRelayPayload(state, sig)
+                }
+            },
+            onPlaintext = { text, channel ->
+                if (e2e === state && !handlePathControl(text)) messageSink?.invoke(text, channel)
+            },
+            onBinary = { bytes -> if (e2e === state) binarySink?.invoke(bytes) },
+            onReady = { if (e2e === state) notifyE2eState(true) },
+            onDown = {
+                synchronized(relayLock) {
+                    if (e2e === state) {
+                        if (p2p?.isReady != true) p2p = null
+                        if (activePath == "p2p") activePath = null
+                        notifyE2eState(hasE2eChannel())
+                    }
+                }
+            },
+            trace = ::trace,
+        )
+        p2p = transport
+        transport.start()
     }
 
     suspend fun pair(relayUrl: String, code: String, deviceName: String): DeviceCredential = withContext(Dispatchers.IO) {
@@ -317,6 +392,8 @@ class RelayClient internal constructor(
             )
             val connection = E2eSession(e2eOptions)
             e2e = connection
+            currentRelayUrl = device.relayUrl
+            sessionP2pNegotiated = false
             messageSink = onMessage
             binarySink = onBinaryMessage
             updateLanEndpoints(e2eOptions.lanEndpoints)
@@ -331,7 +408,7 @@ class RelayClient internal constructor(
                     connection.handshake = null
                     connection.bootstrapReady = false; connection.importChannel = null; connection.allowsFilePreview = false; connection.allowsNativeFilePreview = false; connection.allowsImageThumbnail = false
                 }
-                if (activePath != "lan") activePath = null
+                if (activePath != "lan" && activePath != "p2p") activePath = null
                 notifyE2eState(hasE2eChannel())
                 if (lanEndpoints.isNotEmpty() && connection.options.pskRoot != null) {
                     // LAN has an independent lifetime: even a failed initial Relay dial must not cancel it.
@@ -509,11 +586,19 @@ class RelayClient internal constructor(
                 if (e2e === state && !handlePathControl(text)) messageSink?.invoke(text, channel)
             },
             onBinary = { bytes -> if (e2e === state) binarySink?.invoke(bytes) },
-            onReady = { if (e2e === state) notifyE2eState(true) },
+            onReady = {
+                if (e2e === state) {
+                    synchronized(relayLock) {
+                        if (p2p != null) stopP2pTransportLocked(sendCloseNotice = true, reason = "lan_ready")
+                    }
+                    notifyE2eState(true)
+                }
+            },
             onDown = {
                 if (e2e === state) {
                     if (activePath == "lan") activePath = null
                     notifyE2eState(hasE2eChannel())
+                    synchronized(relayLock) { reconcileP2pTransportLocked() }
                 }
             },
             trace = ::trace,
@@ -541,13 +626,51 @@ class RelayClient internal constructor(
             }
             "device.path" -> {
                 val path = message["path"]?.jsonPrimitive?.contentOrNull ?: return true
-                if (path != "lan" && path != "relay") return true
+                if (path != "lan" && path != "p2p" && path != "relay") return true
                 if (supportedProtocolVersion(message["protocolVersion"]) == null) return true
                 val rttMs = message["rttMs"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
                 activePath = path
                 onPathChanged?.invoke(path, rttMs)
                 trace("path.announced path=$path rttMs=${rttMs ?: "<none>"}")
                 return true
+            }
+            "host.p2p.offer" -> {
+                if (supportedProtocolVersion(message["protocolVersion"]) != null) {
+                    p2p?.handleOffer(message)
+                }
+                return true
+            }
+            "host.p2p.candidates" -> {
+                if (supportedProtocolVersion(message["protocolVersion"]) != null) {
+                    p2p?.handleCandidates(message)
+                }
+                return true
+            }
+            "host.p2p.close" -> {
+                if (supportedProtocolVersion(message["protocolVersion"]) != null) {
+                    val sid = message["sessionId"]?.jsonPrimitive?.contentOrNull
+                    synchronized(relayLock) {
+                        if (sid == null || p2p?.sessionId == sid) {
+                            stopP2pTransportLocked(sendCloseNotice = false, reason = "remote_close")
+                        }
+                    }
+                }
+                return true
+            }
+            "device.ready" -> {
+                val hostFeatures = (message["hostFeatures"] as? kotlinx.serialization.json.JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull }
+                    .orEmpty()
+                synchronized(relayLock) {
+                    if (HOST_FEATURE_SESSION_P2P !in hostFeatures) {
+                        sessionP2pNegotiated = false
+                        stopP2pTransportLocked(sendCloseNotice = false, reason = "unsupported")
+                    } else if (readyAdmitsSessionP2p(message)) {
+                        sessionP2pNegotiated = true
+                        reconcileP2pTransportLocked()
+                    }
+                }
+                return false
             }
             else -> return false
         }
@@ -635,7 +758,13 @@ class RelayClient internal constructor(
         val state = e2e ?: return false
         val direct = lan
         val useLan = activePath == "lan" && direct?.isReady == true
-        val version = if (useLan) direct!!.protocolVersion else state.hostProtocolVersion
+        val directP2p = p2p
+        val useP2p = !useLan && activePath == "p2p" && directP2p?.isReady == true
+        val version = when {
+            useLan -> direct!!.protocolVersion
+            useP2p -> directP2p!!.protocolVersion
+            else -> state.hostProtocolVersion
+        }
         val frame = runCatching { encodeArtifactChunkFrame(runtimeId, uploadId, offset, data, version) }
             .getOrElse { error ->
                 trace("upload.encode_failed ${error.message ?: error::class.simpleName}")
@@ -644,6 +773,7 @@ class RelayClient internal constructor(
         // 上传分片固定走基础 `bulk` 通道（ADR-0012）。
         val channel = "bulk"
         if (useLan) return direct!!.sendBinary(frame, channel, importChannel)
+        if (useP2p) return directP2p!!.sendBinary(frame, channel, importChannel)
         return synchronized(state.lock) {
             if (!state.bootstrapReady || importChannel != null && state.importChannel !== importChannel) return false
             val e2eChannel = state.channel ?: run {
@@ -830,6 +960,11 @@ class RelayClient internal constructor(
             lan = null
             lanEndpoints = emptyList()
             oldLan?.close()
+            val oldP2p = p2p
+            p2p = null
+            sessionP2pNegotiated = false
+            currentRelayUrl = null
+            oldP2p?.close(sendCloseNotice = false, reason = "disconnect")
             activePath = null
             messageSink = null
             binarySink = null
@@ -1136,6 +1271,10 @@ class RelayClient internal constructor(
         if (activePath == "lan" && direct?.isReady == true) {
             return direct.sendPayload(payload)
         }
+        val directP2p = p2p
+        if (activePath == "p2p" && directP2p?.isReady == true) {
+            return directP2p.sendPayload(payload)
+        }
         val queued = synchronized(state.lock) { !state.bootstrapReady }
         return if (queued) {
             synchronized(state.lock) { state.pending.add(payload) }
@@ -1167,6 +1306,8 @@ class RelayClient internal constructor(
     internal fun externalImportChannel(): Any? = synchronized(relayLock) {
         val direct = lan
         if (activePath == "lan" && direct?.isReady == true) return direct.importChannel
+        val directP2p = p2p
+        if (activePath == "p2p" && directP2p?.isReady == true) return directP2p.importChannel
         val state = e2e ?: return null
         synchronized(state.lock) { state.importChannel.takeIf { state.bootstrapReady } }
     }
@@ -1175,6 +1316,8 @@ class RelayClient internal constructor(
     internal fun sendExternalImport(payload: JsonObject, channel: Any): Boolean = synchronized(relayLock) {
         val direct = lan
         if (activePath == "lan" && direct?.isReady == true) return direct.sendPayload(payload, channel)
+        val directP2p = p2p
+        if (activePath == "p2p" && directP2p?.isReady == true) return directP2p.sendPayload(payload, channel)
         val state = e2e ?: return false
         if (!synchronized(state.lock) { state.bootstrapReady && state.importChannel === channel }) return false
         sealAndSend(state, payload)
@@ -1190,6 +1333,8 @@ class RelayClient internal constructor(
     internal fun sendFilePreviewControl(payload: JsonObject): Boolean = synchronized(relayLock) {
         val direct = lan
         if (activePath == "lan" && direct?.isReady == true) return direct.sendFilePreview(payload)
+        val directP2p = p2p
+        if (activePath == "p2p" && directP2p?.isReady == true) return directP2p.sendFilePreview(payload)
         val state = e2e ?: return false
         val thumbnail = imageThumbnailCommand(payload)
         val native = nativeFilePreviewCommand(payload)
@@ -1209,6 +1354,8 @@ class RelayClient internal constructor(
     internal fun sendReadyDeviceMessage(payload: JsonObject, admit: () -> Boolean): Boolean = synchronized(relayLock) {
         val direct = lan
         if (activePath == "lan" && direct?.isReady == true) return admit() && direct.sendPayload(payload)
+        val directP2p = p2p
+        if (activePath == "p2p" && directP2p?.isReady == true) return admit() && directP2p.sendPayload(payload)
         val state = e2e ?: return false
         if (!synchronized(state.lock) { state.bootstrapReady } || !admit()) return false
         sealAndSend(state, payload)

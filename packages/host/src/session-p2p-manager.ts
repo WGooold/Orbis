@@ -1,0 +1,441 @@
+import { randomBytes } from "node:crypto";
+import {
+  KCP_DEFAULT_INTERVAL_MS,
+  KcpSession,
+  LengthPrefixedFrameDecoder,
+  PROTOCOL_VERSION,
+  RelayWireProtocolVersionSchema,
+  V2FrameSchema,
+  encodeLengthPrefixedFrame,
+  type EnvelopeV2,
+  type HostP2pCandidatesMessage,
+  type HostP2pCloseMessage,
+  type HostP2pOpenRequest,
+  type RelayToDeviceMessage,
+  type RelayWireProtocolVersion,
+} from "@orbis/protocol";
+import type { PathSink } from "./device-link.js";
+import {
+  RemoteDesktopUdpTransport,
+  type RemoteDesktopUdpTransportOptions,
+} from "./remote-desktop-udp.js";
+
+export const DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS = 6_000;
+export const DEFAULT_SESSION_P2P_ACTIVE_STALL_MS = 2_400;
+
+const P2pWireFrameSchema = V2FrameSchema.extend({
+  protocolVersion: RelayWireProtocolVersionSchema,
+});
+
+export type HostP2pDeviceRequest =
+  | HostP2pOpenRequest
+  | HostP2pCandidatesMessage
+  | HostP2pCloseMessage;
+
+export function isHostP2pDeviceRequest(
+  message: { type: string },
+): message is HostP2pDeviceRequest {
+  return (
+    message.type === "host.p2p.open" ||
+    message.type === "host.p2p.candidates" ||
+    message.type === "host.p2p.close"
+  );
+}
+
+export interface SessionP2pManagerOptions {
+  /** Check whether a paired device is still active and authorized. */
+  resolveDevice: (deviceId: string) => { deviceId: string } | undefined;
+  /** Deliver an incoming `v2.frame` envelope decoded from the device's KCP stream into `DeviceLink`. */
+  onEnvelope: (
+    deviceId: string,
+    envelope: EnvelopeV2,
+    sink: PathSink,
+    protocolVersion: RelayWireProtocolVersion,
+  ) => void;
+  /** Invoked whenever a device's P2P session closes or stalls so `DeviceLink.detach("p2p")` falls back to Relay. */
+  onDeviceOffline: (deviceId: string) => void;
+  /** Send an E2EE `ctl` signaling message (`host.p2p.offer` / `host.p2p.candidates` / `host.p2p.close`) to the device. */
+  sendSignaling: (deviceId: string, message: RelayToDeviceMessage) => void;
+  /** Optional current Relay URL for Tier-1 non-3478 dual-port STUN discovery (`34780/34781`). */
+  getRelayUrl?: () => string | undefined;
+  /** Optional overrides forwarded to underlying `RemoteDesktopUdpTransport` (for local tests / NAT Matrix Lab). */
+  udpOptions?: Omit<
+    RemoteDesktopUdpTransportOptions,
+    "onActivated" | "onFallback" | "onCandidatesUpdated" | "onKcpPacket"
+  >;
+  /** Injectable clock for deterministic liveness testing. */
+  now?: () => number;
+  /** Optional diagnostic logger. */
+  log?: (line: string) => void;
+}
+
+interface ActiveSessionP2pEntry {
+  readonly deviceId: string;
+  readonly sessionId: string;
+  readonly conv: number;
+  readonly udp: RemoteDesktopUdpTransport;
+  readonly kcp: KcpSession;
+  readonly decoder: LengthPrefixedFrameDecoder;
+  readonly sink: PathSink;
+  protocolVersion: RelayWireProtocolVersion | undefined;
+  firstHandshakeSeen: boolean;
+  drainListener: (() => void) | undefined;
+  tickTimer: ReturnType<typeof setInterval> | undefined;
+  lastKcpInboundAt: number;
+  closed: boolean;
+}
+
+/**
+ * Coordinates per-device foreground P2P session transports (`ORBU` AES-256-GCM `kind=8` +
+ * standard 24-byte `ikcp` reliable ordered stream, ADR-0122).
+ */
+export class SessionP2pManager {
+  readonly #options: SessionP2pManagerOptions;
+  readonly #now: () => number;
+  readonly #sessions = new Map<string, ActiveSessionP2pEntry>();
+  readonly #generations = new Map<string, number>();
+  readonly #pendingCandidates = new Map<string, HostP2pCandidatesMessage[]>();
+  #closed = false;
+
+  constructor(options: SessionP2pManagerOptions) {
+    this.#options = options;
+    this.#now = options.now ?? Date.now;
+  }
+
+  get activeSessionCount(): number {
+    return this.#sessions.size;
+  }
+
+  hasSession(deviceId: string): boolean {
+    return this.#sessions.has(deviceId);
+  }
+
+  async handleMessage(deviceId: string, message: HostP2pDeviceRequest): Promise<void> {
+    if (this.#closed) return;
+    if (message.type === "host.p2p.open") {
+      await this.handleOpen(deviceId, message);
+      return;
+    }
+    if (message.type === "host.p2p.candidates") {
+      this.handleCandidates(deviceId, message);
+      return;
+    }
+    if (message.type === "host.p2p.close") {
+      this.handleClose(deviceId, message);
+    }
+  }
+
+  async handleOpen(deviceId: string, request: HostP2pOpenRequest): Promise<void> {
+    if (this.#closed || !this.#options.resolveDevice(deviceId)) return;
+
+    const gen = (this.#generations.get(deviceId) ?? 0) + 1;
+    this.#generations.set(deviceId, gen);
+    this.#pendingCandidates.set(request.sessionId, []);
+
+    // Tear down any existing P2P transport for this device before binding a fresh generation
+    this.#destroyEntry(deviceId, undefined, true);
+
+    const conv = (randomBytes(4).readUInt32LE(0) || 0x4f52_4250) >>> 0;
+    const relayUrl = this.#options.getRelayUrl?.();
+    let entryRef: ActiveSessionP2pEntry | undefined;
+
+    let udp: RemoteDesktopUdpTransport;
+    try {
+      udp = await RemoteDesktopUdpTransport.create({
+        livenessTimeoutMs: DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS,
+        now: this.#now,
+        ...(relayUrl ? { relayUrl } : {}),
+        ...this.#options.udpOptions,
+        onActivated: () => {
+          if (entryRef && !entryRef.closed) {
+            entryRef.lastKcpInboundAt = this.#now();
+            this.#flushAndSyncTimer(entryRef);
+          }
+        },
+        onCandidatesUpdated: (offer) => {
+          if (!entryRef || entryRef.closed) return;
+          this.#options.sendSignaling(deviceId, {
+            type: "host.p2p.candidates",
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId: request.sessionId,
+            candidates: offer.candidates,
+            ...(offer.natKind ? { natKind: offer.natKind } : {}),
+            ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
+          });
+        },
+        onKcpPacket: (compoundKcp) => {
+          if (!entryRef || entryRef.closed) return;
+          this.#handleInboundKcp(entryRef, compoundKcp);
+        },
+        onFallback: () => {
+          if (!entryRef || entryRef.closed) return;
+          this.#destroyEntry(deviceId, entryRef, true);
+        },
+        ...(this.#options.log ? { log: this.#options.log } : {}),
+      });
+    } catch (error) {
+      this.#pendingCandidates.delete(request.sessionId);
+      this.#options.log?.(
+        `SessionP2P UDP bind failed for ${deviceId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+
+    // Superseded by a newer `host.p2p.open` or `close` while awaiting initial STUN?
+    if (
+      this.#closed ||
+      this.#generations.get(deviceId) !== gen ||
+      !this.#options.resolveDevice(deviceId)
+    ) {
+      this.#pendingCandidates.delete(request.sessionId);
+      udp.close();
+      return;
+    }
+
+    const kcp = new KcpSession({
+      conv,
+      onOutput: (compoundPacket) => {
+        udp.sendKcpDatagram(compoundPacket);
+      },
+    });
+    const decoder = new LengthPrefixedFrameDecoder();
+
+    const sink: PathSink = (envelope: EnvelopeV2): void => {
+      if (!entryRef || entryRef.closed) return;
+      const frameText = JSON.stringify({
+        type: "v2.frame",
+        protocolVersion: entryRef.protocolVersion ?? PROTOCOL_VERSION,
+        envelope,
+      });
+      kcp.send(encodeLengthPrefixedFrame(frameText), this.#now());
+      this.#syncTimer(entryRef);
+    };
+    sink.backlog = () => kcp.pendingBytes;
+    sink.onDrain = (listener) => {
+      if (entryRef) {
+        entryRef.drainListener = listener;
+      }
+    };
+
+    const entry: ActiveSessionP2pEntry = {
+      deviceId,
+      sessionId: request.sessionId,
+      conv,
+      udp,
+      kcp,
+      decoder,
+      sink,
+      protocolVersion: undefined,
+      firstHandshakeSeen: false,
+      drainListener: undefined,
+      tickTimer: undefined,
+      lastKcpInboundAt: this.#now(),
+      closed: false,
+    };
+    entryRef = entry;
+    this.#sessions.set(deviceId, entry);
+
+    const offer = udp.offer;
+    this.#options.sendSignaling(deviceId, {
+      type: "host.p2p.offer",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: request.requestId,
+      sessionId: request.sessionId,
+      conv,
+      sessionKey: offer.sessionKey,
+      token: offer.token,
+      candidates: offer.candidates,
+      ...(offer.natKind ? { natKind: offer.natKind } : {}),
+      ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
+    });
+
+    udp.punchCandidates(request.candidates, {
+      ...(request.natKind ? { natKind: request.natKind } : {}),
+      ...(request.portDelta !== undefined ? { portDelta: request.portDelta } : {}),
+    });
+
+    const buffered = this.#pendingCandidates.get(request.sessionId);
+    this.#pendingCandidates.delete(request.sessionId);
+    if (buffered) {
+      for (const item of buffered) {
+        udp.punchCandidates(item.candidates, {
+          ...(item.natKind ? { natKind: item.natKind } : {}),
+          ...(item.portDelta !== undefined ? { portDelta: item.portDelta } : {}),
+        });
+      }
+    }
+  }
+
+  handleCandidates(deviceId: string, message: HostP2pCandidatesMessage): void {
+    if (this.#closed) return;
+    const entry = this.#sessions.get(deviceId);
+    if (entry && !entry.closed && entry.sessionId === message.sessionId) {
+      entry.udp.punchCandidates(message.candidates, {
+        ...(message.natKind ? { natKind: message.natKind } : {}),
+        ...(message.portDelta !== undefined ? { portDelta: message.portDelta } : {}),
+      });
+      return;
+    }
+    const pending = this.#pendingCandidates.get(message.sessionId);
+    if (pending && pending.length < 8) {
+      pending.push(message);
+    }
+  }
+
+  handleClose(deviceId: string, message: HostP2pCloseMessage): void {
+    this.#pendingCandidates.delete(message.sessionId);
+    const entry = this.#sessions.get(deviceId);
+    if (!entry || entry.sessionId !== message.sessionId) return;
+    this.#destroyEntry(deviceId, entry, true);
+  }
+
+  handleDeviceDisconnected(deviceId: string): void {
+    this.#generations.set(deviceId, (this.#generations.get(deviceId) ?? 0) + 1);
+    this.#destroyEntry(deviceId, undefined, true);
+  }
+
+  closeAll(): void {
+    this.#closed = true;
+    this.#pendingCandidates.clear();
+    for (const deviceId of [...this.#sessions.keys()]) {
+      this.#destroyEntry(deviceId, undefined, false);
+    }
+  }
+
+  #handleInboundKcp(entry: ActiveSessionP2pEntry, compoundKcp: Buffer): void {
+    if (entry.closed) return;
+    const now = this.#now();
+    const backlogBefore = entry.kcp.pendingBytes;
+    if (!entry.kcp.input(compoundKcp, now)) {
+      return;
+    }
+    entry.lastKcpInboundAt = now;
+
+    // Drain ordered stream bytes and parse length-prefixed `v2.frame` envelopes
+    let frames: string[] = [];
+    try {
+      const orderedBytes = entry.kcp.recv();
+      if (orderedBytes) {
+        frames = entry.decoder.push(orderedBytes);
+      }
+    } catch {
+      this.#destroyEntry(entry.deviceId, entry, true);
+      return;
+    }
+
+    // Flush ACKs and newly unblocked window segments immediately on the same tick
+    entry.kcp.flush(now);
+    if (entry.kcp.isDeadLink) {
+      this.#destroyEntry(entry.deviceId, entry, true);
+      return;
+    }
+
+    // Wake OutboundChannelMux immediately whenever KCP pendingBytes drained!
+    if (entry.kcp.pendingBytes < backlogBefore) {
+      entry.drainListener?.();
+    }
+    this.#syncTimer(entry);
+
+    for (const rawFrame of frames) {
+      if (entry.closed) return;
+      let parsed: ReturnType<typeof P2pWireFrameSchema.safeParse>;
+      try {
+        parsed = P2pWireFrameSchema.safeParse(JSON.parse(rawFrame) as unknown);
+      } catch {
+        this.#destroyEntry(entry.deviceId, entry, true);
+        return;
+      }
+      if (!parsed.success) {
+        this.#destroyEntry(entry.deviceId, entry, true);
+        return;
+      }
+      if (
+        entry.protocolVersion !== undefined &&
+        parsed.data.protocolVersion !== entry.protocolVersion
+      ) {
+        this.#destroyEntry(entry.deviceId, entry, true);
+        return;
+      }
+      const { envelope } = parsed.data;
+      if (!entry.firstHandshakeSeen) {
+        if (
+          envelope.hdr.k !== "hs" ||
+          envelope.hdr.from !== entry.deviceId ||
+          !this.#options.resolveDevice(entry.deviceId)
+        ) {
+          this.#destroyEntry(entry.deviceId, entry, true);
+          return;
+        }
+        entry.firstHandshakeSeen = true;
+      } else if (envelope.hdr.from !== entry.deviceId) {
+        this.#destroyEntry(entry.deviceId, entry, true);
+        return;
+      }
+      entry.protocolVersion = parsed.data.protocolVersion;
+      this.#options.onEnvelope(
+        entry.deviceId,
+        envelope,
+        entry.sink,
+        entry.protocolVersion,
+      );
+    }
+  }
+
+  #flushAndSyncTimer(entry: ActiveSessionP2pEntry): void {
+    if (entry.closed) return;
+    const now = this.#now();
+    if (entry.kcp.pendingBytes > 0 && now - entry.lastKcpInboundAt >= DEFAULT_SESSION_P2P_ACTIVE_STALL_MS) {
+      this.#destroyEntry(entry.deviceId, entry, true);
+      return;
+    }
+    if (entry.kcp.hasPendingWork()) {
+      entry.kcp.flush(now);
+    }
+    if (entry.kcp.isDeadLink) {
+      this.#destroyEntry(entry.deviceId, entry, true);
+      return;
+    }
+    this.#syncTimer(entry);
+  }
+
+  #syncTimer(entry: ActiveSessionP2pEntry): void {
+    if (entry.closed || !entry.kcp.hasPendingWork()) {
+      if (entry.tickTimer !== undefined) {
+        clearInterval(entry.tickTimer);
+        entry.tickTimer = undefined;
+      }
+      return;
+    }
+    if (entry.tickTimer === undefined) {
+      const interval = Math.max(5, entry.kcp.intervalMs ?? KCP_DEFAULT_INTERVAL_MS);
+      entry.tickTimer = setInterval(() => {
+        this.#flushAndSyncTimer(entry);
+      }, interval);
+      entry.tickTimer.unref?.();
+    }
+  }
+
+  #destroyEntry(
+    deviceId: string,
+    target: ActiveSessionP2pEntry | undefined,
+    notifyOffline: boolean,
+  ): void {
+    const current = target ?? this.#sessions.get(deviceId);
+    if (!current) return;
+    if (this.#sessions.get(deviceId) === current) {
+      this.#sessions.delete(deviceId);
+    }
+    if (current.closed) return;
+    current.closed = true;
+    current.drainListener = undefined;
+    if (current.tickTimer !== undefined) {
+      clearInterval(current.tickTimer);
+      current.tickTimer = undefined;
+    }
+    current.decoder.reset();
+    current.udp.close();
+    if (notifyOffline) {
+      this.#options.onDeviceOffline(deviceId);
+    }
+  }
+}

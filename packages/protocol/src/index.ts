@@ -24,6 +24,13 @@ import {
 } from "./remote-desktop.js";
 export * from "./remote-desktop.js";
 import {
+  HostP2pOpenRequestSchema,
+  HostP2pOfferMessageSchema,
+  HostP2pCandidatesMessageSchema,
+  HostP2pCloseMessageSchema,
+} from "./session-p2p.js";
+export * from "./session-p2p.js";
+import {
   SharedWorkspaceRootsReadRequestSchema,
   SharedWorkspaceListRequestSchema,
   SharedWorkspaceReadFileRequestSchema,
@@ -568,7 +575,7 @@ export type V2Frame = z.infer<typeof V2FrameSchema>;
  * 这个枚举同时是**用户的可见事实**：手机聊天页顶部显示的就是它（§6.2「APP 侧显示当前走的是哪条路径」）。
  * 所以取值是稳定的对外契约，不是内部实现细节。
  */
-export const PathKindSchema = z.enum(["lan", "relay"]);
+export const PathKindSchema = z.enum(["lan", "p2p", "relay"]);
 export type PathKind = z.infer<typeof PathKindSchema>;
 
 // ─── 本机发现文件（Host ↔ Pi 扩展） ────────────────────────────────────────────
@@ -1375,6 +1382,9 @@ export const DeviceE2ePayloadSchema = z.discriminatedUnion("type", [
   HostDesktopFrameAckSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopInputRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopClipboardRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostP2pOpenRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostP2pCandidatesMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostP2pCloseMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceRootsReadRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceListRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceReadFileRequestSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
@@ -1532,6 +1542,9 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
   HostDesktopSessionEndedMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopCursorMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   HostDesktopClipboardResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostP2pOfferMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostP2pCandidatesMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
+  HostP2pCloseMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceRootsResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceListResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),
   SharedWorkspaceReadFileResultMessageSchema.extend({ protocolVersion: z.literal(PROTOCOL_VERSION) }),

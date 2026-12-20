@@ -16,13 +16,17 @@ describe("PathSelector", () => {
     const selector = new PathSelector();
     selector.markAvailable("relay");
 
-    expect(selector.markAvailable("lan")).toMatchObject({ changed: true, from: "relay", to: "lan" });
+    expect(selector.markAvailable("p2p")).toMatchObject({ changed: true, from: "relay", to: "p2p" });
+    expect(selector.active).toBe("p2p");
+
+    expect(selector.markAvailable("lan")).toMatchObject({ changed: true, from: "p2p", to: "lan" });
     expect(selector.active).toBe("lan");
   });
 
   it("低档路径可用不顶替当前路径", () => {
     const selector = new PathSelector();
     selector.markAvailable("lan");
+    expect(selector.markAvailable("p2p")).toEqual({ changed: false });
     expect(selector.markAvailable("relay")).toEqual({ changed: false });
     expect(selector.active).toBe("lan");
   });
@@ -74,8 +78,9 @@ describe("PathSelector", () => {
 });
 
 describe("describePath", () => {
-  it("给用户看的名字是固定的两个词", () => {
+  it("给用户看的名字是固定的三个词", () => {
     expect(describePath("lan")).toBe("LAN 直连");
+    expect(describePath("p2p")).toBe("P2P 直连");
     expect(describePath("relay")).toBe("中继");
     expect(describePath(undefined)).toBe("无可用路径");
   });

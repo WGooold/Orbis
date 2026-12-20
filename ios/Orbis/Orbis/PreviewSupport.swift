@@ -1864,6 +1864,9 @@ private final class PreviewTransport: OrbisTransport {
             if ProcessInfo.processInfo.arguments.contains("--preview-remote-desktop") {
                 negotiatedFeatures.append(hostRemoteDesktopFeature)
             }
+            if ProcessInfo.processInfo.arguments.contains("--preview-session-p2p") {
+                negotiatedFeatures.append(hostSessionP2PFeature)
+            }
             if chatImageThumbnailsFixture {
                 ready["deviceId"] = "preview-device"
                 negotiatedFeatures += [ChatFilePreview.nativeFeature, ChatImageThumbnails.feature]
