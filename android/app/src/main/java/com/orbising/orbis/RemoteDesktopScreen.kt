@@ -7,9 +7,14 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.SurfaceTexture
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.KeyEvent as AndroidKeyEvent
 import android.view.Surface
@@ -20,7 +25,13 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.webkit.MimeTypeMap
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.inputmethod.EditorInfoCompat
+import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -64,9 +75,12 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.HelpOutline
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -129,11 +143,15 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -509,8 +527,127 @@ internal tailrec fun Context.findHostActivity(): Activity? = when (this) {
  * input directly onto the remote screen in real time (no intermediate app text box or Send button),
  * while preserving full CJK/Pinyin IME composition and blocking fullscreen extract UI in landscape.
  */
+private fun sanitizePickedFileName(raw: String, fallbackExt: String? = null): String {
+    val cleaned = raw
+        .replace(Regex("[<>:\"/\\\\|?*\\x00-\\x1F]"), "_")
+        .trim()
+        .trimEnd('.', ' ')
+        .ifBlank { "orbis-input" }
+    return if (!fallbackExt.isNullOrBlank() && '.' !in cleaned) "$cleaned.$fallbackExt" else cleaned
+}
+
+private fun queryPickedDisplayName(context: Context, uri: Uri, mimeType: String?): String {
+    val queried = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+        }
+    }.getOrNull()
+    val ext = mimeType?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+    val raw = queried ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() } ?: "orbis-input"
+    return sanitizePickedFileName(raw, ext)
+}
+
+private fun hasRemoteDesktopClipboardImage(context: Context): Boolean {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return false
+    val desc = cm.primaryClipDescription ?: return false
+    if (desc.hasMimeType("image/*")) return true
+    val clip = cm.primaryClip ?: return false
+    for (i in 0 until clip.itemCount) {
+        val uri = clip.getItemAt(i)?.uri ?: continue
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+        if (mime.startsWith("image/")) return true
+    }
+    return false
+}
+
+private suspend fun stageUriForRemoteDesktopInput(
+    context: Context,
+    uri: Uri,
+    isWindowsHost: Boolean,
+): RemoteDesktopStagedInputFile? = withContext(Dispatchers.IO) {
+    runCatching {
+        val resolver = context.contentResolver
+        val rawMime = resolver.getType(uri)
+        val rawName = queryPickedDisplayName(context, uri, rawMime)
+        val lowerExt = rawName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val needsPngTranscode = isWindowsHost && (
+            lowerExt == "heic" || lowerExt == "heif" ||
+                rawMime?.equals("image/heic", ignoreCase = true) == true ||
+                rawMime?.equals("image/heif", ignoreCase = true) == true
+            )
+
+        val stageDir = File(context.cacheDir, "rd-file-inputs").apply { mkdirs() }
+        if (needsPngTranscode) {
+            val decoded: Bitmap? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching {
+                    val src = ImageDecoder.createSource(resolver, uri)
+                    ImageDecoder.decodeBitmap(src) { decoder, _, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    }
+                }.getOrNull()
+            } else {
+                resolver.openInputStream(uri)?.use(BitmapFactory::decodeStream)
+            }
+            if (decoded != null) {
+                val stem = rawName.substringBeforeLast('.', rawName).ifBlank { "photo" }
+                val pngName = sanitizePickedFileName("$stem.png")
+                val outFile = File(stageDir, "${UUID.randomUUID()}-$pngName")
+                outFile.outputStream().buffered().use { out ->
+                    decoded.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+                decoded.recycle()
+                if (outFile.length() > 0L) {
+                    return@runCatching RemoteDesktopStagedInputFile(
+                        file = outFile,
+                        displayName = pngName,
+                        mimeType = "image/png",
+                        deleteAfterUpload = true,
+                    )
+                }
+                outFile.delete()
+            }
+        }
+
+        val outFile = File(stageDir, "${UUID.randomUUID()}-$rawName")
+        val copied = resolver.openInputStream(uri)?.use { input ->
+            outFile.outputStream().buffered(64 * 1024).use { output ->
+                input.copyTo(output, 64 * 1024)
+            }
+        } ?: 0L
+        if (copied <= 0L) {
+            outFile.delete()
+            return@runCatching null
+        }
+        RemoteDesktopStagedInputFile(
+            file = outFile,
+            displayName = rawName,
+            mimeType = rawMime,
+            deleteAfterUpload = true,
+        )
+    }.getOrNull()
+}
+
+private suspend fun stageClipboardImageForRemoteDesktopInput(
+    context: Context,
+    isWindowsHost: Boolean,
+): RemoteDesktopStagedInputFile? = withContext(Dispatchers.IO) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@withContext null
+    val clip = cm.primaryClip ?: return@withContext null
+    for (i in 0 until clip.itemCount) {
+        val uri = clip.getItemAt(i)?.uri ?: continue
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+        if (mime.isEmpty() || mime.startsWith("image/")) {
+            val staged = stageUriForRemoteDesktopInput(context, uri, isWindowsHost)
+            if (staged != null) return@withContext staged
+        }
+    }
+    null
+}
+
 private class RemoteDesktopDirectImeView(context: Context) : View(context) {
     var onCommitText: ((String) -> Unit)? = null
+    var onCommitImageUri: ((Uri) -> Unit)? = null
     var onSpecialKey: ((key: String, extraMods: List<RemoteDesktopModifier>) -> Unit)? = null
     var onComposingChanged: ((String) -> Unit)? = null
     var shouldInterceptAsciiShortcut: (() -> Boolean)? = null
@@ -674,7 +811,8 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
             EditorInfo.IME_ACTION_SEND
         outAttrs.initialSelStart = 1
         outAttrs.initialSelEnd = 1
-        return object : BaseInputConnection(this, false) {
+        EditorInfoCompat.setContentMimeTypes(outAttrs, arrayOf("image/*"))
+        val baseConnection = object : BaseInputConnection(this, false) {
             override fun getTextBeforeCursor(length: Int, flags: Int): CharSequence {
                 if (length <= 0) return ""
                 if (composingBuffer.isNotEmpty()) {
@@ -748,6 +886,20 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
                 return super.sendKeyEvent(event)
             }
         }
+        return InputConnectionCompat.createWrapper(
+            baseConnection,
+            outAttrs,
+            InputConnectionCompat.OnCommitContentListener { inputContentInfo, flags, _ ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1 &&
+                    (flags and InputConnectionCompat.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0
+                ) {
+                    runCatching { inputContentInfo.requestPermission() }.onFailure { return@OnCommitContentListener false }
+                }
+                val contentUri = inputContentInfo.contentUri
+                onCommitImageUri?.invoke(contentUri)
+                true
+            },
+        )
     }
 }
 
@@ -781,7 +933,10 @@ internal fun RemoteDesktopScreen(
 
     var settingsSheetOpen by remember { mutableStateOf(false) }
     var clipboardSheetOpen by remember { mutableStateOf(false) }
+    var fileInputSheetOpen by remember { mutableStateOf(false) }
+    var pendingFilePasteMode by remember { mutableStateOf("auto") }
     var gestureGuideOpen by remember { mutableStateOf(false) }
+    val ioScope = rememberCoroutineScope()
     var miniEdgeDockSide by rememberSaveable { mutableIntStateOf(0) }
     var miniEdgePillYRatio by rememberSaveable { mutableFloatStateOf(0.42f) }
     var localImmersiveRequested by rememberSaveable { mutableStateOf(immersiveOpen) }
@@ -945,8 +1100,8 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, clipboardSheetOpen, gestureGuideOpen) {
-        if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !clipboardSheetOpen && !gestureGuideOpen) {
+    LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, clipboardSheetOpen, fileInputSheetOpen, gestureGuideOpen) {
+        if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !clipboardSheetOpen && !fileInputSheetOpen && !gestureGuideOpen) {
             delay(6000L)
             hudVisible = false
         }
@@ -959,6 +1114,52 @@ internal fun RemoteDesktopScreen(
             hudRailDimmed = true
         } else {
             hudRailDimmed = false
+        }
+    }
+
+    val isWindowsHost = ui.hostState?.platform == "win32"
+
+    val dispatchUrisToRemoteInput: (List<Uri>, String) -> Unit = { uris, pasteMode ->
+        if (uris.isNotEmpty() && controller != null) {
+            ioScope.launch {
+                val staged = uris.take(16).mapNotNull { uri ->
+                    stageUriForRemoteDesktopInput(context, uri, isWindowsHost)
+                }
+                if (staged.isEmpty()) {
+                    inlineBanner = L10n.tr("无法读取所选文件")
+                    return@launch
+                }
+                controller.sendFilesToRemoteInput(staged, pasteMode = pasteMode) { res ->
+                    res.onSuccess { paths ->
+                        inlineBanner = null
+                        val msg = when {
+                            pasteMode == "path_text" -> L10n.tr("已输入文件路径到电脑")
+                            paths.size > 1 -> L10n.tr("已输入 {0} 个文件到电脑", paths.size)
+                            else -> L10n.tr("已输入到电脑")
+                        }
+                        transientModeToast = msg
+                        onFeedback?.invoke(msg)
+                    }.onFailure { err ->
+                        inlineBanner = err.message ?: L10n.tr("文件输入失败")
+                    }
+                }
+            }
+        }
+    }
+
+    val photoInputLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(16),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            dispatchUrisToRemoteInput(uris, pendingFilePasteMode)
+        }
+    }
+
+    val fileInputLauncher = rememberLauncherForActivityResult(
+        contract = LocalDocumentsPicker(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            dispatchUrisToRemoteInput(uris, pendingFilePasteMode)
         }
     }
 
@@ -1276,6 +1477,7 @@ internal fun RemoteDesktopScreen(
             factory = { ctx ->
                 RemoteDesktopDirectImeView(ctx).also { v ->
                     v.onCommitText = { text -> currentControllerForIme?.handleDirectKeyboardText(text) }
+                    v.onCommitImageUri = { uri -> dispatchUrisToRemoteInput(listOf(uri), "auto") }
                     v.onSpecialKey = { key, extraMods -> currentControllerForIme?.sendKeyPress(key, extraMods, consumeSticky = true) }
                     v.onComposingChanged = { composing -> composingPreview = composing }
                     v.shouldInterceptAsciiShortcut = {
@@ -1287,6 +1489,7 @@ internal fun RemoteDesktopScreen(
             },
             update = { v ->
                 v.onCommitText = { text -> currentControllerForIme?.handleDirectKeyboardText(text) }
+                v.onCommitImageUri = { uri -> dispatchUrisToRemoteInput(listOf(uri), "auto") }
                 v.onSpecialKey = { key, extraMods -> currentControllerForIme?.sendKeyPress(key, extraMods, consumeSticky = true) }
                 v.onComposingChanged = { composing -> composingPreview = composing }
                 v.shouldInterceptAsciiShortcut = {
@@ -1665,6 +1868,8 @@ internal fun RemoteDesktopScreen(
                         onRightClick = sendRightClick,
                         onToggleLandscape = toggleImmersive,
                         onOpenClipboard = { clipboardSheetOpen = true },
+                        onOpenFileInput = { fileInputSheetOpen = true },
+                        onCancelFileInput = { controller?.cancelFileInput(sendCancel = true) },
                         onSelectPointerMode = { mode ->
                             wheelModeLocked = false
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1841,6 +2046,8 @@ internal fun RemoteDesktopScreen(
                         onRightClick = sendRightClick,
                         onToggleLandscape = toggleImmersive,
                         onOpenClipboard = { clipboardSheetOpen = true },
+                        onOpenFileInput = { fileInputSheetOpen = true },
+                        onCancelFileInput = { controller?.cancelFileInput(sendCancel = true) },
                         onSelectPointerMode = { mode ->
                             wheelModeLocked = false
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -2357,6 +2564,250 @@ internal fun RemoteDesktopScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
+                    }
+                }
+
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-clipboard-file-input"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canWrite && !ui.fileInputBusy,
+                    onClick = {
+                        clipboardSheetOpen = false
+                        fileInputSheetOpen = true
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canWrite) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.AttachFile,
+                                contentDescription = null,
+                                tint = if (canWrite) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                L10n.tr("输入图片或文件"),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (canWrite) MaterialTheme.colorScheme.onSurface else palette.faint,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (fileInputSheetOpen) {
+        val canInputFiles = ui.sessionId != null && ui.controlEnabled && !ui.fileInputBusy
+        val hasClipImage = remember(fileInputSheetOpen) { hasRemoteDesktopClipboardImage(context) }
+        OrbisChoiceSheet(
+            title = L10n.tr("输入图片或文件"),
+            onDismiss = { fileInputSheetOpen = false },
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-file-input-photos"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canInputFiles,
+                    onClick = {
+                        fileInputSheetOpen = false
+                        pendingFilePasteMode = "auto"
+                        photoInputLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canInputFiles) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Image,
+                                contentDescription = null,
+                                tint = if (canInputFiles) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Text(
+                            L10n.tr("相册图片"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (canInputFiles) MaterialTheme.colorScheme.onSurface else palette.faint,
+                        )
+                    }
+                }
+
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-file-input-documents"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canInputFiles,
+                    onClick = {
+                        fileInputSheetOpen = false
+                        pendingFilePasteMode = "auto"
+                        fileInputLauncher.launch(arrayOf("*/*"))
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canInputFiles) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.AttachFile,
+                                contentDescription = null,
+                                tint = if (canInputFiles) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Text(
+                            L10n.tr("选择文件"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (canInputFiles) MaterialTheme.colorScheme.onSurface else palette.faint,
+                        )
+                    }
+                }
+
+                if (hasClipImage) {
+                    NeumorphSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("remote-desktop-file-input-clipboard-image"),
+                        shape = RoundedCornerShape(14.dp),
+                        style = NeumorphStyle.Raised,
+                        shadowScale = 0.4f,
+                        enabled = canInputFiles,
+                        onClick = {
+                            fileInputSheetOpen = false
+                            ioScope.launch {
+                                val staged = stageClipboardImageForRemoteDesktopInput(context, isWindowsHost)
+                                if (staged == null) {
+                                    inlineBanner = L10n.tr("无法读取所选照片")
+                                    return@launch
+                                }
+                                controller?.sendFilesToRemoteInput(listOf(staged), pasteMode = "auto") { res ->
+                                    res.onSuccess {
+                                        inlineBanner = null
+                                        val msg = L10n.tr("已输入到电脑")
+                                        transientModeToast = msg
+                                        onFeedback?.invoke(msg)
+                                    }.onFailure { err ->
+                                        inlineBanner = err.message ?: L10n.tr("文件输入失败")
+                                    }
+                                }
+                            }
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canInputFiles) 0.12f else 0.05f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    RemoteDesktopSymbols.ClipboardToPc,
+                                    contentDescription = null,
+                                    tint = if (canInputFiles) MaterialTheme.colorScheme.primary else palette.faint,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
+                            Text(
+                                L10n.tr("手机剪贴板图片"),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (canInputFiles) MaterialTheme.colorScheme.onSurface else palette.faint,
+                            )
+                        }
+                    }
+                }
+
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-file-input-path-only"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    enabled = canInputFiles,
+                    onClick = {
+                        fileInputSheetOpen = false
+                        pendingFilePasteMode = "path_text"
+                        fileInputLauncher.launch(arrayOf("*/*"))
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = if (canInputFiles) 0.12f else 0.05f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Keyboard,
+                                contentDescription = null,
+                                tint = if (canInputFiles) MaterialTheme.colorScheme.primary else palette.faint,
+                                modifier = Modifier.size(19.dp),
+                            )
+                        }
+                        Text(
+                            L10n.tr("仅输入文件路径"),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (canInputFiles) MaterialTheme.colorScheme.onSurface else palette.faint,
+                        )
                     }
                 }
             }
@@ -4189,6 +4640,8 @@ private fun RemoteDesktopControlDock(
     onRightClick: () -> Unit,
     onToggleLandscape: () -> Unit,
     onOpenClipboard: () -> Unit,
+    onOpenFileInput: () -> Unit = {},
+    onCancelFileInput: () -> Unit = {},
     onSelectPointerMode: (RemoteDesktopPointerMode) -> Unit,
     onToggleModifier: (RemoteDesktopModifier) -> Unit,
     onLockModifier: (RemoteDesktopModifier) -> Unit,
@@ -4305,6 +4758,45 @@ private fun RemoteDesktopControlDock(
             }
 
             val singleRowSystemIme = darkGlass && inputPanel == RemoteDesktopInputPanel.SystemIme
+            if (ui.fileInputBusy) {
+                val pct = ((ui.fileInputProgress ?: 0f).coerceIn(0f, 1f) * 100f).roundToInt()
+                val labelText = L10n.tr("正在输入 {0}…", ui.fileInputLabel ?: L10n.tr("文件")) + " ($pct%)"
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (darkGlass) Color.White.copy(alpha = 0.10f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.10f))
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("remote-desktop-file-input-progress"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        progress = { (ui.fileInputProgress ?: 0f).coerceIn(0.04f, 1f) },
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = if (darkGlass) Color.White else MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = labelText,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (darkGlass) Color.White else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Icon(
+                        imageVector = OrbisSymbols.Close,
+                        contentDescription = L10n.tr("取消"),
+                        tint = if (darkGlass) RemoteDesktopTokens.HudOnDarkMuted else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.Button, onClick = onCancelFileInput),
+                    )
+                }
+            }
+
             if (inputPanel != RemoteDesktopInputPanel.None && !singleRowSystemIme) {
                 RemoteDesktopInputModeHeader(
                     activePanel = inputPanel,
@@ -4313,7 +4805,9 @@ private fun RemoteDesktopControlDock(
                     isMacHost = isMacHost,
                     darkGlass = darkGlass,
                     quickTextMode = quickTextMode,
+                    fileInputBusy = ui.fileInputBusy,
                     onToggleQuickTextMode = onToggleQuickTextMode,
+                    onOpenFileInput = onOpenFileInput,
                     onSelectPanel = onSelectInputPanel,
                     onClearModifiers = onClearModifiers,
                 )
@@ -4326,6 +4820,8 @@ private fun RemoteDesktopControlDock(
                     onSend = { onSendQuickTextDraft(false) },
                     onSendWithEnter = { onSendQuickTextDraft(true) },
                     onPaste = onPasteToQuickText,
+                    onOpenFileInput = onOpenFileInput,
+                    fileInputBusy = ui.fileInputBusy,
                     darkGlass = darkGlass,
                 )
             }
@@ -4408,6 +4904,14 @@ private fun RemoteDesktopControlDock(
                                     tag = "remote-desktop-quick-text-toggle",
                                     onClick = onToggleQuickTextMode,
                                 )
+                                ModeHeaderTabPill(
+                                    label = L10n.tr("传图/文件"),
+                                    selected = ui.fileInputBusy,
+                                    darkGlass = true,
+                                    compact = true,
+                                    tag = "remote-desktop-strip-attach",
+                                    onClick = onOpenFileInput,
+                                )
                                 if (activeModBadge.isNotEmpty()) {
                                     ActiveModifiersClearPill(
                                         activeBadge = activeModBadge,
@@ -4424,6 +4928,14 @@ private fun RemoteDesktopControlDock(
                                     compact = singleRowSystemIme,
                                     tag = "remote-desktop-quick-text-toggle",
                                     onClick = onToggleQuickTextMode,
+                                )
+                                DockKeyCap(
+                                    label = L10n.tr("传图/文件"),
+                                    active = ui.fileInputBusy,
+                                    darkGlass = darkGlass,
+                                    compact = singleRowSystemIme,
+                                    tag = "remote-desktop-strip-attach",
+                                    onClick = onOpenFileInput,
                                 )
                                 KeyStripDivider(darkGlass = darkGlass)
                             }
@@ -4574,6 +5086,8 @@ private fun RemoteDesktopQuickTextRow(
     onSend: () -> Unit,
     onSendWithEnter: () -> Unit,
     onPaste: () -> Unit,
+    onOpenFileInput: () -> Unit = {},
+    fileInputBusy: Boolean = false,
     darkGlass: Boolean,
 ) {
     val focusRequester = remember { FocusRequester() }
@@ -4594,6 +5108,24 @@ private fun RemoteDesktopQuickTextRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (darkGlass) RemoteDesktopTokens.HudButtonFill else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                .clickable(enabled = !fileInputBusy, role = Role.Button, onClick = onOpenFileInput)
+                .semantics { contentDescription = L10n.tr("输入图片或文件") }
+                .testTag("remote-desktop-input-attach"),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = null,
+                tint = if (fileInputBusy) hintColor.copy(alpha = 0.45f) else textColor.copy(alpha = 0.88f),
+                modifier = Modifier.size(18.dp),
+            )
+        }
+
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -4702,7 +5234,9 @@ private fun RemoteDesktopInputModeHeader(
     isMacHost: Boolean,
     darkGlass: Boolean,
     quickTextMode: Boolean = false,
+    fileInputBusy: Boolean = false,
     onToggleQuickTextMode: () -> Unit = {},
+    onOpenFileInput: () -> Unit = {},
     onSelectPanel: (RemoteDesktopInputPanel) -> Unit,
     onClearModifiers: () -> Unit,
 ) {
@@ -4759,6 +5293,15 @@ private fun RemoteDesktopInputModeHeader(
                         compact = darkGlass,
                         tag = "remote-desktop-quick-text-toggle",
                         onClick = onToggleQuickTextMode,
+                    )
+
+                    ModeHeaderTabPill(
+                        label = L10n.tr("传图/文件"),
+                        selected = fileInputBusy,
+                        darkGlass = darkGlass,
+                        compact = darkGlass,
+                        tag = "remote-desktop-header-attach",
+                        onClick = onOpenFileInput,
                     )
 
                     if (inlineBadge && activeBadge.isNotEmpty()) {

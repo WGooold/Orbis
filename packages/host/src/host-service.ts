@@ -112,6 +112,7 @@ import {
   HOST_FEATURE_SHARED_WORKSPACE,
   HOST_FEATURE_REMOTE_DESKTOP,
   HOST_FEATURE_SESSION_P2P,
+  REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   MESSAGE_FILE_PREFIX,
   DEVICE_FEATURE_EXPLICIT_TUI,
   AGENT_ENABLEMENT_FEATURE,
@@ -177,7 +178,7 @@ import { buildDiagnosticsPageMessage } from "./diagnostic-page-message.js";
 import { HostStateFacts, providerSwitchingFact } from "./host-state-facts.js";
 import { HostDownloadService, hostArtifactIndexPath } from "./artifact-download.js";
 import { normalizeDeviceRequest } from "./device-protocol.js";
-import { RemoteDesktopManager, isHostDesktopDeviceRequest } from "./remote-desktop-manager.js";
+import { RemoteDesktopManager, isHostDesktopDeviceRequest, sanitizeDesktopUploadFileName } from "./remote-desktop-manager.js";
 import { SessionP2pManager, isHostP2pDeviceRequest, type SessionP2pManagerOptions } from "./session-p2p-manager.js";
 import { FieldTrafficMeter } from "./field-traffic-meter.js";
 import { SessionWireContent } from "./session-wire-content.js";
@@ -6094,6 +6095,23 @@ export class HostService {
       if (message.runtimeId.startsWith(OPENCLAW_PREFIX)) {
         this.#sendToDeviceOn(deviceId, path, { type: "file.upload.failed", protocolVersion: PROTOCOL_VERSION,
           requestId: message.requestId, code: "unsupported_command", message: "OpenClaw 会话不支持附件" });
+        return;
+      }
+      if (message.runtimeId === REMOTE_DESKTOP_BINARY_RUNTIME_ID) {
+        const check = this.#remoteDesktopManager.canAcceptDeviceFileInput(deviceId);
+        if (!check.ok || message.importTarget !== undefined) {
+          this.#sendToDeviceOn(deviceId, path, {
+            type: "file.upload.failed",
+            protocolVersion: PROTOCOL_VERSION,
+            requestId: message.requestId,
+            code: "permission_denied",
+            message: check.ok ? "远程桌面输入不支持会话导入目标" : check.error,
+          });
+          return;
+        }
+        const directory = this.#remoteDesktopManager.resolveUploadDirectory();
+        const fileName = sanitizeDesktopUploadFileName(message.fileName);
+        void this.#uploads.handleInit(deviceId, { ...message, directory, fileName });
         return;
       }
       const target = message.importTarget;

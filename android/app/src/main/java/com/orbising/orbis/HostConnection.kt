@@ -170,6 +170,9 @@ internal class HostConnection(
             val cur = mutableState.value
             cur.e2eReady && cur.supportsRemoteDesktop && (cur.connection == RelayConnection.ONLINE || cur.path == "lan" || cur.path == "p2p")
         },
+        sendUploadChunk = { transferId, offset, bytes ->
+            relay.sendUploadChunk(REMOTE_DESKTOP_BINARY_RUNTIME_ID, transferId, offset, bytes)
+        },
         relayUrlProvider = { pairing.relayUrl },
         bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
         resolveOnPhysicalNetwork = { host ->

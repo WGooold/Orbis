@@ -1777,6 +1777,10 @@ final class HostConnection: ObservableObject {
             guard let self, self.connection == .secured, self.supportsRemoteDesktop else { return false }
             return self.transport.send(payload)
         }
+        remoteDesktop.sendBinary = { [weak self] payload in
+            guard let self, self.connection == .secured, self.supportsRemoteDesktop else { return false }
+            return self.transport.sendBinary(payload)
+        }
         remoteDesktop.relayUrlProvider = { [weak self] in
             self?.selectedHost?.relay.relayUrl
         }
@@ -4654,6 +4658,7 @@ final class HostConnection: ObservableObject {
             return
         }
         if consumeExternalImport(message, type: type) || consumeExternalLaunch(message, type: type) { return }
+        if type.hasPrefix("file.upload."), remoteDesktop.consumeUploadMessage(message) { return }
         if channel == "ctl", transfers.browserPreview.consume(message) { return }
         if transfers.thumbnails.consume(message) { return }
         if type == "protocol.error", connectionFatalProtocolCodes.contains(message["code"] as? String ?? "") {

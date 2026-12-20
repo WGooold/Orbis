@@ -1,6 +1,6 @@
 import { createSocket } from "node:dgram";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -114,6 +114,7 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
     accessibility: "granted",
   };
   clipboardText = "initial-clipboard";
+  receivedFileClipboards: DesktopHelperClipboardParams[] = [];
   startedStreams: DesktopHelperStreamStartParams[] = [];
   configuredStreams: DesktopHelperStreamConfigureParams[] = [];
   receivedInputs: DesktopHelperInputParams[] = [];
@@ -184,6 +185,13 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
     if (params.action === "write") {
       this.clipboardText = params.text ?? "";
       return {};
+    }
+    if (params.action === "write_files") {
+      this.receivedFileClipboards.push(params);
+      return {
+        paths: params.paths ?? [],
+        pasted: params.paste ?? true,
+      };
     }
     return { text: this.clipboardText };
   }
@@ -2337,6 +2345,123 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       });
     } finally {
       await manager.close();
+    }
+  });
+
+  it("stages mobile files/images in uploadDirectory, enforces view-only & path containment checks, and executes write_files paste", async () => {
+    const tmpRoot = await mkdtemp(join(tmpdir(), "orbis-rd-file-input-"));
+    const outsideFile = join(tmpRoot, "secret.txt");
+    await writeFile(outsideFile, "do not exfiltrate", "utf8");
+    const uploadDir = join(tmpRoot, "desktop-uploads");
+    await mkdir(uploadDir, { recursive: true });
+    const stagedImg = join(uploadDir, "phone-shot.png");
+    const stagedDoc = join(uploadDir, "report.pdf");
+    await writeFile(stagedImg, "fake-png-bytes", "utf8");
+    await writeFile(stagedDoc, "fake-pdf-bytes", "utf8");
+
+    const helper = new MockDesktopHelperDriver();
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      stateDir: tmpRoot,
+      uploadDir,
+      helper,
+      udpOptions: false,
+      sendMessage: (_did, msg) => sent.push(msg),
+      publishBinary: () => true,
+      canSendBulk: () => true,
+    });
+
+    try {
+      expect(manager.canAcceptDeviceFileInput("dev-1").ok).toBe(false);
+
+      const sessionId = "orbis-desktop:file-input-1";
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-start-files",
+        sessionId,
+        quality: "auto",
+        controlEnabled: true,
+      });
+
+      const stateMsg = sent.find((m) => m.type === "host.desktop.state");
+      expect(stateMsg?.type === "host.desktop.state" && stateMsg.uploadDirectory).toBe(uploadDir);
+      expect(manager.canAcceptDeviceFileInput("dev-1")).toEqual({ ok: true });
+
+      // Rejects paths outside uploadDirectory (prevents arbitrary local file exfiltration onto clipboard)
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.clipboard",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "clip-escape",
+        sessionId,
+        action: "write_files",
+        paths: [outsideFile],
+        paste: true,
+      });
+      const escapeReply = sent.find(
+        (m) => m.type === "host.desktop.clipboard.result" && m.requestId === "clip-escape",
+      );
+      expect(escapeReply).toMatchObject({
+        type: "host.desktop.clipboard.result",
+        ok: false,
+      });
+      expect(helper.receivedFileClipboards).toHaveLength(0);
+
+      // Accepts staged files inside uploadDirectory and triggers helper write_files + paste
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.clipboard",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "clip-paste-ok",
+        sessionId,
+        action: "write_files",
+        paths: [stagedImg, stagedDoc],
+        paste: true,
+        pasteMode: "auto",
+      });
+      const okReply = sent.find(
+        (m) => m.type === "host.desktop.clipboard.result" && m.requestId === "clip-paste-ok",
+      );
+      expect(okReply).toMatchObject({
+        type: "host.desktop.clipboard.result",
+        ok: true,
+        pasted: true,
+      });
+      expect(helper.receivedFileClipboards).toHaveLength(1);
+      expect(helper.receivedFileClipboards[0]).toMatchObject({
+        action: "write_files",
+        paste: true,
+        pasteMode: "auto",
+      });
+      expect(helper.receivedFileClipboards[0]?.paths).toHaveLength(2);
+
+      // Switching session to View-Only blocks both canAcceptDeviceFileInput and write_files
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-view-only",
+        sessionId,
+        controlEnabled: false,
+      });
+      expect(manager.canAcceptDeviceFileInput("dev-1").ok).toBe(false);
+
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.clipboard",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "clip-view-only",
+        sessionId,
+        action: "write_files",
+        paths: [stagedImg],
+      });
+      const viewOnlyReply = sent.find(
+        (m) => m.type === "host.desktop.clipboard.result" && m.requestId === "clip-view-only",
+      );
+      expect(viewOnlyReply).toMatchObject({
+        type: "host.desktop.clipboard.result",
+        ok: false,
+      });
+    } finally {
+      await manager.close();
+      await rm(tmpRoot, { recursive: true, force: true });
     }
   });
 });

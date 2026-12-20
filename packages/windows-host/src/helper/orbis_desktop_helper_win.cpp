@@ -36,6 +36,7 @@
 #include <strmif.h>
 #include <wtsapi32.h>
 #include <shellscalingapi.h>
+#include <shlobj.h>
 #include <mmsystem.h>
 #include <mmreg.h>
 #include <mmdeviceapi.h>
@@ -4387,6 +4388,302 @@ bool writeClipboardUtf8(const std::string& text) {
     return true;
 }
 
+enum class WinPasteTarget {
+    RichApp,
+    FileDialogPathEdit,
+    LegacyConsoleText,
+    FileDropPreferred,
+};
+
+std::wstring queryWindowClassLower(HWND hwnd) {
+    if (!hwnd) return {};
+    wchar_t buf[128]{};
+    const int n = GetClassNameW(hwnd, buf, 127);
+    if (n <= 0) return {};
+    std::wstring cls(buf, static_cast<size_t>(n));
+    for (wchar_t& ch : cls) ch = static_cast<wchar_t>(std::towlower(ch));
+    return cls;
+}
+
+WinPasteTarget detectWinForegroundPasteTarget() {
+    syncThreadInputDesktop();
+    const HWND fg = GetForegroundWindow();
+    const std::wstring fgCls = queryWindowClassLower(fg);
+    if (fgCls == L"consolewindowclass") {
+        return WinPasteTarget::LegacyConsoleText;
+    }
+    if (fgCls == L"cabinetwclass" || fgCls == L"explorewclass" ||
+        fgCls == L"progman" || fgCls == L"workerw" ||
+        fgCls == L"cascadia_hosting_window_class" ||
+        fgCls == L"virtualconsoleclass" || fgCls == L"mintty") {
+        return WinPasteTarget::FileDropPreferred;
+    }
+    if (fgCls == L"#32770") {
+        DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+        GUITHREADINFO gui{};
+        gui.cbSize = sizeof(GUITHREADINFO);
+        if (tid != 0 && GetGUIThreadInfo(tid, &gui) && gui.hwndFocus) {
+            const std::wstring focusCls = queryWindowClassLower(gui.hwndFocus);
+            if (focusCls == L"edit" || focusCls == L"comboboxex32" || focusCls == L"combobox") {
+                return WinPasteTarget::FileDialogPathEdit;
+            }
+        }
+    }
+    return WinPasteTarget::RichApp;
+}
+
+bool readRawFileBytesWin(const std::wstring& widePath, std::vector<uint8_t>& outBytes) {
+    HANDLE hFile = CreateFileW(
+        widePath.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0 || li.QuadPart > 64LL * 1024 * 1024) {
+        CloseHandle(hFile);
+        return false;
+    }
+    outBytes.resize(static_cast<size_t>(li.QuadPart));
+    size_t offset = 0;
+    while (offset < outBytes.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(1024 * 1024, outBytes.size() - offset));
+        DWORD got = 0;
+        if (!ReadFile(hFile, outBytes.data() + offset, chunk, &got, nullptr) || got == 0) {
+            CloseHandle(hFile);
+            return false;
+        }
+        offset += got;
+    }
+    CloseHandle(hFile);
+    return true;
+}
+
+bool hasImageExtensionWin(const std::wstring& widePath, bool& outIsPng) {
+    outIsPng = false;
+    const size_t dot = widePath.find_last_of(L'.');
+    if (dot == std::wstring::npos) return false;
+    std::wstring ext = widePath.substr(dot + 1);
+    for (wchar_t& ch : ext) ch = static_cast<wchar_t>(std::towlower(ch));
+    outIsPng = (ext == L"png");
+    return ext == L"png" || ext == L"jpg" || ext == L"jpeg" ||
+           ext == L"bmp" || ext == L"gif" || ext == L"tif" ||
+           ext == L"tiff" || ext == L"webp";
+}
+
+bool decodeImageForWinClipboard(
+    const std::wstring& widePath,
+    std::vector<uint8_t>& outPngBytes,
+    std::vector<uint8_t>& outDibBytes) {
+    bool isPngFile = false;
+    if (!hasImageExtensionWin(widePath, isPngFile)) return false;
+
+    Gdiplus::Bitmap bmp(widePath.c_str(), FALSE);
+    if (bmp.GetLastStatus() != Gdiplus::Ok) return false;
+    UINT w = bmp.GetWidth();
+    UINT h = bmp.GetHeight();
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) return false;
+
+    // Respect EXIF orientation tag (0x0112) so portrait phone photos never paste sideways.
+    bool rotated = false;
+    const UINT propBytes = bmp.GetPropertyItemSize(0x0112);
+    if (propBytes >= sizeof(Gdiplus::PropertyItem)) {
+        std::vector<uint8_t> propBuf(propBytes);
+        auto* item = reinterpret_cast<Gdiplus::PropertyItem*>(propBuf.data());
+        if (bmp.GetPropertyItem(0x0112, propBytes, item) == Gdiplus::Ok &&
+            item->value && item->length >= sizeof(uint16_t)) {
+            const uint16_t orient = *reinterpret_cast<const uint16_t*>(item->value);
+            Gdiplus::RotateFlipType rf = Gdiplus::RotateNoneFlipNone;
+            switch (orient) {
+                case 2: rf = Gdiplus::RotateNoneFlipX; break;
+                case 3: rf = Gdiplus::Rotate180FlipNone; break;
+                case 4: rf = Gdiplus::Rotate180FlipX; break;
+                case 5: rf = Gdiplus::Rotate90FlipX; break;
+                case 6: rf = Gdiplus::Rotate90FlipNone; break;
+                case 7: rf = Gdiplus::Rotate270FlipX; break;
+                case 8: rf = Gdiplus::Rotate270FlipNone; break;
+                default: break;
+            }
+            if (rf != Gdiplus::RotateNoneFlipNone && bmp.RotateFlip(rf) == Gdiplus::Ok) {
+                rotated = true;
+                w = bmp.GetWidth();
+                h = bmp.GetHeight();
+            }
+        }
+    }
+
+    Gdiplus::Rect rect(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+    Gdiplus::BitmapData bd{};
+    if (bmp.LockBits(&rect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &bd) != Gdiplus::Ok) {
+        return false;
+    }
+
+    const size_t rowBytes = static_cast<size_t>(w) * 4;
+    const size_t pixelBytes = rowBytes * static_cast<size_t>(h);
+    outDibBytes.resize(sizeof(BITMAPINFOHEADER) + pixelBytes);
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = static_cast<LONG>(w);
+    bih.biHeight = static_cast<LONG>(h); // Bottom-up DIB for maximum Win32 compatibility
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = static_cast<DWORD>(pixelBytes);
+    std::memcpy(outDibBytes.data(), &bih, sizeof(BITMAPINFOHEADER));
+
+    uint8_t* dibPixels = outDibBytes.data() + sizeof(BITMAPINFOHEADER);
+    const auto* srcBase = static_cast<const uint8_t*>(bd.Scan0);
+    for (UINT y = 0; y < h; ++y) {
+        const uint8_t* srcRow = srcBase + static_cast<ptrdiff_t>(h - 1 - y) * bd.Stride;
+        uint8_t* dstRow = dibPixels + static_cast<size_t>(y) * rowBytes;
+        for (UINT x = 0; x < w; ++x) {
+            const uint8_t b = srcRow[x * 4 + 0];
+            const uint8_t g = srcRow[x * 4 + 1];
+            const uint8_t r = srcRow[x * 4 + 2];
+            const uint8_t a = srcRow[x * 4 + 3];
+            if (a == 255) {
+                dstRow[x * 4 + 0] = b;
+                dstRow[x * 4 + 1] = g;
+                dstRow[x * 4 + 2] = r;
+                dstRow[x * 4 + 3] = 255;
+            } else {
+                // Composite transparent pixels over white for legacy CF_DIB consumers while "PNG" keeps full alpha.
+                dstRow[x * 4 + 0] = static_cast<uint8_t>((b * a + 255 * (255 - a) + 127) / 255);
+                dstRow[x * 4 + 1] = static_cast<uint8_t>((g * a + 255 * (255 - a) + 127) / 255);
+                dstRow[x * 4 + 2] = static_cast<uint8_t>((r * a + 255 * (255 - a) + 127) / 255);
+                dstRow[x * 4 + 3] = 255;
+            }
+        }
+    }
+    bmp.UnlockBits(&bd);
+
+    outPngBytes.clear();
+    if (isPngFile && !rotated) {
+        readRawFileBytesWin(widePath, outPngBytes);
+    }
+    if (outPngBytes.empty()) {
+        CLSID pngClsid{};
+        if (findGdiplusEncoderClsid(L"image/png", pngClsid)) {
+            ComPtr<IStream> stream;
+            if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put())) && stream) {
+                if (bmp.Save(stream.get(), &pngClsid, nullptr) == Gdiplus::Ok) {
+                    HGLOBAL hg = nullptr;
+                    if (SUCCEEDED(GetHGlobalFromStream(stream.get(), &hg)) && hg) {
+                        STATSTG stg{};
+                        if (SUCCEEDED(stream->Stat(&stg, STATFLAG_NONAME)) &&
+                            stg.cbSize.QuadPart > 0 &&
+                            stg.cbSize.QuadPart <= 64ULL * 1024 * 1024) {
+                            const void* ptr = GlobalLock(hg);
+                            if (ptr) {
+                                outPngBytes.resize(static_cast<size_t>(stg.cbSize.QuadPart));
+                                std::memcpy(outPngBytes.data(), ptr, outPngBytes.size());
+                                GlobalUnlock(hg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return !outDibBytes.empty();
+}
+
+bool setClipboardGlobalBytes(UINT format, const void* data, size_t size) {
+    if (!data || size == 0) return false;
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, size);
+    if (!hMem) return false;
+    void* dst = GlobalLock(hMem);
+    if (!dst) {
+        GlobalFree(hMem);
+        return false;
+    }
+    std::memcpy(dst, data, size);
+    GlobalUnlock(hMem);
+    if (!SetClipboardData(format, hMem)) {
+        GlobalFree(hMem);
+        return false;
+    }
+    return true;
+}
+
+bool writeClipboardImageWin(const std::vector<uint8_t>& pngBytes, const std::vector<uint8_t>& dibBytes) {
+    syncThreadInputDesktop();
+    if (!openClipboardWithRetry()) return false;
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        return false;
+    }
+    bool ok = false;
+    if (!pngBytes.empty()) {
+        const UINT pngFmt = RegisterClipboardFormatW(L"PNG");
+        if (pngFmt != 0 && setClipboardGlobalBytes(pngFmt, pngBytes.data(), pngBytes.size())) {
+            ok = true;
+        }
+    }
+    if (!dibBytes.empty()) {
+        if (setClipboardGlobalBytes(CF_DIB, dibBytes.data(), dibBytes.size())) {
+            ok = true;
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+bool writeClipboardHdropWin(const std::vector<std::wstring>& widePaths) {
+    if (widePaths.empty()) return false;
+    syncThreadInputDesktop();
+    size_t totalWchars = 1; // Final trailing NUL of double-NUL list
+    for (const auto& p : widePaths) {
+        totalWchars += p.size() + 1;
+    }
+    const size_t totalBytes = sizeof(DROPFILES) + totalWchars * sizeof(wchar_t);
+    std::vector<uint8_t> buf(totalBytes, 0);
+    auto* df = reinterpret_cast<DROPFILES*>(buf.data());
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    auto* cursor = reinterpret_cast<wchar_t*>(buf.data() + sizeof(DROPFILES));
+    for (const auto& p : widePaths) {
+        std::memcpy(cursor, p.c_str(), (p.size() + 1) * sizeof(wchar_t));
+        cursor += p.size() + 1;
+    }
+    *cursor = L'\0';
+
+    if (!openClipboardWithRetry()) return false;
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        return false;
+    }
+    const bool dropOk = setClipboardGlobalBytes(CF_HDROP, buf.data(), buf.size());
+    if (dropOk) {
+        const UINT effectFmt = RegisterClipboardFormatW(L"Preferred DropEffect");
+        if (effectFmt != 0) {
+            const DWORD copyEffect = DROPEFFECT_COPY;
+            setClipboardGlobalBytes(effectFmt, &copyEffect, sizeof(DWORD));
+        }
+    }
+    CloseClipboard();
+    return dropOk;
+}
+
+std::string formatWinPathsForTextPaste(const std::vector<std::string>& utf8Paths, bool forFileDialog) {
+    if (utf8Paths.size() == 1) {
+        const std::string& p = utf8Paths[0];
+        if (forFileDialog || p.find(' ') == std::string::npos) {
+            return p;
+        }
+        return "\"" + p + "\"";
+    }
+    std::string out;
+    for (size_t i = 0; i < utf8Paths.size(); ++i) {
+        if (i > 0) out.push_back(' ');
+        out += "\"" + utf8Paths[i] + "\"";
+    }
+    return out;
+}
+
 // ── Self-Test Encode Mode (--self-test-encode) ──
 
 std::vector<uint8_t> synthesizeTestBgra(int width, int height, int variant) {
@@ -4905,6 +5202,90 @@ private:
             } else {
                 writer_.sendError(id, "clipboard_write_failed");
             }
+        } else if (action == "write_files") {
+            const auto* pathsNode = params.find("paths");
+            if (!pathsNode || !pathsNode->isArray() || pathsNode->asArray().empty()) {
+                writer_.sendError(id, "invalid_clipboard_paths");
+                return;
+            }
+            std::vector<std::string> utf8Paths;
+            std::vector<std::wstring> widePaths;
+            for (const auto& item : pathsNode->asArray()) {
+                if (!item.isString()) continue;
+                const std::string raw = item.asString();
+                if (raw.empty()) continue;
+                const std::wstring wide = utf8ToWide(raw);
+                const DWORD attrs = GetFileAttributesW(wide.c_str());
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    utf8Paths.push_back(raw);
+                    widePaths.push_back(wide);
+                    if (widePaths.size() >= 16) break;
+                }
+            }
+            if (widePaths.empty()) {
+                writer_.sendError(id, "clipboard_file_not_found");
+                return;
+            }
+
+            const bool wantPaste = params.find("paste") ? params.find("paste")->asBool(true) : true;
+            std::string pasteMode = params.find("pasteMode") ? params.find("pasteMode")->asString("auto") : "auto";
+            for (char& c : pasteMode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+            const WinPasteTarget fgTarget = detectWinForegroundPasteTarget();
+            bool wroteOk = false;
+            if (pasteMode == "path_text" ||
+                (pasteMode == "auto" && (fgTarget == WinPasteTarget::FileDialogPathEdit ||
+                                         fgTarget == WinPasteTarget::LegacyConsoleText))) {
+                const std::string formatted = formatWinPathsForTextPaste(
+                    utf8Paths,
+                    fgTarget == WinPasteTarget::FileDialogPathEdit);
+                wroteOk = writeClipboardUtf8(formatted);
+            } else {
+                if (widePaths.size() == 1 && fgTarget != WinPasteTarget::FileDropPreferred) {
+                    std::vector<uint8_t> pngBytes;
+                    std::vector<uint8_t> dibBytes;
+                    if (decodeImageForWinClipboard(widePaths[0], pngBytes, dibBytes)) {
+                        wroteOk = writeClipboardImageWin(pngBytes, dibBytes);
+                    }
+                }
+                if (!wroteOk) {
+                    wroteOk = writeClipboardHdropWin(widePaths);
+                }
+            }
+
+            if (!wroteOk) {
+                writer_.sendError(id, "clipboard_write_failed");
+                return;
+            }
+
+            bool didPaste = false;
+            if (wantPaste && pasteMode != "clipboard_only") {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                JsonValue::Array mods;
+                mods.emplace_back("ctrl");
+                JsonValue::Object keyEv;
+                keyEv["kind"] = "key";
+                keyEv["action"] = "press";
+                keyEv["key"] = "v";
+                keyEv["modifiers"] = JsonValue(std::move(mods));
+                JsonValue::Array evArr;
+                evArr.emplace_back(std::move(keyEv));
+
+                int applied = 0;
+                std::string err;
+                if (!inputWorker_.executeSync(JsonValue(std::move(evArr)), applied, err)) {
+                    writer_.sendError(id, err.empty() ? "accessibility_denied" : err);
+                    return;
+                }
+                didPaste = true;
+            }
+
+            JsonValue::Array resPaths;
+            for (const auto& p : utf8Paths) resPaths.emplace_back(p);
+            JsonValue::Object res;
+            res["paths"] = JsonValue(std::move(resPaths));
+            res["pasted"] = didPaste;
+            writer_.sendOk(id, JsonValue(std::move(res)));
         } else {
             writer_.sendError(id, "invalid_clipboard_action");
         }

@@ -2,6 +2,31 @@
 import SwiftUI
 import UIKit
 import AVFoundation
+import PhotosUI
+import UniformTypeIdentifiers
+
+private struct RemoteDesktopPickedPhotoFile: Transferable {
+    let directory: URL
+    let fileURL: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("orbis-rd-photo-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let rawName = received.file.lastPathComponent
+            let fileName = rawName.isEmpty ? "photo.png" : rawName
+            let destination = directory.appendingPathComponent(fileName)
+            do {
+                try FileManager.default.copyItem(at: received.file, to: destination)
+                return RemoteDesktopPickedPhotoFile(directory: directory, fileURL: destination)
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw error
+            }
+        }
+    }
+}
 
 struct RemoteDesktopView: View {
     @EnvironmentObject private var store: OrbisStore
@@ -81,6 +106,10 @@ private struct RemoteDesktopSessionContent: View {
     @State private var miniWindowSuspendedForPortrait = false
     @State private var miniEdgeDockSide: Int = 0
     @State private var miniEdgePillYRatio: CGFloat = 0.45
+    @State private var photoPickerOpen = false
+    @State private var pickedPhotoItems: [PhotosPickerItem] = []
+    @State private var fileImporterOpen = false
+    @State private var pendingFilePasteMode = "auto"
 
     private var isPadDevice: Bool { UIDevice.current.userInterfaceIdiom == .pad }
     private var hasMiniWindow: Bool { miniWindowOpen != nil && miniWindowContent != nil }
@@ -307,6 +336,31 @@ private struct RemoteDesktopSessionContent: View {
         .orbisBottomSheet(isPresented: $settingsSheetOpen) {
             settingsSheet(palette: palette)
                 .orbisSheet([.medium, .large])
+        }
+        .photosPicker(
+            isPresented: $photoPickerOpen,
+            selection: $pickedPhotoItems,
+            maxSelectionCount: 16,
+            matching: .images
+        )
+        .onChange(of: pickedPhotoItems) { _, items in
+            guard !items.isEmpty else { return }
+            let capturedMode = pendingFilePasteMode
+            pickedPhotoItems = []
+            handlePickedPhotos(items, pasteMode: capturedMode)
+        }
+        .fileImporter(
+            isPresented: $fileImporterOpen,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: true
+        ) { result in
+            let capturedMode = pendingFilePasteMode
+            switch result {
+            case .success(let urls):
+                handleImportedFileURLs(urls, pasteMode: capturedMode)
+            case .failure:
+                break
+            }
         }
         .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
             guard !previewMode else { return }
@@ -1023,6 +1077,9 @@ private struct RemoteDesktopSessionContent: View {
         let darkHud = darkHudPalette(for: palette)
         let singleRowIme = activePanel == .systemIme
         VStack(spacing: compact ? 4 : 6) {
+            if desktop.fileInputBusy {
+                fileInputProgressRow(palette: palette, darkGlass: true)
+            }
             if !singleRowIme {
                 inputModeHeaderBar(activePanel: activePanel, palette: palette, darkGlass: true, inlineBadge: compact)
             }
@@ -1045,11 +1102,190 @@ private struct RemoteDesktopSessionContent: View {
         .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
     }
 
+    private func fileInputMenuItems() -> [OrbisMenuItem] {
+        var items: [OrbisMenuItem] = [
+            OrbisMenuItem(title: L10n.tr("相册图片"), symbol: "photo.on.rectangle") {
+                OrbisHaptics.selectionChanged()
+                pendingFilePasteMode = "auto"
+                photoPickerOpen = true
+            },
+            OrbisMenuItem(title: L10n.tr("选择文件"), symbol: "doc") {
+                OrbisHaptics.selectionChanged()
+                pendingFilePasteMode = "auto"
+                fileImporterOpen = true
+            },
+        ]
+        if UIPasteboard.general.hasImages {
+            items.append(
+                OrbisMenuItem(title: L10n.tr("手机剪贴板图片"), symbol: "doc.on.clipboard") {
+                    OrbisHaptics.selectionChanged()
+                    sendPasteboardImageToRemoteInput()
+                }
+            )
+        }
+        items.append(
+            OrbisMenuItem(title: L10n.tr("仅输入文件路径"), symbol: "terminal") {
+                OrbisHaptics.selectionChanged()
+                pendingFilePasteMode = "path_text"
+                fileImporterOpen = true
+            }
+        )
+        return items
+    }
+
+    private func handlePickedPhotos(_ items: [PhotosPickerItem], pasteMode: String) {
+        let selected = Array(items.prefix(16))
+        guard !selected.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            var staged: [RemoteDesktopStagedInputFile] = []
+            for item in selected {
+                if Task.isCancelled { break }
+                if let copied = try? await item.loadTransferable(type: RemoteDesktopPickedPhotoFile.self) {
+                    staged.append(
+                        RemoteDesktopStagedInputFile(
+                            fileURL: copied.fileURL,
+                            displayName: copied.fileURL.lastPathComponent,
+                            cleanupURLs: [copied.directory]
+                        )
+                    )
+                }
+            }
+            await MainActor.run {
+                guard !staged.isEmpty else {
+                    showTransientToast(L10n.tr("无法读取所选照片"))
+                    return
+                }
+                desktop.sendFilesToRemoteInput(staged, pasteMode: pasteMode) { res in
+                    if case .success(let paths) = res {
+                        let msg = pasteMode == "path_text"
+                            ? L10n.tr("已输入文件路径到电脑")
+                            : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑"))
+                        showTransientToast(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleImportedFileURLs(_ urls: [URL], pasteMode: String) {
+        let selected = Array(urls.prefix(16))
+        guard !selected.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            var staged: [RemoteDesktopStagedInputFile] = []
+            for url in selected {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                let dir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("orbis-rd-doc-\(UUID().uuidString)", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let name = url.lastPathComponent.isEmpty ? "file.dat" : url.lastPathComponent
+                    let dst = dir.appendingPathComponent(name)
+                    try FileManager.default.copyItem(at: url, to: dst)
+                    staged.append(
+                        RemoteDesktopStagedInputFile(
+                            fileURL: dst,
+                            displayName: name,
+                            cleanupURLs: [dir]
+                        )
+                    )
+                } catch {
+                    try? FileManager.default.removeItem(at: dir)
+                }
+            }
+            await MainActor.run {
+                guard !staged.isEmpty else {
+                    showTransientToast(L10n.tr("文件输入失败"))
+                    return
+                }
+                desktop.sendFilesToRemoteInput(staged, pasteMode: pasteMode) { res in
+                    if case .success(let paths) = res {
+                        let msg = pasteMode == "path_text"
+                            ? L10n.tr("已输入文件路径到电脑")
+                            : (paths.count > 1 ? L10n.tr("已输入 {0} 个文件到电脑", paths.count) : L10n.tr("已输入到电脑"))
+                        showTransientToast(msg)
+                    }
+                }
+            }
+        }
+    }
+
+    private func sendPasteboardImageToRemoteInput() {
+        guard let image = UIPasteboard.general.image,
+              let pngData = image.pngData(),
+              !pngData.isEmpty else {
+            showTransientToast(L10n.tr("手机剪贴板为空"))
+            return
+        }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbis-rd-clipimg-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dst = dir.appendingPathComponent("clipboard.png")
+            try pngData.write(to: dst, options: .atomic)
+            desktop.sendFilesToRemoteInput(
+                [RemoteDesktopStagedInputFile(fileURL: dst, displayName: "clipboard.png", mimeType: "image/png", cleanupURLs: [dir])],
+                pasteMode: "auto"
+            ) { res in
+                if case .success = res {
+                    showTransientToast(L10n.tr("已输入到电脑"))
+                }
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            showTransientToast(L10n.tr("文件输入失败"))
+        }
+    }
+
+    @ViewBuilder
+    private func fileInputProgressRow(palette: OrbisPalette, darkGlass: Bool) -> some View {
+        let darkHud = darkHudPalette(for: palette)
+        let pct = Int(((desktop.fileInputProgress ?? 0) * 100.0).rounded())
+        let label = L10n.tr("正在输入 {0}…", desktop.fileInputLabel ?? L10n.tr("文件")) + " (\(min(100, max(0, pct)))%)"
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(darkGlass ? darkHud.text : palette.accent)
+            Text(label)
+                .font(.orbisCaption())
+                .foregroundStyle(darkGlass ? darkHud.text : palette.text)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button {
+                OrbisHaptics.selectionChanged()
+                desktop.cancelFileInput(sendCancel: true)
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(darkGlass ? darkHud.secondary : palette.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("取消"))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background((darkGlass ? Color.white.opacity(0.10) : palette.accent.opacity(0.10)), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .accessibilityIdentifier("remote-desktop-file-input-progress")
+    }
+
     @ViewBuilder
     private func quickTextInputRow(palette: OrbisPalette, darkGlass: Bool) -> some View {
         let darkHud = darkHudPalette(for: palette)
         let canSend = !quickTextDraft.isEmpty
         HStack(spacing: 5) {
+            OrbisMenuButton(
+                accessibilityLabel: L10n.tr("输入图片或文件"),
+                items: { fileInputMenuItems() }
+            ) {
+                Image(systemName: "plus")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(desktop.fileInputBusy ? (darkGlass ? darkHud.secondary.opacity(0.45) : palette.faint) : (darkGlass ? darkHud.text.opacity(0.9) : palette.text))
+                    .frame(width: 34, height: 34)
+                    .background((darkGlass ? darkHud.lift.opacity(0.7) : palette.lift.opacity(0.55)), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+            .disabled(desktop.fileInputBusy || !desktop.controlEnabled)
+            .accessibilityIdentifier("remote-desktop-input-attach")
+
             HStack(spacing: 6) {
                 TextField(L10n.tr("输入或语音转文字，发到电脑…"), text: $quickTextDraft)
                     .font(.orbisCaption())
@@ -1874,8 +2110,8 @@ private struct RemoteDesktopSessionContent: View {
                                 OrbisMenuItem(title: L10n.tr("发送手机剪贴板"), symbol: "arrow.up.doc") {
                                     OrbisHaptics.selectionChanged()
                                     _ = desktop.writeHostClipboardFromSystem()
-                                }
-                            ]
+                                },
+                            ] + fileInputMenuItems()
                         }
                     ) {
                         HStack(spacing: 4) {
@@ -1901,6 +2137,10 @@ private struct RemoteDesktopSessionContent: View {
                     }
                 }
                 .padding(.vertical, 2)
+            }
+
+            if desktop.fileInputBusy {
+                fileInputProgressRow(palette: palette, darkGlass: false)
             }
 
             if activePanel != .none {
@@ -1997,6 +2237,21 @@ private struct RemoteDesktopSessionContent: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("remote-desktop-quick-text-toggle")
+
+                            OrbisMenuButton(
+                                accessibilityLabel: L10n.tr("输入图片或文件"),
+                                items: { fileInputMenuItems() }
+                            ) {
+                                Text(L10n.tr("传图/文件"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(desktop.fileInputBusy ? darkHud.onAccent : darkHud.secondary)
+                                    .padding(.horizontal, 9)
+                                    .frame(minHeight: 29)
+                                    .background(desktop.fileInputBusy ? darkHud.accent : darkHud.lift.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .contentShape(Rectangle())
+                            }
+                            .disabled(desktop.fileInputBusy || !desktop.controlEnabled)
+                            .accessibilityIdentifier("remote-desktop-header-attach")
                         } else {
                             Button(action: toggleQuickTextMode) {
                                 Text(L10n.tr("快发"))
@@ -2008,6 +2263,21 @@ private struct RemoteDesktopSessionContent: View {
                             }
                             .buttonStyle(NeuButtonStyle(selected: quickSelected, radius: 9))
                             .accessibilityIdentifier("remote-desktop-quick-text-toggle")
+
+                            OrbisMenuButton(
+                                accessibilityLabel: L10n.tr("输入图片或文件"),
+                                items: { fileInputMenuItems() }
+                            ) {
+                                Text(L10n.tr("传图/文件"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(desktop.fileInputBusy ? palette.accent : palette.secondary)
+                                    .padding(.horizontal, 10)
+                                    .frame(minHeight: 32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(NeuButtonStyle(selected: desktop.fileInputBusy, radius: 9))
+                            .disabled(desktop.fileInputBusy || !desktop.controlEnabled)
+                            .accessibilityIdentifier("remote-desktop-header-attach")
                         }
 
                         if inlineBadge && !badge.isEmpty {
@@ -2336,6 +2606,21 @@ private struct RemoteDesktopSessionContent: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("remote-desktop-quick-text-toggle")
 
+                        OrbisMenuButton(
+                            accessibilityLabel: L10n.tr("输入图片或文件"),
+                            items: { fileInputMenuItems() }
+                        ) {
+                            Text(L10n.tr("传图/文件"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(desktop.fileInputBusy ? darkHud.onAccent : darkHud.secondary)
+                                .padding(.horizontal, 9)
+                                .frame(minHeight: 31)
+                                .background(desktop.fileInputBusy ? darkHud.accent : darkHud.lift.opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(desktop.fileInputBusy || !desktop.controlEnabled)
+                        .accessibilityIdentifier("remote-desktop-strip-attach")
+
                         if !modBadge.isEmpty {
                             activeModifiersClearPill(badge: modBadge, palette: palette, darkHud: darkHud, darkGlass: true)
                         }
@@ -2353,6 +2638,26 @@ private struct RemoteDesktopSessionContent: View {
                         ) {
                             toggleQuickTextMode()
                         }
+
+                        OrbisMenuButton(
+                            accessibilityLabel: L10n.tr("输入图片或文件"),
+                            items: { fileInputMenuItems() }
+                        ) {
+                            Text(L10n.tr("传图/文件"))
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(desktop.fileInputBusy ? (darkGlass ? darkHud.onAccent : palette.accent) : (darkGlass ? darkHud.text : palette.text))
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 34)
+                                .background((darkGlass ? darkHud.lift.opacity(0.76) : palette.lift.opacity(0.62)), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder((darkGlass ? darkHud.outline.opacity(0.75) : palette.outline.opacity(0.6)), lineWidth: 0.75)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(desktop.fileInputBusy || !desktop.controlEnabled)
+                        .accessibilityIdentifier("remote-desktop-strip-attach")
+
                         keyStripDivider(palette: palette, darkGlass: darkGlass)
                     }
 

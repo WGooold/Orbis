@@ -1408,4 +1408,126 @@ struct RemoteDesktopTests {
         #expect(resetResCfg["maxFps"] as? Int == 90)
         ctrl.stopSession()
     }
+
+    @Test("Mobile file & image input uploads chunks under host:desktop and triggers write_files paste on Host")
+    @MainActor
+    func mobileFileAndImageInputUploadAndAutoPaste() async throws {
+        var sentMessages: [[String: Any]] = []
+        var sentChunks: [ArtifactChunk] = []
+        let ctrl = RemoteDesktopController()
+
+        ctrl.sendBinary = { raw in
+            if let chunk = try? ArtifactChunk.decode(raw) {
+                sentChunks.append(chunk)
+                return true
+            }
+            return false
+        }
+        ctrl.send = { [weak ctrl] msg in
+            sentMessages.append(msg)
+            guard let ctrl, let type = msg["type"] as? String else { return true }
+            if type == "file.upload.init",
+               let reqId = msg["requestId"] as? String,
+               let fileName = msg["fileName"] as? String,
+               let sha = msg["sha256"] as? String {
+                let size = (msg["size"] as? Int64) ?? Int64((msg["size"] as? Int) ?? 0)
+                let uploadId = "rd-up-\(fileName)"
+                Task { @MainActor in
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.ready",
+                        "protocolVersion": orbisProtocolVersion,
+                        "requestId": reqId,
+                        "uploadId": uploadId,
+                        "chunkSize": 65536,
+                        "receivedBytes": 0,
+                    ])
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.read",
+                        "protocolVersion": orbisProtocolVersion,
+                        "uploadId": uploadId,
+                        "offset": 0,
+                        "length": Int(size),
+                    ])
+                    try? await Task.sleep(for: .milliseconds(25))
+                    _ = ctrl.consumeUploadMessage([
+                        "type": "file.upload.finished",
+                        "protocolVersion": orbisProtocolVersion,
+                        "uploadId": uploadId,
+                        "path": "/Users/orbis/Downloads/Orbis/\(fileName)",
+                        "size": Int(size),
+                        "sha256": sha,
+                    ])
+                }
+            } else if type == "host.desktop.clipboard",
+                      (msg["action"] as? String) == "write_files",
+                      let reqId = msg["requestId"] as? String,
+                      let sid = msg["sessionId"] as? String {
+                let paths = (msg["paths"] as? [String]) ?? []
+                Task { @MainActor in
+                    ctrl.consumeClipboardResult([
+                        "type": "host.desktop.clipboard.result",
+                        "protocolVersion": orbisProtocolVersion,
+                        "requestId": reqId,
+                        "sessionId": sid,
+                        "ok": true,
+                        "paths": paths,
+                        "pasted": true,
+                    ])
+                }
+            }
+            return true
+        }
+
+        #expect(ctrl.startSession())
+        let sid = try #require(ctrl.activeSessionId)
+        ctrl.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": sid,
+            "controlEnabled": true,
+            "uploadDirectory": "/Users/orbis/Downloads/Orbis",
+        ])
+        #expect(ctrl.stateSnapshot?.uploadDirectory == "/Users/orbis/Downloads/Orbis")
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbis-rd-swift-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let imgURL = tempDir.appendingPathComponent("shot.png")
+        let docURL = tempDir.appendingPathComponent("report.pdf")
+        let imgData = Data("SWIFT_PNG_PAYLOAD".utf8)
+        let docData = Data("SWIFT_PDF_PAYLOAD".utf8)
+        try imgData.write(to: imgURL)
+        try docData.write(to: docURL)
+
+        let completedPaths: [String] = try await withCheckedThrowingContinuation { cont in
+            ctrl.sendFilesToRemoteInput(
+                [
+                    RemoteDesktopStagedInputFile(fileURL: imgURL, displayName: "shot.png", mimeType: "image/png", cleanupURLs: [imgURL]),
+                    RemoteDesktopStagedInputFile(fileURL: docURL, displayName: "report.pdf", mimeType: "application/pdf", cleanupURLs: [docURL]),
+                ],
+                pasteMode: "auto"
+            ) { res in
+                cont.resume(with: res)
+            }
+        }
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        #expect(completedPaths == ["/Users/orbis/Downloads/Orbis/shot.png", "/Users/orbis/Downloads/Orbis/report.pdf"])
+        #expect(sentChunks.count == 2)
+        #expect(sentChunks[0].runtimeId == remoteDesktopBinaryRuntimeId)
+        #expect(sentChunks[0].bytes == imgData)
+        #expect(sentChunks[1].bytes == docData)
+
+        let clipReq = try #require(sentMessages.last { ($0["type"] as? String) == "host.desktop.clipboard" })
+        #expect(clipReq["action"] as? String == "write_files")
+        #expect(clipReq["paste"] as? Bool == true)
+        #expect(clipReq["pasteMode"] as? String == "auto")
+        #expect(!ctrl.fileInputBusy)
+        ctrl.stopSession()
+    }
 }
