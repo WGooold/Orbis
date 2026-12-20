@@ -4427,6 +4427,8 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
 
             const auto* nx = ev.find("normX");
             const auto* ny = ev.find("normY");
+            const auto* lxNode = ev.find("x");
+            const auto* lyNode = ev.find("y");
             if (nx && ny && nx->isNumber() && ny->isNumber()) {
                 const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
                 const DisplayInfo* disp = resolveDisplay(did, displays);
@@ -4441,6 +4443,22 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                     targetPhysY = disp->physTop + (clampedY / 1000.0) * std::max(1, disp->physicalHeight - 1);
                     hasPositionMove = true;
                 }
+            } else if (lxNode && lyNode && lxNode->isNumber() && lyNode->isNumber()) {
+                const std::string did = ev.find("displayId") ? ev.find("displayId")->asString() : "";
+                const DisplayInfo* disp = resolveDisplay(did, displays);
+                if (!disp && !did.empty()) {
+                    displays = enumerateDisplaysCached(true);
+                    disp = resolveDisplay(did, displays);
+                }
+                if (disp) {
+                    const double sf = disp->scaleFactor > 0.0 ? disp->scaleFactor : 1.0;
+                    targetPhysX = disp->physLeft + (lxNode->asDouble() - disp->originX) * sf;
+                    targetPhysY = disp->physTop + (lyNode->asDouble() - disp->originY) * sf;
+                } else {
+                    targetPhysX = lxNode->asDouble();
+                    targetPhysY = lyNode->asDouble();
+                }
+                hasPositionMove = true;
             } else if (ev.find("deltaX") || ev.find("deltaY")) {
                 double scale = 1.0;
                 for (const auto& d : displays) {
@@ -4522,14 +4540,25 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 double endPhysY = targetPhysY;
                 const auto* enx = ev.find("endNormX");
                 const auto* eny = ev.find("endNormY");
+                const auto* elx = ev.find("endX");
+                const auto* ely = ev.find("endY");
+                const std::string edid = ev.find("endDisplayId")
+                    ? ev.find("endDisplayId")->asString()
+                    : (ev.find("displayId") ? ev.find("displayId")->asString() : "");
+                const DisplayInfo* edisp = resolveDisplay(edid, displays);
                 if (enx && eny && enx->isNumber() && eny->isNumber()) {
-                    const std::string edid = ev.find("endDisplayId")
-                        ? ev.find("endDisplayId")->asString()
-                        : (ev.find("displayId") ? ev.find("displayId")->asString() : "");
-                    const DisplayInfo* edisp = resolveDisplay(edid, displays);
                     if (edisp) {
                         endPhysX = edisp->physLeft + (std::clamp(enx->asDouble(), 0.0, 1000.0) / 1000.0) * std::max(1, edisp->physicalWidth - 1);
                         endPhysY = edisp->physTop + (std::clamp(eny->asDouble(), 0.0, 1000.0) / 1000.0) * std::max(1, edisp->physicalHeight - 1);
+                    }
+                } else if (elx && ely && elx->isNumber() && ely->isNumber()) {
+                    if (edisp) {
+                        const double esf = edisp->scaleFactor > 0.0 ? edisp->scaleFactor : 1.0;
+                        endPhysX = edisp->physLeft + (elx->asDouble() - edisp->originX) * esf;
+                        endPhysY = edisp->physTop + (ely->asDouble() - edisp->originY) * esf;
+                    } else {
+                        endPhysX = elx->asDouble();
+                        endPhysY = ely->asDouble();
                     }
                 }
                 const int durationMs = std::clamp(ev.find("durationMs") ? ev.find("durationMs")->asInt(160) : 160, 24, 5000);
@@ -4580,6 +4609,19 @@ bool applyInputEvents(const JsonValue& eventsVal, int& outApplied, std::string& 
                 return false;
             }
             const std::string action = ev.find("action") ? ev.find("action")->asString() : "";
+            if (action == "type") {
+                const bool allowSecure = ev.find("allowSecureField") ? ev.find("allowSecureField")->asBool(false) : false;
+                if (!allowSecure && isWinFocusedPasswordField()) {
+                    outError = "secure_field_refused";
+                    return false;
+                }
+                const std::string text = ev.find("text") ? ev.find("text")->asString() : "";
+                if (!text.empty()) {
+                    injectUnicodeText(text);
+                    ++outApplied;
+                }
+                continue;
+            }
             const std::string key = ev.find("key") ? ev.find("key")->asString() : "";
             if (key.empty()) continue;
             auto mods = parseModifiers(ev.find("modifiers"));
@@ -5063,17 +5105,26 @@ const WinWindowRecord* matchWinWindow(const JsonValue& params, const std::vector
             if (w.windowId == reqId) return &w;
         }
     }
-    for (const auto& w : windows) {
-        if (reqPid > 0 && static_cast<int>(w.pid) != reqPid) continue;
-        if (!reqApp.empty() && toLowerAscii(w.appName).find(reqApp) == std::string::npos &&
-            toLowerAscii(w.exePath).find(reqApp) == std::string::npos) {
-            continue;
+    if (reqPid > 0) {
+        for (const auto& w : windows) {
+            if (static_cast<int>(w.pid) != reqPid) continue;
+            if (!reqTitle.empty() && toLowerAscii(w.title).find(reqTitle) == std::string::npos &&
+                toLowerAscii(w.appName).find(reqTitle) == std::string::npos) {
+                continue;
+            }
+            return &w;
         }
-        if (!reqTitle.empty() && toLowerAscii(w.title).find(reqTitle) == std::string::npos &&
-            toLowerAscii(w.appName).find(reqTitle) == std::string::npos) {
-            continue;
-        }
-        if (reqPid > 0 || !reqApp.empty() || !reqTitle.empty()) {
+    }
+    if (!reqApp.empty() || !reqTitle.empty()) {
+        for (const auto& w : windows) {
+            if (!reqApp.empty() && toLowerAscii(w.appName).find(reqApp) == std::string::npos &&
+                toLowerAscii(w.exePath).find(reqApp) == std::string::npos) {
+                continue;
+            }
+            if (!reqTitle.empty() && toLowerAscii(w.title).find(reqTitle) == std::string::npos &&
+                toLowerAscii(w.appName).find(reqTitle) == std::string::npos) {
+                continue;
+            }
             return &w;
         }
     }
@@ -5153,25 +5204,25 @@ bool handleWinWindowsCommand(const JsonValue& params, JsonValue& outResult, std:
     if (action == "activate" || action == "restore") {
         if (IsIconic(target->hwnd)) {
             ShowWindow(target->hwnd, SW_RESTORE);
-        } else {
-            ShowWindow(target->hwnd, SW_SHOW);
         }
-        HWND fg = GetForegroundWindow();
-        const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-        const DWORD curThread = GetCurrentThreadId();
-        bool attached = false;
-        if (fgThread != 0 && fgThread != curThread) {
-            attached = AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+        if (GetForegroundWindow() != target->hwnd) {
+            // Unlock Win32 foreground lock token safely via a no-op synthetic keyup (never AttachThreadInput onto WinUI 3 XAML threads!)
+            INPUT unlock{};
+            unlock.type = INPUT_KEYBOARD;
+            unlock.ki.wVk = 0;
+            unlock.ki.dwFlags = KEYEVENTF_KEYUP;
+            unlock.ki.dwExtraInfo = kOrbisExtraInfoTag;
+            SendInput(1, &unlock, sizeof(INPUT));
+            BringWindowToTop(target->hwnd);
+            SetForegroundWindow(target->hwnd);
         }
-        BringWindowToTop(target->hwnd);
-        SetForegroundWindow(target->hwnd);
-        if (attached) {
-            AttachThreadInput(curThread, fgThread, FALSE);
-        }
+        WinWindowRecord refreshed = *target;
+        refreshed.isFocused = true;
+        refreshed.isMinimized = false;
         JsonValue::Object res;
         res["ok"] = true;
         res["action"] = action;
-        res["window"] = target->toJson();
+        res["window"] = refreshed.toJson();
         outResult = JsonValue(std::move(res));
         return true;
     }
@@ -5214,6 +5265,11 @@ bool handleWinWindowsCommand(const JsonValue& params, JsonValue& outResult, std:
             outError = "window_action_failed";
             return false;
         }
+        WinWindowRecord updated = *target;
+        updated.logicalX = lx;
+        updated.logicalY = ly;
+        updated.logicalW = lw;
+        updated.logicalH = lh;
         JsonValue::Object applied;
         applied["x"] = lx;
         applied["y"] = ly;
@@ -5222,7 +5278,7 @@ bool handleWinWindowsCommand(const JsonValue& params, JsonValue& outResult, std:
         JsonValue::Object res;
         res["ok"] = true;
         res["action"] = "move_resize";
-        res["window"] = target->toJson();
+        res["window"] = updated.toJson();
         res["appliedBounds"] = JsonValue(std::move(applied));
         outResult = JsonValue(std::move(res));
         return true;
@@ -5340,15 +5396,68 @@ void readAccNodeProps(
     }
 }
 
-bool resolveAccNodeByPath(IAccessible* rootAcc, const std::string& path, AccNodeResolved& outNode) {
+std::vector<HWND> enumerateVisibleChildHwnds(HWND rootHwnd, size_t maxChildren = 32) {
+    struct ChildCtx {
+        size_t maxCount;
+        std::vector<HWND> out;
+    } ctx{maxChildren, {}};
+    if (!rootHwnd) return ctx.out;
+    EnumChildWindows(
+        rootHwnd,
+        [](HWND child, LPARAM lParam) -> BOOL {
+            auto& c = *reinterpret_cast<ChildCtx*>(lParam);
+            if (c.out.size() >= c.maxCount) return FALSE;
+            if (!IsWindowVisible(child)) return TRUE;
+            RECT rc{};
+            if (!GetWindowRect(child, &rc) || (rc.right - rc.left) < 4 || (rc.bottom - rc.top) < 4) {
+                return TRUE;
+            }
+            c.out.push_back(child);
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.out;
+}
+
+bool resolveAccNodeByPath(HWND targetHwnd, IAccessible* rootAcc, const std::string& path, AccNodeResolved& outNode) {
     const auto& api = getOleAccApi();
-    if (!rootAcc || !api.children || path.empty()) return false;
+    if (!api.fromWindow || !api.children || path.empty()) return false;
+
+    ComPtr<IAccessible> startRoot;
+    std::string subPath = path;
+    if (path[0] == 'c') {
+        const size_t dot = path.find('.');
+        const std::string idxTok = path.substr(1, dot == std::string::npos ? std::string::npos : (dot - 1));
+        if (idxTok.empty()) return false;
+        const int childIdx = std::atoi(idxTok.c_str());
+        const auto children = enumerateVisibleChildHwnds(targetHwnd, 48);
+        if (childIdx < 0 || static_cast<size_t>(childIdx) >= children.size()) return false;
+        if (FAILED(api.fromWindow(children[static_cast<size_t>(childIdx)], static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible, reinterpret_cast<void**>(startRoot.put()))) || !startRoot) {
+            return false;
+        }
+        if (dot == std::string::npos) {
+            outNode.acc = std::move(startRoot);
+            VariantInit(&outNode.childVar);
+            outNode.childVar.vt = VT_I4;
+            outNode.childVar.lVal = CHILDID_SELF;
+            std::string val, act;
+            bool en = true, foc = false, inv = false, hasR = false;
+            RECT rc{};
+            readAccNodeProps(outNode.acc.get(), outNode.childVar, outNode.role, outNode.title, val, act, en, foc, inv, outNode.isSecure, rc, hasR);
+            return true;
+        }
+        subPath = path.substr(dot + 1);
+    } else {
+        if (!rootAcc) return false;
+        rootAcc->AddRef();
+        startRoot.attach(rootAcc);
+    }
 
     std::vector<int> indices;
     size_t pos = 0;
-    while (pos < path.size()) {
-        const size_t dot = path.find('.', pos);
-        const std::string tok = path.substr(pos, dot == std::string::npos ? std::string::npos : (dot - pos));
+    while (pos < subPath.size()) {
+        const size_t dot = subPath.find('.', pos);
+        const std::string tok = subPath.substr(pos, dot == std::string::npos ? std::string::npos : (dot - pos));
         if (tok.empty()) return false;
         indices.push_back(std::atoi(tok.c_str()));
         if (dot == std::string::npos) break;
@@ -5356,9 +5465,7 @@ bool resolveAccNodeByPath(IAccessible* rootAcc, const std::string& path, AccNode
     }
     if (indices.empty()) return false;
 
-    ComPtr<IAccessible> cur;
-    rootAcc->AddRef();
-    cur.attach(rootAcc);
+    ComPtr<IAccessible> cur = std::move(startRoot);
 
     for (size_t depth = 0; depth < indices.size(); ++depth) {
         LONG count = 0;
@@ -5469,34 +5576,42 @@ bool handleWinInspectCommand(const JsonValue& params, JsonValue& outResult, std:
             return JsonValue(std::move(b));
         };
 
+        std::vector<std::string> seenKeys;
         auto emitIfMatches = [&](IAccessible* acc, const VARIANT& cid, const std::string& path, int depth) -> bool {
             std::string role, title, val, defAct;
             bool enabled = true, focused = false, invisible = false, secure = false, hasRect = false;
             RECT rc{};
             readAccNodeProps(acc, cid, role, title, val, defAct, enabled, focused, invisible, secure, rc, hasRect);
             if (invisible) return false;
-            const bool meaningful = !title.empty() || !val.empty() || !defAct.empty() || focused || secure;
+            const bool isInteractiveRole =
+                role == "TextField" || role == "Document" || role == "Button" || role == "ComboBox" || role == "Tab";
+            const bool meaningful = !title.empty() || !val.empty() || !defAct.empty() || focused || secure || (isInteractiveRole && hasRect);
             const bool qMatch = query.empty() ||
                 toLowerAscii(role).find(query) != std::string::npos ||
                 toLowerAscii(title).find(query) != std::string::npos ||
                 toLowerAscii(val).find(query) != std::string::npos;
             if (!path.empty() && meaningful && qMatch) {
-                JsonValue::Object nd;
-                nd["path"] = path;
-                nd["depth"] = depth;
-                nd["role"] = role;
-                nd["title"] = title;
-                nd["enabled"] = enabled;
-                nd["focused"] = focused;
-                if (!val.empty()) nd["value"] = val;
-                if (secure) nd["isSecure"] = true;
-                if (!defAct.empty()) {
-                    JsonValue::Array acts;
-                    acts.emplace_back(defAct);
-                    nd["actions"] = JsonValue(std::move(acts));
+                std::string dedupKey = role + "|" + title + "|" +
+                    (hasRect ? (std::to_string(rc.left) + "," + std::to_string(rc.top) + "," + std::to_string(rc.right) + "," + std::to_string(rc.bottom)) : path);
+                if (std::find(seenKeys.begin(), seenKeys.end(), dedupKey) == seenKeys.end()) {
+                    seenKeys.push_back(std::move(dedupKey));
+                    JsonValue::Object nd;
+                    nd["path"] = path;
+                    nd["depth"] = depth;
+                    nd["role"] = role;
+                    nd["title"] = title;
+                    nd["enabled"] = enabled;
+                    nd["focused"] = focused;
+                    if (!val.empty()) nd["value"] = val;
+                    if (secure) nd["isSecure"] = true;
+                    if (!defAct.empty()) {
+                        JsonValue::Array acts;
+                        acts.emplace_back(defAct);
+                        nd["actions"] = JsonValue(std::move(acts));
+                    }
+                    if (hasRect) nd["bounds"] = physToLogicalBounds(rc);
+                    nodes.emplace_back(std::move(nd));
                 }
-                if (hasRect) nd["bounds"] = physToLogicalBounds(rc);
-                nodes.emplace_back(std::move(nd));
             }
             return true;
         };
@@ -5539,6 +5654,14 @@ bool handleWinInspectCommand(const JsonValue& params, JsonValue& outResult, std:
         };
 
         walk(rootAcc.get(), "", 0);
+        // Also walk visible child HWNDs (WinUI 3 DesktopWindowXamlSource, RichEditD2DPT, Chromium RenderWidget)
+        const auto childHwnds = enumerateVisibleChildHwnds(target->hwnd, 32);
+        for (size_t ci = 0; ci < childHwnds.size() && static_cast<int>(nodes.size()) < maxNodes; ++ci) {
+            ComPtr<IAccessible> childRoot;
+            if (SUCCEEDED(api.fromWindow(childHwnds[ci], static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible, reinterpret_cast<void**>(childRoot.put()))) && childRoot) {
+                walk(childRoot.get(), "c" + std::to_string(ci), 1);
+            }
+        }
         JsonValue::Object res;
         res["window"] = target->toJson();
         res["dialogScoped"] = false;
@@ -5550,7 +5673,7 @@ bool handleWinInspectCommand(const JsonValue& params, JsonValue& outResult, std:
 
     const std::string path = params.find("elementPath") ? params.find("elementPath")->asString() : "";
     AccNodeResolved resolved;
-    if (!resolveAccNodeByPath(rootAcc.get(), path, resolved)) {
+    if (!resolveAccNodeByPath(target->hwnd, rootAcc.get(), path, resolved)) {
         outError = "element_not_found";
         return false;
     }
@@ -5709,8 +5832,10 @@ public:
             s.w = static_cast<float>((it.find("width") ? it.find("width")->asDouble(80.0) : 80.0) * sf);
             s.h = static_cast<float>((it.find("height") ? it.find("height")->asDouble(40.0) : 40.0) * sf);
             s.r = static_cast<float>((it.find("radius") ? it.find("radius")->asDouble(28.0) : 28.0) * sf);
-            s.toX = static_cast<float>((it.find("toX") ? it.find("toX")->asDouble(0.0) : 0.0) * sf);
-            s.toY = static_cast<float>((it.find("toY") ? it.find("toY")->asDouble(0.0) : 0.0) * sf);
+            const auto* toXNode = it.find("toX") ? it.find("toX") : it.find("endX");
+            const auto* toYNode = it.find("toY") ? it.find("toY") : it.find("endY");
+            s.toX = static_cast<float>((toXNode ? toXNode->asDouble(0.0) : 0.0) * sf);
+            s.toY = static_cast<float>((toYNode ? toYNode->asDouble(0.0) : 0.0) * sf);
             s.color = parseColor(it.find("color") ? it.find("color")->asString("blue") : "blue");
             s.label = utf8ToWide(it.find("label") ? it.find("label")->asString() : "");
             if (s.label.size() > 120) s.label.resize(120);

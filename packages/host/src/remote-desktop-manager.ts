@@ -2265,6 +2265,26 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
     try {
       return await fn();
+    } catch (err) {
+      if (err instanceof Error) {
+        const msg = err.message.trim();
+        if (msg === "accessibility_denied") {
+          throw new Error(
+            "accessibility_denied: Accessibility permission is not granted for Orbis Host (on macOS: System Settings -> Privacy & Security -> Accessibility). Grant Accessibility to enable desktop_inspect and OS input injection, or use desktop_screenshot(include_ocr=true) + desktop_annotate in the meantime.",
+          );
+        }
+        if (msg === "uipi_permission_denied") {
+          throw new Error(
+            "uipi_permission_denied: Target Windows window runs at higher integrity (Administrator/SYSTEM) than Orbis Host (UIPI blocked input). Run Orbis Host elevated or target a standard-privilege window.",
+          );
+        }
+        if (msg === "secure_field_refused") {
+          throw new Error(
+            "secure_field_refused: Refused to inject plaintext into a focused password/secure text field (set allow_secure_field=true only when explicitly authorized by the user).",
+          );
+        }
+      }
+      throw err;
     } finally {
       this.#mcpInFlightCount = Math.max(0, this.#mcpInFlightCount - 1);
       this.#mcpLastActiveAt = this.#now();
@@ -2432,7 +2452,26 @@ export class RemoteDesktopManager implements DesktopMcpController {
         prevObs.frameHash === frameHash &&
         JSON.stringify(prevObs.region ?? null) === JSON.stringify(args.region ?? null);
 
-      const ocrBlocks = shot.ocrBlocks ?? initialOcr;
+      const rawOcrBlocks = shot.ocrBlocks ?? initialOcr;
+      const localReg = args.region ? normalizeRegionToDisplayLocal(args.region, display) : undefined;
+      const ocrBlocks = rawOcrBlocks
+        ? rawOcrBlocks.map((block) => {
+            if (!localReg || !block.bounds) return block;
+            const cx = block.bounds.x + block.bounds.width * 0.5;
+            const cy = block.bounds.y + block.bounds.height * 0.5;
+            const regionNormX =
+              Math.round(Math.min(1000, Math.max(0, ((cx - localReg.x) / Math.max(1, localReg.width)) * 1000)) * 10) /
+              10;
+            const regionNormY =
+              Math.round(Math.min(1000, Math.max(0, ((cy - localReg.y) / Math.max(1, localReg.height)) * 1000)) * 10) /
+              10;
+            return {
+              ...block,
+              regionNormX,
+              regionNormY,
+            };
+          })
+        : undefined;
 
       const metadata: Record<string, unknown> = {
         observation_id: obs.observationId,
@@ -2461,7 +2500,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         },
         scale_factor: display.scaleFactor,
         ...(args.region ? { region: args.region } : {}),
-        ...(ocrBlocks ? { ocr_blocks: ocrBlocks } : {}),
+        ...(ocrBlocks ? { ocr_count: ocrBlocks.length, ocr_blocks: ocrBlocks } : {}),
         coordinate_guide: {
           normalized: {
             range_x: [0, 1000],
@@ -3029,6 +3068,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
           action,
           windowId: snapshot.window.windowId,
           pid: snapshot.window.pid,
+          ...(snapshot.window.appName ? { appName: snapshot.window.appName } : {}),
           elementPath: element.path,
           expectedRole: element.role,
           ...(element.title ? { expectedTitle: element.title } : {}),

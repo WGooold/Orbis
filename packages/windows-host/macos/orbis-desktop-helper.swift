@@ -2043,7 +2043,17 @@ private final class InputInjector: @unchecked Sendable {
                     recordInjectionAndArmLeaseLocked()
                 }
             case "key":
-                if applyKey(ev, source: src) {
+                if (ev["action"] as? String) == "type" {
+                    if let text = ev["text"] as? String, !text.isEmpty {
+                        let allowSecure = (ev["allowSecureField"] as? Bool) ?? false
+                        if !allowSecure && isFocusedElementSecurePasswordField() {
+                            return .failure(HelperError(code: "secure_field_refused"))
+                        }
+                        applyUnicodeText(text, source: src)
+                        applied += 1
+                        recordInjectionAndArmLeaseLocked()
+                    }
+                } else if applyKey(ev, source: src) {
                     applied += 1
                     recordInjectionAndArmLeaseLocked()
                 }
