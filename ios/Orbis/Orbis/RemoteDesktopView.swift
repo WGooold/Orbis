@@ -6,6 +6,8 @@ import AVFoundation
 struct RemoteDesktopView: View {
     @EnvironmentObject private var store: OrbisStore
     let onBack: () -> Void
+    var miniWindowOpen: Binding<Bool>? = nil
+    var miniWindowContent: (() -> AnyView)? = nil
     var previewMode: Bool = false
     var previewDesktop: RemoteDesktopController? = nil
     var initialImmersive: Bool = true
@@ -22,6 +24,8 @@ struct RemoteDesktopView: View {
             store: store,
             desktop: previewDesktop ?? store.remoteDesktop,
             onBack: onBack,
+            miniWindowOpen: miniWindowOpen,
+            miniWindowContent: miniWindowContent,
             previewMode: previewMode,
             initialImmersive: initialImmersive,
             initialSettingsOpen: initialSettingsOpen,
@@ -46,6 +50,8 @@ private struct RemoteDesktopSessionContent: View {
     @ObservedObject var store: OrbisStore
     @ObservedObject var desktop: RemoteDesktopController
     let onBack: () -> Void
+    let miniWindowOpen: Binding<Bool>?
+    let miniWindowContent: (() -> AnyView)?
     let previewMode: Bool
 
     @Environment(\.colorScheme) private var scheme
@@ -72,6 +78,33 @@ private struct RemoteDesktopSessionContent: View {
     @State private var gestureGuideVisible: Bool
     @State private var transientModeToast: String? = nil
     @State private var toastTask: Task<Void, Never>?
+    @State private var miniWindowSuspendedForPortrait = false
+    @State private var miniEdgeDockSide: Int = 0
+    @State private var miniEdgePillYRatio: CGFloat = 0.45
+
+    private var isPadDevice: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    private var hasMiniWindow: Bool { miniWindowOpen != nil && miniWindowContent != nil }
+    private var isMiniWindowOpen: Bool { miniWindowOpen?.wrappedValue == true }
+
+    private func dismissSystemKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
+    private func toggleMiniWindow() {
+        guard hasMiniWindow, immersiveRequested else { return }
+        OrbisHaptics.selectionChanged()
+        miniWindowSuspendedForPortrait = false
+        let next = !isMiniWindowOpen
+        if next {
+            miniEdgeDockSide = 0
+            if inputPanel != .none || directKeyboardActive || quickTextFocused {
+                selectInputPanel(.none)
+            }
+        } else {
+            dismissSystemKeyboard()
+        }
+        miniWindowOpen?.wrappedValue = next
+    }
 
     private func showTransientToast(_ message: String) {
         toastTask?.cancel()
@@ -91,6 +124,8 @@ private struct RemoteDesktopSessionContent: View {
         store: OrbisStore,
         desktop: RemoteDesktopController,
         onBack: @escaping () -> Void,
+        miniWindowOpen: Binding<Bool>? = nil,
+        miniWindowContent: (() -> AnyView)? = nil,
         previewMode: Bool = false,
         initialImmersive: Bool = false,
         initialSettingsOpen: Bool = false,
@@ -104,6 +139,8 @@ private struct RemoteDesktopSessionContent: View {
         self.store = store
         self.desktop = desktop
         self.onBack = onBack
+        self.miniWindowOpen = miniWindowOpen
+        self.miniWindowContent = miniWindowContent
         self.previewMode = previewMode
         _immersiveRequested = State(initialValue: initialImmersive)
         _settingsSheetOpen = State(initialValue: initialSettingsOpen)
@@ -145,12 +182,12 @@ private struct RemoteDesktopSessionContent: View {
         ZStack {
             GeometryReader { geo in
                 let isLandscape = geo.size.width > geo.size.height
-                let isImmersive = isLandscape || immersiveRequested
+                let isImmersive = immersiveRequested
 
                 ZStack {
                     RemoteDesktopDirectImeProxy(
                         isFocused: Binding(
-                            get: { directKeyboardActive && !quickTextMode && desktop.controlEnabled && connected && desktopSupported },
+                            get: { !isMiniWindowOpen && directKeyboardActive && !quickTextMode && desktop.controlEnabled && connected && desktopSupported },
                             set: { next in
                                 directKeyboardActive = next
                                 if next {
@@ -198,9 +235,8 @@ private struct RemoteDesktopSessionContent: View {
             // Floating bottom input tray placed OUTSIDE `.ignoresSafeArea(.keyboard)` so it rides
             // cleanly right on top of the iOS soft keyboard while the desktop stage behind never squishes.
             GeometryReader { fullGeo in
-                let isLandscape = fullGeo.size.width > fullGeo.size.height
-                let isImmersive = isLandscape || immersiveRequested
-                if isImmersive && desktop.controlEnabled && activePanel != .none && connected && desktopSupported {
+                let isImmersive = immersiveRequested
+                if isImmersive && !isMiniWindowOpen && desktop.controlEnabled && activePanel != .none && connected && desktopSupported {
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
                         immersiveBottomInputTray(palette: palette, activePanel: activePanel, compact: true)
@@ -209,6 +245,61 @@ private struct RemoteDesktopSessionContent: View {
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+
+            if immersiveRequested, isMiniWindowOpen, let miniWindowContent {
+                OrbisIosFloatingMiniWindow(
+                    palette: palette,
+                    isPad: isPadDevice,
+                    onClose: {
+                        dismissSystemKeyboard()
+                        miniWindowSuspendedForPortrait = false
+                        miniEdgeDockSide = 0
+                        miniWindowOpen?.wrappedValue = false
+                    },
+                    onDockToEdge: { side, ratioY in
+                        dismissSystemKeyboard()
+                        miniWindowSuspendedForPortrait = false
+                        miniEdgeDockSide = side
+                        miniEdgePillYRatio = ratioY
+                        miniWindowOpen?.wrappedValue = false
+                    },
+                    onExpandFullScreen: {
+                        dismissSystemKeyboard()
+                        miniWindowSuspendedForPortrait = false
+                        miniEdgeDockSide = 0
+                        miniWindowOpen?.wrappedValue = false
+                        leavePage()
+                    },
+                    content: miniWindowContent
+                )
+            } else if immersiveRequested, hasMiniWindow, miniEdgeDockSide != 0 {
+                OrbisIosMiniWindowEdgeCapsule(
+                    palette: palette,
+                    dockSide: miniEdgeDockSide,
+                    yRatio: miniEdgePillYRatio,
+                    onYRatioChange: { miniEdgePillYRatio = min(0.88, max(0.10, $0)) },
+                    onRestore: {
+                        OrbisHaptics.selectionChanged()
+                        miniEdgeDockSide = 0
+                        miniWindowOpen?.wrappedValue = true
+                    }
+                )
+            }
+        }
+        .onAppear {
+            if immersiveRequested && !previewMode && !isPadDevice {
+                requestOrientation(.landscape)
+            }
+        }
+        .onChange(of: immersiveRequested) { _, nextImmersive in
+            if !nextImmersive {
+                miniEdgeDockSide = 0
+                if isMiniWindowOpen {
+                    dismissSystemKeyboard()
+                    miniWindowSuspendedForPortrait = true
+                    miniWindowOpen?.wrappedValue = false
                 }
             }
         }
@@ -358,19 +449,29 @@ private struct RemoteDesktopSessionContent: View {
 
     private func toggleImmersive(currentIsLandscape: Bool) {
         OrbisHaptics.selectionChanged()
-        if immersiveRequested || currentIsLandscape {
+        if immersiveRequested {
+            miniEdgeDockSide = 0
+            if isMiniWindowOpen {
+                dismissSystemKeyboard()
+                miniWindowSuspendedForPortrait = true
+                miniWindowOpen?.wrappedValue = false
+            }
             immersiveRequested = false
-            requestOrientation(.portrait)
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(550))
-                guard !immersiveRequested else { return }
-                OrbisAppDelegate.orientationLock = .allButUpsideDown
-                activeWindowScene()?.windows.first(where: \.isKeyWindow)?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            if isPadDevice {
+                requestOrientation(.allButUpsideDown)
+            } else {
+                requestOrientation(.portrait)
             }
         } else {
             immersiveRequested = true
             hudVisible = true
-            requestOrientation(.landscape)
+            if !isPadDevice {
+                requestOrientation(.landscape)
+            }
+            if miniWindowSuspendedForPortrait {
+                miniWindowSuspendedForPortrait = false
+                miniWindowOpen?.wrappedValue = true
+            }
             scheduleHudAutoHide()
         }
     }
@@ -781,7 +882,20 @@ private struct RemoteDesktopSessionContent: View {
 
                 hudDivider(darkHud: darkHud)
 
-                // Zone 3: Audio, Gesture Guide & Window Controls
+                // Zone 3: Chat Mini-Window (Fullscreen Only), Audio, Gesture Guide & Window Controls
+                if hasMiniWindow {
+                    hudIconButton(
+                        symbol: "bubble.left.fill",
+                        label: isMiniWindowOpen ? L10n.tr("关闭小窗聊天") : L10n.tr("打开小窗聊天"),
+                        active: isMiniWindowOpen,
+                        darkHud: darkHud,
+                        id: "remote-desktop-hud-mini-window"
+                    ) {
+                        toggleMiniWindow()
+                        scheduleHudAutoHide()
+                    }
+                }
+
                 hudIconButton(
                     symbol: desktop.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
                     label: desktop.audioEnabled ? L10n.tr("静音电脑声音") : L10n.tr("开启电脑声音"),
@@ -2387,6 +2501,316 @@ private struct RemoteDesktopSessionContent: View {
             .frame(width: 1, height: 20)
             .padding(.horizontal, 2)
             .accessibilityHidden(true)
+    }
+}
+
+// MARK: - iOS Floating Chat Mini-Window (Fullscreen Only, Multi-Device Adaptive)
+
+private struct OrbisIosFloatingMiniWindow: View {
+    let palette: OrbisPalette
+    let isPad: Bool
+    let onClose: () -> Void
+    let onDockToEdge: (Int, CGFloat) -> Void
+    let onExpandFullScreen: () -> Void
+    let content: () -> AnyView
+
+    @State private var wideMode = false
+    @State private var menuExpanded = false
+    @State private var xRatio: CGFloat = 1.0
+    @State private var hasCustomYRatio = false
+    @State private var customYRatio: CGFloat = 0.60
+    @State private var dragOffset: CGSize = .zero
+    @State private var isDragging = false
+
+    var body: some View {
+        GeometryReader { geo in
+            let containerW = max(1, geo.size.width)
+            let containerH = max(1, geo.size.height)
+            let minSide = min(containerW, containerH)
+            let isCompactPhone = !isPad && minSide < 375
+            let isWideViewport = containerW >= containerH
+            let margin: CGFloat = 8
+
+            let defaultYRatio: CGFloat = isPad ? 0.76 : (isCompactPhone ? 0.54 : (isWideViewport ? 0.60 : 0.76))
+            let effectiveYRatio = hasCustomYRatio ? customYRatio : defaultYRatio
+
+            let availW = max(184, containerW - margin * 2)
+            let availH = max(136, containerH - margin * 2)
+
+            let winW: CGFloat = {
+                if isPad {
+                    let raw = wideMode ? containerW * 0.31 : containerW * 0.25
+                    return min(availW, max(wideMode ? 320 : 264, min(wideMode ? 408 : 336, raw)))
+                } else if isCompactPhone {
+                    let raw = wideMode ? containerW * 0.31 : containerW * 0.25
+                    return min(availW, max(wideMode ? 232 : 196, min(wideMode ? 268 : 224, raw)))
+                } else if isWideViewport {
+                    let raw = wideMode ? containerW * 0.32 : containerW * 0.255
+                    return min(availW, max(wideMode ? 256 : 212, min(wideMode ? 302 : 248, raw)))
+                } else {
+                    let raw = wideMode ? containerW * 0.70 : containerW * 0.58
+                    return min(availW, max(wideMode ? 256 : 214, min(wideMode ? 302 : 252, raw)))
+                }
+            }()
+
+            let winH: CGFloat = {
+                if isPad {
+                    return min(availH, max(340, min(504, availH * 0.66)))
+                } else if isCompactPhone {
+                    return min(availH, max(186, min(288, availH * 0.84)))
+                } else if isWideViewport {
+                    return min(availH, max(196, min(320, availH * 0.82)))
+                } else {
+                    return min(availH, max(268, min(392, containerH * 0.45)))
+                }
+            }()
+
+            let grabH: CGFloat = 24
+            let bodyH = max(108, winH - grabH)
+            let targetVirtualW: CGFloat = isPad ? (wideMode ? 430 : 396) : (isCompactPhone ? (wideMode ? 410 : 384) : (wideMode ? 420 : 392))
+            let minScale: CGFloat = isPad ? 0.66 : 0.48
+            let maxScale: CGFloat = isPad ? 0.92 : 0.84
+            let scale = min(maxScale, max(minScale, winW / targetVirtualW))
+            let virtualW = winW / scale
+            let virtualH = bodyH / scale
+
+            let minX = margin
+            let maxX = max(minX, containerW - margin - winW)
+            let minY = margin
+            let maxY = max(minY, containerH - margin - winH)
+
+            let baseLeft = minX + (maxX - minX) * min(1, max(0, xRatio))
+            let baseTop = minY + (maxY - minY) * min(1, max(0, effectiveYRatio))
+            let liveLeft = baseLeft + dragOffset.width
+            let liveTop = baseTop + dragOffset.height
+
+            ZStack(alignment: .topLeading) {
+                VStack(spacing: 0) {
+                    ZStack {
+                        palette.base
+
+                        HStack {
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                menuExpanded = false
+                                let side = (baseLeft + winW * 0.5 < containerW * 0.5) ? -1 : 1
+                                let pillRatio = min(0.88, max(0.10, (baseTop + winH * 0.35) / containerH))
+                                onDockToEdge(side, pillRatio)
+                            } label: {
+                                Capsule()
+                                    .fill(palette.secondary.opacity(0.55))
+                                    .frame(width: 10, height: 2)
+                                    .frame(width: 26, height: grabH)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("贴边"))
+
+                            Spacer()
+
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                menuExpanded = false
+                                onClose()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(palette.secondary.opacity(0.75))
+                                    .frame(width: 26, height: grabH)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("关闭"))
+                        }
+                        .padding(.horizontal, 4)
+
+                        HStack(spacing: 4) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Circle()
+                                    .fill((menuExpanded || isDragging) ? palette.accent.opacity(0.85) : palette.secondary.opacity(0.45))
+                                    .frame(width: 4.5, height: 4.5)
+                            }
+                        }
+                        .frame(width: 84, height: grabH)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            OrbisHaptics.selectionChanged()
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                menuExpanded.toggle()
+                            }
+                        }
+                    }
+                    .frame(height: grabH)
+                    .gesture(
+                        DragGesture(minimumDistance: 3)
+                            .onChanged { value in
+                                isDragging = true
+                                menuExpanded = false
+                                dragOffset = value.translation
+                            }
+                            .onEnded { value in
+                                let endLeft = baseLeft + value.translation.width
+                                let endTop = baseTop + value.translation.height
+                                let dismissUp = value.translation.height < -42 && endTop < -16
+                                let dockL = !dismissUp && value.translation.width < -36 && endLeft < -24
+                                let dockR = !dismissUp && !dockL && value.translation.width > 36 && (endLeft + winW) > (containerW + 24)
+                                let ratioY = min(0.88, max(0.10, (endTop + winH * 0.35) / containerH))
+
+                                isDragging = false
+                                dragOffset = .zero
+
+                                if dismissUp {
+                                    onClose()
+                                } else if dockL {
+                                    onDockToEdge(-1, ratioY)
+                                } else if dockR {
+                                    onDockToEdge(1, ratioY)
+                                } else {
+                                    let spanX = maxX - minX
+                                    let spanY = maxY - minY
+                                    xRatio = spanX > 1 ? (min(maxX, max(minX, endLeft)) - minX) / spanX : 1
+                                    customYRatio = spanY > 1 ? (min(maxY, max(minY, endTop)) - minY) / spanY : 0
+                                    hasCustomYRatio = true
+                                }
+                            }
+                    )
+
+                    ZStack {
+                        content()
+                            .frame(width: virtualW, height: virtualH)
+                            .scaleEffect(scale, anchor: .center)
+                    }
+                    .frame(width: winW, height: bodyH)
+                    .clipped()
+                }
+                .frame(width: winW, height: winH)
+                .background(palette.base)
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(palette.outline.opacity(0.85), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.38), radius: 18, y: 8)
+                .overlay(alignment: .top) {
+                    if menuExpanded {
+                        HStack(spacing: 5) {
+                            miniMenuChip(L10n.tr("贴边"), palette: palette) {
+                                menuExpanded = false
+                                let side = (baseLeft + winW * 0.5 < containerW * 0.5) ? -1 : 1
+                                let pillRatio = min(0.88, max(0.10, (baseTop + winH * 0.35) / containerH))
+                                onDockToEdge(side, pillRatio)
+                            }
+                            miniMenuChip(wideMode ? L10n.tr("标准") : L10n.tr("加宽"), active: wideMode, palette: palette) {
+                                OrbisHaptics.selectionChanged()
+                                wideMode.toggle()
+                                menuExpanded = false
+                            }
+                            miniMenuChip(L10n.tr("全屏"), palette: palette) {
+                                menuExpanded = false
+                                onExpandFullScreen()
+                            }
+                            miniMenuChip(L10n.tr("关闭"), danger: true, palette: palette) {
+                                menuExpanded = false
+                                onClose()
+                            }
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(palette.base, in: Capsule())
+                        .overlay(Capsule().strokeBorder(palette.outline, lineWidth: 0.85))
+                        .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+                        .padding(.top, grabH + 3)
+                        .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
+                    }
+                }
+                .offset(x: liveLeft, y: liveTop)
+                .accessibilityIdentifier("remote-desktop-floating-mini-window")
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+    }
+
+    @ViewBuilder
+    private func miniMenuChip(_ title: String, active: Bool = false, danger: Bool = false, palette: OrbisPalette, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(danger ? palette.error : (active ? palette.accent : palette.text))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    (danger ? palette.error.opacity(0.12) : (active ? palette.accent.opacity(0.15) : palette.lift.opacity(0.6))),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct OrbisIosMiniWindowEdgeCapsule: View {
+    let palette: OrbisPalette
+    let dockSide: Int
+    let yRatio: CGFloat
+    let onYRatioChange: (CGFloat) -> Void
+    let onRestore: () -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let containerH = max(1, geo.size.height)
+            let pillW: CGFloat = 40
+            let pillH: CGFloat = 52
+            let minY: CGFloat = 36
+            let maxY = max(minY, containerH - pillH - minY)
+            let topY = minY + (maxY - minY) * min(1, max(0, yRatio))
+            let isLeft = dockSide < 0
+
+            Button(action: onRestore) {
+                HStack(spacing: 4) {
+                    if !isLeft {
+                        Capsule()
+                            .fill(palette.accent.opacity(0.45))
+                            .frame(width: 2.5, height: 15)
+                    }
+                    Image(systemName: "bubble.left.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                    if isLeft {
+                        Capsule()
+                            .fill(palette.accent.opacity(0.45))
+                            .frame(width: 2.5, height: 15)
+                    }
+                }
+                .frame(width: pillW, height: pillH)
+                .background(palette.base, in: UnevenRoundedRectangle(
+                    topLeadingRadius: isLeft ? 4 : 18,
+                    bottomLeadingRadius: isLeft ? 4 : 18,
+                    bottomTrailingRadius: isLeft ? 18 : 4,
+                    topTrailingRadius: isLeft ? 18 : 4
+                ))
+                .overlay(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: isLeft ? 4 : 18,
+                        bottomLeadingRadius: isLeft ? 4 : 18,
+                        bottomTrailingRadius: isLeft ? 18 : 4,
+                        topTrailingRadius: isLeft ? 18 : 4
+                    )
+                    .strokeBorder(palette.outline, lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.28), radius: 10, y: 4)
+            }
+            .buttonStyle(.plain)
+            .position(x: isLeft ? pillW * 0.5 : geo.size.width - pillW * 0.5, y: topY + pillH * 0.5)
+            .gesture(
+                DragGesture(minimumDistance: 3).onChanged { value in
+                    let span = max(1, maxY - minY)
+                    let next = (min(maxY, max(minY, value.location.y - pillH * 0.5)) - minY) / span
+                    onYRatioChange(next)
+                }
+            )
+            .accessibilityLabel(L10n.tr("展开小窗聊天"))
+            .accessibilityIdentifier("remote-desktop-mini-edge-pill")
+        }
+        .ignoresSafeArea(.keyboard)
     }
 }
 

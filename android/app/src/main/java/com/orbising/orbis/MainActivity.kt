@@ -406,17 +406,22 @@ internal fun RemoteApp(
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
     var resourcesOpen by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteDesktopImmersive by rememberSaveable { mutableStateOf(true) }
     var remoteDesktopMiniWindowOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteDesktopMiniWindowSuspended by rememberSaveable { mutableStateOf(false) }
     var sessionsOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var providersOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var homeTab by rememberSaveable { mutableStateOf(if (effectiveBotMode) HomeTab.Bot else HomeTab.Chat) }
     LaunchedEffect(remoteDesktopOpen) {
-        if (!remoteDesktopOpen && remoteDesktopMiniWindowOpen) {
-            remoteDesktopMiniWindowOpen = false
+        if (!remoteDesktopOpen) {
+            if (remoteDesktopMiniWindowOpen) remoteDesktopMiniWindowOpen = false
+            if (remoteDesktopMiniWindowSuspended) remoteDesktopMiniWindowSuspended = false
+            if (!remoteDesktopImmersive) remoteDesktopImmersive = true
         }
     }
-    val permanentDirectory = !(remoteDesktopOpen && remoteDesktopMiniWindowOpen) &&
+    val activeRemoteDesktopMiniWindow = remoteDesktopOpen && remoteDesktopImmersive && remoteDesktopMiniWindowOpen
+    val permanentDirectory = !activeRemoteDesktopMiniWindow &&
         androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
     // The inline draft owns visibility separately from an optional directory shortcut preset.
     var newSessionOpen by rememberSaveable { mutableStateOf(false) }
@@ -520,7 +525,7 @@ internal fun RemoteApp(
             switchRootTab(HomeTab.Bot)
         }
     }
-    val remoteDesktopBlocksWorkspace = remoteDesktopOpen && !remoteDesktopMiniWindowOpen
+    val remoteDesktopBlocksWorkspace = remoteDesktopOpen && !activeRemoteDesktopMiniWindow
     val hasPendingSessionActivation = state.sessionActivateRequests.isNotEmpty() || state.activatedSessionToOpen != null
     LaunchedEffect(homeTab, effectiveBotMode, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, remoteDesktopBlocksWorkspace, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
         if (viewingBotWorkerOverlay && !shouldRetainBotWorkerOverlay(
@@ -584,6 +589,22 @@ internal fun RemoteApp(
             model.selectRuntime(null)
         }
     }
+    val rootConfig = androidx.compose.ui.platform.LocalConfiguration.current
+    val rootContext = androidx.compose.ui.platform.LocalContext.current
+    val rootHostActivity = remember(rootContext) { rootContext.findHostActivity() }
+    fun openRemoteDesktop(fromChat: Boolean) {
+        cancelLaunchIntro()
+        allDownloadsOpen = false
+        if (compactDrawerState.isOpen) {
+            rootScope.launch { compactDrawerState.close() }
+        }
+        val inTinyMultiWindow = rootHostActivity?.isInMultiWindowMode == true &&
+            rootConfig.screenWidthDp < 460 && rootConfig.screenHeightDp < 520
+        remoteDesktopImmersive = true
+        remoteDesktopMiniWindowSuspended = false
+        remoteDesktopMiniWindowOpen = fromChat && !inTinyMultiWindow
+        remoteDesktopOpen = true
+    }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
     val homeState = (homeUi?.state ?: state).copy(
@@ -637,7 +658,7 @@ internal fun RemoteApp(
                 },
                 onCloseRuntimes = model::closeRuntimesOn,
                 onOpenDownloads = { cancelLaunchIntro(); allDownloadsOpen = true },
-                onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); allDownloadsOpen = false; remoteDesktopOpen = true }),
+                onOpenRemoteDesktop = if (activeRemoteDesktopMiniWindow) null else ({ openRemoteDesktop(fromChat = false) }),
                 onSelectHost = { hostId -> cancelLaunchIntro(); model.selectHost(hostId) },
                 onCatalogVisibility = model::setCatalogVisible,
                 onNextCatalogPage = model::loadNextCatalogPage,
@@ -688,7 +709,8 @@ internal fun RemoteApp(
                             onAbandonLaunch = { openNewSessionDraft(it) },
                             onOpenBotSettings = { model.refreshHostBot(); botSettingsOpen = true },
                             onOpenDownloads = { cancelLaunchIntro(); allDownloadsOpen = true },
-                            onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); remoteDesktopOpen = true }),
+                            onOpenRemoteDesktop = if (activeRemoteDesktopMiniWindow) null else ({ openRemoteDesktop(fromChat = true) }),
+                            onOpenRemoteDesktopFromWorkbench = if (activeRemoteDesktopMiniWindow) null else ({ openRemoteDesktop(fromChat = false) }),
                             onOpenWorkerItem = ::openBotWorkerItem,
                             onOpenDirectRuntime = ::openDirectRuntime,
                             onOpenExternalSession = ::openBotExternalSession,
@@ -710,7 +732,7 @@ internal fun RemoteApp(
                         HomeTab.Settings -> StatusScreen(state, model, model.pairingStatus(),
                             onBack = { switchRootTab(if (effectiveBotMode) HomeTab.Bot else HomeTab.Chat) }, root = true, onOpenAgent = { switchRootTab(HomeTab.Providers) },
                             onOpenResources = { resourcesOpen = true },
-                            onOpenRemoteDesktop = { remoteDesktopOpen = true })
+                            onOpenRemoteDesktop = if (activeRemoteDesktopMiniWindow) ({ remoteDesktopMiniWindowSuspended = false; remoteDesktopMiniWindowOpen = false }) else ({ openRemoteDesktop(fromChat = false) }))
                     }
                 }
                 }
@@ -742,7 +764,7 @@ internal fun RemoteApp(
                     onOpenSessions = { sessionsOverlayOpen = true },
                     onOpenProviders = { providersOverlayOpen = true },
                     onOpenSettings = { settingsOverlayOpen = true },
-                    onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); allDownloadsOpen = false; remoteDesktopOpen = true }),
+                    onOpenRemoteDesktop = if (activeRemoteDesktopMiniWindow) null else ({ openRemoteDesktop(fromChat = false) }),
                     onCloseDownloads = { allDownloadsOpen = false },
                     onNewSession = { host, cwd ->
                         model.selectRuntime(null); model.selectOfflineSession(null)
@@ -801,11 +823,10 @@ internal fun RemoteApp(
     val topPage = overlayLayers.top
     val overlayPage = overlayLayers.overlay
     val page = overlayLayers.active
-    val remoteDesktopLandscape = page == HomeOverlay.RemoteDesktop &&
-        androidx.compose.ui.platform.LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+    val remoteDesktopDarkStage = page == HomeOverlay.RemoteDesktop && remoteDesktopImmersive
     OrbisSystemBars(
-        surface = if (remoteDesktopLandscape) androidx.compose.ui.graphics.Color(0xFF0D1016) else MaterialTheme.colorScheme.surface,
-        darkTheme = if (remoteDesktopLandscape) true else LocalOrbisDarkTheme.current,
+        surface = if (remoteDesktopDarkStage) androidx.compose.ui.graphics.Color(0xFF0D1016) else MaterialTheme.colorScheme.surface,
+        darkTheme = if (remoteDesktopDarkStage) true else LocalOrbisDarkTheme.current,
     )
     when {
         !appearsPaired -> PairingScreen(
@@ -839,7 +860,7 @@ internal fun RemoteApp(
                     onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
                     onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
                     onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
-                    onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); allDownloadsOpen = false; remoteDesktopOpen = true }),
+                    onOpenRemoteDesktop = if (activeRemoteDesktopMiniWindow) null else ({ openRemoteDesktop(fromChat = false) }),
                     onCloseDownloads = { allDownloadsOpen = false },
                     onNewSession = { host, cwd ->
                         model.selectRuntime(null); model.selectOfflineSession(null)
@@ -907,7 +928,7 @@ internal fun RemoteApp(
                             .fillMaxWidth()
                             .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
                     ) {
-                        val miniWindowHostedInRemoteDesktop = overlayPage == HomeOverlay.RemoteDesktop && remoteDesktopMiniWindowOpen
+                        val miniWindowHostedInRemoteDesktop = overlayPage == HomeOverlay.RemoteDesktop && remoteDesktopImmersive && remoteDesktopMiniWindowOpen
                         val latestWorkspaceTree by rememberUpdatedState<@Composable () -> Unit> {
                             OrbisPageHost(
                                 onBack = {
@@ -959,7 +980,7 @@ internal fun RemoteApp(
                                                 root = false,
                                                 onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
                                                 onOpenResources = { resourcesOpen = true },
-                                                onOpenRemoteDesktop = if (miniWindowHostedInRemoteDesktop) ({ remoteDesktopMiniWindowOpen = false }) else ({ remoteDesktopOpen = true }),
+                                                onOpenRemoteDesktop = if (miniWindowHostedInRemoteDesktop) ({ remoteDesktopMiniWindowSuspended = false; remoteDesktopMiniWindowOpen = false }) else ({ openRemoteDesktop(fromChat = false) }),
                                             )
                                             else -> Unit
                                         }
@@ -985,7 +1006,7 @@ internal fun RemoteApp(
                                         state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
                                         ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
                                             onAbandonLaunch = { openNewSessionDraft(it) },
-                                            onOpenRemoteDesktop = if (miniWindowHostedInRemoteDesktop) null else ({ remoteDesktopOpen = true }),
+                                            onOpenRemoteDesktop = if (miniWindowHostedInRemoteDesktop) null else ({ openRemoteDesktop(fromChat = true) }),
                                             onBackOverride = ::returnFromChatOverlay)
                                     }
                                     HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
@@ -1028,9 +1049,12 @@ internal fun RemoteApp(
                         // when `remoteDesktopMiniWindowOpen` is active without losing scroll or draft state.
                         OrbisPageHost(
                             onBack = {
-                                if (remoteDesktopMiniWindowOpen) {
+                                if (miniWindowHostedInRemoteDesktop) {
+                                    remoteDesktopMiniWindowSuspended = false
                                     remoteDesktopMiniWindowOpen = false
                                 } else {
+                                    remoteDesktopMiniWindowSuspended = false
+                                    remoteDesktopMiniWindowOpen = false
                                     remoteDesktopOpen = false
                                 }
                             },
@@ -1051,19 +1075,39 @@ internal fun RemoteApp(
                                     state = state,
                                     controller = model.remoteDesktopFor(state.hostId),
                                     onBack = {
+                                        remoteDesktopMiniWindowSuspended = false
                                         remoteDesktopMiniWindowOpen = false
                                         remoteDesktopOpen = false
                                     },
                                     onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
-                                    miniWindowOpen = remoteDesktopMiniWindowOpen,
+                                    immersiveOpen = remoteDesktopImmersive,
+                                    onImmersiveOpenChange = { wantImmersive ->
+                                        if (!wantImmersive) {
+                                            if (remoteDesktopMiniWindowOpen) {
+                                                remoteDesktopMiniWindowSuspended = true
+                                                remoteDesktopMiniWindowOpen = false
+                                            }
+                                            remoteDesktopImmersive = false
+                                        } else {
+                                            remoteDesktopImmersive = true
+                                            if (remoteDesktopMiniWindowSuspended) {
+                                                remoteDesktopMiniWindowSuspended = false
+                                                remoteDesktopMiniWindowOpen = true
+                                            }
+                                        }
+                                    },
+                                    miniWindowOpen = miniWindowHostedInRemoteDesktop,
                                     onMiniWindowOpenChange = { wantOpen ->
-                                        if (wantOpen) {
+                                        remoteDesktopMiniWindowSuspended = false
+                                        if (wantOpen && remoteDesktopImmersive) {
                                             if (settingsOverlayOpen) settingsOverlayOpen = false
                                             if (state.selectedRuntimeId == null && !effectiveBotMode && homeTab == HomeTab.Settings) {
                                                 homeTab = HomeTab.Chat
                                             }
+                                            remoteDesktopMiniWindowOpen = true
+                                        } else {
+                                            remoteDesktopMiniWindowOpen = false
                                         }
-                                        remoteDesktopMiniWindowOpen = wantOpen
                                     },
                                     miniWindowContent = {
                                         CompositionLocalProvider(

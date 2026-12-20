@@ -22,11 +22,14 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -68,6 +71,7 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.KeyboardHide
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.path
 import androidx.compose.material3.*
@@ -494,7 +498,7 @@ private enum class RemoteDesktopInputPanel {
     SystemIme,
 }
 
-private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+internal tailrec fun Context.findHostActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findHostActivity()
     else -> null
@@ -754,6 +758,8 @@ internal fun RemoteDesktopScreen(
     controller: RemoteDesktopController?,
     onBack: () -> Unit,
     onFeedback: ((String) -> Unit)? = null,
+    immersiveOpen: Boolean = true,
+    onImmersiveOpenChange: ((Boolean) -> Unit)? = null,
     miniWindowOpen: Boolean = false,
     onMiniWindowOpenChange: ((Boolean) -> Unit)? = null,
     miniWindowContent: (@Composable () -> Unit)? = null,
@@ -778,8 +784,14 @@ internal fun RemoteDesktopScreen(
     var gestureGuideOpen by remember { mutableStateOf(false) }
     var miniEdgeDockSide by rememberSaveable { mutableIntStateOf(0) }
     var miniEdgePillYRatio by rememberSaveable { mutableFloatStateOf(0.42f) }
-    var immersiveRequested by rememberSaveable { mutableStateOf(true) }
-    var hudVisible by remember { mutableStateOf(true) }
+    var localImmersiveRequested by rememberSaveable { mutableStateOf(immersiveOpen) }
+    var miniWindowHorizontalSide by rememberSaveable { mutableIntStateOf(1) }
+    var hudVisible by remember { mutableStateOf(false) }
+    var showImmersiveTelemetry by rememberSaveable { mutableStateOf(false) }
+    var hudRailSide by rememberSaveable { mutableIntStateOf(1) }
+    var hudRailYRatio by rememberSaveable { mutableFloatStateOf(0.50f) }
+    var hudRailInteractionTick by remember { mutableIntStateOf(0) }
+    var hudRailDimmed by remember { mutableStateOf(false) }
     var wheelModeLocked by remember { mutableStateOf(false) }
     var inputPanel by remember { mutableStateOf(RemoteDesktopInputPanel.None) }
     var quickTextMode by rememberSaveable { mutableStateOf(false) }
@@ -830,8 +842,32 @@ internal fun RemoteDesktopScreen(
 
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val isImmersive = isLandscape || immersiveRequested
+    val minScreenSideDp = minOf(configuration.screenWidthDp, configuration.screenHeightDp).coerceAtLeast(1)
+    val maxScreenSideDp = maxOf(configuration.screenWidthDp, configuration.screenHeightDp)
+    val isLargeScreenDevice = configuration.smallestScreenWidthDp >= 600 || minScreenSideDp >= 580
+    val isSquareFoldable = isLargeScreenDevice && (maxScreenSideDp.toFloat() / minScreenSideDp.toFloat()) < 1.38f
+    val isImmersive = if (onImmersiveOpenChange != null) immersiveOpen else localImmersiveRequested
+    val setImmersive: (Boolean) -> Unit = { want ->
+        localImmersiveRequested = want
+        onImmersiveOpenChange?.invoke(want)
+    }
     val hostActivity = remember(context) { context.findHostActivity() }
+
+    var landscapeSettleTimedOut by remember { mutableStateOf(false) }
+    LaunchedEffect(isImmersive, isLandscape, isLargeScreenDevice) {
+        if (!isImmersive || isLandscape || isLargeScreenDevice) {
+            landscapeSettleTimedOut = false
+        } else {
+            landscapeSettleTimedOut = false
+            delay(240L)
+            landscapeSettleTimedOut = true
+        }
+    }
+    val waitingForLandscapeSettle = isImmersive &&
+        !isLandscape &&
+        !isLargeScreenDevice &&
+        hostActivity?.isInMultiWindowMode != true &&
+        !landscapeSettleTimedOut
 
     val dismissMiniWindowKeyboard: () -> Unit = {
         focusManager.clearFocus(force = true)
@@ -841,8 +877,18 @@ internal fun RemoteDesktopScreen(
         }
     }
 
+    LaunchedEffect(isImmersive, miniWindowOpen, miniEdgeDockSide) {
+        if (!isImmersive) {
+            if (miniEdgeDockSide != 0) miniEdgeDockSide = 0
+            if (miniWindowOpen) {
+                dismissMiniWindowKeyboard()
+                onMiniWindowOpenChange?.invoke(false)
+            }
+        }
+    }
+
     val toggleMiniWindow: () -> Unit = {
-        if (hasMiniWindow) {
+        if (hasMiniWindow && isImmersive) {
             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             val nextOpen = !miniWindowOpen
             if (nextOpen) {
@@ -862,9 +908,23 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    LaunchedEffect(hostActivity, immersiveRequested) {
-        if (immersiveRequested) {
-            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    LaunchedEffect(hostActivity, isImmersive, isLargeScreenDevice, isSquareFoldable) {
+        if (isImmersive) {
+            // Unfolded ~1:1 square foldables enter edge-to-edge fullscreen in the user's current grip
+            // without an awkward forced 90° spin; phones and 16:10 widescreen tablets rotate to landscape.
+            hostActivity?.requestedOrientation = if (isSquareFoldable) {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+        } else {
+            // Landscape tablets & foldables stay in natural orientation when exiting fullscreen;
+            // candybar phones return cleanly to portrait.
+            hostActivity?.requestedOrientation = if (isLargeScreenDevice) {
+                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            } else {
+                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            }
         }
     }
 
@@ -887,8 +947,18 @@ internal fun RemoteDesktopScreen(
 
     LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, clipboardSheetOpen, gestureGuideOpen) {
         if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !clipboardSheetOpen && !gestureGuideOpen) {
-            delay(4500L)
+            delay(6000L)
             hudVisible = false
+        }
+    }
+
+    LaunchedEffect(isImmersive, hudRailInteractionTick, hudVisible, panelOpen) {
+        if (isImmersive && !hudVisible && !panelOpen) {
+            hudRailDimmed = false
+            delay(3500L)
+            hudRailDimmed = true
+        } else {
+            hudRailDimmed = false
         }
     }
 
@@ -957,18 +1027,20 @@ internal fun RemoteDesktopScreen(
     val toggleImmersive: () -> Unit = {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (isImmersive) {
-            immersiveRequested = false
+            miniEdgeDockSide = 0
+            if (miniWindowOpen) {
+                dismissMiniWindowKeyboard()
+            }
             hudVisible = true
-            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            setImmersive(false)
         } else {
-            immersiveRequested = true
-            hudVisible = true
-            hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            hudVisible = false
+            setImmersive(true)
         }
     }
 
     val leaveRemoteDesktop: () -> Unit = {
-        immersiveRequested = false
+        dismissMiniWindowKeyboard()
         inputPanel = RemoteDesktopInputPanel.None
         directImeView?.hideKeyboard(hostActivity)
         hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -1263,6 +1335,8 @@ internal fun RemoteDesktopScreen(
                         controller = controller,
                         isImmersive = true,
                         isMacHost = isMacHost,
+                        hudVisible = hudVisible,
+                        showTelemetry = hudVisible || showImmersiveTelemetry,
                         wheelModeLocked = wheelModeLocked,
                         onReleaseWheelMode = { wheelModeLocked = false },
                         onReleaseDragLock = { controller?.setDragLocked(false, ui.activeDisplay?.id) },
@@ -1273,7 +1347,7 @@ internal fun RemoteDesktopScreen(
                     )
                 }
 
-                // Floating translucent top HUD or minimal restore grabber
+                // Secondary translucent top HUD (on-demand only; zero top occlusion when collapsed)
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1281,7 +1355,11 @@ internal fun RemoteDesktopScreen(
                         .displayCutoutPadding()
                         .padding(top = 6.dp, start = 12.dp, end = 12.dp),
                 ) {
-                    if (hudVisible) {
+                    AnimatedVisibility(
+                        visible = hudVisible,
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(200)) { -it / 2 },
+                        exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { -it / 2 },
+                    ) {
                         Row(
                             modifier = Modifier
                                 .clip(CircleShape)
@@ -1291,7 +1369,7 @@ internal fun RemoteDesktopScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(0.dp),
                         ) {
-                            // Pinned left navigation so Back is always reachable even on narrow portrait-immersive widths
+                            // Pinned left navigation so Back is always reachable even on narrow widths
                             ImmersiveHudIconButton(
                                 icon = OrbisSymbols.ArrowBack,
                                 contentDescription = L10n.tr("返回"),
@@ -1307,51 +1385,11 @@ internal fun RemoteDesktopScreen(
                             ) {
                                 // Zone 1: Connection Status/Settings & Control Mode
                                 Box(
-                                modifier = Modifier
-                                    .heightIn(min = RemoteUi.TouchTarget)
-                                    .clickable(role = Role.Button) { settingsSheetOpen = true }
-                                    .semantics(mergeDescendants = true) {
-                                        contentDescription = "${L10n.tr("远程桌面设置")} $badgeText"
-                                    },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .height(34.dp)
-                                        .clip(CircleShape)
-                                        .background(RemoteDesktopTokens.HudButtonFill)
-                                        .padding(horizontal = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, ui.connecting)
-                                    Text(
-                                        badgeText,
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontSize = 11.sp,
-                                        ),
-                                        color = RemoteDesktopTokens.HudOnDark,
-                                        maxLines = 1,
-                                    )
-                                    Icon(
-                                        OrbisSymbols.Tune,
-                                        contentDescription = null,
-                                        tint = RemoteDesktopTokens.HudOnDarkMuted,
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                }
-                            }
-                            if (!ui.controlEnabled) {
-                                Box(
                                     modifier = Modifier
                                         .heightIn(min = RemoteUi.TouchTarget)
-                                        .testTag("remote-desktop-control-toggle")
-                                        .clickable(enabled = connected && supported, role = Role.Switch, onClick = toggleControl)
+                                        .clickable(role = Role.Button) { settingsSheetOpen = true }
                                         .semantics(mergeDescendants = true) {
-                                            selected = false
-                                            stateDescription = L10n.tr("仅查看")
+                                            contentDescription = "${L10n.tr("远程桌面设置")} $badgeText"
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1362,126 +1400,149 @@ internal fun RemoteDesktopScreen(
                                             .background(RemoteDesktopTokens.HudButtonFill)
                                             .padding(horizontal = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        Icon(
-                                            RemoteDesktopSymbols.ViewOnly,
-                                            contentDescription = null,
-                                            tint = palette.warning,
-                                            modifier = Modifier.size(14.dp),
-                                        )
+                                        NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, ui.connecting)
                                         Text(
-                                            L10n.tr("仅查看"),
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            badgeText,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                            ),
                                             color = RemoteDesktopTokens.HudOnDark,
                                             maxLines = 1,
                                         )
+                                        Icon(
+                                            OrbisSymbols.Tune,
+                                            contentDescription = null,
+                                            tint = RemoteDesktopTokens.HudOnDarkMuted,
+                                            modifier = Modifier.size(13.dp),
+                                        )
                                     }
                                 }
-                            }
+                                if (!ui.controlEnabled) {
+                                    Box(
+                                        modifier = Modifier
+                                            .heightIn(min = RemoteUi.TouchTarget)
+                                            .testTag("remote-desktop-control-toggle")
+                                            .clickable(enabled = connected && supported, role = Role.Switch, onClick = toggleControl)
+                                            .semantics(mergeDescendants = true) {
+                                                selected = false
+                                                stateDescription = L10n.tr("仅查看")
+                                            },
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .height(34.dp)
+                                                .clip(CircleShape)
+                                                .background(RemoteDesktopTokens.HudButtonFill)
+                                                .padding(horizontal = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Icon(
+                                                RemoteDesktopSymbols.ViewOnly,
+                                                contentDescription = null,
+                                                tint = palette.warning,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                L10n.tr("仅查看"),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = RemoteDesktopTokens.HudOnDark,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+                                }
 
-                            if (ui.controlEnabled) {
+                                if (ui.controlEnabled) {
+                                    ImmersiveHudDivider()
+
+                                    // Zone 2A: Pointer & Gesture Tools
+                                    ImmersiveHudIconButton(
+                                        icon = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                                            RemoteDesktopSymbols.Trackpad
+                                        } else {
+                                            RemoteDesktopSymbols.DirectTouch
+                                        },
+                                        contentDescription = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) L10n.tr("触控板") else L10n.tr("直点"),
+                                        onClick = {
+                                            val next = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) {
+                                                RemoteDesktopPointerMode.DirectTouch
+                                            } else {
+                                                RemoteDesktopPointerMode.Trackpad
+                                            }
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            wheelModeLocked = false
+                                            controller?.setPointerMode(next)
+                                            transientModeToast = if (next == RemoteDesktopPointerMode.Trackpad) {
+                                                L10n.tr("触控板模式")
+                                            } else {
+                                                L10n.tr("直点模式")
+                                            }
+                                        },
+                                    )
+                                    ImmersiveHudIconButton(
+                                        icon = RemoteDesktopSymbols.DragLock,
+                                        contentDescription = L10n.tr("拖拽"),
+                                        active = ui.dragLocked,
+                                        onClick = toggleDragLock,
+                                    )
+                                    ImmersiveHudIconButton(
+                                        icon = RemoteDesktopSymbols.ScrollWheel,
+                                        contentDescription = L10n.tr("滚轮"),
+                                        active = wheelModeLocked,
+                                        onClick = toggleWheelMode,
+                                    )
+                                    ImmersiveHudIconButton(
+                                        icon = RemoteDesktopSymbols.RightClick,
+                                        contentDescription = L10n.tr("右键"),
+                                        onClick = sendRightClick,
+                                    )
+
+                                    ImmersiveHudDivider()
+
+                                    // Zone 2B: Shortcuts & Clipboard (Keyboard is 1st-level on side rail)
+                                    ImmersiveHudIconButton(
+                                        icon = RemoteDesktopSymbols.Shortcuts,
+                                        contentDescription = L10n.tr("组合键"),
+                                        active = inputPanel == RemoteDesktopInputPanel.Shortcuts,
+                                        onClick = toggleShortcutsPanel,
+                                    )
+                                    ImmersiveHudIconButton(
+                                        icon = RemoteDesktopSymbols.Clipboard,
+                                        contentDescription = L10n.tr("剪贴板"),
+                                        active = clipboardSheetOpen,
+                                        onClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            clipboardSheetOpen = true
+                                        },
+                                    )
+                                }
+
                                 ImmersiveHudDivider()
 
-                                // Zone 2A: Pointer & Gesture Tools
+                                // Zone 3: Audio, Help & Window Controls (Chat is 1st-level on side rail)
                                 ImmersiveHudIconButton(
-                                    icon = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) {
-                                        RemoteDesktopSymbols.Trackpad
-                                    } else {
-                                        RemoteDesktopSymbols.DirectTouch
-                                    },
-                                    contentDescription = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) L10n.tr("触控板") else L10n.tr("直点"),
-                                    onClick = {
-                                        val next = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) {
-                                            RemoteDesktopPointerMode.DirectTouch
-                                        } else {
-                                            RemoteDesktopPointerMode.Trackpad
-                                        }
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        wheelModeLocked = false
-                                        controller?.setPointerMode(next)
-                                        transientModeToast = if (next == RemoteDesktopPointerMode.Trackpad) {
-                                            L10n.tr("触控板模式")
-                                        } else {
-                                            L10n.tr("直点模式")
-                                        }
-                                    },
-                                )
-                                ImmersiveHudIconButton(
-                                    icon = RemoteDesktopSymbols.DragLock,
-                                    contentDescription = L10n.tr("拖拽"),
-                                    active = ui.dragLocked,
-                                    onClick = toggleDragLock,
-                                )
-                                ImmersiveHudIconButton(
-                                    icon = RemoteDesktopSymbols.ScrollWheel,
-                                    contentDescription = L10n.tr("滚轮"),
-                                    active = wheelModeLocked,
-                                    onClick = toggleWheelMode,
-                                )
-                                ImmersiveHudIconButton(
-                                    icon = RemoteDesktopSymbols.RightClick,
-                                    contentDescription = L10n.tr("右键"),
-                                    onClick = sendRightClick,
-                                )
-
-                                ImmersiveHudDivider()
-
-                                // Zone 2B: Keyboard, Shortcuts & Clipboard
-                                val keyboardHudActive = inputPanel == RemoteDesktopInputPanel.PcKeyboard ||
-                                    inputPanel == RemoteDesktopInputPanel.SystemIme ||
-                                    imeActive
-                                ImmersiveHudIconButton(
-                                    icon = if (keyboardHudActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                                    contentDescription = L10n.tr("键盘"),
-                                    active = keyboardHudActive,
-                                    onClick = toggleKeyboardPanel,
-                                )
-                                ImmersiveHudIconButton(
-                                    icon = RemoteDesktopSymbols.Shortcuts,
-                                    contentDescription = L10n.tr("组合键"),
-                                    active = inputPanel == RemoteDesktopInputPanel.Shortcuts,
-                                    onClick = toggleShortcutsPanel,
-                                )
-                                ImmersiveHudIconButton(
-                                    icon = RemoteDesktopSymbols.Clipboard,
-                                    contentDescription = L10n.tr("剪贴板"),
-                                    active = clipboardSheetOpen,
+                                    icon = if (ui.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                                    contentDescription = if (ui.audioEnabled) L10n.tr("静音电脑声音") else L10n.tr("开启电脑声音"),
+                                    active = ui.audioEnabled,
                                     onClick = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        clipboardSheetOpen = true
+                                        controller?.toggleAudio()
                                     },
                                 )
-                            }
-
-                            ImmersiveHudDivider()
-
-                            // Zone 3: Chat Mini-Window, Audio, Help & Window Controls
-                            if (hasMiniWindow) {
-                                ImmersiveHudIconButton(
-                                    icon = OrbisSymbols.ChatBubble,
-                                    contentDescription = if (miniWindowOpen) L10n.tr("关闭小窗聊天") else L10n.tr("打开小窗聊天"),
-                                    active = miniWindowOpen,
-                                    onClick = toggleMiniWindow,
-                                )
-                            }
-                            ImmersiveHudIconButton(
-                                icon = if (ui.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
-                                contentDescription = if (ui.audioEnabled) L10n.tr("静音电脑声音") else L10n.tr("开启电脑声音"),
-                                active = ui.audioEnabled,
-                                onClick = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    controller?.toggleAudio()
-                                },
-                            )
-                            if (ui.controlEnabled) {
-                                ImmersiveHudIconButton(
-                                    icon = if (gestureGuideOpen) OrbisSymbols.Close else Icons.Rounded.HelpOutline,
-                                    contentDescription = L10n.tr("手势说明"),
-                                    active = gestureGuideOpen,
-                                    onClick = { gestureGuideOpen = !gestureGuideOpen },
-                                )
-                            }
+                                if (ui.controlEnabled) {
+                                    ImmersiveHudIconButton(
+                                        icon = if (gestureGuideOpen) OrbisSymbols.Close else Icons.Rounded.HelpOutline,
+                                        contentDescription = L10n.tr("手势说明"),
+                                        active = gestureGuideOpen,
+                                        onClick = { gestureGuideOpen = !gestureGuideOpen },
+                                    )
+                                }
                                 ImmersiveHudIconButton(
                                     icon = Icons.Rounded.FullscreenExit,
                                     contentDescription = L10n.tr("退出全屏"),
@@ -1495,106 +1556,66 @@ internal fun RemoteDesktopScreen(
                                 onClick = { hudVisible = false },
                             )
                         }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .sizeIn(minWidth = 72.dp, minHeight = RemoteUi.TouchTarget)
-                                .clickable(role = Role.Button) { hudVisible = true }
-                                .semantics { contentDescription = L10n.tr("显示工具栏") },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(RemoteDesktopTokens.HudGrabberFill)
-                                    .border(0.85.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
-                                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                NeumorphStatusDot(if (ui.streaming) palette.success else palette.warning, false)
-                                Text(
-                                    pathLabel,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    ),
-                                    color = RemoteDesktopTokens.HudOnDarkMuted,
-                                    maxLines = 1,
-                                )
-                                Box(
-                                    Modifier
-                                        .size(width = 18.dp, height = 2.5.dp)
-                                        .clip(CircleShape)
-                                        .background(Color.White.copy(alpha = 0.55f)),
-                                )
-                            }
-                        }
                     }
                 }
             }
 
-            // Persistent top-level floating quick dock (Mini-Window Chat + Keyboard)
-            // Hidden while the floating phone mini-window is expanded so it never overlaps the mini-window's send button.
-            val showFloatingChatAction = hasMiniWindow && miniEdgeDockSide == 0
-            if (!panelOpen && !miniWindowOpen && connected && supported && (showFloatingChatAction || ui.controlEnabled)) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .navigationBarsPadding()
-                        .displayCutoutPadding()
-                        .padding(end = 12.dp, bottom = 10.dp)
-                        .clip(CircleShape)
-                        .background(RemoteDesktopTokens.HudGlassFill)
-                        .border(0.85.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (showFloatingChatAction) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .clickable(role = Role.Button, onClick = toggleMiniWindow)
-                                .testTag("remote-desktop-fab-chat")
-                                .semantics { contentDescription = L10n.tr("打开小窗聊天") },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = OrbisSymbols.ChatBubble,
-                                contentDescription = null,
-                                tint = RemoteDesktopTokens.HudOnDark,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-                    }
-                    if (showFloatingChatAction && ui.controlEnabled) {
-                        ImmersiveHudDivider(height = 16.dp)
-                    }
-                    if (ui.controlEnabled) {
-                        Box(
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(CircleShape)
-                                .clickable(role = Role.Button) {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    selectInputPanel(RemoteDesktopInputPanel.SystemIme)
-                                }
-                                .testTag("remote-desktop-fab-keyboard")
-                                .semantics { contentDescription = L10n.tr("打开键盘") },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Keyboard,
-                                contentDescription = null,
-                                tint = RemoteDesktopTokens.HudOnDark,
-                                modifier = Modifier.size(19.dp),
-                            )
-                        }
-                    }
+            // Gutter-smart, draggable 1st-level side rail: Chat + Keyboard + More (secondary HUD).
+            // Stays accessible on the opposite edge even when the Chat mini-window is open so Back,
+            // Settings, Pointer Mode, and PC Keyboard are never trapped behind the mini-window.
+            val showFloatingChatAction = hasMiniWindow
+            val showFloatingKeyboardAction = ui.controlEnabled && connected && supported
+            if (!panelOpen) {
+                val effectiveRailSide = if (miniWindowOpen) -miniWindowHorizontalSide else hudRailSide
+                val currentRttMs = ui.rttMs
+                val railStatusDotColor = when {
+                    !connected || !supported -> palette.warning
+                    !ui.streaming -> palette.warning
+                    currentRttMs == null -> Color.White.copy(alpha = 0.65f)
+                    currentRttMs < 40 -> Color(0xFF4ADE80)
+                    currentRttMs <= 100 -> Color(0xFFFBBF24)
+                    else -> Color(0xFFF87171)
                 }
+                ImmersiveEdgeQuickRail(
+                    contentWidth = ui.effectiveWidth,
+                    contentHeight = ui.effectiveHeight,
+                    dockSide = effectiveRailSide,
+                    yRatio = hudRailYRatio,
+                    dimmed = hudRailDimmed,
+                    hudExpanded = hudVisible,
+                    chatActive = miniWindowOpen,
+                    statusDotColor = railStatusDotColor,
+                    showChat = showFloatingChatAction,
+                    showKeyboard = showFloatingKeyboardAction,
+                    onSideChange = { nextSide ->
+                        if (!miniWindowOpen && nextSide != hudRailSide) {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            hudRailSide = nextSide
+                        }
+                        hudRailInteractionTick++
+                    },
+                    onYRatioChange = { nextRatio ->
+                        hudRailYRatio = nextRatio.coerceIn(0.12f, 0.88f)
+                        hudRailInteractionTick++
+                    },
+                    onToggleChat = {
+                        hudRailInteractionTick++
+                        toggleMiniWindow()
+                    },
+                    onOpenKeyboard = {
+                        hudRailInteractionTick++
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        if (miniWindowOpen) {
+                            dismissMiniWindowKeyboard()
+                        }
+                        selectInputPanel(RemoteDesktopInputPanel.SystemIme)
+                    },
+                    onToggleMore = {
+                        hudRailInteractionTick++
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        hudVisible = !hudVisible
+                    },
+                )
             }
 
             if (ui.controlEnabled && panelOpen && connected && supported) {
@@ -1687,8 +1708,8 @@ internal fun RemoteDesktopScreen(
                     connected = connected && supported,
                     controlEnabled = ui.controlEnabled,
                     audioEnabled = ui.audioEnabled,
-                    hasMiniWindow = hasMiniWindow,
-                    miniWindowOpen = miniWindowOpen,
+                    hasMiniWindow = false,
+                    miniWindowOpen = false,
                     onBack = leaveRemoteDesktop,
                     onOpenSettings = { settingsSheetOpen = true },
                     onToggleControl = toggleControl,
@@ -1696,7 +1717,7 @@ internal fun RemoteDesktopScreen(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         controller?.toggleAudio()
                     },
-                    onToggleMiniWindow = toggleMiniWindow,
+                    onToggleMiniWindow = null,
                     onToggleFullscreen = toggleImmersive,
                 )
             },
@@ -1851,7 +1872,7 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    if (miniWindowOpen && onMiniWindowOpenChange != null && miniWindowContent != null) {
+    if (isImmersive && miniWindowOpen && onMiniWindowOpenChange != null && miniWindowContent != null) {
         // Declared BEFORE OrbisFloatingMiniWindow so inner BackHandlers inside movableWorkspaceTree
         // (ChatScreen -> Sessions, HistoryTreePage, Downloads, Drawer, etc.) execute first.
         BackHandler(enabled = true) {
@@ -1860,6 +1881,12 @@ internal fun RemoteDesktopScreen(
         }
         OrbisFloatingMiniWindow(
             isLandscapeStage = isLandscape,
+            visualAlpha = if (waitingForLandscapeSettle) 0f else 1f,
+            onHorizontalSideChanged = { side ->
+                if (miniWindowHorizontalSide != side) {
+                    miniWindowHorizontalSide = side
+                }
+            },
             onClose = {
                 dismissMiniWindowKeyboard()
                 miniEdgeDockSide = 0
@@ -1867,8 +1894,9 @@ internal fun RemoteDesktopScreen(
             },
             onDockToEdge = { side, yRatio ->
                 dismissMiniWindowKeyboard()
-                miniEdgeDockSide = side
-                miniEdgePillYRatio = yRatio.coerceIn(0.10f, 0.88f)
+                hudRailSide = side
+                hudRailYRatio = yRatio.coerceIn(0.12f, 0.88f)
+                miniEdgeDockSide = 0
                 onMiniWindowOpenChange(false)
             },
             onExpandFullScreen = {
@@ -1879,7 +1907,12 @@ internal fun RemoteDesktopScreen(
             },
             content = miniWindowContent,
         )
-    } else if (hasMiniWindow && miniEdgeDockSide != 0) {
+    } else if (!isImmersive && miniWindowOpen && miniWindowContent != null) {
+        // Offscreen 0dp mount guard for standalone callers during the 1 frame before miniWindowOpen clears.
+        Box(Modifier.size(0.dp).graphicsLayer { alpha = 0f }) {
+            miniWindowContent()
+        }
+    } else if (isImmersive && hasMiniWindow && miniEdgeDockSide != 0) {
         OrbisMiniWindowEdgeCapsule(
             dockSide = miniEdgeDockSide,
             yRatio = miniEdgePillYRatio,
@@ -2095,6 +2128,50 @@ internal fun RemoteDesktopScreen(
                             onClick = {
                                 settingsSheetOpen = false
                                 controller?.startOrResumeSession()
+                            },
+                        )
+                    }
+                }
+
+                NeumorphSurface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("remote-desktop-settings-telemetry"),
+                    shape = RoundedCornerShape(14.dp),
+                    style = if (showImmersiveTelemetry) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                    shadowScale = 0.4f,
+                    onClick = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        showImmersiveTelemetry = !showImmersiveTelemetry
+                    },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                L10n.tr("常驻性能浮窗"),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                L10n.tr("全屏时在左下角常驻显示分辨率、帧率与延迟"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        NeumorphSwitch(
+                            checked = showImmersiveTelemetry,
+                            onCheckedChange = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                showImmersiveTelemetry = it
                             },
                         )
                     }
@@ -2628,6 +2705,8 @@ private fun RemoteDesktopViewport(
     controller: RemoteDesktopController?,
     isImmersive: Boolean,
     isMacHost: Boolean = false,
+    hudVisible: Boolean = false,
+    showTelemetry: Boolean = !isImmersive,
     wheelModeLocked: Boolean = false,
     onReleaseWheelMode: () -> Unit = {},
     onReleaseDragLock: () -> Unit = {},
@@ -3693,7 +3772,7 @@ private fun RemoteDesktopViewport(
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = if (isImmersive) 58.dp else 10.dp)
+                    .padding(top = if (isImmersive && hudVisible) 58.dp else 10.dp)
                     .clip(CircleShape)
                     .background(RemoteDesktopTokens.HudGlassFill)
                     .border(0.85.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
@@ -3740,7 +3819,7 @@ private fun RemoteDesktopViewport(
         // Bottom-left cluster: Zoom reset pill + Live telemetry badge (placed side-by-side so they NEVER overlap)
         val routeLabel = if (isDirectPath) L10n.tr("直连") else L10n.tr("中继")
         val targetFps = ui.hostState?.targetFps ?: if (isDirectPath) 60 else 30
-        val telemetryText = if (ui.streaming || ui.connecting) {
+        val telemetryText = if (showTelemetry && (ui.streaming || ui.connecting)) {
             formatRemoteDesktopTelemetryLabel(
                 width = ui.effectiveWidth,
                 height = ui.effectiveHeight,
@@ -5462,6 +5541,8 @@ private fun DockKeyCap(
 @Composable
 private fun OrbisFloatingMiniWindow(
     isLandscapeStage: Boolean,
+    visualAlpha: Float = 1f,
+    onHorizontalSideChanged: (Int) -> Unit = {},
     onClose: () -> Unit,
     onDockToEdge: (side: Int, yRatio: Float) -> Unit,
     onExpandFullScreen: () -> Unit,
@@ -5475,7 +5556,8 @@ private fun OrbisFloatingMiniWindow(
     var wideMode by rememberSaveable { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var xRatio by rememberSaveable { mutableFloatStateOf(1f) } // Docked cleanly on right side with breathing margin
-    var yRatio by rememberSaveable { mutableFloatStateOf(if (isLandscapeStage) 0.65f else 0.78f) }
+    var hasCustomYRatio by rememberSaveable { mutableStateOf(false) }
+    var customYRatio by rememberSaveable { mutableFloatStateOf(0.60f) }
     var deltaWidthDp by remember { mutableFloatStateOf(0f) }
     var deltaHeightDp by remember { mutableFloatStateOf(0f) }
 
@@ -5521,36 +5603,83 @@ private fun OrbisFloatingMiniWindow(
             (containerHeightPx - topReservedPx - bottomReservedPx).coerceAtLeast(128f).toDp()
         }
 
-        // Sleek, lightweight mini-phone proportions (~25% width in landscape, ~58% in portrait)
-        // so the PC desktop stays clear and unobstructed while chatting comfortably.
-        val baseWidthDp = if (isLandscapeStage) {
-            if (wideMode) {
-                (containerWidthDp * 0.32f).coerceIn(260.dp, 302.dp)
+        // Multi-device adaptive proportions across 4 form factors:
+        // 1. Compact Phone / Fold Cover Screen (short side < 370dp)
+        // 2. Standard Candybar Phone (sw 370..599dp)
+        // 3. Unfolded ~1:1 Square Foldable (sw >= 600dp, aspect < 1.38)
+        // 4. Widescreen Tablet / Large Display (sw >= 600dp, aspect >= 1.38)
+        val minSideDp = minOf(containerWidthDp, containerHeightDp)
+        val maxSideDp = maxOf(containerWidthDp, containerHeightDp)
+        val stageAspect = maxSideDp.value / minSideDp.value.coerceAtLeast(1f)
+        val isLargeStage = parentConfig.smallestScreenWidthDp >= 600 || minSideDp >= 580.dp
+        val isSquareFoldableStage = isLargeStage && stageAspect < 1.38f
+        val isTabletStage = isLargeStage && !isSquareFoldableStage
+        val isCompactPhoneStage = !isLargeStage && minSideDp < 370.dp
+        val isWideViewport = containerWidthDp >= containerHeightDp
+
+        val defaultYRatio = when {
+            isSquareFoldableStage -> 0.88f
+            isTabletStage -> 0.74f
+            isCompactPhoneStage -> 0.54f
+            isWideViewport -> 0.60f
+            else -> 0.76f
+        }
+        val effectiveYRatio = if (hasCustomYRatio) customYRatio else defaultYRatio
+
+        val baseWidthDp = when {
+            isTabletStage -> if (wideMode) {
+                (containerWidthDp * 0.31f).coerceIn(330.dp, 412.dp)
             } else {
-                (containerWidthDp * 0.255f).coerceIn(212.dp, 246.dp)
+                (containerWidthDp * 0.25f).coerceIn(268.dp, 336.dp)
             }
-        } else {
-            if (wideMode) {
+            isSquareFoldableStage -> if (wideMode) {
+                (containerWidthDp * (if (isWideViewport) 0.38f else 0.46f)).coerceIn(296.dp, 356.dp)
+            } else {
+                (containerWidthDp * (if (isWideViewport) 0.31f else 0.38f)).coerceIn(244.dp, 292.dp)
+            }
+            isCompactPhoneStage -> if (wideMode) {
+                (containerWidthDp * 0.31f).coerceIn(236.dp, 272.dp)
+            } else {
+                (containerWidthDp * 0.25f).coerceIn(196.dp, 224.dp)
+            }
+            isWideViewport -> if (wideMode) {
+                (containerWidthDp * 0.32f).coerceIn(258.dp, 304.dp)
+            } else {
+                (containerWidthDp * 0.255f).coerceIn(212.dp, 248.dp)
+            }
+            else -> if (wideMode) {
                 (containerWidthDp * 0.70f).coerceIn(258.dp, 304.dp)
             } else {
                 (containerWidthDp * 0.58f).coerceIn(214.dp, 252.dp)
             }
         }
-        val baseHeightDp = if (isLandscapeStage) {
-            if (imeOpen) {
-                availHeightDp
+        val baseHeightDp = when {
+            imeOpen && !isLargeStage && isWideViewport -> availHeightDp
+            isTabletStage -> if (imeOpen) {
+                (availHeightDp * 0.90f).coerceIn(240.dp, 480.dp).coerceAtMost(availHeightDp)
             } else {
-                (availHeightDp * 0.82f).coerceIn(216.dp, 312.dp).coerceAtMost(availHeightDp)
+                (availHeightDp * 0.66f).coerceIn(356.dp, 512.dp).coerceAtMost(availHeightDp)
             }
-        } else {
-            (containerHeightDp * 0.45f).coerceIn(284.dp, 398.dp).coerceAtMost(availHeightDp)
+            isSquareFoldableStage -> if (imeOpen) {
+                (availHeightDp * 0.88f).coerceIn(220.dp, 420.dp).coerceAtMost(availHeightDp)
+            } else {
+                (availHeightDp * 0.54f).coerceIn(316.dp, 428.dp).coerceAtMost(availHeightDp)
+            }
+            isCompactPhoneStage -> (availHeightDp * 0.84f).coerceIn(196.dp, 292.dp).coerceAtMost(availHeightDp)
+            isWideViewport -> (availHeightDp * 0.82f).coerceIn(216.dp, 324.dp).coerceAtMost(availHeightDp)
+            else -> (containerHeightDp * 0.45f).coerceIn(284.dp, 398.dp).coerceAtMost(availHeightDp)
         }
 
-        val minWidthDp = 188.dp.coerceAtMost(availWidthDp)
+        val minWidthDp = (if (isCompactPhoneStage) 182.dp else 192.dp).coerceAtMost(availWidthDp)
         val minHeightDp = (if (imeOpen) 128.dp else 196.dp).coerceAtMost(availHeightDp)
+        val effectiveDeltaHeightDp = if (imeOpen && !isLargeStage && isWideViewport) {
+            deltaHeightDp.coerceAtLeast(0f)
+        } else {
+            deltaHeightDp
+        }
 
         val winWidthDp = (baseWidthDp + deltaWidthDp.dp).coerceIn(minWidthDp, availWidthDp)
-        val winHeightDp = (baseHeightDp + deltaHeightDp.dp).coerceIn(minHeightDp, availHeightDp)
+        val winHeightDp = (baseHeightDp + effectiveDeltaHeightDp.dp).coerceIn(minHeightDp, availHeightDp)
         val winWidthPx = with(parentDensity) { winWidthDp.toPx() }
         val winHeightPx = with(parentDensity) { winHeightDp.toPx() }
 
@@ -5560,10 +5689,15 @@ private fun OrbisFloatingMiniWindow(
         val maxY = (containerHeightPx - bottomReservedPx - winHeightPx).coerceAtLeast(minY)
 
         val baseLeftPx = minX + (maxX - minX) * xRatio.coerceIn(0f, 1f)
-        val baseTopPx = minY + (maxY - minY) * yRatio.coerceIn(0f, 1f)
+        val baseTopPx = minY + (maxY - minY) * effectiveYRatio.coerceIn(0f, 1f)
 
         val liveLeftPx = if (isDraggingBar) baseLeftPx + dragDxPx else baseLeftPx
         val liveTopPx = if (isDraggingBar) baseTopPx + dragDyPx else baseTopPx
+
+        val currentSide = if (liveLeftPx + winWidthPx * 0.5f < containerWidthPx * 0.5f) -1 else 1
+        LaunchedEffect(currentSide) {
+            onHorizontalSideChanged(currentSide)
+        }
 
         val dismissPullPx = with(parentDensity) { 42.dp.toPx() }
         val dismissTopLimitPx = topSafePx - with(parentDensity) { 18.dp.toPx() }
@@ -5604,11 +5738,21 @@ private fun OrbisFloatingMiniWindow(
             }
         }
 
-        val grabBarHeightDp = if (imeOpen && isLandscapeStage) 18.dp else 24.dp
-        val bottomBarHeightDp = if (imeOpen && isLandscapeStage) 0.dp else 13.dp
+        val grabBarHeightDp = if (imeOpen && !isLargeStage && isWideViewport) 18.dp else 24.dp
+        val bottomBarHeightDp = if (imeOpen && !isLargeStage && isWideViewport) 0.dp else 13.dp
         val bodyHeightDp = (winHeightDp - grabBarHeightDp - bottomBarHeightDp).coerceAtLeast(104.dp)
-        val targetVirtualWidthDp = if (wideMode) 420f else 392f
-        val miniScale = (winWidthDp.value / targetVirtualWidthDp).coerceIn(0.48f, 0.84f)
+        val targetVirtualWidthDp = when {
+            isTabletStage -> if (wideMode) 432f else 396f
+            isCompactPhoneStage -> if (wideMode) 412f else 384f
+            else -> if (wideMode) 420f else 392f
+        }
+        val minScaleBound = when {
+            isTabletStage -> 0.66f
+            isSquareFoldableStage -> 0.60f
+            else -> 0.48f
+        }
+        val maxScaleBound = if (isTabletStage) 0.92f else if (isSquareFoldableStage) 0.88f else 0.84f
+        val miniScale = (winWidthDp.value / targetVirtualWidthDp).coerceIn(minScaleBound, maxScaleBound)
         val miniDensity = remember(parentDensity.density, parentDensity.fontScale, miniScale) {
             Density(
                 density = parentDensity.density * miniScale,
@@ -5667,26 +5811,26 @@ private fun OrbisFloatingMiniWindow(
                             val s = (1f - 0.17f * bottomUpProgress).coerceIn(0.76f, 1f)
                             scaleX = s
                             scaleY = s
-                            alpha = (1f - 0.24f * bottomUpProgress).coerceIn(0.64f, 1f)
+                            alpha = (1f - 0.24f * bottomUpProgress).coerceIn(0.64f, 1f) * visualAlpha
                         }
                         isDraggingBottomBar && bottomPullDownPx > 0f -> {
                             transformOrigin = TransformOrigin(0.5f, 0.15f)
                             val s = (1f + 0.045f * bottomDownProgress).coerceIn(1f, 1.055f)
                             scaleX = s
                             scaleY = s
-                            alpha = 1f
+                            alpha = visualAlpha
                         }
                         else -> {
                             transformOrigin = TransformOrigin.Center
                             val s = if (inSnapGestureZone) 0.93f else 1f
                             scaleX = s
                             scaleY = s
-                            alpha = if (inSnapGestureZone) 0.82f else 1f
+                            alpha = (if (inSnapGestureZone) 0.82f else 1f) * visualAlpha
                         }
                     }
                 }
                 .shadow(
-                    elevation = 24.dp,
+                    elevation = if (visualAlpha < 0.05f) 0.dp else 24.dp,
                     shape = windowShape,
                     ambientColor = Color.Black.copy(alpha = 0.36f),
                     spotColor = Color.Black.copy(alpha = 0.48f),
@@ -5764,7 +5908,8 @@ private fun OrbisFloatingMiniWindow(
                                             val spanX = (currentMaxX - currentMinX)
                                             val spanY = (currentMaxY - currentMinY)
                                             xRatio = if (spanX > 1f) ((endLeft.coerceIn(currentMinX, currentMaxX) - currentMinX) / spanX) else 1f
-                                            yRatio = if (spanY > 1f) ((endTop.coerceIn(currentMinY, currentMaxY) - currentMinY) / spanY) else 0f
+                                            customYRatio = if (spanY > 1f) ((endTop.coerceIn(currentMinY, currentMaxY) - currentMinY) / spanY) else 0f
+                                            hasCustomYRatio = true
                                         }
                                     }
                                 },
@@ -6162,6 +6307,220 @@ private fun OrbisMiniWindowEdgeCapsule(
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                 )
+            }
+        }
+    }
+}
+
+/**
+ * Zero-occlusion 1st-level side rail for immersive Remote Desktop:
+ * keeps Chat + Keyboard one-tap accessible while moving all secondary controls behind "More".
+ * Automatically centers inside the landscape pillarbox gutter whenever available, supports
+ * vertical dragging + horizontal edge flipping, and softly dims when idle.
+ */
+@Composable
+private fun ImmersiveEdgeQuickRail(
+    contentWidth: Int,
+    contentHeight: Int,
+    dockSide: Int,
+    yRatio: Float,
+    dimmed: Boolean,
+    hudExpanded: Boolean,
+    chatActive: Boolean = false,
+    statusDotColor: Color,
+    showChat: Boolean,
+    showKeyboard: Boolean,
+    onSideChange: (Int) -> Unit,
+    onYRatioChange: (Float) -> Unit,
+    onToggleChat: () -> Unit,
+    onOpenKeyboard: () -> Unit,
+    onToggleMore: () -> Unit,
+) {
+    val density = LocalDensity.current
+    val layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current
+    val cutoutInsets = WindowInsets.displayCutout
+    val currentRatio by rememberUpdatedState(yRatio)
+    val currentSide by rememberUpdatedState(dockSide)
+    val railAlpha by animateFloatAsState(
+        targetValue = if (dimmed) 0.42f else 1f,
+        animationSpec = tween(260),
+        label = "immersiveQuickRailAlpha",
+    )
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val containerWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+        val containerHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+        val fitRect = remember(containerWidthPx, containerHeightPx, contentWidth, contentHeight) {
+            computeFittedDesktopRect(
+                viewportWidth = containerWidthPx,
+                viewportHeight = containerHeightPx,
+                contentWidth = contentWidth,
+                contentHeight = contentHeight,
+            )
+        }
+        val railWidthDp = 38.dp
+        val railWidthPx = with(density) { railWidthDp.toPx() }
+        val buttonCount = (if (showChat) 1 else 0) + (if (showKeyboard) 1 else 0) + 1
+        val estimatedRailHeightPx = with(density) { (buttonCount * 38 + 20).dp.toPx() }
+
+        val minY = with(density) { 18.dp.toPx() }
+        val maxY = (containerHeightPx - estimatedRailHeightPx - minY).coerceAtLeast(minY)
+        val topPx = minY + (maxY - minY) * yRatio.coerceIn(0f, 1f)
+
+        val isLeft = dockSide < 0
+        val leftCutoutPx = cutoutInsets.getLeft(density, layoutDirection).toFloat()
+        val rightCutoutPx = cutoutInsets.getRight(density, layoutDirection).toFloat()
+        val edgePadPx = with(density) { 4.dp.toPx() }
+        val leftGutterPx = fitRect.left.coerceAtLeast(0f)
+        val rightGutterPx = (containerWidthPx - (fitRect.left + fitRect.width)).coerceAtLeast(0f)
+
+        val xPx = if (isLeft) {
+            val usable = leftGutterPx - leftCutoutPx
+            if (usable >= railWidthPx + edgePadPx * 2f) {
+                leftCutoutPx + (usable - railWidthPx) / 2f
+            } else {
+                leftCutoutPx + edgePadPx
+            }
+        } else {
+            val usable = rightGutterPx - rightCutoutPx
+            val insetFromRight = if (usable >= railWidthPx + edgePadPx * 2f) {
+                rightCutoutPx + (usable - railWidthPx) / 2f
+            } else {
+                rightCutoutPx + edgePadPx
+            }
+            (containerWidthPx - insetFromRight - railWidthPx).coerceAtLeast(edgePadPx)
+        }
+
+        val flipThresholdPx = with(density) { 72.dp.toPx() }
+
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .offset { IntOffset(xPx.roundToInt(), topPx.roundToInt()) }
+                .width(railWidthDp)
+                .graphicsLayer { alpha = railAlpha }
+                .clip(RoundedCornerShape(19.dp))
+                .background(RemoteDesktopTokens.HudGlassFill)
+                .border(0.85.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(19.dp))
+                .pointerInput(maxY, minY) {
+                    val span = (maxY - minY).coerceAtLeast(1f)
+                    var dragXAccum = 0f
+                    detectDragGestures(
+                        onDragStart = { dragXAccum = 0f },
+                        onDragEnd = { dragXAccum = 0f },
+                        onDragCancel = { dragXAccum = 0f },
+                    ) { change, dragAmount ->
+                        change.consume()
+                        val nextRatio = (currentRatio + dragAmount.y / span).coerceIn(0f, 1f)
+                        onYRatioChange(nextRatio)
+                        dragXAccum += dragAmount.x
+                        if (currentSide > 0 && dragXAccum < -flipThresholdPx) {
+                            dragXAccum = 0f
+                            onSideChange(-1)
+                        } else if (currentSide < 0 && dragXAccum > flipThresholdPx) {
+                            dragXAccum = 0f
+                            onSideChange(1)
+                        }
+                    }
+                }
+                .padding(vertical = 5.dp)
+                .testTag("remote-desktop-edge-quick-rail"),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            // Subtle drag handle bar
+            Box(
+                modifier = Modifier
+                    .padding(bottom = 2.dp)
+                    .size(width = 14.dp, height = 2.5.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.36f)),
+            )
+
+            if (showChat) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (chatActive) MaterialTheme.colorScheme.primary else Color.Transparent)
+                        .clickable(role = Role.Button, onClick = onToggleChat)
+                        .testTag("remote-desktop-fab-chat")
+                        .semantics {
+                            contentDescription = if (chatActive) L10n.tr("关闭小窗聊天") else L10n.tr("打开小窗聊天")
+                            selected = chatActive
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = OrbisSymbols.ChatBubble,
+                        contentDescription = null,
+                        tint = if (chatActive) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDark,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(width = 16.dp, height = 0.8.dp)
+                        .background(RemoteDesktopTokens.HudDivider),
+                )
+            }
+
+            if (showKeyboard) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .clickable(role = Role.Button, onClick = onOpenKeyboard)
+                        .testTag("remote-desktop-fab-keyboard")
+                        .semantics { contentDescription = L10n.tr("打开键盘") },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Keyboard,
+                        contentDescription = null,
+                        tint = RemoteDesktopTokens.HudOnDark,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(width = 16.dp, height = 0.8.dp)
+                        .background(RemoteDesktopTokens.HudDivider),
+                )
+            }
+
+            // Secondary HUD toggle ("More") with live 6dp latency indicator dot
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (hudExpanded) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    )
+                    .clickable(role = Role.Button, onClick = onToggleMore)
+                    .testTag("remote-desktop-hud-more")
+                    .semantics {
+                        contentDescription = if (hudExpanded) L10n.tr("收起工具栏") else L10n.tr("更多工具")
+                        selected = hudExpanded
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (hudExpanded) OrbisSymbols.Close else Icons.Rounded.MoreHoriz,
+                    contentDescription = null,
+                    tint = if (hudExpanded) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDark,
+                    modifier = Modifier.size(18.dp),
+                )
+                if (!hudExpanded) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 4.dp, end = 4.dp)
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(statusDotColor),
+                    )
+                }
             }
         }
     }

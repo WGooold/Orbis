@@ -57,6 +57,7 @@ private struct NavigationRoot: View, Equatable {
     @State private var newSessionOpen = false
     @State private var draftCloseRequest = 0
     @State private var newSessionCwd: String?
+    @State private var remoteDesktopMiniWindowOpen = false
     @StateObject private var overlay = OrbisOverlay()
     @StateObject private var externalImports = ExternalImportInboxModel()
     #if DEBUG
@@ -585,7 +586,7 @@ private struct NavigationRoot: View, Equatable {
                             store: store,
                             onHistory: { push(.history) },
                             onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
-                            onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } },
+                            onRemoteDesktop: { openRemoteDesktop(fromChat: botPage != .workbench) },
                             onOpenFilePreview: { id in push(.filePreview(id)) },
                             onOpenWorkerItem: { item in openBotWorkerItem(item) },
                             onOpenDirectRuntime: { rt in openRuntime(rt) },
@@ -597,7 +598,7 @@ private struct NavigationRoot: View, Equatable {
                 }
                 if !effectiveBotMode {
                     rootContent(.providers) { AgentProvidersView(root: true, onBack: { selectRoot(primaryHomeTab) }) }
-                    rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(primaryHomeTab) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }, onOpenRemoteDesktop: { push(.remoteDesktop) }) }
+                    rootContent(.settings) { ConnectionStatusView(root: true, onBack: { selectRoot(primaryHomeTab) }, onOpenAgent: { selectRoot(.providers) }, onOpenResources: { push(.resources) }, onOpenRemoteDesktop: { openRemoteDesktop(fromChat: false) }) }
                 }
             }
             .orbisConfigureVerticalTabBar()
@@ -653,15 +654,54 @@ private struct NavigationRoot: View, Equatable {
             if facts.runtime != nil,
                let chat = ChatView(model: store.chatScreens, onBack: back, onHistory: { push(.history) },
                    onDownloads: { push(.downloads) }, onReturnToNewSession: { openRecoveredSessionDraft(from: entry) },
-                   onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } }) {
+                   onRemoteDesktop: { openRemoteDesktop(fromChat: true) }) {
                 chat
                     .environment(\.openChatFilePreview, { id in push(.filePreview(id)) })
                     .id(facts.target.pageIdentity)
             } else { OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("会话已离线")) }
         case .pairing: PairingEntryView(onCancel: back, onCode: store.pair)
-        case .status: ConnectionStatusView(onBack: back, onOpenAgent: { push(.providers) }, onOpenResources: { push(.resources) }, onOpenRemoteDesktop: { push(.remoteDesktop) })
+        case .status: ConnectionStatusView(onBack: back, onOpenAgent: { push(.providers) }, onOpenResources: { push(.resources) }, onOpenRemoteDesktop: { openRemoteDesktop(fromChat: false) })
         case .resources: ResourceManagerView(onBack: back, onOpenSession: { rid in store.selectRuntime(rid); selectRoot(.chat); navigation.replace(with: [.chat]) })
-        case .remoteDesktop: RemoteDesktopView(onBack: back)
+        case .remoteDesktop:
+            let canShowChatMini = facts.runtime != nil || effectiveBotMode
+            RemoteDesktopView(
+                onBack: {
+                    remoteDesktopMiniWindowOpen = false
+                    back()
+                },
+                miniWindowOpen: canShowChatMini ? $remoteDesktopMiniWindowOpen : nil,
+                miniWindowContent: canShowChatMini ? {
+                    AnyView(Group {
+                        if facts.runtime != nil,
+                           let chat = ChatView(
+                               model: store.chatScreens,
+                               onBack: { remoteDesktopMiniWindowOpen = false },
+                               onHistory: { remoteDesktopMiniWindowOpen = false; back(); push(.history) },
+                               onDownloads: { remoteDesktopMiniWindowOpen = false; back(); push(.downloads) },
+                               onReturnToNewSession: {},
+                               onRemoteDesktop: nil
+                           ) {
+                            chat
+                                .environment(\.openChatFilePreview, { id in remoteDesktopMiniWindowOpen = false; back(); push(.filePreview(id)) })
+                                .id(facts.target.pageIdentity)
+                        } else if effectiveBotMode {
+                            OrbisBotWorkspaceView(
+                                store: store,
+                                onHistory: { remoteDesktopMiniWindowOpen = false; back(); push(.history) },
+                                onDownloads: { remoteDesktopMiniWindowOpen = false; back(); push(.downloads) },
+                                onRemoteDesktop: nil,
+                                onOpenFilePreview: { id in remoteDesktopMiniWindowOpen = false; back(); push(.filePreview(id)) },
+                                onOpenWorkerItem: { item in remoteDesktopMiniWindowOpen = false; back(); openBotWorkerItem(item) },
+                                onOpenDirectRuntime: { rt in remoteDesktopMiniWindowOpen = false; back(); openRuntime(rt) },
+                                onOpenDrawer: nil,
+                                showDrawerButton: false,
+                                pageCovered: false,
+                                page: .constant(.chat)
+                            )
+                        }
+                    })
+                } : nil
+            )
         case .providers: AgentProvidersView(onBack: back)
         case .history: HistoryBranchView(onBack: back)
         case .downloads: DownloadsView(onBack: back, onOpen: { push(.downloadedFile($0)) })
@@ -695,11 +735,23 @@ private struct NavigationRoot: View, Equatable {
             }
         }, onSelection: { _ in }, onBack: back, onDirectory: {}, onSettings: { push(.status) },
                  onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
-                 onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } },
+                 onRemoteDesktop: { openRemoteDesktop(fromChat: false) },
                  onOpenRuntime: { hostId, runtime in
                      store.selectHost(hostId)
                      openRuntime(runtime)
                  })
+    }
+
+    private func openRemoteDesktop(fromChat: Bool) {
+        setDrawer(false)
+        let windowBounds = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?.windows.first?.bounds
+        let inTinySplitPane = (windowBounds.map { $0.width < 460 && $0.height < 520 && UIDevice.current.userInterfaceIdiom == .pad }) ?? false
+        remoteDesktopMiniWindowOpen = fromChat && !inTinySplitPane
+        if navigation.pages.last != .remoteDesktop {
+            push(.remoteDesktop)
+        }
     }
 
     private func rootContent<Content: View>(_ tab: RootTab, @ViewBuilder content: () -> Content) -> some View {
@@ -820,7 +872,7 @@ private struct NavigationRoot: View, Equatable {
                  onDirectory: { if navigation.pages.isEmpty { setDrawer(true) } else { setDrawer(!drawerOpen) } },
                  onSettings: { selectRoot(.settings) },
                  onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
-                 onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } },
+                 onRemoteDesktop: { openRemoteDesktop(fromChat: false) },
                  onOpenRuntime: { hostId, runtime in
                      store.selectHost(hostId)
                      openRuntime(runtime)
@@ -843,7 +895,7 @@ private struct NavigationRoot: View, Equatable {
                 onOpenSessions: { setDrawer(false); push(.sessions) },
                 onOpenProviders: { setDrawer(false); push(.providers) },
                 onOpenSettings: { setDrawer(false); push(.status) },
-                onOpenRemoteDesktop: { setDrawer(false); if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } }
+                onOpenRemoteDesktop: { openRemoteDesktop(fromChat: false) }
             )
         } else {
             SessionDrawerView(store: store, updates: store.directoryUpdates, renderedState: directoryState, state: $directoryState, onClose: { setDrawer(false) },

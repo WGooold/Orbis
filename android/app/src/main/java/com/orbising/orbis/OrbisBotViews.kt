@@ -3940,6 +3940,7 @@ internal fun OrbisBotWorkspaceScreen(
     onOpenBotSettings: () -> Unit,
     onOpenDownloads: () -> Unit,
     onOpenRemoteDesktop: (() -> Unit)? = null,
+    onOpenRemoteDesktopFromWorkbench: (() -> Unit)? = onOpenRemoteDesktop,
     onOpenWorkerItem: (BotDispatchItemUi) -> Unit,
     onOpenDirectRuntime: (RuntimeSummary) -> Unit = {},
     onOpenExternalSession: ((String) -> Unit)? = null,
@@ -3999,7 +4000,7 @@ internal fun OrbisBotWorkspaceScreen(
                             model.respondHostBotAction(item.id, reqId, decision, optionId)
                         },
                         onReturn = onReturn,
-                        onOpenRemoteDesktop = onOpenRemoteDesktop,
+                        onOpenRemoteDesktop = onOpenRemoteDesktopFromWorkbench,
                     )
                 }
             },
