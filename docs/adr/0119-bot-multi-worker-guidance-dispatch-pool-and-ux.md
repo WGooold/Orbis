@@ -1,7 +1,7 @@
 # ADR-0119: Orbis Bot 多工人协作引导、正交可调度池与体验层机制规范
 
-- 状态：Proposed
-- 日期：2026-12-19
+- 状态：Implemented
+- 日期：2026-12-20
 - 关联：ADR-0110（正交多 Agent 编排）、ADR-0114（Bot 自主掌控与极简基建）、ADR-0115（统一会话核与 Bot 会话画像）、ADR-0116（提示词分层组装与指向性记忆规范）
 
 ---
@@ -40,9 +40,10 @@
 - **断线 / 休眠无感续接**：当 Worker 因宿主机休眠、Host 重启或会话回收不得不重建时，Host 自动附带原任务目标与当前 Worktree 的 `git diff --stat`，让新会话直接基于现状续做。
 
 ### 3. 真实态势、进度感与防撑爆上下文
-- **客观实时表（白名单过滤后注入 Layer 3）**：
+- **客观实时表与静默预热持久化（白名单过滤后注入 Layer 3）**：
+  - **静默 Catalog 预热与持久化**：Host 将探测到的模型目录（`cachedCatalogModels`）持久化至 `bot-internal.json`，在 Bot 首轮构建提示词（`<=3.5s` 超时兜底、10 分钟 TTL 去重）及读取配置后台静默补齐缺失引擎目录，无需用户先进 UI 点“刷新目录”。对启动前不暴露模型清单的 ACP 引擎（如 `agy` / `dsh` / `kimi`）显式标注 `未暴露启动前模型清单（派工保持 model 留空，使用其原生当前模型）`，避免盲猜模型 ID。
   - **Harness 特性表**：仅列出已开放给 Bot 调度的 Harness 及其客观系统特性（是否支持原生只读沙箱、运行中能否热改权限或模型）。
-  - **Model 元数据表**：仅列出已开放给 Bot 调度的模型，包含 `modelId`、`family`（模型家族，用于跨家族交叉验证）、支持的推理档位（`effort` / `thinking`）。
+  - **Model 元数据与结构层级标签（`inferModelTier`）**：仅列出已开放给 Bot 调度的模型，包含 `modelId`、`family`（模型家族，用于跨家族交叉验证）、结构化层级标签 `tier=flagship|workhorse|fast`（基于分隔符安全的家族词法推断，不硬编码易过期的具体版本号）及支持的推理档位（`effort` / `thinking`）；单引擎超 12 项时截断并提示可通过 `worker_launch_options` 查询全量。
 - **真实事实附带**：Worker 完工回传时，Host 自动附带真实 `git diff --stat` 与关键命令退出码，避免主 Agent 轻信口头“已完成”。
 - **长输出硬截断**：Worker 回复超过阈值（默认 4,000 字符）自动截断，仅回传头部摘要与原文读取句柄/路径，需要全文时由主 Agent 按需拉取。
 - **消除黑盒焦虑（`doing` / `still`）**：实时透出 Worker 当前正在执行的工具/命令一行短摘要；沉默超过阈值自动标记 `still` 提醒主 Agent，一眼区分“正在编译”与“卡死”。
@@ -91,8 +92,19 @@
 | 可按互不重叠的文件或目录边界切分 | **多写工人并行拆分** | 各自独立 Worktree，prompt 明确负责目录与禁碰边界 |
 | 高不确定性（架构选型、疑难根因排查） | **并行比稿（`compare`）** | 同一问题派 2 个 `readOnly` 工人，选**不同 `family` 模型**，等齐后综合 |
 
-#### 选型、派单与交付契约
-- **正交选型与省额度**：按操作需求选 Harness，按认知复杂度选 Model 与推理档位（跑测试、小改配置用中低档位或轻量模型；架构拆解、疑难排查、终审上高档）；`review` 与 `compare` 优先选不同 `family` 避免同源盲区。
+#### 选型优先级、开箱默认倾向与 L1–L4 档位齿轮箱
+- **三级选型优先级**：① 用户本轮显式指令 > ② `MEMORY.md` 场景偏好与 UI `dispatchPool`（`allowedModels` 白名单 + `defaultWorker` 默认兜底）> ③ 开箱即用默认选型倾向。
+- **开箱默认场景倾向（未命中用户显式指定与记忆偏好时）**：
+  - 前端 / 移动端 UIUX、动效、视觉排版与多组件联动：优先 `anthropic`（`claude` 日常 `workhorse`/Sonnet，复杂交互上 `flagship`/Opus），备选 `Gemini Pro` 或 `codex`；
+  - 后端架构、并发状态机、跨端协议、底层系统与构建排障：优先 `openai`（`codex` `flagship`）或 `Claude Opus`；
+  - 独立只读审查（`review`）与双盲比稿（`compare`）：优先带原生只读沙箱的 `codex`（`readOnly=true`），且**必须跨 `family`**（例如 `claude` 写则用 `openai`/`google` 审，`codex` 写则用 `anthropic`/`google` 审）；
+  - 大范围多文件只读摸底与长日志梳理：优先长上下文 `Gemini Pro` 或原生只读沙箱引擎；
+  - 额度健康度倾斜：通用任务优先向余量更充裕的订阅池倾斜，主力池 `<=20%` 时主动将 L1/L2 任务分流至充裕池。
+- **L1–L4 复杂度 × 推理档位齿轮箱**：
+  - **L1 轻量**（跑单测、改配置/文案、简单脚本）：`tier=fast`（Haiku / Flash / Mini）或主力模型 + `low`；
+  - **L2 日常主力 ~70%**（常规单模块功能、明确 Bug 修复、UI 组件）：`tier=workhorse`（Sonnet / Gemini Pro）或 Codex `flagship` + `medium`；
+  - **L3 核心攻坚 & 独立 `review`**（多文件重构、跨端协议同步、核心模块代码审查）：`tier=flagship`（Opus / GPT/Codex 旗舰 / Gemini Pro）+ `high`；
+  - **L4 疑难深水区**（死锁竞态、架构级 `compare` 比稿、多轮未解根因）：`tier=flagship` + 最高档（`max` / `xhigh` / `high`）。
 - **低额度自适应**：当 Layer 3 提示主力模型池 `<=20%` 时，主动将非核心子任务分流至有余量的模型池或降一档推理；若用户显式指定的模型池已耗尽，携带重置时间与备选方案交由用户确认切流。
 - **工人 Prompt 三要素**：只写本次任务的特有信息——① 目标；② 允许/禁止修改范围；③ 验收标准（具体测试命令或可观察现象），不复述 Host 已自动注入的项目背景与前置 diff。
 - **验收与止损**：小偏差或单测未过，附真实报错/diff 用 `send_to_worker` 精准返工；连续 2 轮无实质进展或发现前提有误，立即停手重拆或找用户确认。

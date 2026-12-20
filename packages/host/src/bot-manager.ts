@@ -181,6 +181,7 @@ import {
   isModelAllowedInDispatchPool,
   normalizeDispatchPoolConfig,
   resolveEffectiveDispatchableAgents,
+  sanitizePersistedCatalogModels,
   truncateWorkerWakeupOutput,
 } from "./bot-dispatch-guidance.js";
 import { buildBotTopologyGroups, type TopologyRelation } from "./bot-topology.js";
@@ -373,6 +374,8 @@ type PersistedBotInternalState = {
   lastLookAroundAt: number | null;
   consecutiveTidyUpFailures: number;
   consecutiveLookAroundFailures: number;
+  cachedCatalogModels?: Record<string, BotDispatchPoolModelItem[]>;
+  cachedCatalogUpdatedAt?: number | null;
 };
 
 export type BotSessionSummary = {
@@ -641,6 +644,8 @@ export class BotManager {
   readonly #listeners = new Set<(snapshot: HostBotSnapshot) => void>();
   readonly #preparingWorkers = new Set<string>();
   readonly #cachedCatalogModels = new Map<AgentKind, BotDispatchPoolModelItem[]>();
+  readonly #catalogProbedAt = new Map<AgentKind, number>();
+  #catalogWarmupInFlight: Promise<boolean> | null = null;
   readonly #quotaCooldown = new QuotaExhaustedCooldownTracker();
   #dispatchesInOwnerEpoch = { conversation: -1, count: 0 };
   #launchSlots = 0;
@@ -1965,6 +1970,9 @@ export class BotManager {
       await oldAdapter.close().catch(() => undefined);
     }
     await this.#coreEngine.close().catch(() => undefined);
+    if (this.#catalogWarmupInFlight) {
+      await this.#catalogWarmupInFlight.catch(() => undefined);
+    }
     await this.#events;
     if (this.#internalCache) await this.#pruneTurnSummaries(this.#ledgerCache, this.#internalCache);
     await this.#writes;
@@ -2773,6 +2781,14 @@ export class BotManager {
       const retiredBotRuntimeIds = [...new Set([...rawRetiredRuntimes, ...this.#migratedLegacyRuntimeIds])].slice(-MAX_RETIRED_IDS);
       const retiredEngineSessionIds = [...new Set([...rawRetiredEngineSessions, ...this.#migratedLegacySessionIds])].slice(-MAX_RETIRED_IDS);
       const retiredEngineRuntimeIds = [...new Set([...rawRetiredEngineRuntimes, ...this.#migratedLegacyRuntimeIds])].slice(-MAX_RETIRED_IDS);
+      const persistedCatalogMap = sanitizePersistedCatalogModels(raw.cachedCatalogModels);
+      const persistedCatalogRecord: Record<string, BotDispatchPoolModelItem[]> = {};
+      for (const [kind, models] of persistedCatalogMap) {
+        persistedCatalogRecord[kind] = models;
+        if (!this.#cachedCatalogModels.has(kind)) {
+          this.#cachedCatalogModels.set(kind, models);
+        }
+      }
       const migrated = raw.version !== 2 || this.#migratedLegacyRuntimeIds.size > 0 || this.#migratedLegacySessionIds.size > 0;
       this.#internalCache = {
         version: 2,
@@ -2787,6 +2803,8 @@ export class BotManager {
         lastLookAroundAt: typeof raw.lastLookAroundAt === "number" ? raw.lastLookAroundAt : null,
         consecutiveTidyUpFailures: typeof raw.consecutiveTidyUpFailures === "number" ? raw.consecutiveTidyUpFailures : 0,
         consecutiveLookAroundFailures: typeof raw.consecutiveLookAroundFailures === "number" ? raw.consecutiveLookAroundFailures : 0,
+        ...(Object.keys(persistedCatalogRecord).length > 0 ? { cachedCatalogModels: persistedCatalogRecord } : {}),
+        cachedCatalogUpdatedAt: typeof raw.cachedCatalogUpdatedAt === "number" ? raw.cachedCatalogUpdatedAt : null,
       };
       if (migrated) {
         this.#migratedLegacyRuntimeIds.clear();
@@ -2820,6 +2838,106 @@ export class BotManager {
   async #saveInternalState(state: PersistedBotInternalState): Promise<void> {
     this.#internalCache = state;
     await this.#persist(this.#internalStatePath, state);
+  }
+
+  async #persistCachedCatalogModels(): Promise<void> {
+    if (this.#disposed || !this.#internalCache) return;
+    const nextRecord: Record<string, BotDispatchPoolModelItem[]> = {};
+    for (const [kind, items] of this.#cachedCatalogModels) {
+      if (items.length > 0) {
+        nextRecord[kind] = items;
+      }
+    }
+    if (Object.keys(nextRecord).length === 0 && !this.#internalCache.cachedCatalogModels) return;
+    const prevJson = JSON.stringify(this.#internalCache.cachedCatalogModels ?? {});
+    const nextJson = JSON.stringify(nextRecord);
+    if (prevJson === nextJson) return;
+    if (Object.keys(nextRecord).length > 0) {
+      this.#internalCache.cachedCatalogModels = nextRecord;
+      this.#internalCache.cachedCatalogUpdatedAt = Date.now();
+    } else {
+      delete this.#internalCache.cachedCatalogModels;
+      this.#internalCache.cachedCatalogUpdatedAt = null;
+    }
+    await this.#saveInternalState(this.#internalCache).catch(() => undefined);
+  }
+
+  #needsCatalogWarmup(targets: readonly AgentKind[], now = Date.now()): AgentKind[] {
+    const PROBE_TTL_MS = 10 * 60_000;
+    return targets.filter(
+      (kind) => !this.#cachedCatalogModels.has(kind) && now - (this.#catalogProbedAt.get(kind) ?? 0) > PROBE_TTL_MS,
+    );
+  }
+
+  async #probeMissingDispatchCatalogs(
+    targets: readonly AgentKind[],
+    ledger: PersistedBotLedger,
+    timeoutMs = 3_500,
+  ): Promise<boolean> {
+    const cb = this.#callbacks;
+    if (!cb?.workerLaunchOptions || this.#disposed || !ledger.enabled) return false;
+    const missing = this.#needsCatalogWarmup(targets);
+    if (missing.length === 0) return false;
+    if (this.#catalogWarmupInFlight) {
+      return this.#catalogWarmupInFlight;
+    }
+    const epoch = this.#authorizationEpoch;
+    const run = (async (): Promise<boolean> => {
+      if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
+      const toProbe = this.#needsCatalogWarmup(targets);
+      if (toProbe.length === 0) return false;
+      const probeDir =
+        (ledger.projectDirs?.[0] && existsSync(ledger.projectDirs[0]) ? ledger.projectDirs[0] : null) ??
+        (await this.#discoverAllHostDirectories(ledger).catch(() => []))[0] ??
+        homedir();
+      if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
+      let discoveredNonEmpty = false;
+      await Promise.all(
+        toProbe.map(async (kind) => {
+          this.#catalogProbedAt.set(kind, Date.now());
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const cat = await Promise.race([
+            cb.workerLaunchOptions!(kind, probeDir).catch(() => null),
+            new Promise<null>((res) => {
+              timer = setTimeout(() => res(null), timeoutMs);
+              timer.unref?.();
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          });
+          if (!cat || this.#disposed || epoch !== this.#authorizationEpoch) return;
+          const items = catalogToPoolModelItems(kind, cat);
+          this.#cachedCatalogModels.set(kind, items);
+          if (items.length > 0) discoveredNonEmpty = true;
+        }),
+      );
+      if (discoveredNonEmpty && !this.#disposed && epoch === this.#authorizationEpoch) {
+        await this.#persistCachedCatalogModels();
+      }
+      return discoveredNonEmpty;
+    })().finally(() => {
+      if (this.#catalogWarmupInFlight === run) {
+        this.#catalogWarmupInFlight = null;
+      }
+    });
+    this.#catalogWarmupInFlight = run;
+    return run;
+  }
+
+  #scheduleBackgroundCatalogWarmup(targets: readonly AgentKind[], ledger: PersistedBotLedger): void {
+    if (this.#disposed || !ledger.enabled || !this.#callbacks?.workerLaunchOptions) return;
+    if (this.#catalogWarmupInFlight || this.#needsCatalogWarmup(targets).length === 0) return;
+    const epoch = this.#authorizationEpoch;
+    void this.#probeMissingDispatchCatalogs(targets, ledger, 4_500)
+      .then(async (discoveredNonEmpty) => {
+        if (discoveredNonEmpty && !this.#disposed && epoch === this.#authorizationEpoch) {
+          const snap = await this.read();
+          if (!this.#disposed && epoch === this.#authorizationEpoch) {
+            this.#notify(snap);
+          }
+        }
+      })
+      .catch(() => undefined);
   }
 
   async #getDispatchableQuotaMap(
@@ -2964,6 +3082,8 @@ export class BotManager {
         cwd: s.cwd,
         status: s.status === "needs_you" ? ("needs_you" as const) : ("running" as const),
       }));
+
+    await this.#probeMissingDispatchCatalogs(dispatchable, ledger, 3_500);
 
     return buildBotForemanSystemPrompt({
       botId: this.#botId,
@@ -3786,7 +3906,9 @@ export class BotManager {
     check();
     const rawCatalog = await cb.workerLaunchOptions(kind, path);
     check();
+    this.#catalogProbedAt.set(kind, Date.now());
     this.#cachedCatalogModels.set(kind, catalogToPoolModelItems(kind, rawCatalog));
+    void this.#persistCachedCatalogModels();
     return filterCatalogByDispatchPool(kind, rawCatalog, ledger.dispatchPool);
   }
 
@@ -5611,6 +5733,7 @@ export class BotManager {
     const cb = this.#callbacks;
     const hostAgents = this.#hostDispatchableAgents();
     const availableAgents = this.#effectiveDispatchableAgents(ledger);
+    this.#scheduleBackgroundCatalogWarmup(hostAgents, ledger);
     const dispatchPool = buildDispatchPoolSnapshot({
       hostAgents,
       ...(ledger.dispatchPool !== undefined ? { pool: ledger.dispatchPool } : {}),
@@ -8266,12 +8389,14 @@ export class BotManager {
           homedir();
         await Promise.all(
           targets.map(async (kind) => {
+            this.#catalogProbedAt.set(kind, Date.now());
             const cat = await cb.workerLaunchOptions!(kind, probeDir).catch(() => null);
             if (cat) {
               this.#cachedCatalogModels.set(kind, catalogToPoolModelItems(kind, cat));
             }
           }),
         );
+        await this.#persistCachedCatalogModels();
       }
       const snap = await this.read();
       this.#notify(snap);

@@ -25,6 +25,7 @@ import {
   filterCatalogByDispatchPool,
   getHarnessCapabilities,
   inferModelFamily,
+  inferModelTier,
   isModelAllowedInDispatchPool,
   normalizeDispatchPoolConfig,
   renderDispatchPoolForSystemPrompt,
@@ -140,7 +141,7 @@ describe("ADR-0119 pure guidance & dispatch pool engine", () => {
       cachedModelsByAgent: new Map([["claude", items]]),
     }).join("\n");
     expect(rendered).toContain("Harness 执行壳特性：codex（原生只读沙箱/可下轮改权限与模型）；claude（可运行时改权限与模型）");
-    expect(rendered).toContain("claude-opus-4-7 [family=anthropic, 档位=high/max]");
+    expect(rendered).toContain("claude-opus-4-7 [family=anthropic, tier=flagship, 档位=high/max]");
     expect(rendered).not.toContain("claude-sonnet-4-6");
     expect(rendered).toContain("默认兜底工人（用户与记忆均未指定时采用）：claude, model=claude-opus-4-7, thinking=high");
   });
@@ -356,7 +357,8 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
       expect(configured.snapshot.availableAgents).toEqual(["claude"]);
       expect(HostBotSnapshotSchema.safeParse(configured.snapshot).success).toBe(true);
       // Stripped snapshot (for legacy v0.1.34 clients lacking HOST_FEATURE_BOT_DISPATCH_POOL) also validates cleanly
-      const { dispatchPool: _omitted, ...legacySnapshot } = configured.snapshot;
+      const legacySnapshot = { ...configured.snapshot };
+      delete legacySnapshot.dispatchPool;
       expect(HostBotSnapshotSchema.safeParse(legacySnapshot).success).toBe(true);
 
       // Unchecked agent (codex) is rejected
@@ -960,4 +962,134 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
       manager.dispose();
     }
   }, 30_000);
+
+  it("infers flagship/workhorse/fast model tiers accurately, auto-warms catalog on Turn 1 without manual refresh, and persists cached models across restarts", async () => {
+    expect(inferModelTier("gpt-5.4")).toBe("flagship");
+    expect(inferModelTier("gpt-5.3-codex")).toBe("flagship");
+    expect(inferModelTier("gpt-5.4-mini")).toBe("fast");
+    expect(inferModelTier("o4-mini")).toBe("fast");
+    expect(inferModelTier("anthropic/claude-opus-4-7")).toBe("flagship");
+    expect(inferModelTier("claude-sonnet-4-6")).toBe("workhorse");
+    expect(inferModelTier("claude-haiku-4-5")).toBe("fast");
+    expect(inferModelTier("gemini-3.1-pro")).toBe("flagship");
+    expect(inferModelTier("gemini-3-flash")).toBe("fast");
+    expect(inferModelTier("deepseek-reasoner")).toBe("flagship");
+    expect(inferModelTier("deepseek-chat")).toBe("workhorse");
+    expect(inferModelTier("qwen3-coder-plus")).toBe("workhorse");
+    expect(inferModelTier("qwen3-max")).toBe("flagship");
+    expect(inferModelTier("kimi-k2.5")).toBe("workhorse");
+    expect(inferModelTier("kimi-k2-thinking")).toBe("flagship");
+    expect(inferModelTier("glm-5")).toBe("workhorse");
+    // "minimax" must NOT falsely match "mini" (fast) or "max" (flagship)
+    expect(inferModelTier("minimax/minimax-m2.5")).toBe("workhorse");
+
+    const { repoDir, stateDir } = await makeTempGitRepo("orbis-adr0119-autowarm-");
+    const { resolver } = makeFauxResolver();
+    const probeCalls: string[] = [];
+
+    const manager1 = new BotManager(stateDir, { modelResolver: resolver });
+    manager1.attachHost({
+      availableAgents: () => ["codex", "claude", "agy"],
+      listSessions: async () => [],
+      runtimeStatus: () => "idle",
+      activateSession: async (launch) => ({
+        runtimeId: "rt-1",
+        sessionId: "s-1",
+        agentKind: launch.target.agentKind,
+        cwd: repoDir,
+      }),
+      sendPrompt: async () => true,
+      workerLaunchOptions: async (kind) => {
+        probeCalls.push(kind);
+        if (kind === "codex") {
+          return {
+            binding: "codex-native",
+            defaults: { model: "gpt-5.4" },
+            models: [
+              {
+                value: "gpt-5.4",
+                label: "GPT-5.4",
+                thinking: [
+                  { value: "low", label: "low" },
+                  { value: "medium", label: "medium" },
+                  { value: "high", label: "high" },
+                  { value: "xhigh", label: "xhigh" },
+                ],
+              },
+              {
+                value: "gpt-5.4-mini",
+                label: "GPT-5.4 Mini",
+                thinking: [{ value: "low", label: "low" }],
+              },
+            ],
+            permissions: [],
+          };
+        }
+        if (kind === "claude") {
+          return {
+            binding: "claude-native",
+            defaults: { model: "claude-sonnet-4-6" },
+            models: [
+              { value: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", thinking: [{ value: "medium", label: "medium" }, { value: "high", label: "high" }] },
+              { value: "claude-opus-4-7", label: "Claude Opus 4.7", thinking: [{ value: "high", label: "high" }, { value: "max", label: "max" }] },
+              { value: "claude-haiku-4-5", label: "Claude Haiku 4.5", thinking: [] },
+            ],
+            permissions: [],
+          };
+        }
+        return { binding: "agy-isolated", defaults: {}, models: [], permissions: [] };
+      },
+    });
+
+    try {
+      await manager1.configure({ projectDirs: [repoDir] });
+      // Cold Turn 1: without ever clicking UI Refresh, buildSystemPrompt() auto-warms all enabled agents once
+      const prompt1 = await manager1.buildSystemPrompt();
+      expect(probeCalls.sort()).toEqual(["agy", "claude", "codex"]);
+      expect(prompt1).toContain("gpt-5.4 [family=openai, tier=flagship, 档位=low/medium/high/xhigh]");
+      expect(prompt1).toContain("gpt-5.4-mini [family=openai, tier=fast, 档位=low]");
+      expect(prompt1).toContain("claude-sonnet-4-6 [family=anthropic, tier=workhorse, 档位=medium/high]");
+      expect(prompt1).toContain("claude-opus-4-7 [family=anthropic, tier=flagship, 档位=high/max]");
+      expect(prompt1).toContain("claude-haiku-4-5 [family=anthropic, tier=fast]");
+      expect(prompt1).toContain("agy：未暴露启动前模型清单（派工保持 model 留空，使用其原生当前模型）");
+
+      // Turn 2 hits in-memory cache with zero redundant subprocess probes (even for empty AGY)
+      probeCalls.length = 0;
+      await manager1.buildSystemPrompt();
+      expect(probeCalls).toEqual([]);
+    } finally {
+      await manager1.dispose();
+    }
+
+    // Restart: new BotManager loads persisted cachedCatalogModels from bot-internal.json immediately
+    // before any new CLI probe runs
+    const { resolver: resolver2 } = makeFauxResolver();
+    const manager2 = new BotManager(stateDir, { modelResolver: resolver2 });
+    manager2.attachHost({
+      availableAgents: () => ["codex", "claude", "agy"],
+      listSessions: async () => [],
+      runtimeStatus: () => "idle",
+      activateSession: async (launch) => ({
+        runtimeId: "rt-2",
+        sessionId: "s-2",
+        agentKind: launch.target.agentKind,
+        cwd: repoDir,
+      }),
+      sendPrompt: async () => true,
+      // No workerLaunchOptions needed to read persisted models on UI open!
+    });
+    try {
+      const snap2 = await manager2.read();
+      const codexPool = snap2.dispatchPool?.agents.find((a) => a.agentKind === "codex");
+      const claudePool = snap2.dispatchPool?.agents.find((a) => a.agentKind === "claude");
+      expect(codexPool?.models?.map((m) => m.id)).toEqual(["gpt-5.4", "gpt-5.4-mini"]);
+      expect(claudePool?.models?.map((m) => m.id)).toEqual([
+        "claude-sonnet-4-6",
+        "claude-opus-4-7",
+        "claude-haiku-4-5",
+      ]);
+    } finally {
+      await manager2.dispose();
+    }
+  });
 });

@@ -151,6 +151,81 @@ export function inferModelFamily(modelId: string, label?: string, agentKind?: Ag
   return "other";
 }
 
+export type ModelCapabilityTier = "flagship" | "workhorse" | "fast";
+
+/**
+ * ADR-0119: Structural model capability tier inference (`flagship` | `workhorse` | `fast`)
+ * so out-of-the-box L1–L4 routing stays accurate across new model releases without hardcoded version locks.
+ */
+export function inferModelTier(modelId: string, label?: string, agentKind?: AgentKind): ModelCapabilityTier {
+  const slug = modelId.trim().toLowerCase();
+  const leaf = slug.includes("/") ? slug.slice(slug.lastIndexOf("/") + 1) : slug;
+  const combined = `${leaf} ${(label ?? "").trim().toLowerCase()}`;
+
+  // 1. Fast / lightweight models (word/separator bounded so "minimax" never matches "mini")
+  if (/(?:^|[-_/.\s])(haiku|mini|nano|flash|lite|spark|instant|small)(?:$|[-_/.\s\d])/.test(combined)) {
+    return "fast";
+  }
+
+  // 2. Flagship / deep-reasoning models
+  if (
+    /(?:^|[-_/.\s])(opus|ultra|reasoner|r1|qwq|o1|o3)(?:$|[-_/.\s\d])/.test(combined) ||
+    /(?:^|[-_/.\s])(pro|max)(?:$|[-_/.\s\d])/.test(combined) ||
+    /(?:^|[-_/.\s])thinking(?:$|[-_/.\s])/.test(combined) ||
+    /^gpt-[5-9](?:$|[-_.])/.test(leaf) ||
+    /^(?:gpt-[\d.]+-)?codex(?:$|[-_.])/.test(leaf)
+  ) {
+    return "flagship";
+  }
+
+  // 3. Default daily coding workhorse (Sonnet, Qwen-Coder, DeepSeek-V3/Chat, Kimi-K2.5, GLM-5, MiniMax-M2.5, etc.)
+  void agentKind;
+  return "workhorse";
+}
+
+export function sanitizePersistedCatalogModels(
+  raw: unknown,
+): Map<AgentKind, BotDispatchPoolModelItem[]> {
+  const out = new Map<AgentKind, BotDispatchPoolModelItem[]>();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [rawKind, list] of Object.entries(raw as Record<string, unknown>)) {
+    const kp = AgentKindSchema.safeParse(rawKind.trim());
+    if (!kp.success || !Array.isArray(list)) continue;
+    const items: BotDispatchPoolModelItem[] = [];
+    const seen = new Set<string>();
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rec = entry as Record<string, unknown>;
+      const id = typeof rec.id === "string" ? rec.id.trim().slice(0, 1024) : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const label =
+        typeof rec.label === "string" && rec.label.trim() ? rec.label.trim().slice(0, 512) : id.slice(0, 512);
+      const family =
+        typeof rec.family === "string" && rec.family.trim()
+          ? rec.family.trim().slice(0, 64)
+          : inferModelFamily(id, label, kp.data);
+      const thinkingLevels = Array.isArray(rec.thinkingLevels)
+        ? rec.thinkingLevels
+            .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+            .map((t) => t.trim().slice(0, 64))
+            .slice(0, 32)
+        : [];
+      items.push({
+        id,
+        label,
+        family,
+        ...(thinkingLevels.length > 0 ? { thinkingLevels } : {}),
+      });
+      if (items.length >= 256) break;
+    }
+    if (items.length > 0) {
+      out.set(kp.data, items);
+    }
+  }
+  return out;
+}
+
 export function catalogToPoolModelItems(
   agentKind: AgentKind,
   catalog: Pick<SessionConfigurationCatalog, "models">,
@@ -375,6 +450,7 @@ export function renderDispatchPoolForSystemPrompt(params: {
   const modelRows: string[] = [];
   for (const kind of dispatchableAgents) {
     const allowed = getAllowedModelsForAgent(kind, pool);
+    const hasProbedCache = cachedModelsByAgent?.has(kind) ?? false;
     const cached = cachedModelsByAgent?.get(kind) ?? [];
     const visibleCached =
       allowed === undefined
@@ -383,21 +459,26 @@ export function renderDispatchPoolForSystemPrompt(params: {
 
     if (visibleCached.length > 0) {
       const shown = visibleCached.slice(0, 12).map((m) => {
+        const tier = inferModelTier(m.id, m.label, kind);
         const tiers = m.thinkingLevels?.length ? `, 档位=${m.thinkingLevels.join("/")}` : "";
-        return `${m.id} [family=${m.family}${tiers}]`;
+        return `${m.id} [family=${m.family}, tier=${tier}${tiers}]`;
       });
-      const extra = visibleCached.length > 12 ? ` 等共 ${visibleCached.length} 个` : "";
+      const extra = visibleCached.length > 12 ? ` 等共 ${visibleCached.length} 个（全量可查 worker_launch_options）` : "";
       modelRows.push(`  - ${kind}：${shown.join("、")}${extra}`);
     } else if (allowed && allowed.length > 0) {
-      const shown = allowed.slice(0, 12).map((id) => `${id} [family=${inferModelFamily(id, undefined, kind)}]`);
+      const shown = allowed
+        .slice(0, 12)
+        .map((id) => `${id} [family=${inferModelFamily(id, undefined, kind)}, tier=${inferModelTier(id, undefined, kind)}]`);
       const extra = allowed.length > 12 ? ` 等共 ${allowed.length} 个` : "";
       modelRows.push(`  - ${kind}（白名单限定）：${shown.join("、")}${extra}`);
     } else if (allowed && allowed.length === 0) {
       modelRows.push(`  - ${kind}：当前未开放可调度模型`);
+    } else if (hasProbedCache && cached.length === 0) {
+      modelRows.push(`  - ${kind}：未暴露启动前模型清单（派工保持 model 留空，使用其原生当前模型）`);
     }
   }
   if (modelRows.length > 0) {
-    lines.push("- 可调度 Model 元数据（仅用于客观复杂度与跨 family 选型，无能力死绑）：", ...modelRows);
+    lines.push("- 可调度 Model 元数据（family 供跨家族互审与场景分工，tier=flagship/workhorse/fast 供 L1–L4 按难度挂挡）：", ...modelRows);
   }
 
   const def = pool?.defaultWorker;
