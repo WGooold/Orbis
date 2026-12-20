@@ -1440,6 +1440,72 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun antiFreezeTailChunkNackSuppressionAndKeyframeFastForward() {
+        val reasm = OrbuFrameReassembler(maxActiveFrames = 16, partialTtlMs = 350L)
+
+        // 1. Tail-chunk stall recovery: 4-chunk keyframe loses chunk 3 (the tail) and NO newer frame arrives
+        // because screen went static. Before 35ms -> no NACK; at >= 35ms -> timer-driven NACK recovers chunk 3!
+        val kfFrame = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame(
+                codec = "h264",
+                keyframe = true,
+                width = 1920,
+                height = 1080,
+                scalePercent = 100,
+                seq = 700L,
+                timestampMs = 1_000L,
+                data = ByteArray(3200) { ((it * 19 + 3) and 0xFF).toByte() },
+            ),
+        )
+        val kfSlices = (0 until 4).map { idx ->
+            val start = idx * 805
+            val end = minOf(kfFrame.size, start + 805)
+            kfFrame.copyOfRange(start, end)
+        }
+        assertNull(reasm.offer(OrbuDecodedPacket.MediaChunk(700L, 0, 4, kfSlices[0]), nowMs = 1_000L))
+        assertNull(reasm.offer(OrbuDecodedPacket.MediaChunk(700L, 1, 4, kfSlices[1]), nowMs = 1_002L))
+        assertNull(reasm.offer(OrbuDecodedPacket.MediaChunk(700L, 2, 4, kfSlices[2]), nowMs = 1_004L))
+        assertTrue(reasm.hasActiveKeyframeInProgress(nowMs = 1_020L))
+        assertTrue(reasm.drainPendingNacks(nowMs = 1_020L, waitingForKeyframe = true).isEmpty())
+
+        // At 1_042ms (>= 35ms after last chunk 1_004ms), tail chunk 3 is NACKed even while waitingForKeyframe = true!
+        val tailNacks = reasm.drainPendingNacks(nowMs = 1_042L, waitingForKeyframe = true)
+        assertEquals(listOf(OrbuChunkRef(frameSeq = 700L, chunkIdx = 3)), tailNacks)
+        val completedKf = reasm.offer(OrbuDecodedPacket.MediaChunk(700L, 3, 4, kfSlices[3]), nowMs = 1_055L)
+        assertNotNull(completedKf)
+        assertArrayEquals(kfFrame, completedKf)
+
+        // 2. While waitingForKeyframe = true, broken delta P-frames (ORBD keyHint == false) do NOT waste NACK bandwidth,
+        // and dropOlderThan() purges stale partials immediately when a fresh keyframe arrives.
+        val deltaFrame = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame(
+                codec = "h264",
+                keyframe = false,
+                width = 1920,
+                height = 1080,
+                scalePercent = 100,
+                seq = 705L,
+                timestampMs = 1_100L,
+                data = ByteArray(2100) { 0x41 },
+            ),
+        )
+        assertNull(reasm.offer(OrbuDecodedPacket.MediaChunk(705L, 0, 3, deltaFrame.copyOfRange(0, 750)), nowMs = 2_000L))
+        assertNull(reasm.offer(OrbuDecodedPacket.MediaChunk(705L, 2, 3, deltaFrame.copyOfRange(1500, deltaFrame.size)), nowMs = 2_002L))
+        assertFalse(reasm.hasActiveKeyframeInProgress(nowMs = 2_010L))
+        // Suppressed when decoder is waiting for keyframe:
+        assertTrue(reasm.drainPendingNacks(nowMs = 2_010L, waitingForKeyframe = true).isEmpty())
+        // Allowed when decoder is NOT waiting for keyframe:
+        assertEquals(
+            listOf(OrbuChunkRef(frameSeq = 705L, chunkIdx = 1)),
+            reasm.drainPendingNacks(nowMs = 2_010L, waitingForKeyframe = false),
+        )
+        assertTrue(reasm.hasStuckIncompleteFrame(thresholdMs = 180L, nowMs = 2_200L))
+
+        reasm.dropOlderThan(710L)
+        assertEquals(0, reasm.activeFrameCount)
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

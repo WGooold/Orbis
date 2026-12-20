@@ -414,7 +414,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     const sentBinaries: Array<{ deviceId: string; frame: Uint8Array }> = [];
     const statusEvents: RemoteDesktopControlStatus[] = [];
 
-    let currentPath: "lan" | "relay" = opts?.path ?? "lan";
+    let currentPath: "lan" | "p2p" | "relay" = opts?.path ?? "lan";
     let bulkRoomAvailable = true;
     let clockMs = 10_000;
 
@@ -455,7 +455,7 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       sentMessages,
       sentBinaries,
       statusEvents,
-      setPath: (p: "lan" | "relay") => {
+      setPath: (p: "lan" | "p2p" | "relay") => {
         currentPath = p;
       },
       setBulkRoom: (ok: boolean) => {
@@ -1331,6 +1331,153 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
       expect(h.manager.getStatus().activeDevices[0]?.targetFps).toBe(60);
       expect(h.manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(32_000);
+    } finally {
+      phoneUdp.close();
+      await h.manager.close();
+    }
+  });
+
+  it("prevents multi-second freezes: detects asymmetric 60B-PING media blackholes, clears saturated in-flight windows on PLI without false ABR upscaling, deduplicates in-flight IDRs, and isolates active UDP P2P from background DeviceLink churn", async () => {
+    const h = await createHarness({ path: "relay", udpLivenessTimeoutMs: 4_000, enableUdp: true });
+    const sessionId = "orbis-desktop:anti-freeze-suite";
+
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-af-start",
+      sessionId,
+      quality: "auto",
+      controlEnabled: true,
+    });
+    const startState = h.sentMessages.find(
+      (m) => m.message.type === "host.desktop.state" && m.message.requestId === "req-af-start",
+    )?.message;
+    const offer = startState?.type === "host.desktop.state" ? startState.udpOffer! : undefined!;
+    const targetPort = offer.candidates.find((c) => c.address === "127.0.0.1")!.port;
+
+    const phoneUdp = createSocket("udp4");
+    const udpDatagrams: Buffer[] = [];
+    phoneUdp.on("message", (msg) => udpDatagrams.push(Buffer.from(msg)));
+    await new Promise<void>((res) => phoneUdp.bind(0, "127.0.0.1", () => res()));
+
+    try {
+      phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
+
+      // 1. Congest bitrate down from 32,000 kbps via a high-decodeMs ACK, then verify undecoded PLIs (`decodeMs: 0, requestKeyframe: true`)
+      // NEVER falsely treat the link as clear to ramp bitrate UP, and background DeviceLink `p2p`/`relay` switches don't reset ABR!
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 1,
+        timestampMs: 100,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65, 1]),
+      });
+      h.advanceClock(25);
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        lastSeq: 1,
+        decodeMs: 85,
+      });
+      const reducedBitrate = h.manager.getStatus().activeDevices[0]!.targetBitrateKbps;
+      expect(reducedBitrate).toBeLessThan(32_000);
+
+      // Background DeviceLink flips `relay` -> `p2p` (KCP) while UDP P2P media is active: ABR bitrate MUST stay untouched!
+      const configuresBeforePathChurn = h.helper.configuredStreams.length;
+      h.setPath("p2p");
+      h.manager.handleDevicePathChanged("dev-1", "p2p");
+      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(reducedBitrate);
+      expect(h.helper.configuredStreams.length).toBe(configuresBeforePathChurn);
+
+      // Saturate in-flight byte budget, then send an undecoded PLI (`decodeMs: 0, requestKeyframe: true`):
+      // Host must clear the saturated in-flight window immediately (0ms wait instead of 2.4s!) and NOT ramp bitrate up!
+      h.advanceClock(500);
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: false,
+        seq: 2,
+        timestampMs: 625,
+        data: new Uint8Array(900 * 1024),
+      });
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        lastSeq: 2,
+        decodeMs: 0,
+        requestKeyframe: true,
+      });
+      expect(h.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBeLessThanOrEqual(reducedBitrate);
+
+      // Emit recovery IDR `seq=3`; a late stale PLI with `lastSeq=2 < 3` arriving 15ms later must NOT stack a duplicate IDR!
+      udpDatagrams.length = 0;
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 3,
+        timestampMs: 640,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65, 3]),
+      });
+      await vi.waitFor(() =>
+        expect(udpDatagrams.filter((p) => p[4] === 3 && p.readUInt32BE(8) === 3).length).toBe(1),
+      );
+      // Keyframe preemption dropped the ~740 unsent paced delta chunks of 900 KiB `seq=2` instead of blasting them ahead of `seq=3`!
+      expect(udpDatagrams.filter((p) => p[4] === 3 && p.readUInt32BE(8) === 2).length).toBeLessThan(120);
+      await Promise.resolve();
+      await Promise.resolve();
+      const idrReqsBeforeLatePli = h.helper.configuredStreams.filter((c) => c.requestKeyframe === true).length;
+      h.advanceClock(15);
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        lastSeq: 2,
+        decodeMs: 0,
+        requestKeyframe: true,
+      });
+      expect(h.helper.configuredStreams.filter((c) => c.requestKeyframe === true).length).toBe(idrReqsBeforeLatePli);
+
+      // Normal decoded ACK for `seq=3` clears PLI streak
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        lastSeq: 3,
+        decodeMs: 5,
+      });
+
+      // 2. Asymmetric media blackhole: 1200B outbound video frames are 100% dropped (so decoded ACKs stop advancing,
+      // and undecoded PLIs arrive alongside 60B UDP PINGs every 350ms). Host MUST still detect the media blackhole at ~1.5s
+      // and fail over cleanly to E2EE instead of freezing for 7+ seconds!
+      for (let i = 1; i <= 4; i += 1) {
+        h.advanceClock(350);
+        phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 10 + i), targetPort, "127.0.0.1");
+        await new Promise((r) => setTimeout(r, 10));
+        h.helper.emitFrame({
+          codec: "h264",
+          keyframe: false,
+          seq: 3 + i,
+          timestampMs: 700 + i * 350,
+          data: Uint8Array.from([0, 0, 0, 1, 0x41, i]),
+        });
+      }
+      h.advanceClock(600);
+      phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 99), targetPort, "127.0.0.1");
+      await new Promise((r) => setTimeout(r, 10));
+      const e2eeBeforeBlackholeFallback = h.sentBinaries.length;
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 10,
+        timestampMs: 2_800,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65, 10]),
+      });
+      expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("e2ee");
+      expect(h.sentBinaries.length).toBe(e2eeBeforeBlackholeFallback + 1);
+      // Because underlying DeviceLink is `"p2p"` (KCP), E2EE fallback stays on 1 MiB-safe 30fps profile (not 4K/60Mbps)!
+      expect(h.manager.getStatus().activeDevices[0]?.targetFps).toBe(30);
     } finally {
       phoneUdp.close();
       await h.manager.close();

@@ -1329,4 +1329,60 @@ struct RemoteDesktopTests {
         }
         #expect(completed == original)
     }
+
+    @Test("Anti-freeze: timer-driven tail-chunk NACK stall recovery, non-keyframe NACK suppression, and keyframe fast-forward")
+    func antiFreezeTailChunkNackSuppressionAndKeyframeFastForward() throws {
+        let reassembler = RemoteDesktopUdpReassembler(maxInFlightFrames: 16, ttlNs: 350_000_000)
+
+        // 1. 4-chunk IDR keyframe loses tail chunk 3 and screen goes static (no newer frames arrive):
+        // before 35ms -> no NACK; at >= 35ms -> tailStalled triggers NACK for chunk 3 even while waitingForKeyframe!
+        let kfOrbd = try RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: true,
+            width: 1920,
+            height: 1080,
+            scalePercent: 100,
+            seq: 700,
+            timestampMs: 1_000,
+            data: Data((0..<3200).map { UInt8(($0 * 19 + 3) & 0xff) })
+        ).encode()
+        let kfSlices = (0..<4).map { idx -> Data in
+            let s = idx * 805
+            let e = min(kfOrbd.count, s + 805)
+            return kfOrbd.subdata(in: s..<e)
+        }
+        #expect(reassembler.ingest(.init(frameSeq: 700, chunkIndex: 0, chunkCount: 4, payload: kfSlices[0]), nowNs: 10_000_000) == nil)
+        #expect(reassembler.ingest(.init(frameSeq: 700, chunkIndex: 1, chunkCount: 4, payload: kfSlices[1]), nowNs: 12_000_000) == nil)
+        #expect(reassembler.ingest(.init(frameSeq: 700, chunkIndex: 2, chunkCount: 4, payload: kfSlices[2]), nowNs: 14_000_000) == nil)
+        #expect(reassembler.hasActiveKeyframeInProgress(nowNs: 30_000_000))
+        #expect(reassembler.drainPendingNacks(nowNs: 30_000_000, waitingForKeyframe: true).isEmpty)
+
+        // At 52ms (>= 35ms since last chunk at 14ms), tail chunk 3 is NACKed!
+        let tailNacks = reassembler.drainPendingNacks(nowNs: 52_000_000, waitingForKeyframe: true)
+        #expect(tailNacks == [.init(frameSeq: 700, chunkIndex: 3)])
+        let completedKf = try #require(reassembler.ingest(.init(frameSeq: 700, chunkIndex: 3, chunkCount: 4, payload: kfSlices[3]), nowNs: 65_000_000))
+        #expect(completedKf.data == kfOrbd)
+
+        // 2. Non-keyframe partial frames (ORBD keyHint == false) suppress NACKs while waitingForKeyframe == true,
+        // report stuck incomplete frame past threshold, and drop immediately via dropOlderThan().
+        let deltaOrbd = try RemoteDesktopMediaFrame(
+            codec: .h264,
+            keyframe: false,
+            width: 1920,
+            height: 1080,
+            scalePercent: 100,
+            seq: 705,
+            timestampMs: 1_100,
+            data: Data(repeating: 0x41, count: 2100)
+        ).encode()
+        #expect(reassembler.ingest(.init(frameSeq: 705, chunkIndex: 0, chunkCount: 3, payload: deltaOrbd.subdata(in: 0..<750)), nowNs: 100_000_000) == nil)
+        #expect(reassembler.ingest(.init(frameSeq: 705, chunkIndex: 2, chunkCount: 3, payload: deltaOrbd.subdata(in: 1500..<deltaOrbd.count)), nowNs: 102_000_000) == nil)
+        #expect(!reassembler.hasActiveKeyframeInProgress(nowNs: 110_000_000))
+        #expect(reassembler.drainPendingNacks(nowNs: 110_000_000, waitingForKeyframe: true).isEmpty)
+        #expect(reassembler.drainPendingNacks(nowNs: 110_000_000, waitingForKeyframe: false) == [.init(frameSeq: 705, chunkIndex: 1)])
+        #expect(reassembler.hasStuckIncompleteFrame(thresholdNs: 180_000_000, nowNs: 290_000_000))
+
+        reassembler.dropOlderThan(710)
+        #expect(reassembler.activeFrameCount == 0)
+    }
 }

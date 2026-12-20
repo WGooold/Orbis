@@ -1386,7 +1386,10 @@ private final class StreamController: @unchecked Sendable {
             let forceIdr = self.forceKeyframePending
             self.forceKeyframePending = false
             self.lastEmitMs = nowMs
-            _ = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr)
+            let ok = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
+            if forceIdr && !ok {
+                self.forceKeyframePending = true
+            }
         }
         self.h264PacerTimer = timer
         timer.resume()
@@ -1719,7 +1722,10 @@ private final class StreamController: @unchecked Sendable {
             lastEmitMs = nowMs
             let forceIdr = forceKeyframePending
             forceKeyframePending = false
-            _ = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr)
+            let ok = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr) ?? false
+            if forceIdr && !ok {
+                forceKeyframePending = true
+            }
             return
         }
 

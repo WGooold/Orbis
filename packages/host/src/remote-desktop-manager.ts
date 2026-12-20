@@ -49,7 +49,7 @@ export const REMOTE_DESKTOP_E2EE_MIN_IN_FLIGHT_BYTES = 960 * 1024;
 export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT_BYTES_CAP = 1_024 * 1024;
 export const REMOTE_DESKTOP_UDP_MIN_IN_FLIGHT_BYTES = 2_560 * 1024;
 export const REMOTE_DESKTOP_MAX_IN_FLIGHT_BYTES_CAP = 8 * 1024 * 1024;
-export const REMOTE_DESKTOP_IN_FLIGHT_STALE_MS = 2_400;
+export const REMOTE_DESKTOP_IN_FLIGHT_STALE_MS = 1_100;
 export const REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS = 180;
 export const MAX_DESKTOP_MCP_IMAGE_BYTES = Math.floor(2.5 * 1024 * 1024);
 export const DEFAULT_DESKTOP_MCP_MAX_DIMENSION = 1568;
@@ -221,6 +221,8 @@ interface ActiveDesktopSession {
   lastUdpMoveSeq?: number | undefined;
   inFlightFrames: InFlightFrameEntry[];
   lastAckedSeq: number;
+  lastKeyframeSentSeq?: number | undefined;
+  lastKeyframeSentAtMs?: number | undefined;
   needsKeyframe: boolean;
   consecutivePliCount: number;
   sentFrames: number;
@@ -785,11 +787,19 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const session = this.#sessions.get(deviceId);
     if (!session) return;
     session.udp?.refreshCandidates();
+    if (session.transportMode === "udp_p2p" && session.udp?.isActive) {
+      // Dedicated UDP P2P media socket is already active and independent of DeviceLink (`relay`/`p2p`/`lan`):
+      // never reset ABR bitrate or force an unrequested 4K IDR burst on background DeviceLink churn.
+      this.#sendStateToDevice(deviceId, session, undefined, undefined, true);
+      return;
+    }
     session.udp?.punchCandidates(session.remoteUdpCandidates, {
       natKind: session.remoteUdpNatKind,
       portDelta: session.remoteUdpPortDelta,
     });
-    const isDirect = session.transportMode === "udp_p2p" || nextPath === "lan" || nextPath === "p2p";
+    // Only physical LAN WebSocket (`nextPath === "lan"`) gets unlocked 4K/60Mbps E2EE ceiling;
+    // ADR-0122 KCP (`nextPath === "p2p"`) stays on the 1 MiB-safe E2EE profile until UDP P2P media activates.
+    const isDirect = nextPath === "lan";
     const profile = selectDesktopStreamProfile({
       quality: session.quality,
       isDirectPath: isDirect,
@@ -1047,6 +1057,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.lastConfiguredFps = directProfile.maxFps;
             session.baselineMinRttMs = undefined;
             session.lastCongestedAtMs = -Infinity;
+            session.lastKeyframeSentSeq = undefined;
+            session.lastKeyframeSentAtMs = undefined;
             session.needsKeyframe = true;
             session.consecutivePliCount = 0;
             if (this.#sessions.get(deviceId) === session) {
@@ -1120,6 +1132,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.lastConfiguredFps = fallbackProfile.maxFps;
             session.baselineMinRttMs = undefined;
             session.lastCongestedAtMs = -Infinity;
+            session.lastKeyframeSentSeq = undefined;
+            session.lastKeyframeSentAtMs = undefined;
             session.needsKeyframe = true;
             session.consecutivePliCount = 0;
             void this.#reconfigureHelperForActiveSessions(true);
@@ -1422,13 +1436,54 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
     const now = this.#now();
     if (ack.requestKeyframe === true) {
-      session.consecutivePliCount += 1;
+      // Touch only peer control liveness — NEVER call `noteFrameAck` on undecoded PLI frames,
+      // otherwise dropped UDP IDR bursts get falsely marked as delivered!
       session.udp?.touchLiveness();
-      session.udp?.noteFrameAck(ack.lastSeq);
-    } else {
-      session.consecutivePliCount = 0;
-      session.udp?.noteFrameAck(ack.lastSeq);
+      // Break in-flight window stalls immediately: the client discarded broken-GOP frames up to `ack.lastSeq`.
+      session.inFlightFrames.length = 0;
+
+      // Suppress duplicate back-to-back IDR stacking if a newer IDR (`seq > ack.lastSeq`) is already flying on the wire:
+      // a PLI carrying `lastSeq < lastKeyframeSentSeq` within `idrDedupMs` was triggered before that IDR arrived!
+      const idrDedupMs = Math.min(260, Math.max(90, Math.round((session.baselineMinRttMs ?? 45) * 1.5)));
+      const newerKeyframeInFlight =
+        session.lastKeyframeSentSeq !== undefined &&
+        ack.lastSeq < session.lastKeyframeSentSeq &&
+        (Boolean(session.udp?.hasQueuedKeyframe()) || now - (session.lastKeyframeSentAtMs ?? -Infinity) < idrDedupMs);
+
+      if (newerKeyframeInFlight) {
+        return;
+      }
+
+      session.consecutivePliCount += 1;
+      session.needsKeyframe = true;
+      this.#requestHelperKeyframe(now, session.consecutivePliCount <= 2);
+
+      // Never ramp ABR bitrate UP on an undecoded PLI! On repeated PLIs, gently trim bitrate so the
+      // recovery IDR shrinks to clear narrow WAN / Wi-Fi upload bottlenecks without tail-drop loops.
+      if (session.consecutivePliCount >= 2 && now - session.lastCongestedAtMs >= 600) {
+        const isUdp = session.transportMode === "udp_p2p" && Boolean(session.udp?.isActive);
+        const isDirect = isUdp || this.#transport?.getDevicePath?.(session.deviceId) === "lan";
+        const rawFloor =
+          session.quality === "sharp"
+            ? (isDirect ? 2_500 : 1_200)
+            : session.quality === "fluency"
+              ? (isDirect ? 1_200 : 600)
+              : (isDirect ? 1_500 : 800);
+        const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, rawFloor);
+        const trimmed = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.8));
+        session.lastCongestedAtMs = now;
+        if (trimmed < session.currentBitrateKbps) {
+          session.currentBitrateKbps = trimmed;
+          session.lastConfiguredBitrateKbps = trimmed;
+          session.lastAdaptedAtMs = now;
+          void this.#helper.configureStream({ bitrateKbps: trimmed }).catch(() => {});
+        }
+      }
+      return;
     }
+
+    session.consecutivePliCount = 0;
+    session.udp?.noteFrameAck(ack.lastSeq);
 
     let measuredRttMs: number | undefined;
     const remaining: InFlightFrameEntry[] = [];
@@ -1447,11 +1502,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     const maxInFlight = this.#maxInFlightFor(session);
-    if (ack.requestKeyframe === true || (session.needsKeyframe && session.inFlightFrames.length < maxInFlight)) {
-      if (ack.requestKeyframe === true) {
-        session.needsKeyframe = true;
-      }
-      this.#requestHelperKeyframe(now, ack.requestKeyframe === true && session.consecutivePliCount <= 2);
+    if (session.needsKeyframe && session.inFlightFrames.length < maxInFlight) {
+      this.#requestHelperKeyframe(now, false);
     }
 
     this.#adaptQualityOnAck(session, ack, measuredRttMs, now);
@@ -1676,17 +1728,37 @@ export class RemoteDesktopManager implements DesktopMcpController {
     return Math.min(maxCap, Math.max(minFloor, bdpBytes));
   }
 
+  #inFlightStaleMsFor(session: ActiveDesktopSession): number {
+    const isUdp = session.transportMode === "udp_p2p" && Boolean(session.udp?.isActive);
+    if (!isUdp) {
+      return REMOTE_DESKTOP_IN_FLIGHT_STALE_MS;
+    }
+    const rttGuessMs = session.baselineMinRttMs ?? 70;
+    return Math.min(
+      REMOTE_DESKTOP_IN_FLIGHT_STALE_MS,
+      Math.max(480, Math.round(rttGuessMs * 4 + 220)),
+    );
+  }
+
   #pruneStaleInFlight(session: ActiveDesktopSession, now: number): void {
     if (session.inFlightFrames.length === 0) return;
+    const staleThresholdMs = this.#inFlightStaleMsFor(session);
     let firstFreshIdx = 0;
     while (
       firstFreshIdx < session.inFlightFrames.length &&
-      now - session.inFlightFrames[firstFreshIdx]!.sentAtMs > REMOTE_DESKTOP_IN_FLIGHT_STALE_MS
+      now - session.inFlightFrames[firstFreshIdx]!.sentAtMs > staleThresholdMs
     ) {
       firstFreshIdx += 1;
     }
     if (firstFreshIdx > 0) {
       session.inFlightFrames.splice(0, firstFreshIdx);
+      if (session.codec === "h264") {
+        session.needsKeyframe = true;
+        // Auto-rekey when the tail frame before a motionless screen timed out without ACK (`remote-control` rule).
+        if (session.inFlightFrames.length === 0) {
+          this.#requestHelperKeyframe(now);
+        }
+      }
     }
   }
 
@@ -1752,8 +1824,18 @@ export class RemoteDesktopManager implements DesktopMcpController {
     decoded: RemoteDesktopMediaFrame,
     now: number,
   ): void {
-    const creditAvailable = this.#hasFlightCredit(session, rawOrbdFrame.byteLength, now);
+    let creditAvailable = this.#hasFlightCredit(session, rawOrbdFrame.byteLength, now);
     const isH264Delta = decoded.codec === "h264" && !decoded.keyframe;
+
+    // Never block a needed recovery IDR keyframe behind stale un-ACKed frames whose ACKs were lost!
+    if (!creditAvailable && decoded.keyframe && session.needsKeyframe && session.inFlightFrames.length > 0) {
+      const newestSentAt = session.inFlightFrames[session.inFlightFrames.length - 1]!.sentAtMs;
+      const recoveryGraceMs = Math.max(200, Math.round((session.baselineMinRttMs ?? 50) * 2.5));
+      if (now - newestSentAt >= recoveryGraceMs) {
+        session.inFlightFrames.length = 0;
+        creditAvailable = true;
+      }
+    }
 
     // Never forward an H.264 delta P-frame whose reference chain was broken by a prior drop!
     if (session.needsKeyframe && isH264Delta) {
@@ -1783,8 +1865,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
       Boolean(this.#transport?.canSendBulk(session.deviceId, rawOrbdFrame.byteLength + 96));
 
     if (!rescueKeyframeViaE2ee && session.transportMode === "udp_p2p" && session.udp?.isActive) {
-      if (session.udp.sendMediaFrame(decoded.seq, rawOrbdFrame)) {
+      if (
+        session.udp.sendMediaFrame(decoded.seq, rawOrbdFrame, {
+          keyframe: decoded.keyframe,
+          targetBitrateKbps: session.currentBitrateKbps,
+        })
+      ) {
         session.needsKeyframe = false;
+        if (decoded.keyframe) {
+          session.lastKeyframeSentSeq = decoded.seq;
+          session.lastKeyframeSentAtMs = now;
+        }
         session.sentFrames += 1;
         this.#noteDeliveredFrameActivity(session, rawOrbdFrame.byteLength, decoded.keyframe, now);
         session.inFlightFrames.push({ seq: decoded.seq, sentAtMs: now, bytes: rawOrbdFrame.byteLength });
@@ -1828,6 +1919,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     session.needsKeyframe = false;
+    if (decoded.keyframe) {
+      session.lastKeyframeSentSeq = decoded.seq;
+      session.lastKeyframeSentAtMs = now;
+    }
     session.sentFrames += 1;
     this.#noteDeliveredFrameActivity(session, rawOrbdFrame.byteLength, decoded.keyframe, now);
     session.inFlightFrames.push({ seq: decoded.seq, sentAtMs: now, bytes: rawOrbdFrame.byteLength });

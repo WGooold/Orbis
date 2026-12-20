@@ -74,9 +74,13 @@ internal const val ORBU_KIND_CONTROL_ACK = 0x07
 internal const val ORBU_KIND_KCP = 0x08
 internal const val ORBU_CONTROL_FLAG_REQUIRES_ACK = 0x01
 internal const val ORBU_MAX_NACK_ENTRIES = 16
-internal const val ORBU_MAX_CHUNK_RETRANSMITS = 3
+internal const val ORBU_MAX_CHUNK_RETRANSMITS = 4
 internal const val REMOTE_DESKTOP_UDP_CLIENT_STALL_MS = 1_800L
-internal const val REMOTE_DESKTOP_UDP_NACK_HOLD_MS = 30L
+internal const val REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_MS = 2_200L
+internal const val REMOTE_DESKTOP_UDP_NACK_HOLD_MS = 35L
+internal const val REMOTE_DESKTOP_UDP_MAX_HELD_FRAMES = 12
+internal const val REMOTE_DESKTOP_UDP_TAIL_NACK_WAIT_MS = 35L
+internal const val REMOTE_DESKTOP_UDP_PARTIAL_TTL_MS = 350L
 private const val ORBU_CONTROL_HEADER_BYTES = 8
 private const val ORBU_MEDIA_HEADER_BYTES = 12
 private const val ORBU_NONCE_BYTES = 12
@@ -1234,11 +1238,14 @@ internal fun decodeOrbuPacket(
 
 internal class OrbuFrameReassembler(
     private val maxActiveFrames: Int = ORBU_MAX_ACTIVE_FRAMES,
+    private val partialTtlMs: Long = REMOTE_DESKTOP_UDP_PARTIAL_TTL_MS,
 ) {
-    private class PartialFrame(val chunkCount: Int) {
+    private class PartialFrame(val chunkCount: Int, val createdAtMs: Long) {
         val chunks = arrayOfNulls<ByteArray>(chunkCount)
         val nackCounts = IntArray(chunkCount)
         val lastNackedAtMs = LongArray(chunkCount) { Long.MIN_VALUE / 2 }
+        var lastChunkAtMs: Long = createdAtMs
+        var keyHint: Boolean? = null
         var highestIdx = -1
         var receivedCount = 0
         var totalBytes = 0
@@ -1260,6 +1267,27 @@ internal class OrbuFrameReassembler(
         latestFrameSeq = -1L
     }
 
+    fun dropOlderThan(frameSeq: Long) = synchronized(lock) {
+        if (active.isEmpty()) return
+        val iter = active.entries.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().key < frameSeq) {
+                iter.remove()
+            }
+        }
+    }
+
+    private fun evictExpiredLocked(nowMs: Long) {
+        if (active.isEmpty()) return
+        val iter = active.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (nowMs - entry.value.createdAtMs > partialTtlMs) {
+                iter.remove()
+            }
+        }
+    }
+
     private fun markCompletedLocked(seq: Long) {
         if (completedSet.add(seq)) {
             completedHistory.addLast(seq)
@@ -1270,9 +1298,13 @@ internal class OrbuFrameReassembler(
         }
     }
 
-    fun offer(chunk: OrbuDecodedPacket.MediaChunk): ByteArray? = synchronized(lock) {
+    fun offer(
+        chunk: OrbuDecodedPacket.MediaChunk,
+        nowMs: Long = System.nanoTime() / 1_000_000L,
+    ): ByteArray? = synchronized(lock) {
         if (chunk.chunkCount < 1 || chunk.chunkIdx !in 0 until chunk.chunkCount) return null
         if (chunk.payload.isEmpty() || chunk.payload.size > REMOTE_DESKTOP_MAX_FRAME_BYTES) return null
+        evictExpiredLocked(nowMs)
         if (chunk.frameSeq in completedSet) return null
 
         if (latestFrameSeq < 0L || chunk.frameSeq > latestFrameSeq) {
@@ -1295,8 +1327,19 @@ internal class OrbuFrameReassembler(
                 val oldestKey = active.keys.firstOrNull() ?: break
                 active.remove(oldestKey)
             }
-            partial = PartialFrame(chunk.chunkCount)
+            partial = PartialFrame(chunk.chunkCount, nowMs)
             active[chunk.frameSeq] = partial
+        }
+        partial.lastChunkAtMs = nowMs
+        if (
+            chunk.chunkIdx == 0 &&
+            chunk.payload.size >= 6 &&
+            chunk.payload[0] == 'O'.code.toByte() &&
+            chunk.payload[1] == 'R'.code.toByte() &&
+            chunk.payload[2] == 'B'.code.toByte() &&
+            chunk.payload[3] == 'D'.code.toByte()
+        ) {
+            partial.keyHint = (chunk.payload[5].toInt() and 0xFF) == 1
         }
 
         if (chunk.chunkIdx > partial.highestIdx) {
@@ -1332,21 +1375,31 @@ internal class OrbuFrameReassembler(
     fun drainPendingNacks(
         nowMs: Long = System.nanoTime() / 1_000_000L,
         minRetryGapMs: Long = 25L,
+        waitingForKeyframe: Boolean = false,
     ): List<OrbuChunkRef> = synchronized(lock) {
+        evictExpiredLocked(nowMs)
         if (active.isEmpty()) return emptyList()
         val out = ArrayList<OrbuChunkRef>()
         for ((seq, partial) in active.entries) {
+            if (waitingForKeyframe && partial.keyHint == false) {
+                continue
+            }
             val missingTotal = partial.chunkCount - partial.receivedCount
             if (missingTotal <= 0) continue
-            val newerArrived = latestFrameSeq > seq && (latestFrameSeq - seq) <= 8L
+            val newerArrived = latestFrameSeq > seq && (latestFrameSeq - seq) <= 12L
             val maxRecoverableMissing = if (partial.chunkCount > 24) {
-                minOf(128, maxOf(24, kotlin.math.ceil(partial.chunkCount * 0.2).toInt()))
+                minOf(192, maxOf(32, kotlin.math.ceil(partial.chunkCount * 0.3).toInt()))
             } else {
-                12
+                16
             }
             if (newerArrived && missingTotal > maxRecoverableMissing) continue
             val tailReceived = partial.chunks[partial.chunkCount - 1] != null
-            val scanLimit = if (newerArrived || tailReceived) partial.chunkCount - 1 else partial.highestIdx - 1
+            val tailStalled = (nowMs - partial.lastChunkAtMs) >= REMOTE_DESKTOP_UDP_TAIL_NACK_WAIT_MS
+            val scanLimit = if (newerArrived || tailReceived || tailStalled) {
+                partial.chunkCount - 1
+            } else {
+                partial.highestIdx - 1
+            }
             if (scanLimit < 0) continue
             for (idx in 0..scanLimit) {
                 if (partial.chunks[idx] != null) continue
@@ -1362,7 +1415,23 @@ internal class OrbuFrameReassembler(
     }
 
     fun hasOlderIncompleteFrame(frameSeq: Long): Boolean = synchronized(lock) {
-        active.keys.any { seq -> seq < frameSeq && (frameSeq - seq) <= 4L }
+        active.keys.any { seq -> seq < frameSeq && (frameSeq - seq) <= REMOTE_DESKTOP_UDP_MAX_HELD_FRAMES.toLong() }
+    }
+
+    fun hasActiveKeyframeInProgress(nowMs: Long = System.nanoTime() / 1_000_000L): Boolean = synchronized(lock) {
+        evictExpiredLocked(nowMs)
+        active.values.any { partial ->
+            val maybeKey = partial.keyHint == true || (partial.keyHint == null && partial.chunkCount >= 4)
+            maybeKey && (nowMs - partial.lastChunkAtMs) < 110L && (nowMs - partial.createdAtMs) < 850L
+        }
+    }
+
+    fun hasStuckIncompleteFrame(
+        thresholdMs: Long,
+        nowMs: Long = System.nanoTime() / 1_000_000L,
+    ): Boolean = synchronized(lock) {
+        evictExpiredLocked(nowMs)
+        active.values.any { partial -> (nowMs - partial.createdAtMs) >= thresholdMs }
     }
 }
 
@@ -1799,6 +1868,7 @@ internal class RemoteDesktopUdpClient(
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val stallTimeoutMs: Long = REMOTE_DESKTOP_UDP_CLIENT_STALL_MS,
     private val steadyKeepaliveTicks: Int = 2,
+    private val isWaitingForKeyframeProvider: () -> Boolean = { false },
 ) {
     private data class HeldMediaFrame(
         val frame: RemoteDesktopMediaFrame,
@@ -1807,7 +1877,7 @@ internal class RemoteDesktopUdpClient(
 
     private val lock = Any()
     private val holdLock = Any()
-    private val heldFrames = ArrayList<HeldMediaFrame>(2)
+    private val heldFrames = ArrayList<HeldMediaFrame>(REMOTE_DESKTOP_UDP_MAX_HELD_FRAMES)
     private val closed = AtomicBoolean(false)
     private val signaledActive = AtomicBoolean(false)
     private val reassembler = OrbuFrameReassembler(ORBU_MAX_ACTIVE_FRAMES)
@@ -1837,10 +1907,25 @@ internal class RemoteDesktopUdpClient(
     @Volatile private var verifiedPeer: SocketAddress? = null
     @Volatile private var verifiedSocket: DatagramSocket? = null
     @Volatile private var lastInboundMs: Long = 0L
+    @Volatile private var lastMediaInboundMs: Long = 0L
+    @Volatile private var latestRttMs: Int = 35
     @Volatile private var activeOfferSignature: String? = null
     private var receiveJob: Job? = null
     private var overlayReceiveJob: Job? = null
     private var probeJob: Job? = null
+    private var recoveryJob: Job? = null
+
+    private fun currentReorderHoldMs(): Long =
+        (latestRttMs.toLong() * 3L / 2L + 20L).coerceIn(REMOTE_DESKTOP_UDP_NACK_HOLD_MS, 115L)
+
+    private fun currentNackRetryGapMs(): Long =
+        latestRttMs.toLong().coerceIn(25L, 100L)
+
+    fun hasActiveKeyframeInProgress(): Boolean =
+        reassembler.hasActiveKeyframeInProgress(monoMs())
+
+    fun hasStuckIncompleteFrame(thresholdMs: Long): Boolean =
+        reassembler.hasStuckIncompleteFrame(thresholdMs, monoMs())
 
     private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 
@@ -2035,8 +2120,23 @@ internal class RemoteDesktopUdpClient(
             }
             flushAllHeldFrames()
             reassembler.clear()
+            lastMediaInboundMs = 0L
             probeJob?.cancel()
+            recoveryJob?.cancel()
             val currentSock = socket ?: return
+            recoveryJob = scope.launch(Dispatchers.IO) {
+                while (isActive && !closed.get() && !currentSock.isClosed) {
+                    delay(25L)
+                    val now = monoMs()
+                    flushExpiredHeldFrames(now)
+                    val peer = verifiedPeer
+                    val key = sessionKeyBytes
+                    if (peer != null && key != null && signaledActive.get()) {
+                        val activeSock = verifiedSocket?.takeIf { !it.isClosed } ?: currentSock
+                        sendNackIfNeeded(activeSock, peer, key, now)
+                    }
+                }
+            }
             val filteredCandidates = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback = true, maxCount = 16)
             probeJob = scope.launch(Dispatchers.IO) {
                 val resolved = filteredCandidates.mapNotNull { cand ->
@@ -2074,13 +2174,16 @@ internal class RemoteDesktopUdpClient(
                     val now = monoMs()
                     flushExpiredHeldFrames(now)
 
-                    // Fast 900ms client stall watchdog when Wi-Fi drops mid-stream
-                    if (
-                        signaledActive.get() &&
-                        lastInboundMs > 0L &&
-                        now - lastInboundMs >= stallTimeoutMs
-                    ) {
+                    // Fast client stall watchdog (all packets lost) + asymmetric media-blackhole watchdog
+                    // (60B PONGs keep arriving, yet 1200B video chunks are blackholed while awaiting a keyframe).
+                    val totalSilenceStall = lastInboundMs > 0L && now - lastInboundMs >= stallTimeoutMs
+                    val mediaBlackholeStall =
+                        isWaitingForKeyframeProvider() &&
+                            lastMediaInboundMs > 0L &&
+                            (now - lastMediaInboundMs) >= maxOf(stallTimeoutMs, REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_MS)
+                    if (signaledActive.get() && (totalSilenceStall || mediaBlackholeStall)) {
                         verifiedPeer = null
+                        lastMediaInboundMs = 0L
                         if (signaledActive.compareAndSet(true, false)) {
                             onUdpInactive()
                         }
@@ -2289,7 +2392,11 @@ internal class RemoteDesktopUdpClient(
 
     private fun sendNackIfNeeded(sock: DatagramSocket, peerAddress: SocketAddress, key: ByteArray, nowMs: Long) {
         val tok = tokenBytes ?: return
-        val missing = reassembler.drainPendingNacks(nowMs = nowMs)
+        val missing = reassembler.drainPendingNacks(
+            nowMs = nowMs,
+            minRetryGapMs = currentNackRetryGapMs(),
+            waitingForKeyframe = isWaitingForKeyframeProvider(),
+        )
         if (missing.isEmpty()) return
         val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, missing) }.getOrNull() ?: return
         val dest = verifiedPeer ?: peerAddress
@@ -2299,11 +2406,36 @@ internal class RemoteDesktopUdpClient(
     }
 
     private fun deliverOrderedMediaFrame(frame: RemoteDesktopMediaFrame, nowMs: Long) {
+        if (frame.keyframe) {
+            reassembler.dropOlderThan(frame.seq)
+        }
         flushExpiredHeldFrames(nowMs)
-        val toEmit = ArrayList<RemoteDesktopMediaFrame>(3)
+        val toEmit = ArrayList<RemoteDesktopMediaFrame>(4)
         synchronized(holdLock) {
-            if (!frame.keyframe && reassembler.hasOlderIncompleteFrame(frame.seq)) {
-                if (heldFrames.size >= 2) {
+            if (frame.keyframe) {
+                // Keyframe starts a clean GOP: drop superseded older held delta frames instead of emitting broken gaps!
+                val iter = heldFrames.iterator()
+                while (iter.hasNext()) {
+                    val item = iter.next()
+                    if (item.frame.seq <= frame.seq) {
+                        iter.remove()
+                    } else {
+                        break
+                    }
+                }
+                toEmit.add(frame)
+                val postIter = heldFrames.iterator()
+                while (postIter.hasNext()) {
+                    val next = postIter.next()
+                    if (!reassembler.hasOlderIncompleteFrame(next.frame.seq)) {
+                        postIter.remove()
+                        toEmit.add(next.frame)
+                    } else {
+                        break
+                    }
+                }
+            } else if (reassembler.hasOlderIncompleteFrame(frame.seq)) {
+                if (heldFrames.size >= REMOTE_DESKTOP_UDP_MAX_HELD_FRAMES) {
                     toEmit.add(heldFrames.removeAt(0).frame)
                 }
                 heldFrames.add(HeldMediaFrame(frame, nowMs))
@@ -2340,13 +2472,14 @@ internal class RemoteDesktopUdpClient(
     }
 
     private fun flushExpiredHeldFrames(nowMs: Long) {
+        val holdLimitMs = currentReorderHoldMs()
         val expired: List<RemoteDesktopMediaFrame> = synchronized(holdLock) {
             if (heldFrames.isEmpty()) return
             val out = ArrayList<RemoteDesktopMediaFrame>(heldFrames.size)
             val iter = heldFrames.iterator()
             while (iter.hasNext()) {
                 val item = iter.next()
-                if (nowMs - item.storedAtMs >= REMOTE_DESKTOP_UDP_NACK_HOLD_MS) {
+                if (nowMs - item.storedAtMs >= holdLimitMs) {
                     iter.remove()
                     out.add(item.frame)
                 } else {
@@ -2430,6 +2563,7 @@ internal class RemoteDesktopUdpClient(
                                     val sentAt = probeSentAtMs.remove(echoedSeq)
                                     if (sentAt != null) {
                                         val rtt = (now - sentAt).coerceIn(0L, 9_999L).toInt()
+                                        latestRttMs = rtt.coerceIn(1, 1_000)
                                         onRttMs(rtt)
                                     }
                                 }
@@ -2455,14 +2589,16 @@ internal class RemoteDesktopUdpClient(
                     }
                     is OrbuDecodedPacket.DirectControl -> Unit
                     is OrbuDecodedPacket.MediaChunk -> {
+                        lastMediaInboundMs = now
                         noteVerifiedInbound(sock, packet.socketAddress, now)
-                        val assembled = reassembler.offer(decoded)
+                        val assembled = reassembler.offer(decoded, now)
                         sendNackIfNeeded(sock, packet.socketAddress, key, now)
                         val bytes = assembled ?: continue
                         val frame = runCatching { decodeRemoteDesktopMediaFrame(bytes) }.getOrNull() ?: continue
                         deliverOrderedMediaFrame(frame, now)
                     }
                     is OrbuDecodedPacket.Audio -> {
+                        lastMediaInboundMs = now
                         noteVerifiedInbound(sock, packet.socketAddress, now)
                         val audio = runCatching { decodeRemoteDesktopAudioPacket(decoded.orbaPayload) }.getOrNull() ?: continue
                         onAudioPacket(audio)
@@ -2486,6 +2622,8 @@ internal class RemoteDesktopUdpClient(
         synchronized(lock) {
             probeJob?.cancel()
             probeJob = null
+            recoveryJob?.cancel()
+            recoveryJob = null
             receiveJob?.cancel()
             receiveJob = null
             overlayReceiveJob?.cancel()
@@ -2572,6 +2710,10 @@ internal class RemoteDesktopDecoder(
     }
     private val closed = AtomicBoolean(false)
     private val queuedTasks = AtomicInteger(0)
+    private val awaitingKeyframeFlag = AtomicBoolean(true)
+
+    val isAwaitingKeyframe: Boolean
+        get() = awaitingKeyframeFlag.get()
 
     // Decoder thread-confined state:
     private var activeSessionId: String? = null
@@ -2584,7 +2726,12 @@ internal class RemoteDesktopDecoder(
     private var pendingSurfaceKeyframe: RemoteDesktopMediaFrame? = null
     private var configuredSps: ByteArray? = null
     private var configuredPps: ByteArray? = null
-    private var waitingForKeyframe = true
+    private var waitingForKeyframe: Boolean = true
+        set(value) {
+            field = value
+            awaitingKeyframeFlag.set(value)
+        }
+    private var consecutiveUnrenderedKeyframes = 0
     private var lastProcessedSeq = -1L
     private var lastDecodedH264Seq = -1L
     private var hadJpegBitmap = false
@@ -2725,6 +2872,7 @@ internal class RemoteDesktopDecoder(
             }.getOrNull()
             val decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
             if (bitmap != null) {
+                waitingForKeyframe = false
                 hadJpegBitmap = true
                 onVideoGeometry(bitmap.width, bitmap.height, "jpeg")
                 onJpegFrame(bitmap.asImageBitmap())
@@ -2797,6 +2945,20 @@ internal class RemoteDesktopDecoder(
             }
 
             val rendered = drainOutputBuffers(codec)
+            if (!rendered && frame.keyframe) {
+                consecutiveUnrenderedKeyframes += 1
+                if (consecutiveUnrenderedKeyframes >= 2) {
+                    // Hardware VPU accepted 2 consecutive IDR keyframes with 0 output buffers: force clean codec rebuild!
+                    consecutiveUnrenderedKeyframes = 0
+                    releaseCodecInternal()
+                    waitingForKeyframe = true
+                    lastDecodedH264Seq = -1L
+                    onFrameAck(sessionId, frame.seq, 0.0, true, false)
+                    return
+                }
+            } else if (rendered) {
+                consecutiveUnrenderedKeyframes = 0
+            }
             waitingForKeyframe = false
             lastDecodedH264Seq = frame.seq
             if (rendered && hadJpegBitmap) {
@@ -3949,7 +4111,7 @@ internal class RemoteDesktopController(
                     decodeMs = decodeMs,
                     requestKeyframe = reqKeyframe.takeIf { it },
                 ),
-                reliable = false,
+                reliable = reqKeyframe,
             )
         },
     )
@@ -4083,6 +4245,7 @@ internal class RemoteDesktopController(
             relayUrl = relayUrlProvider(),
             bindPhysicalSocket = bindPhysicalSocket,
             resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
+            isWaitingForKeyframeProvider = { decoder.isAwaitingKeyframe },
             onSrflxUpdated = { cands, natKind, portDelta ->
                 if (
                     mutableUi.value.sessionId == sessionId &&
@@ -4154,26 +4317,37 @@ internal class RemoteDesktopController(
         }
 
         telemetryJob = scope.launch(Dispatchers.IO) {
-            // Fast first-frame keyframe watchdog: if initial IDR or UDP upgrade IDR was lost on a
-            // motionless desktop, reliably pull a fresh IDR over `ctl` every 500ms until first paint!
+            // Continuous full-session IDR & stuck-reassembly self-healing watchdog (modeled after `remote-control`
+            // & `nnDesk` `ViewerIdrRecoveryState`): covers BOTH initial first-paint AND mid-stream lost-IDR /
+            // motionless-screen stalls over reliable `ctl`, pausing repeats while an IDR burst is actively arriving!
             launch {
-                var attempts = 0
-                while (isActive && attempts < 16) {
-                    delay(500L)
+                var lastPliAtMs = 0L
+                while (isActive && mutableUi.value.sessionId == sessionId) {
+                    delay(180L)
                     val cur = mutableUi.value
-                    if (cur.sessionId != sessionId || cur.streaming || !cur.connecting) break
-                    if (startDispatchedSessionId == sessionId && isReady()) {
-                        attempts += 1
-                        val kfReqId = connectionRequestId()
-                        trackedRequestIds.add(kfReqId)
-                        sendControl(
-                            buildHostDesktopConfigurePayload(
-                                sessionId = sessionId,
-                                requestId = kfReqId,
-                                requestKeyframe = true,
-                            ),
-                        )
-                    }
+                    if (cur.sessionId != sessionId) break
+                    if (startDispatchedSessionId != sessionId || !isReady()) continue
+                    val rttGuess = (cur.rttMs ?: 45).coerceIn(15, 400)
+                    val stuckThresholdMs = maxOf(180L, rttGuess * 2L + 60L)
+                    val needsRecoveryIdr =
+                        (!cur.streaming && cur.connecting) ||
+                            decoder.isAwaitingKeyframe ||
+                            (udpClient?.hasStuckIncompleteFrame(stuckThresholdMs) == true)
+                    if (!needsRecoveryIdr) continue
+                    if (udpClient?.hasActiveKeyframeInProgress() == true) continue
+                    val repeatIntervalMs = maxOf(280L, rttGuess * 2L)
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    if (nowElapsed - lastPliAtMs < repeatIntervalMs) continue
+                    lastPliAtMs = nowElapsed
+                    val kfReqId = connectionRequestId()
+                    trackedRequestIds.add(kfReqId)
+                    sendControl(
+                        buildHostDesktopConfigurePayload(
+                            sessionId = sessionId,
+                            requestId = kfReqId,
+                            requestKeyframe = true,
+                        ),
+                    )
                 }
             }
             var tick = 0

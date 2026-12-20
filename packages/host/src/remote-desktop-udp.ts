@@ -47,11 +47,13 @@ export const REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES =
 export const REMOTE_DESKTOP_UDP_MAX_CHUNKS = 4095;
 export const REMOTE_DESKTOP_UDP_RETRANSMIT_CACHE_CHUNKS = 2048;
 export const REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS = 48;
-export const REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS = 64;
+export const REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS = 48;
+export const REMOTE_DESKTOP_UDP_WAN_PACER_THRESHOLD_CHUNKS = 16;
 export const REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES = 16;
-export const REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS = 3;
+export const REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS = 4;
 export const DEFAULT_REMOTE_DESKTOP_UDP_LIVENESS_TIMEOUT_MS = 4_000;
 export const DEFAULT_REMOTE_DESKTOP_UDP_STALL_TIMEOUT_MS = 1_200;
+export const DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS = 1_500;
 export const REMOTE_DESKTOP_UDP_STALL_MIN_UNACKED_FRAMES = 4;
 export const REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS = 16;
 export const DEFAULT_REMOTE_DESKTOP_STUN_TIMEOUT_MS = 180;
@@ -1554,8 +1556,11 @@ export class RemoteDesktopUdpTransport {
     chunkIndex: number;
     chunkCount: number;
     slice: Uint8Array;
+    isKeyframe: boolean;
   }> = [];
   #paceTimer: ReturnType<typeof setTimeout> | undefined;
+  #paceBatchChunks = REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS;
+  #paceIntervalMs = 1;
   #retransmittedChunks = 0;
   #sentPunchPackets = 0;
 
@@ -1578,6 +1583,7 @@ export class RemoteDesktopUdpTransport {
   #closed = false;
   #packetCounter = 0n;
   #lastVerifiedAt = 0;
+  #lastMediaProgressAt = 0;
   #firstUdpFrameSeq: number | null = null;
   #lastUdpAckedSeq = -1;
   #watchdogTimer: ReturnType<typeof setInterval> | undefined;
@@ -1879,8 +1885,15 @@ export class RemoteDesktopUdpTransport {
   }
 
   /**
-   * Notifies the UDP transport that the client acknowledged frames up to `lastSeq` on `ctl`.
-   * Clears acknowledged UDP frames from the stall tracker and refreshes UDP liveness.
+   * Returns true while chunks of an IDR keyframe are still queued in the micro-pacer awaiting transmission.
+   */
+  hasQueuedKeyframe(): boolean {
+    return this.#pendingPacedChunks.some((item) => item.isKeyframe);
+  }
+
+  /**
+   * Notifies the UDP transport that the client decoded frames up to `lastSeq`.
+   * Clears acknowledged UDP frames from the stall tracker and refreshes both peer and media-progress liveness.
    */
   noteFrameAck(lastSeq: number): void {
     if (!this.#active || this.#closed) return;
@@ -1891,7 +1904,9 @@ export class RemoteDesktopUdpTransport {
     }
     if (this.#firstUdpFrameSeq !== null && lastSeq >= this.#firstUdpFrameSeq && lastSeq > this.#lastUdpAckedSeq) {
       this.#lastUdpAckedSeq = lastSeq;
-      this.#lastVerifiedAt = this.#now();
+      const now = this.#now();
+      this.#lastVerifiedAt = now;
+      this.#lastMediaProgressAt = now;
     }
   }
 
@@ -1943,8 +1958,28 @@ export class RemoteDesktopUdpTransport {
     return true;
   }
 
+  #isFastLanPeer(address: string): boolean {
+    const clean = address.trim().toLowerCase();
+    if (clean === "127.0.0.1" || clean === "::1" || clean.startsWith("127.")) {
+      return true;
+    }
+    if (clean.includes(":")) {
+      return false;
+    }
+    const parts = clean.split(".");
+    if (parts.length !== 4) return false;
+    const a = Number(parts[0]);
+    const b = Number(parts[1]);
+    // Physical RFC1918 LAN/Campus-L3 uses fast burst pacing; WAN `srflx`, IPv6, and Tailscale CGNAT pace smoothly.
+    if (a === 192 && b === 168) return true;
+    if (a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
   #scheduleNextPacedBatch(): void {
     if (this.#paceTimer !== undefined || this.#pendingPacedChunks.length === 0 || this.#closed) return;
+    const delayMs = this.#paceIntervalMs;
     const timer = setTimeout(() => {
       this.#paceTimer = undefined;
       if (this.#closed || !this.isActive || !this.#peer) {
@@ -1952,7 +1987,7 @@ export class RemoteDesktopUdpTransport {
         return;
       }
       const peer = this.#peer;
-      const batch = Math.min(REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS, this.#pendingPacedChunks.length);
+      const batch = Math.min(this.#paceBatchChunks, this.#pendingPacedChunks.length);
       for (let i = 0; i < batch; i += 1) {
         const item = this.#pendingPacedChunks.shift()!;
         if (!this.#sendEncryptedMediaChunk(item.frameSeq, item.chunkIndex, item.chunkCount, item.slice, peer)) {
@@ -1963,7 +1998,7 @@ export class RemoteDesktopUdpTransport {
       if (this.#pendingPacedChunks.length > 0) {
         this.#scheduleNextPacedBatch();
       }
-    }, 1);
+    }, delayMs);
     timer.unref?.();
     this.#paceTimer = timer;
   }
@@ -2030,16 +2065,42 @@ export class RemoteDesktopUdpTransport {
   /**
    * Encrypts and transmits an `"ORBD"` frame over UDP P2P in <= 1200-byte MTU-safe chunks
    * (12-bit chunking up to 4095 chunks / ~4.5 MiB), caching recent slices in a 2048-chunk ring
-   * buffer for 1-RTT NACK retransmission, and pacing large 4K IDR bursts across 1ms micro-batches
-   * so shallow home-router / Wi-Fi queues never overflow.
+   * buffer for 1-RTT NACK retransmission, preempting stale delta chunks when a fresh IDR keyframe
+   * arrives, and adapting pacing bursts to LAN vs WAN target bitrate so home-router / 5G upload
+   * queues never tail-drop large IDR keyframes.
    */
-  sendMediaFrame(frameSeq: number, rawOrbdPayload: Uint8Array): boolean {
+  sendMediaFrame(
+    frameSeq: number,
+    rawOrbdPayload: Uint8Array,
+    options?: { keyframe?: boolean; targetBitrateKbps?: number },
+  ): boolean {
     if (!this.isActive || !this.checkLiveness()) return false;
-    // Drain any prior frame's trailing micro-batch before starting `frameSeq` so frames never reorder.
-    if (!this.#flushPendingPacedChunks()) return false;
-    const peer = this.#peer!;
     if (rawOrbdPayload.byteLength < 1) return false;
 
+    const isKeyframe =
+      options?.keyframe ??
+      (rawOrbdPayload.byteLength >= 6 &&
+        rawOrbdPayload[0] === 0x4f &&
+        rawOrbdPayload[1] === 0x52 &&
+        rawOrbdPayload[2] === 0x42 &&
+        rawOrbdPayload[3] === 0x44 &&
+        rawOrbdPayload[5] === 1);
+
+    if (isKeyframe && this.#pendingPacedChunks.length > 0) {
+      // A fresh IDR keyframe supersedes any unsent paced chunks from older frames: drop them before the wire!
+      const droppedSeqs = new Set<number>();
+      for (const item of this.#pendingPacedChunks) {
+        if (item.frameSeq < frameSeq) droppedSeqs.add(item.frameSeq);
+      }
+      this.#clearPendingPacer();
+      for (const staleSeq of droppedSeqs) {
+        this.#unackedUdpFrames.delete(staleSeq);
+      }
+    } else if (!this.#flushPendingPacedChunks()) {
+      return false;
+    }
+
+    const peer = this.#peer!;
     const chunkCount = Math.ceil(rawOrbdPayload.byteLength / REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES);
     if (chunkCount < 1 || chunkCount > REMOTE_DESKTOP_UDP_MAX_CHUNKS) {
       return false;
@@ -2049,10 +2110,25 @@ export class RemoteDesktopUdpTransport {
       this.#firstUdpFrameSeq = frameSeq;
     }
 
-    const useMicroPacer =
-      this.#options.sendHook === undefined &&
-      chunkCount > REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS;
-    const immediateLimit = useMicroPacer ? REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS : chunkCount;
+    const fastLan = this.#isFastLanPeer(peer.address);
+    const thresholdChunks = fastLan
+      ? REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS
+      : REMOTE_DESKTOP_UDP_WAN_PACER_THRESHOLD_CHUNKS;
+    if (fastLan) {
+      this.#paceBatchChunks = REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS;
+      this.#paceIntervalMs = 1;
+    } else {
+      // Pace WAN / IPv6 / overlay bursts at ~1.65x target bitrate (floor 20 Mbps, cap 180 Mbps) per 2ms tick
+      // so a 200-chunk IDR drains smoothly in ~20-30ms without overflowing 32-64 KB ISP / Wi-Fi upload buffers.
+      const targetKbps = Math.max(4_000, Math.min(100_000, options?.targetBitrateKbps ?? 28_000));
+      const pacingMbps = Math.max(20, Math.min(180, (targetKbps * 1.65) / 1_000));
+      const chunksPer2Ms = Math.round(((pacingMbps * 1_000_000) / 8) * 0.002 / REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES);
+      this.#paceBatchChunks = Math.max(6, Math.min(36, chunksPer2Ms));
+      this.#paceIntervalMs = 2;
+    }
+
+    const useMicroPacer = this.#options.sendHook === undefined && chunkCount > thresholdChunks;
+    const immediateLimit = useMicroPacer ? thresholdChunks : chunkCount;
 
     for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
       const sliceStart = chunkIndex * REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
@@ -2074,6 +2150,7 @@ export class RemoteDesktopUdpTransport {
           chunkIndex,
           chunkCount,
           slice: ownedSlice,
+          isKeyframe,
         });
       }
     }
@@ -2298,7 +2375,11 @@ export class RemoteDesktopUdpTransport {
     }
   }
 
-  /** Evaluates both 4s idle liveness and sub-400ms active-stream stall failover immediately. */
+  /**
+   * Evaluates 4s idle liveness, fast active-stream stall failover, and asymmetric media-blackhole
+   * failover (when 60B PING/mouse packets still arrive from the client, but 1200B outbound video
+   * datagrams are blackholed/dropped so decoded media ACKs stop advancing).
+   */
   checkLiveness(): boolean {
     if (!this.#active || this.#closed) return false;
     const now = this.#now();
@@ -2306,14 +2387,26 @@ export class RemoteDesktopUdpTransport {
       this.#triggerFallback("liveness_timeout");
       return false;
     }
-    if (
-      this.#unackedUdpFrames.size >= REMOTE_DESKTOP_UDP_STALL_MIN_UNACKED_FRAMES &&
-      now - this.#lastVerifiedAt >= this.#stallTimeoutMs
-    ) {
+    if (this.#unackedUdpFrames.size >= 1) {
       const oldestSentAt = this.#unackedUdpFrames.values().next().value;
-      if (oldestSentAt !== undefined && now - oldestSentAt >= this.#stallTimeoutMs) {
-        this.#triggerFallback("liveness_timeout");
-        return false;
+      if (oldestSentAt !== undefined) {
+        const oldestAge = now - oldestSentAt;
+        if (
+          this.#unackedUdpFrames.size >= REMOTE_DESKTOP_UDP_STALL_MIN_UNACKED_FRAMES &&
+          now - this.#lastVerifiedAt >= this.#stallTimeoutMs &&
+          oldestAge >= this.#stallTimeoutMs
+        ) {
+          this.#triggerFallback("liveness_timeout");
+          return false;
+        }
+        const blackholeTimeoutMs = Math.min(
+          this.#livenessTimeoutMs,
+          Math.max(this.#stallTimeoutMs, DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS),
+        );
+        if (oldestAge >= blackholeTimeoutMs && now - this.#lastMediaProgressAt >= blackholeTimeoutMs) {
+          this.#triggerFallback("liveness_timeout");
+          return false;
+        }
       }
     }
     return true;
@@ -3037,6 +3130,9 @@ export class RemoteDesktopUdpTransport {
         this.#peer = { address: cleanAddr, port: rinfo.port, family };
         if (rxSocket) this.#activePeerSocket = rxSocket;
         this.#lastVerifiedAt = now;
+        if (!wasActive || peerChanged) {
+          this.#lastMediaProgressAt = now;
+        }
         this.#active = true;
         this.#clearPunchBurstTimers();
         if (!wasActive || peerChanged) {
@@ -3062,7 +3158,11 @@ export class RemoteDesktopUdpTransport {
       const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
       this.#peer = { address: cleanAddr, port: rinfo.port, family };
       if (rxSocket) this.#activePeerSocket = rxSocket;
-      this.#lastVerifiedAt = this.#now();
+      const nowNack = this.#now();
+      this.#lastVerifiedAt = nowNack;
+      if (!wasActive || peerChanged) {
+        this.#lastMediaProgressAt = nowNack;
+      }
       this.#active = true;
 
       for (const ref of missingRefs) {
@@ -3093,7 +3193,11 @@ export class RemoteDesktopUdpTransport {
       const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
       this.#peer = { address: cleanAddr, port: rinfo.port, family };
       if (rxSocket) this.#activePeerSocket = rxSocket;
-      this.#lastVerifiedAt = this.#now();
+      const nowCtrl = this.#now();
+      this.#lastVerifiedAt = nowCtrl;
+      if (!wasActive || peerChanged) {
+        this.#lastMediaProgressAt = nowCtrl;
+      }
       this.#active = true;
       this.#clearPunchBurstTimers();
 
@@ -3163,6 +3267,9 @@ export class RemoteDesktopUdpTransport {
     this.#peer = { address: cleanAddr, port: rinfo.port, family };
     if (rxSocket) this.#activePeerSocket = rxSocket;
     this.#lastVerifiedAt = now;
+    if (!wasActive || peerChanged) {
+      this.#lastMediaProgressAt = now;
+    }
     this.#active = true;
     this.#clearPunchBurstTimers();
 
@@ -3210,6 +3317,7 @@ export class RemoteDesktopUdpTransport {
     this.#active = false;
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
+    this.#lastMediaProgressAt = 0;
     this.#clearPendingPacer();
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();

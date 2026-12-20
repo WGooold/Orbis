@@ -1501,7 +1501,7 @@ enum RemoteDesktopUdpPacket {
     static let maxChunks = 4095
     static let maxDatagramBytes = 1200
     static let maxNackEntries = 16
-    static let maxChunkRetransmits = 3
+    static let maxChunkRetransmits = 4
 
     struct ChunkRef: Equatable, Hashable, Sendable {
         let frameSeq: UInt32
@@ -1949,6 +1949,9 @@ enum RemoteDesktopUdpPacket {
 }
 
 final class RemoteDesktopUdpReassembler {
+    static let tailNackWaitNs: UInt64 = 35_000_000
+    static let maxHeldFrames: Int = 12
+
     private struct PartialFrame {
         let chunkCount: Int
         var chunks: [Int: Data]
@@ -1957,8 +1960,11 @@ final class RemoteDesktopUdpReassembler {
         var nackCounts: [Int: Int]
         var lastNackedAtNs: [Int: UInt64]
         let createdAtNs: UInt64
+        var lastChunkAtNs: UInt64
+        var keyHint: Bool?
     }
 
+    private let lock = NSLock()
     private let maxInFlightFrames: Int
     private let ttlNs: UInt64
     private var partials: [UInt32: PartialFrame] = [:]
@@ -1966,28 +1972,47 @@ final class RemoteDesktopUdpReassembler {
     private var completedOrder: [UInt32] = []
     private var latestFrameSeq: UInt32?
 
-    init(maxInFlightFrames: Int = 16, ttlNs: UInt64 = 1_500_000_000) {
+    var activeFrameCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return partials.count
+    }
+
+    init(maxInFlightFrames: Int = 16, ttlNs: UInt64 = 350_000_000) {
         self.maxInFlightFrames = max(2, maxInFlightFrames)
         self.ttlNs = ttlNs
     }
 
     func reset() {
+        lock.lock()
+        defer { lock.unlock() }
         partials.removeAll()
         completedRecent.removeAll()
         completedOrder.removeAll()
         latestFrameSeq = nil
     }
 
+    func dropOlderThan(_ frameSeq: UInt32) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !partials.isEmpty else { return }
+        partials = partials.filter { seq, _ in seq >= frameSeq }
+    }
+
     func ingest(
         _ chunk: RemoteDesktopUdpPacket.MediaChunk,
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
     ) -> (frameSeq: UInt32, data: Data)? {
+        lock.lock()
+        defer { lock.unlock() }
         guard chunk.chunkCount >= 1,
               chunk.chunkIndex >= 0,
               chunk.chunkIndex < chunk.chunkCount,
               chunk.payload.count <= remoteDesktopMaxFrameBytes else {
             return nil
         }
+
+        evictExpiredLocked(nowNs: nowNs)
 
         if completedRecent.contains(chunk.frameSeq) {
             return nil
@@ -2001,10 +2026,9 @@ final class RemoteDesktopUdpReassembler {
             latestFrameSeq = chunk.frameSeq
         }
 
-        evictExpired(nowNs: nowNs)
-
         if chunk.chunkCount == 1 {
-            markCompleted(chunk.frameSeq)
+            partials.removeValue(forKey: chunk.frameSeq)
+            markCompletedLocked(chunk.frameSeq)
             return (chunk.frameSeq, chunk.payload)
         }
 
@@ -2015,11 +2039,25 @@ final class RemoteDesktopUdpReassembler {
             highestIndex: -1,
             nackCounts: [:],
             lastNackedAtNs: [:],
-            createdAtNs: nowNs
+            createdAtNs: nowNs,
+            lastChunkAtNs: nowNs,
+            keyHint: nil
         )
         guard entry.chunkCount == chunk.chunkCount else {
             partials.removeValue(forKey: chunk.frameSeq)
             return nil
+        }
+
+        entry.lastChunkAtNs = nowNs
+        if chunk.chunkIndex == 0, chunk.payload.count >= 6 {
+            let pStart = chunk.payload.startIndex
+            if chunk.payload[pStart] == 0x4f,     // 'O'
+               chunk.payload[pStart + 1] == 0x52, // 'R'
+               chunk.payload[pStart + 2] == 0x42, // 'B'
+               chunk.payload[pStart + 3] == 0x44  // 'D'
+            {
+                entry.keyHint = (chunk.payload[pStart + 5] == 1)
+            }
         }
 
         if chunk.chunkIndex > entry.highestIndex {
@@ -2043,7 +2081,7 @@ final class RemoteDesktopUdpReassembler {
                 guard let part = entry.chunks[idx] else { return nil }
                 assembled.append(part)
             }
-            markCompleted(chunk.frameSeq)
+            markCompletedLocked(chunk.frameSeq)
             return (chunk.frameSeq, assembled)
         }
 
@@ -2058,29 +2096,37 @@ final class RemoteDesktopUdpReassembler {
 
     func drainPendingNacks(
         nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
-        minRetryGapNs: UInt64 = 25_000_000
+        minRetryGapNs: UInt64 = 25_000_000,
+        waitingForKeyframe: Bool = false
     ) -> [RemoteDesktopUdpPacket.ChunkRef] {
+        lock.lock()
+        defer { lock.unlock() }
+        evictExpiredLocked(nowNs: nowNs)
         guard !partials.isEmpty else { return [] }
         var out: [RemoteDesktopUdpPacket.ChunkRef] = []
         let sortedKeys = partials.keys.sorted()
         for seq in sortedKeys {
             guard var entry = partials[seq] else { continue }
+            if waitingForKeyframe && entry.keyHint == false {
+                continue
+            }
             let missingTotal = entry.chunkCount - entry.chunks.count
             if missingTotal <= 0 { continue }
             let newerArrived: Bool
-            if let newest = latestFrameSeq, newest > seq, (newest - seq) <= 8 {
+            if let newest = latestFrameSeq, newest > seq, (newest - seq) <= UInt32(Self.maxHeldFrames) {
                 newerArrived = true
             } else {
                 newerArrived = false
             }
             let maxRecoverableMissing = entry.chunkCount > 24
-                ? min(128, max(24, Int((Double(entry.chunkCount) * 0.2).rounded(.up))))
-                : 12
+                ? min(192, max(32, Int((Double(entry.chunkCount) * 0.3).rounded(.up))))
+                : 16
             if newerArrived && missingTotal > maxRecoverableMissing {
                 continue
             }
             let tailReceived = entry.chunks[entry.chunkCount - 1] != nil
-            let scanLimit = (newerArrived || tailReceived) ? (entry.chunkCount - 1) : (entry.highestIndex - 1)
+            let tailStalled = nowNs >= entry.lastChunkAtNs && (nowNs - entry.lastChunkAtNs) >= Self.tailNackWaitNs
+            let scanLimit = (newerArrived || tailReceived || tailStalled) ? (entry.chunkCount - 1) : (entry.highestIndex - 1)
             guard scanLimit >= 0 else { continue }
             var mutated = false
             for idx in 0...scanLimit where entry.chunks[idx] == nil {
@@ -2106,19 +2152,45 @@ final class RemoteDesktopUdpReassembler {
     }
 
     func hasOlderInFlightFrame(before frameSeq: UInt32) -> Bool {
-        partials.keys.contains { seq in
-            seq < frameSeq && (frameSeq - seq) <= 4
+        lock.lock()
+        defer { lock.unlock() }
+        return partials.keys.contains { seq in
+            seq < frameSeq && (frameSeq - seq) <= UInt32(Self.maxHeldFrames)
         }
     }
 
-    private func evictExpired(nowNs: UInt64) {
+    func hasActiveKeyframeInProgress(nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        evictExpiredLocked(nowNs: nowNs)
+        return partials.values.contains { entry in
+            let maybeKey = (entry.keyHint == true) || (entry.keyHint == nil && entry.chunkCount >= 4)
+            let recentChunk = nowNs < entry.lastChunkAtNs || (nowNs - entry.lastChunkAtNs) < 110_000_000
+            let withinWindow = nowNs < entry.createdAtNs || (nowNs - entry.createdAtNs) < 850_000_000
+            return maybeKey && recentChunk && withinWindow
+        }
+    }
+
+    func hasStuckIncompleteFrame(
+        thresholdNs: UInt64,
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        evictExpiredLocked(nowNs: nowNs)
+        return partials.values.contains { entry in
+            nowNs >= entry.createdAtNs && (nowNs - entry.createdAtNs) >= thresholdNs
+        }
+    }
+
+    private func evictExpiredLocked(nowNs: UInt64) {
         guard !partials.isEmpty else { return }
         partials = partials.filter { _, value in
             nowNs < value.createdAtNs || (nowNs - value.createdAtNs) <= ttlNs
         }
     }
 
-    private func markCompleted(_ seq: UInt32) {
+    private func markCompletedLocked(_ seq: UInt32) {
         guard !completedRecent.contains(seq) else { return }
         completedRecent.insert(seq)
         completedOrder.append(seq)
@@ -2406,7 +2478,9 @@ enum RemoteDesktopStunCodec {
 /// - `ORBU kind=5` selective chunk NACK + 30ms reorder buffer + 900ms fast stall detection + `NWPathMonitor` ICE Restart
 final class RemoteDesktopUdpClient {
     private static let clientLivenessTimeoutNs: UInt64 = 1_800_000_000
-    private static let nackReorderHoldNs: UInt64 = 30_000_000
+    private static let mediaBlackholeTimeoutNs: UInt64 = 2_200_000_000
+    private static let baseNackReorderHoldNs: UInt64 = 35_000_000
+    private static let maxHeldFrames: Int = RemoteDesktopUdpReassembler.maxHeldFrames
 
     private struct UdpEndpoint: Equatable {
         let address: String
@@ -2433,6 +2507,7 @@ final class RemoteDesktopUdpClient {
     private var activeOffer: RemoteDesktopUdpOffer?
     private var symmetricKey: SymmetricKey?
     private var pingTimer: DispatchSourceTimer?
+    private var recoveryTimer: DispatchSourceTimer?
     private var pathMonitor: NWPathMonitor?
     private var lastPathSignature: String?
     private var reprobeWorkItem: DispatchWorkItem?
@@ -2447,6 +2522,8 @@ final class RemoteDesktopUdpClient {
     private var nextControlSeq: UInt32 = 1
     private var pendingControlAcks: Set<UInt32> = []
     private var lastInboundAtNs: UInt64 = 0
+    private var lastMediaInboundAtNs: UInt64 = 0
+    private var latestRttMs: Int = 35
     private var heldFrames: [(frame: RemoteDesktopMediaFrame, storedAtNs: UInt64)] = []
     private var markedActive = false
     private var stopped = true
@@ -2458,8 +2535,27 @@ final class RemoteDesktopUdpClient {
     var onRttMs: ((Int) -> Void)?
     var onLocalCandidatesRefreshed: (([RemoteDesktopUdpCandidate], String, Int?) -> Void)?
     var relayUrlProvider: (() -> String?)?
+    var isWaitingForKeyframeProvider: (() -> Bool)?
     var livenessTimeoutNs: UInt64 = clientLivenessTimeoutNs
     var steadyKeepaliveTickInterval: Int = 2
+
+    private func currentReorderHoldNs() -> UInt64 {
+        let holdMs = min(115, max(35, (latestRttMs * 3) / 2 + 20))
+        return max(Self.baseNackReorderHoldNs, UInt64(holdMs) * 1_000_000)
+    }
+
+    private func currentNackRetryGapNs() -> UInt64 {
+        UInt64(min(100, max(25, latestRttMs))) * 1_000_000
+    }
+
+    func hasActiveKeyframeInProgress() -> Bool {
+        reassembler.hasActiveKeyframeInProgress()
+    }
+
+    func hasStuckIncompleteFrame(thresholdMs: Int) -> Bool {
+        let thresholdNs = UInt64(max(50, thresholdMs)) * 1_000_000
+        return reassembler.hasStuckIncompleteFrame(thresholdNs: thresholdNs)
+    }
 
     func connect(offer: RemoteDesktopUdpOffer) {
         queue.async { [weak self] in
@@ -2483,6 +2579,7 @@ final class RemoteDesktopUdpClient {
             self.verifiedPeer = nil
             self.verifiedSockFd = -1
             self.lastInboundAtNs = 0
+            self.lastMediaInboundAtNs = 0
             self.flushAllHeldFrames()
             self.reassembler.reset()
 
@@ -2497,6 +2594,9 @@ final class RemoteDesktopUdpClient {
 
             if self.pingTimer == nil {
                 self.startPingTimer()
+            }
+            if self.recoveryTimer == nil {
+                self.startRecoveryTimer()
             }
             if self.pathMonitor == nil {
                 self.startPathMonitorOnQueue()
@@ -3110,6 +3210,28 @@ final class RemoteDesktopUdpClient {
         monitor.start(queue: queue)
     }
 
+    private func startRecoveryTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            self.flushExpiredHeldFrames(nowNs: nowNs)
+            if self.markedActive, let peer = self.verifiedPeer {
+                let missing = self.reassembler.drainPendingNacks(
+                    nowNs: nowNs,
+                    minRetryGapNs: self.currentNackRetryGapNs(),
+                    waitingForKeyframe: self.isWaitingForKeyframeProvider?() ?? false
+                )
+                if !missing.isEmpty {
+                    self.sendNack(to: peer, missing: missing)
+                }
+            }
+        }
+        recoveryTimer = timer
+        timer.resume()
+    }
+
     private func startPingTimer() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + .milliseconds(120), repeating: .milliseconds(220))
@@ -3118,13 +3240,19 @@ final class RemoteDesktopUdpClient {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             self.flushExpiredHeldFrames(nowNs: nowNs)
 
-            if self.markedActive,
-               self.lastInboundAtNs > 0,
-               nowNs > self.lastInboundAtNs,
-               (nowNs - self.lastInboundAtNs) >= self.livenessTimeoutNs {
+            let totalSilenceStall = self.lastInboundAtNs > 0
+                && nowNs > self.lastInboundAtNs
+                && (nowNs - self.lastInboundAtNs) >= self.livenessTimeoutNs
+            let mediaBlackholeTimeout = max(self.livenessTimeoutNs, Self.mediaBlackholeTimeoutNs)
+            let mediaBlackholeStall = (self.isWaitingForKeyframeProvider?() == true)
+                && self.lastMediaInboundAtNs > 0
+                && nowNs > self.lastMediaInboundAtNs
+                && (nowNs - self.lastMediaInboundAtNs) >= mediaBlackholeTimeout
+            if self.markedActive && (totalSilenceStall || mediaBlackholeStall) {
                 self.markedActive = false
                 self.verifiedPeer = nil
                 self.verifiedSockFd = -1
+                self.lastMediaInboundAtNs = 0
                 self.pingCount = 0
                 self.onActiveChanged?(false)
             }
@@ -3292,6 +3420,7 @@ final class RemoteDesktopUdpClient {
                 if let seq = decoded.clientSeq, seq > 0, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
                     if nowNs >= sentAtNs {
                         let rtt = min(9_999, max(0, Int((nowNs - sentAtNs) / 1_000_000)))
+                        latestRttMs = min(500, max(1, rtt))
                         onRttMs?(rtt)
                     }
                 }
@@ -3335,9 +3464,14 @@ final class RemoteDesktopUdpClient {
               let chunk = try? RemoteDesktopUdpPacket.decodeMediaChunk(data, key: key) else {
             return
         }
+        lastMediaInboundAtNs = nowNs
         noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
         let assembled = reassembler.ingest(chunk, nowNs: nowNs)
-        let missing = reassembler.drainPendingNacks(nowNs: nowNs)
+        let missing = reassembler.drainPendingNacks(
+            nowNs: nowNs,
+            minRetryGapNs: currentNackRetryGapNs(),
+            waitingForKeyframe: isWaitingForKeyframeProvider?() ?? false
+        )
         if !missing.isEmpty {
             sendNack(to: sender, missing: missing)
         }
@@ -3350,8 +3484,19 @@ final class RemoteDesktopUdpClient {
 
     private func deliverOrderedMediaFrame(_ frame: RemoteDesktopMediaFrame, nowNs: UInt64) {
         flushExpiredHeldFrames(nowNs: nowNs)
-        if !frame.keyframe && reassembler.hasOlderInFlightFrame(before: frame.seq) {
-            if heldFrames.count >= 2 {
+        if frame.keyframe {
+            // Fresh IDR keyframe supersedes all older incomplete and held delta P-frames immediately!
+            reassembler.dropOlderThan(frame.seq)
+            heldFrames.removeAll { $0.frame.seq <= frame.seq }
+            onMediaFrame?(frame)
+            while let next = heldFrames.first, !reassembler.hasOlderInFlightFrame(before: next.frame.seq) {
+                heldFrames.removeFirst()
+                onMediaFrame?(next.frame)
+            }
+            return
+        }
+        if reassembler.hasOlderInFlightFrame(before: frame.seq) {
+            if heldFrames.count >= Self.maxHeldFrames {
                 let evicted = heldFrames.removeFirst()
                 onMediaFrame?(evicted.frame)
             }
@@ -3374,8 +3519,9 @@ final class RemoteDesktopUdpClient {
 
     private func flushExpiredHeldFrames(nowNs: UInt64) {
         guard !heldFrames.isEmpty else { return }
+        let holdLimitNs = currentReorderHoldNs()
         while let first = heldFrames.first,
-              nowNs < first.storedAtNs || (nowNs - first.storedAtNs) >= Self.nackReorderHoldNs {
+              nowNs < first.storedAtNs || (nowNs - first.storedAtNs) >= holdLimitNs {
             heldFrames.removeFirst()
             onMediaFrame?(first.frame)
         }
@@ -3438,6 +3584,7 @@ final class RemoteDesktopUdpClient {
         activeOffer = nil
         symmetricKey = nil
         lastInboundAtNs = 0
+        lastMediaInboundAtNs = 0
         advertisedLocalSignature = nil
         pendingStunTx.removeAll()
         pendingControlAcks.removeAll()
@@ -3449,6 +3596,8 @@ final class RemoteDesktopUdpClient {
         lastPathSignature = nil
         pingTimer?.cancel()
         pingTimer = nil
+        recoveryTimer?.cancel()
+        recoveryTimer = nil
         teardownSocketsOnQueue()
         reassembler.reset()
         if wasActive {
@@ -3460,6 +3609,7 @@ final class RemoteDesktopUdpClient {
         reprobeWorkItem?.cancel()
         pathMonitor?.cancel()
         pingTimer?.cancel()
+        recoveryTimer?.cancel()
         readSource4?.cancel()
         readSource6?.cancel()
     }
@@ -3489,14 +3639,28 @@ final class RemoteDesktopVideoDecoder {
     }
 
     private let queue = DispatchQueue(label: "com.orbis.remote-desktop.decode", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private var awaitingKeyframeFlag = true
     private var currentSessionId: String?
     private var lastProcessedSeq: UInt32?
     private var lastDecodedSeq: UInt32?
-    private var awaitingKeyframe = true
+    private var awaitingKeyframe = true {
+        didSet {
+            stateLock.lock()
+            awaitingKeyframeFlag = awaitingKeyframe
+            stateLock.unlock()
+        }
+    }
     private var activeSPS: Data?
     private var activePPS: Data?
     private var formatDescription: CMVideoFormatDescription?
     private var decompressionSession: VTDecompressionSession?
+
+    var isAwaitingKeyframe: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return awaitingKeyframeFlag
+    }
 
     var onDecodedFrame: ((DecodedDesktopFrame) -> Void)?
     var onFrameAck: ((_ sessionId: String, _ lastSeq: Int, _ decodeMs: Double, _ requestKeyframe: Bool) -> Void)?
@@ -4357,6 +4521,8 @@ final class RemoteDesktopController: ObservableObject {
     private var pendingStateReadSentAtMs: [String: Int64] = [:]
     private var lastUdpRttAtMs: Int64 = -1_000_000
     private var telemetryTask: Task<Void, Never>?
+    private var idrWatchdogTask: Task<Void, Never>?
+    private var startDispatchedSessionId: String?
     private var healedControlSessionId: String?
     private var canUseDirectUdpControl: Bool {
         udpDirectActive && (stateSnapshot?.udpOffer?.supportsDirectControl == true)
@@ -4394,7 +4560,7 @@ final class RemoteDesktopController: ObservableObject {
             decodeMs: decodeMs,
             requestKeyframe: requestKeyframe ? true : nil
         )
-        self.dispatchRealtimeControl(ack, reliable: false)
+        self.dispatchRealtimeControl(ack, reliable: requestKeyframe)
     }
     private var pendingClipboardRequests: [String: String] = [:]
     private var clipboardFeedbackTask: Task<Void, Never>?
@@ -4455,6 +4621,10 @@ final class RemoteDesktopController: ObservableObject {
                     requestKeyframe: requestKeyframe
                 )
             }
+        }
+
+        udpClient.isWaitingForKeyframeProvider = { [weak decoder] in
+            decoder?.isAwaitingKeyframe ?? true
         }
 
         udpClient.onMediaFrame = { [weak self] frame in
@@ -4556,6 +4726,7 @@ final class RemoteDesktopController: ObservableObject {
         let chosenDisplay = displayId ?? selectedDisplayId ?? stateSnapshot?.displays.first(where: { $0.isPrimary })?.id ?? stateSnapshot?.displays.first?.id
         let effectiveControl = desiredControlEnabled
         activeSessionId = sessionId
+        startDispatchedSessionId = nil
         healedControlSessionId = nil
         selectedDisplayId = chosenDisplay
         controlEnabled = effectiveControl
@@ -4573,6 +4744,7 @@ final class RemoteDesktopController: ObservableObject {
         pendingStateReadSentAtMs.removeAll()
         lastUdpRttAtMs = -1_000_000
         telemetryTask?.cancel()
+        idrWatchdogTask?.cancel()
         telemetryTask = Task { @MainActor [weak self] in
             var tick = 0
             while !Task.isCancelled {
@@ -4588,6 +4760,35 @@ final class RemoteDesktopController: ObservableObject {
                     self.pendingStateReadSentAtMs[pingReqId] = RemoteDesktopStatsTracker.defaultNowMs()
                     _ = self.send?(buildHostDesktopStateReadMessage(requestId: pingReqId))
                 }
+            }
+        }
+        idrWatchdogTask = Task { @MainActor [weak self] in
+            var lastPliAtMs: Int64 = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled, let self, self.activeSessionId == sessionId else { break }
+                guard self.startDispatchedSessionId == sessionId else { continue }
+                let rttGuess = min(400, max(15, self.rttMs ?? 45))
+                let stuckThresholdMs = max(180, rttGuess * 2 + 60)
+                let needsRecoveryIdr = (!self.isStreaming && self.isStarting)
+                    || self.decoder.isAwaitingKeyframe
+                    || self.udpClient.hasStuckIncompleteFrame(thresholdMs: stuckThresholdMs)
+                guard needsRecoveryIdr else { continue }
+                if self.udpClient.hasActiveKeyframeInProgress() {
+                    continue
+                }
+                let repeatIntervalMs = Int64(max(280, rttGuess * 2))
+                let nowMs = RemoteDesktopStatsTracker.defaultNowMs()
+                if (nowMs - lastPliAtMs) < repeatIntervalMs {
+                    continue
+                }
+                lastPliAtMs = nowMs
+                let kfReqId = "host-desktop:cfg:idr:" + UUID().uuidString
+                _ = self.send?(buildHostDesktopConfigureMessage(
+                    requestId: kfReqId,
+                    sessionId: sessionId,
+                    requestKeyframe: true
+                ))
             }
         }
         latestFrameImage = nil
@@ -4609,7 +4810,13 @@ final class RemoteDesktopController: ObservableObject {
             audioEnabled: audioEnabled
         )
         let ok = send(payload)
-        if !ok {
+        if ok {
+            startDispatchedSessionId = sessionId
+        } else {
+            idrWatchdogTask?.cancel()
+            idrWatchdogTask = nil
+            telemetryTask?.cancel()
+            telemetryTask = nil
             activeSessionId = nil
             isStarting = false
             statusError = L10n.tr("操作未完成，请稍后重试")
@@ -4632,8 +4839,11 @@ final class RemoteDesktopController: ObservableObject {
         moveFlushTask?.cancel()
         moveFlushTask = nil
         ackCoalescer.reset()
+        idrWatchdogTask?.cancel()
+        idrWatchdogTask = nil
         telemetryTask?.cancel()
         telemetryTask = nil
+        startDispatchedSessionId = nil
         statsTracker.reset()
         pendingStateReadSentAtMs.removeAll()
         lastUdpRttAtMs = -1_000_000
@@ -5153,6 +5363,11 @@ final class RemoteDesktopController: ObservableObject {
     func consumeEnded(_ raw: [String: Any]) {
         guard let ended = parseHostDesktopEndedMessage(raw) else { return }
         guard activeSessionId == nil || ended.sessionId == activeSessionId else { return }
+        idrWatchdogTask?.cancel()
+        idrWatchdogTask = nil
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        startDispatchedSessionId = nil
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false

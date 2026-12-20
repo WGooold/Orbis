@@ -2055,6 +2055,80 @@ UINT inferVendorFromMftName(const std::wstring& name) {
     return 0;
 }
 
+class AsyncMftEventCallback final : public IMFAsyncCallback {
+public:
+    AsyncMftEventCallback() : eventHandle_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+
+    ~AsyncMftEventCallback() {
+        if (eventHandle_) {
+            CloseHandle(eventHandle_);
+            eventHandle_ = nullptr;
+        }
+    }
+
+    HANDLE eventHandle() const { return eventHandle_; }
+
+    ComPtr<IMFAsyncResult> takeResult() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return std::move(result_);
+    }
+
+    void clearResult() {
+        std::lock_guard<std::mutex> lock(mu_);
+        result_.reset();
+        if (eventHandle_) {
+            ResetEvent(eventHandle_);
+        }
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMFAsyncCallback))) {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (next == 0) {
+            delete this;
+        }
+        return next;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetParameters(DWORD* pdwFlags, DWORD* pdwQueue) override {
+        if (pdwFlags) *pdwFlags = 0;
+        if (pdwQueue) *pdwQueue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult* pAsyncResult) override {
+        if (pAsyncResult) {
+            std::lock_guard<std::mutex> lock(mu_);
+            pAsyncResult->AddRef();
+            result_.attach(pAsyncResult);
+        }
+        if (eventHandle_) {
+            SetEvent(eventHandle_);
+        }
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> refCount_{1};
+    HANDLE eventHandle_ = nullptr;
+    std::mutex mu_;
+    ComPtr<IMFAsyncResult> result_;
+};
+
 class MfH264Encoder {
 public:
     MfH264Encoder(int width, int height, int bitrateKbps, int maxFps)
@@ -2066,6 +2140,7 @@ public:
     ~MfH264Encoder() { shutdown(); }
 
     bool isHardware() const { return isHardware_; }
+    bool hasFatalError() const { return fatalError_; }
     bool supportsVram() const { return vramEnabled_ && d3dDevice_ && d3dContext_; }
 
     bool init(ID3D11Device* captureDevice = nullptr, ID3D11DeviceContext* captureContext = nullptr, UINT captureVendorId = 0) {
@@ -2104,9 +2179,8 @@ public:
             (static_cast<uint64_t>(meanBps) * (bitrateKbps_ <= 3000 ? 5 : 6)) / 4));
         const ULONG vbvDiv = (bitrateKbps_ <= 3000) ? 28 : 16;
         const ULONG vbvBytes = std::clamp<ULONG>(meanBps / vbvDiv, 16384, 860 * 1024);
-        if (isHardware_) {
-            setCodecU32(CODECAPI_AVEncCommonQualityVsSpeed, bitrateKbps_ >= 10000 ? 55 : 33);
-        }
+        // Never rewrite CODECAPI_AVEncCommonQualityVsSpeed mid-stream: Intel QSV / AMD AMF treat it as
+        // a pre-stream static attribute and may emit MEError or unrequested MFT resets on mid-stream writes.
         setCodecU32(CODECAPI_AVEncCommonMeanBitRate, meanBps);
         setCodecU32(CODECAPI_AVEncCommonMaxBitRate, maxBps);
         setCodecU32(CODECAPI_AVEncCommonBufferSize, vbvBytes);
@@ -2152,8 +2226,11 @@ public:
                         if (auto res = submitBufferAndCollect(dxgiBuf.get(), forceKeyframe)) {
                             return res;
                         }
+                        if (fatalError_ || frameIndex_ > 2) {
+                            return std::nullopt;
+                        }
                     }
-                    // Quirky driver rejected DXGI surface buffer -> disable VRAM input for session and fall back cleanly
+                    // Quirky startup driver rejected DXGI surface buffer on frame 0..2 -> fall back cleanly to CPU NV12
                     vramEnabled_ = false;
                 }
             }
@@ -2189,10 +2266,19 @@ public:
         vramVp_.shutdown();
         crossUploadTex_.reset();
         if (mft_) {
+            if (isAsync_ && eventGen_ && asyncEventPending_ && asyncCallback_ && asyncCallback_->eventHandle()) {
+                if (WaitForSingleObject(asyncCallback_->eventHandle(), 60) == WAIT_OBJECT_0) {
+                    if (auto res = asyncCallback_->takeResult()) {
+                        ComPtr<IMFMediaEvent> ignoredEv;
+                        eventGen_->EndGetEvent(res.get(), ignoredEv.put());
+                    }
+                    asyncEventPending_ = false;
+                }
+            }
             mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, inStreamId_);
             mft_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-            if (isAsync_ && eventGen_) {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
+            if (isAsync_ && eventGen_ && !asyncEventPending_) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
                 while (std::chrono::steady_clock::now() < deadline) {
                     ComPtr<IMFMediaEvent> ev;
                     const HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.put());
@@ -2217,6 +2303,9 @@ public:
                 mfShut->Shutdown();
             }
         }
+        asyncCallback_.reset();
+        asyncEventPending_ = false;
+        fatalError_ = false;
         eventGen_.reset();
         codecApi_.reset();
         mft_.reset();
@@ -2244,6 +2333,8 @@ private:
     bool isAsync_ = false;
     bool isHardware_ = false;
     bool vramEnabled_ = false;
+    bool asyncEventPending_ = false;
+    bool fatalError_ = false;
     int needInputCount_ = 0;
     int haveOutputCount_ = 0;
     int64_t frameIndex_ = 0;
@@ -2252,6 +2343,7 @@ private:
     ComPtr<IMFTransform> mft_;
     ComPtr<ICodecAPI> codecApi_;
     ComPtr<IMFMediaEventGenerator> eventGen_;
+    ComPtr<AsyncMftEventCallback> asyncCallback_;
     ComPtr<ID3D11Device> d3dDevice_;
     ComPtr<ID3D11DeviceContext> d3dContext_;
     ComPtr<IMFDXGIDeviceManager> dxgiManager_;
@@ -2409,6 +2501,10 @@ private:
                 isAsync_ = true;
                 mft_->QueryInterface(__uuidof(IMFMediaEventGenerator), reinterpret_cast<void**>(eventGen_.put()));
                 if (!eventGen_) return false;
+                asyncCallback_.attach(new AsyncMftEventCallback());
+                if (!asyncCallback_->eventHandle()) return false;
+                asyncEventPending_ = false;
+                fatalError_ = false;
             }
             attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
             UINT32 awareVal = 0;
@@ -2536,39 +2632,108 @@ private:
         return true;
     }
 
+    bool consumeAsyncEvent(IMFMediaEvent* ev) {
+        if (!ev) return false;
+        MediaEventType met = MEUnknown;
+        ev->GetType(&met);
+        if (met == METransformNeedInput) {
+            ++needInputCount_;
+            return true;
+        }
+        if (met == METransformHaveOutput) {
+            ++haveOutputCount_;
+            return true;
+        }
+        if (met == MEError) {
+            fatalError_ = true;
+            return false;
+        }
+        if (met == METransformDrainComplete || met == 604) {
+            refreshSequenceHeaderCache();
+        }
+        return false;
+    }
+
     void drainAsyncEventsNonblocking() {
-        if (!isAsync_ || !eventGen_) return;
-        while (true) {
+        if (!isAsync_ || !eventGen_ || fatalError_) return;
+        // If a previous timed-out BeginGetEvent callback has since completed, harvest it first!
+        if (asyncEventPending_ && asyncCallback_ && asyncCallback_->eventHandle()) {
+            if (WaitForSingleObject(asyncCallback_->eventHandle(), 0) != WAIT_OBJECT_0) {
+                return;
+            }
+            auto res = asyncCallback_->takeResult();
+            asyncEventPending_ = false;
+            if (!res) return;
+            ComPtr<IMFMediaEvent> ev;
+            if (FAILED(eventGen_->EndGetEvent(res.get(), ev.put())) || !ev) {
+                fatalError_ = true;
+                return;
+            }
+            consumeAsyncEvent(ev.get());
+        }
+        while (!fatalError_) {
             ComPtr<IMFMediaEvent> ev;
             const HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.put());
-            if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !ev) break;
-            MediaEventType met = MEUnknown;
-            ev->GetType(&met);
-            if (met == METransformNeedInput) ++needInputCount_;
-            else if (met == METransformHaveOutput) ++haveOutputCount_;
-            else if (met == METransformDrainComplete || met == 604) refreshSequenceHeaderCache();
+            if (hr == MF_E_NO_EVENTS_AVAILABLE) break;
+            if (FAILED(hr) || !ev) break;
+            consumeAsyncEvent(ev.get());
         }
     }
 
     bool waitNextAsyncEventUntil(std::chrono::steady_clock::time_point deadline) {
-        if (!isAsync_ || !eventGen_) return false;
-        while (std::chrono::steady_clock::now() < deadline) {
+        if (!isAsync_ || !eventGen_ || !asyncCallback_ || !asyncCallback_->eventHandle() || fatalError_) {
+            return false;
+        }
+        while (!fatalError_) {
+            if (!asyncEventPending_) {
+                ComPtr<IMFMediaEvent> ev;
+                const HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.put());
+                if (SUCCEEDED(hr) && ev) {
+                    if (consumeAsyncEvent(ev.get())) return true;
+                    continue;
+                }
+                if (hr != MF_E_NO_EVENTS_AVAILABLE) {
+                    fatalError_ = true;
+                    return false;
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return false;
+                }
+                asyncCallback_->clearResult();
+                if (FAILED(eventGen_->BeginGetEvent(asyncCallback_.get(), nullptr))) {
+                    fatalError_ = true;
+                    return false;
+                }
+                asyncEventPending_ = true;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return false;
+            }
+            const auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+            const DWORD waitMs = static_cast<DWORD>(std::clamp<int64_t>((remUs + 999) / 1000, 1, 500));
+            const DWORD waitRc = WaitForSingleObject(asyncCallback_->eventHandle(), waitMs);
+            if (waitRc == WAIT_TIMEOUT) {
+                return false;
+            }
+            if (waitRc != WAIT_OBJECT_0) {
+                fatalError_ = true;
+                return false;
+            }
+            auto res = asyncCallback_->takeResult();
+            asyncEventPending_ = false;
+            if (!res) {
+                fatalError_ = true;
+                return false;
+            }
             ComPtr<IMFMediaEvent> ev;
-            // Blocking GetEvent(0) wakes via kernel event in <10us as soon as NVENC/QSV finishes!
-            const HRESULT hr = eventGen_->GetEvent(0, ev.put());
-            if (FAILED(hr) || !ev) return false;
-            MediaEventType met = MEUnknown;
-            ev->GetType(&met);
-            if (met == METransformNeedInput) {
-                ++needInputCount_;
-                return true;
+            if (FAILED(eventGen_->EndGetEvent(res.get(), ev.put())) || !ev) {
+                fatalError_ = true;
+                return false;
             }
-            if (met == METransformHaveOutput) {
-                ++haveOutputCount_;
+            if (consumeAsyncEvent(ev.get())) {
                 return true;
-            }
-            if (met == METransformDrainComplete || met == 604) {
-                refreshSequenceHeaderCache();
             }
         }
         return false;
@@ -2697,11 +2862,11 @@ private:
     bool feedAsyncAndCollect(IMFSample* sample) {
         lastRawOutput_.clear();
         lastCleanPoint_ = false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(220);
 
         drainAsyncEventsNonblocking();
         while (needInputCount_ == 0 && waitNextAsyncEventUntil(deadline)) {}
-        if (needInputCount_ == 0) return false;
+        if (needInputCount_ == 0 || fatalError_) return false;
 
         HRESULT inHr = mft_->ProcessInput(inStreamId_, sample, 0);
         if (inHr == MF_E_NOTACCEPTING) {
@@ -2778,6 +2943,8 @@ private:
         }
 
         for (const auto& nal : nals) {
+            // Strip CBR filler data NALUs (H.264 nal_unit_type == 12) so static screens waste zero wire bytes.
+            if (nal.type == 12) continue;
             out.data.insert(out.data.end(), kStartCode, kStartCode + 4);
             out.data.insert(out.data.end(), nal.bytes.begin(), nal.bytes.end());
             out.nalTypes.push_back(nal.type);
@@ -3382,6 +3549,7 @@ private:
         int appliedBitrate = 0;
         int appliedFps = 0;
         int stillRefinementRemaining = 0;
+        int consecutiveEncodeFailures = 0;
 
         while (running_.load()) {
             syncThreadInputDesktop(false);
@@ -3438,9 +3606,25 @@ private:
                 }
                 appliedBitrate = bitrate;
                 appliedFps = fps;
+                consecutiveEncodeFailures = 0;
                 lastHash.reset();
                 stillRefinementRemaining = 3;
                 nextFrameDue = std::chrono::steady_clock::now();
+                forceKeyframe = true;
+            } else if (h264 && (h264->hasFatalError() || consecutiveEncodeFailures >= 3)) {
+                // Runtime encoder self-heal (nnDesk encoder_runtime_recovery): recreate MFT on MEError / 3 timeouts.
+                h264.reset();
+                auto enc = std::make_unique<MfH264Encoder>(outW, outH, bitrate, fps);
+                if (enc->init(
+                        useDxgi ? dxgi.device() : nullptr,
+                        useDxgi ? dxgi.context() : nullptr,
+                        useDxgi ? dxgi.vendorId() : 0)) {
+                    h264 = std::move(enc);
+                }
+                appliedBitrate = bitrate;
+                appliedFps = fps;
+                consecutiveEncodeFailures = 0;
+                stillRefinementRemaining = 3;
                 forceKeyframe = true;
             } else if (h264 && (bitrate != appliedBitrate || fps != appliedFps)) {
                 h264->applyRateControl(bitrate, fps);
@@ -3483,6 +3667,10 @@ private:
                 const DWORD waitMs = hasEverCaptured ? 3 : 40;
                 const auto st = dxgi.captureGpuTexture(waitMs, !hasEverCaptured, gpuTex, srcW, srcH);
                 if (st == CaptureStatus::LostOrUnsupported) {
+                    if (forceKeyframe) {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
+                        forceKeyframe_ = true;
+                    }
                     dxgi.shutdown();
                     useDxgi = false;
                     lastDxgiRetryMs = monotonicMillis();
@@ -3491,10 +3679,12 @@ private:
 
                 std::optional<EncodedH264Frame> encoded;
                 bool isStaticRefinement = false;
+                bool attemptedEncode = false;
                 if (st == CaptureStatus::FrameReady && gpuTex) {
                     hasEverCaptured = true;
                     stillRefinementRemaining = forceKeyframe ? 3 : 6;
                     lastRefinementMs = monotonicMillis();
+                    attemptedEncode = true;
                     encoded = h264->encodeTexture(gpuTex, dxgi, forceKeyframe);
                 } else if (!hasEverCaptured) {
                     // Completely motionless desktop on frame 0: grab 1 initial GDI snapshot to seed IDR immediately
@@ -3502,12 +3692,15 @@ private:
                         hasEverCaptured = true;
                         stillRefinementRemaining = 2;
                         lastRefinementMs = monotonicMillis();
+                        attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
                     }
                 } else if (forceKeyframe) {
                     if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
+                        attemptedEncode = true;
                         encoded = h264->encodeTexture(lastGpu, dxgi, true);
                     } else if (!cachedBgra.empty()) {
+                        attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
                     }
                 } else if (h264->isHardware() && dxgi.lastGpuTexture() != nullptr) {
@@ -3518,9 +3711,11 @@ private:
                         --stillRefinementRemaining;
                         isStaticRefinement = true;
                         lastRefinementMs = monotonicMillis();
+                        attemptedEncode = true;
                         encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false);
                     } else if (fps <= 60 || (monotonicMillis() - lastFrameMs >= 33)) {
                         lastRefinementMs = monotonicMillis();
+                        attemptedEncode = true;
                         encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false);
                     } else {
                         continue;
@@ -3530,8 +3725,10 @@ private:
                     lastRefinementMs = monotonicMillis();
                     isStaticRefinement = true;
                     if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
+                        attemptedEncode = true;
                         encoded = h264->encodeTexture(lastGpu, dxgi, false);
                     } else if (!cachedBgra.empty()) {
+                        attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), false);
                     }
                 } else {
@@ -3539,6 +3736,11 @@ private:
                 }
 
                 if (encoded) {
+                    consecutiveEncodeFailures = 0;
+                    if (forceKeyframe && !encoded->keyframe) {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
+                        forceKeyframe_ = true;
+                    }
                     // nnDesk static refinement early-exit: once delta P-frame <= 2048B, text QP has fully converged!
                     if (isStaticRefinement && !encoded->keyframe && encoded->data.size() <= 2048) {
                         stillRefinementRemaining = 0;
@@ -3572,6 +3774,14 @@ private:
                     } else {
                         std::lock_guard<std::mutex> lock(cfgMu_);
                         bitrateKbps_ = std::max(350, static_cast<int>(bitrateKbps_ * 0.70));
+                        forceKeyframe_ = true;
+                    }
+                } else {
+                    if (attemptedEncode) {
+                        ++consecutiveEncodeFailures;
+                    }
+                    if (forceKeyframe) {
+                        std::lock_guard<std::mutex> lock(cfgMu_);
                         forceKeyframe_ = true;
                     }
                 }
@@ -3643,6 +3853,10 @@ private:
                 }
                 encodePtr = cachedBgra.data();
             } else {
+                if (forceKeyframe) {
+                    std::lock_guard<std::mutex> lock(cfgMu_);
+                    forceKeyframe_ = true;
+                }
                 continue;
             }
 
@@ -3659,6 +3873,11 @@ private:
             if (codec == "h264") {
                 if (h264) {
                     if (auto encoded = h264->encodeBgra(encodePtr, forceKeyframe)) {
+                        consecutiveEncodeFailures = 0;
+                        if (forceKeyframe && !encoded->keyframe) {
+                            std::lock_guard<std::mutex> lock(cfgMu_);
+                            forceKeyframe_ = true;
+                        }
                         if (isStaticRefinement && !encoded->keyframe && encoded->data.size() <= 2048) {
                             stillRefinementRemaining = 0;
                         }
@@ -3682,6 +3901,12 @@ private:
                         } else {
                             std::lock_guard<std::mutex> lock(cfgMu_);
                             bitrateKbps_ = std::max(350, static_cast<int>(bitrateKbps_ * 0.70));
+                            forceKeyframe_ = true;
+                        }
+                    } else {
+                        ++consecutiveEncodeFailures;
+                        if (forceKeyframe) {
+                            std::lock_guard<std::mutex> lock(cfgMu_);
                             forceKeyframe_ = true;
                         }
                     }
