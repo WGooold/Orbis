@@ -74,7 +74,7 @@ export class CompactStateModel {
       const projected = this.#projectedCatalog?.revision === previous.revision ? this.#projectedCatalog.projections : undefined;
       const bytes = Buffer.byteLength(JSON.stringify(previous)) + (projected ? Buffer.byteLength(JSON.stringify([...projected.values()])) : 0);
       this.#catalogVersions.set(previous.revision, { state: previous, ...(projected ? { projected } : {}), bytes }); this.#catalogBytes += bytes;
-      while (this.#catalogVersions.size > 16 || this.#catalogBytes > 4 * 1024 * 1024) {
+      while (this.#catalogVersions.size > 16 || (this.#catalogVersions.size > 1 && this.#catalogBytes > 8 * 1024 * 1024) || this.#catalogBytes > 32 * 1024 * 1024) {
         const oldest = this.#catalogVersions.keys().next().value!;
         this.#catalogBytes -= this.#catalogVersions.get(oldest)!.bytes; this.#catalogVersions.delete(oldest);
       }

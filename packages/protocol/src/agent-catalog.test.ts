@@ -34,6 +34,7 @@ describe("unified cross-platform agent catalog (ADR-0106)", () => {
       "openclaw",
       "opencode",
       "agy",
+      "agyDesktop",
     ]);
     expect(AGENT_ENABLEMENT_ORDER.slice(0, 5)).toEqual([
       "codex",
@@ -53,6 +54,8 @@ describe("unified cross-platform agent catalog (ADR-0106)", () => {
     expect(agentVariantBadge("codexDesktop")).toBe("desktop");
     expect(agentVariantBadge("dshDesktop")).toBe("desktop");
     expect(agentVariantBadge("kimiCodeDesktop")).toBe("desktop");
+    expect(agentVariantBadge("agy")).toBe("terminal");
+    expect(agentVariantBadge("agyDesktop")).toBe("desktop");
     expect(agentVariantBadge("claude")).toBeNull();
     expect(agentVariantBadge("pi")).toBeNull();
     expect(agentVariantBadge("unknown-agent")).toBeNull();
@@ -73,6 +76,7 @@ describe("unified cross-platform agent catalog (ADR-0106)", () => {
     expect(resolveRuntimeAgentKind("openclaw:1")).toBe("openclaw");
     expect(resolveRuntimeAgentKind("opencode:1")).toBe("opencode");
     expect(resolveRuntimeAgentKind("agy:1")).toBe("agy");
+    expect(resolveRuntimeAgentKind("agy-desktop:1")).toBe("agyDesktop");
     expect(resolveRuntimeAgentKind("550e8400-e29b-41d4-a716-446655440000")).toBeNull();
   });
 

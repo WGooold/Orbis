@@ -266,7 +266,7 @@ internal class HostConnection(
     private fun createConfiguredSession(kind: String, cwd: String, spawnMode: String? = null, firstMessage: String = ""): FirstSessionSubmission? {
         val connectionGeneration = generation
         val state = mutableState.value; val config = state.sessionConfiguration; val snapshot = config.snapshot
-        if (!state.allowsAgentSource(kind) || kind == AGY_KIND && !state.canLaunchAgy()) return null
+        if (!state.allowsAgentSource(kind) || kind == AGY_KIND && !state.canLaunchAgy() || kind == AGY_DESKTOP_KIND && !state.canLaunchAgyDesktop()) return null
         if (!state.supportsKimiCode(kind) || kind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND) && !state.sessionConfigurationSupported) return null
         val admission = config.admitConfiguredLaunch(kind, cwd, configuredLaunchJournal.isLoaded)
         if (!admission.allowed) {
@@ -1868,13 +1868,13 @@ internal class HostConnection(
             if (owner == generation) updateState { botRequests.finish(it, reqId, L10n.tr("唤醒 Bot 超时，请重试")) }
         }
     }
-    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null, decisionMode: String? = null, memoryTopics: List<HostBotMemoryTopicPatch>? = null, engineKind: String? = null) {
+    fun configureHostBot(rev: Int, soul: String? = null, mem: String? = null, allowApprovalDelegation: Boolean? = null, autoTidyUp: Boolean? = null, lookAroundEnabled: Boolean? = null, lookAroundIntervalMinutes: Int? = null, modelId: String? = null, thinkingLevel: String? = null, avatarId: String? = null, projectDirs: List<String>? = null, codexWorkerPermissions: Map<String, String>? = null, decisionMode: String? = null, memoryTopics: List<HostBotMemoryTopicPatch>? = null, engineKind: String? = null, dispatchPool: BotDispatchPoolConfigUi? = null) {
         val c = mutableState.value
         if (!c.e2eReady || !c.supportsHostBot) return
         val reqId = "host-bot:${connectionRequestId()}"
         val owner = generation
         updateState { botRequests.begin(it, reqId) }
-        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions, decisionMode, memoryTopics, engineKind))) {
+        if (!relay.sendDeviceMessage(buildHostBotConfigurePayload(PROTOCOL_VERSION, rev, reqId, soul, mem, allowApprovalDelegation, autoTidyUp, lookAroundEnabled, lookAroundIntervalMinutes, modelId, thinkingLevel, avatarId, projectDirs, selectedBotId, codexWorkerPermissions, decisionMode, memoryTopics, engineKind, dispatchPool))) {
             updateState { botRequests.finish(it, reqId) }
             return
         }
@@ -1990,10 +1990,15 @@ internal class HostConnection(
     ) {
         val c = mutableState.value
         if (c.e2eReady && c.supportsHostBot && action.isNotBlank()) {
+            val reqId = if (action == "refresh_dispatch_pool") {
+                "$BOT_POOL_REFRESH_PREFIX${connectionRequestId()}"
+            } else {
+                connectionRequestId()
+            }
             relay.sendDeviceMessage(
                 buildHostBotControlPayload(
                     PROTOCOL_VERSION,
-                    connectionRequestId(),
+                    reqId,
                     action,
                     itemId,
                     groupId,
@@ -2277,7 +2282,7 @@ internal class HostConnection(
     /** ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本（替代原 30 秒超时）。 */
     fun setSessionArchived(sessionId: String, archived: Boolean) {
         val state = mutableState.value
-        if (sessionId.startsWith("$AGY_KIND:") || isCodexCatalogId(sessionId) && !state.unifiedCodexHistory) return
+        if (sessionId.startsWith("$AGY_KIND:") || sessionId.startsWith("agy-desktop:") || isCodexCatalogId(sessionId) && !state.unifiedCodexHistory) return
         val entry = state.sessions[sessionId] ?: return
         val agentKind = entry.agentKind ?: return
         if (!state.supportsKimiCode(agentKind, sessionId)) return
@@ -2389,7 +2394,7 @@ internal class HostConnection(
         val kimiKind = kimiKind(state.sessions[sessionId]?.agentKind, sessionId)
         val kimi = kimiKind != null
         if (!state.supportsKimiCode(kimiKind, sessionId)) return
-        if ((sessionId.startsWith("openclaw:") && !state.openClawNegotiated) || (sessionId.startsWith("$AGY_KIND:") && !state.agyNegotiated)) return
+        if ((sessionId.startsWith("openclaw:") && !state.openClawNegotiated) || (sessionId.startsWith("$AGY_KIND:") && !state.agyNegotiated) || (sessionId.startsWith("agy-desktop:") && !state.agyDesktopNegotiated)) return
         mutableState.value.codexProviderMismatch(sessionId)?.let { reason ->
             updateState { it.sessionFailure(sessionId, reason) }
             return
@@ -2414,9 +2419,9 @@ internal class HostConnection(
     /** L2：在指定目录新建会话（agentKind = pi | codex）。 */
     /** [spawnMode] overrides the Host-negotiated default; the UI-02 capture harness asks for `headless`. */
     fun createSession(agentKind: String, cwd: String, expectedHostId: String?, spawnMode: String? = null): Boolean {
-        if (agentKind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || agentKind == AGY_KIND && !mutableState.value.canLaunchAgy()) return false
+        if (agentKind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || agentKind == AGY_KIND && !mutableState.value.canLaunchAgy() || agentKind == AGY_DESKTOP_KIND && !mutableState.value.canLaunchAgyDesktop()) return false
         if (!validateNewSessionTarget(expectedHostId)) return false
-        if (agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_KIND)) return createConfiguredSession(agentKind, cwd, "headless") != null
+        if (agentKind in setOf("openclaw", KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_KIND, AGY_DESKTOP_KIND)) return createConfiguredSession(agentKind, cwd, "headless") != null
         if (mutableState.value.supportsSessionConfiguration(agentKind) && spawnMode != "headless") return createConfiguredSession(agentKind, cwd, spawnMode) != null
         return activateTarget(buildJsonObject {
             put("type", "new")
@@ -3280,7 +3285,7 @@ internal class HostConnection(
 
     internal fun sendFirstSessionMessage(kind: String, cwd: String, text: String, expectedHost: String?): FirstSessionSubmission? =
         synchronized(stateWriterLock) {
-            if (!mutableState.value.allowsAgentSource(kind) || kind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || kind == AGY_KIND && !mutableState.value.canLaunchAgy()) return@synchronized null
+            if (!mutableState.value.allowsAgentSource(kind) || kind == "openclaw" && !mutableState.value.canLaunchOpenClaw() || kind == AGY_KIND && !mutableState.value.canLaunchAgy() || kind == AGY_DESKTOP_KIND && !mutableState.value.canLaunchAgyDesktop()) return@synchronized null
             if (!mutableState.value.supportsSessionConfiguration(kind)) updateState { it.copy(sessionConfiguration =
                 it.sessionConfiguration.copy(agentKind = kind, cwd = cwd)) }
             // S49 / SC70: an empty first message launches without a send operation.
@@ -3293,7 +3298,7 @@ internal class HostConnection(
             }
             if (mutableState.value.supportsSessionConfiguration(kind)) {
                 if (!validateNewSessionTarget(expectedHost)) return@synchronized null
-                return@synchronized createConfiguredSession(kind, cwd, spawnMode = "headless".takeIf { kind == AGY_KIND }, firstMessage = text)
+                return@synchronized createConfiguredSession(kind, cwd, spawnMode = "headless".takeIf { kind == AGY_KIND || kind == AGY_DESKTOP_KIND }, firstMessage = text)
             }
             if (!createSession(kind, cwd, expectedHost)) return@synchronized null
             FirstSessionSubmission(sendMessage(text))

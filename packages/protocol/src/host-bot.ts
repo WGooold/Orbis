@@ -4,6 +4,8 @@ import { SessionConfigurationCatalogSchema, SessionConfigurationValuesSchema } f
 
 /** ADR-0107: Pi Core in-process multi-bot fleet, Live Workbench, deterministic controls, source-stamped botRole & desk digest. */
 export const HOST_FEATURE_BOT = "host.bot.v2" as const;
+/** ADR-0119: Negotiated Bot dispatchable agent/model pool snapshot & configuration extension. */
+export const HOST_FEATURE_BOT_DISPATCH_POOL = "host.bot.dispatch-pool.v1" as const;
 /** Default primary bot identifier (seamless migration from single-bot installs). */
 export const ORBIS_DEFAULT_BOT_ID = "default" as const;
 export {
@@ -396,6 +398,44 @@ export const BotMemoryTopicPatchSchema = z.strictObject({
 });
 export type BotMemoryTopicPatch = z.infer<typeof BotMemoryTopicPatchSchema>;
 
+export const BotDispatchDefaultWorkerSchema = z.strictObject({
+  agentKind: AgentKindSchema,
+  model: z.string().min(1).max(1024).nullable().optional(),
+  thinking: z.string().min(1).max(64).nullable().optional(),
+});
+export type BotDispatchDefaultWorker = z.infer<typeof BotDispatchDefaultWorkerSchema>;
+
+export const BotDispatchPoolModelItemSchema = z.strictObject({
+  id: z.string().min(1).max(1024),
+  label: z.string().min(1).max(512),
+  family: z.string().min(1).max(64),
+  thinkingLevels: z.array(z.string().min(1).max(64)).max(32).optional(),
+});
+export type BotDispatchPoolModelItem = z.infer<typeof BotDispatchPoolModelItemSchema>;
+
+export const BotDispatchPoolConfigSchema = z.strictObject({
+  enabledAgents: z.array(AgentKindSchema).max(16).nullable().optional(),
+  allowedModels: z.record(z.string().min(1).max(64), z.array(z.string().min(1).max(1024)).max(256)).nullable().optional(),
+  defaultWorker: BotDispatchDefaultWorkerSchema.nullable().optional(),
+});
+export type BotDispatchPoolConfig = z.infer<typeof BotDispatchPoolConfigSchema>;
+
+export const BotDispatchPoolCatalogAgentSchema = z.strictObject({
+  agentKind: AgentKindSchema,
+  enabled: z.boolean(),
+  nativeReadOnlySandbox: z.boolean(),
+  livePermissionChange: z.boolean(),
+  liveModelChange: z.boolean(),
+  models: z.array(BotDispatchPoolModelItemSchema).max(256).optional(),
+});
+export type BotDispatchPoolCatalogAgent = z.infer<typeof BotDispatchPoolCatalogAgentSchema>;
+
+export const BotDispatchPoolSnapshotSchema = z.strictObject({
+  config: BotDispatchPoolConfigSchema,
+  agents: z.array(BotDispatchPoolCatalogAgentSchema).max(16),
+});
+export type BotDispatchPoolSnapshot = z.infer<typeof BotDispatchPoolSnapshotSchema>;
+
 export const HostBotSnapshotSchema = z.strictObject({
   decisionMode: BotDecisionModeSchema.optional(),
   botId: BotIdSchema.optional(),
@@ -435,6 +475,8 @@ export const HostBotSnapshotSchema = z.strictObject({
   supportedThinkingLevels: z.array(BotThinkingLevelSchema).max(BotThinkingLevelSchema.options.length).optional(),
   /** Missing on older Hosts and when neither Codex source is launchable. */
   codexWorkerPermissionSettings: SessionConfigurationCatalogSchema.shape.permissions.optional(),
+  /** ADR-0119: Bot-dispatchable agent & model pool (gated by HOST_FEATURE_BOT_DISPATCH_POOL on wire). */
+  dispatchPool: BotDispatchPoolSnapshotSchema.optional(),
   thinkingLevel: BotThinkingLevelSchema.optional(),
   deskDigest: BotDeskDigestSchema.nullable().optional(),
   settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),
@@ -494,6 +536,7 @@ export const HostBotConfigureSchema = z.strictObject({
   decisionMode: BotDecisionModeSchema.optional(),
   type: z.literal("host.bot.configure"),
   codexWorkerPermissions: BotCodexPermissionsSchema.optional(),
+  dispatchPool: BotDispatchPoolConfigSchema.nullable().optional(),
   requestId: RequestIdSchema,
   botId: BotIdSchema.optional(),
   expectedRevision: BotRevisionSchema,
@@ -590,6 +633,7 @@ export const HostBotControlActionSchema = z.enum([
   "cleanup_worktree",
   "revoke_memory",
   "refresh_desk",
+  "refresh_dispatch_pool",
   "start_collab_group",
   "stop_collab_group",
   "retry_collab_node",

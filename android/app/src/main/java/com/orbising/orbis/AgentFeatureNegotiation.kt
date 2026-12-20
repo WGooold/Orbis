@@ -11,12 +11,15 @@ internal const val HOST_FEATURE_SHARED_WORKSPACE = "host.workspace.v1"
 internal const val HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1"
 internal const val HOST_FEATURE_SESSION_P2P = "host.p2p.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v2"
+internal const val HOST_FEATURE_BOT_DISPATCH_POOL = "host.bot.dispatch-pool.v1"
 internal const val AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"
 /** ADR-0101: 移动端保留扩展管理代码但不挂载生产入口，默认不参与特性协商。 */
 internal val mobileAgentExtensionsEnabled: Boolean = false
 internal const val CODEX_UNIFIED_HISTORY = "codex.history-unified.v1"
 internal const val AGY_KIND = "agy"
 internal const val AGY_FEATURE = "agent.agy"
+internal const val AGY_DESKTOP_KIND = "agyDesktop"
+internal const val AGY_DESKTOP_FEATURE = "agent.agyDesktop"
 private const val KIMI_CODE_FEATURE = "agent.kimiCode"
 private const val KIMI_CODE_DESKTOP_FEATURE = "agent.kimiCodeDesktop"
 internal fun readyAdmitsCodexHistory(ready: JsonObject): Boolean =
@@ -37,6 +40,9 @@ internal fun readyAdmitsSessionP2p(ready: JsonObject): Boolean =
     HOST_FEATURE_SESSION_P2P in ready.features("hostFeatures") && HOST_FEATURE_SESSION_P2P in ready.features("deviceFeatures")
 internal fun readyAdmitsHostBot(ready: JsonObject): Boolean =
     HOST_FEATURE_BOT in ready.features("hostFeatures") && HOST_FEATURE_BOT in ready.features("deviceFeatures")
+internal fun readyAdmitsHostBotDispatchPool(ready: JsonObject): Boolean =
+    HOST_FEATURE_BOT_DISPATCH_POOL in ready.features("hostFeatures") &&
+        HOST_FEATURE_BOT_DISPATCH_POOL in ready.features("deviceFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
     RUNTIME_CLOSE_FEATURE in ready.features("hostFeatures") && RUNTIME_CLOSE_FEATURE in ready.features("deviceFeatures")
 
@@ -45,6 +51,9 @@ private fun JsonObject.features(key: String): List<String> = (get(key) as? JsonA
 
 internal fun readyAdmitsAgy(ready: JsonObject): Boolean =
     AGY_FEATURE in ready.features("hostFeatures") && AGY_FEATURE in ready.features("deviceFeatures")
+
+internal fun readyAdmitsAgyDesktop(ready: JsonObject): Boolean =
+    AGY_DESKTOP_FEATURE in ready.features("hostFeatures") && AGY_DESKTOP_FEATURE in ready.features("deviceFeatures")
 
 internal fun readyAdmitsOpenClaw(ready: JsonObject): Boolean =
     "agent.openclaw" in ready.features("hostFeatures") && "agent.openclaw" in ready.features("deviceFeatures")
@@ -62,6 +71,7 @@ internal fun requestedAgentFeatures(
         (!enableAgentExtensions || AGENT_EXTENSIONS_FEATURE !in features || readyAdmitsAgentExtensions(ready)) &&
         (AGENT_DIAL_REVIEW_FEATURE !in features || readyAdmitsAgentDialReview(ready)) &&
         (AGY_FEATURE !in features || readyAdmitsAgy(ready)) &&
+        (AGY_DESKTOP_FEATURE !in features || readyAdmitsAgyDesktop(ready)) &&
         (KIMI_CODE_FEATURE !in features || KIMI_CODE_FEATURE in ready.features("deviceFeatures")) &&
         (KIMI_CODE_DESKTOP_FEATURE !in features || KIMI_CODE_DESKTOP_FEATURE in ready.features("deviceFeatures")) &&
         (CODEX_UNIFIED_HISTORY !in features || readyAdmitsCodexHistory(ready)) &&
@@ -71,6 +81,7 @@ internal fun requestedAgentFeatures(
         (HOST_FEATURE_SHARED_WORKSPACE !in features || HOST_FEATURE_SHARED_WORKSPACE in ready.features("deviceFeatures")) &&
         (HOST_FEATURE_REMOTE_DESKTOP !in features || readyAdmitsRemoteDesktop(ready)) &&
         (HOST_FEATURE_SESSION_P2P !in features || readyAdmitsSessionP2p(ready)) &&
-        (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready))) return emptyList()
+        (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready)) &&
+        (HOST_FEATURE_BOT_DISPATCH_POOL !in features || readyAdmitsHostBotDispatchPool(ready))) return emptyList()
     return deviceAgentFeatures(ready, enableAgentExtensions)
 }

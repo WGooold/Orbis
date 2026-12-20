@@ -1109,6 +1109,131 @@ class HostBotTest {
     }
 
     @Test
+    fun parsesAndSerializesBotDispatchPool() {
+        val ready = Json.parseToJsonElement(
+            """
+            {
+              "dshDesktop": null,
+              "hostFeatures": ["device.features", "host.bot.v2", "host.bot.dispatch-pool.v1"],
+              "deviceFeatures": ["host.bot.v2", "host.bot.dispatch-pool.v1"]
+            }
+            """.trimIndent()
+        ).jsonObject
+        assertTrue(HOST_FEATURE_BOT_DISPATCH_POOL in deviceAgentFeatures(ready))
+        assertTrue(readyAdmitsHostBotDispatchPool(ready))
+        assertTrue(requestedAgentFeatures(ready).isEmpty())
+
+        val raw = Json.parseToJsonElement(
+            """
+            {
+              "revision": 4,
+              "enabled": true,
+              "name": "bot",
+              "homeDir": "/tmp",
+              "status": "idle",
+              "items": [],
+              "dispatchPool": {
+                "config": {
+                  "enabledAgents": ["claude", "codex"],
+                  "allowedModels": { "codex": ["gpt-5.4"] },
+                  "defaultWorker": { "agentKind": "codex", "model": "gpt-5.4" }
+                },
+                "agents": [
+                  {
+                    "agentKind": "claude",
+                    "enabled": true,
+                    "nativeReadOnlySandbox": false,
+                    "livePermissionChange": true,
+                    "liveModelChange": true,
+                    "models": [
+                      { "id": "claude-sonnet-4-6", "label": "Sonnet 4.6", "family": "anthropic", "thinkingLevels": ["medium", "high"] }
+                    ]
+                  },
+                  {
+                    "agentKind": "codex",
+                    "enabled": true,
+                    "nativeReadOnlySandbox": true,
+                    "livePermissionChange": true,
+                    "liveModelChange": true,
+                    "models": [
+                      { "id": "gpt-5.4", "label": "GPT-5.4", "family": "openai" }
+                    ]
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        ).jsonObject
+        val snap = parseHostBotSnapshot(raw)!!
+        assertEquals(listOf("claude", "codex"), snap.dispatchPool?.config?.enabledAgents)
+        assertEquals(listOf("gpt-5.4"), snap.dispatchPool?.config?.allowedModels?.get("codex"))
+        assertEquals("codex", snap.dispatchPool?.config?.defaultWorker?.agentKind)
+        assertEquals(2, snap.dispatchPool?.agents?.size)
+        assertEquals(true, snap.dispatchPool?.agents?.last()?.nativeReadOnlySandbox)
+
+        val payload = buildHostBotConfigurePayload(
+            v = 1,
+            rev = 4,
+            reqId = "pool-cfg",
+            dispatchPool = BotDispatchPoolConfigUi(
+                enabledAgents = listOf("claude"),
+                allowedModels = null,
+                defaultWorker = null,
+            ),
+        )
+        val poolWire = payload["dispatchPool"]?.jsonObject!!
+        assertEquals(JsonArray(listOf(JsonPrimitive("claude"))), poolWire["enabledAgents"])
+        assertEquals(kotlinx.serialization.json.JsonNull, poolWire["allowedModels"])
+        assertEquals(kotlinx.serialization.json.JsonNull, poolWire["defaultWorker"])
+
+        // Legacy Host without host.bot.dispatch-pool.v1 does not re-request features infinitely
+        val legacyReady = Json.parseToJsonElement(
+            """
+            {
+              "dshDesktop": null,
+              "hostFeatures": ["device.features", "host.bot.v2"],
+              "deviceFeatures": ["host.bot.v2"]
+            }
+            """.trimIndent()
+        ).jsonObject
+        assertTrue(requestedAgentFeatures(legacyReady).isEmpty())
+
+        // Empty model allowlist ("未开放模型") round-trip
+        val emptyModelsPayload = buildHostBotConfigurePayload(
+            v = 1,
+            rev = 4,
+            reqId = "pool-empty-models",
+            dispatchPool = BotDispatchPoolConfigUi(
+                enabledAgents = listOf("codex"),
+                allowedModels = mapOf("codex" to emptyList()),
+                defaultWorker = null,
+            ),
+        )
+        val emptyAllowedWire = emptyModelsPayload["dispatchPool"]?.jsonObject?.get("allowedModels")?.jsonObject
+        assertEquals(JsonArray(emptyList()), emptyAllowedWire?.get("codex"))
+
+        // H7: refresh_dispatch_pool result updates snapshot during in-flight save without touching botResultSequence/botError/pendingReqId
+        val savingState = RemoteState(
+            botSnapshot = snap.copy(dispatchPool = snap.dispatchPool?.copy(agents = listOf(BotDispatchPoolCatalogAgentUi("codex", true)))),
+            botBusy = true,
+            botError = "existing-error",
+            botResultSequence = 5,
+        )
+        val refreshReply = buildJsonObject {
+            put("type", "host.bot.result")
+            put("requestId", "${BOT_POOL_REFRESH_PREFIX}r1")
+            put("status", "applied")
+            put("snapshot", raw)
+        }
+        val reducedRefresh = reduceHostBotWireMessage(savingState, refreshReply, "host-bot:in-flight-save", "唤醒失败")!!
+        assertEquals("host-bot:in-flight-save", reducedRefresh.nextPendingReqId)
+        assertEquals(true, reducedRefresh.nextState.botBusy)
+        assertEquals("existing-error", reducedRefresh.nextState.botError)
+        assertEquals(5, reducedRefresh.nextState.botResultSequence)
+        assertEquals(2, reducedRefresh.nextState.botSnapshot?.dispatchPool?.agents?.size)
+    }
+
+    @Test
     fun workerPermissionsAreOptionalOpaqueAndExplicitlyResettable() {
         val raw = Json.parseToJsonElement("""{"revision":1,"enabled":true,"name":"bot","homeDir":"/tmp","status":"idle","items":[]}""").jsonObject
         assertTrue(parseHostBotSnapshot(raw)!!.codexWorkerPermissionSettings.isEmpty())

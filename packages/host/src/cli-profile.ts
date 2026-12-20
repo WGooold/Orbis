@@ -18,7 +18,7 @@ export function hostCliProfile(platform: NodeJS.Platform): HostCliProfile {
 // credentials and connection. Linux Claude needs a terminal until a managed PTY is supported.
 export const linuxCliEligible = {
   pi: true, codex: true, dsh: true, hermes: true, kimiCode: true, openclaw: true, opencode: true, agy: true,
-  codexDesktop: false, dshDesktop: false, kimiCodeDesktop: false, claude: false,
+  codexDesktop: false, dshDesktop: false, kimiCodeDesktop: false, agyDesktop: false, claude: false,
 } as const satisfies Record<AgentKind, boolean>;
 
 export function cliExposesAgent(platform: NodeJS.Platform, kind: AgentKind, agyAllowed: boolean): boolean {

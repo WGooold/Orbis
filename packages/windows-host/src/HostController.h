@@ -125,6 +125,7 @@ class HostController : public QObject {
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(QVariantList agents READ agents NOTIFY changed)
     Q_PROPERTY(QVariantMap codexDesktop READ codexDesktop NOTIFY changed)
+    Q_PROPERTY(QVariantMap agyDesktop READ agyDesktop NOTIFY changed)
     /** 终端 Codex 后端的后台准备（{state, message, receivedBytes, totalBytes}）：state 为 preparing / error；就绪后为空。 */
     Q_PROPERTY(QVariantMap codexTerminal READ codexTerminal NOTIFY changed)
     /** HOST-PREP-01/04/05: background preparation per kind ("codex", "claude", "dsh"); a kind is absent once ready. */
@@ -270,6 +271,7 @@ public:
     QVariantList devices() const { return m_devices; }
     QVariantList agents() const { return m_agents; }
     QVariantMap codexDesktop() const { return m_codexDesktop; }
+    QVariantMap agyDesktop() const { return m_agyDesktop; }
     QVariantMap codexTerminal() const { return m_preparations.value("codex").toMap(); }
     QVariantMap preparations() const { return m_preparations; }
     QVariantMap dshDesktop() const { return m_dshDesktop; }
@@ -669,7 +671,7 @@ private:
     QVariantMap m_openClawConnection, m_openClawNative;
     QString m_openClawNativeFeedback;
     QVariantMap m_hermesRemote;
-    QVariantMap m_codexDesktop, m_dshDesktop;
+    QVariantMap m_codexDesktop, m_dshDesktop, m_agyDesktop;
     QString m_kimiCodeState, m_kimiCodeDefaultSource = "web";
     QString m_kimiCodeDesktopState;
     bool m_kimiDesktopSupported = false;

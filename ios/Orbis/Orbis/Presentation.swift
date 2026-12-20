@@ -500,6 +500,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         "agent.hermes",
         "agent.opencode",
         agyFeature,
+        agyDesktopFeature,
         "agent.enablement.v1",
         agentDialReviewFeature,
         "state.compact-bootstrap.v1",
@@ -512,6 +513,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         hostSessionP2PFeature,
         hostSharedWorkspaceFeature,
         hostBotFeature,
+        hostBotDispatchPoolFeature,
     ]
     if includeExtensions { supported.append(agentExtensionsFeature) }
     return ["agent.dshDesktop"] + supported.filter { advertised.contains($0) }
@@ -530,6 +532,12 @@ let agyFeature = "agent.agy"
 func readyAdmitsAgy(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(agyFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(agyFeature)
+}
+
+let agyDesktopFeature = "agent.agyDesktop"
+func readyAdmitsAgyDesktop(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(agyDesktopFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(agyDesktopFeature)
 }
 
 let runtimeCloseFeature = "runtime.close.v1"

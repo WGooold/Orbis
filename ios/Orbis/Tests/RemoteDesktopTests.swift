@@ -1384,5 +1384,28 @@ struct RemoteDesktopTests {
 
         reassembler.dropOlderThan(710)
         #expect(reassembler.activeFrameCount == 0)
+
+        // 3. Independent Resolution (720P/1080P/2K/4K/Auto) & Frame Rate (30/60/90/120/Auto) tier selection
+        var sent: [[String: Any]] = []
+        let ctrl = RemoteDesktopController()
+        ctrl.send = { msg in
+            sent.append(msg)
+            return true
+        }
+        ctrl.setMaxDimension(2560)
+        ctrl.setMaxFps(90)
+        #expect(ctrl.selectedMaxDimension == 2560)
+        #expect(ctrl.selectedMaxFps == 90)
+        #expect(ctrl.startSession())
+        let startPayload = try #require(sent.last { $0["type"] as? String == "host.desktop.start" })
+        #expect(startPayload["maxDimension"] as? Int == 2560)
+        #expect(startPayload["maxFps"] as? Int == 90)
+
+        ctrl.setMaxDimension(nil) // Reset resolution to Auto while preserving 90 FPS
+        let resetResCfg = try #require(sent.last { $0["type"] as? String == "host.desktop.configure" })
+        #expect(resetResCfg["quality"] as? String == "auto")
+        #expect(resetResCfg["maxDimension"] == nil)
+        #expect(resetResCfg["maxFps"] as? Int == 90)
+        ctrl.stopSession()
     }
 }

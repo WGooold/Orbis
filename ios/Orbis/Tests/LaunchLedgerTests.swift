@@ -855,6 +855,36 @@ struct LaunchLedgerTests {
         #expect(fixture.host.selectedRuntimeId == "agy:session")
     }
 
+    @Test func agyDesktopRequiresFeatureNegotiationAndUsesHeadlessViewClose() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbis-agy-desktop-launch-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = Fixture(root: root)
+        await fixture.transport.ready()
+        #expect(!fixture.host.createSession(agentKind: "agyDesktop", cwd: "/repo/app", firstMessage: "desktop task"))
+        await fixture.transport.emit(["type": "device.ready", "modelEpoch": "epoch", "sessionConfiguration": 1, "runtimes": [],
+            "hostFeatures": ["device.features", "agent.agyDesktop", "runtime.close.v1", "runtime.view-close.v1"],
+            "deviceFeatures": ["agent.dshDesktop", "agent.agyDesktop", "runtime.close.v1", "runtime.view-close.v1"],
+            "dshDesktop": NSNull(), "agents": ["agyDesktop"], "launchableAgents": ["agyDesktop"]])
+        fixture.host.loadSessionConfiguration(agent: "agyDesktop", cwd: "/repo/app")
+        let read = try #require(fixture.transport.sent.last { $0["type"] as? String == "session.configuration.read" })
+        await fixture.transport.emit(["type": "session.configuration.result", "requestId": read["requestId"]!, "agentKind": "agyDesktop", "cwd": "/repo/app",
+            "binding": "agy-desktop-v1", "revision": 0, "values": [:],
+            "catalog": ["binding": "agy-desktop-v1", "defaults": [:], "models": [], "permissions": []]])
+        #expect(fixture.host.createSession(agentKind: "agyDesktop", cwd: "/repo/app", firstMessage: "desktop task"))
+        await fixture.store.waitForPendingEvents()
+        let launch = try #require(fixture.transport.sent.last { $0["type"] as? String == "session.launch" })
+        let id = try #require(launch["launchId"] as? String)
+        #expect(launch["spawnMode"] as? String == "headless")
+        #expect(launch["agentKind"] as? String == "agyDesktop")
+        await fixture.transport.emit(["type": "runtime.online", "runtime": ["runtimeId": "agy-desktop:conv-1", "sessionId": "agy-desktop:conv-1",
+            "agentKind": "agyDesktop", "name": "Antigravity Desktop", "cwd": "/repo/app", "status": "idle"]])
+        await fixture.transport.emit(["type": "session.launch.result", "requestId": id, "launchId": id, "phase": "ready",
+            "agentKind": "agyDesktop", "sessionId": "agy-desktop:conv-1", "spawnMode": "headless"])
+        #expect(fixture.transport.userMessages.count == 1)
+        #expect(fixture.transport.userMessages.first?["runtimeId"] as? String == "agy-desktop:conv-1")
+        #expect(fixture.host.selectedRuntime?.viewOnlyClose == true)
+    }
+
     @Test func configuredLaunchReopensWithTheOriginalIdentityAndDoesNotResendTheFirstSentence() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("orbis-configured-recovery-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

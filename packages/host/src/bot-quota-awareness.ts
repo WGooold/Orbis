@@ -240,7 +240,7 @@ export function isSubscriptionQuotaAgentKind(value: unknown): value is Subscript
 export function subscriptionQuotaKindForAgent(kind: AgentKind): SubscriptionQuotaAgentKind | null {
   if (kind === "codex" || kind === "codexDesktop") return "codex";
   if (kind === "claude") return "claude";
-  if (kind === "agy") return "agy";
+  if (kind === "agy" || kind === "agyDesktop") return "agy";
   if (kind === "pi") return "pi";
   if (kind === "opencode") return "opencode";
   if (kind === "hermes") return "hermes";

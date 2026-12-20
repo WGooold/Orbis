@@ -139,13 +139,17 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         @Composable fun Dial(modifier: Modifier) {
-            val statuses = remember(kinds, rows, connected, state.supportedAgents, state.launchableAgents, state.codexDesktop, state.openCodeAvailability, state.agentDial) {
+            val statuses = remember(kinds, rows, connected, state.supportedAgents, state.launchableAgents, state.codexDesktop, state.agyDesktop, state.openCodeAvailability, state.agentDial) {
                 kinds.associateWith { k -> state.dialSourceStatus(k, rows.firstOrNull { it.kind == k }, connected) }
             }
             val activeSessionCount = if (connected && on) state.runtimes.values.count { it.agentKind == kind } else 0
             val externalSubtitle = visibleNotice?.takeIf { it.kind == kind && (it.status == "externalOn" || it.status == "externalOff") }
                 ?.let { if (it.status == "externalOn") "其他设备已启用" else "其他设备已停用" }
-            val errorReason = if (kind == "codexDesktop" && on && connected && sourceStatus.tone == "error") state.codexDesktop?.reason else null
+            val errorReason = when {
+                kind == "codexDesktop" && on && connected && sourceStatus.tone == "error" -> state.codexDesktop?.reason
+                kind == AGY_DESKTOP_KIND && on && connected && (sourceStatus.tone == "error" || state.agyDesktop?.reason?.contains("首次启用插件") == true) -> state.agyDesktop?.reason
+                else -> null
+            }
             val pinRests = remember(kinds, rows, state.agentDial) {
                 kinds.associateWith { k -> AgentDialPin.rest(state.agentDial.pending(k), rows.firstOrNull { it.kind == k }?.enabled == true) }
             }

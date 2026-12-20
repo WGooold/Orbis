@@ -290,10 +290,45 @@ export function selectDesktopStreamProfile(opts: {
       ? { maxDimension: 3840, maxFps: directFps, bitrateKbps: Math.round(32_000 * highRefreshScale) }
       : { maxDimension: 1600, maxFps: 30, bitrateKbps: 2_500 };
   }
+  const finalMaxDimension = opts.explicitMaxDimension ?? base.maxDimension;
+  const finalMaxFps = opts.explicitMaxFps ?? base.maxFps;
+  let finalBitrateKbps = base.bitrateKbps;
+  if (opts.explicitMaxDimension !== undefined || opts.explicitMaxFps !== undefined) {
+    if (opts.isDirectPath) {
+      const dimBaseKbps =
+        finalMaxDimension <= 1280
+          ? 8_000
+          : finalMaxDimension <= 1920
+            ? 16_000
+            : finalMaxDimension <= 2560
+              ? 26_000
+              : 40_000;
+      const fpsFactor =
+        finalMaxFps <= 30
+          ? 0.65
+          : finalMaxFps <= 60
+            ? 1.0
+            : finalMaxFps <= 90
+              ? 1.2
+              : 1.35;
+      finalBitrateKbps = Math.min(60_000, Math.max(3_000, Math.round(dimBaseKbps * fpsFactor)));
+    } else {
+      const relayDimKbps =
+        finalMaxDimension <= 1280
+          ? 1_600
+          : finalMaxDimension <= 1920
+            ? 2_800
+            : finalMaxDimension <= 2560
+              ? 3_800
+              : 4_500;
+      const relayFpsFactor = finalMaxFps <= 30 ? 1.0 : 1.25;
+      finalBitrateKbps = Math.min(5_200, Math.max(1_000, Math.round(relayDimKbps * relayFpsFactor)));
+    }
+  }
   return {
-    maxDimension: opts.explicitMaxDimension ?? base.maxDimension,
-    maxFps: opts.explicitMaxFps ?? base.maxFps,
-    bitrateKbps: base.bitrateKbps,
+    maxDimension: finalMaxDimension,
+    maxFps: finalMaxFps,
+    bitrateKbps: finalBitrateKbps,
   };
 }
 
@@ -1016,7 +1051,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (earlyCfg.udpPortDelta !== undefined) session.remoteUdpPortDelta = earlyCfg.udpPortDelta;
       if (earlyCfg.udpCandidates !== undefined) session.remoteUdpCandidates = earlyCfg.udpCandidates;
       if (earlyCfg.audioEnabled !== undefined) session.audioEnabled = earlyCfg.audioEnabled;
-      if (earlyCfg.quality !== undefined) session.quality = earlyCfg.quality;
+      if (earlyCfg.quality !== undefined) {
+        session.quality = earlyCfg.quality;
+        if (earlyCfg.maxDimension === undefined) session.explicitMaxDimension = undefined;
+        if (earlyCfg.maxFps === undefined) session.explicitMaxFps = undefined;
+      }
+      if (earlyCfg.maxDimension !== undefined) session.explicitMaxDimension = earlyCfg.maxDimension;
+      if (earlyCfg.maxFps !== undefined) session.explicitMaxFps = earlyCfg.maxFps;
       if (earlyCfg.clientMaxFps !== undefined) session.clientMaxFps = earlyCfg.clientMaxFps;
       if (earlyCfg.controlEnabled !== undefined) {
         session.clientRequestedControl = Boolean(earlyCfg.controlEnabled);
@@ -1262,7 +1303,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
           if (request.udpNatKind !== undefined) starting.remoteUdpNatKind = request.udpNatKind;
           if (request.udpPortDelta !== undefined) starting.remoteUdpPortDelta = request.udpPortDelta;
           if (request.audioEnabled !== undefined) starting.audioEnabled = request.audioEnabled;
-          if (request.quality !== undefined) starting.quality = request.quality;
+          if (request.quality !== undefined) {
+            starting.quality = request.quality;
+            if (request.maxDimension === undefined) starting.explicitMaxDimension = undefined;
+            if (request.maxFps === undefined) starting.explicitMaxFps = undefined;
+          }
+          if (request.maxDimension !== undefined) starting.explicitMaxDimension = request.maxDimension;
+          if (request.maxFps !== undefined) starting.explicitMaxFps = request.maxFps;
           if (request.clientMaxFps !== undefined) starting.clientMaxFps = request.clientMaxFps;
           if (request.controlEnabled !== undefined) {
             starting.clientRequestedControl = Boolean(request.controlEnabled);
@@ -1314,9 +1361,20 @@ export class RemoteDesktopManager implements DesktopMcpController {
       forceKeyframe = true;
     }
 
-    if (request.quality !== undefined && request.quality !== session.quality) {
-      session.quality = request.quality;
-      requiresHelperUpdate = true;
+    if (request.quality !== undefined) {
+      if (request.quality !== session.quality) {
+        session.quality = request.quality;
+        requiresHelperUpdate = true;
+      }
+      if (request.maxDimension === undefined && session.explicitMaxDimension !== undefined) {
+        session.explicitMaxDimension = undefined;
+        requiresHelperUpdate = true;
+        forceKeyframe = true;
+      }
+      if (request.maxFps === undefined && session.explicitMaxFps !== undefined) {
+        session.explicitMaxFps = undefined;
+        requiresHelperUpdate = true;
+      }
     }
     if (request.maxDimension !== undefined && request.maxDimension !== session.explicitMaxDimension) {
       session.explicitMaxDimension = request.maxDimension;

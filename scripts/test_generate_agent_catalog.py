@@ -17,7 +17,7 @@ class GenerateAgentCatalogTest(unittest.TestCase):
         self.assertEqual(len(files), 4)
         self.assertEqual(
             data["orders"]["wireAgentKinds"],
-            ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy"],
+            ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy", "agyDesktop"],
         )
         self.assertEqual(
             data["orders"]["enablementOrder"][:5],
@@ -36,6 +36,8 @@ class GenerateAgentCatalogTest(unittest.TestCase):
         self.assertEqual(data["agents"]["codexDesktop"]["variantBadge"], "desktop")
         self.assertEqual(data["agents"]["dshDesktop"]["variantBadge"], "desktop")
         self.assertEqual(data["agents"]["kimiCodeDesktop"]["variantBadge"], "desktop")
+        self.assertEqual(data["agents"]["agy"]["variantBadge"], "terminal")
+        self.assertEqual(data["agents"]["agyDesktop"]["variantBadge"], "desktop")
 
     def test_longest_prefix_precedes_shorter_prefix(self) -> None:
         _, data = MOD.outputs()
@@ -92,7 +94,7 @@ class GenerateAgentCatalogTest(unittest.TestCase):
         kt = files[MOD.KT_OUT]
         swift = files[MOD.SWIFT_OUT]
 
-        self.assertIn('var primaryTwinKinds = ["codex", "dsh"]', qml)
+        self.assertIn('var primaryTwinKinds = ["codex", "dsh", "agy"]', qml)
         self.assertIn('"kimiCode": ["kimiCode", "kimiCodeDesktop"]', qml)
         self.assertIn("function isPrimaryTwin(kind)", qml)
         self.assertIn("function kindsForHostProviderGroup(group)", qml)

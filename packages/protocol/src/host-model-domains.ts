@@ -22,6 +22,12 @@ export const DshDesktopAttachSchema = z.strictObject({
 });
 export type DshDesktopAttach = z.infer<typeof DshDesktopAttachSchema>;
 
+export const AgyDesktopAttachSchema = z.strictObject({
+  state: z.enum(["unsupported", "notInstalled", "closed", "attached", "error"]),
+  reason: z.string().min(1).max(256),
+});
+export type AgyDesktopAttach = z.infer<typeof AgyDesktopAttachSchema>;
+
 export const HostBackendsStateSchema = z.strictObject({
   backends: z.array(z.strictObject({
     kind: AgentKindSchema, ready: z.boolean(), launchable: z.boolean().nullable(), runtimeCount: count,
@@ -33,6 +39,7 @@ export const HostBackendsStateSchema = z.strictObject({
     state: z.enum(["unsupported", "notInstalled", "closed", "attached", "error"]), reason: z.string().min(1).max(256),
   }).nullable().optional(),
   dshDesktop: DshDesktopAttachSchema.nullable().optional(),
+  agyDesktop: AgyDesktopAttachSchema.nullable().optional(),
 });
 export type HostBackendsState = z.infer<typeof HostBackendsStateSchema>;
 

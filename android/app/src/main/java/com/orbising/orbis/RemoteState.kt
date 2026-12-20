@@ -635,6 +635,7 @@ data class RemoteState(
     val kimiCodeDesktopSupported: Boolean = false,
     val openClawNegotiated: Boolean = false,
     val agyNegotiated: Boolean = false,
+    val agyDesktopNegotiated: Boolean = false,
     val prefersAutoSessionSpawn: Boolean = false,
     val sessionConfiguration: SessionConfigurationState = SessionConfigurationState(),
     /**
@@ -642,6 +643,7 @@ data class RemoteState(
      * 它比 [launchableAgents] 多回答一个问题：桌面版装了但没打开、还是打开了却接入失败。
      */
     val codexDesktop: CodexDesktopAttach? = null,
+    val agyDesktop: CodexDesktopAttach? = null,
     val unifiedCodexHistory: Boolean = false,
     val openCodeAvailability: OpenCodeAvailability? = null,
     val openClawBackendAdvice: String? = null,
@@ -740,6 +742,7 @@ data class RemoteState(
     val botBusy: Boolean = false,
     val botError: String? = null,
     val botResultSequence: Int = 0,
+    val botPoolRefreshSequence: Int = 0,
     val botLastResultStatus: String? = null,
     val supportsHostResources: Boolean = false,
     val supportsRemoteDesktop: Boolean = false,
@@ -952,7 +955,7 @@ internal fun RuntimeSummary.carryingComposerStatus(previous: RuntimeSummary?): R
         permissionManagement = sameSession?.permissionManagement,
         steerSupported = steerSupported ?: sameSession?.steerSupported,
         // This reserved Host route establishes OpenClaw identity before the model read.
-        agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") },
+        agentKind = sameSession?.agentKind ?: agentKind.takeIf { it == "openclaw" && runtimeId.startsWith("openclaw:") || it == AGY_KIND && runtimeId.startsWith("$AGY_KIND:") || it == AGY_DESKTOP_KIND && runtimeId.startsWith("agy-desktop:") },
         domainAvailability = sameSession?.domainAvailability.orEmpty(),
     )
 }
@@ -2299,8 +2302,9 @@ class RelayReducer(
                 val managedAgentView = readyAdmitsAgentEnablement(message)
                 val openClawNegotiated = readyAdmitsOpenClaw(message)
                 val agyNegotiated = readyAdmitsAgy(message)
+                val agyDesktopNegotiated = readyAdmitsAgyDesktop(message)
                 val unifiedCodexHistory = readyAdmitsCodexHistory(message)
-                val projectionChanged = state.agyNegotiated != agyNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
+                val projectionChanged = state.agyNegotiated != agyNegotiated || state.agyDesktopNegotiated != agyDesktopNegotiated || state.openClawNegotiated != openClawNegotiated || state.unifiedCodexHistory != unifiedCodexHistory
                 // 「这台电脑支持哪些 agent」只有 Host 说得准。中继那条种子 device.ready 发的是
                 // 显式 `null`（它不知道装没装 codex）；任何一种"不知道"都保持原判（未知 = 不限制）。
                 val supportedAgents = message["agents"]
@@ -2317,6 +2321,9 @@ class RelayReducer(
                 val codexDesktop = message["codexDesktop"]
                     ?.takeIf { it !is JsonNull }
                     ?.let { element -> json.decodeFromJsonElement<CodexDesktopAttach>(element) }
+                val agyDesktop = message["agyDesktop"]
+                    ?.takeIf { it !is JsonNull }
+                    ?.let { element -> runCatching { json.decodeFromJsonElement<CodexDesktopAttach>(element) }.getOrNull() }
                 val kimiCodeSupported = hasNegotiatedKimiCode(message)
                 val kimiCodeDesktopSupported = hasNegotiatedKimiCodeDesktop(message)
                 val sessionChanged = runtimes.keys.associateWith { runtimeId ->
@@ -2399,6 +2406,7 @@ class RelayReducer(
                     kimiCodeDesktopSupported = kimiCodeDesktopSupported,
                     openClawNegotiated = openClawNegotiated,
                     agyNegotiated = agyNegotiated,
+                    agyDesktopNegotiated = agyDesktopNegotiated,
                     unifiedCodexHistory = unifiedCodexHistory,
                     runtimeCloseNegotiated = readyAdmitsRuntimeClose(message),
                     prefersAutoSessionSpawn = (message["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.spawn.auto")) == true,
@@ -2421,6 +2429,7 @@ class RelayReducer(
                     supportedAgents = if (managedAgentView || openClawNegotiated || projectionChanged) supportedAgents else state.supportedAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     launchableAgents = if (managedAgentView || openClawNegotiated || projectionChanged) launchableAgents else state.launchableAgents.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     codexDesktop = state.codexDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
+                    agyDesktop = agyDesktop ?: state.agyDesktop.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     openCodeAvailability = state.openCodeAvailability.takeIf { state.agentModelEpoch == message.string("modelEpoch") },
                     openClawBackendAdvice = state.openClawBackendAdvice.takeIf { !projectionChanged && state.agentModelEpoch == message.string("modelEpoch") },
                     sessionListRequests = emptySet(),
@@ -2620,6 +2629,7 @@ class RelayReducer(
                     activatedSessionToOpen = null,
                     runtimes = emptyMap(),
                     codexDesktop = null,
+                    agyDesktop = null,
                     openCodeAvailability = null,
                     openClawBackendAdvice = null,
                     pendingCommands = emptyMap(),
@@ -4108,10 +4118,13 @@ internal fun RemoteState.allowsAgentSource(kind: String): Boolean =
     agentEnablementRevision == null || agentEnablementRows.any { it.kind == kind && it.enabled }
 
 internal fun RemoteState.supportsSessionConfiguration(agentKind: String): Boolean =
-    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && supportsKimiCode(agentKind)
+    allowsAgentSource(agentKind) && sessionConfigurationSupported && (agentKind != "openclaw" || openClawNegotiated) && (agentKind != AGY_KIND || agyNegotiated) && (agentKind != AGY_DESKTOP_KIND || agyDesktopNegotiated) && supportsKimiCode(agentKind)
 
 internal fun RemoteState.canLaunchAgy(): Boolean =
     e2eReady && supportsSessionConfiguration(AGY_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_KIND) == true
+
+internal fun RemoteState.canLaunchAgyDesktop(): Boolean =
+    e2eReady && supportsSessionConfiguration(AGY_DESKTOP_KIND) && (launchableAgents ?: supportedAgents)?.contains(AGY_DESKTOP_KIND) == true
 
 internal fun RemoteState.canLaunchOpenClaw(): Boolean =
     supportsSessionConfiguration("openclaw") && (launchableAgents ?: supportedAgents)?.contains("openclaw") == true
@@ -4120,5 +4133,6 @@ internal fun RuntimeSummary.withNamespacedAgentKind(): RuntimeSummary = when {
     agentKind != null -> this
     runtimeId.startsWith("openclaw:") -> copy(agentKind = "openclaw")
     runtimeId.startsWith("$AGY_KIND:") -> copy(agentKind = AGY_KIND)
+    runtimeId.startsWith("agy-desktop:") -> copy(agentKind = AGY_DESKTOP_KIND)
     else -> this
 }

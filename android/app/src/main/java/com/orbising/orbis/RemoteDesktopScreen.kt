@@ -1953,48 +1953,94 @@ internal fun RemoteDesktopScreen(
                 }
 
                 Text(
-                    L10n.tr("画质档位"),
+                    L10n.tr("分辨率"),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    listOf(
-                        Triple(RemoteDesktopQualityPreset.Auto, L10n.tr("自动"), L10n.tr("均衡")),
-                        Triple(RemoteDesktopQualityPreset.Sharp, L10n.tr("清晰"), L10n.tr("高画质")),
-                        Triple(RemoteDesktopQualityPreset.Fluency, L10n.tr("流畅"), L10n.tr("低延迟")),
-                    ).forEach { (preset, title, hint) ->
-                        val selected = ui.quality == preset
+                    listOf<Pair<Int?, String>>(
+                        null to L10n.tr("自动"),
+                        1280 to "720P",
+                        1920 to "1080P",
+                        2560 to "2K",
+                        3840 to "4K",
+                    ).forEach { (dimOpt, label) ->
+                        val selected = ui.selectedMaxDimension == dimOpt
                         NeumorphSurface(
                             modifier = Modifier
                                 .weight(1f)
-                                .heightIn(min = 52.dp)
+                                .heightIn(min = 42.dp)
                                 .semantics { this.selected = selected }
-                                .testTag("remote-desktop-quality-${preset.wireValue}"),
-                            shape = RoundedCornerShape(13.dp),
+                                .testTag("remote-desktop-res-${dimOpt ?: "auto"}"),
+                            shape = RoundedCornerShape(12.dp),
                             style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
                             shadowScale = 0.4f,
-                            onClick = { controller?.selectQuality(preset) },
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                controller?.selectMaxDimension(dimOpt)
+                            },
                         ) {
-                            Column(
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 8.dp, horizontal = 6.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    title,
+                                    label,
                                     style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                 )
+                            }
+                        }
+                    }
+                }
+
+                Text(
+                    L10n.tr("帧率"),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    listOf<Pair<Int?, String>>(
+                        null to L10n.tr("自动"),
+                        30 to "30",
+                        60 to "60",
+                        90 to "90",
+                        120 to "120",
+                    ).forEach { (fpsOpt, label) ->
+                        val selected = ui.selectedMaxFps == fpsOpt
+                        NeumorphSurface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 42.dp)
+                                .semantics { this.selected = selected }
+                                .testTag("remote-desktop-fps-${fpsOpt ?: "auto"}"),
+                            shape = RoundedCornerShape(12.dp),
+                            style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                            shadowScale = 0.4f,
+                            onClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                controller?.selectMaxFps(fpsOpt)
+                            },
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp, horizontal = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
                                 Text(
-                                    hint,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                    color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    label,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1,
                                 )
                             }
@@ -3818,7 +3864,7 @@ private fun RemoteDesktopViewport(
 
         // Bottom-left cluster: Zoom reset pill + Live telemetry badge (placed side-by-side so they NEVER overlap)
         val routeLabel = if (isDirectPath) L10n.tr("直连") else L10n.tr("中继")
-        val targetFps = ui.hostState?.targetFps ?: if (isDirectPath) 60 else 30
+        val targetFps = ui.hostState?.targetFps ?: ui.selectedMaxFps ?: if (isDirectPath) 60 else 30
         val telemetryText = if (showTelemetry && (ui.streaming || ui.connecting)) {
             formatRemoteDesktopTelemetryLabel(
                 width = ui.effectiveWidth,
@@ -5558,8 +5604,8 @@ private fun OrbisFloatingMiniWindow(
     var xRatio by rememberSaveable { mutableFloatStateOf(1f) } // Docked cleanly on right side with breathing margin
     var hasCustomYRatio by rememberSaveable { mutableStateOf(false) }
     var customYRatio by rememberSaveable { mutableFloatStateOf(0.60f) }
-    var deltaWidthDp by remember { mutableFloatStateOf(0f) }
-    var deltaHeightDp by remember { mutableFloatStateOf(0f) }
+    var deltaWidthDp by rememberSaveable { mutableFloatStateOf(0f) }
+    var deltaHeightDp by rememberSaveable { mutableFloatStateOf(0f) }
 
     var isDraggingBar by remember { mutableStateOf(false) }
     var dragDxPx by remember { mutableFloatStateOf(0f) }
@@ -5670,8 +5716,16 @@ private fun OrbisFloatingMiniWindow(
             else -> (containerHeightDp * 0.45f).coerceIn(284.dp, 398.dp).coerceAtMost(availHeightDp)
         }
 
-        val minWidthDp = (if (isCompactPhoneStage) 182.dp else 192.dp).coerceAtMost(availWidthDp)
-        val minHeightDp = (if (imeOpen) 128.dp else 196.dp).coerceAtMost(availHeightDp)
+        val minWidthDp = (when {
+            isTabletStage -> 136.dp
+            isCompactPhoneStage -> 112.dp
+            else -> 116.dp
+        }).coerceAtMost(availWidthDp)
+        val minHeightDp = (when {
+            imeOpen -> 104.dp
+            isTabletStage -> 132.dp
+            else -> 112.dp
+        }).coerceAtMost(availHeightDp)
         val effectiveDeltaHeightDp = if (imeOpen && !isLargeStage && isWideViewport) {
             deltaHeightDp.coerceAtLeast(0f)
         } else {
@@ -5713,13 +5767,13 @@ private fun OrbisFloatingMiniWindow(
         LaunchedEffect(inSnapGestureZone) {
             if (inSnapGestureZone && !thresholdHapticFired) {
                 thresholdHapticFired = true
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             } else if (!inSnapGestureZone) {
                 thresholdHapticFired = false
             }
         }
 
-        val bottomCloseDistPx = with(parentDensity) { 42.dp.toPx() }
+        val bottomCloseDistPx = with(parentDensity) { 44.dp.toPx() }
         val bottomFlickDistPx = with(parentDensity) { 16.dp.toPx() }
         val bottomFlickStepPx = with(parentDensity) { 5.5.dp.toPx() }
         val bottomExpandDistPx = with(parentDensity) { 78.dp.toPx() }
@@ -5740,17 +5794,13 @@ private fun OrbisFloatingMiniWindow(
 
         val grabBarHeightDp = if (imeOpen && !isLargeStage && isWideViewport) 18.dp else 24.dp
         val bottomBarHeightDp = if (imeOpen && !isLargeStage && isWideViewport) 0.dp else 13.dp
-        val bodyHeightDp = (winHeightDp - grabBarHeightDp - bottomBarHeightDp).coerceAtLeast(104.dp)
+        val bodyHeightDp = (winHeightDp - grabBarHeightDp - bottomBarHeightDp).coerceAtLeast(72.dp)
         val targetVirtualWidthDp = when {
             isTabletStage -> if (wideMode) 432f else 396f
             isCompactPhoneStage -> if (wideMode) 412f else 384f
             else -> if (wideMode) 420f else 392f
         }
-        val minScaleBound = when {
-            isTabletStage -> 0.66f
-            isSquareFoldableStage -> 0.60f
-            else -> 0.48f
-        }
+        val minScaleBound = if (isTabletStage) 0.34f else 0.28f
         val maxScaleBound = if (isTabletStage) 0.92f else if (isSquareFoldableStage) 0.88f else 0.84f
         val miniScale = (winWidthDp.value / targetVirtualWidthDp).coerceIn(minScaleBound, maxScaleBound)
         val miniDensity = remember(parentDensity.density, parentDensity.fontScale, miniScale) {
@@ -5760,7 +5810,7 @@ private fun OrbisFloatingMiniWindow(
             )
         }
         val virtualWidthDpInt = (winWidthDp.value / miniScale).roundToInt().coerceAtLeast(340)
-        val virtualHeightDpInt = (bodyHeightDp.value / miniScale).roundToInt().coerceAtLeast(220)
+        val virtualHeightDpInt = (bodyHeightDp.value / miniScale).roundToInt().coerceAtLeast(176)
         val miniConfig = remember(parentConfig, virtualWidthDpInt, virtualHeightDpInt) {
             Configuration(parentConfig).apply {
                 screenWidthDp = virtualWidthDpInt
@@ -5772,6 +5822,12 @@ private fun OrbisFloatingMiniWindow(
 
         val currentBaseLeft by rememberUpdatedState(baseLeftPx)
         val currentBaseTop by rememberUpdatedState(baseTopPx)
+        val currentBaseWidthDp by rememberUpdatedState(baseWidthDp)
+        val currentBaseHeightDp by rememberUpdatedState(baseHeightDp)
+        val currentMinWidthDp by rememberUpdatedState(minWidthDp)
+        val currentMinHeightDp by rememberUpdatedState(minHeightDp)
+        val currentAvailWidthDp by rememberUpdatedState(availWidthDp)
+        val currentAvailHeightDp by rememberUpdatedState(availHeightDp)
         val currentMinX by rememberUpdatedState(minX)
         val currentMaxX by rememberUpdatedState(maxX)
         val currentMinY by rememberUpdatedState(minY)
@@ -5781,18 +5837,18 @@ private fun OrbisFloatingMiniWindow(
 
         val windowShape = RoundedCornerShape(20.dp)
         val borderColor = when {
-            willBottomClose -> palette.danger.copy(alpha = 0.65f)
-            inSnapGestureZone || willBottomExpand -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+            willBottomClose -> palette.danger.copy(alpha = 0.68f)
+            inSnapGestureZone || willBottomExpand -> MaterialTheme.colorScheme.primary.copy(alpha = 0.68f)
             else -> palette.hairline.copy(alpha = 0.88f)
         }
 
-        val bottomUpProgress = (bottomPullUpPx / bottomCloseDistPx.coerceAtLeast(1f)).coerceIn(0f, 1.35f)
+        val pullUpRatio = bottomPullUpPx / winHeightPx.coerceAtLeast(1f)
         val bottomDownProgress = (bottomPullDownPx / bottomExpandDistPx.coerceAtLeast(1f)).coerceIn(0f, 1.15f)
-        val bottomFollowOffsetX = if (isDraggingBottomBar) (bottomBarDxPx * 0.24f) else 0f
+        val bottomFollowOffsetX = if (isDraggingBottomBar) (bottomBarDxPx * 0.18f) else 0f
         val bottomFollowOffsetY = when {
             !isDraggingBottomBar -> 0f
-            bottomPullUpPx > 0f -> -bottomPullUpPx * 0.36f
-            else -> bottomPullDownPx * 0.24f
+            bottomPullUpPx > 0f -> -bottomPullUpPx * 0.14f
+            else -> bottomPullDownPx * 0.22f
         }
 
         Box(
@@ -5805,27 +5861,26 @@ private fun OrbisFloatingMiniWindow(
                 }
                 .size(width = winWidthDp, height = winHeightDp)
                 .graphicsLayer {
+                    // Crisp 100% opaque scaling (zero blur/fade during drag or pull-up; haptic feedback indicates thresholds)
+                    alpha = visualAlpha
                     when {
                         isDraggingBottomBar && bottomPullUpPx > 0f -> {
-                            transformOrigin = TransformOrigin(0.5f, 0.22f)
-                            val s = (1f - 0.17f * bottomUpProgress).coerceIn(0.76f, 1f)
+                            transformOrigin = TransformOrigin(0.5f, 0.08f)
+                            val s = (1f - 0.84f * (pullUpRatio / (1f + 0.25f * pullUpRatio))).coerceIn(0.16f, 1f)
                             scaleX = s
                             scaleY = s
-                            alpha = (1f - 0.24f * bottomUpProgress).coerceIn(0.64f, 1f) * visualAlpha
                         }
                         isDraggingBottomBar && bottomPullDownPx > 0f -> {
                             transformOrigin = TransformOrigin(0.5f, 0.15f)
                             val s = (1f + 0.045f * bottomDownProgress).coerceIn(1f, 1.055f)
                             scaleX = s
                             scaleY = s
-                            alpha = visualAlpha
                         }
                         else -> {
                             transformOrigin = TransformOrigin.Center
-                            val s = if (inSnapGestureZone) 0.93f else 1f
+                            val s = if (inSnapGestureZone) 0.94f else 1f
                             scaleX = s
                             scaleY = s
-                            alpha = (if (inSnapGestureZone) 0.82f else 1f) * visualAlpha
                         }
                     }
                 }
@@ -6036,12 +6091,13 @@ private fun OrbisFloatingMiniWindow(
                 }
             }
 
-            // Generous centered thumb-swipe hitbox over the bottom horizontal bar (`136dp × 24dp`):
-            // pull UP (`上拉`) to shrink & close the mini-window; pull DOWN (`下拉`) to expand full-screen.
+            // Centered thumb-swipe hitbox over the bottom horizontal bar (keeps 28dp clear on both corners for resize handles):
+            // pull UP (`上拉`) to continuously shrink & close the mini-window; pull DOWN (`下拉`) to expand full-screen.
+            val bottomBarTouchWidthDp = (winWidthDp - 56.dp).coerceIn(52.dp, 132.dp)
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .width(136.dp)
+                    .width(bottomBarTouchWidthDp)
                     .height(24.dp)
                     .pointerInput(bottomCloseDistPx, bottomFlickDistPx, bottomFlickStepPx, bottomExpandDistPx) {
                         detectDragGestures(
@@ -6145,22 +6201,103 @@ private fun OrbisFloatingMiniWindow(
             }
 
             // Unobtrusive HyperOS corner drag-resize handles (Bottom-Start & Bottom-End)
-            val handleStrokeColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.26f)
+            // Pins top & opposite horizontal edge so dragging upward moves the corner 1:1 with the finger all the way down to ~116x112dp!
+            val handleStrokeColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f)
+            var resizeStartLeftPx by remember { mutableFloatStateOf(0f) }
+            var resizeStartRightPx by remember { mutableFloatStateOf(0f) }
+            var resizeStartTopPx by remember { mutableFloatStateOf(0f) }
+            var resizeStartBottomPx by remember { mutableFloatStateOf(0f) }
+            var resizeCumDxPx by remember { mutableFloatStateOf(0f) }
+            var resizeCumDyPx by remember { mutableFloatStateOf(0f) }
+            var resizeBoundHapticFired by remember { mutableStateOf(false) }
+
+            fun applyPinnedCornerResize(isLeftCorner: Boolean) {
+                val minWpx = with(parentDensity) { currentMinWidthDp.toPx() }
+                val maxWpx = with(parentDensity) { currentAvailWidthDp.toPx() }.coerceAtLeast(minWpx)
+                val minHpx = with(parentDensity) { currentMinHeightDp.toPx() }
+                val maxHpx = with(parentDensity) { currentAvailHeightDp.toPx() }.coerceAtLeast(minHpx)
+                val rightBoundPx = (containerWidthPx - rightSafePx - outerMarginPx).coerceAtLeast(currentMinX + minWpx)
+                val bottomBoundPx = (containerHeightPx - bottomReservedPx).coerceAtLeast(currentMinY + minHpx)
+
+                val nextLeftPx: Float
+                val nextWidthPx: Float
+                var hitMinBound = false
+                if (isLeftCorner) {
+                    val rawLeft = resizeStartLeftPx + resizeCumDxPx
+                    val minAllowedLeft = maxOf(currentMinX, resizeStartRightPx - maxWpx)
+                    val maxAllowedLeft = (resizeStartRightPx - minWpx).coerceAtLeast(minAllowedLeft)
+                    if (rawLeft >= maxAllowedLeft) hitMinBound = true
+                    nextLeftPx = rawLeft.coerceIn(minAllowedLeft, maxAllowedLeft)
+                    nextWidthPx = (resizeStartRightPx - nextLeftPx).coerceIn(minWpx, maxWpx)
+                } else {
+                    val rawRight = resizeStartRightPx + resizeCumDxPx
+                    val minAllowedRight = resizeStartLeftPx + minWpx
+                    val maxAllowedRight = minOf(rightBoundPx, resizeStartLeftPx + maxWpx).coerceAtLeast(minAllowedRight)
+                    if (rawRight <= minAllowedRight) hitMinBound = true
+                    val clampedRight = rawRight.coerceIn(minAllowedRight, maxAllowedRight)
+                    nextLeftPx = resizeStartLeftPx
+                    nextWidthPx = (clampedRight - resizeStartLeftPx).coerceIn(minWpx, maxWpx)
+                }
+
+                val rawBottom = resizeStartBottomPx + resizeCumDyPx
+                val minAllowedBottom = resizeStartTopPx + minHpx
+                val maxAllowedBottom = minOf(bottomBoundPx, resizeStartTopPx + maxHpx).coerceAtLeast(minAllowedBottom)
+                if (rawBottom <= minAllowedBottom) hitMinBound = true
+                val clampedBottom = rawBottom.coerceIn(minAllowedBottom, maxAllowedBottom)
+                val nextHeightPx = (clampedBottom - resizeStartTopPx).coerceIn(minHpx, maxHpx)
+
+                val nextWidthDpVal = with(parentDensity) { nextWidthPx.toDp().value }
+                val nextHeightDpVal = with(parentDensity) { nextHeightPx.toDp().value }
+                deltaWidthDp = nextWidthDpVal - currentBaseWidthDp.value
+                deltaHeightDp = nextHeightDpVal - currentBaseHeightDp.value
+
+                val nextMaxX = (rightBoundPx - nextWidthPx).coerceAtLeast(currentMinX)
+                val nextMaxY = (bottomBoundPx - nextHeightPx).coerceAtLeast(currentMinY)
+                xRatio = if (nextMaxX - currentMinX > 1f) {
+                    ((nextLeftPx.coerceIn(currentMinX, nextMaxX) - currentMinX) / (nextMaxX - currentMinX))
+                } else {
+                    1f
+                }
+                customYRatio = if (nextMaxY - currentMinY > 1f) {
+                    ((resizeStartTopPx.coerceIn(currentMinY, nextMaxY) - currentMinY) / (nextMaxY - currentMinY))
+                } else {
+                    0f
+                }
+                hasCustomYRatio = true
+
+                if (hitMinBound && !resizeBoundHapticFired) {
+                    resizeBoundHapticFired = true
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                } else if (!hitMinBound) {
+                    resizeBoundHapticFired = false
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .size(20.dp)
-                    .pointerInput(parentDensity) {
-                        detectDragGestures { change, dragAmount ->
+                    .size(26.dp)
+                    .pointerInput(containerWidthPx, containerHeightPx, leftSafePx, rightSafePx, bottomReservedPx) {
+                        detectDragGestures(
+                            onDragStart = {
+                                menuExpanded = false
+                                resizeStartLeftPx = currentBaseLeft
+                                resizeStartRightPx = currentBaseLeft + currentWinWidthPx
+                                resizeStartTopPx = currentBaseTop
+                                resizeStartBottomPx = currentBaseTop + currentWinHeightPx
+                                resizeCumDxPx = 0f
+                                resizeCumDyPx = 0f
+                                resizeBoundHapticFired = false
+                            },
+                        ) { change, dragAmount ->
                             change.consume()
-                            val dxDp = with(parentDensity) { dragAmount.x.toDp().value }
-                            val dyDp = with(parentDensity) { dragAmount.y.toDp().value }
-                            deltaWidthDp = (deltaWidthDp - dxDp).coerceIn(-120f, 220f)
-                            deltaHeightDp = (deltaHeightDp + dyDp).coerceIn(-180f, 260f)
+                            resizeCumDxPx += dragAmount.x
+                            resizeCumDyPx += dragAmount.y
+                            applyPinnedCornerResize(isLeftCorner = true)
                         }
                     },
             ) {
-                Canvas(modifier = Modifier.fillMaxSize().padding(4.dp)) {
+                Canvas(modifier = Modifier.fillMaxSize().padding(start = 4.dp, bottom = 4.dp, end = 9.dp, top = 9.dp)) {
                     drawArc(
                         color = handleStrokeColor,
                         startAngle = 90f,
@@ -6173,18 +6310,28 @@ private fun OrbisFloatingMiniWindow(
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .size(20.dp)
-                    .pointerInput(parentDensity) {
-                        detectDragGestures { change, dragAmount ->
+                    .size(26.dp)
+                    .pointerInput(containerWidthPx, containerHeightPx, leftSafePx, rightSafePx, bottomReservedPx) {
+                        detectDragGestures(
+                            onDragStart = {
+                                menuExpanded = false
+                                resizeStartLeftPx = currentBaseLeft
+                                resizeStartRightPx = currentBaseLeft + currentWinWidthPx
+                                resizeStartTopPx = currentBaseTop
+                                resizeStartBottomPx = currentBaseTop + currentWinHeightPx
+                                resizeCumDxPx = 0f
+                                resizeCumDyPx = 0f
+                                resizeBoundHapticFired = false
+                            },
+                        ) { change, dragAmount ->
                             change.consume()
-                            val dxDp = with(parentDensity) { dragAmount.x.toDp().value }
-                            val dyDp = with(parentDensity) { dragAmount.y.toDp().value }
-                            deltaWidthDp = (deltaWidthDp + dxDp).coerceIn(-120f, 220f)
-                            deltaHeightDp = (deltaHeightDp + dyDp).coerceIn(-180f, 260f)
+                            resizeCumDxPx += dragAmount.x
+                            resizeCumDyPx += dragAmount.y
+                            applyPinnedCornerResize(isLeftCorner = false)
                         }
                     },
             ) {
-                Canvas(modifier = Modifier.fillMaxSize().padding(4.dp)) {
+                Canvas(modifier = Modifier.fillMaxSize().padding(end = 4.dp, bottom = 4.dp, start = 9.dp, top = 9.dp)) {
                     drawArc(
                         color = handleStrokeColor,
                         startAngle = 0f,

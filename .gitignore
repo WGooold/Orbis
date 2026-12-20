@@ -20,10 +20,9 @@ deploy/.deploy.env
 .workbuddy/
 android/.kotlin/
 
-# 本机 Agent 开发指南
-/AGENTS.md
-/CLAUDE.md
-/claude.md
+# 本机 Agent 覆盖指南（保留本地忽略，公共 AGENTS.md / CLAUDE.md 入库）
+/AGENTS.override.md
+/CLAUDE.local.md
 
 # Local phone uploads
 .orbis-uploads/

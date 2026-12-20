@@ -18,6 +18,9 @@ Item {
     property var expandedGroupIds: []
     property var expandedSettlementIds: []
     onLiveBotIdChanged: {
+        flushOptimisticDispatchPool()
+        optimisticDispatchPool = null
+        refreshingDispatchPool = false
         expandedGroupIds = []
         expandedSettlementIds = []
         activeCollabGroupId = ""
@@ -64,6 +67,62 @@ Item {
     readonly property bool deliveryPending: Boolean(primaryNeedsYouItem && primaryNeedsYouItem.pendingAction && String(primaryNeedsYouItem.pendingAction.requestId).startsWith("delivery-"))
     readonly property bool liveDelegation: snapshot.allowApprovalDelegation === true
     readonly property var workerPermissionSettings: snapshot.codexWorkerPermissionSettings || []
+    property var optimisticDispatchPool: null
+    property bool refreshingDispatchPool: false
+    readonly property bool poolControlsReady: controller !== null && controller.bridgeReady && loadedRevision >= 0 && !reading
+    readonly property var dispatchPoolSnapshot: snapshot.dispatchPool || ({})
+    readonly property var rawDispatchPoolAgents: dispatchPoolSnapshot.agents || []
+    readonly property var dispatchPoolConfig: optimisticDispatchPool !== null ? optimisticDispatchPool : (dispatchPoolSnapshot.config || ({}))
+    readonly property var dispatchPoolAgents: {
+        if (optimisticDispatchPool === null || !Array.isArray(optimisticDispatchPool.enabledAgents)) {
+            return rawDispatchPoolAgents
+        }
+        const enabledSet = {}
+        for (let i = 0; i < optimisticDispatchPool.enabledAgents.length; ++i) {
+            enabledSet[String(optimisticDispatchPool.enabledAgents[i])] = true
+        }
+        const mapped = []
+        for (let j = 0; j < rawDispatchPoolAgents.length; ++j) {
+            const a = rawDispatchPoolAgents[j]
+            if (!a) continue
+            mapped.push(Object.assign({}, a, { enabled: Boolean(enabledSet[String(a.agentKind)]) }))
+        }
+        return mapped
+    }
+    readonly property var dispatchPoolDefaultOptions: {
+        const opts = [{ value: "", label: "自动择优" }]
+        for (let i = 0; i < dispatchPoolAgents.length; ++i) {
+            const a = dispatchPoolAgents[i]
+            if (a && a.enabled !== false) {
+                opts.push({ value: String(a.agentKind), label: root.agentDisplayName(a.agentKind) })
+            }
+        }
+        return opts
+    }
+
+    onSnapshotChanged: {
+        if (refreshingDispatchPool && rawDispatchPoolAgents.some(a => a && a.models && a.models.length > 0)) {
+            refreshingDispatchPool = false
+            dispatchPoolRefreshTimeout.stop()
+        }
+        if (!dispatchPoolSaveTimer.running && !busyWrite && optimisticDispatchPool !== null) {
+            optimisticDispatchPool = null
+        }
+    }
+
+    Timer {
+        id: dispatchPoolSaveTimer
+        interval: 250
+        repeat: false
+        onTriggered: root.flushOptimisticDispatchPool()
+    }
+
+    Timer {
+        id: dispatchPoolRefreshTimeout
+        interval: 4500
+        repeat: false
+        onTriggered: root.refreshingDispatchPool = false
+    }
     readonly property bool liveLookAroundEnabled: snapshot.lookAroundEnabled === true
     readonly property int liveLookAroundInterval: Number(snapshot.lookAroundIntervalMinutes || 120)
     readonly property bool liveDocsReady: snapshot.soul !== undefined || snapshot.memory !== undefined
@@ -230,6 +289,127 @@ Item {
             if (selected) values[setting.id] = selected
         }
         savePatch({ codexWorkerPermissions: values })
+    }
+
+    function flushOptimisticDispatchPool() {
+        if (dispatchPoolSaveTimer.running) dispatchPoolSaveTimer.stop()
+        if (optimisticDispatchPool === null || !controller || loadedRevision < 0) return
+        const payload = {
+            botId: liveBotId,
+            expectedRevision: loadedRevision,
+            dispatchPool: optimisticDispatchPool
+        }
+        controller.saveBot(payload)
+    }
+
+    function requestRefreshDispatchPool() {
+        if (!controller || refreshingDispatchPool) return
+        refreshingDispatchPool = true
+        dispatchPoolRefreshTimeout.restart()
+        controller.controlBot("refresh_dispatch_pool")
+    }
+
+    function buildNextDispatchPool(mutator) {
+        if (loadedBotId !== liveBotId || reading || loadedRevision < 0) return
+        const cfg = dispatchPoolConfig || ({})
+        const enabledAgents = Array.isArray(cfg.enabledAgents)
+            ? cfg.enabledAgents.slice()
+            : rawDispatchPoolAgents.filter(a => a && a.enabled !== false).map(a => String(a.agentKind))
+        const allowedModels = {}
+        const rawAllowed = cfg.allowedModels || ({})
+        const kinds = Object.keys(rawAllowed)
+        for (let i = 0; i < kinds.length; ++i) {
+            const k = kinds[i]
+            if (Array.isArray(rawAllowed[k])) allowedModels[k] = rawAllowed[k].slice()
+        }
+        let defaultWorker = cfg.defaultWorker && cfg.defaultWorker.agentKind
+            ? Object.assign({}, cfg.defaultWorker)
+            : null
+        const draft = {
+            enabledAgents: enabledAgents,
+            allowedModels: allowedModels,
+            defaultWorker: defaultWorker
+        }
+        mutator(draft)
+        if (draft.defaultWorker && draft.enabledAgents.indexOf(String(draft.defaultWorker.agentKind)) < 0) {
+            draft.defaultWorker = null
+        }
+        if (draft.defaultWorker && draft.defaultWorker.model) {
+            const allowList = draft.allowedModels[draft.defaultWorker.agentKind]
+            if (Array.isArray(allowList) && allowList.indexOf(String(draft.defaultWorker.model)) < 0) {
+                delete draft.defaultWorker.model
+            }
+        }
+        const out = { enabledAgents: draft.enabledAgents }
+        if (Object.keys(draft.allowedModels).length > 0) out.allowedModels = draft.allowedModels
+        if (draft.defaultWorker && draft.defaultWorker.agentKind) out.defaultWorker = draft.defaultWorker
+        else out.defaultWorker = null
+        optimisticDispatchPool = out
+        dispatchPoolSaveTimer.restart()
+    }
+
+    function toggleDispatchPoolAgent(kind) {
+        buildNextDispatchPool(function(draft) {
+            const idx = draft.enabledAgents.indexOf(kind)
+            if (idx >= 0) draft.enabledAgents.splice(idx, 1)
+            else draft.enabledAgents.push(kind)
+        })
+    }
+
+    function isDispatchPoolModelAllowed(kind, modelId) {
+        const rawAllowed = (dispatchPoolConfig && dispatchPoolConfig.allowedModels) || ({})
+        const list = rawAllowed[kind]
+        if (!Array.isArray(list)) return true
+        return list.indexOf(modelId) >= 0
+    }
+
+    function hasDispatchPoolModelFilter(kind) {
+        const rawAllowed = (dispatchPoolConfig && dispatchPoolConfig.allowedModels) || ({})
+        return Array.isArray(rawAllowed[kind])
+    }
+
+    function dispatchPoolAgentModelSummary(agentObj) {
+        if (!agentObj || agentObj.enabled === false) return "未启用调度"
+        const models = agentObj.models || []
+        const rawAllowed = (dispatchPoolConfig && dispatchPoolConfig.allowedModels) || ({})
+        const list = rawAllowed[agentObj.agentKind]
+        if (!Array.isArray(list)) {
+            if (models.length === 0 && refreshingDispatchPool) return "正在读取模型…"
+            return models.length > 0 ? ("全部模型 (" + models.length + ")") : "全部模型"
+        }
+        if (list.length === 0) return "未开放模型"
+        return models.length > 0 ? ("已选 " + list.length + "/" + models.length + " 个模型") : ("已限定 " + list.length + " 个模型")
+    }
+
+    function toggleDispatchPoolModel(agentObj, modelId) {
+        if (!agentObj) return
+        const kind = String(agentObj.agentKind)
+        const allIds = (agentObj.models || []).map(m => String(m.id || "")).filter(id => id.length > 0)
+        buildNextDispatchPool(function(draft) {
+            const cur = Array.isArray(draft.allowedModels[kind]) ? draft.allowedModels[kind].slice() : allIds.slice()
+            const idx = cur.indexOf(modelId)
+            if (idx >= 0) cur.splice(idx, 1)
+            else cur.push(modelId)
+            if (allIds.length > 0 && cur.length === allIds.length) delete draft.allowedModels[kind]
+            else draft.allowedModels[kind] = cur
+        })
+    }
+
+    function resetDispatchPoolAgentModels(kind) {
+        buildNextDispatchPool(function(draft) {
+            delete draft.allowedModels[kind]
+        })
+    }
+
+    function setDispatchPoolDefaultAgent(kindOrEmpty) {
+        const curKind = (dispatchPoolConfig && dispatchPoolConfig.defaultWorker && dispatchPoolConfig.defaultWorker.agentKind)
+            ? String(dispatchPoolConfig.defaultWorker.agentKind)
+            : ""
+        if ((kindOrEmpty || "") === curKind) return
+        buildNextDispatchPool(function(draft) {
+            if (!kindOrEmpty) draft.defaultWorker = null
+            else draft.defaultWorker = { agentKind: kindOrEmpty }
+        })
     }
 
     function effectiveBotStatus(enabledFlag, st, runCnt, needCnt) {
@@ -4392,8 +4572,18 @@ Item {
         Overlay.modal: Rectangle { color: Qt.alpha(Theme.scrim, 0.34) }
 
         property bool showCodexPermissionInfo: false
+        property bool showDispatchPoolInfo: false
+        property string expandedPoolAgent: ""
 
-        onClosed: if (confirmEngineSwitchDialog.visible) confirmEngineSwitchDialog.close()
+        onOpened: {
+            if (root.controller && root.rawDispatchPoolAgents.some(a => !a.models || a.models.length === 0)) {
+                root.requestRefreshDispatchPool()
+            }
+        }
+        onClosed: {
+            root.flushOptimisticDispatchPool()
+            if (confirmEngineSwitchDialog.visible) confirmEngineSwitchDialog.close()
+        }
 
         function addDirs(list) {
             settingsDirsEditor.addDirs(list)
@@ -4642,6 +4832,380 @@ Item {
                                                 font.weight: thinkChoiceBtn.selected ? Font.DemiBold : Font.Medium
                                             }
                                         }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Group 2.5: Dispatchable Agent & Model Pool (ADR-0119)
+                    Rectangle {
+                        objectName: "botDispatchPoolSection"
+                        visible: root.dispatchPoolAgents.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: dispatchPoolCol.implicitHeight + 28
+                        radius: Theme.radiusMd
+                        color: Theme.surfaceLift
+                        clip: true
+                        Behavior on implicitHeight {
+                            enabled: Theme.motionEnabled && botSettingsPopup.opened
+                            NumberAnimation { duration: Theme.durCollapse; easing.type: Easing.OutCubic }
+                        }
+
+                        ColumnLayout {
+                            id: dispatchPoolCol
+                            readonly property int orbisSurfaceLevel: 1
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.margins: 14
+                            spacing: 10
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                spacing: 6
+                                Label {
+                                    text: "可调度 Agent 与模型"
+                                    color: Theme.ink
+                                    font.pixelSize: Theme.body
+                                    font.weight: Font.DemiBold
+                                    Layout.fillWidth: true
+                                }
+                                AbstractButton {
+                                    id: refreshPoolBtn
+                                    objectName: "refreshBotDispatchPoolBtn"
+                                    implicitWidth: 28
+                                    implicitHeight: 28
+                                    padding: 0
+                                    hoverEnabled: true
+                                    enabled: !root.refreshingDispatchPool && root.controller !== null && root.controller.bridgeReady
+                                    Accessible.name: "刷新可调度模型列表"
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 300
+                                    ToolTip.text: root.refreshingDispatchPool ? "正在读取模型…" : "刷新模型列表"
+                                    HoverHandler { cursorShape: refreshPoolBtn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                    onClicked: root.requestRefreshDispatchPool()
+                                    background: Rectangle {
+                                        radius: 14
+                                        color: root.refreshingDispatchPool ? Theme.accentSoft : (refreshPoolBtn.hovered ? Theme.surfaceTop : "transparent")
+                                        Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                    }
+                                    contentItem: Item {
+                                        SymbolIcon {
+                                            id: refreshPoolGlyph
+                                            anchors.centerIn: parent
+                                            name: "refresh"
+                                            color: root.refreshingDispatchPool ? Theme.accent : Theme.inkMuted
+                                            width: 15
+                                            height: 15
+                                            NumberAnimation {
+                                                target: refreshPoolGlyph
+                                                property: "rotation"
+                                                running: root.refreshingDispatchPool && Theme.motionEnabled
+                                                from: 0
+                                                to: 360
+                                                duration: Theme.durLoop
+                                                loops: Animation.Infinite
+                                                onStopped: refreshPoolGlyph.rotation = 0
+                                            }
+                                        }
+                                    }
+                                }
+                                AbstractButton {
+                                    id: poolInfoBtn
+                                    implicitWidth: 28
+                                    implicitHeight: 28
+                                    padding: 0
+                                    hoverEnabled: true
+                                    Accessible.name: "可调度池说明"
+                                    ToolTip.visible: hovered
+                                    ToolTip.delay: 300
+                                    ToolTip.text: "查看说明"
+                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                    onClicked: botSettingsPopup.showDispatchPoolInfo = !botSettingsPopup.showDispatchPoolInfo
+                                    background: Rectangle {
+                                        radius: 14
+                                        color: botSettingsPopup.showDispatchPoolInfo ? Theme.accentSoft : (poolInfoBtn.hovered ? Theme.surfaceTop : "transparent")
+                                        Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                    }
+                                    contentItem: Item {
+                                        SymbolIcon {
+                                            anchors.centerIn: parent
+                                            name: "info"
+                                            color: botSettingsPopup.showDispatchPoolInfo ? Theme.accent : Theme.inkMuted
+                                            width: 16
+                                            height: 16
+                                        }
+                                    }
+                                }
+                            }
+
+                            Item {
+                                id: poolInfoReveal
+                                Layout.fillWidth: true
+                                implicitHeight: botSettingsPopup.showDispatchPoolInfo ? poolInfoLabel.implicitHeight : 0
+                                visible: implicitHeight > 0.5 || botSettingsPopup.showDispatchPoolInfo
+                                clip: true
+                                opacity: botSettingsPopup.showDispatchPoolInfo ? 1.0 : 0.0
+                                Behavior on implicitHeight {
+                                    enabled: Theme.motionEnabled
+                                    NumberAnimation { duration: Theme.durCollapse; easing.type: Easing.OutCubic }
+                                }
+                                Behavior on opacity {
+                                    enabled: Theme.motionEnabled
+                                    NumberAnimation { duration: botSettingsPopup.showDispatchPoolInfo ? Theme.durFadeIn : Theme.durFadeOut; easing.type: Easing.OutCubic }
+                                }
+                                Label {
+                                    id: poolInfoLabel
+                                    width: parent.width
+                                    text: "勾选允许此 Bot 派工调度的编码 Agent 与模型；未启用的不会暴露给 Bot。跨任务选型偏好可在 MEMORY.md 中记录。"
+                                    color: Theme.inkMuted
+                                    font.pixelSize: Theme.caption
+                                    wrapMode: Text.WordWrap
+                                }
+                            }
+
+                            Repeater {
+                                model: root.dispatchPoolAgents
+                                delegate: ColumnLayout {
+                                    id: poolAgentBlock
+                                    required property var modelData
+                                    readonly property string kind: String(modelData.agentKind || "")
+                                    readonly property bool agentEnabled: modelData.enabled !== false
+                                    readonly property var agentModels: modelData.models || []
+                                    readonly property bool expanded: agentEnabled && botSettingsPopup.expandedPoolAgent === kind && agentModels.length > 0
+                                    Layout.fillWidth: true
+                                    spacing: 0
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 10
+
+                                        AgentMark {
+                                            Layout.preferredWidth: 18
+                                            Layout.preferredHeight: 18
+                                            kind: poolAgentBlock.kind
+                                            opacity: poolAgentBlock.agentEnabled ? 1.0 : 0.45
+                                            Behavior on opacity { enabled: Theme.motionEnabled; NumberAnimation { duration: Theme.durState } }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            Layout.minimumWidth: 0
+                                            spacing: 1
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: root.agentDisplayName(poolAgentBlock.kind)
+                                                color: poolAgentBlock.agentEnabled ? Theme.ink : Theme.inkMuted
+                                                font.pixelSize: Theme.label
+                                                font.weight: Font.Medium
+                                                elide: Text.ElideRight
+                                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                            }
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: root.dispatchPoolAgentModelSummary(poolAgentBlock.modelData)
+                                                color: Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                elide: Text.ElideRight
+                                            }
+                                        }
+
+                                        AbstractButton {
+                                            id: expandModelsBtn
+                                            objectName: "expandBotPoolModels_" + poolAgentBlock.kind
+                                            visible: poolAgentBlock.agentEnabled && poolAgentBlock.agentModels.length > 0
+                                            implicitHeight: 28
+                                            implicitWidth: Theme.capsuleWidth(28, expandModelsLbl.implicitWidth, false, false, 0, 0)
+                                            padding: 0
+                                            hoverEnabled: true
+                                            HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                            onClicked: {
+                                                botSettingsPopup.expandedPoolAgent = poolAgentBlock.expanded ? "" : poolAgentBlock.kind
+                                            }
+                                            background: Surface {
+                                                anchors.fill: parent; anchors.margins: -5; margin: 5
+                                                cornerRadius: 14
+                                                inset: poolAgentBlock.expanded || expandModelsBtn.down
+                                                hovered: expandModelsBtn.hovered
+                                                focused: expandModelsBtn.activeFocus
+                                                shadowScale: 0.35
+                                            }
+                                            contentItem: Label {
+                                                id: expandModelsLbl
+                                                horizontalAlignment: Text.AlignHCenter
+                                                verticalAlignment: Text.AlignVCenter
+                                                text: poolAgentBlock.expanded ? "收起" : "模型"
+                                                color: poolAgentBlock.expanded ? Theme.accent : Theme.inkMuted
+                                                font.pixelSize: Theme.caption
+                                                font.weight: poolAgentBlock.expanded ? Font.DemiBold : Font.Medium
+                                                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                            }
+                                        }
+
+                                        AgentLatch {
+                                            objectName: "toggleBotPoolAgent_" + poolAgentBlock.kind
+                                            powered: poolAgentBlock.agentEnabled
+                                            enabled: root.poolControlsReady
+                                            Accessible.name: root.agentDisplayName(poolAgentBlock.kind)
+                                            onClicked: root.toggleDispatchPoolAgent(poolAgentBlock.kind)
+                                        }
+                                    }
+
+                                    Item {
+                                        id: poolModelsReveal
+                                        readonly property real targetHeight: poolModelsFlow.implicitHeight + 14
+                                        Layout.fillWidth: true
+                                        implicitHeight: poolAgentBlock.expanded ? targetHeight : 0
+                                        visible: implicitHeight > 0.5 || poolAgentBlock.expanded
+                                        clip: implicitHeight < targetHeight - 0.5
+                                        opacity: poolAgentBlock.expanded ? 1.0 : 0.0
+                                        Behavior on implicitHeight {
+                                            enabled: Theme.motionEnabled
+                                            NumberAnimation { duration: Theme.durCollapse; easing.type: Easing.OutCubic }
+                                        }
+                                        Behavior on opacity {
+                                            enabled: Theme.motionEnabled
+                                            NumberAnimation { duration: poolAgentBlock.expanded ? Theme.durFadeIn : Theme.durFadeOut; easing.type: Easing.OutCubic }
+                                        }
+
+                                        Flow {
+                                            id: poolModelsFlow
+                                            x: 28
+                                            y: 8
+                                            width: Math.max(0, parent.width - 28)
+                                            spacing: 8
+
+                                            AbstractButton {
+                                                id: allModelsChip
+                                                visible: root.hasDispatchPoolModelFilter(poolAgentBlock.kind)
+                                                implicitHeight: 28
+                                                implicitWidth: Theme.capsuleWidth(28, allModelsLbl.implicitWidth, false, false, 0, 0)
+                                                padding: 0
+                                                enabled: root.poolControlsReady
+                                                hoverEnabled: true
+                                                HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                onClicked: root.resetDispatchPoolAgentModels(poolAgentBlock.kind)
+                                                background: Surface {
+                                                    anchors.fill: parent; anchors.margins: -5; margin: 5
+                                                    cornerRadius: 14
+                                                    inset: allModelsChip.down
+                                                    hovered: allModelsChip.hovered
+                                                    focused: allModelsChip.activeFocus
+                                                    disabled: !allModelsChip.enabled
+                                                    shadowScale: 0.35
+                                                }
+                                                contentItem: Label {
+                                                    id: allModelsLbl
+                                                    horizontalAlignment: Text.AlignHCenter
+                                                    verticalAlignment: Text.AlignVCenter
+                                                    text: "全选"
+                                                    color: Theme.inkMuted
+                                                    font.pixelSize: Theme.caption
+                                                    font.weight: Font.Medium
+                                                }
+                                            }
+
+                                            Repeater {
+                                                model: poolAgentBlock.agentModels
+                                                delegate: AbstractButton {
+                                                    id: poolModelChip
+                                                    required property var modelData
+                                                    readonly property string mid: String(modelData.id || "")
+                                                    readonly property bool allowed: root.isDispatchPoolModelAllowed(poolAgentBlock.kind, mid)
+                                                    objectName: "botPoolModelChip_" + poolAgentBlock.kind + "_" + mid
+                                                    implicitHeight: 28
+                                                    implicitWidth: Theme.capsuleWidth(28, poolModelChipLbl.implicitWidth, false, false, 0, 0)
+                                                    padding: 0
+                                                    enabled: root.poolControlsReady
+                                                    hoverEnabled: true
+                                                    ToolTip.visible: hovered
+                                                    ToolTip.delay: 300
+                                                    ToolTip.text: mid + (modelData.family ? (" · " + modelData.family) : "")
+                                                    HoverHandler { cursorShape: Qt.PointingHandCursor }
+                                                    onClicked: root.toggleDispatchPoolModel(poolAgentBlock.modelData, mid)
+                                                    background: Surface {
+                                                        anchors.fill: parent; anchors.margins: -5; margin: 5
+                                                        cornerRadius: 14
+                                                        inset: poolModelChip.allowed || poolModelChip.down
+                                                        hovered: poolModelChip.hovered
+                                                        focused: poolModelChip.activeFocus
+                                                        disabled: !poolModelChip.enabled
+                                                        shadowScale: 0.35
+                                                    }
+                                                    contentItem: Label {
+                                                        id: poolModelChipLbl
+                                                        horizontalAlignment: Text.AlignHCenter
+                                                        verticalAlignment: Text.AlignVCenter
+                                                        text: String(poolModelChip.modelData.label || poolModelChip.mid)
+                                                        color: !poolModelChip.enabled ? Theme.inkFaint : (poolModelChip.allowed ? Theme.accent : Theme.inkMuted)
+                                                        font.pixelSize: Theme.caption
+                                                        font.weight: poolModelChip.allowed ? Font.DemiBold : Font.Medium
+                                                        Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            RowLayout {
+                                visible: root.dispatchPoolDefaultOptions.length > 1
+                                Layout.fillWidth: true
+                                spacing: 10
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: "默认工人"
+                                    color: Theme.ink
+                                    font.pixelSize: Theme.label
+                                }
+                                ComboBox {
+                                    id: defaultPoolWorkerCombo
+                                    objectName: "botPoolDefaultWorkerCombo"
+                                    Layout.preferredWidth: 210
+                                    implicitHeight: 38
+                                    Accessible.name: "默认工人"
+                                    enabled: root.poolControlsReady
+                                    model: root.dispatchPoolDefaultOptions
+                                    textRole: "label"
+                                    valueRole: "value"
+                                    currentIndex: {
+                                        const cur = (root.dispatchPoolConfig && root.dispatchPoolConfig.defaultWorker && root.dispatchPoolConfig.defaultWorker.agentKind)
+                                            ? String(root.dispatchPoolConfig.defaultWorker.agentKind)
+                                            : ""
+                                        const opts = root.dispatchPoolDefaultOptions
+                                        for (let i = 0; i < opts.length; ++i) {
+                                            if (opts[i].value === cur) return i
+                                        }
+                                        return 0
+                                    }
+                                    onActivated: function(index) {
+                                        root.setDispatchPoolDefaultAgent(model[index].value)
+                                    }
+                                    background: Surface {
+                                        anchors.fill: parent; anchors.margins: -6; margin: 6
+                                        cornerRadius: Theme.radiusSm; inset: defaultPoolWorkerCombo.down || defaultPoolWorkerCombo.popup.visible
+                                        hovered: defaultPoolWorkerCombo.hovered
+                                        focused: defaultPoolWorkerCombo.activeFocus
+                                        disabled: !defaultPoolWorkerCombo.enabled
+                                        shadowScale: 0.4
+                                    }
+                                    contentItem: Label {
+                                        leftPadding: 12
+                                        rightPadding: 28
+                                        verticalAlignment: Text.AlignVCenter
+                                        text: defaultPoolWorkerCombo.displayText
+                                        color: defaultPoolWorkerCombo.enabled ? Theme.ink : Theme.inkFaint
+                                        font.pixelSize: Theme.caption
+                                        elide: Text.ElideRight
+                                    }
+                                    indicator: SymbolIcon {
+                                        x: defaultPoolWorkerCombo.width - width - 10
+                                        y: (defaultPoolWorkerCombo.height - height) / 2
+                                        width: 16; height: 16
+                                        name: "keyboard_arrow_down"
+                                        color: defaultPoolWorkerCombo.enabled ? Theme.inkMuted : Theme.inkFaint
                                     }
                                 }
                             }

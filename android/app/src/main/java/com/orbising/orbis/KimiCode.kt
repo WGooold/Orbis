@@ -24,6 +24,7 @@ internal fun deviceAgentFeatures(
         "agent.hermes",
         "agent.opencode",
         AGY_FEATURE,
+        AGY_DESKTOP_FEATURE,
         AGENT_ENABLEMENT_FEATURE,
         AGENT_DIAL_REVIEW_FEATURE,
         AGENT_EXTENSIONS_FEATURE.takeIf { enableAgentExtensions },
@@ -37,6 +38,7 @@ internal fun deviceAgentFeatures(
         HOST_FEATURE_REMOTE_DESKTOP,
         HOST_FEATURE_SESSION_P2P,
         HOST_FEATURE_BOT,
+        HOST_FEATURE_BOT_DISPATCH_POOL,
     ).filter { it in advertised }
 }
 

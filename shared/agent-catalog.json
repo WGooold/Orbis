@@ -339,8 +339,8 @@
     "agy": {
       "brand": "agy",
       "family": "agy",
-      "twinKind": null,
-      "variantBadge": null,
+      "twinKind": "agyDesktop",
+      "variantBadge": "terminal",
       "ownsComputerWindow": false,
       "wireEnablementLabel": "Antigravity CLI",
       "hostDisplayLabel": "Antigravity CLI",
@@ -358,6 +358,29 @@
       "closeEffect": null,
       "runtimeIdExactOrColon": [],
       "runtimeIdPrefixes": ["agy:"]
+    },
+    "agyDesktop": {
+      "brand": "agy",
+      "family": "agy",
+      "twinKind": "agy",
+      "variantBadge": "desktop",
+      "ownsComputerWindow": true,
+      "wireEnablementLabel": "Antigravity Desktop",
+      "hostDisplayLabel": "Antigravity Desktop",
+      "hostAgentName": "Antigravity Desktop",
+      "botDisplayName": "Antigravity Desktop",
+      "mobileTitle": "Antigravity",
+      "mobileDialLabelOverride": "Antigravity Desktop",
+      "variantTitle": "Antigravity Desktop",
+      "drawerFilterTitle": "Antigravity Desktop",
+      "dialProviderGroup": null,
+      "hostProviderGroup": null,
+      "deviceFeature": "agent.agyDesktop",
+      "usesSharedRemoteView": true,
+      "viewOnlyClose": true,
+      "closeEffect": "只退出手机视图，不会停止电脑端的工作。",
+      "runtimeIdExactOrColon": [],
+      "runtimeIdPrefixes": ["agy-desktop:"]
     },
     "hermes": {
       "brand": "hermes",
@@ -419,7 +442,8 @@
       "kimiCodeDesktop",
       "openclaw",
       "opencode",
-      "agy"
+      "agy",
+      "agyDesktop"
     ],
     "enablementOrder": [
       "codex",
@@ -432,6 +456,7 @@
       "kimiCodeDesktop",
       "opencode",
       "agy",
+      "agyDesktop",
       "hermes",
       "openclaw"
     ],
@@ -465,7 +490,8 @@
       "kimiCodeDesktop",
       "hermes",
       "opencode",
-      "agy"
+      "agy",
+      "agyDesktop"
     ],
     "drawerFilterOrder": [
       "pi",
@@ -479,13 +505,15 @@
       "kimiCodeDesktop",
       "hermes",
       "opencode",
-      "agy"
+      "agy",
+      "agyDesktop"
     ]
   },
   "families": {
     "codex": ["codex", "codexDesktop"],
     "dsh": ["dsh", "dshDesktop"],
-    "kimiCode": ["kimiCode", "kimiCodeDesktop"]
+    "kimiCode": ["kimiCode", "kimiCodeDesktop"],
+    "agy": ["agy", "agyDesktop"]
   },
   "dial": {
     "infoHints": {
@@ -607,7 +635,7 @@
         "shortLabel": "AGY",
         "mark": "agy",
         "managed": true,
-        "agentKinds": ["agy"]
+        "agentKinds": ["agy", "agyDesktop"]
       },
       "openclaw": {
         "label": "OpenClaw",

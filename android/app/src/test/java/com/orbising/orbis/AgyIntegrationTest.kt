@@ -34,4 +34,50 @@ class AgyIntegrationTest {
         assertNull(runtime.remoteCloseCommand(listOf(close), negotiated = false))
         assertFalse(ownsComputerWindow(runtime.agentKind))
     }
+
+    @Test fun `negotiates agyDesktop independently and uses view-only close capability`() {
+        fun json(input: String) = Json.parseToJsonElement(input) as JsonObject
+        val old = json("""{"hostFeatures":["device.features","agent.agy"],"deviceFeatures":["agent.agy"],"dshDesktop":null}""")
+        val offer = json("""{"hostFeatures":["device.features","agent.agyDesktop"],"dshDesktop":null}""")
+        val ack = json("""{"hostFeatures":["device.features","agent.agyDesktop"],"deviceFeatures":["agent.agyDesktop"],"dshDesktop":null}""")
+        assertFalse(AGY_DESKTOP_FEATURE in deviceAgentFeatures(old))
+        assertTrue(AGY_DESKTOP_FEATURE in requestedAgentFeatures(offer))
+        assertFalse(readyAdmitsAgyDesktop(offer))
+        assertTrue(readyAdmitsAgyDesktop(ack))
+        assertTrue(requestedAgentFeatures(ack).isEmpty())
+
+        val base = RemoteState(e2eReady = true, sessionConfigurationSupported = true, launchableAgents = setOf(AGY_DESKTOP_KIND))
+        assertFalse(base.canLaunchAgyDesktop())
+        assertTrue(base.copy(agyDesktopNegotiated = true).canLaunchAgyDesktop())
+
+        val runtime = RuntimeSummary(
+            runtimeId = "agy-desktop:conv-1",
+            name = "Antigravity Desktop",
+            cwd = "/workspace",
+            status = "idle",
+            sessionId = "agy-desktop:conv-1",
+        ).withNamespacedAgentKind()
+        val viewClose = RuntimeSlashCommand(RUNTIME_VIEW_CLOSE_CAPABILITY, source = "builtin", closeGeneration = "view-gen-1")
+        assertEquals(AGY_DESKTOP_KIND, runtime.agentKind)
+        assertEquals(AgentBrand.Agy, knownAgentBrand(runtime.agentKind))
+        assertTrue(runtime.viewOnlyClose)
+        assertTrue(ownsComputerWindow(runtime.agentKind))
+        assertEquals(viewClose, runtime.remoteCloseCommand(listOf(viewClose), negotiated = true))
+        assertNull(runtime.remoteCloseCommand(listOf(viewClose), negotiated = false))
+
+        val dialRow = AgentEnablementRow(AGY_DESKTOP_KIND, "Antigravity Desktop", enabled = true)
+        assertEquals(
+            AgentDialStatus("已连接", "success"),
+            base.copy(agyDesktop = CodexDesktopAttach("attached", "Sidecar 已连接")).dialSourceStatus(AGY_DESKTOP_KIND, dialRow, online = true),
+        )
+        assertEquals(
+            AgentDialStatus("需重启桌面端", "warning"),
+            base.copy(agyDesktop = CodexDesktopAttach("closed", "检测到 Antigravity Desktop 已在运行，首次启用插件请重启一次 Antigravity App"))
+                .dialSourceStatus(AGY_DESKTOP_KIND, dialRow, online = true),
+        )
+        assertEquals(
+            AgentDialStatus("未安装", "warning"),
+            base.copy(agyDesktop = CodexDesktopAttach("notInstalled", "未安装")).dialSourceStatus(AGY_DESKTOP_KIND, dialRow, online = true),
+        )
+    }
 }

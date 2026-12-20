@@ -3742,6 +3742,8 @@ internal data class RemoteDesktopUiState(
     val connecting: Boolean = false,
     val selectedDisplayId: String? = null,
     val quality: RemoteDesktopQualityPreset = RemoteDesktopQualityPreset.Auto,
+    val selectedMaxDimension: Int? = null,
+    val selectedMaxFps: Int? = null,
     val controlEnabled: Boolean = true,
     val userRequestedViewOnly: Boolean = false,
     val audioEnabled: Boolean = true,
@@ -4406,6 +4408,8 @@ internal class RemoteDesktopController(
             }
             val effectiveAudio = latest.audioEnabled
             val effectiveQuality = latest.quality
+            val effectiveMaxDimension = latest.selectedMaxDimension
+            val effectiveMaxFps = latest.selectedMaxFps
             val effectiveDisplayId = latest.selectedDisplayId
             audioPlayer.setEnabled(effectiveAudio)
             val stateReqId = connectionRequestId()
@@ -4421,6 +4425,8 @@ internal class RemoteDesktopController(
                     requestId = startReqId,
                     displayId = effectiveDisplayId,
                     quality = effectiveQuality,
+                    maxDimension = effectiveMaxDimension,
+                    maxFps = effectiveMaxFps,
                     clientMaxFps = clientDisplayMaxFps,
                     preferredCodecs = listOf("h264", "jpeg"),
                     controlEnabled = effectiveControl,
@@ -4455,6 +4461,8 @@ internal class RemoteDesktopController(
                     hostState = current.hostState,
                     selectedDisplayId = if (preservePreferences) current.selectedDisplayId else null,
                     quality = if (preservePreferences) current.quality else RemoteDesktopQualityPreset.Auto,
+                    selectedMaxDimension = if (preservePreferences) current.selectedMaxDimension else null,
+                    selectedMaxFps = if (preservePreferences) current.selectedMaxFps else null,
                     pointerMode = if (preservePreferences) current.pointerMode else RemoteDesktopPointerMode.Trackpad,
                     audioEnabled = if (preservePreferences) current.audioEnabled else true,
                     controlEnabled = resolveDesiredControl(current.hostState?.policy),
@@ -4556,7 +4564,7 @@ internal class RemoteDesktopController(
 
     fun selectQuality(preset: RemoteDesktopQualityPreset) {
         val current = mutableUi.value
-        mutableUi.update { it.copy(quality = preset) }
+        mutableUi.update { it.copy(quality = preset, selectedMaxDimension = null, selectedMaxFps = null) }
         val sid = current.sessionId
         if (sid != null && startDispatchedSessionId == sid && isReady()) {
             val reqId = connectionRequestId()
@@ -4566,6 +4574,62 @@ internal class RemoteDesktopController(
                     sessionId = sid,
                     requestId = reqId,
                     quality = preset,
+                    requestKeyframe = true,
+                ),
+            )
+        }
+    }
+
+    fun selectMaxDimension(maxDimension: Int?) {
+        val normalized = maxDimension?.coerceIn(320, 4096)
+        val current = mutableUi.value
+        if (current.selectedMaxDimension == normalized) return
+        val keepFps = current.selectedMaxFps
+        mutableUi.update {
+            it.copy(
+                quality = RemoteDesktopQualityPreset.Auto,
+                selectedMaxDimension = normalized,
+            )
+        }
+        val sid = current.sessionId
+        if (sid != null && startDispatchedSessionId == sid && isReady()) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControl(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    quality = RemoteDesktopQualityPreset.Auto,
+                    maxDimension = normalized,
+                    maxFps = keepFps,
+                    requestKeyframe = true,
+                ),
+            )
+        }
+    }
+
+    fun selectMaxFps(maxFps: Int?) {
+        val normalized = maxFps?.coerceIn(1, 120)
+        val current = mutableUi.value
+        if (current.selectedMaxFps == normalized) return
+        val keepDimension = current.selectedMaxDimension
+        mutableUi.update {
+            it.copy(
+                quality = RemoteDesktopQualityPreset.Auto,
+                selectedMaxFps = normalized,
+            )
+        }
+        val sid = current.sessionId
+        if (sid != null && startDispatchedSessionId == sid && isReady()) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControl(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    quality = RemoteDesktopQualityPreset.Auto,
+                    maxDimension = keepDimension,
+                    maxFps = normalized,
                     requestKeyframe = true,
                 ),
             )

@@ -38,7 +38,7 @@ private slots:
         for (const auto &mode : {QString("light"), QString("dark")}) {
             QVERIFY(preferences->setProperty("mode", mode));
             QMap<QString, QUrl> sources;
-            for (const QString kind : {"pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "hermes", "kimiCode", "kimiCodeDesktop", "opencode"}) {
+            for (const QString kind : {"pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "hermes", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop"}) {
                 QVERIFY(mark->setProperty("kind", kind));
                 QVERIFY2(mark->property("hasMark").toBool(), qPrintable(kind));
                 QTRY_COMPARE(image->property("status").toInt(), 1);  // Image.Ready
@@ -50,6 +50,7 @@ private slots:
             }
             QCOMPARE(sources["codexDesktop"], sources["codex"]);
             QCOMPARE(sources["dshDesktop"], sources["dsh"]);
+            QCOMPARE(sources["agyDesktop"], sources["agy"]);
             QCOMPARE(sources["kimiCode"], QUrl("qrc:/agent-marks/kimi-code.svg"));
             QCOMPARE(sources["kimiCodeDesktop"], sources["kimiCode"]);
             QCOMPARE(sources["opencode"], QUrl("qrc:/agent-marks/opencode-" + mode + ".svg"));

@@ -1504,6 +1504,31 @@ class RemoteDesktopTest {
 
         reasm.dropOlderThan(710L)
         assertEquals(0, reasm.activeFrameCount)
+
+        // 3. Independent Resolution (720P/1080P/2K/4K/Auto) and FPS (30/60/90/120/Auto) tier configuration
+        val sentConfigs = ArrayList<JsonObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val ctrl = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-res-fps",
+            sendControl = { msg ->
+                sentConfigs.add(msg)
+                true
+            },
+            isReady = { true },
+        )
+        try {
+            ctrl.selectMaxDimension(1920)
+            ctrl.selectMaxFps(120)
+            assertEquals(1920, ctrl.uiState.value.selectedMaxDimension)
+            assertEquals(120, ctrl.uiState.value.selectedMaxFps)
+            ctrl.selectMaxDimension(null)
+            assertNull(ctrl.uiState.value.selectedMaxDimension)
+            assertEquals(120, ctrl.uiState.value.selectedMaxFps)
+        } finally {
+            ctrl.close()
+            scope.cancel()
+        }
     }
 
     private fun assertThrowsIllegalArg(block: () -> Unit) {

@@ -4481,6 +4481,8 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var audioEnabled = true
     @Published private(set) var dragLocked = false
     @Published private(set) var quality: RemoteDesktopQualityPreset = .auto
+    @Published private(set) var selectedMaxDimension: Int?
+    @Published private(set) var selectedMaxFps: Int?
     @Published private(set) var pointerMode: RemoteDesktopPointerMode = .trackpad
     @Published private(set) var stickyModifiers = RemoteDesktopStickyModifiers()
     @Published private(set) var cursorState: RemoteDesktopCursorState?
@@ -4804,6 +4806,8 @@ final class RemoteDesktopController: ObservableObject {
             sessionId: sessionId,
             displayId: chosenDisplay,
             quality: quality,
+            maxDimension: selectedMaxDimension,
+            maxFps: selectedMaxFps,
             clientMaxFps: detectClientDisplayMaxFps(),
             preferredCodecs: [.h264, .jpeg],
             controlEnabled: effectiveControl,
@@ -4913,14 +4917,50 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func setQuality(_ preset: RemoteDesktopQualityPreset) {
-        guard quality != preset else { return }
+        guard quality != preset || selectedMaxDimension != nil || selectedMaxFps != nil else { return }
         quality = preset
+        selectedMaxDimension = nil
+        selectedMaxFps = nil
         guard let sessionId = activeSessionId else { return }
         let reqId = "host-desktop:cfg:" + UUID().uuidString
         _ = send?(buildHostDesktopConfigureMessage(
             requestId: reqId,
             sessionId: sessionId,
             quality: preset,
+            requestKeyframe: true
+        ))
+    }
+
+    func setMaxDimension(_ maxDimension: Int?) {
+        let normalized = maxDimension.map { min(4096, max(320, $0)) }
+        guard selectedMaxDimension != normalized else { return }
+        quality = .auto
+        selectedMaxDimension = normalized
+        guard let sessionId = activeSessionId else { return }
+        let reqId = "host-desktop:cfg:" + UUID().uuidString
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            quality: .auto,
+            maxDimension: normalized,
+            maxFps: selectedMaxFps,
+            requestKeyframe: true
+        ))
+    }
+
+    func setMaxFps(_ maxFps: Int?) {
+        let normalized = maxFps.map { min(120, max(1, $0)) }
+        guard selectedMaxFps != normalized else { return }
+        quality = .auto
+        selectedMaxFps = normalized
+        guard let sessionId = activeSessionId else { return }
+        let reqId = "host-desktop:cfg:" + UUID().uuidString
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            quality: .auto,
+            maxDimension: selectedMaxDimension,
+            maxFps: normalized,
             requestKeyframe: true
         ))
     }

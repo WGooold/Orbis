@@ -2250,4 +2250,93 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       await manager.close();
     }
   });
+
+  it("scales bitrate for explicit resolution/FPS tiers and resets individual axes back to Auto on configure", async () => {
+    expect(
+      selectDesktopStreamProfile({
+        quality: "auto",
+        isDirectPath: true,
+        explicitMaxDimension: 1280,
+        explicitMaxFps: 30,
+      }),
+    ).toEqual({
+      maxDimension: 1280,
+      maxFps: 30,
+      bitrateKbps: 5_200,
+    });
+    expect(
+      selectDesktopStreamProfile({
+        quality: "auto",
+        isDirectPath: true,
+        explicitMaxDimension: 1920,
+        explicitMaxFps: 120,
+      }),
+    ).toEqual({
+      maxDimension: 1920,
+      maxFps: 120,
+      bitrateKbps: 21_600,
+    });
+
+    const helper = new MockDesktopHelperDriver();
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: false,
+      getDevicePath: () => "lan",
+      sendMessage: () => {},
+      publishBinary: () => true,
+      canSendBulk: () => true,
+    });
+    const sessionId = "orbis-desktop:explicit-res-fps-1";
+    try {
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-res-start",
+        sessionId,
+        quality: "auto",
+        maxDimension: 1920,
+        maxFps: 90,
+        controlEnabled: true,
+      });
+      expect(helper.startedStreams[0]).toMatchObject({
+        maxDimension: 1920,
+        maxFps: 90,
+        bitrateKbps: 19_200,
+      });
+
+      // Reset resolution back to Auto while keeping explicit 90 FPS
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-res-auto",
+        sessionId,
+        quality: "auto",
+        maxFps: 90,
+        requestKeyframe: true,
+      });
+      expect(helper.configuredStreams.at(-1)).toMatchObject({
+        maxDimension: 3840,
+        maxFps: 90,
+        bitrateKbps: 48_000,
+        requestKeyframe: true,
+      });
+
+      // Reset FPS back to Auto as well
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-both-auto",
+        sessionId,
+        quality: "auto",
+        requestKeyframe: true,
+      });
+      expect(helper.configuredStreams.at(-1)).toMatchObject({
+        maxDimension: 3840,
+        maxFps: 60,
+        bitrateKbps: 32_000,
+      });
+    } finally {
+      await manager.close();
+    }
+  });
 });

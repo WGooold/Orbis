@@ -1219,38 +1219,67 @@ private struct RemoteDesktopSessionContent: View {
                     }
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(L10n.tr("画质档位"))
+                        Text(L10n.tr("分辨率"))
                             .font(.orbisCaption(.semibold))
                             .foregroundStyle(palette.secondary)
 
-                        HStack(spacing: 8) {
-                            ForEach(RemoteDesktopQualityPreset.allCases, id: \.rawValue) { preset in
-                                let selected = desktop.quality == preset
-                                let subtitle: String = {
-                                    switch preset {
-                                    case .auto: return L10n.tr("均衡")
-                                    case .sharp: return L10n.tr("高画质")
-                                    case .fluency: return L10n.tr("低延迟")
-                                    }
-                                }()
+                        let resTiers: [(dim: Int?, label: String)] = [
+                            (nil, L10n.tr("自动")),
+                            (1280, "720P"),
+                            (1920, "1080P"),
+                            (2560, "2K"),
+                            (3840, "4K"),
+                        ]
+                        HStack(spacing: 6) {
+                            ForEach(resTiers, id: \.label) { item in
+                                let selected = desktop.selectedMaxDimension == item.dim
                                 Button {
                                     OrbisHaptics.selectionChanged()
-                                    desktop.setQuality(preset)
+                                    desktop.setMaxDimension(item.dim)
                                 } label: {
-                                    VStack(spacing: 2) {
-                                        Text(preset.localizedTitle)
-                                            .font(.orbisLabel(.semibold))
-                                            .foregroundStyle(selected ? palette.accent : palette.text)
-                                        Text(subtitle)
-                                            .font(.system(size: 10, weight: .medium))
-                                            .foregroundStyle(selected ? palette.accent.opacity(0.8) : palette.secondary)
-                                    }
-                                    .frame(maxWidth: .infinity, minHeight: 52)
-                                    .contentShape(Rectangle())
+                                    Text(item.label)
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(selected ? palette.accent : palette.text)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .contentShape(Rectangle())
                                 }
-                                .buttonStyle(NeuButtonStyle(selected: selected, radius: 13))
+                                .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
                                 .accessibilityAddTraits(selected ? .isSelected : [])
-                                .accessibilityIdentifier("remote-desktop-quality-\(preset.rawValue)")
+                                .accessibilityIdentifier("remote-desktop-res-\(item.dim.map(String.init) ?? "auto")")
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L10n.tr("帧率"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+
+                        let fpsTiers: [(fps: Int?, label: String)] = [
+                            (nil, L10n.tr("自动")),
+                            (30, "30"),
+                            (60, "60"),
+                            (90, "90"),
+                            (120, "120"),
+                        ]
+                        HStack(spacing: 6) {
+                            ForEach(fpsTiers, id: \.label) { item in
+                                let selected = desktop.selectedMaxFps == item.fps
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    desktop.setMaxFps(item.fps)
+                                } label: {
+                                    Text(item.label)
+                                        .font(.orbisLabel(.semibold))
+                                        .foregroundStyle(selected ? palette.accent : palette.text)
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, minHeight: 42)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(NeuButtonStyle(selected: selected, radius: 12))
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                                .accessibilityIdentifier("remote-desktop-fps-\(item.fps.map(String.init) ?? "auto")")
                             }
                         }
                     }
@@ -1478,7 +1507,7 @@ private struct RemoteDesktopSessionContent: View {
         .overlay(alignment: .bottomLeading) {
             let isDirectPath = desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P || store.activePath == "lan"
             let routeLabel = isDirectPath ? L10n.tr("直连") : L10n.tr("中继")
-            let targetFps = desktop.stateSnapshot?.targetFps ?? (isDirectPath ? 60 : 30)
+            let targetFps = desktop.stateSnapshot?.targetFps ?? desktop.selectedMaxFps ?? (isDirectPath ? 60 : 30)
             let resolvedSize = desktop.frameSize.width > 0 && desktop.frameSize.height > 0
                 ? desktop.frameSize
                 : CGSize(width: desktop.activeDisplay?.width ?? 0, height: desktop.activeDisplay?.height ?? 0)
@@ -2519,8 +2548,17 @@ private struct OrbisIosFloatingMiniWindow: View {
     @State private var xRatio: CGFloat = 1.0
     @State private var hasCustomYRatio = false
     @State private var customYRatio: CGFloat = 0.60
+    @State private var deltaWidth: CGFloat = 0
+    @State private var deltaHeight: CGFloat = 0
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
+    @State private var snapHapticFired = false
+    @State private var isDraggingBottomBar = false
+    @State private var bottomDragOffset: CGSize = .zero
+    @State private var bottomHapticFired = false
+    @State private var resizeStartFrame: CGRect = .zero
+    @State private var resizeDragging = false
+    @State private var resizeMinHapticFired = false
 
     var body: some View {
         GeometryReader { geo in
@@ -2534,10 +2572,12 @@ private struct OrbisIosFloatingMiniWindow: View {
             let defaultYRatio: CGFloat = isPad ? 0.76 : (isCompactPhone ? 0.54 : (isWideViewport ? 0.60 : 0.76))
             let effectiveYRatio = hasCustomYRatio ? customYRatio : defaultYRatio
 
-            let availW = max(184, containerW - margin * 2)
-            let availH = max(136, containerH - margin * 2)
+            let availW = max(140, containerW - margin * 2)
+            let availH = max(124, containerH - margin * 2)
+            let minW: CGFloat = min(availW, isPad ? 136 : (isCompactPhone ? 112 : 116))
+            let minH: CGFloat = min(availH, isPad ? 132 : 112)
 
-            let winW: CGFloat = {
+            let baseW: CGFloat = {
                 if isPad {
                     let raw = wideMode ? containerW * 0.31 : containerW * 0.25
                     return min(availW, max(wideMode ? 320 : 264, min(wideMode ? 408 : 336, raw)))
@@ -2553,7 +2593,7 @@ private struct OrbisIosFloatingMiniWindow: View {
                 }
             }()
 
-            let winH: CGFloat = {
+            let baseH: CGFloat = {
                 if isPad {
                     return min(availH, max(340, min(504, availH * 0.66)))
                 } else if isCompactPhone {
@@ -2565,14 +2605,18 @@ private struct OrbisIosFloatingMiniWindow: View {
                 }
             }()
 
+            let winW = min(availW, max(minW, baseW + deltaWidth))
+            let winH = min(availH, max(minH, baseH + deltaHeight))
+
             let grabH: CGFloat = 24
-            let bodyH = max(108, winH - grabH)
+            let bottomBarH: CGFloat = 13
+            let bodyH = max(72, winH - grabH - bottomBarH)
             let targetVirtualW: CGFloat = isPad ? (wideMode ? 430 : 396) : (isCompactPhone ? (wideMode ? 410 : 384) : (wideMode ? 420 : 392))
-            let minScale: CGFloat = isPad ? 0.66 : 0.48
+            let minScale: CGFloat = isPad ? 0.34 : 0.28
             let maxScale: CGFloat = isPad ? 0.92 : 0.84
             let scale = min(maxScale, max(minScale, winW / targetVirtualW))
             let virtualW = winW / scale
-            let virtualH = bodyH / scale
+            let virtualH = max(176, bodyH / scale)
 
             let minX = margin
             let maxX = max(minX, containerW - margin - winW)
@@ -2583,6 +2627,35 @@ private struct OrbisIosFloatingMiniWindow: View {
             let baseTop = minY + (maxY - minY) * min(1, max(0, effectiveYRatio))
             let liveLeft = baseLeft + dragOffset.width
             let liveTop = baseTop + dragOffset.height
+
+            let willDismissUp = isDragging && dragOffset.height < -42 && liveTop < -16
+            let willDockL = !willDismissUp && isDragging && dragOffset.width < -36 && liveLeft < -24
+            let willDockR = !willDismissUp && !willDockL && isDragging && dragOffset.width > 36 && (liveLeft + winW) > (containerW + 24)
+            let inSnapZone = willDismissUp || willDockL || willDockR
+
+            let bottomPullUp = isDraggingBottomBar ? max(0, -bottomDragOffset.height) : 0
+            let bottomPullDown = isDraggingBottomBar ? max(0, bottomDragOffset.height) : 0
+            let willBottomClose = isDraggingBottomBar && bottomPullUp >= 44
+            let willBottomExpand = !willBottomClose && isDraggingBottomBar && bottomPullDown >= 78
+            let pullUpRatio = bottomPullUp / max(1, winH)
+            let gestureScale: CGFloat = {
+                if isDraggingBottomBar && bottomPullUp > 0 {
+                    return min(1, max(0.16, 1 - 0.84 * (pullUpRatio / (1 + 0.25 * pullUpRatio))))
+                } else if isDraggingBottomBar && bottomPullDown > 0 {
+                    let p = min(1.15, bottomPullDown / 78)
+                    return min(1.055, 1 + 0.045 * p)
+                } else {
+                    return inSnapZone ? 0.94 : 1.0
+                }
+            }()
+            let gestureAnchor: UnitPoint = (isDraggingBottomBar && bottomPullUp > 0)
+                ? UnitPoint(x: 0.5, y: 0.08)
+                : ((isDraggingBottomBar && bottomPullDown > 0) ? UnitPoint(x: 0.5, y: 0.15) : .center)
+            let followX = isDraggingBottomBar ? bottomDragOffset.width * 0.18 : 0
+            let followY = isDraggingBottomBar ? (bottomPullUp > 0 ? -bottomPullUp * 0.14 : bottomPullDown * 0.22) : 0
+            let borderStrokeColor: Color = willBottomClose
+                ? palette.error.opacity(0.70)
+                : ((inSnapZone || willBottomExpand) ? palette.accent.opacity(0.70) : palette.outline.opacity(0.85))
 
             ZStack(alignment: .topLeading) {
                 VStack(spacing: 0) {
@@ -2647,6 +2720,17 @@ private struct OrbisIosFloatingMiniWindow: View {
                                 isDragging = true
                                 menuExpanded = false
                                 dragOffset = value.translation
+                                let nextLeft = baseLeft + value.translation.width
+                                let nextTop = baseTop + value.translation.height
+                                let snap = (value.translation.height < -42 && nextTop < -16)
+                                    || (value.translation.width < -36 && nextLeft < -24)
+                                    || (value.translation.width > 36 && (nextLeft + winW) > (containerW + 24))
+                                if snap && !snapHapticFired {
+                                    snapHapticFired = true
+                                    OrbisHaptics.commit()
+                                } else if !snap {
+                                    snapHapticFired = false
+                                }
                             }
                             .onEnded { value in
                                 let endLeft = baseLeft + value.translation.width
@@ -2657,6 +2741,7 @@ private struct OrbisIosFloatingMiniWindow: View {
                                 let ratioY = min(0.88, max(0.10, (endTop + winH * 0.35) / containerH))
 
                                 isDragging = false
+                                snapHapticFired = false
                                 dragOffset = .zero
 
                                 if dismissUp {
@@ -2682,14 +2767,104 @@ private struct OrbisIosFloatingMiniWindow: View {
                     }
                     .frame(width: winW, height: bodyH)
                     .clipped()
+
+                    ZStack {
+                        palette.base
+                        Capsule()
+                            .fill(willBottomClose ? palette.error.opacity(0.88) : ((willBottomExpand || isDraggingBottomBar) ? palette.accent.opacity(0.85) : palette.secondary.opacity(0.38)))
+                            .frame(width: isDraggingBottomBar ? 44 : 34, height: 3.5)
+                    }
+                    .frame(width: winW, height: bottomBarH)
                 }
                 .frame(width: winW, height: winH)
                 .background(palette.base)
                 .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(palette.outline.opacity(0.85), lineWidth: 1)
+                        .strokeBorder(borderStrokeColor, lineWidth: 1)
                 )
+                .overlay(alignment: .bottom) {
+                    Color.clear
+                        .frame(width: max(52, min(132, winW - 56)), height: 24)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture(minimumDistance: 3)
+                                .onChanged { value in
+                                    isDraggingBottomBar = true
+                                    menuExpanded = false
+                                    bottomDragOffset = value.translation
+                                    let crossed = (-value.translation.height >= 44) || (value.translation.height >= 78)
+                                    if crossed && !bottomHapticFired {
+                                        bottomHapticFired = true
+                                        OrbisHaptics.commit()
+                                    } else if !crossed {
+                                        bottomHapticFired = false
+                                    }
+                                }
+                                .onEnded { value in
+                                    let up = max(0, -value.translation.height)
+                                    let down = max(0, value.translation.height)
+                                    let fastUp = up >= 16 && (value.predictedEndTranslation.height - value.translation.height) < -36
+                                    let shouldClose = up >= 44 || fastUp
+                                    let shouldExpand = !shouldClose && down >= 78
+                                    isDraggingBottomBar = false
+                                    bottomHapticFired = false
+                                    bottomDragOffset = .zero
+                                    if shouldClose {
+                                        onClose()
+                                    } else if shouldExpand {
+                                        onExpandFullScreen()
+                                    }
+                                }
+                        )
+                        .accessibilityLabel(L10n.tr("上拉关闭小窗"))
+                }
+                .overlay(alignment: .bottomLeading) {
+                    cornerResizeHandle(isLeading: true, palette: palette) { trans in
+                        applyPinnedResize(
+                            translation: trans,
+                            isLeading: true,
+                            baseLeft: baseLeft,
+                            baseTop: baseTop,
+                            winW: winW,
+                            winH: winH,
+                            baseW: baseW,
+                            baseH: baseH,
+                            minW: minW,
+                            minH: minH,
+                            availW: availW,
+                            availH: availH,
+                            minX: minX,
+                            minY: minY,
+                            containerW: containerW,
+                            containerH: containerH,
+                            margin: margin
+                        )
+                    }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    cornerResizeHandle(isLeading: false, palette: palette) { trans in
+                        applyPinnedResize(
+                            translation: trans,
+                            isLeading: false,
+                            baseLeft: baseLeft,
+                            baseTop: baseTop,
+                            winW: winW,
+                            winH: winH,
+                            baseW: baseW,
+                            baseH: baseH,
+                            minW: minW,
+                            minH: minH,
+                            availW: availW,
+                            availH: availH,
+                            minX: minX,
+                            minY: minY,
+                            containerW: containerW,
+                            containerH: containerH,
+                            margin: margin
+                        )
+                    }
+                }
                 .shadow(color: .black.opacity(0.38), radius: 18, y: 8)
                 .overlay(alignment: .top) {
                     if menuExpanded {
@@ -2703,6 +2878,7 @@ private struct OrbisIosFloatingMiniWindow: View {
                             miniMenuChip(wideMode ? L10n.tr("标准") : L10n.tr("加宽"), active: wideMode, palette: palette) {
                                 OrbisHaptics.selectionChanged()
                                 wideMode.toggle()
+                                deltaWidth = 0
                                 menuExpanded = false
                             }
                             miniMenuChip(L10n.tr("全屏"), palette: palette) {
@@ -2723,11 +2899,111 @@ private struct OrbisIosFloatingMiniWindow: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .top)))
                     }
                 }
-                .offset(x: liveLeft, y: liveTop)
+                .scaleEffect(gestureScale, anchor: gestureAnchor)
+                .offset(x: liveLeft + followX, y: liveTop + followY)
                 .accessibilityIdentifier("remote-desktop-floating-mini-window")
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
+    }
+
+    private func applyPinnedResize(
+        translation: CGSize,
+        isLeading: Bool,
+        baseLeft: CGFloat,
+        baseTop: CGFloat,
+        winW: CGFloat,
+        winH: CGFloat,
+        baseW: CGFloat,
+        baseH: CGFloat,
+        minW: CGFloat,
+        minH: CGFloat,
+        availW: CGFloat,
+        availH: CGFloat,
+        minX: CGFloat,
+        minY: CGFloat,
+        containerW: CGFloat,
+        containerH: CGFloat,
+        margin: CGFloat
+    ) {
+        if !resizeDragging {
+            resizeDragging = true
+            resizeMinHapticFired = false
+            resizeStartFrame = CGRect(x: baseLeft, y: baseTop, width: winW, height: winH)
+        }
+        let start = resizeStartFrame
+        let rightBound = max(minX + minW, containerW - margin)
+        let bottomBound = max(minY + minH, containerH - margin)
+        var hitMin = false
+
+        let nextLeft: CGFloat
+        let nextW: CGFloat
+        if isLeading {
+            let rawLeft = start.minX + translation.width
+            let minAllowedLeft = max(minX, start.maxX - availW)
+            let maxAllowedLeft = max(minAllowedLeft, start.maxX - minW)
+            if rawLeft >= maxAllowedLeft { hitMin = true }
+            nextLeft = min(maxAllowedLeft, max(minAllowedLeft, rawLeft))
+            nextW = min(availW, max(minW, start.maxX - nextLeft))
+        } else {
+            let rawRight = start.maxX + translation.width
+            let minAllowedRight = start.minX + minW
+            let maxAllowedRight = max(minAllowedRight, min(rightBound, start.minX + availW))
+            if rawRight <= minAllowedRight { hitMin = true }
+            let clampedRight = min(maxAllowedRight, max(minAllowedRight, rawRight))
+            nextLeft = start.minX
+            nextW = min(availW, max(minW, clampedRight - start.minX))
+        }
+
+        let rawBottom = start.maxY + translation.height
+        let minAllowedBottom = start.minY + minH
+        let maxAllowedBottom = max(minAllowedBottom, min(bottomBound, start.minY + availH))
+        if rawBottom <= minAllowedBottom { hitMin = true }
+        let clampedBottom = min(maxAllowedBottom, max(minAllowedBottom, rawBottom))
+        let nextH = min(availH, max(minH, clampedBottom - start.minY))
+
+        deltaWidth = nextW - baseW
+        deltaHeight = nextH - baseH
+
+        let nextMaxX = max(minX, rightBound - nextW)
+        let nextMaxY = max(minY, bottomBound - nextH)
+        xRatio = (nextMaxX - minX) > 1 ? (min(nextMaxX, max(minX, nextLeft)) - minX) / (nextMaxX - minX) : 1
+        customYRatio = (nextMaxY - minY) > 1 ? (min(nextMaxY, max(minY, start.minY)) - minY) / (nextMaxY - minY) : 0
+        hasCustomYRatio = true
+
+        if hitMin && !resizeMinHapticFired {
+            resizeMinHapticFired = true
+            OrbisHaptics.selectionChanged()
+        } else if !hitMin {
+            resizeMinHapticFired = false
+        }
+    }
+
+    @ViewBuilder
+    private func cornerResizeHandle(isLeading: Bool, palette: OrbisPalette, onDrag: @escaping (CGSize) -> Void) -> some View {
+        Canvas { ctx, size in
+            var p = Path()
+            let r: CGFloat = 8
+            if isLeading {
+                p.addArc(center: CGPoint(x: 4 + r, y: size.height - 4 - r), radius: r, startAngle: .degrees(90), endAngle: .degrees(180), clockwise: false)
+            } else {
+                p.addArc(center: CGPoint(x: size.width - 4 - r, y: size.height - 4 - r), radius: r, startAngle: .degrees(0), endAngle: .degrees(90), clockwise: false)
+            }
+            ctx.stroke(p, with: .color(palette.secondary.opacity(0.35)), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+        }
+        .frame(width: 26, height: 26)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 2)
+                .onChanged { value in
+                    menuExpanded = false
+                    onDrag(value.translation)
+                }
+                .onEnded { _ in
+                    resizeDragging = false
+                    resizeMinHapticFired = false
+                }
+        )
     }
 
     @ViewBuilder

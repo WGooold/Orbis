@@ -35,6 +35,7 @@ import { createOpenClawLocalLauncher } from "./openclaw-local-launch.js";
 import { findAgy, openAgyProfile } from "./agy-client.js";
 import { agyEnvironmentKey } from "./agy-credential.js";
 import { AgyRuntime } from "./agy-runtime.js";
+import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
 import { createOpenCodeLocalLauncher } from "./opencode-local-launch.js";
 import { OpenCodeServiceConnection } from "./opencode-service-connection.js";
@@ -202,6 +203,13 @@ async function runHostUntilShutdown(
         agyCredentialConfigured: () => agyEnvironmentKey() !== undefined,
         agyCliAvailable: () => agyInstalled,
         createAgyRuntime: (hostId: string) => new AgyRuntime(signal => openAgyProfile(stateDir, signal, { key: agyEnvironmentKey() }), hostId, agySubmissionFence(stateDir)),
+      } : {}),
+      ...(profile.launchDesktopAgents ? {
+        createAgyDesktopRuntime: () => new AgyDesktopRuntime({
+          stateDir,
+          hasRemoteDevice: () => service?.hasConnectedAgyDesktopDevice() ?? false,
+          log,
+        }),
       } : {}),
       createKimiCodeRuntime: async (kind: KimiKind) => {
         const source = kind === KIMI_DESKTOP_KIND ? "desktop" : "web";

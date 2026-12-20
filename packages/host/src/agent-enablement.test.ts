@@ -20,7 +20,7 @@ it("persists an all-off baseline for every known source", async () => {
   expect(snapshot.agents.map(row => row.kind).sort()).toEqual([...AgentKindSchema.options].sort());
   expect(snapshot.agents.map(row => row.kind).slice(0, 5)).toEqual(["codex", "codexDesktop", "claude", "dsh", "dshDesktop"]);
   expect(Object.fromEntries(snapshot.agents.filter(row => row.kind.endsWith("Desktop")).map(row => [row.kind, row.label]))).toEqual({
-    codexDesktop: "Codex Desktop", dshDesktop: "DeepSeek Desktop", kimiCodeDesktop: "Kimi Code Desktop",
+    codexDesktop: "Codex Desktop", dshDesktop: "DeepSeek Desktop", kimiCodeDesktop: "Kimi Code Desktop", agyDesktop: "Antigravity Desktop",
   });
   expect(snapshot.agents.every(row => !row.enabled)).toBe(true);
   const reconsider = vi.fn(async () => ({ openclaw: true }));

@@ -6,6 +6,10 @@ This directory is organized by authority and maintenance horizon. The root `READ
 
 ## Current references
 
+- [ADR-0122](adr/0122-foreground-p2p-kcp-session-transport.md)：前台会话流 `ORBU + KCP` P2P 直连加速；复用远程桌面打洞 UDP Socket 承载前台会话 RPC / 事件流，无感降级回 WebSocket 并对齐跨网切换特性保留。
+- [ADR-0121](adr/0121-antigravity-desktop-plugin-bridge-and-twin-integration.md)：Antigravity Desktop 原生全局插件（`Sidecar + Hooks`）桥接与对称双生会话 `agyDesktop` 接入；对齐 `codexDesktop` 的目录发现、实时轨迹投影、Steer 插话、忙时排队、远程停止、工具权限审批、`ask_question` 交互问卷、子代理库存与只退视图语义。
+- [ADR-0120](adr/0120-lightweight-remote-desktop-and-mcp.md)：轻量级远程桌面与桌面控制 MCP；硬件 H.264 编码、校园网 / IPv6 P2P 打洞、`ORBU` 亚 200ms 防卡死自愈（异步 MFT + WAN IDR 步进 + 尾包 NACK / PLI）、独立分辨率与帧率档位（`720P`–`4K` / `30`–`120fps`）及会话页不透明震动小窗。
+- [ADR-0119](adr/0119-bot-multi-worker-guidance-dispatch-pool-and-ux.md)：Orbis Bot 多 Worker 并发调度池、指导词注入与工作台状态展示对齐。
 - [ADR-0104](adr/0104-host-memory-footprint-and-tray-resources.md)：桌面端后台常驻内存收敛与托盘资源占用菜单（HOST-MEM-01–04、HOST-TRAY-RES-01）；托盘隐藏卸载 `QQuickWindow` 与跨屏恢复守护、`NeuSurface` 九宫格柔影图集、Node 桥接进程级堆上限与 Claude 超长行锚点保护、以及三端兼容的托盘右键资源子菜单已合入并通过本机自动验证，未部署，待用户验收。
 - [ADR-0114](adr/0114-bot-autonomous-control-and-workbench-decoupling.md)：Orbis Bot 自主掌控原则与极简基建架构；拆除封闭式 Grant / Delivery / TaskContract 状态机，工作台展示与结项/合入解耦，失效会话自主恢复，保留目录边界、审批委托与无重复执行防线。
 - [ADR-0113](adr/0113-release-critical-path-and-build-isolation.md)：发版关键路径与构建隔离（CI-PERF-11–21）；同提交复用、动态分片、制品续传、Relay 裁剪、原生编译缓存、发布计时及回退。

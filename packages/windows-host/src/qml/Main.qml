@@ -154,8 +154,14 @@ ApplicationWindow {
          // KIMI-12: retain the Web startup entry after separating Desktop into its own Agent.
          .concat(host.kimiCodeAvailable ? [{kind: "kimiCode", name: "Kimi Code Web",
             installed: window.backendFor("kimiCode")?.ready === true, broken: false, passive: true}] : [])
+         .concat(window.agentEnabled("agyDesktop") ? [{
+            kind: "agyDesktop",
+            name: "Antigravity Desktop",
+            installed: window.agyDesktopState() !== "" ? (window.agyDesktopState() !== "notInstalled" && window.agyDesktopState() !== "unsupported") : host.agySetup.desktopInstalled,
+            broken: false
+         }] : [])
          .concat((host.agentEnablement.agents || []).filter(function(agent) {
-            return agent.enabled && ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes"].indexOf(agent.kind) < 0
+            return agent.enabled && ["pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "kimiCode", "kimiCodeDesktop", "openclaw", "hermes", "agyDesktop"].indexOf(agent.kind) < 0
          }).map(function(agent) {
             const backend = window.backendFor(agent.kind)
             return {kind: agent.kind, name: agent.label, installed: backend?.ready === true || backend?.launchable === true, broken: false, passive: true}
@@ -273,6 +279,7 @@ ApplicationWindow {
         var backend = window.backendFor(agent.kind)
         if (agent.kind === "openclaw") return window.openClawReady
         if (agent.kind === "codexDesktop" && window.codexDesktopState() !== "attached") return false
+        if (agent.kind === "agyDesktop" && window.agyDesktopState() === "error") return false
         return backend === undefined || backend.launchable === true || backend.ready === true
     }
     function agentCliDetecting(kind) {
@@ -294,6 +301,7 @@ ApplicationWindow {
     }
     function agentPhoneState(agent, sessions) {
         if (agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention) return window.codexDesktopLabel()
+        if (agent.kind === "agyDesktop" && window.agyDesktopNeedsAttention) return window.agyDesktopLabel()
         if (agent.kind === "openclaw" && !window.agentReachable(agent)) return window.openClawStateText
         if (window.isKimiKind(agent.kind) && !window.agentReachable(agent)) return window.kimiStatusText(agent.kind)
         if (window.localServiceAgent(agent.kind) && window.startActionVisible(agent.kind)) return window.startingAgent(agent.kind) ? "正在启动" : "可启动"
@@ -315,6 +323,7 @@ ApplicationWindow {
     }
     function agentPhoneStateColor(agent) {
         if (agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention) return window.codexDesktopColor()
+        if (agent.kind === "agyDesktop" && window.agyDesktopNeedsAttention) return window.agyDesktopColor()
         if (window.agentReachable(agent)) return Theme.success
         if (!host.bridgeReady || window.agentCliDetecting(agent.kind)) return Theme.inkMuted
         if (agent.cliIssue === "unrunnable" || agent.broken || (agent.kind === "openclaw" && (host.openClaw.invalid || !host.openClaw.url)) || (agent.kind === "dshDesktop" && host.dshDesktopOpen === "waiting")) return Theme.warning
@@ -384,6 +393,12 @@ ApplicationWindow {
     function codexDesktopColor() { return ({attached:Theme.success, closed:Theme.warning, error:Theme.danger, notInstalled:Theme.inkMuted, unsupported:Theme.inkMuted})[window.codexDesktopState()] || Theme.inkMuted }
     function piAgent() { return host.agents.find(a => a.kind === "pi") || {} }
     function codexDesktopReason() { return (host.codexDesktop && host.codexDesktop.reason) ? host.codexDesktop.reason : "" }
+    // Antigravity Desktop（ADR-0121）：通过全局插件 Sidecar + Hooks 桥接；未运行时仍可读取会话历史并在手机发消息时按需唤醒。
+    function agyDesktopState() { return (host.agyDesktop && host.agyDesktop.state) ? host.agyDesktop.state : "" }
+    readonly property bool agyDesktopNeedsAttention: host.bridgeReady && window.agyDesktopState() === "error"
+    function agyDesktopLabel() { return ({attached:"已接入", closed:"待唤醒", notInstalled:"未安装", unsupported:"不可用", error:"接入失败"})[window.agyDesktopState()] || (!host.bridgeReady ? "未知" : window.hostOnline ? "正在检测" : "未连接") }
+    function agyDesktopColor() { return ({attached:Theme.success, closed:Theme.warning, error:Theme.danger, notInstalled:Theme.inkMuted, unsupported:Theme.inkMuted})[window.agyDesktopState()] || Theme.inkMuted }
+    function agyDesktopReason() { return (host.agyDesktop && host.agyDesktop.reason) ? host.agyDesktop.reason : "" }
     // DeepSeek Desktop（ADR-0076）：分档与原因都来自 Host；概览只给短状态，下一步始终是从这里打开。
     function dshDesktopState() { return (host.dshDesktop && host.dshDesktop.state) ? host.dshDesktop.state : "" }
     function dshDesktopBlocked() { return ["running", "incompatible", "error"].indexOf(window.dshDesktopState()) >= 0 }
@@ -708,6 +723,7 @@ ApplicationWindow {
         if (window.connectionError) return {text: "等待 Host 连接", color: Theme.warning, idle: true}
         if (prep.state === "preparing" || window.hostLinking) return {text: "准备中", color: Theme.warning, sync: true}
         if (row.kind === "codexDesktop" && window.codexDesktopState() === "error") return {text: "接入失败", color: Theme.danger, detail: window.codexDesktopReason()}
+        if (row.kind === "agyDesktop" && window.agyDesktopState() === "error") return {text: "接入失败", color: Theme.danger, detail: window.agyDesktopReason()}
         if (row.kind === "dshDesktop" && window.dshDesktopBlocked()) return {text: window.dshDesktopShortState(), color: Theme.warning}
         // A confirmed running turn outranks a local CLI detection result (the backend can be remote).
         if (window.runningSessionsFor(row.kind).total > 0) return {text: "已连接", color: Theme.success}
@@ -2576,7 +2592,8 @@ ApplicationWindow {
                                             readonly property bool reachable: window.agentReachable(agent)
                                             readonly property string cliHint: window.agentCliHint(agent)
                                             // CODEX-DESKTOP-MAC-RECOVERY-01: local opening remains available even without phone attachment.
-                                            readonly property bool desktopNotice: agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention
+                                            readonly property bool desktopNotice: (agent.kind === "codexDesktop" && window.codexDesktopNeedsAttention)
+                                                || (agent.kind === "agyDesktop" && window.agyDesktopNeedsAttention)
                                             readonly property bool pathAction: !!cliHint || !!host.agentEntryOverrides[agent.kind]
                                             readonly property bool installable: agent.data !== undefined
                                             Layout.fillWidth: true; Layout.preferredHeight: Theme.controlHeight + 8
@@ -2684,10 +2701,10 @@ ApplicationWindow {
                                                         SymbolIcon { visible: agentRow.sessions > 0; name: "chat_bubble"; color: Theme.success; Layout.preferredWidth: Theme.iconXs; Layout.preferredHeight: Theme.iconXs }
                                                         MotionText { objectName: "overviewAgentSessions-" + agentRow.agent.kind; visible: agentRow.sessions > 0; roll: true; text: String(agentRow.sessions); color: Theme.success; font.pixelSize: Theme.label; font.weight: Font.DemiBold; Layout.rightMargin: 6 }
                                                         Label {
-                                                            objectName: agentRow.agent.kind === "codexDesktop" ? "overviewCodexDesktopNotice" : ""
+                                                            objectName: agentRow.agent.kind === "codexDesktop" ? "overviewCodexDesktopNotice" : agentRow.agent.kind === "agyDesktop" ? "overviewAgyDesktopNotice" : ""
                                                             visible: agentRow.desktopNotice
-                                                            text: visible ? window.codexDesktopLabel() : ""
-                                                            color: window.codexDesktopColor(); font.pixelSize: Theme.label
+                                                            text: visible ? (agentRow.agent.kind === "agyDesktop" ? window.agyDesktopLabel() : window.codexDesktopLabel()) : ""
+                                                            color: agentRow.agent.kind === "agyDesktop" ? window.agyDesktopColor() : window.codexDesktopColor(); font.pixelSize: Theme.label
                                                         }
                                                         Label { visible: !agentRow.desktopNotice; text: window.agentPhoneState(agentRow.agent, 0); color: window.agentPhoneStateColor(agentRow.agent); font.pixelSize: Theme.label }
                                                         Item {
@@ -2697,11 +2714,11 @@ ApplicationWindow {
                                                             readonly property bool preparing: window.preparing(agentRow.agent.kind)
                                                             readonly property bool canEdit: agentRow.pathAction && !host.busy && !window.agentCliDetecting(agentRow.agent.kind)
                                                             readonly property bool canAct: canEdit || agentRow.desktopNotice
-                                                            readonly property string detail: agentRow.desktopNotice ? window.codexDesktopReason()
+                                                            readonly property string detail: agentRow.desktopNotice ? (agentRow.agent.kind === "agyDesktop" ? window.agyDesktopReason() : window.codexDesktopReason())
                                                                 : agentRow.cliHint || window.agentPhoneState(agentRow.agent, agentRow.sessions)
                                                                     + (agentRow.pathAction && canEdit ? "。点击圆点管理 CLI 路径。" : "")
                                                             function activate() {
-                                                                if (agentRow.desktopNotice) window.goAgent("codexDesktop")
+                                                                if (agentRow.desktopNotice) window.goAgent(agentRow.agent.kind)
                                                                 else if (canEdit) window.showAgentEntry(agentRow.agent)
                                                             }
                                                             Layout.preferredWidth: Theme.touchTarget; Layout.preferredHeight: Theme.touchTarget
@@ -2723,7 +2740,7 @@ ApplicationWindow {
                                                             Rectangle { anchors.fill: parent; radius: Theme.radiusSm; color: "transparent"; border.color: Theme.accent; visible: agentState.activeFocus && agentState.canAct }
                                                             StatusDot {
                                                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                                                color: agentRow.desktopNotice ? window.codexDesktopColor() : agentRow.cliHint || agentRow.agent.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || agentState.preparing ? Theme.warning : Theme.inkFaint
+                                                                color: agentRow.desktopNotice ? (agentRow.agent.kind === "agyDesktop" ? window.agyDesktopColor() : window.codexDesktopColor()) : agentRow.cliHint || agentRow.agent.broken ? Theme.warning : agentRow.reachable ? Theme.success : window.hostLinking || agentState.preparing ? Theme.warning : Theme.inkFaint
                                                                 idle: !agentRow.desktopNotice && !agentRow.agent.broken && !agentRow.reachable && (agentRow.agent.installed === false || agentRow.agent.installed === true && !window.hostLinking && !agentState.preparing)
                                                                 syncing: !agentRow.desktopNotice && !agentRow.cliHint && !agentRow.agent.broken && (window.hostLinking || agentState.preparing || window.agentCliDetecting(agentRow.agent.kind))
                                                             }
@@ -4281,7 +4298,7 @@ ApplicationWindow {
                                             id: agentIntegrationSection
                                             objectName: "agentIntegrationSection"
                                             readonly property bool hasContent:
-                                                ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode"].includes(window.detailKind)
+                                                ["codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode", "agyDesktop"].includes(window.detailKind)
                                                 || (window.detailKind === "pi" && (Qt.platform.os === "osx" || ["installed", "available", "foreign"].includes(window.piAgent().terminalCommand)))
                                                 || (window.detailKind === "kimiCode" && host.kimiCodeAvailable)
                                                 || (window.detailKind === "kimiCodeDesktop" && host.kimiDesktopSupported)
@@ -4315,6 +4332,24 @@ ApplicationWindow {
                                                 objectName: "dshDesktopIntegrationReason"
                                                 visible: window.detailKind === "dshDesktop" && text.length > 0
                                                 text: window.dshDesktopReason()
+                                                Layout.fillWidth: true
+                                            }
+                                            RowLayout {
+                                                objectName: "agyDesktopIntegrationStatusRow"
+                                                visible: window.detailKind === "agyDesktop"
+                                                Layout.fillWidth: true; spacing: 8
+                                                Label { text: "桌面接入"; color: Theme.inkMuted; Layout.fillWidth: true }
+                                                Label { objectName: "agyDesktopIntegrationStatus"; text: window.agyDesktopLabel(); color: window.agyDesktopColor() }
+                                            }
+                                            Hint {
+                                                objectName: "agyDesktopIntegrationReason"
+                                                visible: window.detailKind === "agyDesktop" && text.length > 0
+                                                text: window.agyDesktopReason()
+                                                Layout.fillWidth: true
+                                            }
+                                            Hint {
+                                                visible: window.detailKind === "agyDesktop"
+                                                text: "Orbis 自动安装并维护全局插件 orbis-agy-desktop（Sidecar + Hooks），同步本机桌面会话、工具审批、问答卡片与队列消息。"
                                                 Layout.fillWidth: true
                                             }
                                             RowLayout {

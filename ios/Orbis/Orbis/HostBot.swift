@@ -2,6 +2,7 @@ import Foundation
 import Observation
 
 let hostBotFeature = "host.bot.v2"
+let hostBotDispatchPoolFeature = "host.bot.dispatch-pool.v1"
 
 enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
     case bot
@@ -107,6 +108,11 @@ func resolveBotChatPresentationPhase(
 func readyAdmitsHostBot(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostBotFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(hostBotFeature)
+}
+
+func readyAdmitsHostBotDispatchPool(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(hostBotDispatchPoolFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(hostBotDispatchPoolFeature)
 }
 
 struct BotPendingActionOptionUi: Equatable, Identifiable {
@@ -722,6 +728,7 @@ struct HostBotSnapshotUi: Equatable {
     var modelId: String? = nil
     var availableModels: [BotModelOptionUi] = []
     var codexWorkerPermissionSettings: [PermissionManagement.Setting] = []
+    var dispatchPool: BotDispatchPoolSnapshotUi? = nil
     var engineKind: String = "orbis"
     var availableEngines: [BotEngineOptionUi] = defaultBotEngineOptions
     var codexWorkerPermissions: [String: String] {
@@ -730,6 +737,40 @@ struct HostBotSnapshotUi: Equatable {
 }
 
 let botModelAutoSentinel = "__auto__"
+
+struct BotDispatchDefaultWorkerUi: Equatable {
+    var agentKind: String
+    var model: String? = nil
+    var thinking: String? = nil
+}
+
+struct BotDispatchPoolModelItemUi: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let family: String
+    let thinkingLevels: [String]
+}
+
+struct BotDispatchPoolConfigUi: Equatable {
+    var enabledAgents: [String]? = nil
+    var allowedModels: [String: [String]]? = nil
+    var defaultWorker: BotDispatchDefaultWorkerUi? = nil
+}
+
+struct BotDispatchPoolCatalogAgentUi: Equatable, Identifiable {
+    var id: String { agentKind }
+    let agentKind: String
+    let enabled: Bool
+    let nativeReadOnlySandbox: Bool
+    let livePermissionChange: Bool
+    let liveModelChange: Bool
+    let models: [BotDispatchPoolModelItemUi]
+}
+
+struct BotDispatchPoolSnapshotUi: Equatable {
+    var config: BotDispatchPoolConfigUi
+    var agents: [BotDispatchPoolCatalogAgentUi]
+}
 
 struct BotModelOptionUi: Equatable, Identifiable {
     let id: String
@@ -914,8 +955,59 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
             guard let data = try? JSONSerialization.data(withJSONObject: $0) else { return nil }
             return try? JSONDecoder().decode([PermissionManagement.Setting].self, from: data)
         } ?? [],
+        dispatchPool: parseBotDispatchPoolSnapshot(raw["dispatchPool"] as? [String: Any]),
         engineKind: parseBotEngineKind(raw["engineKind"]),
         availableEngines: parseBotEngineOptions(raw["availableEngines"] as? [[String: Any]])
+    )
+}
+
+private func parseBotDispatchPoolSnapshot(_ raw: [String: Any]?) -> BotDispatchPoolSnapshotUi? {
+    guard let raw else { return nil }
+    let cfgRaw = raw["config"] as? [String: Any] ?? [:]
+    let enabledAgents = (cfgRaw["enabledAgents"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    var allowedModels: [String: [String]]? = nil
+    if let rawMap = cfgRaw["allowedModels"] as? [String: Any] {
+        var parsedMap: [String: [String]] = [:]
+        for (k, v) in rawMap {
+            if let arr = v as? [String] {
+                parsedMap[k] = arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            }
+        }
+        if !parsedMap.isEmpty { allowedModels = parsedMap }
+    }
+    var defaultWorker: BotDispatchDefaultWorkerUi? = nil
+    if let dw = cfgRaw["defaultWorker"] as? [String: Any],
+       let kind = (dw["agentKind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !kind.isEmpty {
+        let model = (dw["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let thinking = (dw["thinking"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        defaultWorker = BotDispatchDefaultWorkerUi(
+            agentKind: kind,
+            model: model?.isEmpty == false ? model : nil,
+            thinking: thinking?.isEmpty == false ? thinking : nil
+        )
+    }
+    let agents: [BotDispatchPoolCatalogAgentUi] = (raw["agents"] as? [[String: Any]] ?? []).compactMap { row in
+        guard let kind = (row["agentKind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !kind.isEmpty else { return nil }
+        let models: [BotDispatchPoolModelItemUi] = (row["models"] as? [[String: Any]] ?? []).compactMap { m in
+            guard let id = (m["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+            let label = ((m["label"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? id
+            let family = ((m["family"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "other"
+            let levels = (m["thinkingLevels"] as? [String] ?? []).filter { !$0.isEmpty }
+            return BotDispatchPoolModelItemUi(id: id, label: label, family: family, thinkingLevels: levels)
+        }
+        return BotDispatchPoolCatalogAgentUi(
+            agentKind: kind,
+            enabled: row["enabled"] as? Bool ?? true,
+            nativeReadOnlySandbox: row["nativeReadOnlySandbox"] as? Bool ?? false,
+            livePermissionChange: row["livePermissionChange"] as? Bool ?? false,
+            liveModelChange: row["liveModelChange"] as? Bool ?? false,
+            models: models
+        )
+    }
+    return BotDispatchPoolSnapshotUi(
+        config: BotDispatchPoolConfigUi(enabledAgents: enabledAgents, allowedModels: allowedModels, defaultWorker: defaultWorker),
+        agents: agents
     )
 }
 
@@ -1189,7 +1281,8 @@ func buildHostBotConfigureMessage(
     projectDirs: [String]? = nil,
     botId: String? = nil,
     codexWorkerPermissions: [String: String]? = nil,
-    engineKind: String? = nil
+    engineKind: String? = nil,
+    dispatchPool: BotDispatchPoolConfigUi? = nil
 ) -> [String: Any] {
     var m: [String: Any] = ["type": "host.bot.configure", "protocolVersion": protocolVersion, "requestId": requestId, "expectedRevision": expectedRevision]
     if let botId, !botId.isEmpty { m["botId"] = botId }
@@ -1223,6 +1316,28 @@ func buildHostBotConfigureMessage(
     if let engineKind {
         let trimmed = engineKind.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty { m["engineKind"] = trimmed }
+    }
+    if let dispatchPool {
+        var poolObj: [String: Any] = [:]
+        if let enabledAgents = dispatchPool.enabledAgents {
+            poolObj["enabledAgents"] = enabledAgents
+        } else {
+            poolObj["enabledAgents"] = NSNull()
+        }
+        if let allowedModels = dispatchPool.allowedModels, !allowedModels.isEmpty {
+            poolObj["allowedModels"] = allowedModels
+        } else {
+            poolObj["allowedModels"] = NSNull()
+        }
+        if let dw = dispatchPool.defaultWorker, !dw.agentKind.isEmpty {
+            var dwObj: [String: Any] = ["agentKind": dw.agentKind]
+            if let model = dw.model, !model.isEmpty { dwObj["model"] = model }
+            if let thinking = dw.thinking, !thinking.isEmpty { dwObj["thinking"] = thinking }
+            poolObj["defaultWorker"] = dwObj
+        } else {
+            poolObj["defaultWorker"] = NSNull()
+        }
+        m["dispatchPool"] = poolObj
     }
     return m
 }
@@ -1525,6 +1640,7 @@ func projectOptimisticBotSnapshot(
         modelId: cached?.modelId,
         availableModels: curSnap.availableModels.isEmpty ? (cached?.availableModels ?? []) : curSnap.availableModels,
         codexWorkerPermissionSettings: cached?.codexWorkerPermissionSettings ?? [],
+        dispatchPool: cached?.dispatchPool,
         engineKind: cached?.engineKind ?? summary?.engineKind ?? "orbis",
         availableEngines: curSnap.availableEngines.isEmpty ? (cached?.availableEngines ?? defaultBotEngineOptions) : curSnap.availableEngines
     )
