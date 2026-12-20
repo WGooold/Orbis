@@ -58,12 +58,24 @@ Status: accepted（已在 `feat/desktop-mcp` 实现并通过 Host / Gemini MCP /
   - `DesktopPreemptiveStopController`（参考 `divemakeup` 与 `DeskDive`）支持 `< 15ms` 带外抢占取消正在等待的 `desktop_batch` / `desktop_wait`，立即调用 `input.release` 释放全部挂起鼠标键、键盘修饰键（含 `15s` 超时租约兜底）并清空桌面标注；
   - Windows `orbis_desktop_helper_win.cpp` 新增双路 `UipiTargetProbe`（`WindowFromPoint` + `GetForegroundWindow` 进程完整性级别与 `TokenUIAccess` 5 秒缓存探针，参考 `nndesk` `win_sendinput_uipi.rs`），遇到高权限窗口立即明确报错 `"uipi_permission_denied"`；双端默认拒绝向焦点密码框注入明文（`"secure_field_refused"`）；平滑拖拽支持 `duration_ms` / `steps` 多步插值。
 
+### 5. 免域名本地 Agent 专用 `stdio` / Loopback HTTP MCP 服务（`orbis-desktop-mcp`）
+
+为让本机运行的编码与桌面 Agent（`Codex`、`Claude Code`、`Cursor`、`OpenCode`、`AGY`、`Pi`、`Kimi Code`、`Hermes`、`DeepSeek`、`OpenClaw`）无需配置域名、TLS 证书或 OAuth 即可开箱即用：
+
+- **纯桌面 11 工具独立暴露（`packages/host/src/desktop-mcp-stdio.ts` + `desktop-mcp-bin.ts`）**：默认仅暴露 11 个 `desktop_*` 工具，避免与本地 Agent 自带的 Shell / 文件编辑工具发生重名冲突（可通过 `--include-workspace-tools` 按需全开）。
+- **双帧格式自适应 `stdio` 与严格 `127.0.0.1` Loopback HTTP**：
+  - `orbis desktop-mcp` / `orbis-desktop-mcp` 默认启动 `stdio` JSON-RPC 2.0 服务，自动识别标准换行帧（Newline-Delimited）与 LSP `Content-Length:` 头帧，支持 `notifications/cancelled` 按请求取消以及磁盘 `remote-desktop-policy.json` 权限热重载，并在 `stdin` EOF / `SIGINT` / `SIGTERM` 时自动调用 `desktop_stop` 释放全部挂起按键与屏幕标注；
+  - 可选 `--http [127.0.0.1:]<port> [--token <secret>]` 提供本机回环 Streamable HTTP `/mcp` 端点。
+- **自包含启动器与 `ExtensionManager` 一键分发**：
+  - `DesktopRuntime` 启动（或运行 `orbis desktop-mcp install`）时自动生成绑定内置 Node 与原生 Helper 路径的 `~/.orbis/bin/orbis-desktop-mcp`（Windows 为 `%USERPROFILE%\.orbis\bin\orbis-desktop-mcp.cmd`），并以 `orbis-desktop` ID 注册进 `ExtensionManager`，支持在 Orbis 扩展面板或通过 `orbis desktop-mcp install --targets codex,claude,...` / `--all-installed` 一键注入各本地 Agent 配置文件。
+
 ## 代码指针
 
 - Skydive 观测存储、无障碍快照存储、区域坐标投射与抢占急停控制器：`packages/host/src/desktop-mcp-runtime.ts`
+- 免域名本地 Agent `stdio` / Loopback HTTP MCP 服务与启动器生成：`packages/host/src/desktop-mcp-stdio.ts`、`packages/host/src/desktop-mcp-bin.ts`
 - Host 桌面控制编排：`packages/host/src/remote-desktop-manager.ts`、`packages/host/src/remote-desktop-helper-client.ts`
 - Gemini MCP 与 Orbis Bot Foreman 双端工具暴露：`packages/host/src/gemini-mcp/mcp-tools.ts`、`packages/host/src/bot-tools.ts`、`packages/host/src/bot-engine.ts`、`packages/host/src/bot-manager.ts`
 - 原生 Helper（OCR、窗口、AX/MSAA 无障碍树、穿透隐身标注层、UIPI 探针、密码框保护、挂起键租约）：
   - macOS：`packages/windows-host/macos/orbis-desktop-helper.swift`
   - Windows：`packages/windows-host/src/helper/orbis_desktop_helper_win.cpp`
-- 验证单测与实机集成测试：`packages/host/src/gemini-mcp/desktop-mcp.test.ts`、`packages/host/src/remote-desktop-helper.native.test.ts`
+- 验证单测与实机集成测试：`packages/host/src/desktop-mcp-stdio.test.ts`、`packages/host/src/gemini-mcp/desktop-mcp.test.ts`、`packages/host/src/remote-desktop-helper.native.test.ts`

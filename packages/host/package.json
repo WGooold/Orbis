@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "bin": {
-    "orbis": "./dist/cli.js"
+    "orbis": "./dist/cli.js",
+    "orbis-desktop-mcp": "./dist/desktop-mcp-bin.js"
   },
   "exports": {
     ".": {

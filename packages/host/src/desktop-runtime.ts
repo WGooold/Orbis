@@ -40,6 +40,7 @@ import {
   type RemoteDesktopControlStatus,
   type RemoteDesktopMcpMode,
 } from "./remote-desktop-manager.js";
+import { ensureLocalDesktopMcpInExtensions } from "./desktop-mcp-stdio.js";
 import { LoopbackPidCache, isLoopbackEndpoint } from "./loopback-listener-pid.js";
 import { HostResourceManager, type ResourceSharedServiceSource } from "./resource-manager.js";
 import { TokenUsageStore, type TokenUsageReadOptions, type TokenUsageSnapshot } from "./token-usage.js";
@@ -479,6 +480,12 @@ export class DesktopRuntime {
       await adoptLoginShellEnvironment(line => this.log(line));
       await adoptWindowsEnvironment();
       this.#providers.kimiHome = (await loadKimiCodeConfig(this.#stateDir).catch(() => undefined))?.kimiCodeHome;
+      await ensureLocalDesktopMcpInExtensions({
+        stateDir: this.#stateDir,
+        extensions: this.#extensions,
+      }).catch((err) => {
+        this.log(`无法初始化本地 stdio 桌面 MCP 启动器：${err instanceof Error ? err.message : String(err)}`);
+      });
     }
     this.#applyAgentOverrides(settings.agentEntryOverrides);
     // DMG / portable installs have no installer hook. Registration runs in the background (HOST-PREP-04):

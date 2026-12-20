@@ -20,4 +20,5 @@ export * from "./bot-manager.js";
 export * from "./remote-desktop-helper-client.js";
 export * from "./remote-desktop-udp.js";
 export * from "./remote-desktop-manager.js";
+export * from "./desktop-mcp-stdio.js";
 export * from "./session-p2p-manager.js";
