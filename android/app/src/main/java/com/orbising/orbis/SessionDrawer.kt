@@ -107,7 +107,8 @@ internal enum class DrawerAgentFilter(
     KimiDesktop(KIMI_CODE_DESKTOP_KIND, KIMI_CODE_DESKTOP_KIND),
     Hermes("hermes", "hermes"),
     OpenCode("opencode", "opencode"),
-    Agy(AGY_KIND, AGY_KIND);
+    Agy(AGY_KIND, AGY_KIND),
+    AgyDesktop(AGY_DESKTOP_KIND, AGY_DESKTOP_KIND);
 
     fun matches(row: CachedSessionRow): Boolean = kind == null || when (kind) {
         KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND -> kimiKind(row.agentKind, row.sessionId) == kind
@@ -146,7 +147,8 @@ internal fun effectiveDrawerAgentFilterKey(
         it != DrawerAgentFilter.All.key && enabledAgentKinds?.contains(it) == false ||
             it == KIMI_CODE_KIND && !state.kimiCodeSupported ||
             it == KIMI_CODE_DESKTOP_KIND && !state.kimiCodeDesktopSupported ||
-            it == "openclaw" && !state.openClawNegotiated
+            it == "openclaw" && !state.openClawNegotiated ||
+            it == AGY_DESKTOP_KIND && !state.agyDesktopNegotiated
     } ?: DrawerAgentFilter.All.key
 }
 
@@ -159,6 +161,8 @@ internal fun visibleDrawerAgentFilters(
     openClawNegotiated: Boolean = openClaw,
     hermes: Boolean = false,
     agy: Boolean = false,
+    agyDesktop: Boolean = false,
+    agyDesktopNegotiated: Boolean = agyDesktop,
     openCode: Boolean = false,
     enabledAgentKinds: Set<String>? = null,
     unifiedCodex: Boolean = false,
@@ -170,6 +174,7 @@ internal fun visibleDrawerAgentFilters(
         DrawerAgentFilter.Kimi -> kimiCode
         DrawerAgentFilter.KimiDesktop -> desktopKimi || filter == selected
         DrawerAgentFilter.Agy -> agy || filter == selected
+        DrawerAgentFilter.AgyDesktop -> agyDesktop || (agyDesktopNegotiated && filter == selected)
         DrawerAgentFilter.Hermes -> hermes || filter == selected
         DrawerAgentFilter.OpenClaw -> openClaw || (openClawNegotiated && filter == selected)
         DrawerAgentFilter.OpenCode -> openCode || filter == selected
@@ -195,6 +200,8 @@ internal fun visibleDrawerAgentFilters(
         openClawNegotiated = state.openClawNegotiated,
         hermes = hasAgentOrSession("hermes"),
         agy = hasAgentOrSession(AGY_KIND),
+        agyDesktop = state.agyDesktopNegotiated && hasAgentOrSession(AGY_DESKTOP_KIND),
+        agyDesktopNegotiated = state.agyDesktopNegotiated,
         openCode = state.openCodeAvailability != null || hasAgentOrSession("opencode"),
         enabledAgentKinds = enabledAgentKinds,
         unifiedCodex = state.unifiedCodexHistory,
@@ -946,7 +953,7 @@ internal fun drawerArchiveUnavailableReason(row: CachedSessionRow, state: Remote
     row.agentKind == "openclaw" && !state.openClawNegotiated -> L10n.tr("连接电脑后可操作")
     row.catalogEntry?.agentKind == null -> L10n.tr("尚未获取会话类型")
     row.sessionId in state.archivingSessionIds -> L10n.tr("处理中…")
-    row.agentKind == "hermes" || row.agentKind == AGY_KIND -> L10n.tr("不支持归档")
+    row.agentKind == "hermes" || row.agentKind == AGY_KIND || row.agentKind == AGY_DESKTOP_KIND -> L10n.tr("不支持归档")
     row.isArchived || !row.isOnline -> null
     row.agentKind == "pi" -> L10n.tr("请先退出 Pi 会话")
     row.agentKind == "claude" -> L10n.tr("请先退出 Claude Code 会话")

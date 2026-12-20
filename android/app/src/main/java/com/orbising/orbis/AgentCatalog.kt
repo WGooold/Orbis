@@ -9,16 +9,16 @@ internal object AgentCatalog {
         val mark: String,
     )
 
-    val wireAgentKinds: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy")
-    val enablementOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "hermes", "openclaw")
+    val wireAgentKinds: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", "hermes", "kimiCode", "kimiCodeDesktop", "openclaw", "opencode", "agy", "agyDesktop")
+    val enablementOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "kimiCode", "kimiCodeDesktop", "opencode", "agy", "agyDesktop", "hermes", "openclaw")
     val dialProviderGroups: List<String> = listOf("codex", "claude", "dsh", "pi", "agy")
     val draftFamilyOrder: List<String> = listOf("codex", "claude", "dsh", "pi", "kimiCode", "openclaw", "hermes", "agy", "opencode")
-    val draftFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy")
+    val draftFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop")
     val draftUnadvertisedFallbackOrder: List<String> = listOf("codex", "codexDesktop", "claude", "dsh", "dshDesktop", "pi", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes")
-    val drawerFilterOrder: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy")
-    val sharedRemoteViewKinds: Set<String> = setOf("hermes", "kimiCode", "openclaw", "opencode")
-    val viewOnlyCloseKinds: Set<String> = setOf("codexDesktop", "hermes", "kimiCode", "openclaw", "opencode")
-    val ownsComputerWindowKinds: Set<String> = setOf("codexDesktop", "dshDesktop", "kimiCodeDesktop")
+    val drawerFilterOrder: List<String> = listOf("pi", "codex", "codexDesktop", "dsh", "dshDesktop", "claude", "openclaw", "kimiCode", "kimiCodeDesktop", "hermes", "opencode", "agy", "agyDesktop")
+    val sharedRemoteViewKinds: Set<String> = setOf("hermes", "kimiCode", "openclaw", "opencode", "agyDesktop")
+    val viewOnlyCloseKinds: Set<String> = setOf("codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop")
+    val ownsComputerWindowKinds: Set<String> = setOf("codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop")
     val liveActivityV1WireAgentKinds: Set<String> = setOf("pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop")
     val liveActivityAgentKinds: Set<String> = setOf("pi", "codex", "codexDesktop", "claude", "dsh", "dshDesktop", "opencode")
 
@@ -54,7 +54,7 @@ internal object AgentCatalog {
         "kimiCode", "kimiCodeDesktop" -> "kimi"
         "openclaw" -> "openclaw"
         "hermes" -> "hermes"
-        "agy" -> "agy"
+        "agy", "agyDesktop" -> "agy"
         "opencode" -> "opencode"
         else -> null
     }
@@ -87,6 +87,7 @@ internal object AgentCatalog {
         "codexDesktop" -> "Codex Desktop"
         "dshDesktop" -> "DeepSeek Desktop"
         "kimiCodeDesktop" -> "Kimi Code Desktop"
+        "agyDesktop" -> "Antigravity Desktop"
         else -> null
     }
 
@@ -95,6 +96,7 @@ internal object AgentCatalog {
         "dsh" -> "DeepSeek Web"
         "dshDesktop" -> "DeepSeek Desktop"
         "kimiCodeDesktop" -> "Kimi Code Desktop"
+        "agyDesktop" -> "Antigravity Desktop"
         else -> wireLabel
     }
 
@@ -112,6 +114,7 @@ internal object AgentCatalog {
         "openclaw" -> "OpenClaw"
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity"
+        "agyDesktop" -> "Antigravity Desktop"
         "kimi" -> "Kimi Code"
         else -> kind
     }
@@ -129,6 +132,7 @@ internal object AgentCatalog {
         "openclaw" -> "OpenClaw"
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity CLI"
+        "agyDesktop" -> "Antigravity"
         else -> null
     }
 
@@ -145,6 +149,7 @@ internal object AgentCatalog {
         "openclaw" -> "OpenClaw"
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity CLI"
+        "agyDesktop" -> "Antigravity Desktop"
         else -> null
     }
 
@@ -161,6 +166,7 @@ internal object AgentCatalog {
         "openclaw" -> "OpenClaw"
         "opencode" -> "OpenCode"
         "agy" -> "Antigravity CLI"
+        "agyDesktop" -> "Antigravity Desktop"
         else -> null
     }
 
@@ -174,9 +180,9 @@ internal object AgentCatalog {
     }
 
     fun variantBadge(kind: String?): String? = when (kind) {
-        "codex" -> "terminal"
+        "codex", "agy" -> "terminal"
         "dsh", "kimiCode" -> "web"
-        "codexDesktop", "dshDesktop", "kimiCodeDesktop" -> "desktop"
+        "codexDesktop", "dshDesktop", "kimiCodeDesktop", "agyDesktop" -> "desktop"
         else -> null
     }
 
@@ -184,6 +190,7 @@ internal object AgentCatalog {
         "codexDesktop" -> "codex"
         "dshDesktop" -> "dsh"
         "kimiCodeDesktop" -> "kimiCode"
+        "agyDesktop" -> "agy"
         else -> kind
     }
 
@@ -191,6 +198,7 @@ internal object AgentCatalog {
         "codex" -> listOf("codex", "codexDesktop")
         "dsh" -> listOf("dsh", "dshDesktop")
         "kimiCode" -> listOf("kimiCode", "kimiCodeDesktop")
+        "agy" -> listOf("agy", "agyDesktop")
         else -> listOf(family)
     }
 
@@ -211,7 +219,7 @@ internal object AgentCatalog {
     fun closeEffectKey(kind: String?): String = when (kind) {
         "pi" -> "将请求退出电脑上的 Pi 会话；不能确认所有后台任务都会停止。"
         "codex" -> "将尝试关闭电脑上的 Codex 终端；不能确认所有后台任务都会停止。"
-        "codexDesktop", "hermes", "kimiCode", "openclaw", "opencode" -> "只退出手机视图，不会停止电脑端的工作。"
+        "codexDesktop", "hermes", "kimiCode", "openclaw", "opencode", "agyDesktop" -> "只退出手机视图，不会停止电脑端的工作。"
         "dsh", "dshDesktop" -> "关闭会尝试停止当前回合；不能确认所有后台任务都会停止。"
         "claude" -> "将结束电脑上的 Claude Code 进程；不能确认所有后台任务都会停止。"
         else -> "关闭可能中断电脑端的工作；不能确认所有后台任务都会停止。"
@@ -224,6 +232,7 @@ internal object AgentCatalog {
         return when {
             runtimeId.startsWith("kimi-code-desktop:") -> "kimiCodeDesktop"
             runtimeId.startsWith("kimi-code:desktop-") -> "kimiCodeDesktop"
+            runtimeId.startsWith("agy-desktop:") -> "agyDesktop"
             runtimeId.startsWith("dsh-desktop:") -> "dshDesktop"
             runtimeId.startsWith("kimi-code:") -> "kimiCode"
             runtimeId.startsWith("openclaw:") -> "openclaw"

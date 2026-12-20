@@ -1,7 +1,7 @@
 import { RUNTIME_VIEW_CLOSE_CAPABILITY, type AgentKind, type RuntimeCommand, type RuntimeSlashCommand } from "@orbis/protocol";
 
 export const sharedViewBackend = (kind: AgentKind): boolean =>
-  kind === "opencode" || kind === "kimiCode" || kind === "hermes" || kind === "openclaw";
+  kind === "opencode" || kind === "kimiCode" || kind === "hermes" || kind === "openclaw" || kind === "agyDesktop";
 
 export function exitViewCapability(generation: string): RuntimeSlashCommand {
   return { name: RUNTIME_VIEW_CLOSE_CAPABILITY, source: "builtin", closeGeneration: generation };

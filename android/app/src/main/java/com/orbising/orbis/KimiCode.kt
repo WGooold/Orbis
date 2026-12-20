@@ -24,6 +24,7 @@ internal fun deviceAgentFeatures(
         "agent.hermes",
         "agent.opencode",
         AGY_FEATURE,
+        AGY_DESKTOP_FEATURE,
         AGENT_ENABLEMENT_FEATURE,
         AGENT_DIAL_REVIEW_FEATURE,
         AGENT_EXTENSIONS_FEATURE.takeIf { enableAgentExtensions },

@@ -522,6 +522,7 @@ final class HostConnection: ObservableObject {
     }
     @Published private(set) var openClawNegotiated = false
     @Published private(set) var agyNegotiated = false
+    @Published private(set) var agyDesktopNegotiated = false
     // ADR-0090: only an authenticated Host that advertises `session.spawn.auto` changes the legacy default.
     private var defaultSessionSpawnMode = "tui"
     @Published private(set) var sessionConfiguration: SessionConfigurationSnapshot?
@@ -579,7 +580,7 @@ final class HostConnection: ObservableObject {
     var sessionConfigurationValues: SessionConfigurationValues { proposedSessionConfiguration ?? sessionConfiguration?.values ?? SessionConfigurationValues() }
 
     func supportsSessionConfiguration(for agent: String) -> Bool {
-        enabledAgentKinds?.contains(agent) != false && sessionConfigurationSupported && (agent != "openclaw" || openClawNegotiated) && (agent != "agy" || agyNegotiated) &&
+        enabledAgentKinds?.contains(agent) != false && sessionConfigurationSupported && (agent != "openclaw" || openClawNegotiated) && (agent != "agy" || agyNegotiated) && (agent != "agyDesktop" || agyDesktopNegotiated) &&
             supportsKimiCode(kind: agent, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported)
     }
 
@@ -671,7 +672,7 @@ final class HostConnection: ObservableObject {
         guard creation == .created else { return false }
         var payload: [String: Any] = ["type": "session.launch", "protocolVersion": orbisProtocolVersion, "requestId": id, "launchId": id,
             "agentKind": agent, "cwd": cwd, "binding": config.binding, "revision": config.revision, "values": agent == "openclaw" ? SessionConfigurationValues().payload : sessionConfigurationValues.payload,
-            "spawnMode": agent == "openclaw" || agent == "agy" ? "headless" : kimiSpawnMode(agent, otherwise: defaultSessionSpawnMode)]
+            "spawnMode": agent == "openclaw" || agent == "agy" || agent == "agyDesktop" ? "headless" : kimiSpawnMode(agent, otherwise: defaultSessionSpawnMode)]
         if unifiedCodexHistory, ["codex", "codexDesktop"].contains(agent) {
             payload["codexLaunchMode"] = agent == "codexDesktop" ? "desktop" : "terminal"
         }
@@ -701,6 +702,7 @@ final class HostConnection: ObservableObject {
         return true
     }
     @Published private(set) var codexDesktop: CodexDesktopAttach?
+    @Published private(set) var agyDesktop: CodexDesktopAttach?
     @Published private(set) var unifiedCodexHistory = false {
         didSet {
             if oldValue != unifiedCodexHistory { directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 }
@@ -1819,6 +1821,7 @@ final class HostConnection: ObservableObject {
                 self.launchableAgents = backends.value["launchableAgents"].isArray ? backends.value["launchableAgents"].array.compactMap(\.string) : nil
                 self.openCodeAvailability = OpenCodeAvailability(backends: backends.value["backends"])
                 self.codexDesktop = backends.value["codexDesktop"].decoded(CodexDesktopAttach.self).flatMap { $0.valid ? $0 : nil }
+                self.agyDesktop = backends.value["agyDesktop"].decoded(CodexDesktopAttach.self).flatMap { $0.valid ? $0 : nil }
             }
         }
         hostState.didChangeCatalog = { [weak self] incoming, completeKinds in
@@ -2133,7 +2136,7 @@ final class HostConnection: ObservableObject {
         interactions = [:]; interactionErrors = [:]; queuedMessages = [:]; interactionOutcomes = [:]
         workingBranches = [:]; dismissPreview()
         actionTimeouts.values.forEach { $0.cancel() }; actionTimeouts = [:]; runtimeActions = [:]; composerActionDrafts = [:]; pendingActionIds = []; setActionFeedback(nil)
-        pathRTT = nil; commands = [:]; supportedAgents = nil; launchableAgents = nil; codexDesktop = nil; kimiCodeSupported = false; kimiCodeDesktopSupported = false; openCodeAvailability = nil; openClawBackendAdvice = nil
+        pathRTT = nil; commands = [:]; supportedAgents = nil; launchableAgents = nil; codexDesktop = nil; agyDesktop = nil; kimiCodeSupported = false; kimiCodeDesktopSupported = false; openCodeAvailability = nil; openClawBackendAdvice = nil
         dismissBrowse(); clearActivation()
         clearSyncs()
         transport.connect(pairing: pairing, identity: identity, receive: { [weak self] message, channel in
@@ -2157,7 +2160,7 @@ final class HostConnection: ObservableObject {
             self.recordConnectionEvent(L10n.tr("连接：{0}", state.rawValue))
             self.transfers.setConnection(self.selectedHost, connected: state == .secured)
             if state != .secured {
-                self.openClawNegotiated = false; self.openClawBackendAdvice = nil; self.agyNegotiated = false
+                self.openClawNegotiated = false; self.openClawBackendAdvice = nil; self.agyNegotiated = false; self.agyDesktopNegotiated = false
                 self.kimiCodeSupported = false; self.kimiCodeDesktopSupported = false
                 self.hostState.setConnection(self.selectedHost, connected: false); self.agentState.setConnection(self.selectedHost, connected: false); self.notifications.setConnection(self.selectedHost, connected: false)
             }
@@ -3140,6 +3143,7 @@ final class HostConnection: ObservableObject {
         guard supportsKimiCode(kind: kimi, id: session.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return }
         if session.agentKind == "openclaw", !openClawNegotiated { return }
         if session.sessionId.hasPrefix("agy:"), !agyNegotiated { return }
+        if session.agentKind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:"), !agyDesktopNegotiated { return }
         if let mismatch = providerMismatch(session) { sessionOperationErrors[session.sessionId] = mismatch; return }
         if codexLaunchMode == nil, let runtime = runtimes.first(where: { (unified ? $0.codexCatalogId : $0.sessionId) == session.sessionId }) {
             selectRuntime(runtime.runtimeId)
@@ -3151,7 +3155,7 @@ final class HostConnection: ObservableObject {
         let modes = codexResumeModes(session)
         let mode = codexLaunchMode ?? (modes.count == 1 ? modes.first : nil)
         if unified && (mode == nil || !modes.contains(mode!)) { return }
-        activateTarget(target, sessionId: session.sessionId, spawnMode: kimi != nil ? "headless" : nil, codexLaunchMode: mode)
+        activateTarget(target, sessionId: session.sessionId, spawnMode: kimi != nil || kind == "agyDesktop" ? "headless" : nil, codexLaunchMode: mode)
     }
 
     func codexResumeModes(_ session: SessionSummary) -> [CodexLaunchMode] {
@@ -3168,7 +3172,7 @@ final class HostConnection: ObservableObject {
     func createSession(agentKind: String, cwd: String, firstMessage: String) -> Bool {
         reconcilePendingSends()
         guard !cwd.isEmpty, connection == .secured else { return false }
-        if ["openclaw", "agy", kimiCodeKind, kimiCodeDesktopKind].contains(agentKind) {
+        if ["openclaw", "agy", "agyDesktop", kimiCodeKind, kimiCodeDesktopKind].contains(agentKind) {
             guard supportsSessionConfiguration(for: agentKind), (launchableAgents ?? supportedAgents ?? []).contains(agentKind) else { return false }
             if firstMessage.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
                 composerFeedback(L10n.tr("请从命令菜单选择斜杠命令。"), newSession: true); return false
@@ -3477,7 +3481,7 @@ final class HostConnection: ObservableObject {
 
     /// ADR-0049 §6.4 `archive`：卡片立即移到目标列表；回执、断线、期限与核对全部交给账本。
     func archive(_ session: SessionSummary, archived: Bool) {
-        guard session.agentKind != "agy", !session.sessionId.hasPrefix("agy:") else { return }
+        guard session.agentKind != "agy", session.agentKind != "agyDesktop", !session.sessionId.hasPrefix("agy:"), !session.sessionId.hasPrefix("agy-desktop:") else { return }
         guard !session.sessionId.hasPrefix("codex-history:") || unifiedCodexHistory else { return }
         if session.agentKind == "openclaw", !openClawNegotiated { return }
         guard connection == .secured, let kind = session.agentKind, supportsKimiCode(kind: kind, id: session.sessionId, web: kimiCodeSupported, desktop: kimiCodeDesktopSupported) else { return }
@@ -4725,6 +4729,7 @@ final class HostConnection: ObservableObject {
                features.contains(agentDialReviewFeature) && !readyAdmitsAgentDialReview(message) ||
                mobileAgentExtensionsEnabled && features.contains(agentExtensionsFeature) && !readyAdmitsAgentExtensions(message) ||
                features.contains(agyFeature) && !readyAdmitsAgy(message) ||
+               features.contains(agyDesktopFeature) && !readyAdmitsAgyDesktop(message) ||
                features.contains("agent.kimiCode") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCode") ||
                features.contains("agent.kimiCodeDesktop") && !(message["deviceFeatures"] as? [String] ?? []).contains("agent.kimiCodeDesktop") ||
                features.contains(codexUnifiedHistoryFeature) && !admittedCodex || features.contains(runtimeCloseFeature) && !admittedClose ||
@@ -4765,9 +4770,11 @@ final class HostConnection: ObservableObject {
                 (message["dshDesktop"] == nil ? nil : messageDisplayProjectionVersion)
             let displayVersionChanged = previousDisplayVersion != expectedMessageDisplayVersion
             let admittedAgy = readyAdmitsAgy(message)
-            let projectionChanged = agyNegotiated != admittedAgy || openClawNegotiated != admittedOpenClaw || unifiedCodexHistory != admittedCodex
+            let admittedAgyDesktop = readyAdmitsAgyDesktop(message)
+            let projectionChanged = agyNegotiated != admittedAgy || agyDesktopNegotiated != admittedAgyDesktop || openClawNegotiated != admittedOpenClaw || unifiedCodexHistory != admittedCodex
             openClawNegotiated = admittedOpenClaw
             agyNegotiated = admittedAgy
+            agyDesktopNegotiated = admittedAgyDesktop
             unifiedCodexHistory = admittedCodex
             if projectionChanged { openClawBackendAdvice = nil; hostState.invalidateBackendProjection() }
             let catalogWasConnected = hostState.connected
@@ -4849,6 +4856,7 @@ final class HostConnection: ObservableObject {
             recoverConfiguredLaunch()
             flushReadySends()
             codexDesktop = (message["codexDesktop"] as? [String: Any]).flatMap(jsonDecode).flatMap { $0.valid ? $0 : nil }
+            agyDesktop = (message["agyDesktop"] as? [String: Any]).flatMap(jsonDecode).flatMap { $0.valid ? $0 : nil }
             notifications.ready(epoch: message["notificationEpoch"] as? String, runtimes: runtimes)
             let noticeEpoch = notifications.hostEpoch
             handleLedger(ledger.expire { op in

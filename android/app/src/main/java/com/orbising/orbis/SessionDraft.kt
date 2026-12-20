@@ -94,9 +94,17 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     val canChooseOpenCode = state.e2eReady && openCode?.canStart != false && supported?.contains("opencode") == true
     val canLaunchOpenClaw = state.canLaunchOpenClaw()
     val openClawDiagnostic = state.openClawDraftDiagnostic()
+    fun variantLaunchable(variant: String): Boolean = when (variant) {
+        "opencode" -> canChooseOpenCode
+        "openclaw" -> canLaunchOpenClaw
+        AGY_KIND -> state.canLaunchAgy() && supported?.contains(AGY_KIND) != false
+        AGY_DESKTOP_KIND -> state.canLaunchAgyDesktop() && supported?.contains(AGY_DESKTOP_KIND) != false
+        else -> supported?.contains(variant) == true && state.supportsKimiCode(variant)
+    }
     val canUseSelectedAgent = when (kind) {
         "opencode" -> canChooseOpenCode
         "openclaw" -> canLaunchOpenClaw
+        AGY_KIND, AGY_DESKTOP_KIND -> variantLaunchable(kind)
         else -> supported?.contains(kind) != false
     }
     val config = state.sessionConfiguration.takeIf { it.agentKind == kind && it.cwd == cwd }
@@ -106,7 +114,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
     val kinds = AgentCatalog.draftFamilyOrder.filter {
         (enabledAgentKinds == null || agentVariants(it).any(enabledAgentKinds::contains)) && when (it) {
             "opencode" -> showOpenCode
-            AGY_KIND -> state.canLaunchAgy()
+            AGY_KIND -> state.canLaunchAgy() || state.canLaunchAgyDesktop()
             "hermes" -> supported?.contains("hermes") == true
             "openclaw" -> canLaunchOpenClaw || openClawDiagnostic != null
             KIMI_CODE_KIND -> agentVariants(it).any { variant -> state.supportsKimiCode(variant) && (supported == null || variant in supported) }
@@ -126,8 +134,8 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
         if (canStart && onSubmit(kind, cwd, text.trim(), bounds, fieldBounds)) text = ""
     }
     val family = agentFamily(kind)
-    /** Both native entries of a family can start here, so its version is a real choice (Codex terminal / desktop, DeepSeek Web / Desktop). */
-    fun versionsAvailable(of: String) = agentVariants(of).size > 1 && agentVariants(of).count { supported?.contains(it) == true && state.supportsKimiCode(it) } > 1
+    /** Both native entries of a family can start here, so its version is a real choice (Codex terminal / desktop, DeepSeek Web / Desktop, Antigravity CLI / Desktop). */
+    fun versionsAvailable(of: String) = agentVariants(of).size > 1 && agentVariants(of).count(::variantLaunchable) > 1
     LaunchedEffect(open) {
         if (open) {
             pressed = true; appearance.snapTo(0f)
@@ -210,6 +218,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                         val available = when (agent) {
                             "opencode" -> canChooseOpenCode
                             "openclaw" -> canLaunchOpenClaw
+                            AGY_KIND -> variants.any(::variantLaunchable)
                             else -> supported == null || variants.any { it in supported }
                         }
                         val enabled = when (agent) {
@@ -225,7 +234,7 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                             onClick = {
                                 allowUnavailableOpenCode = agent == "opencode" && !canChooseOpenCode
                                 if (chooseCodexVersion) agentMenu = agent
-                                else kind = variants.firstOrNull { supported?.contains(it) != false } ?: agent
+                                else kind = variants.firstOrNull { variantLaunchable(it) || (supported == null && state.supportsKimiCode(it) && it != AGY_KIND && it != AGY_DESKTOP_KIND) } ?: agent
                             },
                             onLongClick = if (chooseCodexVersion) ({ agentMenu = agent }) else null,
                         ).semantics {
@@ -243,7 +252,8 @@ internal fun SessionDraftCard(state: RemoteState, open: Boolean, presetCwd: Stri
                             if (variants.size > 1) NeumorphMenu(agentMenu == agent, { agentMenu = null }) {
                                 variants.filter { enabledAgentKinds?.contains(it) != false }.forEach { value ->
                                     NeumorphMenuItem(text = { Text(launchLabel(value)) },
-                                        onClick = { allowUnavailableOpenCode = false; kind = value; agentMenu = null }, enabled = supported?.contains(value) != false)
+                                        onClick = { allowUnavailableOpenCode = false; kind = value; agentMenu = null },
+                                        enabled = variantLaunchable(value) || (supported == null && state.supportsKimiCode(value) && value != AGY_KIND && value != AGY_DESKTOP_KIND))
                                 }
                             }
                         }

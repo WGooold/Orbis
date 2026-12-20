@@ -24,7 +24,7 @@ describe("public website content", () => {
     const websiteNameByKind: Record<keyof typeof agentEnablementCatalog, string> = {
       codex: "Codex", codexDesktop: "Codex Desktop", claude: "Claude Code", dsh: "DeepSeek",
       dshDesktop: "DeepSeek", pi: "Pi", kimiCode: "Kimi Code", kimiCodeDesktop: "Kimi Code",
-      opencode: "OpenCode", agy: "Antigravity", hermes: "Hermes", openclaw: "OpenClaw",
+      opencode: "OpenCode", agy: "Antigravity", agyDesktop: "Antigravity", hermes: "Hermes", openclaw: "OpenClaw",
     };
     const activeCatalogNames = [...new Set((Object.keys(agentEnablementCatalog) as Array<keyof typeof agentEnablementCatalog>)
       .map(kind => websiteNameByKind[kind]))].sort();

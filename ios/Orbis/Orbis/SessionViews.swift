@@ -368,7 +368,7 @@ struct SessionDrawerView: View, Equatable {
         guard store.connection == .secured else { return L10n.tr("连接电脑后可操作") }
         guard let kind = session.agentKind else { return L10n.tr("尚未获取会话类型") }
         if kind == "openclaw", !store.openClawNegotiated { return L10n.tr("连接电脑后可操作") }
-        guard kind != "hermes", kind != "agy" else { return L10n.tr("不支持归档") }
+        guard kind != "hermes", kind != "agy", kind != "agyDesktop" else { return L10n.tr("不支持归档") }
         guard !store.isArchiving(session.sessionId) else { return L10n.tr("处理中…") }
         guard session.archived != true else { return nil }
         let runtimes = store.runtimes.filter { $0.directorySessionId == session.sessionId || $0.sessionId == session.sessionId }
@@ -395,8 +395,8 @@ struct SessionDrawerView: View, Equatable {
         + AgentCatalog.drawerFilterOrder.filter { kind in
             guard enabledAgentKinds?.contains(kind) != false, !unifiedCodex || kind != "codexDesktop" else { return false }
             if kind == "opencode", store.activeConnection.openCodeAvailability != nil { return true }
-            if kind == kimiCodeKind { return store.activeConnection.kimiCodeSupported }; if kind == kimiCodeDesktopKind { return store.activeConnection.kimiCodeDesktopSupported }; if kind == "openclaw", !store.openClawNegotiated { return false }
-            return !["dshDesktop", "openclaw", "hermes", "opencode", "agy"].contains(kind) || store.supportedAgents?.contains(kind) == true
+            if kind == kimiCodeKind { return store.activeConnection.kimiCodeSupported }; if kind == kimiCodeDesktopKind { return store.activeConnection.kimiCodeDesktopSupported }; if kind == "openclaw", !store.openClawNegotiated { return false }; if kind == "agyDesktop", !store.agyDesktopNegotiated { return false }
+            return !["dshDesktop", "openclaw", "hermes", "opencode", "agy", "agyDesktop"].contains(kind) || store.supportedAgents?.contains(kind) == true
                 || store.launchableAgents?.contains(kind) == true || catalog.sessions.contains { $0.agentKind == kind }
         }.map { kind in
             let providers = kind == "codex" || kind == "codexDesktop"
@@ -666,7 +666,7 @@ struct SessionDraftView: View {
     private var allowed: [String] {
         let enabled = owner.enabledAgentKinds
         let choices = owner.launchableAgents ?? owner.supportedAgents ?? (enabled == nil ? ["pi", "codex"] : [])
-        return choices.filter { enabled?.contains($0) != false && ($0 != "agy" || owner.agyNegotiated) }.filter { supportsKimiCode(kind: $0, web: owner.kimiCodeSupported, desktop: owner.kimiCodeDesktopSupported) }.filter { $0 != "openclaw" || owner.openClawNegotiated }
+        return choices.filter { enabled?.contains($0) != false && ($0 != "agy" || owner.agyNegotiated) && ($0 != "agyDesktop" || owner.agyDesktopNegotiated) }.filter { supportsKimiCode(kind: $0, web: owner.kimiCodeSupported, desktop: owner.kimiCodeDesktopSupported) }.filter { $0 != "openclaw" || owner.openClawNegotiated }
     }
     private var family: String { agentFamily(agent) }
     private func launchLabel(_ kind: String) -> String {
@@ -680,9 +680,9 @@ struct SessionDraftView: View {
         let all = AgentCatalog.draftFamilyOrder.filter { kind in
             switch kind {
             case "opencode": return showsOpenCode
-            case kimiCodeKind: return agentVariants(kind).contains(where: allowed.contains)
+            case kimiCodeKind, "agy": return agentVariants(kind).contains(where: allowed.contains)
             case "openclaw": return allowed.contains(kind) || openClawDiagnostic != nil
-            case "hermes", "agy": return allowed.contains(kind)
+            case "hermes": return allowed.contains(kind)
             default: return true
             }
         }
@@ -813,7 +813,7 @@ struct SessionDraftView: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 OrbisDraftEditor(text: $text, focused: Binding(get: { focused }, set: { focused = $0 }),
-                    placeholder: !canUseSelectedAgent ? L10n.tr("输入消息") : L10n.tr("让 {0} 做什么？", owner.unifiedCodexHistory && family == "codex" ? "Codex" : agent == "codexDesktop" || agent == "dshDesktop" ? agentVariantTitle(agent) : agentTitle(agent)),
+                    placeholder: !canUseSelectedAgent ? L10n.tr("输入消息") : L10n.tr("让 {0} 做什么？", owner.unifiedCodexHistory && family == "codex" ? "Codex" : agent == "codexDesktop" || agent == "dshDesktop" || agent == "agyDesktop" ? agentVariantTitle(agent) : agentTitle(agent)),
                     ink: UIColor(p.text), placeholderInk: UIColor(p.secondary),
                     onEdit: { value, marked, _, _ in
                         text = value

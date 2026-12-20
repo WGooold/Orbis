@@ -362,6 +362,7 @@ final class OrbisStore: ObservableObject {
     func saveSessionConfiguration(_ values: SessionConfigurationValues) { activeConnection.saveSessionConfiguration(values) }
     var launchableAgents: [String]? { activeConnection.launchableAgents }
     var codexDesktop: CodexDesktopAttach? { activeConnection.codexDesktop }
+    var agyDesktop: CodexDesktopAttach? { activeConnection.agyDesktop }
     var drafts: [String: String] { activeConnection.drafts }
     var draftRevision: Int { activeConnection.draftRevision }
     var pathRTT: Double? { activeConnection.pathRTT }

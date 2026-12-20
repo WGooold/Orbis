@@ -67,16 +67,17 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     { id: "kimi", kind: "kimiCodeDesktop", name: "Kimi Code 桌面版", icon: "kimi-code.svg" },
     { id: "opencode", kind: "opencode", name: "OpenCode", icon: "opencode-light.svg", darkIcon: "opencode-dark.svg" },
     { id: "agy", kind: "agy", name: "Antigravity CLI", icon: "antigravity.svg" },
+    { id: "agy", kind: "agyDesktop", name: "Antigravity Desktop", icon: "antigravity.svg" },
     { id: "hermes", kind: "hermes", name: "Hermes Agent", icon: "lobe-hermesagent.svg" },
     { id: "openclaw", kind: "openclaw", name: "OpenClaw", icon: "lobe-openclaw-color.svg" },
   ];
   const draftSources = [
     { kind: "codex", index: 1, variant: "terminal" },
     { kind: "codexDesktop", index: 1, variant: "desktop" },
-    ...[3, 2, 4, 0, 5, 6, 7, 8, 9, 10].map(index => ({ kind: agents[index].kind, index })),
+    ...[3, 2, 4, 0, 5, 6, 7, 8, 9, 10, 11].map(index => ({ kind: agents[index].kind, index })),
   ];
   const agentOrder = [1, 3, 2, 0];
-  /* All 12 Host catalog entries in the exact agentEnablementOrder for the upgraded Agent dial. */
+  /* All 13 Host catalog entries in the exact agentEnablementOrder for the upgraded Agent dial. */
   const dialAgents = [
     { kind: "codex", brand: "codex", title: "Codex", label: "Codex CLI", icon: "codex.svg", variant: "terminal", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["配置 iOS 应用 TestFlight 上传", "修复重连后的历史停顿"] },
     { kind: "codexDesktop", brand: "codex", title: "Codex Desktop", label: "Codex Desktop", icon: "codex.svg", variant: "desktop", group: "codex", enabled: true, status: "已连接", tone: "success", sessions: ["核对下载页与动效参数"] },
@@ -87,7 +88,8 @@ window.createOrbisDesignDemo = function ({ screen, scene, reduced, onPlayback, o
     { kind: "kimiCode", brand: "kimi", title: "Kimi Code Web", label: "Kimi Code Web", icon: "kimi-code.svg", variant: "web", group: null, enabled: true, status: "可启动", tone: "neutral", sessions: [] },
     { kind: "kimiCodeDesktop", brand: "kimi", title: "Kimi Code 桌面版", label: "Kimi Code 桌面版", icon: "kimi-code.svg", variant: "desktop", group: null, enabled: false, status: "未启用", tone: "neutral", sessions: [] },
     { kind: "opencode", brand: "opencode", title: "OpenCode", label: "OpenCode", icon: "opencode-light.svg", darkIcon: "opencode-dark.svg", variant: null, group: null, enabled: true, status: "已连接", tone: "success", sessions: ["梳理文档与接口索引"] },
-    { kind: "agy", brand: "agy", title: "Antigravity CLI", label: "Antigravity CLI", icon: "antigravity.svg", variant: null, group: "agy", enabled: true, status: "已连接", tone: "success", sessions: [] },
+    { kind: "agy", brand: "agy", title: "Antigravity CLI", label: "Antigravity CLI", icon: "antigravity.svg", variant: "terminal", group: "agy", enabled: true, status: "已连接", tone: "success", sessions: [] },
+    { kind: "agyDesktop", brand: "agy", title: "Antigravity Desktop", label: "Antigravity Desktop", icon: "antigravity.svg", variant: "desktop", group: null, enabled: false, status: "未启用", tone: "neutral", sessions: [] },
     { kind: "hermes", brand: "hermes", title: "Hermes Agent", label: "Hermes Agent", icon: "lobe-hermesagent.svg", variant: null, group: null, enabled: false, status: "未启用", tone: "neutral", sessions: [] },
     { kind: "openclaw", brand: "openclaw", title: "OpenClaw", label: "OpenClaw", icon: "lobe-openclaw-color.svg", variant: null, group: null, enabled: true, status: "已连接", tone: "success", sessions: ["巡检夜间构建任务"] },
   ];

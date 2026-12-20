@@ -166,9 +166,10 @@ class HomeUiSnapshotTest {
             e2eReady = true,
             openClawNegotiated = true,
             agyNegotiated = true,
+            agyDesktopNegotiated = true,
             kimiCodeSupported = true,
             kimiCodeDesktopSupported = true,
-            launchableAgents = setOf("openclaw", "dshDesktop", "hermes", AGY_KIND),
+            launchableAgents = setOf("openclaw", "dshDesktop", "hermes", AGY_KIND, AGY_DESKTOP_KIND),
             openCodeAvailability = openCodeUnavailable,
             openClawBackendAdvice = "ready-advice",
             runtimes = mapOf(onlineRuntime.runtimeId to onlineRuntime),
@@ -180,6 +181,7 @@ class HomeUiSnapshotTest {
         for (published in listOf(admitted.state, admitted.hosts.single().state)) {
             assertTrue(published.openClawNegotiated)
             assertTrue(published.agyNegotiated)
+            assertTrue(published.agyDesktopNegotiated)
             assertTrue(published.kimiCodeSupported)
             assertTrue(published.kimiCodeDesktopSupported)
             assertEquals(source.launchableAgents, published.launchableAgents)
@@ -193,6 +195,7 @@ class HomeUiSnapshotTest {
         assertTrue(DrawerAgentFilter.DeepSeekDesktop in filters)
         assertTrue(DrawerAgentFilter.Hermes in filters)
         assertTrue(DrawerAgentFilter.Agy in filters)
+        assertTrue(DrawerAgentFilter.AgyDesktop in filters)
         assertTrue(DrawerAgentFilter.OpenCode in filters)
         assertEquals("openclaw", effectiveDrawerAgentFilterKey("openclaw", admitted.state))
 

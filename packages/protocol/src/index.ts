@@ -28,7 +28,8 @@ import {
 export * from "./shared-workspace.js";
 import { AgentExtensionsReadSchema, AgentExtensionsSkillToggleSchema, AgentExtensionsMcpToggleSchema, AgentExtensionsResyncSchema, AgentExtensionsUpdateSchema } from "./agent-extensions.js";
 import { BotRuntimeRoleSchema, HostBotReadSchema, HostBotCreateSchema, HostBotDeleteSchema, HostBotOpenSchema, HostBotConfigureSchema, HostBotItemDismissSchema, HostBotResetSchema, HostBotWatchSchema, HostBotRespondSchema, HostBotDecisionRespondSchema, HostBotControlSchema, HostBotUpdateSchema } from "./host-bot.js";
-import { DshDesktopAttachSchema } from "./host-model-domains.js";
+import { AgyDesktopAttachSchema, DshDesktopAttachSchema } from "./host-model-domains.js";
+export { AgyDesktopAttachSchema, type AgyDesktopAttach } from "./host-model-domains.js";
 import { ModelSelectionValuesSchema, TurnConfigurationSchema } from "./turn-configuration.js";
 export * from "./turn-configuration.js";
 import { SessionConfigurationReadSchema, SessionConfigurationSaveSchema, ConfiguredSessionLaunchSchema, SessionLaunchReadSchema,
@@ -351,6 +352,7 @@ export const RUNTIME_VIEW_CLOSE_CAPABILITY = "orbis-exit-view";
 export const HOST_FEATURE_IMPORT_TARGET = "external-import.target-v1";
 export const DEVICE_FEATURE_OPENCODE = "agent.opencode";
 export const DEVICE_FEATURE_AGY = "agent.agy";
+export const DEVICE_FEATURE_AGY_DESKTOP = "agent.agyDesktop";
 const DeviceFeatureSchema = z.string().min(1).max(64).regex(/^[a-z][A-Za-z0-9.-]*$/);
 
 /**
@@ -1557,6 +1559,8 @@ export const RelayToDeviceMessageSchema = z.discriminatedUnion("type", [
      codexDesktop: CodexDesktopAttachSchema.nullable().optional(),
      /** DeepSeek Harness Desktop 接入分档（ADR-0076）；只发给声明了 `agent.dshDesktop` 的设备。 */
      dshDesktop: DshDesktopAttachSchema.nullable().optional(),
+     /** Antigravity Desktop 接入分档（ADR-0121）；只发给声明了 `agent.agyDesktop` 的设备。 */
+     agyDesktop: AgyDesktopAttachSchema.nullable().optional(),
      /** Host 能接收的设备侧协商消息；旧 App 忽略此字段。 */
      hostFeatures: z.array(DeviceFeatureSchema).max(32).optional(),
      /** Echo the admitted features only to an App that has declared OpenClaw support. */

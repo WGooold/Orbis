@@ -460,6 +460,12 @@ struct AgentProvidersView: View {
             if ["notInstalled", "not_installed"].contains(facts.state) { return ("未安装", palette.warning) }
             if ["failed", "error", "incompatible"].contains(facts.state) { return ("接入失败", palette.error) }
         }
+        if k == "agyDesktop", let facts = owner.agyDesktop {
+            if facts.state == "attached" { return ("已连接", palette.success) }
+            if ["notInstalled", "not_installed"].contains(facts.state) { return ("未安装", palette.warning) }
+            if ["failed", "error", "incompatible", "unsupported"].contains(facts.state) { return ("接入失败", palette.error) }
+            if facts.reason?.contains("首次启用插件") == true { return ("需重启桌面端", palette.warning) }
+        }
         if (owner.supportedAgents ?? []).contains(k) { return ("已连接", palette.success) }
         if (owner.launchableAgents ?? []).contains(k) { return ("可启动", palette.secondary) }
         return ("等待接入", palette.secondary)
@@ -572,7 +578,11 @@ struct AgentProvidersView: View {
         let externalSubtitle: String? = if displayedNotice?.kind == kind, let s = displayedNotice?.status, s == "externalOn" || s == "externalOff" {
             s == "externalOn" ? "其他设备已启用" : "其他设备已停用"
         } else { nil }
-        let errorReason: String? = kind == "codexDesktop" && powered && online && sourceStatus.1 == palette.error ? owner.codexDesktop?.reason : nil
+        let errorReason: String? = if kind == "codexDesktop" && powered && online && sourceStatus.1 == palette.error {
+            owner.codexDesktop?.reason
+        } else if kind == "agyDesktop" && powered && online && (sourceStatus.1 == palette.error || owner.agyDesktop?.reason?.contains("首次启用插件") == true) {
+            owner.agyDesktop?.reason
+        } else { nil }
         let pinRests = Dictionary(uniqueKeysWithValues: kinds.map { k in
             (k, ProviderDialGeometry.pinRest(pendingTarget: owner.agentDialChoice(k)?.target, enabled: rows.first { $0.id == k }?.enabled == true))
         })
@@ -651,6 +661,9 @@ struct AgentProvidersView: View {
                     }
                     if kind == "codexDesktop", powered, online, let reason = owner.codexDesktop?.reason, sourceStatus.1 == palette.error {
                         Text(reason).font(.orbisCaption()).foregroundStyle(palette.error)
+                    }
+                    if kind == "agyDesktop", powered, online, let reason = owner.agyDesktop?.reason, sourceStatus.1 == palette.error || reason.contains("首次启用插件") {
+                        Text(reason).font(.orbisCaption()).foregroundStyle(sourceStatus.1 == palette.error ? palette.error : palette.warning)
                     }
                     if !online {
                         Text(owner.agentDialLastSync.map { L10n.tr("等待电脑连接 · 上次同步 {0}", $0.formatted(date: .omitted, time: .shortened)) } ?? L10n.tr("等待电脑连接"))

@@ -226,6 +226,9 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
             openCodeAvailability = openCodeAvailability(value),
             codexDesktop = value["codexDesktop"]?.takeUnless { it is JsonNull }?.let {
                 runCatching { json.decodeFromJsonElement<CodexDesktopAttach>(it) }.getOrNull()
+            },
+            agyDesktop = value["agyDesktop"]?.takeUnless { it is JsonNull }?.let {
+                runCatching { json.decodeFromJsonElement<CodexDesktopAttach>(it) }.getOrNull()
             })
     }
     domains["providers"]?.takeIf { it.availability == "ready" }?.value?.let { element ->

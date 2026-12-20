@@ -171,6 +171,7 @@ const AgentKindUnion = Type.Union([
   Type.Literal("hermes"),
   Type.Literal("openclaw"),
   Type.Literal("agy"),
+  Type.Literal("agyDesktop"),
 ]);
 
 const SubscriptionQuotaAgentKindUnion = Type.Union([

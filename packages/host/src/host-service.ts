@@ -42,6 +42,8 @@ import { validCodexWorkerPermissions } from "./codex-permissions.js";
 import { BotForemanBackend } from "./bot-foreman-backend.js";
 import { LiveActivityPublisher } from "./live-activity.js";
 import { AgyRuntime, AGY_KIND, isAgyId } from "./agy-runtime.js";
+import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { isAgyDesktopId } from "./agy-desktop-catalog.js";
 import type { AgyAccountQuotaTarget } from "./agy-accounts.js";
 import { agyUsesGoogle } from "./agy-auth.js";
 import {
@@ -84,6 +86,7 @@ import {
   DEVICE_FEATURE_MESSAGE_RENDER,
   DEVICE_FEATURE_OPENCODE,
   DEVICE_FEATURE_AGY,
+  DEVICE_FEATURE_AGY_DESKTOP,
   DEVICE_FEATURE_KIMI_CODE,
   DEVICE_FEATURE_KIMI_CODE_DESKTOP,
   DEVICE_FEATURE_OPENCLAW,
@@ -129,6 +132,7 @@ import {
   type CodexDesktopAttach,
   type CodexLaunchMode,
   type DshDesktopAttach,
+  type AgyDesktopAttach,
   type DeviceE2ePayload,
   type EnvelopeChannel,
   type EnvelopeV2,
@@ -191,7 +195,7 @@ import { CodexHistoryCatalog, codexMode, isCodexHistoryId, isCodexKind, type Cod
 import { OpenCodeServiceConnection, type OpenCodeServiceStatus } from "./opencode-service-connection.js";
 import { OpenCodeBackend } from "./opencode-backend.js";
 import type { DshRuntime } from "./dsh-runtime.js";
-import { DSH_DESKTOP_KIND, OPENCODE_KIND, OPENCODE_RUNTIME_PREFIX, policyAgentViews, allowsAgent, allowsAgentIdentity, allowsAgentRequest, allowsRuntime, applyDeviceViewEpoch, deviceAgentView,
+import { AGY_DESKTOP_KIND, DSH_DESKTOP_KIND, OPENCODE_KIND, OPENCODE_RUNTIME_PREFIX, policyAgentViews, allowsAgent, allowsAgentIdentity, allowsAgentRequest, allowsRuntime, applyDeviceViewEpoch, deviceAgentView,
   hiddenKinds, negotiatedAgentFeature, projectAgentMessage, projectBackendDomain, type AgentView } from "./device-agent-visibility.js";
 import { OpenClawBackend } from "./openclaw-backend.js";
 import { loadOpenClawConfig, openClawUrl, type OpenClawConfig } from "./openclaw-gateway.js";
@@ -245,7 +249,7 @@ const sessionLane = (sessionId: string): string => JSON.stringify(["session", se
 /** The backend a resume addresses, from its explicit kind or namespaced ID; a legacy bare ID stays undefined. */
 function resumeAgentKind(target: { sessionId: string; agentKind?: AgentKind | undefined }): AgentKind | undefined {
   const id = target.sessionId, history = isCodexHistoryId(id as unknown);
-  return (kimiKindFromId(id) ?? (isAgyId(id) ? AGY_KIND : undefined) ?? target.agentKind) ?? (id.startsWith(OPENCLAW_PREFIX) ? OPENCLAW_KIND : id.startsWith("hermes:") ? "hermes"
+  return (kimiKindFromId(id) ?? (isAgyDesktopId(id) ? AGY_DESKTOP_KIND : undefined) ?? (isAgyId(id) ? AGY_KIND : undefined) ?? target.agentKind) ?? (id.startsWith(OPENCLAW_PREFIX) ? OPENCLAW_KIND : id.startsWith("hermes:") ? "hermes"
     : history ? "codex" : id.startsWith("codex-desktop:") ? "codexDesktop"
     : id.startsWith("dsh-desktop:") ? "dshDesktop" : id.startsWith("dsh:") ? "dsh" : undefined);
 }
@@ -360,6 +364,9 @@ export type HostServiceOptions = {
   /** Connection monitor; a production launcher is injected only when local startup is permitted. */
   opencodeConnection?: OpenCodeServiceConnection | false;
   createAgyRuntime?: (hostId: string) => AgyRuntime;
+  agyDesktopRuntime?: AgyDesktopRuntime;
+  createAgyDesktopRuntime?: (hostId: string) => AgyDesktopRuntime;
+  agyDesktopStatus?: () => AgyDesktopAttach | undefined;
   agyCredentialConfigured?: () => boolean;
   agyCliAvailable?: () => boolean;
   agyCredentialVerified?: () => boolean;
@@ -491,6 +498,7 @@ export class HostService {
   #backends: AgentBackend[];
   #agy: AgyRuntime | undefined;
   #agyRetry: ReturnType<typeof setTimeout> | undefined;
+  #agyDesktop: AgyDesktopRuntime | undefined;
   #openClaw: OpenClawBackend | undefined;
   #openClawSetupIssue: "configuration_invalid" | "host_state_unavailable" | "connect_unconfirmed" | undefined;
   #openClawStart: { startup: LocalAgentStart; local: boolean; localEndpoint: boolean; url: string; installed: boolean | undefined } | undefined;
@@ -537,6 +545,7 @@ export class HostService {
       },
     },
     agy: { start: async lease => this.#startManagedAgy(lease), stop: () => this.#stopManagedAgy() },
+    agyDesktop: { start: async lease => this.#startManagedAgyDesktop(lease), stop: () => this.#stopManagedAgyDesktop() },
     opencode: { start: async lease => this.#startOpenCode(true, lease.isCurrent), stop: async () => this.#stopOpenCode() },
     openclaw: { start: async lease => this.#startOpenClaw(lease.isCurrent), stop: async () => this.#stopManagedOpenClaw() },
   } satisfies Record<AgentKind, AgentLifecycleRegistration>, (kind, phase) => this.#options.log?.(`Agent ${kind} ${phase} failed`));
@@ -854,7 +863,7 @@ export class HostService {
     }
     facts.identity({ hostId: this.#identity.hostId, hostName: this.#identity.hostName, protocolVersion: PROTOCOL_VERSION });
     const agents = this.#agentsSnapshot(); const launchableAgents = this.#launchableAgentsSnapshot();
-    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#openCodeBackend ? [OPENCODE_KIND] as const : []), ...(this.#agy ? [AGY_KIND] : []), ...KIMI_KINDS.filter(kind => this.#kimi[kind] !== undefined || this.#managedPolicy && !this.#disabledSources.has(kind) && (kind !== KIMI_DESKTOP_KIND || this.#options.kimiCodeDesktopSupported === true))];
+    const kinds: AgentKind[] = ["pi", "codex", "codexDesktop", "dsh", "claude", "dshDesktop", ...(this.#openCodeBackend ? [OPENCODE_KIND] as const : []), ...(this.#agy ? [AGY_KIND] : []), ...(this.#agyDesktop ? [AGY_DESKTOP_KIND] : []), ...KIMI_KINDS.filter(kind => this.#kimi[kind] !== undefined || this.#managedPolicy && !this.#disabledSources.has(kind) && (kind !== KIMI_DESKTOP_KIND || this.#options.kimiCodeDesktopSupported === true))];
     // A configured Gateway can fail before a backend exists. Project its diagnosis,
     // not an Agent or launch capability. Unconfigured hosts still have no row.
     if (this.#openClaw || this.#openClawSetupIssue) kinds.push(OPENCLAW_KIND);
@@ -871,10 +880,10 @@ export class HostService {
       const ready = backend?.isReady() ?? false;
       return { kind, ready, launchable: launchableAgents.includes(kind),
         runtimeCount: publicRuntimes.filter(runtime => backend?.ownsRuntime(runtime.runtimeId)).length,
-        reason: ready ? null : kind === AGY_KIND ? this.#agy?.reason ?? "backend_not_attached" : kind === OPENCLAW_KIND ? openClawReason : kind === OPENCODE_KIND ? openCodeReason
+        reason: ready ? null : kind === AGY_KIND ? this.#agy?.reason ?? "backend_not_attached" : kind === AGY_DESKTOP_KIND ? this.#agyDesktopSnapshot()?.reason ?? "backend_not_attached" : kind === OPENCLAW_KIND ? openClawReason : kind === OPENCODE_KIND ? openCodeReason
           : kind === "hermes" && this.#hermes?.starting ? "starting" : backend === undefined ? "backend_not_attached"
           : isKimiKind(kind) ? this.#kimi[kind]?.reason ?? "backend_not_ready" : "backend_not_ready" };
-    }), agents, launchableAgents, codexDesktop: this.#codexDesktopSnapshot(), dshDesktop: this.#dshDesktopSnapshot() });
+    }), agents, launchableAgents, codexDesktop: this.#codexDesktopSnapshot(), dshDesktop: this.#dshDesktopSnapshot(), agyDesktop: this.#agyDesktopSnapshot() });
     const catalog = this.#hostStateFacts.read();
     const candidates = [...(this.#catalogCache?.sessions ?? []), ...publicRuntimes];
     const views = policyAgentViews(this.#disabledSources);
@@ -1016,6 +1025,7 @@ export class HostService {
   readonly #openClawLaunches: SessionConfigurationStore;
   readonly #openCodeConfigurations: SessionConfigurationStore;
   readonly #hermesConfigurations: SessionConfigurationStore;
+  readonly #agyDesktopConfigurations: SessionConfigurationStore;
   readonly #multiAgentSubscriptions: MultiAgentSubscriptionManager;
   #desktopLedgerWrite: Promise<void> = Promise.resolve();
 
@@ -1027,6 +1037,7 @@ export class HostService {
   ) {
     this.#options = { ...options, relayHistoryMode: relayHistoryMode(options.relayHistoryMode) };
     if (!options.createAgyRuntime) this.#disabledSources.add(AGY_KIND);
+    if (!options.createAgyDesktopRuntime && !options.agyDesktopRuntime) this.#disabledSources.add(AGY_DESKTOP_KIND);
     this.#stateDir = stateDir;
     this.#sessionConfigurations = new SessionConfigurationStore(join(stateDir, "session-configuration.json"));
     // Released Hosts parse every launch entry strictly; never mix new kinds into their file.
@@ -1040,9 +1051,10 @@ export class HostService {
     this.#openClawLaunches = new SessionConfigurationStore(join(stateDir, "openclaw-session-configuration.json"));
     this.#openCodeConfigurations = new SessionConfigurationStore(join(stateDir, "opencode-session-configuration.json"));
     this.#hermesConfigurations = new SessionConfigurationStore(join(stateDir, "hermes-session-configuration.json"));
+    this.#agyDesktopConfigurations = new SessionConfigurationStore(join(stateDir, "agy-desktop-session-configuration.json"));
     const defaultPiDir = process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
     const hasIsolatedProviderPaths =
-      options.providers !== undefined && options.providers.paths.pi !== defaultPiDir;
+      options.providers?.paths !== undefined && options.providers.paths.pi !== defaultPiDir;
     const derivedSubPaths: MultiAgentSubscriptionPaths | undefined =
       options.multiAgentSubscriptionPaths ??
       (hasIsolatedProviderPaths && options.providers
@@ -1374,6 +1386,9 @@ export class HostService {
       this.#kimi[options.kimiCodeRuntime.kind] = options.kimiCodeRuntime;
       this.#attachKimiBackend(options.kimiCodeRuntime);
     }
+    if (!options.agentEnablement && options.agyDesktopRuntime !== undefined) {
+      this.#attachAgyDesktopBackend(options.agyDesktopRuntime);
+    }
     if (!options.agentEnablement) this.#startOpenCode(false);
     this.refreshHostFacts();
   }
@@ -1514,6 +1529,91 @@ export class HostService {
     if (!current()) throw new AgentLaunchRevoked();
     if (!runtime?.isReady() || runtime !== this.#agy)
       throw new ActivationError("agent_unsupported", runtime?.reason || "Antigravity CLI 未启用");
+  }
+
+  #agyDesktopConfigured(): boolean {
+    return this.#options.createAgyDesktopRuntime !== undefined || this.#options.agyDesktopRuntime !== undefined;
+  }
+
+  #agyDesktopLaunchable(): boolean {
+    return this.#agyDesktopConfigured()
+      && this.#agyDesktop !== undefined
+      && !this.#disabledSources.has(AGY_DESKTOP_KIND)
+      && this.#agyDesktop.canLaunch();
+  }
+
+  hasConnectedAgyDesktopDevice(): boolean {
+    for (const [deviceId, link] of this.#links) {
+      if (!link.active) continue;
+      if (this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_AGY_DESKTOP)) return true;
+    }
+    return false;
+  }
+
+  #attachAgyDesktopBackend(runtime: AgyDesktopRuntime, isCurrent: () => boolean = () => !this.#providerFactsClosing): void {
+    this.#agyDesktop = runtime;
+    if (!this.#backends.includes(runtime)) this.#backends.push(runtime);
+    if (this.#toolContentStore) runtime.setToolContentStore(this.#toolContentStore, this.#identity.hostId);
+    runtime.setEventSink((event, id) => { if (isCurrent() && this.#agyDesktop === runtime) this.#publishRuntimeEvent(id, event); });
+    runtime.onCatalogChange = () => { if (isCurrent() && this.#agyDesktop === runtime) this.#invalidateCatalog(); };
+    runtime.onMetadataChange = metadata => {
+      if (!isCurrent() || this.#agyDesktop !== runtime) return;
+      const { runtimeId, sessionId } = metadata;
+      if (!this.#notifications.has(runtimeId) || this.#notifications.needsAttach(runtimeId)) this.#notifications.attach(runtimeId, sessionId);
+      this.#publishRuntimeEvent(runtimeId, { type: "runtime.metadata", metadata });
+      this.#broadcastDeviceMessage({ type: "runtime.online", runtime: metadata });
+    };
+    runtime.onOffline = (metadata, reason) => {
+      if (!isCurrent() || this.#agyDesktop !== runtime) return;
+      this.#notifications.end(metadata.runtimeId);
+      this.#markRuntimeOffline(metadata.runtimeId, reason);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId: metadata.runtimeId, reason });
+    };
+    runtime.onReadyChange = () => {
+      if (!isCurrent() || this.#agyDesktop !== runtime) return;
+      this.#invalidateCatalog();
+      this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
+    };
+  }
+
+  async #startManagedAgyDesktop(lease: AgentLifecycleLease): Promise<void> {
+    if (!this.#agyDesktopConfigured() || !lease.isCurrent() || this.#agyDesktop) return;
+    const runtime = this.#options.createAgyDesktopRuntime
+      ? this.#options.createAgyDesktopRuntime(this.#identity.hostId)
+      : this.#options.agyDesktopRuntime!;
+    this.#attachAgyDesktopBackend(runtime, () => lease.isCurrent() && !this.#providerFactsClosing);
+    await runtime.start();
+    if (!lease.isCurrent()) {
+      await this.#stopManagedAgyDesktop(false, true);
+      return;
+    }
+    this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
+  }
+
+  async #stopManagedAgyDesktop(broadcast = true, disablePlugin = this.#disabledSources.has(AGY_DESKTOP_KIND)): Promise<void> {
+    const runtime = this.#agyDesktop;
+    this.#agyDesktop = undefined;
+    if (!runtime) return;
+    this.#backends = this.#backends.filter(item => item !== runtime);
+    const reason = this.#disabledSources.has(AGY_DESKTOP_KIND) ? "agent_disabled" : "Antigravity Desktop 已断开";
+    for (const { runtimeId } of runtime.directoryEntries()) {
+      this.#notifications.end(runtimeId);
+      this.#markRuntimeOffline(runtimeId, reason);
+      this.#broadcastDeviceMessage({ type: "runtime.offline", runtimeId, reason });
+    }
+    await runtime.stop({ disablePlugin });
+    this.#invalidateCatalog();
+    if (broadcast) this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
+  }
+
+  async #ensureAgyDesktopReady(current: () => boolean): Promise<void> {
+    if (!current()) throw new AgentLaunchRevoked();
+    const runtime = this.#agyDesktop;
+    await runtime?.start();
+    if (!current()) throw new AgentLaunchRevoked();
+    if (!runtime?.isReady() || runtime !== this.#agyDesktop) {
+      throw new ActivationError("agent_unsupported", runtime?.status().reason || "Antigravity Desktop 未启用");
+    }
   }
 
   async #startManagedKimi(kind: KimiKind, lease: AgentLifecycleLease): Promise<void> {
@@ -1903,6 +2003,10 @@ export class HostService {
     await this.#ensureAgyReady(this.#sourceCurrent(AGY_KIND));
   }
 
+  async startAgyDesktop(): Promise<void> {
+    await this.#ensureAgyDesktopReady(this.#sourceCurrent(AGY_DESKTOP_KIND));
+  }
+
   async startLocalAgent(kind: "opencode" | "openclaw" | "hermes"): Promise<void> {
     await this.#ensureSharedAgent(kind, this.#sourceCurrent(kind), true);
   }
@@ -2151,6 +2255,7 @@ export class HostService {
       if (this.#claudeBackend.ownsRuntime(runtimeId)) this.#claudeBackend.announce(runtimeId);
       if (this.#openClaw?.ownsRuntime(runtimeId)) this.#openClaw.announce(runtimeId);
       if (this.#agy?.ownsRuntime(runtimeId)) this.#agy.announce(runtimeId);
+      if (this.#agyDesktop?.ownsRuntime(runtimeId)) this.#agyDesktop.announce(runtimeId);
       if (this.#hermes?.backend?.ownsRuntime(runtimeId)) this.#hermes.backend.announce(runtimeId);
       if (this.#openCodeBackend?.ownsRuntime(runtimeId)) this.#openCodeBackend.announce(runtimeId);
       if (this.#botBackend?.ownsRuntime(runtimeId)) this.#botBackend.announce(runtimeId);
@@ -2362,7 +2467,7 @@ export class HostService {
 
   #providerCurrent(kind: AgentKind): () => boolean {
     const current = this.#sourceCurrent(kind);
-    const desktopKind = kind === "codex" ? "codexDesktop" : kind === "dsh" ? "dshDesktop" : kind === KIMI_KIND ? KIMI_DESKTOP_KIND : undefined;
+    const desktopKind = kind === "codex" ? "codexDesktop" : kind === "dsh" ? "dshDesktop" : kind === KIMI_KIND ? KIMI_DESKTOP_KIND : kind === AGY_KIND ? AGY_DESKTOP_KIND : undefined;
     if (!desktopKind) return current;
     const desktop = this.#sourceCurrent(desktopKind);
     return () => current() || desktop();
@@ -2501,6 +2606,7 @@ export class HostService {
       ...visible,
       ...(ready.deviceFeatures ? { deviceFeatures: ready.deviceFeatures } : {}),
       ...(this.#disabledSources.has("dshDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("dshDesktop")!) ? { dshDesktop: null } : {}),
+      ...(this.#disabledSources.has("agyDesktop") && this.#deviceFeatures.get(deviceId)?.has(negotiatedAgentFeature("agyDesktop")!) ? { agyDesktop: null } : {}),
     } : visible;
     return applyDeviceViewEpoch(this.#unifiedCodex(deviceId) ? this.#codexMessageIdentity(projected) : projected,
       this.#deviceViewEpochs.get(deviceId));
@@ -2647,6 +2753,7 @@ export class HostService {
     // A Desktop whose version cannot be attached is not offered as launchable (DSH-DESKTOP-01).
     if (this.#hermes?.installed && !agents.includes("hermes")) agents.push("hermes");
     if (this.#agyLaunchable() && !agents.includes(AGY_KIND)) agents.push(AGY_KIND);
+    if (this.#agyDesktopLaunchable() && !agents.includes(AGY_DESKTOP_KIND)) agents.push(AGY_DESKTOP_KIND);
     const desktop = this.#dshDesktopSnapshot()?.state;
     if ((this.#managedPolicy ? this.#managedDshLaunchable.has("dshDesktop") : this.#options.dshDesktopLaunchable === true) && !agents.includes("dshDesktop")
       && desktop !== "unsupported" && desktop !== "notInstalled" && desktop !== "incompatible") agents.push("dshDesktop");
@@ -2727,6 +2834,15 @@ export class HostService {
     return this.#disabledSources.has("dshDesktop") ? null : this.#options.dshDesktopStatus?.() ?? null;
   }
 
+  #agyDesktopSnapshot(): AgyDesktopAttach | null {
+    if (this.#disabledSources.has(AGY_DESKTOP_KIND)) return null;
+    return this.#options.agyDesktopStatus?.() ?? this.#agyDesktop?.status() ?? null;
+  }
+
+  announceAgyDesktopStatus(): void {
+    this.#broadcastDeviceReady(AGY_DESKTOP_KIND);
+  }
+
   /** Desktop attach tier changed: devices that understand it see the new tier and launchability. */
   announceDshDesktopStatus(): void {
     this.#broadcastDeviceReady();
@@ -2763,6 +2879,7 @@ export class HostService {
       launchableAgents: this.#launchableAgentsSnapshot(),
       codexDesktop: this.#codexDesktopSnapshot(),
       dshDesktop: this.#dshDesktopSnapshot(),
+      agyDesktop: this.#agyDesktopSnapshot(),
       hostFeatures: [
         HOST_FEATURE_DEVICE_FEATURES,
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
@@ -2782,6 +2899,7 @@ export class HostService {
         DEVICE_FEATURE_HERMES,
         DEVICE_FEATURE_OPENCODE,
         ...(this.#options.createAgyRuntime ? [DEVICE_FEATURE_AGY] : []),
+        ...(this.#agyDesktopConfigured() ? [DEVICE_FEATURE_AGY_DESKTOP] : []),
         DEVICE_FEATURE_COMPACT_BOOTSTRAP,
         DEVICE_FEATURE_CLAUDE_SEND_NOW,
         RUNTIME_CLOSE_FEATURE,
@@ -2790,7 +2908,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
+        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -2817,6 +2935,7 @@ export class HostService {
       this.#claudeBackend.announce();
       this.#openClaw?.announce();
       this.#agy?.announce();
+      this.#agyDesktop?.announce();
       this.#hermes?.backend?.announce();
       this.#openCodeBackend?.announce();
       this.#botBackend?.announce();
@@ -3511,6 +3630,23 @@ export class HostService {
         });
       }
     }
+    if (this.#agyDesktop && !this.#disabledSources.has(AGY_DESKTOP_KIND) && !hasService("service:agyDesktop")) {
+      const agyDesktopPid = this.#agyDesktop.pid;
+      const attach = this.#agyDesktop.status();
+      if (attach.state === "attached" || agyDesktopPid !== null) {
+        services.push({
+          id: "service:agyDesktop",
+          agentKind: "agyDesktop",
+          label: "Antigravity Desktop Sidecar 桥接",
+          pid: agyDesktopPid,
+          status: "running",
+          locality: "local",
+          ownedProcess: false,
+          canTerminate: false,
+          canRestart: true,
+        });
+      }
+    }
     return services;
   }
 
@@ -3521,6 +3657,10 @@ export class HostService {
     if (serviceId === "service:agy") {
       await this.#suspendManagedAgy();
       return (await this.retryAgyConnection()) === true;
+    }
+    if (serviceId === "service:agyDesktop") {
+      await this.#managedAgents.restart(AGY_DESKTOP_KIND);
+      return this.#agyDesktop?.isReady() === true;
     }
     return false;
   }
@@ -3664,6 +3804,7 @@ export class HostService {
     this.#managedPolicy = snapshot;
     this.#disabledSources = new Set(snapshot.agents.filter(row => !row.enabled).map(row => row.kind));
     if (!this.#options.createAgyRuntime) this.#disabledSources.add(AGY_KIND);
+    if (!this.#agyDesktopConfigured()) this.#disabledSources.add(AGY_DESKTOP_KIND);
   }
 
   #applyManagedPolicy(snapshot: AgentEnablementSnapshot): void {
@@ -3692,7 +3833,9 @@ export class HostService {
     const features = this.#deviceFeatures.get(deviceId);
     return { ...snapshot, agents: snapshot.agents.filter(row => {
       const feature = negotiatedAgentFeature(row.kind);
-      return (row.kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined) && (feature === undefined || features?.has(feature) === true);
+      return (row.kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined)
+        && (row.kind !== AGY_DESKTOP_KIND || this.#agyDesktopConfigured())
+        && (feature === undefined || features?.has(feature) === true);
     }) };
   }
 
@@ -3715,7 +3858,8 @@ export class HostService {
       const { kind, enabled, expectedRevision, confirmDisable, review } = message;
       if (!this.#managedPolicy.agents.some(row => row.kind === kind)) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
       if (kind === AGY_KIND && !this.#options.createAgyRuntime) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
-      const kindFeature = kind === AGY_KIND ? DEVICE_FEATURE_AGY : kind === KIMI_KIND ? DEVICE_FEATURE_KIMI_CODE : kind === KIMI_DESKTOP_KIND ? DEVICE_FEATURE_KIMI_CODE_DESKTOP : undefined;
+      if (kind === AGY_DESKTOP_KIND && !this.#agyDesktopConfigured()) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
+      const kindFeature = kind === AGY_KIND ? DEVICE_FEATURE_AGY : kind === AGY_DESKTOP_KIND ? DEVICE_FEATURE_AGY_DESKTOP : kind === KIMI_KIND ? DEVICE_FEATURE_KIMI_CODE : kind === KIMI_DESKTOP_KIND ? DEVICE_FEATURE_KIMI_CODE_DESKTOP : undefined;
       if (kindFeature !== undefined && !features.has(kindFeature)) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
       if (review !== undefined && !scoped) { this.#rejectAgentFeature(deviceId, { requestId }); return; }
       const permitted = () => active() && (kind !== AGY_KIND || !enabled || this.#options.agyCredentialConfigured?.() !== false);
@@ -3745,6 +3889,7 @@ export class HostService {
       const agentKinds = info.agentKinds.filter(kind => {
         const feature = negotiatedAgentFeature(kind);
         return (kind !== AGY_KIND || this.#options.createAgyRuntime !== undefined)
+          && (kind !== AGY_DESKTOP_KIND || this.#agyDesktopConfigured())
           && (feature === undefined || features?.has(feature) === true);
       });
       return agentKinds.length > 0 ? [{ ...info, agentKinds }] : [];
@@ -3779,7 +3924,8 @@ export class HostService {
     if (target.startsWith("bot:")) return false;
     const features = this.#deviceFeatures.get(deviceId);
     if (!features) return false;
-    if (target === "agy") return this.#options.createAgyRuntime !== undefined && features.has(DEVICE_FEATURE_AGY);
+    if (target === "agy") return (this.#options.createAgyRuntime !== undefined && features.has(DEVICE_FEATURE_AGY))
+      || (this.#agyDesktopConfigured() && features.has(DEVICE_FEATURE_AGY_DESKTOP));
     if (target === "opencode") return features.has(DEVICE_FEATURE_OPENCODE);
     if (target === "hermes") return features.has(DEVICE_FEATURE_HERMES);
     if (target === "kimiCode") return features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP);
@@ -4538,11 +4684,11 @@ export class HostService {
     });
     manager.attachHost({
       availableAgents: () => this.#launchableAgentsSnapshot().filter(
-        k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy",
+        k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agy" && k !== "agyDesktop",
       ),
       dispatchableAgents: () => {
         const agents = this.#launchableAgentsSnapshot().filter(
-          k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop",
+          k => k !== "openclaw" && k !== "kimiCode" && k !== "kimiCodeDesktop" && k !== "agyDesktop",
         );
         if (
           this.#options.createAgyRuntime !== undefined
@@ -5371,6 +5517,7 @@ export class HostService {
       else await this.#stopManagedOpenClaw();
       await stoppedOpenCode;
       if (!this.#managedPolicy) await Promise.all(Object.values(this.#kimi).map(runtime => runtime?.stop()));
+      if (!this.#managedPolicy) await this.#agyDesktop?.stop();
       if (!this.#managedPolicy) await this.#hermes?.close().catch(() => undefined);
       await this.#liveActivities.close();
       for (const kind of DSH_KINDS) { clearTimeout(this.#dsh[kind].recoveryTimer); this.#dsh[kind].recoveryTimer = undefined; }
@@ -5635,9 +5782,11 @@ export class HostService {
       const managementChanged = !!this.#managedPolicy && (!!previous?.has(AGENT_ENABLEMENT_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_FEATURE) ||
         !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||
         !!previous?.has(DEVICE_FEATURE_OPENCLAW) !== message.features.includes(DEVICE_FEATURE_OPENCLAW) ||
-        !!previous?.has(DEVICE_FEATURE_AGY) !== message.features.includes(DEVICE_FEATURE_AGY));
+        !!previous?.has(DEVICE_FEATURE_AGY) !== message.features.includes(DEVICE_FEATURE_AGY) ||
+        !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP));
       this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
         (feature !== DEVICE_FEATURE_AGY || this.#options.createAgyRuntime !== undefined) &&
+        (feature !== DEVICE_FEATURE_AGY_DESKTOP || this.#agyDesktopConfigured()) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE || this.#kimi[KIMI_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE_DESKTOP || this.#kimi[KIMI_DESKTOP_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined && this.#options.kimiCodeDesktopSupported === true))));
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
@@ -5659,6 +5808,7 @@ export class HostService {
       for (const kind of KIMI_KINDS) if (allowsAgent(after, kind)) this.#kimi[kind]?.announce();
       if (allowsAgent(after, OPENCLAW_KIND)) this.#openClaw?.announce();
       if (allowsAgent(after, AGY_KIND)) this.#agy?.announce();
+      if (allowsAgent(after, AGY_DESKTOP_KIND)) this.#agyDesktop?.announce();
       if (allowsAgent(after, "hermes")) this.#hermes?.backend?.announce();
       if (allowsAgent(after, OPENCODE_KIND)) this.#openCodeBackend?.announce();
       return;
@@ -6673,6 +6823,7 @@ export class HostService {
     }
     let backend = this.#backends.find(item => item.kind === kind);
     if (kind === AGY_KIND && !backend?.isReady()) await this.#ensureAgyReady(current);
+    if (kind === AGY_DESKTOP_KIND && !backend?.isReady()) await this.#ensureAgyDesktopReady(current);
     if (isKimiKind(kind) && !backend?.isReady()) await this.#ensureKimiReady(kind, current);
     if ((kind === "dsh" || kind === "dshDesktop") && !backend?.isReady()) await this.#ensureDshRuntime(false, kind);
     if ((kind === "codex" || kind === "codexDesktop") && !backend?.isReady()) await this.#ensureManagedCodex(kind);
@@ -6699,7 +6850,8 @@ export class HostService {
     const current = () => sourceCurrent() && link?.active !== undefined && link === this.#links.get(deviceId) && epoch === this.#deviceViewEpochs.get(deviceId);
     if (!current() || !allowsAgentRequest(this.#agentView(deviceId), message)) { this.#rejectAgentFeature(deviceId, message); return; }
     let ledger = isKimiKind(kind) ? this.#kimiConfigurations[kind] : kind === OPENCLAW_KIND ? this.#openClawLaunches
-      : kind === "hermes" ? this.#hermesConfigurations : kind === OPENCODE_KIND ? this.#openCodeConfigurations : this.#sessionConfigurations;
+      : kind === "hermes" ? this.#hermesConfigurations : kind === OPENCODE_KIND ? this.#openCodeConfigurations
+      : kind === AGY_DESKTOP_KIND ? this.#agyDesktopConfigurations : this.#sessionConfigurations;
     const sendLaunch = async (launchId: string) => {
       const observed = await ledger.result(deviceId, launchId, message.requestId);
       if (!current()) return;
@@ -6732,6 +6884,8 @@ export class HostService {
         if (allowsAgent(this.#agentView(deviceId), "hermes") && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#hermesConfigurations;
         if (!current()) return;
         if (allowsAgent(this.#agentView(deviceId), OPENCODE_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#openCodeConfigurations;
+        if (!current()) return;
+        if (allowsAgent(this.#agentView(deviceId), AGY_DESKTOP_KIND) && !(await ledger.result(deviceId, message.launchId, message.requestId))) ledger = this.#agyDesktopConfigurations;
         if (!current()) return;
         await this.#recoverSessionLaunch(ledger, deviceId, message.launchId, current);
         await sendLaunch(message.launchId); return;
@@ -6826,7 +6980,7 @@ export class HostService {
         const requireCurrent = () => { if (!current()) throw new AgentLaunchRevoked(); };
         requireCurrent();
         const activated = await backend.activate({ type: "new", cwd: message.cwd }, {
-          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) ? "auto" : "tui"), configuration: message.values,
+          deviceId, launchId: message.launchId, requireCurrent, spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND ? "headless" : message.spawnMode ?? (isKimiKind(backend.kind) ? "auto" : "tui"), configuration: message.values,
           legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
           ...(begun.record.nativeLaunchMarker === undefined ? {} : { nativeLaunchMarker: begun.record.nativeLaunchMarker }),
           ...(begun.record.expectedSessionId === undefined ? {} : { expectedSessionId: begun.record.expectedSessionId }),
@@ -7139,6 +7293,7 @@ export class HostService {
     const receipted = message.type === "session.archive" || message.type === "session.activate";
     const operationRuntimeId = message.type === "session.archive" ? message.sessionId : message.type === "session.activate"
       ? message.target.type === "resume" ? message.target.sessionId : message.target.agentKind === DSH_DESKTOP_KIND ? "dsh-desktop:launch"
+        : message.target.agentKind === AGY_DESKTOP_KIND ? "agy-desktop:launch"
         : isKimiKind(message.target.agentKind) ? `kimi-code:${message.target.agentKind}:launch` : message.target.agentKind === OPENCLAW_KIND ? "openclaw:launch" : message.target.agentKind === "hermes" ? "hermes:launch"
         : message.target.agentKind === OPENCODE_KIND ? `${OPENCODE_RUNTIME_PREFIX}launch` : this.#identity.hostId
       : this.#identity.hostId;
@@ -7256,6 +7411,8 @@ export class HostService {
       const legacyDesktopId = target.type === "resume" && target.sessionId.startsWith("kimi-code:desktop-");
       if (target.type === "resume" && target.agentKind !== undefined && isAgyId(target.sessionId) !== (target.agentKind === AGY_KIND))
         throw new ActivationError("session_not_found", "Antigravity 会话身份不匹配");
+      if (target.type === "resume" && target.agentKind !== undefined && isAgyDesktopId(target.sessionId) !== (target.agentKind === AGY_DESKTOP_KIND))
+        throw new ActivationError("session_not_found", "Antigravity Desktop 会话身份不匹配");
       if (target.type === "resume" && isKimiId(target.sessionId) && target.agentKind !== undefined && target.agentKind !== kimiKindFromId(target.sessionId)
         && !(legacyDesktopId && target.agentKind === KIMI_KIND))
         throw new ActivationError("session_not_found", "会话与 Agent 类型不一致");
@@ -7263,7 +7420,7 @@ export class HostService {
         deviceId,
         legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
         ...(message.spawnMode !== undefined ? { spawnMode: message.spawnMode }
-          : target.type === "resume" && isKimiId(target.sessionId) ? { spawnMode: "headless" as const } : {}),
+          : (target.type === "new" && target.agentKind === AGY_DESKTOP_KIND) || (target.type === "resume" && (isKimiId(target.sessionId) || isAgyDesktopId(target.sessionId))) ? { spawnMode: "headless" as const } : {}),
       };
       if (target.type === "resume" && isCodexHistoryId(target.sessionId)) {
         await this.#resumeCodexHistory(deviceId, requestId, target.sessionId, message.codexLaunchMode, context, requireLaunch);
@@ -7299,6 +7456,10 @@ export class HostService {
             throw new ActivationError("agent_unsupported", kind === "dsh" ? `DeepSeek Harness 启动或接入失败：${describeError(error)}` : describeError(error));
           }
         }
+        if ((backend === undefined || !backend.isReady()) && target.agentKind === AGY_DESKTOP_KIND) {
+          await this.#ensureAgyDesktopReady(() => { try { requireCurrent(); return true; } catch { return false; } });
+          backend = this.#backends.find(candidate => candidate.kind === AGY_DESKTOP_KIND);
+        }
         if (backend === undefined) {
           throw new ActivationError(
             "agent_unsupported",
@@ -7308,6 +7469,7 @@ export class HostService {
                 ? "Codex Desktop 未安装，或 Host 无法启动并接入它"
               : target.agentKind === "dsh" ? "DeepSeek Harness 未安装，或 Host 无法启动并接入它"
               : target.agentKind === "dshDesktop" ? this.#options.dshDesktopStatus?.()?.reason ?? "DeepSeek Desktop 不可用"
+              : target.agentKind === AGY_DESKTOP_KIND ? this.#agyDesktopSnapshot()?.reason ?? "Antigravity Desktop 不可用"
               : "未知的 agent 类型",
           );
         }
@@ -7326,6 +7488,10 @@ export class HostService {
       if (resumeKind === AGY_KIND && !this.#agy?.isReady()) {
         const current = requireLaunch(AGY_KIND);
         await this.#ensureAgyReady(() => { try { current(); return true; } catch { return false; } });
+      }
+      if (resumeKind === AGY_DESKTOP_KIND && !this.#agyDesktop?.isReady()) {
+        const current = requireLaunch(AGY_DESKTOP_KIND);
+        await this.#ensureAgyDesktopReady(() => { try { current(); return true; } catch { return false; } });
       }
       if (isKimiKind(resumeKind) && !this.#kimi[resumeKind]?.isReady()) {
         const current = this.#sourceCurrent(resumeKind);
@@ -7359,7 +7525,7 @@ export class HostService {
       for (const backend of this.#backends) {
         if (!backend.isReady() || !allowsAgent(this.#agentView(deviceId), backend.kind)) continue;
         if (resumeKind !== undefined && backend.kind !== resumeKind) continue;
-        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || isKimiKind(backend.kind) || backend.kind === OPENCLAW_KIND || backend.kind === "hermes" || backend.kind === OPENCODE_KIND || backend.kind === AGY_KIND)) continue;
+        if (resumeKind === undefined && (backend.kind === "codexDesktop" || backend.kind === "dshDesktop" || isKimiKind(backend.kind) || backend.kind === OPENCLAW_KIND || backend.kind === "hermes" || backend.kind === OPENCODE_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND)) continue;
         try {
           const requireCurrent = requireLaunch(backend.kind);
           requireCurrent();

@@ -46,6 +46,8 @@ import { signInAgyEnterprise, signOutAgyGoogle, startAgyPersonalLogin, type AgyC
 import { agyEnvironmentKey } from "./agy-credential.js";
 import { queryAgySubscriptionQuota, queryAgySubscriptionQuotaFromTokenSource } from "./agy-usage.js";
 import { AgyRuntime } from "./agy-runtime.js";
+import { AgyDesktopRuntime } from "./agy-desktop-runtime.js";
+import { detectAgyDesktopInstall, disableAgyDesktopPlugin, launchAgyDesktopApp, resolveAgyDesktopPaths } from "./agy-desktop-plugin.js";
 import { agySubmissionFence } from "./agy-submission-fence.js";
 import { OpenClawNativeSettings } from "./openclaw-native-settings.js";
 import { createOpenCodeLocalLauncher, OPENCODE_TUI_ENV_KEYS, prepareOpenCodeTerminalLaunch } from "./opencode-local-launch.js";
@@ -254,6 +256,7 @@ export class DesktopRuntime {
   /** DeepSeek Harness Desktop entry (ADR-0076); its app and backend stay owned by Desktop. */
   #dshDesktopLifecycle: DshDesktopLifecycle | undefined;
   #dshDesktopRuntime: DshRuntime | undefined;
+  #agyDesktopRuntime: AgyDesktopRuntime | undefined;
   /** Host UI open of DeepSeek Desktop (DSH-DESKTOP-09); independent of the Relay connection. */
   #dshDesktopOpening: Promise<void> | undefined;
   #dshDesktopOpenAbort: AbortController | undefined;
@@ -321,8 +324,13 @@ export class DesktopRuntime {
       const keepKimi = this.#legacyKimiEnabled ?? kimi?.kimiCodeEnabled;
       const legacyKimiKind = kimi?.kimiCodeSource === "desktop" ? KIMI_DESKTOP_KIND : KIMI_KIND;
       return { ...(openClaw.url ? { openclaw: true } : {}), ...(keepKimi === undefined ? {} : { [legacyKimiKind]: keepKimi }), ...(this.#legacyDshEnabled ? { dsh: true } : {}), ...(this.#legacyCodexEnabled ? { codex: true } : {}), ...(this.#legacyPiEnabled ? { pi: true } : {}), ...(this.#legacyClaudeEnabled ? { claude: true } : {}) };
-    }, kind => kind !== "agy" || !this.#qa), snapshot => {
+    }, kind => (kind !== "agy" && kind !== "agyDesktop") || !this.#qa), snapshot => {
       if (!snapshot.agents.some(row => row.kind === "dshDesktop" && row.enabled)) this.#cancelDshDesktopOpen();
+      if (!snapshot.agents.some(row => row.kind === "agyDesktop" && row.enabled)) {
+        this.#agyDesktopRuntime = undefined;
+        this.#emit({ event: "agyDesktop", status: null });
+        if (!this.#qa) void disableAgyDesktopPlugin(resolveAgyDesktopPaths()).catch(() => {});
+      }
       if (!this.#agentEnablement.allows("claude")) this.#claudeIntegrationAbort?.abort();
       if (this.#poll) this.#prepareClaudeIntegration();
       this.#reconcileCodexRouting(snapshot.agents.some(row => (row.kind === "codex" || row.kind === "codexDesktop") && row.enabled));
@@ -556,6 +564,7 @@ export class DesktopRuntime {
     return {
       source, authMethod, gcpProject, gcpLocation, requiredVersion: AGY_VERSION,
       installed: await this.#refreshAgyInstalled(),
+      desktopInstalled: !this.#qa && (await detectAgyDesktopInstall()).installed,
       accounts,
       activeAccountId: this.#agyActiveAccountId,
     };
@@ -1579,6 +1588,26 @@ export class DesktopRuntime {
             }
             return openAgyProfile(this.#stateDir, signal, { auth: this.#agyAuthConfig(), instanceId: this.#agyInstanceId() });
           }, hostId, agySubmissionFence(this.#stateDir)),
+          createAgyDesktopRuntime: () => {
+            const rt = new AgyDesktopRuntime({
+              stateDir: this.#stateDir,
+              hasRemoteDevice: () => service.hasConnectedAgyDesktopDevice(),
+              log: line => this.log(line),
+            });
+            rt.onStatusChange = nextStatus => {
+              if (this.#desired !== settings || this.#agyDesktopRuntime !== rt || !this.#agentEnablement.allows("agyDesktop")) return;
+              this.#emit({ event: "agyDesktop", status: nextStatus });
+              service.announceAgyDesktopStatus();
+            };
+            this.#agyDesktopRuntime = rt;
+            queueMicrotask(() => {
+              if (this.#agyDesktopRuntime === rt && this.#agentEnablement.allows("agyDesktop")) {
+                this.#emit({ event: "agyDesktop", status: rt.status() });
+              }
+            });
+            return rt;
+          },
+          agyDesktopStatus: () => this.#agyDesktopRuntime?.status(),
         } : {}),
         ...(this.#qa ? {} : { createKimiCodeRuntime, kimiCodeDesktopSupported: supportsKimiDesktop, openClawLauncher: createOpenClawLocalLauncher(),
           createOpenCodeConnection: () => new OpenCodeServiceConnection({ launcher: createOpenCodeLocalLauncher() }) }),
@@ -2048,6 +2077,20 @@ export class DesktopRuntime {
         locality: "local",
         ownedProcess: false,
         canTerminate: codexDesktopPid !== null,
+        canRestart: false,
+      });
+    }
+    if (this.#agyDesktopRuntime?.status().state === "attached") {
+      const agyDesktopPid = this.#agyDesktopRuntime.sidecarPid();
+      services.push({
+        id: "service:agyDesktop",
+        agentKind: "agyDesktop",
+        label: "Antigravity Desktop",
+        pid: agyDesktopPid,
+        status: "attached",
+        locality: "local",
+        ownedProcess: false,
+        canTerminate: false,
         canRestart: false,
       });
     }
@@ -2839,7 +2882,10 @@ export class DesktopRuntime {
   #providerCurrent(kind: AgentKind): () => boolean {
     const lease = this.#agentEnablement.lease(kind);
     const desktop = kind === "codex" ? this.#agentEnablement.lease("codexDesktop")
-      : kind === "dsh" ? this.#agentEnablement.lease("dshDesktop") : kind === KIMI_KIND ? this.#agentEnablement.lease(KIMI_DESKTOP_KIND) : undefined;
+      : kind === "dsh" ? this.#agentEnablement.lease("dshDesktop")
+      : kind === KIMI_KIND ? this.#agentEnablement.lease(KIMI_DESKTOP_KIND)
+      : kind === "agy" ? this.#agentEnablement.lease("agyDesktop")
+      : undefined;
     return () => lease?.isCurrent() === true || desktop?.isCurrent() === true;
   }
 
@@ -2876,7 +2922,7 @@ export class DesktopRuntime {
 
   async openAgent(kind: string, mode = "setup", cwd?: string): Promise<void> {
     const startLocal = kind === "agy" || kind === "opencode" || kind === "openclaw" || kind === "hermes";
-    if (this.#qa && (kind === "codexDesktop" || kind === "dshDesktop" || kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND || startLocal)) throw new Error("QA Host 不打开正式 Agent 会话");
+    if (this.#qa && (kind === "codexDesktop" || kind === "dshDesktop" || kind === "agyDesktop" || kind === KIMI_KIND || kind === KIMI_DESKTOP_KIND || startLocal)) throw new Error("QA Host 不打开正式 Agent 会话");
     const source = AgentKindSchema.safeParse(kind);
     if (source.success) await this.#requireAgentEnabled(source.data);
     const lease = source.success ? this.#agentEnablement.lease(source.data) : undefined;
@@ -2955,6 +3001,16 @@ export class DesktopRuntime {
       this.#openDshDesktop();
       return;
     }
+    if (kind === "agyDesktop") {
+      if (mode !== "setup") throw new Error("未知打开方式");
+      requireCurrent();
+      if (this.#agyDesktopRuntime) {
+        await this.#agyDesktopRuntime.openDesktopApp();
+      } else {
+        await launchAgyDesktopApp(lease?.signal ? { signal: lease.signal } : undefined);
+      }
+      return;
+    }
     if (kind === "claude") {
       const workingDirectory = await terminalWorkspace(cwd);
       await this.#claudeLauncher().launch({ cwd: workingDirectory, launchId: randomUUID(), setup: mode === "setup", requireCurrent });
@@ -3009,6 +3065,8 @@ export class DesktopRuntime {
     const codexRuntime = this.#codexRuntime; this.#codexRuntime = undefined;
     const dsh = this.#dshRuntime; this.#dshRuntime = undefined;
     const dshDesktop = this.#dshDesktopRuntime; this.#dshDesktopRuntime = undefined;
+    this.#agyDesktopRuntime = undefined;
+    this.#emit({ event: "agyDesktop", status: null });
     const desktopStopped = desktopLifecycle?.stop().catch(error => this.log(String(error)));
     this.#lastStatus = "";
     this.#lastCodexDesktopRecovery = undefined;

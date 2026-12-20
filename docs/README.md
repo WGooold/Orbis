@@ -6,6 +6,7 @@ This directory is organized by authority and maintenance horizon. The root `READ
 
 ## Current references
 
+- [ADR-0121](adr/0121-antigravity-desktop-plugin-bridge-and-twin-integration.md)：Antigravity Desktop 原生全局插件（`Sidecar + Hooks`）桥接与对称双生会话 `agyDesktop` 接入；对齐 `codexDesktop` 的目录发现、实时轨迹投影、Steer 插话、忙时排队、远程停止、工具权限审批、`ask_question` 交互问卷、子代理库存与只退视图语义。
 - [ADR-0104](adr/0104-host-memory-footprint-and-tray-resources.md)：桌面端后台常驻内存收敛与托盘资源占用菜单（HOST-MEM-01–04、HOST-TRAY-RES-01）；托盘隐藏卸载 `QQuickWindow` 与跨屏恢复守护、`NeuSurface` 九宫格柔影图集、Node 桥接进程级堆上限与 Claude 超长行锚点保护、以及三端兼容的托盘右键资源子菜单已合入并通过本机自动验证，未部署，待用户验收。
 - [ADR-0114](adr/0114-bot-autonomous-control-and-workbench-decoupling.md)：Orbis Bot 自主掌控原则与极简基建架构；拆除封闭式 Grant / Delivery / TaskContract 状态机，工作台展示与结项/合入解耦，失效会话自主恢复，保留目录边界、审批委托与无重复执行防线。
 - [ADR-0113](adr/0113-release-critical-path-and-build-isolation.md)：发版关键路径与构建隔离（CI-PERF-11–21）；同提交复用、动态分片、制品续传、Relay 裁剪、原生编译缓存、发布计时及回退。

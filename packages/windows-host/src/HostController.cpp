@@ -577,6 +577,7 @@ void HostController::finishBridge(int code) {
     m_preparations.clear();
     m_settled.clear(); m_resumePending = false; m_relaySelectionPending = false; clearRunningFacts();
     m_codexDesktop.clear();
+    m_agyDesktop.clear();
     m_dshDesktopOpen = "idle";
     m_claudeInstalled = false;
     m_claudeCompatible = false;
@@ -780,7 +781,7 @@ void HostController::resumeAfterChange() {
 }
 void HostController::clearRunningFacts() {
     // Desktop connections belong to this Host run; their lifecycles report again on the next start.
-    m_backends.clear(); m_activeAgentSessions.clear(); m_runtimeCount = 0; m_codexDesktop.clear(); m_dshDesktop.clear(); m_kimiCodeState.clear(); m_kimiCodeDesktopState.clear();
+    m_backends.clear(); m_activeAgentSessions.clear(); m_runtimeCount = 0; m_codexDesktop.clear(); m_dshDesktop.clear(); m_agyDesktop.clear(); m_kimiCodeState.clear(); m_kimiCodeDesktopState.clear();
     m_openClawConnection.clear();
     if (!m_openClawNative.isEmpty()) { m_openClawNative.clear(); emit openClawNativeChanged(); }
     // 终端 Codex 与 DeepSeek 后端的准备属于这一次运行：停了就不再有“正在准备”。
@@ -968,6 +969,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
         }
         // Codex Desktop app-server 的接入分档（ADR-0022）：分档真的变了才会到这条事件。
         else if (event == "codexDesktop") { m_codexDesktop = line.value("status").toObject().toVariantMap(); }
+        else if (event == "agyDesktop") { m_agyDesktop = line.value("status").toObject().toVariantMap(); }
         else if (event == "geminiMcp") { applyGeminiMcpStatus(line.value("status").toObject()); }
         // HOST-PREP-01/04/05：Agent 后端与插件登记在后台准备（Codex 可能要下配套包，Claude 要跑插件命令，
         // DeepSeek 要起本地服务）。它们只影响对应 Agent 何时可用，中继连接与手机早已就绪，
@@ -1590,6 +1592,7 @@ void HostController::finishAgySetup(const QJsonObject &info, const QString &veri
         m_agySetup.remove("loginCancelling");
     }
     if (info.contains("installed")) m_agySetup.insert("installed", info.value("installed").toBool());
+    if (info.contains("desktopInstalled")) m_agySetup.insert("desktopInstalled", info.value("desktopInstalled").toBool());
     if (info.contains("accounts") && info.value("accounts").isArray()) m_agySetup.insert("accounts", info.value("accounts").toArray().toVariantList());
     if (info.contains("activeAccountId")) m_agySetup.insert("activeAccountId", info.value("activeAccountId").toString());
     if (source == "none" || source == "environment" || source == "unsupported") {
@@ -3104,7 +3107,7 @@ QString HostController::diagnostics() const {
         for (const auto &key : {"path", "entry", "error", "installations", "copies"}) agent.remove(key);
         agents.append(agent);
     }
-    QJsonObject result{{"version", version()}, {"state", m_state}, {"activated", activated()}, {"devices", m_devices.size()}, {"agents", agents}, {"codexDesktop", QJsonObject::fromVariantMap(m_codexDesktop)}, {"dshDesktop", QJsonObject::fromVariantMap(m_dshDesktop)}, {"logs", QJsonArray::fromStringList(m_logs.snapshot())}};
+    QJsonObject result{{"version", version()}, {"state", m_state}, {"activated", activated()}, {"devices", m_devices.size()}, {"agents", agents}, {"codexDesktop", QJsonObject::fromVariantMap(m_codexDesktop)}, {"dshDesktop", QJsonObject::fromVariantMap(m_dshDesktop)}, {"agyDesktop", QJsonObject::fromVariantMap(m_agyDesktop)}, {"logs", QJsonArray::fromStringList(m_logs.snapshot())}};
     return QString::fromUtf8(QJsonDocument(result).toJson());
 }
 void HostController::copyDiagnostics() { QApplication::clipboard()->setText(diagnostics()); setMessage("脱敏诊断信息已复制"); }
