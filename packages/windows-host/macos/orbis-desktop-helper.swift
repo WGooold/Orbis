@@ -2605,17 +2605,26 @@ private final class HelperServer: @unchecked Sendable {
         let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif"]
         guard imageExts.contains(ext) else { return nil }
         guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
-        let thumbOpts: [CFString: Any] = [
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
+        var maxDim = max(
+            (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0,
+            (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        )
+        if maxDim <= 0, let rawCg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            maxDim = max(rawCg.width, rawCg.height)
+        }
+        var thumbOpts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
         ]
+        if maxDim > 0 {
+            thumbOpts[kCGImageSourceThumbnailMaxPixelSize] = maxDim
+        }
         let orientedCg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
             ?? CGImageSourceCreateImageAtIndex(src, 0, nil)
         guard let cgImage = orientedCg, cgImage.width > 0, cgImage.height > 0 else { return nil }
-
-        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-        let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
 
         var pngData: Data?
         if ext == "png" && orientation == 1 {
@@ -2686,9 +2695,7 @@ private final class HelperServer: @unchecked Sendable {
                 let pb = NSPasteboard.general
                 pb.clearContents()
                 if pasteMode == "path_text" {
-                    let formatted = urls.count == 1
-                        ? urls[0].path
-                        : urls.map { Self.shellQuotePathIfNeeded($0.path) }.joined(separator: " ")
+                    let formatted = urls.map { Self.shellQuotePathIfNeeded($0.path) }.joined(separator: " ")
                     return pb.setString(formatted, forType: .string)
                 }
                 if let img = preDecodedImage, !Self.isTerminalOrFinderFrontmost() {
@@ -2697,7 +2704,12 @@ private final class HelperServer: @unchecked Sendable {
                     if let tiff = img.tiff {
                         item.setData(tiff, forType: .tiff)
                     }
-                    return pb.writeObjects([item])
+                    let ok = pb.writeObjects([item])
+                    if ok {
+                        pb.addTypes([.fileURL], owner: nil)
+                        (urls[0] as NSURL).write(to: pb)
+                    }
+                    return ok
                 }
                 return pb.writeObjects(urls.map { $0 as NSURL })
             }

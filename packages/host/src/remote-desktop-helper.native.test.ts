@@ -94,8 +94,10 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
       );
       const pngPath = join(tempDir, "tiny.png");
       const docPath = join(tempDir, "notes.txt");
+      const spacedDocPath = join(tempDir, "my notes.txt");
       await writeFile(pngPath, tinyPng);
       await writeFile(docPath, "hello remote desktop input", "utf8");
+      await writeFile(spacedDocPath, "spaced file path check", "utf8");
 
       const imgRes = await client.clipboard({
         action: "write_files",
@@ -115,6 +117,15 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
       expect(pathRes.pasted).toBe(false);
       const readBack = await client.clipboard({ action: "read" });
       expect(readBack.text).toBe(docPath);
+
+      await client.clipboard({
+        action: "write_files",
+        paths: [spacedDocPath],
+        paste: false,
+        pasteMode: "path_text",
+      });
+      const spacedReadBack = await client.clipboard({ action: "read" });
+      expect(spacedReadBack.text).toBe(`'${spacedDocPath}'`);
     } finally {
       if (typeof priorClip.text === "string" && priorClip.text.length > 0) {
         await client.clipboard({ action: "write", text: priorClip.text }).catch(() => {});

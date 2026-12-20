@@ -1129,6 +1129,24 @@ internal fun RemoteDesktopScreen(
                     inlineBanner = L10n.tr("无法读取所选文件")
                     return@launch
                 }
+                // System PhotoPicker / DocumentsUI pauses & stops MainActivity while open; wait for
+                // Activity resume and RemoteDesktop session re-establishment before streaming chunks.
+                val resumeDeadline = System.currentTimeMillis() + 12_000L
+                while (System.currentTimeMillis() < resumeDeadline) {
+                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                        controller.onScreenStarted()
+                    }
+                    val snap = controller.uiState.value
+                    if (snap.userRequestedViewOnly || snap.hostState?.policy?.allowInput == false) {
+                        break
+                    }
+                    if (snap.sessionId != null && snap.controlEnabled &&
+                        (snap.streaming || snap.hostState?.activeSessionId == snap.sessionId)
+                    ) {
+                        break
+                    }
+                    delay(120L)
+                }
                 controller.sendFilesToRemoteInput(staged, pasteMode = pasteMode) { res ->
                     res.onSuccess { paths ->
                         inlineBanner = null
@@ -5246,6 +5264,7 @@ private fun RemoteDesktopInputModeHeader(
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
         val inlineBadge = maxWidth >= 520.dp
+        val compactTabs = darkGlass || maxWidth < 430.dp
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(5.dp),
@@ -5255,14 +5274,14 @@ private fun RemoteDesktopInputModeHeader(
                     .fillMaxWidth()
                     .contentOwnsHorizontalDrag(enabled = true),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (compactTabs) 4.dp else 6.dp),
             ) {
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (compactTabs) 4.dp else 6.dp),
                 ) {
                     listOf(
                         RemoteDesktopInputPanel.PcKeyboard to L10n.tr("电脑键盘"),
@@ -5274,7 +5293,7 @@ private fun RemoteDesktopInputModeHeader(
                             label = title,
                             selected = selected,
                             darkGlass = darkGlass,
-                            compact = darkGlass,
+                            compact = compactTabs,
                             tag = "remote-desktop-tab-${panel.name.lowercase()}",
                             onClick = {
                                 if (panel == RemoteDesktopInputPanel.SystemIme && quickTextMode) {
@@ -5290,7 +5309,7 @@ private fun RemoteDesktopInputModeHeader(
                         label = L10n.tr("快发"),
                         selected = activePanel == RemoteDesktopInputPanel.SystemIme && quickTextMode,
                         darkGlass = darkGlass,
-                        compact = darkGlass,
+                        compact = compactTabs,
                         tag = "remote-desktop-quick-text-toggle",
                         onClick = onToggleQuickTextMode,
                     )
@@ -5299,7 +5318,7 @@ private fun RemoteDesktopInputModeHeader(
                         label = L10n.tr("传图/文件"),
                         selected = fileInputBusy,
                         darkGlass = darkGlass,
-                        compact = darkGlass,
+                        compact = compactTabs,
                         tag = "remote-desktop-header-attach",
                         onClick = onOpenFileInput,
                     )

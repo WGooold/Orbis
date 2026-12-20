@@ -5482,12 +5482,21 @@ final class RemoteDesktopController: ObservableObject {
 
         if isWindowsHost && (ext == "heic" || ext == "heif" || workingMime?.lowercased() == "image/heic" || workingMime?.lowercased() == "image/heif") {
             if let src = CGImageSourceCreateWithURL(item.fileURL as CFURL, nil) {
-                let opts: [CFString: Any] = [
+                let rawImage = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+                let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? rawImage?.width ?? 0
+                let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? rawImage?.height ?? 0
+                let maxDim = max(pw, ph)
+                var opts: [CFString: Any] = [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
                     kCGImageSourceShouldCacheImmediately: true,
                 ]
-                if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) ?? CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                if maxDim > 0 {
+                    opts[kCGImageSourceThumbnailMaxPixelSize] = maxDim
+                }
+                let orientedImage = maxDim > 0 ? CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) : nil
+                if let cg = orientedImage ?? rawImage {
                     let stem = (workingName as NSString).deletingPathExtension
                     let pngName = (stem.isEmpty ? "photo" : stem) + ".png"
                     let outURL = FileManager.default.temporaryDirectory

@@ -1528,6 +1528,58 @@ struct RemoteDesktopTests {
         #expect(clipReq["paste"] as? Bool == true)
         #expect(clipReq["pasteMode"] as? String == "auto")
         #expect(!ctrl.fileInputBusy)
+
+        // Verify Windows Host HEIC -> PNG transcoding preserves full 1:1 pixel dimensions (no 160px thumbnail downscale)
+        ctrl.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "win32",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [],
+            "supportedCodecs": ["h264"],
+            "activeSessionId": sid,
+            "controlEnabled": true,
+            "uploadDirectory": "C:\\Users\\orbis\\Downloads\\Orbis",
+        ])
+        let heicDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orbis-rd-heic-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: heicDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: heicDir) }
+        let heicURL = heicDir.appendingPathComponent("camera_shot.heic")
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let cgCtx = try #require(CGContext(
+            data: nil,
+            width: 1280,
+            height: 960,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        cgCtx.setFillColor(red: 0.15, green: 0.45, blue: 0.80, alpha: 1.0)
+        cgCtx.fill(CGRect(x: 0, y: 0, width: 1280, height: 960))
+        let srcCg = try #require(cgCtx.makeImage())
+        if let heicDest = CGImageDestinationCreateWithURL(heicURL as CFURL, "public.heic" as CFString, 1, nil) {
+            CGImageDestinationAddImage(heicDest, srcCg, nil)
+            if CGImageDestinationFinalize(heicDest) {
+                sentChunks.removeAll()
+                let winPaths: [String] = try await withCheckedThrowingContinuation { cont in
+                    ctrl.sendFilesToRemoteInput(
+                        [RemoteDesktopStagedInputFile(fileURL: heicURL, displayName: "camera_shot.heic", cleanupURLs: [heicURL])],
+                        pasteMode: "auto"
+                    ) { res in
+                        cont.resume(with: res)
+                    }
+                }
+                #expect(winPaths.first?.hasSuffix("camera_shot.png") == true)
+                let uploadedPng = Data(sentChunks.flatMap(\.bytes))
+                let pngSrc = try #require(CGImageSourceCreateWithData(uploadedPng as CFData, nil))
+                let decodedPng = try #require(CGImageSourceCreateImageAtIndex(pngSrc, 0, nil))
+                #expect(decodedPng.width == 1280)
+                #expect(decodedPng.height == 960)
+            }
+        }
         ctrl.stopSession()
     }
 }

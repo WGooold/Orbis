@@ -910,17 +910,25 @@ private struct RemoteDesktopSessionContent: View {
                         accessibilityLabel: L10n.tr("剪贴板"),
                         items: {
                             [
-                                OrbisMenuItem(title: L10n.tr("读取电脑剪贴板"), symbol: "arrow.down.doc") {
+                                OrbisMenuItem(title: L10n.tr("读取电脑剪贴板"), symbol: "arrow.down.doc", identifier: "rd-clipboard-read") {
                                     OrbisHaptics.selectionChanged()
                                     _ = desktop.readHostClipboard()
                                     scheduleHudAutoHide()
                                 },
-                                OrbisMenuItem(title: L10n.tr("发送手机剪贴板"), symbol: "arrow.up.doc") {
+                                OrbisMenuItem(
+                                    title: L10n.tr("发送手机剪贴板"),
+                                    symbol: "arrow.up.doc",
+                                    disabled: !desktop.controlEnabled,
+                                    identifier: "rd-clipboard-write"
+                                ) {
                                     OrbisHaptics.selectionChanged()
                                     _ = desktop.writeHostClipboardFromSystem()
                                     scheduleHudAutoHide()
-                                }
-                            ]
+                                },
+                                OrbisMenuItem(title: "", isDivider: true),
+                            ] + fileInputMenuItems {
+                                scheduleHudAutoHide()
+                            }
                         }
                     ) {
                         Image(systemName: "doc.on.clipboard")
@@ -1102,30 +1110,55 @@ private struct RemoteDesktopSessionContent: View {
         .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
     }
 
-    private func fileInputMenuItems() -> [OrbisMenuItem] {
+    private func fileInputMenuItems(afterSelect: (() -> Void)? = nil) -> [OrbisMenuItem] {
+        let locked = !desktop.controlEnabled || desktop.fileInputBusy
         var items: [OrbisMenuItem] = [
-            OrbisMenuItem(title: L10n.tr("相册图片"), symbol: "photo.on.rectangle") {
+            OrbisMenuItem(
+                title: L10n.tr("相册图片"),
+                symbol: "photo.on.rectangle",
+                disabled: locked,
+                identifier: "rd-file-input-photos"
+            ) {
                 OrbisHaptics.selectionChanged()
+                afterSelect?()
                 pendingFilePasteMode = "auto"
                 photoPickerOpen = true
             },
-            OrbisMenuItem(title: L10n.tr("选择文件"), symbol: "doc") {
+            OrbisMenuItem(
+                title: L10n.tr("选择文件"),
+                symbol: "doc",
+                disabled: locked,
+                identifier: "rd-file-input-files"
+            ) {
                 OrbisHaptics.selectionChanged()
+                afterSelect?()
                 pendingFilePasteMode = "auto"
                 fileImporterOpen = true
             },
         ]
         if UIPasteboard.general.hasImages {
             items.append(
-                OrbisMenuItem(title: L10n.tr("手机剪贴板图片"), symbol: "doc.on.clipboard") {
+                OrbisMenuItem(
+                    title: L10n.tr("手机剪贴板图片"),
+                    symbol: "doc.on.clipboard",
+                    disabled: locked,
+                    identifier: "rd-file-input-clipboard-image"
+                ) {
                     OrbisHaptics.selectionChanged()
+                    afterSelect?()
                     sendPasteboardImageToRemoteInput()
                 }
             )
         }
         items.append(
-            OrbisMenuItem(title: L10n.tr("仅输入文件路径"), symbol: "terminal") {
+            OrbisMenuItem(
+                title: L10n.tr("仅输入文件路径"),
+                symbol: "terminal",
+                disabled: locked,
+                identifier: "rd-file-input-path-only"
+            ) {
                 OrbisHaptics.selectionChanged()
+                afterSelect?()
                 pendingFilePasteMode = "path_text"
                 fileImporterOpen = true
             }
@@ -1211,29 +1244,37 @@ private struct RemoteDesktopSessionContent: View {
     }
 
     private func sendPasteboardImageToRemoteInput() {
-        guard let image = UIPasteboard.general.image,
-              let pngData = image.pngData(),
-              !pngData.isEmpty else {
-            showTransientToast(L10n.tr("手机剪贴板为空"))
-            return
-        }
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("orbis-rd-clipimg-\(UUID().uuidString)", isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let dst = dir.appendingPathComponent("clipboard.png")
-            try pngData.write(to: dst, options: .atomic)
-            desktop.sendFilesToRemoteInput(
-                [RemoteDesktopStagedInputFile(fileURL: dst, displayName: "clipboard.png", mimeType: "image/png", cleanupURLs: [dir])],
-                pasteMode: "auto"
-            ) { res in
-                if case .success = res {
-                    showTransientToast(L10n.tr("已输入到电脑"))
+        Task.detached(priority: .userInitiated) {
+            guard let image = UIPasteboard.general.image,
+                  let pngData = image.pngData(),
+                  !pngData.isEmpty else {
+                await MainActor.run {
+                    showTransientToast(L10n.tr("手机剪贴板为空"))
+                }
+                return
+            }
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("orbis-rd-clipimg-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let dst = dir.appendingPathComponent("clipboard.png")
+                try pngData.write(to: dst, options: .atomic)
+                await MainActor.run {
+                    desktop.sendFilesToRemoteInput(
+                        [RemoteDesktopStagedInputFile(fileURL: dst, displayName: "clipboard.png", mimeType: "image/png", cleanupURLs: [dir])],
+                        pasteMode: "auto"
+                    ) { res in
+                        if case .success = res {
+                            showTransientToast(L10n.tr("已输入到电脑"))
+                        }
+                    }
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: dir)
+                await MainActor.run {
+                    showTransientToast(L10n.tr("文件输入失败"))
                 }
             }
-        } catch {
-            try? FileManager.default.removeItem(at: dir)
-            showTransientToast(L10n.tr("文件输入失败"))
         }
     }
 
@@ -2103,14 +2144,20 @@ private struct RemoteDesktopSessionContent: View {
                         accessibilityLabel: L10n.tr("剪贴板"),
                         items: {
                             [
-                                OrbisMenuItem(title: L10n.tr("读取电脑剪贴板"), symbol: "arrow.down.doc") {
+                                OrbisMenuItem(title: L10n.tr("读取电脑剪贴板"), symbol: "arrow.down.doc", identifier: "rd-clipboard-read") {
                                     OrbisHaptics.selectionChanged()
                                     _ = desktop.readHostClipboard()
                                 },
-                                OrbisMenuItem(title: L10n.tr("发送手机剪贴板"), symbol: "arrow.up.doc") {
+                                OrbisMenuItem(
+                                    title: L10n.tr("发送手机剪贴板"),
+                                    symbol: "arrow.up.doc",
+                                    disabled: !desktop.controlEnabled,
+                                    identifier: "rd-clipboard-write"
+                                ) {
                                     OrbisHaptics.selectionChanged()
                                     _ = desktop.writeHostClipboardFromSystem()
                                 },
+                                OrbisMenuItem(title: "", isDivider: true),
                             ] + fileInputMenuItems()
                         }
                     ) {

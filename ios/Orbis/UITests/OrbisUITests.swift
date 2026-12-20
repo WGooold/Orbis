@@ -7283,4 +7283,293 @@ final class OrbisUITests: XCTestCase {
         saveShot("ios-07-async-card-1-dark", app: darkApp)
     }
 
+    func testRemoteDesktopMobileFileAndImageInputLiveRegression() throws {
+        let qrB64: String
+        if let b64 = ProcessInfo.processInfo.environment["ORBIS_LIVE_PAIRING_QR_B64"], !b64.isEmpty {
+            qrB64 = b64
+        } else if let qr = ProcessInfo.processInfo.environment["ORBIS_LIVE_PAIRING_QR"], !qr.isEmpty {
+            qrB64 = Data(qr.utf8).base64EncodedString()
+        } else {
+            throw XCTSkip("Requires ORBIS_LIVE_PAIRING_QR_B64 live Relay + HostService")
+        }
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_RD_FILE_SHOTS_DIR"] ?? "/tmp/orbis-rd-file-shots"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.45)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview-reset-design", "--preview-reduce-motion"]
+        app.launchEnvironment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] = qrB64
+        app.launchEnvironment["ORBIS_DEBUG_SEED_PASTEBOARD_IMAGE"] = "1"
+        app.launch()
+        defer { app.terminate() }
+
+        // 1. Wait for live pairing & open Remote Desktop
+        let homeRd = app.buttons["home-remote-desktop"]
+        let botRd = app.buttons["orbis-bot-remote-desktop"]
+        let rdEntryDeadline = Date().addingTimeInterval(30)
+        var tappedRd = false
+        while Date() < rdEntryDeadline {
+            if homeRd.exists && homeRd.isHittable {
+                homeRd.tap()
+                tappedRd = true
+                break
+            }
+            if botRd.exists && botRd.isHittable {
+                botRd.tap()
+                tappedRd = true
+                break
+            }
+            let emptyRd = app.buttons["远程桌面"]
+            if emptyRd.exists && emptyRd.isHittable {
+                emptyRd.tap()
+                tappedRd = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        XCTAssertTrue(tappedRd, "配对后首页应展示远程桌面入口按钮")
+
+        let rdView = app.descendants(matching: .any)["remote-desktop-view"].firstMatch
+        XCTAssertTrue(rdView.waitForExistence(timeout: 15), "应进入远程桌面视图")
+        // Allow initial H.264 IDR keyframe & P2P connection to render onto canvas
+        Thread.sleep(forTimeInterval: 2.0)
+
+        func ensureLandscapeHudVisible() {
+            for candidate in [app.buttons["remote-desktop-hud-reveal"], app.buttons["显示工具栏"]] {
+                if candidate.exists && candidate.isHittable {
+                    candidate.tap()
+                    Thread.sleep(forTimeInterval: 0.35)
+                    return
+                }
+            }
+        }
+
+        // 2. Landscape Immersive HUD (default entry orientation on iPhone!)
+        ensureLandscapeHudVisible()
+        let hudClip = app.descendants(matching: .any)["remote-desktop-hud-clipboard"].firstMatch
+        let kbTogglePortrait = app.buttons["remote-desktop-keyboard-toggle"]
+        XCTAssertTrue(
+            hudClip.waitForExistence(timeout: 10) || kbTogglePortrait.waitForExistence(timeout: 3),
+            "远程桌面应展示横屏悬浮 HUD 或竖屏底部工具栏"
+        )
+        saveShot("01-ios-live-desktop-connected", app: app)
+
+        if hudClip.exists {
+            // 2a. Enable Control mode (仅查看 -> 操控; .isToggle exposes Switch in XCUITest)
+            let controlLatch = app.descendants(matching: .any)["remote-desktop-control-latch"].firstMatch
+            if controlLatch.waitForExistence(timeout: 4) {
+                ensureLandscapeHudVisible()
+                hudClip.tap()
+                let menuPhotosRO = app.buttons["rd-file-input-photos"]
+                XCTAssertTrue(menuPhotosRO.waitForExistence(timeout: 5), "横屏 HUD 剪贴板菜单应包含 相册图片")
+                saveShot("02a-ios-landscape-viewonly-clipboard-menu", app: app)
+                // Dismiss menu
+                app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75)).tap()
+                Thread.sleep(forTimeInterval: 0.4)
+
+                // Tap 仅查看 latch to enter Control mode
+                ensureLandscapeHudVisible()
+                if controlLatch.exists && controlLatch.isHittable {
+                    controlLatch.tap()
+                } else if controlLatch.exists {
+                    controlLatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+                }
+                XCTAssertTrue(controlLatch.waitForNonExistence(timeout: 6), "点击仅查看后应进入可操控模式")
+            }
+
+            // 2b. Open Landscape HUD 剪贴板 menu in Control mode -> verify all 4 items are enabled
+            ensureLandscapeHudVisible()
+            if !hudClip.isHittable {
+                let hudKbBtn = app.buttons["remote-desktop-hud-keyboard"]
+                if hudKbBtn.exists { hudKbBtn.swipeLeft() }
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+            hudClip.tap()
+            let menuPhotos = app.buttons["rd-file-input-photos"]
+            let menuFiles = app.buttons["rd-file-input-files"]
+            let menuClipImg = app.buttons["rd-file-input-clipboard-image"]
+            let menuPathOnly = app.buttons["rd-file-input-path-only"]
+            XCTAssertTrue(menuPhotos.waitForExistence(timeout: 5), "横屏 HUD 剪贴板菜单应包含 相册图片")
+            XCTAssertTrue(menuPhotos.isEnabled, "操控模式下 相册图片 应可用")
+            XCTAssertTrue(menuFiles.exists && menuFiles.isEnabled, "操控模式下 选择文件 应可用")
+            XCTAssertTrue(menuClipImg.exists && menuClipImg.isEnabled, "手机剪贴板有图片时 手机剪贴板图片 应可用")
+            XCTAssertTrue(menuPathOnly.exists && menuPathOnly.isEnabled, "操控模式下 仅输入文件路径 应可用")
+            saveShot("02-ios-landscape-hud-clipboard-menu", app: app)
+
+            // 2c. Tap 手机剪贴板图片 -> live binary upload -> Host staging -> macOS NSPasteboard
+            let eventsPath = ProcessInfo.processInfo.environment["ORBIS_RD_EVENTS_FILE"] ?? ""
+            menuClipImg.tap()
+            let pastedToast = app.staticTexts["已输入到电脑"]
+            let uploadDeadline = Date().addingTimeInterval(15)
+            var uploadConfirmed = false
+            while Date() < uploadDeadline {
+                if pastedToast.exists {
+                    uploadConfirmed = true
+                    break
+                }
+                if !eventsPath.isEmpty,
+                   let evTxt = try? String(contentsOfFile: eventsPath, encoding: .utf8),
+                   evTxt.contains("\"write_files\"") {
+                    uploadConfirmed = true
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            XCTAssertTrue(uploadConfirmed, "剪贴板图片应完成二进制流上传并由原生 Helper 写入电脑剪贴板")
+            // Capture immediately while transient toast is visible on screen
+            let toastShot = XCUIScreen.main.screenshot().pngRepresentation
+            try? toastShot.write(to: URL(fileURLWithPath: "\(shotsDir)/03-ios-landscape-clipboard-image-pasted.png"))
+            capture("03-ios-landscape-clipboard-image-pasted", app: app)
+
+            // 2d. Open Landscape dark-glass soft-keyboard strip -> verify 传图/文件 button
+            ensureLandscapeHudVisible()
+            let hudKb = app.buttons["remote-desktop-hud-keyboard"]
+            let fabKb = app.buttons["remote-desktop-fab-keyboard"]
+            if hudKb.exists && hudKb.isHittable {
+                hudKb.tap()
+            } else if fabKb.exists && fabKb.isHittable {
+                fabKb.tap()
+            }
+            let stripAttach = app.descendants(matching: .any)["remote-desktop-strip-attach"].firstMatch
+            let headerAttach = app.descendants(matching: .any)["remote-desktop-header-attach"].firstMatch
+            XCTAssertTrue(
+                stripAttach.waitForExistence(timeout: 6) || headerAttach.waitForExistence(timeout: 3),
+                "横屏暗色玻璃键盘栏应展示 传图/文件 按钮"
+            )
+            saveShot("04-ios-landscape-keyboard-strip-attach", app: app)
+
+            // Close keyboard & switch to Portrait Dock mode
+            let collapseById = app.buttons["remote-desktop-collapse-panel"]
+            let collapseByLabel = app.buttons["收起键盘"]
+            if collapseById.exists && collapseById.isHittable {
+                collapseById.tap()
+                Thread.sleep(forTimeInterval: 0.5)
+            } else if collapseByLabel.exists && collapseByLabel.isHittable {
+                collapseByLabel.tap()
+                Thread.sleep(forTimeInterval: 0.5)
+            }
+            ensureLandscapeHudVisible()
+            let exitFs = app.buttons["remote-desktop-fullscreen-exit"].exists
+                ? app.buttons["remote-desktop-fullscreen-exit"]
+                : app.buttons["退出全屏"]
+            XCTAssertTrue(exitFs.waitForExistence(timeout: 5), "收起键盘并展开工具栏后应展示退出全屏按钮")
+            if !exitFs.isHittable {
+                hudClip.swipeLeft()
+                Thread.sleep(forTimeInterval: 0.35)
+            }
+            exitFs.tap()
+            XCUIDevice.shared.orientation = .portrait
+            Thread.sleep(forTimeInterval: 1.0)
+        }
+
+        // Ensure control mode is also enabled if we started in portrait
+        let portraitLatch = app.descendants(matching: .any)["remote-desktop-control-latch"].firstMatch
+        if portraitLatch.exists && portraitLatch.isHittable {
+            portraitLatch.tap()
+            _ = portraitLatch.waitForNonExistence(timeout: 5)
+        }
+
+        // 3. Portrait Dock verification
+        let kbToggle = app.buttons["remote-desktop-keyboard-toggle"]
+        XCTAssertTrue(kbToggle.waitForExistence(timeout: 12), "切换到竖屏后底部栏应展示键盘按钮")
+        saveShot("05-ios-portrait-dock", app: app)
+
+        // 4. Open Portrait soft-keyboard strip -> verify 传图/文件 button & menu
+        kbToggle.tap()
+        let pStripAttach = app.descendants(matching: .any)["remote-desktop-strip-attach"].firstMatch
+        let pHeaderAttach = app.descendants(matching: .any)["remote-desktop-header-attach"].firstMatch
+        XCTAssertTrue(
+            pStripAttach.waitForExistence(timeout: 6) || pHeaderAttach.waitForExistence(timeout: 3),
+            "竖屏键盘输入栏应展示 传图/文件 按钮"
+        )
+        saveShot("06-ios-portrait-soft-keyboard-attach", app: app)
+
+        // 5. Toggle 快发 quick-text bar -> verify + button (remote-desktop-input-attach / 34x34 输入图片或文件)
+        let quickToggle = app.buttons["remote-desktop-quick-text-toggle"].firstMatch
+        XCTAssertTrue(quickToggle.waitForExistence(timeout: 5))
+        quickToggle.tap()
+        Thread.sleep(forTimeInterval: 0.5)
+        let attachButtons = app.buttons.matching(NSPredicate(format: "identifier == 'remote-desktop-input-attach' OR label == '输入图片或文件'"))
+        var resolvedPlus: XCUIElement?
+        let plusDeadline = Date().addingTimeInterval(5)
+        while Date() < plusDeadline && resolvedPlus == nil {
+            for i in 0..<attachButtons.count {
+                let candidate = attachButtons.element(boundBy: i)
+                if candidate.exists && candidate.frame.width > 20 && candidate.frame.width <= 44 {
+                    resolvedPlus = candidate
+                    break
+                }
+            }
+            if resolvedPlus == nil { Thread.sleep(forTimeInterval: 0.15) }
+        }
+        let plusAttach = try XCTUnwrap(resolvedPlus, "快捷文字输入栏左侧应展示 + 按钮")
+        saveShot("07-ios-portrait-quick-text-plus-bar", app: app)
+
+        // 6. Tap + -> verify menu -> tap 相册图片 -> select real photo in iOS PHPickerViewController
+        plusAttach.tap()
+        XCTAssertTrue(app.buttons["rd-file-input-photos"].waitForExistence(timeout: 5))
+        saveShot("08-ios-portrait-plus-menu-open", app: app)
+        app.buttons["rd-file-input-photos"].tap()
+        Thread.sleep(forTimeInterval: 1.8)
+        saveShot("09-ios-photos-picker-sheet", app: app)
+
+        var tappedPhoto = false
+        let pickerImages = app.images
+        if pickerImages.count > 0 {
+            for idx in 0..<min(pickerImages.count, 8) {
+                let img = pickerImages.element(boundBy: idx)
+                if img.exists && img.isHittable && img.frame.height > 55 {
+                    img.tap()
+                    tappedPhoto = true
+                    break
+                }
+            }
+        }
+        if !tappedPhoto {
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.18, dy: 0.42)).tap()
+        }
+        Thread.sleep(forTimeInterval: 0.7)
+        var submittedPicker = false
+        for confirmTitle in ["添加", "Add", "完成", "Done"] {
+            let btn = app.buttons[confirmTitle].firstMatch
+            if btn.exists && btn.isEnabled {
+                btn.tap()
+                submittedPicker = true
+                break
+            }
+        }
+        if !submittedPicker {
+            for cancelTitle in ["取消", "Cancel", "关闭", "Close"] {
+                let btn = app.buttons[cancelTitle].firstMatch
+                if btn.exists {
+                    btn.tap()
+                    break
+                }
+            }
+        }
+        Thread.sleep(forTimeInterval: 2.2)
+        if !plusAttach.isHittable {
+            app.swipeDown()
+            Thread.sleep(forTimeInterval: 0.8)
+        }
+        saveShot("10-ios-after-photo-picker-upload", app: app)
+
+        // 7. Tap + -> 选择文件 (.fileImporter) -> verify UIDocumentPicker sheet
+        if plusAttach.exists && plusAttach.isHittable {
+            plusAttach.tap()
+            if app.buttons["rd-file-input-files"].waitForExistence(timeout: 5) {
+                app.buttons["rd-file-input-files"].tap()
+                Thread.sleep(forTimeInterval: 1.8)
+                saveShot("11-ios-file-importer-sheet", app: app)
+            }
+        }
+    }
+
 }

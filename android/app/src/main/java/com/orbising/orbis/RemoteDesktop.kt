@@ -5193,8 +5193,13 @@ internal class RemoteDesktopController(
             }
         }
         val current = mutableUi.value
-        val sid = current.sessionId
-        if (sid == null || !isReady() || !current.controlEnabled) {
+        val policyBlocksInput = current.hostState?.policy?.allowInput == false
+        if (userRequestedViewOnly || policyBlocksInput || (!screenOpen && (current.sessionId == null || !isReady() || !current.controlEnabled))) {
+            scope.launch(ioDispatcher) { cleanupStaged() }
+            onResult(Result.failure(IllegalStateException(L10n.tr("请先开启操控模式"))))
+            return
+        }
+        if (!screenOpen && !current.controlEnabled) {
             scope.launch(ioDispatcher) { cleanupStaged() }
             onResult(Result.failure(IllegalStateException(L10n.tr("请先开启操控模式"))))
             return
@@ -5220,6 +5225,27 @@ internal class RemoteDesktopController(
         val job = scope.launch(ioDispatcher) {
             val verifiedPaths = ArrayList<String>(bounded.size)
             try {
+                var sid = mutableUi.value.sessionId
+                if (sid == null || !isReady() || !mutableUi.value.controlEnabled) {
+                    val waitDeadline = System.currentTimeMillis() + 12_000L
+                    while (isActive && System.currentTimeMillis() < waitDeadline) {
+                        if (userRequestedViewOnly || mutableUi.value.hostState?.policy?.allowInput == false) {
+                            throw IllegalStateException(L10n.tr("请先开启操控模式"))
+                        }
+                        if (isReady() && mutableUi.value.sessionId == null && screenOpen) {
+                            startOrResumeSession()
+                        }
+                        val live = mutableUi.value
+                        if (isReady() && live.sessionId != null && live.controlEnabled) {
+                            sid = live.sessionId
+                            break
+                        }
+                        delay(100L)
+                    }
+                }
+                if (sid == null || !isReady() || !mutableUi.value.controlEnabled) {
+                    throw IllegalStateException(L10n.tr("请先开启操控模式"))
+                }
                 data class PreparedItem(
                     val staged: RemoteDesktopStagedInputFile,
                     val size: Long,
