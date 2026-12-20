@@ -1,4 +1,4 @@
-import { readFile, realpath, rm } from "node:fs/promises";
+import { readFile, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   botSkillTargetId,
@@ -203,6 +203,7 @@ export class ExtensionManager {
   readonly #listeners = new Set<(snapshot: AgentExtensionsSnapshot) => void>();
   #queue: Promise<void> = Promise.resolve();
   #cachedLedger: StoredLedger | undefined;
+  #cachedLedgerSig: string | undefined;
 
   constructor(
     stateDir: string,
@@ -245,10 +246,15 @@ export class ExtensionManager {
   }
 
   async #loadLedger(): Promise<StoredLedger> {
-    if (this.#cachedLedger) return this.#cachedLedger;
     const file = this.#ledgerPath();
-    if (!(await pathExists(file))) {
+    const st = await stat(file).catch(() => undefined);
+    const sig = st ? `${st.mtimeMs}:${st.size}` : "missing";
+    if (this.#cachedLedger && this.#cachedLedgerSig === sig) {
+      return this.#cachedLedger;
+    }
+    if (!st) {
       this.#cachedLedger = emptyLedger();
+      this.#cachedLedgerSig = "missing";
       return this.#cachedLedger;
     }
     const parsed = JSON.parse(await readFile(file, "utf8")) as Partial<StoredLedger>;
@@ -270,12 +276,16 @@ export class ExtensionManager {
       mcpServers: parsed.mcpServers && typeof parsed.mcpServers === "object" ? { ...parsed.mcpServers } : {},
       skills: parsed.skills && typeof parsed.skills === "object" ? { ...parsed.skills } : {},
     };
+    this.#cachedLedgerSig = sig;
     return this.#cachedLedger;
   }
 
   async #saveLedger(ledger: StoredLedger): Promise<void> {
+    const file = this.#ledgerPath();
     this.#cachedLedger = ledger;
-    await atomicWriteText(this.#ledgerPath(), `${JSON.stringify(ledger, null, 2)}\n`, 0o600);
+    await atomicWriteText(file, `${JSON.stringify(ledger, null, 2)}\n`, 0o600);
+    const st = await stat(file).catch(() => undefined);
+    this.#cachedLedgerSig = st ? `${st.mtimeMs}:${st.size}` : undefined;
   }
 
   #resolveMcpOrigin(server: StoredMcpServer): AgentExtensionOrigin {
