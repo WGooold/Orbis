@@ -270,7 +270,7 @@ private slots:
         adminEvent("active", true); // The user cancelled before this grant reached Qt.
         QCOMPARE(controller.geminiMcpAdminState(), QString("error"));
         QVERIFY(!adminToggle->property("powered").toBool());
-        QVERIFY(adminLabel->property("text").toString().contains("已暂停"));
+        QVERIFY(adminLabel->property("text").toString().contains("普通权限"));
         QVERIFY(adminLabel->property("text").toString().contains("已取消"));
         QVERIFY(standardBtn->isVisible());
         QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled", false).toBool());

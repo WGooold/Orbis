@@ -656,6 +656,7 @@ async function searchFilesAndContents(opts: {
   const matches: string[] = [];
   const contentMatches: ContentMatch[] = [];
   const queue: string[] = [opts.root];
+  let scanned = 0;
 
   while (
     queue.length > 0 &&
@@ -663,6 +664,10 @@ async function searchFilesAndContents(opts: {
     contentMatches.length < opts.maxResults
   ) {
     signal?.throwIfAborted();
+    if ((++scanned & 63) === 0) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      signal?.throwIfAborted();
+    }
     const dir = queue.shift()!;
     let entries;
     try {
@@ -672,6 +677,10 @@ async function searchFilesAndContents(opts: {
     }
     for (const entry of entries) {
       signal?.throwIfAborted();
+      if ((++scanned & 63) === 0) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        signal?.throwIfAborted();
+      }
       if (matches.length >= opts.maxResults && contentMatches.length >= opts.maxResults) break;
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {

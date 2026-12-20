@@ -4,13 +4,13 @@ import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
 import { isAdministrator, type AdminEndpoint } from "./admin-launch.js";
-import type { CleanupStatus } from "./admin-channel.js";
+import { DEFAULT_ADMIN_LEASE_MS, type CleanupStatus } from "./admin-channel.js";
 import { LocalMcpTools, MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
 
 const isEntry = process.argv[1] === fileURLToPath(import.meta.url);
 
 /** No listener, reconnect or alternate transport. Authenticate the Host before sending the ticket. */
-export async function connectWorker(endpoint: AdminEndpoint, leaseMs = 20_000): Promise<void> {
+export async function connectWorker(endpoint: AdminEndpoint, leaseMs = DEFAULT_ADMIN_LEASE_MS): Promise<void> {
   if (!Number.isInteger(endpoint.port) || endpoint.port < 1 || endpoint.port > 65535) throw new Error("Invalid IPC port");
   const flags = process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   const ticketFile = await open(endpoint.ticketPath, flags);
@@ -23,7 +23,7 @@ export async function connectWorker(endpoint: AdminEndpoint, leaseMs = 20_000): 
   const options = {
     ca: endpoint.cert, servername: "localhost", rejectUnauthorized: true,
     headers: { authorization: `Bearer ${ticket.toString()}` },
-    perMessageDeflate: false, handshakeTimeout: 5_000, maxPayload: 5 * 1024 * 1024,
+    perMessageDeflate: false, handshakeTimeout: 5_000, maxPayload: 64 * 1024 * 1024,
   };
   const socket = new WebSocket(`wss://127.0.0.1:${endpoint.port}`, options);
   const lifetime = new AbortController();
@@ -64,6 +64,7 @@ export async function connectWorker(endpoint: AdminEndpoint, leaseMs = 20_000): 
     socket.on("error", () => shutdown());
     socket.on("message", async raw => {
       if (lifetime.signal.aborted) return;
+      lease.refresh();
       try {
         const request = JSON.parse(raw.toString());
         if (request.stop === true) return shutdown(true);
