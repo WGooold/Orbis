@@ -695,6 +695,7 @@ private struct NavigationRoot: View, Equatable {
             }
         }, onSelection: { _ in }, onBack: back, onDirectory: {}, onSettings: { push(.status) },
                  onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
+                 onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } },
                  onOpenRuntime: { hostId, runtime in
                      store.selectHost(hostId)
                      openRuntime(runtime)
@@ -819,6 +820,7 @@ private struct NavigationRoot: View, Equatable {
                  onDirectory: { if navigation.pages.isEmpty { setDrawer(true) } else { setDrawer(!drawerOpen) } },
                  onSettings: { selectRoot(.settings) },
                  onDownloads: { if navigation.pages.last != .downloads { push(.downloads) } },
+                 onRemoteDesktop: { if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } },
                  onOpenRuntime: { hostId, runtime in
                      store.selectHost(hostId)
                      openRuntime(runtime)
@@ -840,7 +842,8 @@ private struct NavigationRoot: View, Equatable {
                 onOpenRuntime: { rt in setDrawer(false); openRuntime(rt) },
                 onOpenSessions: { setDrawer(false); push(.sessions) },
                 onOpenProviders: { setDrawer(false); push(.providers) },
-                onOpenSettings: { setDrawer(false); push(.status) }
+                onOpenSettings: { setDrawer(false); push(.status) },
+                onOpenRemoteDesktop: { setDrawer(false); if navigation.pages.last != .remoteDesktop { push(.remoteDesktop) } }
             )
         } else {
             SessionDrawerView(store: store, updates: store.directoryUpdates, renderedState: directoryState, state: $directoryState, onClose: { setDrawer(false) },
@@ -1224,7 +1227,8 @@ struct HomeView: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.store === rhs.store && lhs.draftOpen == rhs.draftOpen && lhs.draftCwd == rhs.draftCwd &&
             lhs.draftCloseRequest == rhs.draftCloseRequest && lhs.pageCovered == rhs.pageCovered &&
-            (lhs.onBack == nil) == (rhs.onBack == nil)
+            (lhs.onBack == nil) == (rhs.onBack == nil) &&
+            (lhs.onRemoteDesktop == nil) == (rhs.onRemoteDesktop == nil)
     }
 
     @EnvironmentObject private var overlay: OrbisOverlay
@@ -1265,6 +1269,7 @@ struct HomeView: View, Equatable {
     let onDirectory: () -> Void
     let onSettings: () -> Void
     let onDownloads: () -> Void
+    var onRemoteDesktop: (() -> Void)? = nil
     let onOpenRuntime: (String, RuntimeSummary) -> Void
 
     // Only gesture hit testing reads the moving origin. Updating it must not invalidate
@@ -1307,6 +1312,11 @@ struct HomeView: View, Equatable {
             OrbisSelectionToolbar(selecting: selecting) { progress in
                 HStack(spacing: 8) {
                     ExternalImportInboxButton()
+                    if store.supportsRemoteDesktop, let onRemoteDesktop {
+                        OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面"), action: onRemoteDesktop)
+                            .offset(x: 24 * progress)
+                            .accessibilityIdentifier("home-remote-desktop")
+                    }
                     OrbisIconButton(symbol: "arrow.down.to.line", label: L10n.tr("下载"), action: onDownloads)
                         .offset(x: 24 * progress).accessibilityIdentifier("home-downloads")
                     OrbisIconButton(symbol: draftOpen ? "xmark" : "plus", label: draftOpen ? L10n.tr("收起新会话") : L10n.tr("新建会话"), morphFrom: "plus", action: onDraft)
@@ -1359,6 +1369,7 @@ struct HomeView: View, Equatable {
                 onExitSelection: { selectedRuntimeIds = [] },
                 onDirectory: onDirectory,
                 onDownloads: onDownloads,
+                onRemoteDesktop: store.supportsRemoteDesktop ? onRemoteDesktop : nil,
                 onDraft: onDraft,
                 onCloseSelected: closeSelectedRuntimes
             ))
@@ -1419,6 +1430,20 @@ struct HomeView: View, Equatable {
                     } else if presentedCards(host).isEmpty {
                         OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("暂无在线会话"))
                             .frame(minHeight: 180).accessibilityIdentifier("home-session-empty")
+                        if store.supportsRemoteDesktop, let onRemoteDesktop {
+                            Button(action: onRemoteDesktop) {
+                                HStack(spacing: 8) {
+                                    OrbisRemoteDesktopGlyph(size: 18)
+                                    OrbisMotionText(L10n.tr("远程桌面"))
+                                }
+                                .font(.orbisBody(.semibold))
+                                .foregroundStyle(OrbisPalette(scheme).accent)
+                                .frame(maxWidth: .infinity, minHeight: 56)
+                                .padding(.horizontal, 16)
+                            }
+                            .buttonStyle(NeuButtonStyle())
+                            .accessibilityIdentifier("home-empty-remote-desktop")
+                        }
                         if onBack == nil {
                             OrbisActionButton(title: L10n.tr("查看会话目录"), symbol: "folder", action: onDirectory)
                         }
@@ -1894,6 +1919,7 @@ private struct HomeSystemToolbarModifier: ViewModifier {
     let onExitSelection: () -> Void
     let onDirectory: () -> Void
     let onDownloads: () -> Void
+    let onRemoteDesktop: (() -> Void)?
     let onDraft: () -> Void
     let onCloseSelected: () -> Void
 
@@ -1922,6 +1948,11 @@ private struct HomeSystemToolbarModifier: ViewModifier {
                                 }
                                 ToolbarItem(placement: .topBarTrailing) { ExternalImportInboxButton(native: true) }
                                     .axisBehavior(.verticalPreferred)
+                                if let onRemoteDesktop {
+                                    ToolbarItem(placement: .topBarTrailing) { remoteDesktopButton(onRemoteDesktop) }
+                                        .axisBehavior(.verticalPreferred)
+                                        .visibilityPriority(.high)
+                                }
                                 ToolbarItem(placement: .topBarTrailing) { downloadsButton }
                                     .axisBehavior(.verticalPreferred)
                                     .visibilityPriority(.high)
@@ -1958,6 +1989,9 @@ private struct HomeSystemToolbarModifier: ViewModifier {
                             ToolbarItem(placement: .topBarLeading) { directoryButton }
                         }
                         ToolbarItem(placement: .topBarTrailing) { ExternalImportInboxButton(native: true) }
+                        if let onRemoteDesktop {
+                            ToolbarItem(placement: .topBarTrailing) { remoteDesktopButton(onRemoteDesktop) }
+                        }
                         ToolbarItem(placement: .topBarTrailing) { downloadsButton }
                         ToolbarItem(placement: .topBarTrailing) { newSessionButton }
                     }
@@ -2012,6 +2046,14 @@ private struct HomeSystemToolbarModifier: ViewModifier {
         }
         .accessibilityIdentifier("home-downloads")
         .accessibilityLabel(L10n.tr("下载"))
+    }
+
+    private func remoteDesktopButton(_ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            OrbisRemoteDesktopGlyph(size: 18)
+        }
+        .accessibilityIdentifier("home-remote-desktop")
+        .accessibilityLabel(L10n.tr("远程桌面"))
     }
 
     private var newSessionButton: some View {

@@ -323,11 +323,11 @@ struct RemoteDesktopTests {
         ])
 
         #expect(store.remoteDesktop.startSession())
-        #expect(!store.remoteDesktop.controlEnabled) // Defaults to View-Only
+        #expect(store.remoteDesktop.controlEnabled) // Defaults to Control-First Priority
         let startMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.start" })
         let sessionId = try #require(startMsg["sessionId"] as? String)
         #expect(isRemoteDesktopTransferId(sessionId))
-        #expect(startMsg["controlEnabled"] as? Bool == false)
+        #expect(startMsg["controlEnabled"] as? Bool == true)
 
         let artifactFrame = try ArtifactChunk(
             runtimeId: remoteDesktopBinaryRuntimeId,
@@ -574,7 +574,14 @@ struct RemoteDesktopTests {
             "activeCodec": "h264",
         ])
 
-        // View-Only blocks input dispatch
+        // Defaults to Control-First Priority; deliberately toggling enters View-Only and blocks input dispatch
+        #expect(store.remoteDesktop.controlEnabled)
+        store.remoteDesktop.toggleControlMode()
+        #expect(!store.remoteDesktop.controlEnabled)
+        #expect(store.remoteDesktop.userRequestedViewOnly)
+        let lockMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.configure" })
+        #expect(lockMsg["controlEnabled"] as? Bool == false)
+
         let sentBefore = transport.sent.count
         store.remoteDesktop.sendText("不应发送")
         #expect(transport.sent.count == sentBefore)
@@ -582,6 +589,7 @@ struct RemoteDesktopTests {
         // Unlock control mode -> sends host.desktop.configure(controlEnabled: true)
         store.remoteDesktop.toggleControlMode()
         #expect(store.remoteDesktop.controlEnabled)
+        #expect(!store.remoteDesktop.userRequestedViewOnly)
         let cfgMsg = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.configure" })
         #expect(cfgMsg["controlEnabled"] as? Bool == true)
 
@@ -655,6 +663,34 @@ struct RemoteDesktopTests {
             "text": "来自电脑的剪贴板 ✨",
         ])
         #expect(localPasteboard == "来自电脑的剪贴板 ✨")
+
+        // Reconnect, stopSession, consumeEnded, and handleDisconnect ALL preserve Control-First Priority
+        store.remoteDesktop.stopSession()
+        #expect(store.remoteDesktop.controlEnabled)
+        #expect(store.remoteDesktop.startSession())
+        let reconnectStart = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.start" })
+        let sid2 = try #require(reconnectStart["sessionId"] as? String)
+        #expect(reconnectStart["controlEnabled"] as? Bool == true)
+
+        await transport.emit([
+            "type": "host.desktop.ended",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": sid2,
+            "reason": "replaced",
+        ])
+        #expect(store.remoteDesktop.controlEnabled)
+
+        // Deliberate View-Only opt-in stays View-Only during active visit reconnect, then resets to Control on exitScreen()
+        store.remoteDesktop.setControlEnabled(false)
+        #expect(!store.remoteDesktop.controlEnabled)
+        #expect(store.remoteDesktop.userRequestedViewOnly)
+        #expect(store.remoteDesktop.startSession())
+        let viewOnlyReconnect = try #require(transport.sent.last { $0["type"] as? String == "host.desktop.start" })
+        #expect(viewOnlyReconnect["controlEnabled"] as? Bool == false)
+
+        store.remoteDesktop.exitScreen()
+        #expect(store.remoteDesktop.controlEnabled)
+        #expect(!store.remoteDesktop.userRequestedViewOnly)
     }
 
     @Test("Encrypts, authenticates, and reassembles ORBU UDP AES-GCM packets")

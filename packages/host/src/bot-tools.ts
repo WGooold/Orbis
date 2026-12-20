@@ -134,7 +134,7 @@ export interface BotForemanToolCallbacks {
   }): Promise<unknown>;
   toggleSkill?(args: { skill: string; enabled: boolean }): Promise<unknown>;
 
-  // 7. Desktop GUI Sensing & Input Control (ADR-0117)
+  // 7. Desktop GUI Sensing & Input Control (ADR-0120)
   desktopListDisplays?(): Promise<unknown>;
   desktopScreenshot?(args: DesktopMcpScreenshotArgs): Promise<DesktopMcpScreenshotOutput | unknown>;
   desktopMouse?(args: DesktopMcpMouseArgs): Promise<unknown>;

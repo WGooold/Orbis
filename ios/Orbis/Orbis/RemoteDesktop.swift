@@ -192,6 +192,7 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
     let activeSessionId: String?
     let activeDisplayId: String?
     let activeCodec: RemoteDesktopCodec?
+    let controlEnabled: Bool?
     let audioEnabled: Bool?
     let transportMode: RemoteDesktopTransportMode?
     let targetBitrateKbps: Int?
@@ -830,7 +831,7 @@ func buildHostDesktopStartMessage(
     maxDimension: Int? = nil,
     maxFps: Int? = nil,
     preferredCodecs: [RemoteDesktopCodec]? = [.h264, .jpeg],
-    controlEnabled: Bool = false,
+    controlEnabled: Bool = true,
     audioEnabled: Bool? = nil,
     udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
     udpNatKind: String? = nil,
@@ -1020,7 +1021,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
 
     let policy = RemoteDesktopPolicy(
         enabled: policyDict["enabled"] as? Bool ?? false,
-        allowInput: policyDict["allowInput"] as? Bool ?? false,
+        allowInput: policyDict["allowInput"] as? Bool ?? true,
         mcpMode: rdOptionalString(policyDict["mcpMode"])
     )
 
@@ -1082,6 +1083,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
     }
 
     let activeCodec = rdOptionalString(raw["activeCodec"]).flatMap { RemoteDesktopCodec(rawValue: $0) }
+    let controlEnabled = raw["controlEnabled"] as? Bool
     let audioEnabled = raw["audioEnabled"] as? Bool
     let transportMode = rdOptionalString(raw["transportMode"]).flatMap { RemoteDesktopTransportMode(rawValue: $0) }
 
@@ -1095,6 +1097,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         activeSessionId: rdOptionalString(raw["activeSessionId"]),
         activeDisplayId: rdOptionalString(raw["activeDisplayId"]),
         activeCodec: activeCodec,
+        controlEnabled: controlEnabled,
         audioEnabled: audioEnabled,
         transportMode: transportMode,
         targetBitrateKbps: rdOptionalInt(raw["targetBitrateKbps"]),
@@ -1950,7 +1953,8 @@ final class RemoteDesktopUdpReassembler {
             } else {
                 newerArrived = false
             }
-            if newerArrived && missingTotal > 8 {
+            let maxRecoverableMissing = entry.chunkCount > 24 ? 64 : 8
+            if newerArrived && missingTotal > maxRecoverableMissing {
                 continue
             }
             let tailReceived = entry.chunks[entry.chunkCount - 1] != nil
@@ -2279,7 +2283,7 @@ enum RemoteDesktopStunCodec {
 /// - Bidirectional CERNET2 / China 5G IPv6 Stateful SPI Firewall pinhole punching
 /// - `ORBU kind=5` selective chunk NACK + 30ms reorder buffer + 900ms fast stall detection + `NWPathMonitor` ICE Restart
 final class RemoteDesktopUdpClient {
-    private static let clientLivenessTimeoutNs: UInt64 = 900_000_000
+    private static let clientLivenessTimeoutNs: UInt64 = 1_800_000_000
     private static let nackReorderHoldNs: UInt64 = 30_000_000
 
     private struct UdpEndpoint: Equatable {
@@ -2954,7 +2958,7 @@ final class RemoteDesktopUdpClient {
 
             self.pingCount += 1
             if self.markedActive {
-                if (self.pingCount % 3) == 0 {
+                if (self.pingCount % 2) == 0 {
                     if let peer = self.verifiedPeer {
                         self.sendPing(to: [peer])
                     } else {
@@ -4127,7 +4131,8 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var selectedDisplayId: String?
     @Published private(set) var isStarting = false
     @Published private(set) var isStreaming = false
-    @Published private(set) var controlEnabled = false
+    @Published private(set) var controlEnabled = true
+    @Published private(set) var userRequestedViewOnly = false
     @Published private(set) var audioEnabled = true
     @Published private(set) var dragLocked = false
     @Published private(set) var quality: RemoteDesktopQualityPreset = .auto
@@ -4171,6 +4176,7 @@ final class RemoteDesktopController: ObservableObject {
     private var pendingStateReadSentAtMs: [String: Int64] = [:]
     private var lastUdpRttAtMs: Int64 = -1_000_000
     private var telemetryTask: Task<Void, Never>?
+    private var healedControlSessionId: String?
     private var canUseDirectUdpControl: Bool {
         udpDirectActive && (stateSnapshot?.udpOffer?.supportsDirectControl == true)
     }
@@ -4352,17 +4358,26 @@ final class RemoteDesktopController: ObservableObject {
         return send?(buildHostDesktopStateReadMessage(requestId: reqId)) ?? false
     }
 
+    var desiredControlEnabled: Bool {
+        !userRequestedViewOnly && (stateSnapshot?.policy.allowInput != false)
+    }
+
     @discardableResult
-    func startSession(displayId: String? = nil) -> Bool {
+    func startSession(displayId: String? = nil, initialControlEnabled: Bool? = nil) -> Bool {
         guard let send else { return false }
+        if let explicitControl = initialControlEnabled {
+            userRequestedViewOnly = !explicitControl
+        }
         if activeSessionId != nil {
-            stopSession(sendStop: true)
+            stopSession(sendStop: true, preserveViewOnlyPreference: true)
         }
         let sessionId = makeRemoteDesktopSessionId()
         let chosenDisplay = displayId ?? selectedDisplayId ?? stateSnapshot?.displays.first(where: { $0.isPrimary })?.id ?? stateSnapshot?.displays.first?.id
+        let effectiveControl = desiredControlEnabled
         activeSessionId = sessionId
+        healedControlSessionId = nil
         selectedDisplayId = chosenDisplay
-        controlEnabled = false // Security invariant (ADR-0120 §7): always start in View-Only mode.
+        controlEnabled = effectiveControl
         dragLocked = false
         stickyModifiers.clear()
         statusError = nil
@@ -4408,7 +4423,7 @@ final class RemoteDesktopController: ObservableObject {
             displayId: chosenDisplay,
             quality: quality,
             preferredCodecs: [.h264, .jpeg],
-            controlEnabled: false,
+            controlEnabled: effectiveControl,
             audioEnabled: audioEnabled
         )
         let ok = send(payload)
@@ -4420,7 +4435,7 @@ final class RemoteDesktopController: ObservableObject {
         return ok
     }
 
-    func stopSession(sendStop: Bool = true) {
+    func stopSession(sendStop: Bool = true, preserveViewOnlyPreference: Bool = true) {
         if dragLocked, controlEnabled, let sessionId = activeSessionId, sendStop {
             let upEv: RemoteDesktopInputEvent = .mouse(
                 action: "up",
@@ -4450,7 +4465,13 @@ final class RemoteDesktopController: ObservableObject {
         udpClient.stop()
         udpDirectActive = false
         stickyModifiers.clear()
-        controlEnabled = false
+        healedControlSessionId = nil
+        if !preserveViewOnlyPreference {
+            userRequestedViewOnly = false
+            endedReason = nil
+            statusError = nil
+        }
+        controlEnabled = desiredControlEnabled
         isStarting = false
         isStreaming = false
         if let sessionId = activeSessionId {
@@ -4465,9 +4486,14 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
+    func exitScreen() {
+        stopSession(sendStop: true, preserveViewOnlyPreference: false)
+    }
+
     func handleDisconnect() {
-        stopSession(sendStop: false)
+        stopSession(sendStop: false, preserveViewOnlyPreference: true)
         stateSnapshot = nil
+        controlEnabled = desiredControlEnabled
         cursorState = nil
         activeCodec = nil
         frameSize = .zero
@@ -4529,6 +4555,7 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func setControlEnabled(_ enabled: Bool) {
+        userRequestedViewOnly = !enabled
         if enabled {
             if let stateSnapshot, !stateSnapshot.policy.allowInput {
                 statusError = L10n.tr("电脑端未开启远程操控权限")
@@ -4900,10 +4927,32 @@ final class RemoteDesktopController: ObservableObject {
             audioPlayer.setEnabled(hostAudio)
         }
 
-        if controlEnabled && !snapshot.policy.allowInput {
-            controlEnabled = false
-            dragLocked = false
-            stickyModifiers.clear()
+        let nextControl = !userRequestedViewOnly && snapshot.policy.allowInput
+        if !nextControl {
+            if controlEnabled {
+                controlEnabled = false
+                dragLocked = false
+                stickyModifiers.clear()
+            }
+        } else if !controlEnabled {
+            controlEnabled = true
+        }
+        if !snapshot.policy.allowInput || snapshot.controlEnabled == true {
+            healedControlSessionId = nil
+        }
+        if let sessionId = activeSessionId,
+           snapshot.activeSessionId == sessionId,
+           snapshot.policy.allowInput,
+           controlEnabled,
+           snapshot.controlEnabled == false,
+           healedControlSessionId != sessionId {
+            healedControlSessionId = sessionId
+            let healReqId = "host-desktop:cfg:heal:" + UUID().uuidString
+            _ = send?(buildHostDesktopConfigureMessage(
+                requestId: healReqId,
+                sessionId: sessionId,
+                controlEnabled: true
+            ))
         }
 
         if activeSessionId != nil, snapshot.activeSessionId == activeSessionId {
@@ -4929,7 +4978,7 @@ final class RemoteDesktopController: ObservableObject {
         activeSessionId = nil
         isStarting = false
         isStreaming = false
-        controlEnabled = false
+        controlEnabled = desiredControlEnabled
         dragLocked = false
         stickyModifiers.clear()
         endedReason = ended.reason

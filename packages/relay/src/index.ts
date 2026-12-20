@@ -30,6 +30,12 @@ export { BulkSendBudget, DEFAULT_BULK_BYTES_PER_SECOND };
 import { APNsSender, type APNsConfig } from "./apns.js";
 import { RelayLiveActivities, liveActivityPairingRef, parseLiveActivityUpdate } from "./live-activities.js";
 import { McpTunnelBroker, type McpBrokerOptions } from "./mcp-broker.js";
+import {
+  startRelayDualPortStunResponder,
+  parseRelayStunPortsEnv,
+  type RelayStunResponder,
+} from "./stun-responder.js";
+export { startRelayDualPortStunResponder, parseRelayStunPortsEnv, type RelayStunResponder };
 
 export interface RelayDeviceCredential {
   deviceId: string;
@@ -74,11 +80,14 @@ export interface RelayServerOptions {
   mcpTelemetryReportUrl?: string;
   /** Interval in ms between remote MCP telemetry reports (default: 60_000). */
   mcpTelemetryReportIntervalMs?: number;
+  /** Optional non-3478 UDP port pair for Relay's built-in RFC 5389 STUN responder (bypasses campus UDP 3478 blocks). */
+  stunPorts?: readonly [number, number] | false;
 }
 
 export interface RelayServer {
   readonly url: string;
   readonly mcpSniPort?: number;
+  readonly stunPorts?: readonly [number, number];
   close(): Promise<void>;
 }
 
@@ -1728,9 +1737,27 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
 
   const address = server.address() as AddressInfo;
   const host = address.address === "::" ? "127.0.0.1" : address.address;
+  let stunResponder: RelayStunResponder | undefined;
+  if (options.stunPorts) {
+    try {
+      stunResponder = await startRelayDualPortStunResponder({
+        host: options.host ?? "0.0.0.0",
+        ports: options.stunPorts,
+      });
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: "relay.stun.bind_failed",
+          ports: options.stunPorts,
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }
+  }
   return {
     url: `ws://${host}:${address.port}`,
     ...(mcpBroker ? { mcpSniPort: mcpBroker.sniRouter.port } : {}),
+    ...(stunResponder ? { stunPorts: stunResponder.ports } : {}),
     async close(): Promise<void> {
       clearInterval(heartbeatTimer);
       clearInterval(bandwidthTimer);
@@ -1746,6 +1773,7 @@ export async function createRelayServer(options: RelayServerOptions = {}): Promi
         persistence,
         pushPersistence,
         admin.close(),
+        stunResponder?.close() ?? Promise.resolve(),
         mcpBroker?.close() ?? Promise.resolve(),
         options.registration?.close() ?? Promise.resolve(),
         new Promise<void>((resolve) => runtimeWss.close(() => resolve())),

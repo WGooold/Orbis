@@ -31,6 +31,7 @@ export const REMOTE_DESKTOP_UDP_KIND_NACK = 5 as const;
 export const REMOTE_DESKTOP_UDP_KIND_CONTROL = 6 as const;
 export const REMOTE_DESKTOP_UDP_KIND_CONTROL_ACK = 7 as const;
 export const REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK = 0x01 as const;
+export const REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX = 0x01 as const;
 
 export const REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES = 8;
 export const REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES = 12;
@@ -42,17 +43,19 @@ export const REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES =
   REMOTE_DESKTOP_UDP_NONCE_BYTES +
   REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES +
   REMOTE_DESKTOP_UDP_TAG_BYTES; // 1200 bytes MTU-safe
-export const REMOTE_DESKTOP_UDP_MAX_CHUNKS = 255;
-export const REMOTE_DESKTOP_UDP_RETRANSMIT_CACHE_CHUNKS = 96;
+export const REMOTE_DESKTOP_UDP_MAX_CHUNKS = 4095;
+export const REMOTE_DESKTOP_UDP_RETRANSMIT_CACHE_CHUNKS = 2048;
+export const REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS = 48;
+export const REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS = 64;
 export const REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES = 16;
-export const REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS = 2;
+export const REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS = 3;
 export const DEFAULT_REMOTE_DESKTOP_UDP_LIVENESS_TIMEOUT_MS = 4_000;
-export const DEFAULT_REMOTE_DESKTOP_UDP_STALL_TIMEOUT_MS = 360;
+export const DEFAULT_REMOTE_DESKTOP_UDP_STALL_TIMEOUT_MS = 1_200;
 export const REMOTE_DESKTOP_UDP_STALL_MIN_UNACKED_FRAMES = 4;
 export const REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS = 16;
 export const DEFAULT_REMOTE_DESKTOP_STUN_TIMEOUT_MS = 180;
-export const REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES = 2 * 1024 * 1024;
-export const REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES = 512 * 1024;
+export const REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES = 4 * 1024 * 1024;
+export const REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES = 4 * 1024 * 1024;
 
 export interface UdpChunkRef {
   frameSeq: number;
@@ -932,8 +935,8 @@ function verifyHandshakePlaintext(
 /**
  * Builds a client -> Host `"ORBU"` `kind=5` selective chunk NACK datagram requesting immediate
  * single-RTT retransmission of up to 16 missing `(frameSeq, chunkIndex)` slices.
- * Header: `"ORBU"` (4B) + `kind=5` (1B) + `count` (1B) + `0x00,0x00` (2B)
- * Body  : AES-256-GCM(key, aad=header, plaintext=tokenUtf8 + count * (uint32BE(frameSeq) + uint8(chunkIndex))) + 16B tag
+ * Header: `"ORBU"` (4B) + `kind=5` (1B) + `count` (1B) + `flags` (1B: `0x00` = u8 index, `0x01` = u16BE index) + `0x00` (1B)
+ * Body  : AES-256-GCM(key, aad=header, plaintext=tokenUtf8 + count * (uint32BE(frameSeq) + u8|u16BE(chunkIndex))) + 16B tag
  */
 export function encodeUdpChunkNack(
   sessionKeyBase64Url: string | Uint8Array,
@@ -950,20 +953,30 @@ export function encodeUdpChunkNack(
   if (entries.length < 1) {
     throw new Error("UDP chunk NACK requires at least 1 missing chunk");
   }
+  const wideIndex = entries.some((item) => item.chunkIndex > 255);
+  const entryBytes = wideIndex ? 6 : 5;
   const header = Buffer.alloc(REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
   header.set(REMOTE_DESKTOP_UDP_MAGIC, 0);
   header[4] = REMOTE_DESKTOP_UDP_KIND_NACK;
   header[5] = entries.length;
+  header[6] = wideIndex ? REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX : 0;
 
   const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
   const tokenBytes = Buffer.from(token, "utf8");
-  const plaintext = Buffer.allocUnsafe(tokenBytes.length + entries.length * 5);
+  const plaintext = Buffer.allocUnsafe(tokenBytes.length + entries.length * entryBytes);
   tokenBytes.copy(plaintext, 0);
   let offset = tokenBytes.length;
   for (const item of entries) {
+    if (!Number.isInteger(item.chunkIndex) || item.chunkIndex < 0 || item.chunkIndex >= REMOTE_DESKTOP_UDP_MAX_CHUNKS) {
+      throw new Error("UDP chunk NACK chunkIndex out of 12-bit bounds");
+    }
     plaintext.writeUInt32BE(item.frameSeq >>> 0, offset);
-    plaintext[offset + 4] = item.chunkIndex & 0xff;
-    offset += 5;
+    if (wideIndex) {
+      plaintext.writeUInt16BE(item.chunkIndex & 0xffff, offset + 4);
+    } else {
+      plaintext[offset + 4] = item.chunkIndex & 0xff;
+    }
+    offset += entryBytes;
   }
 
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
@@ -977,9 +990,11 @@ function verifyNackPlaintext(
   plaintext: Buffer,
   expectedToken: string,
   count: number,
+  wideIndex = false,
 ): UdpChunkRef[] | undefined {
   if (count < 1 || count > REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES) return undefined;
-  const tailBytes = count * 5;
+  const entryBytes = wideIndex ? 6 : 5;
+  const tailBytes = count * entryBytes;
   const utf8Token = Buffer.from(expectedToken, "utf8");
   let offset = -1;
   if (plaintext.length === utf8Token.length + tailBytes) {
@@ -999,10 +1014,12 @@ function verifyNackPlaintext(
 
   const out: UdpChunkRef[] = [];
   for (let i = 0; i < count; i += 1) {
-    const base = offset + i * 5;
+    const base = offset + i * entryBytes;
+    const chunkIndex = wideIndex ? plaintext.readUInt16BE(base + 4) : plaintext[base + 4]!;
+    if (chunkIndex >= REMOTE_DESKTOP_UDP_MAX_CHUNKS) return undefined;
     out.push({
       frameSeq: plaintext.readUInt32BE(base),
-      chunkIndex: plaintext[base + 4]!,
+      chunkIndex,
     });
   }
   return out;
@@ -1159,14 +1176,14 @@ export function decodeUdpMediaChunk(
     buf.length < minBytes ||
     buf.length > REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES ||
     !hasOrbuMagic(buf) ||
-    buf[4] !== REMOTE_DESKTOP_UDP_KIND_MEDIA ||
-    buf[7] !== 0
+    buf[4] !== REMOTE_DESKTOP_UDP_KIND_MEDIA
   ) {
     throw new Error("Invalid ORBU media chunk header");
   }
-  const chunkIndex = buf[5]!;
-  const chunkCount = buf[6]!;
-  if (chunkCount < 1 || chunkIndex >= chunkCount) {
+  const hi = buf[7]!;
+  const chunkIndex = (((hi >>> 4) & 0x0f) << 8) | buf[5]!;
+  const chunkCount = ((hi & 0x0f) << 8) | buf[6]!;
+  if (chunkCount < 1 || chunkCount > REMOTE_DESKTOP_UDP_MAX_CHUNKS || chunkIndex >= chunkCount) {
     throw new Error("Invalid ORBU media chunk index/count");
   }
   const frameSeq = buf.readUInt32BE(8);
@@ -1328,8 +1345,11 @@ export class UdpMediaFrameReassembler {
       const missingTotal = state.chunkCount - state.received;
       if (missingTotal <= 0) continue;
       const newerArrived = newest !== null && newest > frameSeq;
-      // Only NACK frames with a bounded missing set (<= 8 chunks) so full burst drops use IDR instead.
-      if (newerArrived && missingTotal > 8) continue;
+      // Scale recoverable NACK budget with frame size (up to 128 chunks on large 4K IDRs, <= 12 on small delta P-frames).
+      const maxRecoverableMissing = state.chunkCount > 24
+        ? Math.min(128, Math.max(24, Math.ceil(state.chunkCount * 0.2)))
+        : 12;
+      if (newerArrived && missingTotal > maxRecoverableMissing) continue;
       const scanLimit = newerArrived || state.highestIndex === state.chunkCount - 1
         ? state.chunkCount - 1
         : state.highestIndex - 1;
@@ -1445,6 +1465,13 @@ export class RemoteDesktopUdpTransport {
   #natPmpCandidate: RemoteDesktopUdpCandidate | undefined;
   #upnpCleanup: (() => Promise<void>) | undefined;
   readonly #punchBurstTimers: Array<ReturnType<typeof setTimeout>> = [];
+  readonly #pendingPacedChunks: Array<{
+    frameSeq: number;
+    chunkIndex: number;
+    chunkCount: number;
+    slice: Uint8Array;
+  }> = [];
+  #paceTimer: ReturnType<typeof setTimeout> | undefined;
   #retransmittedChunks = 0;
   #sentPunchPackets = 0;
 
@@ -1454,6 +1481,8 @@ export class RemoteDesktopUdpTransport {
   #srflxSocket: DgramSocket | undefined;
   #activePeerSocket: DgramSocket | undefined;
   #socket6: DgramSocket | undefined;
+  #primaryBindIpv6 = "::";
+  readonly #extraSockets6: Array<{ address: string; port: number; rank: number; isOverlay: boolean; socket: DgramSocket }> = [];
   #boundPort = 0;
   #boundPort6 = 0;
   #candidates: RemoteDesktopUdpCandidate[] = [];
@@ -1539,9 +1568,15 @@ export class RemoteDesktopUdpTransport {
   }
 
   #socketForAddress(address: string): DgramSocket | undefined {
-    if (address.includes(":")) return this.#socket6;
     if (this.#peer && this.#peer.address === address && this.#activePeerSocket) {
       return this.#activePeerSocket;
+    }
+    if (address.includes(":")) {
+      if (this.#extraSockets6.length > 0 && address.toLowerCase().startsWith("fd7a:115c:a1e0:")) {
+        const ts6 = this.#extraSockets6.find((e) => e.isOverlay);
+        if (ts6) return ts6.socket;
+      }
+      return this.#socket6;
     }
     if (this.#extraSockets4.length > 0) {
       const parts = address.split(".");
@@ -1567,7 +1602,21 @@ export class RemoteDesktopUdpTransport {
 
   #socketsForPunchTarget(address: string): DgramSocket[] {
     if (address.includes(":")) {
-      return this.#socket6 ? [this.#socket6] : [];
+      if (this.#extraSockets6.length === 0) {
+        return this.#socket6 ? [this.#socket6] : [];
+      }
+      if (address.toLowerCase().startsWith("fd7a:115c:a1e0:")) {
+        const overlays6 = this.#extraSockets6.filter((e) => e.isOverlay).map((e) => e.socket);
+        if (overlays6.length > 0) return overlays6;
+      }
+      const out6: DgramSocket[] = [];
+      if (this.#socket6) out6.push(this.#socket6);
+      for (const extra6 of this.#extraSockets6) {
+        if (!extra6.isOverlay && !out6.includes(extra6.socket)) {
+          out6.push(extra6.socket);
+        }
+      }
+      return out6.slice(0, 3);
     }
     if (this.#extraSockets4.length === 0) {
       return this.#socket ? [this.#socket] : [];
@@ -1630,32 +1679,56 @@ export class RemoteDesktopUdpTransport {
 
   #rebuildCandidatesList(): RemoteDesktopUdpCandidate[] {
     let local: RemoteDesktopUdpCandidate[];
-    if (this.#primaryBindIpv4 !== "0.0.0.0" && this.#primaryBindIpv4 !== "127.0.0.1") {
-      // Multi-interface explicit IPv4 bind mode (bypasses Clash/Mihomo gVisor TUN on Windows & macOS):
-      // advertise each bound IPv4 interface with its exact bound UDP port plus Global/Tailscale IPv6.
-      const v6Only = discoverLocalUdpCandidates(0, {
-        ...(this.#options.interfaces !== undefined ? { interfaces: this.#options.interfaces } : {}),
-        ...(this.#options.includeLoopbackCandidates !== undefined
-          ? { includeLoopback: this.#options.includeLoopbackCandidates }
-          : {}),
-        ...(this.#boundPort6 > 0 ? { ipv6Port: this.#boundPort6 } : {}),
-      }).filter((c) => c.family === "ipv6");
+    if (
+      (this.#primaryBindIpv4 !== "0.0.0.0" && this.#primaryBindIpv4 !== "127.0.0.1") ||
+      (this.#primaryBindIpv6 !== "::" && this.#primaryBindIpv6 !== "::1")
+    ) {
+      // Multi-interface explicit IPv4/IPv6 bind mode (bypasses Clash/Mihomo gVisor TUN on Windows & macOS):
+      // advertise each bound IPv4 and IPv6 interface with its exact bound UDP port.
       const primaryRank = classifyUdpCandidateIpv4(this.#primaryBindIpv4).rank;
       const items: Array<{ candidate: RemoteDesktopUdpCandidate; rank: number; order: number }> = [];
       let ord = 0;
-      if (this.#boundPort > 0) {
+      if (this.#primaryBindIpv4 !== "0.0.0.0" && this.#primaryBindIpv4 !== "127.0.0.1" && this.#boundPort > 0) {
         items.push({
           candidate: { address: this.#primaryBindIpv4, port: this.#boundPort, family: "ipv4" },
           rank: primaryRank,
           order: ord++,
         });
       }
-      for (const v6 of v6Only) {
+      if (this.#primaryBindIpv6 !== "::" && this.#primaryBindIpv6 !== "::1" && this.#boundPort6 > 0) {
         items.push({
-          candidate: v6,
-          rank: classifyUdpCandidateIpv6(v6.address, "", Boolean(this.#options.includeLoopbackCandidates)).rank,
+          candidate: { address: this.#primaryBindIpv6, port: this.#boundPort6, family: "ipv6" },
+          rank: classifyUdpCandidateIpv6(
+            this.#primaryBindIpv6,
+            "",
+            Boolean(this.#options.includeLoopbackCandidates),
+          ).rank,
           order: ord++,
         });
+        for (const extra6 of this.#extraSockets6) {
+          if (extra6.port > 0) {
+            items.push({
+              candidate: { address: extra6.address, port: extra6.port, family: "ipv6" },
+              rank: extra6.rank,
+              order: ord++,
+            });
+          }
+        }
+      } else {
+        const v6Only = discoverLocalUdpCandidates(0, {
+          ...(this.#options.interfaces !== undefined ? { interfaces: this.#options.interfaces } : {}),
+          ...(this.#options.includeLoopbackCandidates !== undefined
+            ? { includeLoopback: this.#options.includeLoopbackCandidates }
+            : {}),
+          ...(this.#boundPort6 > 0 ? { ipv6Port: this.#boundPort6 } : {}),
+        }).filter((c) => c.family === "ipv6");
+        for (const v6 of v6Only) {
+          items.push({
+            candidate: v6,
+            rank: classifyUdpCandidateIpv6(v6.address, "", Boolean(this.#options.includeLoopbackCandidates)).rank,
+            order: ord++,
+          });
+        }
       }
       for (const extra of this.#extraSockets4) {
         if (extra.port > 0) {
@@ -1713,6 +1786,15 @@ export class RemoteDesktopUdpTransport {
   }
 
   /**
+   * Refreshes UDP peer liveness when an authenticated PLI / control feedback arrives from the client
+   * even before a full keyframe has finished decoding.
+   */
+  touchLiveness(): void {
+    if (!this.#active || this.#closed) return;
+    this.#lastVerifiedAt = this.#now();
+  }
+
+  /**
    * Notifies the UDP transport that the client acknowledged frames up to `lastSeq` on `ctl`.
    * Clears acknowledged UDP frames from the stall tracker and refreshes UDP liveness.
    */
@@ -1729,14 +1811,15 @@ export class RemoteDesktopUdpTransport {
     }
   }
 
-  #cacheMediaSlice(frameSeq: number, chunkIndex: number, chunkCount: number, slice: Uint8Array): void {
-    const key = frameSeq * 256 + chunkIndex;
+  #cacheMediaSlice(frameSeq: number, chunkIndex: number, chunkCount: number, slice: Uint8Array): Uint8Array {
+    const key = frameSeq * 4096 + chunkIndex;
+    const ownedSlice = Uint8Array.from(slice);
     this.#chunkCache.delete(key);
     this.#chunkCache.set(key, {
       frameSeq,
       chunkIndex,
       chunkCount,
-      slice: Uint8Array.from(slice),
+      slice: ownedSlice,
       retransmits: 0,
     });
     while (this.#chunkCache.size > REMOTE_DESKTOP_UDP_RETRANSMIT_CACHE_CHUNKS) {
@@ -1744,6 +1827,61 @@ export class RemoteDesktopUdpTransport {
       if (oldestKey === undefined) break;
       this.#chunkCache.delete(oldestKey);
     }
+    return ownedSlice;
+  }
+
+  #clearPendingPacer(): void {
+    if (this.#paceTimer !== undefined) {
+      clearTimeout(this.#paceTimer);
+      this.#paceTimer = undefined;
+    }
+    this.#pendingPacedChunks.length = 0;
+  }
+
+  #flushPendingPacedChunks(): boolean {
+    if (this.#paceTimer !== undefined) {
+      clearTimeout(this.#paceTimer);
+      this.#paceTimer = undefined;
+    }
+    if (this.#pendingPacedChunks.length === 0) return true;
+    if (!this.isActive || !this.#peer) {
+      this.#pendingPacedChunks.length = 0;
+      return false;
+    }
+    const peer = this.#peer;
+    while (this.#pendingPacedChunks.length > 0) {
+      const item = this.#pendingPacedChunks.shift()!;
+      if (!this.#sendEncryptedMediaChunk(item.frameSeq, item.chunkIndex, item.chunkCount, item.slice, peer)) {
+        this.#pendingPacedChunks.length = 0;
+        return false;
+      }
+    }
+    return true;
+  }
+
+  #scheduleNextPacedBatch(): void {
+    if (this.#paceTimer !== undefined || this.#pendingPacedChunks.length === 0 || this.#closed) return;
+    const timer = setTimeout(() => {
+      this.#paceTimer = undefined;
+      if (this.#closed || !this.isActive || !this.#peer) {
+        this.#pendingPacedChunks.length = 0;
+        return;
+      }
+      const peer = this.#peer;
+      const batch = Math.min(REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS, this.#pendingPacedChunks.length);
+      for (let i = 0; i < batch; i += 1) {
+        const item = this.#pendingPacedChunks.shift()!;
+        if (!this.#sendEncryptedMediaChunk(item.frameSeq, item.chunkIndex, item.chunkCount, item.slice, peer)) {
+          this.#pendingPacedChunks.length = 0;
+          return;
+        }
+      }
+      if (this.#pendingPacedChunks.length > 0) {
+        this.#scheduleNextPacedBatch();
+      }
+    }, 1);
+    timer.unref?.();
+    this.#paceTimer = timer;
   }
 
   #sendEncryptedMediaChunk(
@@ -1762,9 +1900,9 @@ export class RemoteDesktopUdpTransport {
     header[2] = REMOTE_DESKTOP_UDP_MAGIC[2]!;
     header[3] = REMOTE_DESKTOP_UDP_MAGIC[3]!;
     header[4] = REMOTE_DESKTOP_UDP_KIND_MEDIA;
-    header[5] = chunkIndex;
-    header[6] = chunkCount;
-    header[7] = 0;
+    header[5] = chunkIndex & 0xff;
+    header[6] = chunkCount & 0xff;
+    header[7] = (((chunkIndex >>> 8) & 0x0f) << 4) | ((chunkCount >>> 8) & 0x0f);
     header.writeUInt32BE(frameSeq >>> 0, 8);
 
     const nonce = Buffer.allocUnsafe(REMOTE_DESKTOP_UDP_NONCE_BYTES);
@@ -1806,13 +1944,15 @@ export class RemoteDesktopUdpTransport {
   }
 
   /**
-   * Encrypts and transmits an `"ORBD"` frame over UDP P2P in <= 1200-byte MTU-safe chunks,
-   * caching recent slices in a 96-chunk ring buffer for 1-RTT NACK retransmission.
-   * Returns `false` if UDP P2P is inactive/stalled or if the frame exceeds 255 chunks (`295.8 KiB`),
-   * allowing the caller to fall back cleanly to E2EE `ArtifactChunkFrame` for that frame.
+   * Encrypts and transmits an `"ORBD"` frame over UDP P2P in <= 1200-byte MTU-safe chunks
+   * (12-bit chunking up to 4095 chunks / ~4.5 MiB), caching recent slices in a 2048-chunk ring
+   * buffer for 1-RTT NACK retransmission, and pacing large 4K IDR bursts across 1ms micro-batches
+   * so shallow home-router / Wi-Fi queues never overflow.
    */
   sendMediaFrame(frameSeq: number, rawOrbdPayload: Uint8Array): boolean {
     if (!this.isActive || !this.checkLiveness()) return false;
+    // Drain any prior frame's trailing micro-batch before starting `frameSeq` so frames never reorder.
+    if (!this.#flushPendingPacedChunks()) return false;
     const peer = this.#peer!;
     if (rawOrbdPayload.byteLength < 1) return false;
 
@@ -1825,18 +1965,40 @@ export class RemoteDesktopUdpTransport {
       this.#firstUdpFrameSeq = frameSeq;
     }
 
+    const useMicroPacer =
+      this.#options.sendHook === undefined &&
+      chunkCount > REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS;
+    const immediateLimit = useMicroPacer ? REMOTE_DESKTOP_UDP_PACER_BATCH_CHUNKS : chunkCount;
+
     for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
       const sliceStart = chunkIndex * REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
       const sliceEnd = Math.min(rawOrbdPayload.byteLength, sliceStart + REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES);
-      const slice = rawOrbdPayload.subarray(sliceStart, sliceEnd);
-      this.#cacheMediaSlice(frameSeq, chunkIndex, chunkCount, slice);
-      if (!this.#sendEncryptedMediaChunk(frameSeq, chunkIndex, chunkCount, slice, peer)) {
-        return false;
+      const ownedSlice = this.#cacheMediaSlice(
+        frameSeq,
+        chunkIndex,
+        chunkCount,
+        rawOrbdPayload.subarray(sliceStart, sliceEnd),
+      );
+      if (chunkIndex < immediateLimit) {
+        if (!this.#sendEncryptedMediaChunk(frameSeq, chunkIndex, chunkCount, ownedSlice, peer)) {
+          this.#clearPendingPacer();
+          return false;
+        }
+      } else {
+        this.#pendingPacedChunks.push({
+          frameSeq,
+          chunkIndex,
+          chunkCount,
+          slice: ownedSlice,
+        });
       }
+    }
+    if (this.#pendingPacedChunks.length > 0) {
+      this.#scheduleNextPacedBatch();
     }
 
     this.#unackedUdpFrames.set(frameSeq, this.#now());
-    while (this.#unackedUdpFrames.size > 64) {
+    while (this.#unackedUdpFrames.size > 128) {
       const oldestSeq = this.#unackedUdpFrames.keys().next().value;
       if (oldestSeq === undefined) break;
       this.#unackedUdpFrames.delete(oldestSeq);
@@ -1948,28 +2110,48 @@ export class RemoteDesktopUdpTransport {
       }
     }
 
-    // Campus-safe bounded linear port prediction for Cone <-> EasySymmetric (max 16 ports total!)
+    // Campus-safe bounded linear port prediction for Cone <-> EasySymmetric / Clustered 5G CGNAT (max 16 ports total!)
     const delta = remoteNat?.portDelta;
-    if (
-      this.#socket &&
-      remoteNat?.natKind === "easy_sym" &&
-      delta !== undefined &&
-      delta !== 0 &&
-      Math.abs(delta) <= 16 &&
-      this.#natKind !== "hard_sym"
-    ) {
-      const targetCand = [...candidates]
+    const publicTargetCand =
+      [...candidates]
+        .reverse()
+        .find(
+          (c) =>
+            c.family === "ipv4" &&
+            !c.address.includes(":") &&
+            classifyUdpCandidateIpv4(c.address).usable &&
+            !isPrivateOrOverlayIpv4(c.address),
+        ) ??
+      [...candidates]
         .reverse()
         .find((c) => c.family === "ipv4" && !c.address.includes(":") && classifyUdpCandidateIpv4(c.address).usable);
-      if (targetCand && (allowLoopback || !targetCand.address.startsWith("127."))) {
+    if (
+      this.#socket &&
+      publicTargetCand &&
+      (allowLoopback || !publicTargetCand.address.startsWith("127.")) &&
+      this.#natKind !== "hard_sym"
+    ) {
+      if (remoteNat?.natKind === "easy_sym" && delta !== undefined && delta !== 0 && Math.abs(delta) <= 64) {
         for (let k = 1; k <= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS; k += 1) {
-          const predictedPort = targetCand.port + delta * k;
+          const predictedPort = publicTargetCand.port + delta * k;
           if (predictedPort < 1024 || predictedPort > 65_535) continue;
-          const key = `ipv4|${targetCand.address}|${predictedPort}`;
+          const key = `ipv4|${publicTargetCand.address}|${predictedPort}`;
           if (punched.has(key)) continue;
           punched.add(key);
-          predictedTargets.push({ address: targetCand.address, port: predictedPort });
+          predictedTargets.push({ address: publicTargetCand.address, port: predictedPort });
           if (predictedTargets.length >= REMOTE_DESKTOP_CAMPUS_MAX_PREDICT_PACKETS) break;
+        }
+      } else if (
+        (remoteNat?.natKind === "hard_sym" || remoteNat?.natKind === "unknown" || !remoteNat?.natKind) &&
+        !isPrivateOrOverlayIpv4(publicTargetCand.address)
+      ) {
+        for (const off of [1, 2, 3, 4, 5, 6, -1, -2]) {
+          const predictedPort = publicTargetCand.port + off;
+          if (predictedPort < 1024 || predictedPort > 65_535) continue;
+          const key = `ipv4|${publicTargetCand.address}|${predictedPort}`;
+          if (punched.has(key)) continue;
+          punched.add(key);
+          predictedTargets.push({ address: publicTargetCand.address, port: predictedPort });
         }
       }
     }
@@ -1996,7 +2178,18 @@ export class RemoteDesktopUdpTransport {
 
     this.#clearPunchBurstTimers();
     fireRound(true);
-    for (const [delayMs, withPred] of [[65, true], [160, false]] as const) {
+    for (const [delayMs, withPred] of [
+      [65, true],
+      [160, false],
+      [350, true],
+      [600, false],
+      [900, true],
+      [1250, false],
+      [1650, true],
+      [2150, false],
+      [2700, false],
+      [3250, false],
+    ] as const) {
       const timer = setTimeout(() => {
         fireRound(withPred);
       }, delayMs);
@@ -2039,6 +2232,7 @@ export class RemoteDesktopUdpTransport {
       void upnpCleanup().catch(() => {});
     }
     this.#clearPunchBurstTimers();
+    this.#clearPendingPacer();
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();
     this.#pendingStunTx.clear();
@@ -2050,9 +2244,10 @@ export class RemoteDesktopUdpTransport {
     const socket4 = this.#socket;
     const extras4 = this.#extraSockets4.splice(0).map((e) => e.socket);
     const socket6 = this.#socket6;
+    const extras6 = this.#extraSockets6.splice(0).map((e) => e.socket);
     this.#socket = undefined;
     this.#socket6 = undefined;
-    for (const sock of [socket4, ...extras4, socket6]) {
+    for (const sock of [socket4, ...extras4, socket6, ...extras6]) {
       if (!sock) continue;
       sock.removeAllListeners();
       try {
@@ -2189,6 +2384,74 @@ export class RemoteDesktopUdpTransport {
     return { socket, port };
   }
 
+  #selectExplicitIpv6Targets(): {
+    primary?: string;
+    extras: Array<{ address: string; rank: number; isOverlay: boolean }>;
+  } {
+    if (
+      this.#options.bindAddress6 !== undefined ||
+      this.#options.bindAddress !== undefined ||
+      this.#options.sendHook !== undefined ||
+      this.#options.interfaces !== undefined ||
+      this.#options.includeLoopbackCandidates
+    ) {
+      return { extras: [] };
+    }
+    const ifaces = networkInterfaces();
+    const candidates: Array<{ address: string; rank: number; isOverlay: boolean }> = [];
+    const seen = new Set<string>();
+    for (const [ifaceName, entries] of Object.entries(ifaces)) {
+      for (const entry of entries ?? []) {
+        if (entry.family !== "IPv6" || entry.internal) continue;
+        const c = classifyUdpCandidateIpv6(entry.address, ifaceName, false);
+        if (!c.usable || seen.has(c.cleanAddress)) continue;
+        seen.add(c.cleanAddress);
+        const isOverlay = c.cleanAddress.startsWith("fd7a:115c:a1e0:") || isOverlayVpnInterfaceName(ifaceName);
+        candidates.push({ address: c.cleanAddress, rank: c.rank, isOverlay });
+      }
+    }
+    const physical6 = candidates.filter((c) => !c.isOverlay).sort((a, b) => a.rank - b.rank);
+    const primary = physical6[0]?.address ?? candidates[0]?.address;
+    if (!primary) return { extras: [] };
+    const extras = candidates
+      .filter((c) => c.address !== primary)
+      .sort((a, b) => a.rank - b.rank)
+      .slice(0, 3);
+    return { primary, extras };
+  }
+
+  async #bindOneIpv6Socket(bindAddr6: string): Promise<{ socket: DgramSocket; port: number }> {
+    const socket6 = createSocket({
+      type: "udp6",
+      ipv6Only: true,
+      sendBufferSize: REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES,
+      recvBufferSize: REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES,
+    });
+    await new Promise<void>((resolveBind, rejectBind) => {
+      const onError = (err: Error) => {
+        socket6.removeListener("listening", onListening);
+        rejectBind(err);
+      };
+      const onListening = () => {
+        socket6.removeListener("error", onError);
+        resolveBind();
+      };
+      socket6.once("error", onError);
+      socket6.once("listening", onListening);
+      socket6.bind(0, bindAddr6);
+    });
+    try {
+      socket6.setSendBufferSize(REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES);
+      socket6.setRecvBufferSize(REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES);
+    } catch {
+      // ignore
+    }
+    socket6.unref();
+    const addr6 = socket6.address();
+    const port = typeof addr6 === "object" && addr6 !== null ? addr6.port : 0;
+    return { socket: socket6, port };
+  }
+
   async #bind(): Promise<void> {
     const explicit = await this.#selectExplicitIpv4Targets();
     let bindAddress = this.#options.bindAddress ?? explicit.primary ?? "0.0.0.0";
@@ -2252,48 +2515,56 @@ export class RemoteDesktopUdpTransport {
         this.#options.bindAddress === "0.0.0.0");
 
     if (wantIpv6) {
-      const bindAddr6 =
+      const explicit6 = this.#selectExplicitIpv6Targets();
+      let bindAddr6 =
         typeof this.#options.bindAddress6 === "string"
           ? this.#options.bindAddress6
           : bindAddress === "127.0.0.1"
             ? "::1"
-            : "::";
+            : (explicit6.primary ?? "::");
       try {
-        const socket6 = createSocket({
-          type: "udp6",
-          ipv6Only: true,
-          sendBufferSize: REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES,
-          recvBufferSize: REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES,
-        });
-        await new Promise<void>((resolveBind, rejectBind) => {
-          const onError = (err: Error) => {
-            socket6.removeListener("listening", onListening);
-            rejectBind(err);
-          };
-          const onListening = () => {
-            socket6.removeListener("error", onError);
-            resolveBind();
-          };
-          socket6.once("error", onError);
-          socket6.once("listening", onListening);
-          socket6.bind(0, bindAddr6);
-        });
+        let bound6: { socket: DgramSocket; port: number };
         try {
-          socket6.setSendBufferSize(REMOTE_DESKTOP_UDP_SEND_BUFFER_BYTES);
-          socket6.setRecvBufferSize(REMOTE_DESKTOP_UDP_RECV_BUFFER_BYTES);
-        } catch {
-          // ignore
+          bound6 = await this.#bindOneIpv6Socket(bindAddr6);
+        } catch (err6) {
+          if (bindAddr6 !== "::" && this.#options.bindAddress6 === undefined) {
+            bindAddr6 = "::";
+            bound6 = await this.#bindOneIpv6Socket("::");
+          } else {
+            throw err6;
+          }
         }
-        socket6.unref();
-        const addr6 = socket6.address();
-        this.#boundPort6 = typeof addr6 === "object" && addr6 !== null ? addr6.port : 0;
-        socket6.on("message", (msg, rinfo) => {
-          this.#handleIncomingDatagram(msg, rinfo, socket6);
+        this.#primaryBindIpv6 = bindAddr6;
+        this.#boundPort6 = bound6.port;
+        bound6.socket.on("message", (msg, rinfo) => {
+          this.#handleIncomingDatagram(msg, rinfo, bound6.socket);
         });
-        socket6.on("error", (err) => {
+        bound6.socket.on("error", (err) => {
           this.#options.log?.(`RemoteDesktop UDPv6 socket error: ${err.message}`);
         });
-        this.#socket6 = socket6;
+        this.#socket6 = bound6.socket;
+        if (bindAddr6 !== "::" && bindAddr6 !== "::1") {
+          for (const extra6 of explicit6.extras) {
+            try {
+              const bExtra6 = await this.#bindOneIpv6Socket(extra6.address);
+              bExtra6.socket.on("message", (msg, rinfo) => {
+                this.#handleIncomingDatagram(msg, rinfo, bExtra6.socket);
+              });
+              bExtra6.socket.on("error", (err) => {
+                this.#options.log?.(`RemoteDesktop extra UDPv6 (${extra6.address}) error: ${err.message}`);
+              });
+              this.#extraSockets6.push({
+                address: extra6.address,
+                port: bExtra6.port,
+                rank: extra6.rank,
+                isOverlay: extra6.isOverlay,
+                socket: bExtra6.socket,
+              });
+            } catch {
+              // ignore unavailable secondary IPv6 bind
+            }
+          }
+        }
       } catch {
         // Host OS has IPv6 disabled; continue cleanly on IPv4.
       }
@@ -2603,9 +2874,13 @@ export class RemoteDesktopUdpTransport {
       return;
     }
     const nackCount = msg[5]!;
+    const nackFlags = msg[6]!;
     if (
       kind === REMOTE_DESKTOP_UDP_KIND_NACK &&
-      (nackCount < 1 || nackCount > REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES || msg[6] !== 0 || msg[7] !== 0)
+      (nackCount < 1 ||
+        nackCount > REMOTE_DESKTOP_UDP_MAX_NACK_ENTRIES ||
+        (nackFlags !== 0 && nackFlags !== REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX) ||
+        msg[7] !== 0)
     ) {
       return;
     }
@@ -2641,7 +2916,8 @@ export class RemoteDesktopUdpTransport {
     }
 
     if (kind === REMOTE_DESKTOP_UDP_KIND_NACK) {
-      const missingRefs = verifyNackPlaintext(plaintext, this.#token, nackCount);
+      const wideNack = nackFlags === REMOTE_DESKTOP_UDP_NACK_FLAG_WIDE_INDEX;
+      const missingRefs = verifyNackPlaintext(plaintext, this.#token, nackCount, wideNack);
       if (!missingRefs) return;
 
       const wasActive = this.#active;
@@ -2656,7 +2932,7 @@ export class RemoteDesktopUdpTransport {
       this.#active = true;
 
       for (const ref of missingRefs) {
-        const entry = this.#chunkCache.get(ref.frameSeq * 256 + ref.chunkIndex);
+        const entry = this.#chunkCache.get(ref.frameSeq * 4096 + ref.chunkIndex);
         if (!entry || entry.retransmits >= REMOTE_DESKTOP_UDP_MAX_CHUNK_RETRANSMITS) continue;
         entry.retransmits += 1;
         this.#retransmittedChunks += 1;
@@ -2800,6 +3076,7 @@ export class RemoteDesktopUdpTransport {
     this.#active = false;
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
+    this.#clearPendingPacer();
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();
     this.#options.onFallback?.(reason);

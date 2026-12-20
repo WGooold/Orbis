@@ -2,8 +2,11 @@ package com.orbising.orbis
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.unit.dp
 
 /** Material Symbols Rounded paths supplied by the approved interactive draft.
@@ -73,4 +76,47 @@ internal object OrbisSymbols {
     val FolderFill by lazy { symbol("FolderFill", "M140-160q-24 0-42-18.5T80-220v-520q0-23 18-41.5t42-18.5h256q12 0 23.5 5t19.5 13l42 42h339q23 0 41.5 18.5T880-680v460q0 23-18.5 41.5T820-160H140Z") }
     val CheckCircleFill by lazy { symbol("CheckCircleFill", "m421-389-98-98q-9-9-22-9t-23 10q-9 9-9 22t9 22l122 123q9 9 21 9t21-9l239-239q10-10 10-23t-10-23q-10-9-23.5-8.5T635-603L421-389Zm59 309q-82 0-155-31.5t-127.5-86Q143-252 111.5-325T80-480q0-83 31.5-156t86-127Q252-817 325-848.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 82-31.5 155T763-197.5q-54 54.5-127 86T480-80Z") }
     val ErrorFill by lazy { symbol("ErrorFill", "M503.5-289.48q9.5-9.48 9.5-23.5t-9.48-23.52q-9.48-9.5-23.5-9.5t-23.52 9.48q-9.5 9.48-9.5 23.5t9.48 23.52q9.48 9.5 23.5 9.5t23.52-9.48Zm1-152.15q8.5-8.62 8.5-21.37v-193q0-12.75-8.68-21.38-8.67-8.62-21.5-8.62-12.82 0-21.32 8.62-8.5 8.63-8.5 21.38v193q0 12.75 8.68 21.37 8.67 8.63 21.5 8.63 12.82 0 21.32-8.63ZM480.27-80q-82.74 0-155.5-31.5Q252-143 197.5-197.5t-86-127.34Q80-397.68 80-480.5t31.5-155.66Q143-709 197.5-763t127.34-85.5Q397.68-880 480.5-880t155.66 31.5Q709-817 763-763t85.5 127Q880-563 880-480.27q0 82.74-31.5 155.5Q817-252 763-197.68q-54 54.31-127 86Q563-80 480.27-80Z") }
+
+    /** Bespoke Remote Desktop icon: rounded monitor frame + stand + live pointer cursor inside screen. */
+    val RemoteDesktop: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Orbis.RemoteDesktop",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color(0xFF000000)),
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(5.0f, 3.6f)
+                horizontalLineTo(19.0f)
+                quadTo(21.4f, 3.6f, 21.4f, 6.0f)
+                verticalLineTo(13.8f)
+                quadTo(21.4f, 16.2f, 19.0f, 16.2f)
+                horizontalLineTo(5.0f)
+                quadTo(2.6f, 16.2f, 2.6f, 13.8f)
+                verticalLineTo(6.0f)
+                quadTo(2.6f, 3.6f, 5.0f, 3.6f)
+                close()
+                moveTo(12.0f, 16.2f)
+                verticalLineTo(19.8f)
+                moveTo(8.2f, 19.8f)
+                horizontalLineTo(15.8f)
+            }
+            path(fill = SolidColor(Color(0xFF000000))) {
+                moveTo(9.8f, 6.8f)
+                lineTo(9.8f, 13.5f)
+                lineTo(11.6f, 11.9f)
+                lineTo(12.9f, 14.5f)
+                lineTo(14.2f, 13.8f)
+                lineTo(12.9f, 11.2f)
+                lineTo(15.2f, 11.2f)
+                close()
+            }
+        }.build()
+    }
 }

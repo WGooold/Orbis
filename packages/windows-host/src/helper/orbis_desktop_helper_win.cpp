@@ -1,4 +1,4 @@
-// Orbis Remote Desktop & MCP Native Helper for Windows (ADR-0117)
+// Orbis Remote Desktop & MCP Native Helper for Windows (ADR-0120)
 // Speaks newline-delimited UTF-8 JSON on stdin and 8-byte "ORH" length-prefixed
 // binary packets on stdout (kind=1 UTF-8 JSON, kind=2 20-byte "ORBD" media frame).
 
@@ -37,6 +37,16 @@
 #include <wtsapi32.h>
 #include <shellscalingapi.h>
 #include <mmsystem.h>
+#include <mmreg.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+
+#ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+#define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
+#endif
+#ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+#define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+#endif
 
 #include <algorithm>
 using std::max;
@@ -82,11 +92,15 @@ constexpr UINT32 kH264ProfileHigh = 100;
 
 constexpr uint8_t kPacketKindJson = 1;
 constexpr uint8_t kPacketKindMedia = 2;
+constexpr uint8_t kPacketKindAudio = 3;
 constexpr uint8_t kCodecH264 = 1;
 constexpr uint8_t kCodecJpeg = 2;
+constexpr uint8_t kAudioCodecImaAdpcm = 1;
 constexpr size_t kMaxPacketPayloadBytes = 8'388'608;
 constexpr size_t kOrbdHeaderBytes = 20;
+constexpr size_t kOrbaHeaderBytes = 16;
 constexpr size_t kMaxMediaFrameBytes = 960 * 1024;
+constexpr size_t kMaxAudioPacketBytes = 16 * 1024;
 constexpr size_t kMaxScreenshotBytes = 2'500'000;
 
 // Minimal RAII COM pointer compatible with both MinGW-w64 and MSVC
@@ -547,6 +561,129 @@ std::vector<uint8_t> buildOrbdFrame(
     return out;
 }
 
+std::vector<uint8_t> buildOrbaPacket(
+    uint8_t codec,
+    uint8_t channels,
+    int sampleRateHz,
+    int sampleFrames,
+    uint16_t seq,
+    uint32_t timestampMs,
+    const uint8_t* data,
+    size_t len) {
+    const int srDiv100 = sampleRateHz / 100;
+    if ((channels != 1 && channels != 2) ||
+        srDiv100 < 80 || srDiv100 > 1920 || srDiv100 * 100 != sampleRateHz ||
+        sampleFrames < 1 || sampleFrames > 8192 || len < 1 ||
+        len + kOrbaHeaderBytes > kMaxAudioPacketBytes) {
+        return {};
+    }
+    std::vector<uint8_t> out(kOrbaHeaderBytes + len);
+    out[0] = 0x4F; // 'O'
+    out[1] = 0x52; // 'R'
+    out[2] = 0x42; // 'B'
+    out[3] = 0x41; // 'A'
+    out[4] = codec;
+    out[5] = channels;
+    out[6] = static_cast<uint8_t>((srDiv100 >> 8) & 0xFF);
+    out[7] = static_cast<uint8_t>(srDiv100 & 0xFF);
+    out[8] = static_cast<uint8_t>((sampleFrames >> 8) & 0xFF);
+    out[9] = static_cast<uint8_t>(sampleFrames & 0xFF);
+    out[10] = static_cast<uint8_t>((seq >> 8) & 0xFF);
+    out[11] = static_cast<uint8_t>(seq & 0xFF);
+    out[12] = static_cast<uint8_t>((timestampMs >> 24) & 0xFF);
+    out[13] = static_cast<uint8_t>((timestampMs >> 16) & 0xFF);
+    out[14] = static_cast<uint8_t>((timestampMs >> 8) & 0xFF);
+    out[15] = static_cast<uint8_t>(timestampMs & 0xFF);
+    std::memcpy(out.data() + kOrbaHeaderBytes, data, len);
+    return out;
+}
+
+class ImaAdpcmStereoEncoder {
+public:
+    void reset() {
+        predL_ = 0;
+        indexL_ = 0;
+        predR_ = 0;
+        indexR_ = 0;
+    }
+
+    std::vector<uint8_t> encodeStereo(const int16_t* interleavedPcm16, int sampleFrames) {
+        if (!interleavedPcm16 || sampleFrames < 1) return {};
+        predL_ = std::clamp(predL_, -32768, 32767);
+        indexL_ = std::clamp(indexL_, 0, 88);
+        predR_ = std::clamp(predR_, -32768, 32767);
+        indexR_ = std::clamp(indexR_, 0, 88);
+
+        std::vector<uint8_t> out(static_cast<size_t>(8 + sampleFrames));
+        const int16_t pl = static_cast<int16_t>(predL_);
+        const int16_t pr = static_cast<int16_t>(predR_);
+        out[0] = static_cast<uint8_t>(pl & 0xFF);
+        out[1] = static_cast<uint8_t>((pl >> 8) & 0xFF);
+        out[2] = static_cast<uint8_t>(indexL_);
+        out[3] = 0;
+        out[4] = static_cast<uint8_t>(pr & 0xFF);
+        out[5] = static_cast<uint8_t>((pr >> 8) & 0xFF);
+        out[6] = static_cast<uint8_t>(indexR_);
+        out[7] = 0;
+        for (int i = 0; i < sampleFrames; ++i) {
+            const uint8_t l = encodeSample(interleavedPcm16[i * 2], predL_, indexL_);
+            const uint8_t r = encodeSample(interleavedPcm16[i * 2 + 1], predR_, indexR_);
+            out[static_cast<size_t>(8 + i)] = static_cast<uint8_t>((r << 4) | l);
+        }
+        return out;
+    }
+
+private:
+    int predL_ = 0;
+    int indexL_ = 0;
+    int predR_ = 0;
+    int indexR_ = 0;
+
+    static uint8_t encodeSample(int sample, int& predictor, int& stepIndex) {
+        static constexpr int kIndexTable[16] = {
+            -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
+        static constexpr int kStepTable[89] = {
+            7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+            50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+            253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+            1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+            3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+            11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+            32767};
+        const int step = kStepTable[stepIndex];
+        int diff = sample - predictor;
+        int sign = 0;
+        if (diff < 0) {
+            sign = 8;
+            diff = -diff;
+        }
+        int code = 0;
+        int vpdiff = step >> 3;
+        if (diff >= step) {
+            code |= 4;
+            diff -= step;
+            vpdiff += step;
+        }
+        const int halfStep = step >> 1;
+        if (diff >= halfStep) {
+            code |= 2;
+            diff -= halfStep;
+            vpdiff += halfStep;
+        }
+        const int quarterStep = step >> 2;
+        if (diff >= quarterStep) {
+            code |= 1;
+            vpdiff += quarterStep;
+        }
+        int nextPred = (sign != 0) ? (predictor - vpdiff) : (predictor + vpdiff);
+        nextPred = std::clamp(nextPred, -32768, 32767);
+        predictor = nextPred;
+        code |= sign;
+        stepIndex = std::clamp(stepIndex + kIndexTable[code], 0, 88);
+        return static_cast<uint8_t>(code & 0x0F);
+    }
+};
+
 std::vector<uint8_t> buildOrhPacket(uint8_t kind, const uint8_t* payload, size_t len) {
     if (len < 1 || len > kMaxPacketPayloadBytes) return {};
     std::vector<uint8_t> out(8 + len);
@@ -618,6 +755,21 @@ public:
         auto orbd = buildOrbdFrame(codec, keyframe, width, height, scalePercent, seq, timestampMs, encoded, len);
         if (orbd.empty()) return false;
         sendRawPacket(kPacketKindMedia, orbd.data(), orbd.size());
+        return true;
+    }
+
+    bool sendAudio(
+        uint8_t codec,
+        uint8_t channels,
+        int sampleRateHz,
+        int sampleFrames,
+        uint16_t seq,
+        uint32_t timestampMs,
+        const uint8_t* encoded,
+        size_t len) {
+        auto orba = buildOrbaPacket(codec, channels, sampleRateHz, sampleFrames, seq, timestampMs, encoded, len);
+        if (orba.empty()) return false;
+        sendRawPacket(kPacketKindAudio, orba.data(), orba.size());
         return true;
     }
 
@@ -727,6 +879,7 @@ struct DisplayInfo {
     int physLeft = 0;
     int physTop = 0;
     bool isPrimary = false;
+    int refreshHz = 60;
 
     int scalePercent() const {
         return std::clamp(static_cast<int>(std::lround(scaleFactor * 100.0)), 1, 65535);
@@ -744,6 +897,9 @@ struct DisplayInfo {
         o["originX"] = originX;
         o["originY"] = originY;
         o["isPrimary"] = isPrimary;
+        if (refreshHz > 0) {
+            o["refreshHz"] = refreshHz;
+        }
         return JsonValue(std::move(o));
     }
 };
@@ -792,6 +948,12 @@ std::vector<DisplayInfo> enumerateDisplays() {
         info.originX = std::clamp(static_cast<int>(std::lround(info.physLeft / info.scaleFactor)), -131072, 131072);
         info.originY = std::clamp(static_cast<int>(std::lround(info.physTop / info.scaleFactor)), -131072, 131072);
         info.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+            info.refreshHz = std::clamp(static_cast<int>(dm.dmDisplayFrequency), 1, 500);
+        }
 
         std::string rawDev = wideToUtf8(info.deviceName);
         const std::string prefix = "\\\\.\\";
@@ -1570,7 +1732,10 @@ public:
 
             D3D11_TEXTURE2D_DESC desc{};
             srcTex->GetDesc(&desc);
-            if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM) {
+            if (desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+                desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM &&
+                desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+                desc.Format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
                 return CaptureStatus::LostOrUnsupported;
             }
 
@@ -1742,7 +1907,8 @@ bool captureGdiBitBlt(
     int srcPhysH,
     int dstW,
     int dstH,
-    std::vector<uint8_t>& outBgra) {
+    std::vector<uint8_t>& outBgra,
+    bool highQualityScreenshot = false) {
     syncThreadInputDesktop();
     HDC screenDc = GetDC(nullptr);
     if (!screenDc) return false;
@@ -1770,8 +1936,10 @@ bool captureGdiBitBlt(
     }
 
     HGDIOBJ oldObj = SelectObject(memDc, dib);
-    SetStretchBltMode(memDc, (srcPhysW == dstW && srcPhysH == dstH) ? COLORONCOLOR : HALFTONE);
+    const bool useHalftone = highQualityScreenshot && (srcPhysW != dstW || srcPhysH != dstH);
+    SetStretchBltMode(memDc, useHalftone ? HALFTONE : COLORONCOLOR);
     SetBrushOrgEx(memDc, 0, 0, nullptr);
+    const DWORD rop = highQualityScreenshot ? (SRCCOPY | CAPTUREBLT) : SRCCOPY;
     const BOOL ok = StretchBlt(
         memDc,
         0,
@@ -1783,7 +1951,7 @@ bool captureGdiBitBlt(
         srcPhysY,
         srcPhysW,
         srcPhysH,
-        SRCCOPY | CAPTUREBLT);
+        rop);
 
     if (ok) {
         const size_t totalBytes = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4;
@@ -1892,8 +2060,8 @@ public:
     MfH264Encoder(int width, int height, int bitrateKbps, int maxFps)
         : width_(std::max(16, (width + 1) & ~1)),
           height_(std::max(16, (height + 1) & ~1)),
-          bitrateKbps_(std::clamp(bitrateKbps, 100, 50000)),
-          maxFps_(std::clamp(maxFps, 1, 60)) {}
+          bitrateKbps_(std::clamp(bitrateKbps, 100, 100000)),
+          maxFps_(std::clamp(maxFps, 1, 120)) {}
 
     ~MfH264Encoder() { shutdown(); }
 
@@ -1927,12 +2095,18 @@ public:
     }
 
     void applyRateControl(int bitrateKbps, int maxFps) {
-        bitrateKbps_ = std::clamp(bitrateKbps, 100, 50000);
-        maxFps_ = std::clamp(maxFps, 1, 60);
+        bitrateKbps_ = std::clamp(bitrateKbps, 100, 100000);
+        maxFps_ = std::clamp(maxFps, 1, 120);
         if (!codecApi_) return;
         const ULONG meanBps = static_cast<ULONG>(bitrateKbps_ * 1000);
-        const ULONG maxBps = static_cast<ULONG>(std::min<uint64_t>(200'000'000ULL, (static_cast<uint64_t>(meanBps) * 3) / 2));
-        const ULONG vbvBytes = std::clamp<ULONG>(meanBps / 16, 16384, 720 * 1024);
+        const ULONG maxBps = static_cast<ULONG>(std::min<uint64_t>(
+            300'000'000ULL,
+            (static_cast<uint64_t>(meanBps) * (bitrateKbps_ <= 3000 ? 5 : 6)) / 4));
+        const ULONG vbvDiv = (bitrateKbps_ <= 3000) ? 28 : 16;
+        const ULONG vbvBytes = std::clamp<ULONG>(meanBps / vbvDiv, 16384, 860 * 1024);
+        if (isHardware_) {
+            setCodecU32(CODECAPI_AVEncCommonQualityVsSpeed, bitrateKbps_ >= 10000 ? 55 : 33);
+        }
         setCodecU32(CODECAPI_AVEncCommonMeanBitRate, meanBps);
         setCodecU32(CODECAPI_AVEncCommonMaxBitRate, maxBps);
         setCodecU32(CODECAPI_AVEncCommonBufferSize, vbvBytes);
@@ -2287,7 +2461,7 @@ private:
                 setCodecU32(CODECAPI_AVEncCommonRateControlMode, 0);
             }
             // QualityVsSpeed = 33 (nnDesk tuned sweet-spot: avoids slow QSV TU2 / CPU motion-search stalls!)
-            setCodecU32(CODECAPI_AVEncCommonQualityVsSpeed, isHw ? 33 : 20);
+            setCodecU32(CODECAPI_AVEncCommonQualityVsSpeed, isHw ? (bitrateKbps_ >= 10000 ? 55 : 33) : 20);
             setCodecBool(CODECAPI_AVEncH264CABACEnable, true);
             applyRateControl(bitrateKbps_, maxFps_);
         };
@@ -2637,11 +2811,300 @@ bool probeMfH264Supported() {
     return sSupported;
 }
 
+// ── Low-Latency WASAPI System Audio Loopback Capturer ("ORBA" IMA ADPCM) ──
+
+class WasapiLoopbackCapturer {
+public:
+    explicit WasapiLoopbackCapturer(PacketWriter& writer) : writer_(writer) {}
+    ~WasapiLoopbackCapturer() { stop(); }
+
+    void setEnabled(bool enabled) {
+        if (enabled) {
+            start();
+        } else {
+            stop();
+        }
+    }
+
+    void start() {
+        bool expected = false;
+        if (!running_.compare_exchange_strong(expected, true)) return;
+        worker_ = std::thread(&WasapiLoopbackCapturer::runLoop, this);
+    }
+
+    void stop() {
+        if (!running_.exchange(false)) return;
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+private:
+    PacketWriter& writer_;
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+
+    static int16_t clampFloatToPcm16(float v) {
+        if (!std::isfinite(v)) return 0;
+        const float scaled = std::clamp(v, -1.0f, 1.0f) * 32767.0f;
+        return static_cast<int16_t>(std::lround(scaled));
+    }
+
+    static bool isFloatWaveFormat(const WAVEFORMATEX* fmt) {
+        if (!fmt) return false;
+        if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && fmt->wBitsPerSample == 32) return true;
+        if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+            static const GUID kIeeeFloat = {
+                0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+            const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+            return std::memcmp(&ext->SubFormat, &kIeeeFloat, sizeof(GUID)) == 0 && fmt->wBitsPerSample == 32;
+        }
+        return false;
+    }
+
+    static bool isPcm16WaveFormat(const WAVEFORMATEX* fmt) {
+        if (!fmt) return false;
+        if (fmt->wFormatTag == WAVE_FORMAT_PCM && fmt->wBitsPerSample == 16) return true;
+        if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+            static const GUID kPcm = {
+                0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+            const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(fmt);
+            return std::memcmp(&ext->SubFormat, &kPcm, sizeof(GUID)) == 0 && fmt->wBitsPerSample == 16;
+        }
+        return false;
+    }
+
+    void runLoop() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        static const CLSID kClsidMMDeviceEnumerator = {
+            0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
+        static const IID kIidIMMDeviceEnumerator = {
+            0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}};
+        static const IID kIidIAudioClient = {
+            0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}};
+        static const IID kIidIAudioCaptureClient = {
+            0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}};
+
+        uint16_t audioSeq = 0;
+        ImaAdpcmStereoEncoder adpcm;
+
+        while (running_.load()) {
+            ComPtr<IMMDeviceEnumerator> enumerator;
+            if (FAILED(CoCreateInstance(
+                    kClsidMMDeviceEnumerator,
+                    nullptr,
+                    CLSCTX_ALL,
+                    kIidIMMDeviceEnumerator,
+                    reinterpret_cast<void**>(enumerator.put()))) || !enumerator) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+
+            ComPtr<IMMDevice> device;
+            if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put())) || !device) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+
+            ComPtr<IAudioClient> client;
+            if (FAILED(device->Activate(
+                    kIidIAudioClient,
+                    CLSCTX_ALL,
+                    nullptr,
+                    reinterpret_cast<void**>(client.put()))) || !client) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+
+            int srcRate = 32000;
+            int srcChannels = 2;
+            bool srcIsFloat = true;
+            bool initialized = false;
+
+            // Preferred path: ask Windows Audio Engine to deliver 32kHz stereo float32 directly
+            WAVEFORMATEX desired{};
+            desired.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+            desired.nChannels = 2;
+            desired.nSamplesPerSec = 32000;
+            desired.wBitsPerSample = 32;
+            desired.nBlockAlign = 8;
+            desired.nAvgBytesPerSec = 32000 * 8;
+            desired.cbSize = 0;
+
+            if (SUCCEEDED(client->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    400'000, // 40ms ring buffer
+                    0,
+                    &desired,
+                    nullptr))) {
+                initialized = true;
+            } else {
+                // Native mix-format fallback (44.1kHz / 48kHz / 96kHz float32 or int16)
+                client.reset();
+                if (SUCCEEDED(device->Activate(
+                        kIidIAudioClient,
+                        CLSCTX_ALL,
+                        nullptr,
+                        reinterpret_cast<void**>(client.put()))) && client) {
+                    WAVEFORMATEX* mixFmt = nullptr;
+                    if (SUCCEEDED(client->GetMixFormat(&mixFmt)) && mixFmt) {
+                        const bool flt = isFloatWaveFormat(mixFmt);
+                        const bool pcm16 = !flt && isPcm16WaveFormat(mixFmt);
+                        if ((flt || pcm16) && mixFmt->nChannels >= 1 &&
+                            mixFmt->nSamplesPerSec >= 8000 && mixFmt->nSamplesPerSec <= 192000 &&
+                            SUCCEEDED(client->Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                400'000,
+                                0,
+                                mixFmt,
+                                nullptr))) {
+                            srcRate = static_cast<int>(mixFmt->nSamplesPerSec);
+                            srcChannels = static_cast<int>(mixFmt->nChannels);
+                            srcIsFloat = flt;
+                            initialized = true;
+                        }
+                        CoTaskMemFree(mixFmt);
+                    }
+                }
+            }
+
+            if (!initialized) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+
+            ComPtr<IAudioCaptureClient> capture;
+            if (FAILED(client->GetService(kIidIAudioCaptureClient, reinterpret_cast<void**>(capture.put()))) ||
+                !capture || FAILED(client->Start())) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                continue;
+            }
+
+            const int outRate = (srcRate % 100 == 0 && srcRate <= 48000) ? srcRate : 32000;
+            const int packetFrames = std::max(160, outRate / 50); // 20ms per packet
+            const size_t samplesPerPacket = static_cast<size_t>(packetFrames) * 2;
+            std::vector<int16_t> accum;
+            accum.reserve(samplesPerPacket * 4);
+            int hangoverPackets = 0;
+            adpcm.reset();
+
+            bool deviceLost = false;
+            while (running_.load() && !deviceLost) {
+                UINT32 nextFrames = 0;
+                HRESULT phr = capture->GetNextPacketSize(&nextFrames);
+                if (FAILED(phr)) {
+                    deviceLost = true;
+                    break;
+                }
+                if (nextFrames == 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                    continue;
+                }
+
+                while (running_.load() && nextFrames > 0) {
+                    BYTE* dataPtr = nullptr;
+                    UINT32 numFrames = 0;
+                    DWORD flags = 0;
+                    HRESULT ghr = capture->GetBuffer(&dataPtr, &numFrames, &flags, nullptr, nullptr);
+                    if (FAILED(ghr)) {
+                        deviceLost = true;
+                        break;
+                    }
+                    const bool silentBuf = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || dataPtr == nullptr;
+                    auto readStereo = [&](UINT32 idx) -> std::pair<int16_t, int16_t> {
+                        if (silentBuf) return {0, 0};
+                        if (srcIsFloat) {
+                            const float* f = reinterpret_cast<const float*>(dataPtr) + static_cast<size_t>(idx) * srcChannels;
+                            const int16_t l = clampFloatToPcm16(f[0]);
+                            const int16_t r = (srcChannels > 1) ? clampFloatToPcm16(f[1]) : l;
+                            return {l, r};
+                        }
+                        const int16_t* s = reinterpret_cast<const int16_t*>(dataPtr) + static_cast<size_t>(idx) * srcChannels;
+                        const int16_t l = s[0];
+                        const int16_t r = (srcChannels > 1) ? s[1] : l;
+                        return {l, r};
+                    };
+
+                    if (numFrames > 0) {
+                        if (srcRate == outRate) {
+                            for (UINT32 i = 0; i < numFrames; ++i) {
+                                auto [l, r] = readStereo(i);
+                                accum.push_back(l);
+                                accum.push_back(r);
+                            }
+                        } else {
+                            const int outFrames = std::max(
+                                1,
+                                static_cast<int>(std::lround(static_cast<double>(numFrames) * outRate / srcRate)));
+                            for (int o = 0; o < outFrames; ++o) {
+                                const UINT32 srcIdx = std::min<UINT32>(
+                                    numFrames - 1,
+                                    static_cast<UINT32>((static_cast<uint64_t>(o) * srcRate) / outRate));
+                                auto [l, r] = readStereo(srcIdx);
+                                accum.push_back(l);
+                                accum.push_back(r);
+                            }
+                        }
+                    }
+
+                    capture->ReleaseBuffer(numFrames);
+
+                    while (accum.size() >= samplesPerPacket) {
+                        int peakAbs = 0;
+                        for (size_t i = 0; i < samplesPerPacket; ++i) {
+                            const int a = std::abs(static_cast<int>(accum[i]));
+                            if (a > peakAbs) peakAbs = a;
+                        }
+                        if (peakAbs >= 24) {
+                            hangoverPackets = 6;
+                        } else if (hangoverPackets > 0) {
+                            --hangoverPackets;
+                        } else {
+                            adpcm.reset();
+                            accum.erase(accum.begin(), accum.begin() + static_cast<std::ptrdiff_t>(samplesPerPacket));
+                            continue;
+                        }
+
+                        const auto encoded = adpcm.encodeStereo(accum.data(), packetFrames);
+                        accum.erase(accum.begin(), accum.begin() + static_cast<std::ptrdiff_t>(samplesPerPacket));
+                        if (!encoded.empty()) {
+                            const uint32_t ts32 = static_cast<uint32_t>(monotonicMillis() & 0xFFFFFFFFULL);
+                            writer_.sendAudio(
+                                kAudioCodecImaAdpcm,
+                                2,
+                                outRate,
+                                packetFrames,
+                                audioSeq++,
+                                ts32,
+                                encoded.data(),
+                                encoded.size());
+                        }
+                    }
+
+                    if (FAILED(capture->GetNextPacketSize(&nextFrames))) {
+                        deviceLost = true;
+                        break;
+                    }
+                }
+            }
+
+            client->Stop();
+            if (running_.load() && deviceLost) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            }
+        }
+
+        CoUninitialize();
+    }
+};
+
 // ── Stream Controller ──
 
 class StreamController {
 public:
-    explicit StreamController(PacketWriter& writer) : writer_(writer) {}\
+    explicit StreamController(PacketWriter& writer) : writer_(writer), audioCapturer_(writer) {}
     ~StreamController() { stop(); }
 
     bool start(const JsonValue& params, JsonValue& outResult, std::string& outError) {
@@ -2680,10 +3143,11 @@ public:
             }
         }
 
-        const int reqMaxDim = std::clamp(params.find("maxDimension") ? params.find("maxDimension")->asInt(1920) : 1920, 320, 3840);
-        const int reqFps = std::clamp(params.find("maxFps") ? params.find("maxFps")->asInt(30) : 30, 1, 60);
-        const int reqBitrate = std::clamp(params.find("bitrateKbps") ? params.find("bitrateKbps")->asInt(2400) : 2400, 100, 50000);
+        const int reqMaxDim = std::clamp(params.find("maxDimension") ? params.find("maxDimension")->asInt(1920) : 1920, 320, 4096);
+        const int reqFps = std::clamp(params.find("maxFps") ? params.find("maxFps")->asInt(30) : 30, 1, 120);
+        const int reqBitrate = std::clamp(params.find("bitrateKbps") ? params.find("bitrateKbps")->asInt(2400) : 2400, 100, 100000);
         const int reqQuality = std::clamp(params.find("quality") ? params.find("quality")->asInt(68) : 68, 15, 95);
+        const bool reqAudio = params.find("audio") ? params.find("audio")->asBool(true) : true;
 
         auto [outW, outH] = computeScaledDimensions(disp->physicalWidth, disp->physicalHeight, reqMaxDim, true);
         std::string activeCodec = reqCodec;
@@ -2712,10 +3176,12 @@ public:
             appliedGeneration_ = 0;
             forceKeyframe_ = true;
             seq_ = 0;
+            audioEnabled_ = reqAudio;
         }
 
         running_.store(true);
         worker_ = std::thread(&StreamController::runLoop, this);
+        audioCapturer_.setEnabled(reqAudio);
 
         JsonValue::Object res;
         res["started"] = true;
@@ -2752,20 +3218,28 @@ public:
             }
         }
         if (const auto* md = params.find("maxDimension"); md && md->isNumber()) {
-            const int clamped = std::clamp(md->asInt(maxDimension_), 320, 3840);
+            const int clamped = std::clamp(md->asInt(maxDimension_), 320, 4096);
             if (clamped != maxDimension_) {
                 maxDimension_ = clamped;
                 rebuild = true;
             }
         }
         if (const auto* fps = params.find("maxFps"); fps && fps->isNumber()) {
-            maxFps_ = std::clamp(fps->asInt(maxFps_), 1, 60);
+            maxFps_ = std::clamp(fps->asInt(maxFps_), 1, 120);
         }
         if (const auto* br = params.find("bitrateKbps"); br && br->isNumber()) {
-            bitrateKbps_ = std::clamp(br->asInt(bitrateKbps_), 100, 50000);
+            bitrateKbps_ = std::clamp(br->asInt(bitrateKbps_), 100, 100000);
         }
         if (const auto* q = params.find("quality"); q && q->isNumber()) {
             quality_ = std::clamp(q->asInt(quality_), 15, 95);
+        }
+        std::optional<bool> audioToggle;
+        if (const auto* aud = params.find("audio"); aud && aud->isBool()) {
+            const bool nextAudio = aud->asBool(true);
+            if (nextAudio != audioEnabled_) {
+                audioEnabled_ = nextAudio;
+                audioToggle = nextAudio;
+            }
         }
         if (const auto* kf = params.find("requestKeyframe"); kf && kf->asBool()) {
             forceKeyframe_ = true;
@@ -2778,6 +3252,10 @@ public:
             forceKeyframe_ = true;
         }
 
+        if (audioToggle.has_value()) {
+            audioCapturer_.setEnabled(*audioToggle);
+        }
+
         JsonValue::Object res;
         res["configured"] = true;
         res["displayId"] = display_.id;
@@ -2788,6 +3266,7 @@ public:
     }
 
     void stop() {
+        audioCapturer_.stop();
         running_.store(false);
         if (worker_.joinable()) {
             worker_.join();
@@ -2796,6 +3275,7 @@ public:
 
 private:
     PacketWriter& writer_;
+    WasapiLoopbackCapturer audioCapturer_;
     std::atomic<bool> running_{false};
     std::thread worker_;
 
@@ -2812,6 +3292,7 @@ private:
     uint64_t configGeneration_ = 0;
     uint64_t appliedGeneration_ = 0;
     bool forceKeyframe_ = true;
+    bool audioEnabled_ = true;
     uint32_t seq_ = 0;
 
     std::string detectCursorShape(HCURSOR hCur) const {
@@ -2897,6 +3378,7 @@ private:
         auto nextFrameDue = std::chrono::steady_clock::now();
         uint64_t lastRefinementMs = 0;
         uint64_t lastCursorMs = 0;
+        uint64_t lastDxgiRetryMs = 0;
         int appliedBitrate = 0;
         int appliedFps = 0;
         int stillRefinementRemaining = 0;
@@ -2972,6 +3454,16 @@ private:
                 pollCursor(disp, lastCursorKey);
             }
 
+            // Auto-recover DXGI Desktop Duplication after temporary ACCESS_LOST (fullscreen/UAC/mode switch)
+            if (!useDxgi && nowMs - lastDxgiRetryMs >= 600) {
+                lastDxgiRetryMs = nowMs;
+                if (dxgi.init(disp.hMonitor)) {
+                    useDxgi = true;
+                    activeDxgiDisplayId = disp.id;
+                    hasEverCaptured = false;
+                }
+            }
+
             const int64_t intervalUs = 1'000'000LL / std::max(1, fps);
             const auto nowTp = std::chrono::steady_clock::now();
             if (!forceKeyframe && nowTp < nextFrameDue) {
@@ -2988,11 +3480,12 @@ private:
             if (useDxgi && codec == "h264" && h264) {
                 ID3D11Texture2D* gpuTex = nullptr;
                 int srcW = 0, srcH = 0;
-                const DWORD waitMs = hasEverCaptured ? 8 : 40;
+                const DWORD waitMs = hasEverCaptured ? 3 : 40;
                 const auto st = dxgi.captureGpuTexture(waitMs, !hasEverCaptured, gpuTex, srcW, srcH);
                 if (st == CaptureStatus::LostOrUnsupported) {
                     dxgi.shutdown();
                     useDxgi = false;
+                    lastDxgiRetryMs = monotonicMillis();
                     continue;
                 }
 
@@ -3016,6 +3509,21 @@ private:
                         encoded = h264->encodeTexture(lastGpu, dxgi, true);
                     } else if (!cachedBgra.empty()) {
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
+                    }
+                } else if (h264->isHardware() && dxgi.lastGpuTexture() != nullptr) {
+                    // Constant-cadence VRAM P_SKIP pacing (<0.2ms GPU, ~300-800B slice, 0% CPU):
+                    // run full cadence during the 6-frame static refinement window, then pace idle motionless
+                    // P_SKIP keepalives at <= 30fps when target fps > 60 so 120Hz idle GPU power stays near zero!
+                    if (stillRefinementRemaining > 0) {
+                        --stillRefinementRemaining;
+                        isStaticRefinement = true;
+                        lastRefinementMs = monotonicMillis();
+                        encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false);
+                    } else if (fps <= 60 || (monotonicMillis() - lastFrameMs >= 33)) {
+                        lastRefinementMs = monotonicMillis();
+                        encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false);
+                    } else {
+                        continue;
                     }
                 } else if (stillRefinementRemaining > 0 && (monotonicMillis() - lastRefinementMs >= 33)) {
                     --stillRefinementRemaining;
@@ -3139,6 +3647,13 @@ private:
             }
 
             lastFrameMs = monotonicMillis();
+            {
+                const auto afterTp = std::chrono::steady_clock::now();
+                nextFrameDue += std::chrono::microseconds(intervalUs);
+                if (nextFrameDue < afterTp - std::chrono::microseconds(intervalUs)) {
+                    nextFrameDue = afterTp;
+                }
+            }
             const uint32_t ts32 = static_cast<uint32_t>(lastFrameMs & 0xFFFFFFFFULL);
 
             if (codec == "h264") {
@@ -3740,10 +4255,27 @@ int runSelfTestEncode() {
         summaries.emplace_back(std::move(item));
     }
 
+    // Verify 20ms stereo IMA ADPCM + ORBA + ORH framing
+    std::vector<int16_t> testPcm(640 * 2, 0);
+    for (int i = 0; i < 640; ++i) {
+        const double t = static_cast<double>(i) / 32000.0;
+        testPcm[static_cast<size_t>(i * 2)] = static_cast<int16_t>(std::lround(std::sin(2.0 * 3.141592653589793 * 440.0 * t) * 14000.0));
+        testPcm[static_cast<size_t>(i * 2 + 1)] = static_cast<int16_t>(std::lround(std::sin(2.0 * 3.141592653589793 * 660.0 * t) * 12000.0));
+    }
+    ImaAdpcmStereoEncoder adpcm;
+    const auto adpcmPayload = adpcm.encodeStereo(testPcm.data(), 640);
+    const auto orba = buildOrbaPacket(kAudioCodecImaAdpcm, 2, 32000, 640, 7, 2048, adpcmPayload.data(), adpcmPayload.size());
+    const auto orhAudio = buildOrhPacket(kPacketKindAudio, orba.data(), orba.size());
+    if (adpcmPayload.size() != 8 + 640 || orba.size() != 16 + 8 + 640 || orhAudio.size() != 8 + orba.size()) {
+        std::fprintf(stderr, "ORBA/ORH audio packet self-test failed\n");
+        return 8;
+    }
+
     JsonValue::Object report;
     report["ok"] = true;
     report["platform"] = "win32";
     report["codec"] = "h264";
+    report["audioOrbaBytes"] = orba.size();
     report["width"] = kWidth;
     report["height"] = kHeight;
     report["frames"] = JsonValue(std::move(summaries));
@@ -4105,7 +4637,7 @@ private:
             }
         }
         if (!captured) {
-            captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra);
+            captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
         }
         if (!captured || bgra.empty()) {
             writer_.sendError(id, "screen_recording_denied");

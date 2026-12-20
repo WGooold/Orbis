@@ -770,43 +770,45 @@ struct OrbisBotTopBar: View {
             }
         } trailing: {
             let liveActions = runtime.flatMap { store.chatScreens.actions.runtimeId == $0.runtimeId ? store.chatScreens.actions : nil }
-            BotChatMenu(
-                store: store,
-                model: liveActions != nil ? store.chatScreens : nil,
-                actions: liveActions,
-                onOpenSettings: onOpenSettings,
-                onDownloads: onDownloads,
-                onHistory: onHistory,
-                onRemoteDesktop: onRemoteDesktop
-            )
-            if store.supportsRemoteDesktop, let onRemoteDesktop {
-                OrbisIconButton(symbol: "desktopcomputer", label: L10n.tr("远程桌面"), action: onRemoteDesktop)
-                    .disabled(store.connection != .secured)
-                    .accessibilityIdentifier("orbis-bot-remote-desktop")
-            }
-            ZStack(alignment: .topTrailing) {
-                let activeTint: Color? = personal ? palette.warning : (count > 0 ? palette.accent : nil)
-                OrbisIconButton(symbol: "square.grid.2x2", label: L10n.tr("打开工作台"), tint: activeTint, action: onOpenWorkbench)
-                    .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
-                    .accessibilityIdentifier("orbis-bot-workbench-entry")
-                if count > 0 {
-                    let tint = personal ? palette.warning : palette.accent
-                    let badgeText = count > 99 ? "99+" : String(count)
-                    let badgeHeight: CGFloat = 20
-                    OrbisMotionText(badgeText)
-                        .font(.orbisCaption(.semibold).monospacedDigit())
-                        .padding(.horizontal, badgeText.count <= 1 ? 0 : orbisCapsuleTextPadding(height: badgeHeight))
-                        .frame(minWidth: badgeHeight, minHeight: badgeHeight)
-                        .foregroundStyle(tint)
-                        .background(tint.opacity(0.14), in: Capsule())
-                        .background(palette.lift, in: Capsule())
-                        .offset(x: 3, y: -3)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                        .transition(.scale(scale: 0.72).combined(with: .opacity))
+            HStack(spacing: 6) {
+                if store.supportsRemoteDesktop, let onRemoteDesktop {
+                    OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面"), action: onRemoteDesktop)
+                        .disabled(store.connection != .secured)
+                        .accessibilityIdentifier("orbis-bot-remote-desktop")
                 }
+                ZStack(alignment: .topTrailing) {
+                    let activeTint: Color? = personal ? palette.warning : (count > 0 ? palette.accent : nil)
+                    OrbisIconButton(symbol: "square.grid.2x2", label: L10n.tr("打开工作台"), tint: activeTint, action: onOpenWorkbench)
+                        .accessibilityValue(count == 0 ? "" : (personal ? L10n.tr("{0} 项待确认", count) : L10n.tr("工作台 任务 {0} 项", count)))
+                        .accessibilityIdentifier("orbis-bot-workbench-entry")
+                    if count > 0 {
+                        let tint = personal ? palette.warning : palette.accent
+                        let badgeText = count > 99 ? "99+" : String(count)
+                        let badgeHeight: CGFloat = 20
+                        OrbisMotionText(badgeText)
+                            .font(.orbisCaption(.semibold).monospacedDigit())
+                            .padding(.horizontal, badgeText.count <= 1 ? 0 : orbisCapsuleTextPadding(height: badgeHeight))
+                            .frame(minWidth: badgeHeight, minHeight: badgeHeight)
+                            .foregroundStyle(tint)
+                            .background(tint.opacity(0.14), in: Capsule())
+                            .background(palette.lift, in: Capsule())
+                            .offset(x: 3, y: -3)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            .transition(.scale(scale: 0.72).combined(with: .opacity))
+                    }
+                }
+                .animation(InteractionMotion.state, value: count > 0)
+                BotChatMenu(
+                    store: store,
+                    model: liveActions != nil ? store.chatScreens : nil,
+                    actions: liveActions,
+                    onOpenSettings: onOpenSettings,
+                    onDownloads: onDownloads,
+                    onHistory: onHistory,
+                    onRemoteDesktop: onRemoteDesktop
+                )
             }
-            .animation(InteractionMotion.state, value: count > 0)
         }
         .background(palette.base.ignoresSafeArea(edges: .top))
         .accessibilityElement(children: .contain)
@@ -1674,6 +1676,7 @@ struct OrbisBotLiveWorkbench: View {
     let onOpenItem: (BotDispatchItemUi) -> Void
     let onOpenExternalSession: (BotDeskSessionUi) -> Void
     let onReturn: () -> Void
+    var onRemoteDesktop: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
     @Environment(\.orbisReduceMotion) private var reduceMotion
@@ -1762,7 +1765,13 @@ struct OrbisBotLiveWorkbench: View {
             }
         } trailing: {
             OrbisSelectionToolbar(selecting: selecting) { _ in
-                EmptyView()
+                if store.supportsRemoteDesktop, let onRemoteDesktop {
+                    OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面"), action: onRemoteDesktop)
+                        .disabled(store.connection != .secured)
+                        .accessibilityIdentifier("orbis-bot-workbench-remote-desktop")
+                } else {
+                    EmptyView()
+                }
             } selected: {
                 Button(L10n.tr("关闭")) { close(selected) }
                     .font(.orbisLabel(.semibold)).foregroundStyle(palette.error)
@@ -2913,6 +2922,7 @@ struct OrbisBotDrawerView: View {
     let onOpenSessions: () -> Void
     let onOpenProviders: () -> Void
     let onOpenSettings: () -> Void
+    var onOpenRemoteDesktop: (() -> Void)? = nil
     var onBotCreated: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var appearance
@@ -3231,6 +3241,32 @@ struct OrbisBotDrawerView: View {
                 )
                 .accessibilityIdentifier("orbis-bot-drawer-sessions")
 
+                if store.supportsRemoteDesktop, let onOpenRemoteDesktop {
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        onOpenRemoteDesktop()
+                    } label: {
+                        HStack(spacing: 12) {
+                            OrbisRemoteDesktopGlyph(size: 17)
+                                .foregroundStyle(palette.secondary)
+                                .frame(width: 22)
+                            Text(L10n.tr("远程桌面"))
+                                .font(.orbisBody(.medium))
+                                .foregroundStyle(palette.text)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(palette.faint)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(OrbisBotDrawerRowStyle(selected: false, radius: 12))
+                    .accessibilityIdentifier("orbis-bot-drawer-remote-desktop")
+                }
+
                 drawerNavRow(
                     symbol: "slider.horizontal.3",
                     title: "Agent",
@@ -3520,6 +3556,7 @@ struct OrbisBotWorkspaceView: View {
     private var workbench: some View {
         OrbisBotLiveWorkbench(store: store, onOpenItem: onOpenWorkerItem,
                               onOpenExternalSession: openExternalSession, onReturn: { navigate(.chat) },
+                              onRemoteDesktop: onRemoteDesktop,
                               active: page == .workbench && !pageCovered,
                               hostId: store.selectedHostId, botId: store.botSnapshot?.botId)
             .id("\(store.selectedHostId ?? "")|\(store.botSnapshot?.botId ?? "")")
@@ -3776,6 +3813,29 @@ struct OrbisBotWorkspaceView: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     let chipHeight: CGFloat = 38
+                                    if store.supportsRemoteDesktop, let onRemoteDesktop {
+                                        Button {
+                                            OrbisHaptics.selectionChanged()
+                                            onRemoteDesktop()
+                                        } label: {
+                                            HStack(spacing: 6) {
+                                                OrbisRemoteDesktopGlyph(size: 15)
+                                                Text(L10n.tr("远程桌面"))
+                                                    .font(.orbisCaption(.semibold))
+                                            }
+                                            .foregroundStyle(palette.accent)
+                                            .padding(.leading, orbisCapsuleIconPadding(height: chipHeight, glyphSize: 15))
+                                            .padding(.trailing, orbisCapsuleTextPadding(height: chipHeight))
+                                            .offset(x: orbisCapsuleOpticalShift(height: chipHeight, hasLeadingGlyph: true, hasTrailingGlyph: false))
+                                            .frame(height: chipHeight)
+                                            .background(palette.accent.opacity(palette.dark ? 0.14 : 0.08), in: Capsule())
+                                            .neuSurface(inset: false, radius: chipHeight / 2, intensity: 0.35)
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("orbis-bot-cold-remote-desktop")
+                                    }
                                     ForEach(quickPrompts, id: \.self) { promptText in
                                         Button { sendColdPrompt(promptText) } label: {
                                             Text(promptText)

@@ -10,7 +10,7 @@ import { RemoteDesktopHelperClient } from "./remote-desktop-helper-client.js";
 const execFileAsync = promisify(execFile);
 const describeMac = process.platform === "darwin" ? describe : describe.skip;
 
-describeMac("orbis-desktop-helper native macOS binary integration (ADR-0117)", () => {
+describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", () => {
   let tempDir = "";
   let helperBin = "";
 

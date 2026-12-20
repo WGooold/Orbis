@@ -4296,7 +4296,9 @@ struct RemoteDesktopPreview: View {
             "transportMode": "udp_p2p",
         ])
 
-        if args.contains("--preview-control") {
+        if args.contains("--preview-view-only") {
+            desktop.setControlEnabled(false)
+        } else if args.contains("--preview-control") {
             desktop.setControlEnabled(true)
         }
         if args.contains("--preview-direct") {

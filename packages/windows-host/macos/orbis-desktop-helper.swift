@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import AudioToolbox
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -14,13 +15,18 @@ import VideoToolbox
 
 private let kOrhMagic: [UInt8] = [0x4F, 0x52, 0x48] // "ORH"
 private let kOrbdMagic: [UInt8] = [0x4F, 0x52, 0x42, 0x44] // "ORBD"
+private let kOrbaMagic: [UInt8] = [0x4F, 0x52, 0x42, 0x41] // "ORBA"
 private let kPacketKindJson: UInt8 = 1
 private let kPacketKindMedia: UInt8 = 2
+private let kPacketKindAudio: UInt8 = 3
 private let kCodecH264: UInt8 = 1
 private let kCodecJpeg: UInt8 = 2
+private let kAudioCodecImaAdpcm: UInt8 = 1
 private let kMaxPacketPayloadBytes = 8_388_608
 private let kOrbdHeaderBytes = 20
+private let kOrbaHeaderBytes = 16
 private let kMaxMediaFrameBytes = 960 * 1024 // Matches REMOTE_DESKTOP_MAX_FRAME_BYTES in protocol
+private let kMaxAudioPacketBytes = 16 * 1024
 private let kMaxScreenshotBytes = 2_500_000
 
 private struct HelperError: Error {
@@ -76,6 +82,137 @@ private func buildOrbdFrame(
     out.append(UInt8(timestampMs & 0xFF))
     out.append(encoded)
     return out
+}
+
+private func buildOrbaPacket(
+    codec: UInt8,
+    channels: UInt8,
+    sampleRateHz: Int,
+    sampleFrames: Int,
+    seq: UInt16,
+    timestampMs: UInt32,
+    encoded: Data
+) -> Data? {
+    let srDiv100 = sampleRateHz / 100
+    guard (channels == 1 || channels == 2),
+          srDiv100 >= 80, srDiv100 <= 1920, srDiv100 * 100 == sampleRateHz,
+          sampleFrames >= 1, sampleFrames <= 8192,
+          !encoded.isEmpty,
+          encoded.count + kOrbaHeaderBytes <= kMaxAudioPacketBytes else {
+        return nil
+    }
+    var out = Data(capacity: kOrbaHeaderBytes + encoded.count)
+    out.append(contentsOf: kOrbaMagic)
+    out.append(codec)
+    out.append(channels)
+    let sr = UInt16(srDiv100)
+    let sf = UInt16(sampleFrames)
+    out.append(UInt8((sr >> 8) & 0xFF))
+    out.append(UInt8(sr & 0xFF))
+    out.append(UInt8((sf >> 8) & 0xFF))
+    out.append(UInt8(sf & 0xFF))
+    out.append(UInt8((seq >> 8) & 0xFF))
+    out.append(UInt8(seq & 0xFF))
+    out.append(UInt8((timestampMs >> 24) & 0xFF))
+    out.append(UInt8((timestampMs >> 16) & 0xFF))
+    out.append(UInt8((timestampMs >> 8) & 0xFF))
+    out.append(UInt8(timestampMs & 0xFF))
+    out.append(encoded)
+    return out
+}
+
+// MARK: - Low-Latency Stereo IMA ADPCM Audio Encoder
+
+private let kImaIndexTable: [Int] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
+private let kImaStepTable: [Int] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+    253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+    3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+]
+
+private final class ImaAdpcmStereoEncoder {
+    private var predL: Int = 0
+    private var indexL: Int = 0
+    private var predR: Int = 0
+    private var indexR: Int = 0
+
+    func reset() {
+        predL = 0
+        indexL = 0
+        predR = 0
+        indexR = 0
+    }
+
+    private static func encodeSample(_ sample: Int, predictor: inout Int, stepIndex: inout Int) -> UInt8 {
+        let step = kImaStepTable[stepIndex]
+        var diff = sample - predictor
+        var sign = 0
+        if diff < 0 {
+            sign = 8
+            diff = -diff
+        }
+        var code = 0
+        var vpdiff = step >> 3
+        if diff >= step {
+            code |= 4
+            diff -= step
+            vpdiff += step
+        }
+        let halfStep = step >> 1
+        if diff >= halfStep {
+            code |= 2
+            diff -= halfStep
+            vpdiff += halfStep
+        }
+        let quarterStep = step >> 2
+        if diff >= quarterStep {
+            code |= 1
+            vpdiff += quarterStep
+        }
+        var nextPred = (sign != 0) ? (predictor - vpdiff) : (predictor + vpdiff)
+        if nextPred > 32767 { nextPred = 32767 }
+        else if nextPred < -32768 { nextPred = -32768 }
+        predictor = nextPred
+        code |= sign
+        var nextIdx = stepIndex + kImaIndexTable[code]
+        if nextIdx < 0 { nextIdx = 0 }
+        else if nextIdx > 88 { nextIdx = 88 }
+        stepIndex = nextIdx
+        return UInt8(code & 0x0F)
+    }
+
+    func encodeStereo(interleavedPcm16: [Int16], sampleFrames: Int) -> Data? {
+        guard sampleFrames >= 1, interleavedPcm16.count >= sampleFrames * 2 else { return nil }
+        predL = max(-32768, min(32767, predL))
+        indexL = max(0, min(88, indexL))
+        predR = max(-32768, min(32767, predR))
+        indexR = max(0, min(88, indexR))
+
+        var out = Data(count: 8 + sampleFrames)
+        out.withUnsafeMutableBytes { raw in
+            guard let dst = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let pl = Int16(predL)
+            let pr = Int16(predR)
+            dst[0] = UInt8(truncatingIfNeeded: pl)
+            dst[1] = UInt8(truncatingIfNeeded: pl >> 8)
+            dst[2] = UInt8(indexL)
+            dst[3] = 0
+            dst[4] = UInt8(truncatingIfNeeded: pr)
+            dst[5] = UInt8(truncatingIfNeeded: pr >> 8)
+            dst[6] = UInt8(indexR)
+            dst[7] = 0
+            for i in 0..<sampleFrames {
+                let l = Self.encodeSample(Int(interleavedPcm16[i * 2]), predictor: &predL, stepIndex: &indexL)
+                let r = Self.encodeSample(Int(interleavedPcm16[i * 2 + 1]), predictor: &predR, stepIndex: &indexR)
+                dst[8 + i] = (r << 4) | l
+            }
+        }
+        return out
+    }
 }
 
 private func buildOrhPacket(kind: UInt8, payload: Data) -> Data? {
@@ -176,6 +313,31 @@ private final class PacketWriter: @unchecked Sendable {
         sendRawPacket(kind: kPacketKindMedia, payload: orbd)
         return true
     }
+
+    @discardableResult
+    func sendAudio(
+        codec: UInt8,
+        channels: UInt8,
+        sampleRateHz: Int,
+        sampleFrames: Int,
+        seq: UInt16,
+        timestampMs: UInt32,
+        encoded: Data
+    ) -> Bool {
+        guard let orba = buildOrbaPacket(
+            codec: codec,
+            channels: channels,
+            sampleRateHz: sampleRateHz,
+            sampleFrames: sampleFrames,
+            seq: seq,
+            timestampMs: timestampMs,
+            encoded: encoded
+        ) else {
+            return false
+        }
+        sendRawPacket(kind: kPacketKindAudio, payload: orba)
+        return true
+    }
 }
 
 // MARK: - Display Enumeration
@@ -192,13 +354,14 @@ private struct DisplayInfo {
     let originX: Int
     let originY: Int
     let isPrimary: Bool
+    let refreshHz: Int
 
     var scalePercent: Int {
         return max(1, min(65_535, Int((scaleFactor * 100.0).rounded())))
     }
 
     func toDict() -> [String: Any] {
-        return [
+        var dict: [String: Any] = [
             "id": id,
             "name": name,
             "width": width,
@@ -210,6 +373,10 @@ private struct DisplayInfo {
             "originY": originY,
             "isPrimary": isPrimary,
         ]
+        if refreshHz > 0 {
+            dict["refreshHz"] = refreshHz
+        }
+        return dict
     }
 }
 
@@ -231,12 +398,16 @@ private func enumerateDisplays() -> [DisplayInfo] {
         return []
     }
 
-    let screenMetadata: [CGDirectDisplayID: (name: String, scale: Double)] = runOnMainSync {
-        var map: [CGDirectDisplayID: (String, Double)] = [:]
+    let screenMetadata: [CGDirectDisplayID: (name: String, scale: Double, maxFps: Int)] = runOnMainSync {
+        var map: [CGDirectDisplayID: (String, Double, Int)] = [:]
         for screen in NSScreen.screens {
             if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
                 let did = CGDirectDisplayID(num.uint32Value)
-                map[did] = (screen.localizedName, Double(screen.backingScaleFactor))
+                var maxHz = 0
+                if #available(macOS 12.0, *) {
+                    maxHz = screen.maximumFramesPerSecond
+                }
+                map[did] = (screen.localizedName, Double(screen.backingScaleFactor), maxHz)
             }
         }
         return map
@@ -257,15 +428,23 @@ private func enumerateDisplays() -> [DisplayInfo] {
         let meta = screenMetadata[did]
         var physW = logicalW
         var physH = logicalH
-        if let mode = CGDisplayCopyDisplayMode(did), mode.pixelWidth > 0, mode.pixelHeight > 0 {
-            physW = mode.pixelWidth
-            physH = mode.pixelHeight
+        var detectedHz = meta?.maxFps ?? 0
+        if let mode = CGDisplayCopyDisplayMode(did) {
+            if mode.pixelWidth > 0, mode.pixelHeight > 0 {
+                physW = mode.pixelWidth
+                physH = mode.pixelHeight
+            }
+            let modeHz = Int(mode.refreshRate.rounded())
+            if modeHz > detectedHz {
+                detectedHz = modeHz
+            }
         } else if let scale = meta?.scale, scale > 0 {
             physW = Int((Double(logicalW) * scale).rounded())
             physH = Int((Double(logicalH) * scale).rounded())
         }
         physW = max(1, min(65_536, physW))
         physH = max(1, min(65_536, physH))
+        let refreshHz = detectedHz > 0 ? max(1, min(500, detectedHz)) : 60
 
         let rawScale = Double(physW) / Double(logicalW)
         let scale = max(0.25, min(16.0, (rawScale * 100.0).rounded() / 100.0))
@@ -288,7 +467,8 @@ private func enumerateDisplays() -> [DisplayInfo] {
             scaleFactor: scale,
             originX: origX,
             originY: origY,
-            isPrimary: isPrimary
+            isPrimary: isPrimary,
+            refreshHz: refreshHz
         ))
     }
 
@@ -305,7 +485,8 @@ private func enumerateDisplays() -> [DisplayInfo] {
             scaleFactor: first.scaleFactor,
             originX: first.originX,
             originY: first.originY,
-            isPrimary: true
+            isPrimary: true,
+            refreshHz: first.refreshHz
         )
     }
 
@@ -648,8 +829,8 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
     init?(width: Int, height: Int, bitrateKbps: Int, maxFps: Int, onFrame: @escaping (EncodedH264Frame) -> Void) {
         self.width = max(16, (width + 1) & ~1)
         self.height = max(16, (height + 1) & ~1)
-        self.bitrateKbps = max(100, min(50_000, bitrateKbps))
-        self.maxFps = max(1, min(60, maxFps))
+        self.bitrateKbps = max(100, min(100_000, bitrateKbps))
+        self.maxFps = max(1, min(120, maxFps))
         self.onFrame = onFrame
 
         let spec: [CFString: Any] = [
@@ -724,10 +905,11 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
 
     func applyRateControl(bitrateKbps: Int, maxFps: Int) {
         guard let s = session else { return }
-        self.bitrateKbps = max(100, min(50_000, bitrateKbps))
-        self.maxFps = max(1, min(60, maxFps))
+        self.bitrateKbps = max(100, min(100_000, bitrateKbps))
+        self.maxFps = max(1, min(120, maxFps))
         let bps = self.bitrateKbps * 1000
-        let bytesPerSec = max(16_000, Int(Double(bps) / 8.0 * 1.5))
+        let mult = self.bitrateKbps <= 3_000 ? 1.25 : 1.5
+        let bytesPerSec = max(16_000, Int(Double(bps) / 8.0 * mult))
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: self.maxFps as CFNumber)
         VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
         let limits: [NSNumber] = [NSNumber(value: bytesPerSec), NSNumber(value: 1)]
@@ -886,14 +1068,24 @@ private final class H264AnnexBEncoder: @unchecked Sendable {
 
 @available(macOS 12.3, *)
 private final class SCStreamOutputBridge: NSObject, SCStreamOutput, SCStreamDelegate {
-    private let onSample: (CMSampleBuffer) -> Void
+    private let onScreenSample: (CMSampleBuffer) -> Void
+    private let onAudioSample: ((CMSampleBuffer) -> Void)?
 
-    init(onSample: @escaping (CMSampleBuffer) -> Void) {
-        self.onSample = onSample
+    init(
+        onScreenSample: @escaping (CMSampleBuffer) -> Void,
+        onAudioSample: ((CMSampleBuffer) -> Void)? = nil
+    ) {
+        self.onScreenSample = onScreenSample
+        self.onAudioSample = onAudioSample
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        guard CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        if #available(macOS 13.0, *), type == .audio {
+            onAudioSample?(sampleBuffer)
+            return
+        }
+        guard type == .screen else { return }
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
            let first = attachments.first,
            let rawStatus = first[.status] as? Int,
@@ -901,7 +1093,7 @@ private final class SCStreamOutputBridge: NSObject, SCStreamOutput, SCStreamDele
            status != .complete {
             return
         }
-        onSample(sampleBuffer)
+        onScreenSample(sampleBuffer)
     }
 }
 
@@ -932,8 +1124,17 @@ private final class StreamController: @unchecked Sendable {
     private var scStreamRef: AnyObject?
     private var scOutputRef: AnyObject?
     private var fallbackTimer: DispatchSourceTimer?
+    private var h264PacerTimer: DispatchSourceTimer?
     private var cursorTimer: DispatchSourceTimer?
     private var lastCursorKey: String = ""
+
+    private let audioQueue = DispatchQueue(label: "com.orbis.desktop.helper.audio", qos: .userInteractive)
+    private var audioEnabled: Bool = true
+    private var audioSeq: UInt16 = 0
+    private var audioSampleRateHz: Int = 24_000
+    private var audioPcmAccum: [Int16] = []
+    private var audioHangoverPackets: Int = 0
+    private let adpcmEncoder = ImaAdpcmStereoEncoder()
 
     init(writer: PacketWriter) {
         self.writer = writer
@@ -957,10 +1158,11 @@ private final class StreamController: @unchecked Sendable {
         }
         let preferredCodecs = (params["preferredCodecs"] as? [String])?.map { $0.lowercased() }
         let allowJpegFallback = preferredCodecs.map { $0.contains("jpeg") } ?? true
-        let reqMaxDim = max(320, min(3840, (params["maxDimension"] as? NSNumber)?.intValue ?? 1920))
-        let reqMaxFps = max(1, min(60, (params["maxFps"] as? NSNumber)?.intValue ?? 24))
-        let reqBitrate = max(100, min(50_000, (params["bitrateKbps"] as? NSNumber)?.intValue ?? 1200))
+        let reqMaxDim = max(320, min(4096, (params["maxDimension"] as? NSNumber)?.intValue ?? 1920))
+        let reqMaxFps = max(1, min(120, (params["maxFps"] as? NSNumber)?.intValue ?? 24))
+        let reqBitrate = max(100, min(100_000, (params["bitrateKbps"] as? NSNumber)?.intValue ?? 1200))
         let reqQuality = max(15, min(95, (params["quality"] as? NSNumber)?.intValue ?? 68))
+        let reqAudio = (params["audio"] as? Bool) ?? true
 
         return queue.sync { () -> Result<[String: Any], HelperError> in
             stopLocked()
@@ -971,6 +1173,8 @@ private final class StreamController: @unchecked Sendable {
             self.maxFps = reqMaxFps
             self.bitrateKbps = reqBitrate
             self.quality = reqQuality
+            self.audioEnabled = reqAudio
+            self.resetAudioStateLocked()
             self.minFrameIntervalMs = UInt64(max(1, 1000 / reqMaxFps))
             self.seq = 0
             self.lastFrameHash = nil
@@ -1038,7 +1242,7 @@ private final class StreamController: @unchecked Sendable {
             }
 
             if let newMaxDim = (params["maxDimension"] as? NSNumber)?.intValue {
-                let clamped = max(320, min(3840, newMaxDim))
+                let clamped = max(320, min(4096, newMaxDim))
                 if clamped != maxDimension {
                     maxDimension = clamped
                     needsRestartCapture = true
@@ -1046,7 +1250,7 @@ private final class StreamController: @unchecked Sendable {
             }
 
             if let newFps = (params["maxFps"] as? NSNumber)?.intValue {
-                let clamped = max(1, min(60, newFps))
+                let clamped = max(1, min(120, newFps))
                 if clamped != maxFps {
                     maxFps = clamped
                     minFrameIntervalMs = UInt64(max(1, 1000 / clamped))
@@ -1055,11 +1259,17 @@ private final class StreamController: @unchecked Sendable {
             }
 
             if let newBitrate = (params["bitrateKbps"] as? NSNumber)?.intValue {
-                bitrateKbps = max(100, min(50_000, newBitrate))
+                bitrateKbps = max(100, min(100_000, newBitrate))
             }
 
             if let newQuality = (params["quality"] as? NSNumber)?.intValue {
                 quality = max(15, min(95, newQuality))
+            }
+
+            if let newAudio = params["audio"] as? Bool, newAudio != audioEnabled {
+                audioEnabled = newAudio
+                resetAudioStateLocked()
+                updateCaptureFpsLocked(fps: maxFps)
             }
 
             let reqKeyframe = (params["requestKeyframe"] as? Bool) ?? false
@@ -1142,12 +1352,44 @@ private final class StreamController: @unchecked Sendable {
     }
 
     private func startCaptureBackendLocked(display: DisplayInfo, width: Int, height: Int, fps: Int) {
+        if codec == "h264" {
+            startH264PacerLocked(fps: fps)
+        }
         if #available(macOS 12.3, *) {
             if startSCStreamLocked(display: display, width: width, height: height, fps: fps) {
                 return
             }
         }
         startFallbackTimerLocked(display: display, width: width, height: height, fps: fps)
+    }
+
+    private func startH264PacerLocked(fps: Int) {
+        h264PacerTimer?.cancel()
+        h264PacerTimer = nil
+        guard codec == "h264" else { return }
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+        let pacerFps = min(60, max(1, fps))
+        let intervalUs = max(4_000, 1_000_000 / pacerFps)
+        timer.schedule(deadline: .now() + .microseconds(intervalUs), repeating: .microseconds(intervalUs), leeway: .microseconds(500))
+        timer.setEventHandler { [weak self] in
+            guard let self = self,
+                  self.active,
+                  self.codec == "h264",
+                  let pb = self.lastPixelBuffer else {
+                return
+            }
+            let nowMs = monotonicMillis()
+            let jitterSlackMs = max(UInt64(4), self.minFrameIntervalMs / 5)
+            if !self.forceKeyframePending && (nowMs - self.lastEmitMs + jitterSlackMs < self.minFrameIntervalMs) {
+                return
+            }
+            let forceIdr = self.forceKeyframePending
+            self.forceKeyframePending = false
+            self.lastEmitMs = nowMs
+            _ = self.h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr)
+        }
+        self.h264PacerTimer = timer
+        timer.resume()
     }
 
     private func scheduleInitialFrameFallbackLocked(display: DisplayInfo, width: Int, height: Int) {
@@ -1190,20 +1432,34 @@ private final class StreamController: @unchecked Sendable {
             config.height = height
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
             config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.queueDepth = 3
+            config.queueDepth = 4
             config.showsCursor = false
-
-            let bridge = SCStreamOutputBridge { [weak self] sampleBuffer in
-                guard let self = self,
-                      let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-                self.queue.async {
-                    guard self.active else { return }
-                    self.processCapturedPixelBufferLocked(pb)
-                }
+            if #available(macOS 13.0, *) {
+                config.capturesAudio = self.audioEnabled
+                config.sampleRate = 24_000
+                config.channelCount = 2
+                config.excludesCurrentProcessAudio = false
             }
+
+            let bridge = SCStreamOutputBridge(
+                onScreenSample: { [weak self] sampleBuffer in
+                    guard let self = self,
+                          let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+                    self.queue.async {
+                        guard self.active else { return }
+                        self.processCapturedPixelBufferLocked(pb)
+                    }
+                },
+                onAudioSample: { [weak self] sampleBuffer in
+                    self?.processCapturedAudioSampleBuffer(sampleBuffer)
+                }
+            )
             let stream = SCStream(filter: filter, configuration: config, delegate: bridge)
             do {
                 try stream.addStreamOutput(bridge, type: .screen, sampleHandlerQueue: self.queue)
+                if #available(macOS 13.0, *) {
+                    try? stream.addStreamOutput(bridge, type: .audio, sampleHandlerQueue: self.audioQueue)
+                }
                 stream.startCapture { startErr in
                     if startErr == nil {
                         box.stream = stream
@@ -1248,13 +1504,180 @@ private final class StreamController: @unchecked Sendable {
             config.height = targetHeight
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
             config.pixelFormat = kCVPixelFormatType_32BGRA
-            config.queueDepth = 3
+            config.queueDepth = 4
             config.showsCursor = false
+            if #available(macOS 13.0, *) {
+                config.capturesAudio = audioEnabled
+                config.sampleRate = 24_000
+                config.channelCount = 2
+                config.excludesCurrentProcessAudio = false
+            }
             stream.updateConfiguration(config) { _ in }
         }
         if let timer = fallbackTimer {
             let intervalMs = max(16, 1000 / max(1, fps))
             timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs))
+        }
+        if codec == "h264" {
+            startH264PacerLocked(fps: fps)
+        }
+    }
+
+    private func resetAudioStateLocked() {
+        let enabled = audioEnabled
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.audioPcmAccum.removeAll(keepingCapacity: true)
+            self.audioHangoverPackets = 0
+            self.adpcmEncoder.reset()
+            if !enabled {
+                self.audioSeq = 0
+            }
+        }
+    }
+
+    private func processCapturedAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard active, audioEnabled else { return }
+        let numFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numFrames > 0,
+              let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc) else {
+            return
+        }
+        let asbd = asbdPtr.pointee
+        let rawRate = Int(asbd.mSampleRate.rounded())
+        guard rawRate >= 8_000, rawRate <= 192_000 else { return }
+        let outRate = (rawRate % 100 == 0 && rawRate <= 48_000) ? rawRate : 24_000
+        if outRate != audioSampleRateHz {
+            audioSampleRateHz = outRate
+            audioPcmAccum.removeAll(keepingCapacity: true)
+            adpcmEncoder.reset()
+        }
+
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+
+        let ablBytes = MemoryLayout<AudioBufferList>.size + max(0, channels - 1) * MemoryLayout<AudioBuffer>.size
+        let ablRaw = UnsafeMutableRawPointer.allocate(
+            byteCount: ablBytes,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { ablRaw.deallocate() }
+        let ablPtr = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
+        var blockBuffer: CMBlockBuffer?
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: ablBytes,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard !abl.isEmpty else { return }
+
+        @inline(__always)
+        func clampFloatToPcm16(_ v: Float) -> Int16 {
+            if !v.isFinite { return 0 }
+            let scaled = max(-32768.0, min(32767.0, Double(v) * 32767.0))
+            return Int16(scaled.rounded())
+        }
+
+        func readSrcStereo(_ srcFrame: Int) -> (Int16, Int16) {
+            if isFloat && asbd.mBitsPerChannel == 32 {
+                if isNonInterleaved {
+                    guard let p0 = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return (0, 0) }
+                    let l = clampFloatToPcm16(p0[srcFrame])
+                    if abl.count > 1, let p1 = abl[1].mData?.assumingMemoryBound(to: Float.self) {
+                        return (l, clampFloatToPcm16(p1[srcFrame]))
+                    }
+                    return (l, l)
+                } else {
+                    guard let p = abl[0].mData?.assumingMemoryBound(to: Float.self) else { return (0, 0) }
+                    let base = srcFrame * channels
+                    let l = clampFloatToPcm16(p[base])
+                    let r = channels > 1 ? clampFloatToPcm16(p[base + 1]) : l
+                    return (l, r)
+                }
+            } else if isSignedInt && asbd.mBitsPerChannel == 16 {
+                if isNonInterleaved {
+                    guard let p0 = abl[0].mData?.assumingMemoryBound(to: Int16.self) else { return (0, 0) }
+                    let l = p0[srcFrame]
+                    if abl.count > 1, let p1 = abl[1].mData?.assumingMemoryBound(to: Int16.self) {
+                        return (l, p1[srcFrame])
+                    }
+                    return (l, l)
+                } else {
+                    guard let p = abl[0].mData?.assumingMemoryBound(to: Int16.self) else { return (0, 0) }
+                    let base = srcFrame * channels
+                    let l = p[base]
+                    let r = channels > 1 ? p[base + 1] : l
+                    return (l, r)
+                }
+            }
+            return (0, 0)
+        }
+
+        if rawRate == outRate {
+            audioPcmAccum.reserveCapacity(audioPcmAccum.count + numFrames * 2)
+            for i in 0..<numFrames {
+                let (l, r) = readSrcStereo(i)
+                audioPcmAccum.append(l)
+                audioPcmAccum.append(r)
+            }
+        } else {
+            let outFrames = max(1, Int((Double(numFrames) * Double(outRate) / Double(rawRate)).rounded()))
+            audioPcmAccum.reserveCapacity(audioPcmAccum.count + outFrames * 2)
+            for o in 0..<outFrames {
+                let srcIdx = min(numFrames - 1, Int((Double(o) * Double(rawRate)) / Double(outRate)))
+                let (l, r) = readSrcStereo(srcIdx)
+                audioPcmAccum.append(l)
+                audioPcmAccum.append(r)
+            }
+        }
+
+        // Emit 20ms stereo IMA ADPCM packets (e.g. 480 frames @ 24kHz = 504B, 960 frames @ 48kHz = 984B)
+        let packetFrames = max(160, outRate / 50)
+        let samplesPerPacket = packetFrames * 2
+        while audioPcmAccum.count >= samplesPerPacket {
+            let chunk = Array(audioPcmAccum.prefix(samplesPerPacket))
+            audioPcmAccum.removeFirst(samplesPerPacket)
+
+            var peakAbs: Int = 0
+            for s in chunk {
+                let a = abs(Int(s))
+                if a > peakAbs { peakAbs = a }
+            }
+            if peakAbs >= 24 {
+                audioHangoverPackets = 6
+            } else if audioHangoverPackets > 0 {
+                audioHangoverPackets -= 1
+            } else {
+                // Pure digital silence: save 100% audio bandwidth and reset ADPCM state cleanly
+                adpcmEncoder.reset()
+                continue
+            }
+
+            guard let encoded = adpcmEncoder.encodeStereo(interleavedPcm16: chunk, sampleFrames: packetFrames) else {
+                continue
+            }
+            let ts = UInt32(truncatingIfNeeded: monotonicMillis())
+            let seq = audioSeq
+            audioSeq &+= 1
+            writer.sendAudio(
+                codec: kAudioCodecImaAdpcm,
+                channels: 2,
+                sampleRateHz: outRate,
+                sampleFrames: packetFrames,
+                seq: seq,
+                timestampMs: ts,
+                encoded: encoded
+            )
         }
     }
 
@@ -1284,51 +1707,48 @@ private final class StreamController: @unchecked Sendable {
     private func processCapturedPixelBufferLocked(_ pb: CVPixelBuffer) {
         guard active, let disp = display else { return }
         let nowMs = monotonicMillis()
-        if !forceKeyframePending && (nowMs - lastEmitMs + 2 < minFrameIntervalMs) {
+        let jitterSlackMs = max(UInt64(2), minFrameIntervalMs / 4)
+        if !forceKeyframePending && (nowMs - lastEmitMs + jitterSlackMs < minFrameIntervalMs) {
+            lastPixelBuffer = pb
+            return
+        }
+
+        if codec == "h264" {
+            // Pure IOSurface -> VideoToolbox zero-copy path (no CPU CVPixelBufferLockBaseAddress readback!)
+            lastPixelBuffer = pb
+            lastEmitMs = nowMs
+            let forceIdr = forceKeyframePending
+            forceKeyframePending = false
+            _ = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr)
             return
         }
 
         let frameHash = computePixelBufferHash(pb)
         if !forceKeyframePending, let prevHash = lastFrameHash, prevHash == frameHash {
-            if codec == "h264", stillRefinementRemaining > 0 {
-                stillRefinementRemaining -= 1
-                lastEmitMs = nowMs
-                _ = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: false)
-                if stillRefinementRemaining > 0 {
-                    scheduleStaticRefinementLocked()
-                }
-            }
             return
         }
 
         lastFrameHash = frameHash
         lastPixelBuffer = pb
         lastEmitMs = nowMs
-        let forceIdr = forceKeyframePending
         forceKeyframePending = false
-        stillRefinementRemaining = (codec == "h264" && !forceIdr) ? 4 : 2
 
-        if codec == "h264" {
-            _ = h264Encoder?.encode(pixelBuffer: pb, forceKeyframe: forceIdr)
-            scheduleStaticRefinementLocked()
-        } else {
-            guard let cgImg = makeCGImageFromPixelBuffer(pb),
-                  let (jpegData, _) = encodeCGImage(cgImg, format: "jpeg", quality: quality, maxBytes: kMaxMediaFrameBytes - kOrbdHeaderBytes) else {
-                return
-            }
-            let ts = UInt32(truncatingIfNeeded: nowMs)
-            if writer.sendMedia(
-                codec: kCodecJpeg,
-                keyframe: true,
-                width: cgImg.width,
-                height: cgImg.height,
-                scalePercent: disp.scalePercent,
-                seq: seq,
-                timestampMs: ts,
-                encoded: jpegData
-            ) {
-                seq &+= 1
-            }
+        guard let cgImg = makeCGImageFromPixelBuffer(pb),
+              let (jpegData, _) = encodeCGImage(cgImg, format: "jpeg", quality: quality, maxBytes: kMaxMediaFrameBytes - kOrbdHeaderBytes) else {
+            return
+        }
+        let ts = UInt32(truncatingIfNeeded: nowMs)
+        if writer.sendMedia(
+            codec: kCodecJpeg,
+            keyframe: true,
+            width: cgImg.width,
+            height: cgImg.height,
+            scalePercent: disp.scalePercent,
+            seq: seq,
+            timestampMs: ts,
+            encoded: jpegData
+        ) {
+            seq &+= 1
         }
     }
 
@@ -1375,6 +1795,10 @@ private final class StreamController: @unchecked Sendable {
     }
 
     private func stopCaptureBackendLocked() {
+        if let pt = h264PacerTimer {
+            pt.cancel()
+            h264PacerTimer = nil
+        }
         if let timer = fallbackTimer {
             timer.cancel()
             fallbackTimer = nil
@@ -1393,6 +1817,7 @@ private final class StreamController: @unchecked Sendable {
             cursorTimer = nil
         }
         stopCaptureBackendLocked()
+        resetAudioStateLocked()
         h264Encoder?.invalidate()
         h264Encoder = nil
         lastPixelBuffer = nil
@@ -1906,10 +2331,37 @@ private func runSelfTestEncode() -> Int32 {
         ])
     }
 
+    // Verify 20ms stereo IMA ADPCM + ORBA + ORH framing
+    var testPcm = [Int16](repeating: 0, count: 480 * 2)
+    for i in 0..<480 {
+        let t = Double(i) / 24_000.0
+        testPcm[i * 2] = Int16((sin(2.0 * .pi * 440.0 * t) * 14_000.0).rounded())
+        testPcm[i * 2 + 1] = Int16((sin(2.0 * .pi * 660.0 * t) * 12_000.0).rounded())
+    }
+    let adpcm = ImaAdpcmStereoEncoder()
+    guard let adpcmPayload = adpcm.encodeStereo(interleavedPcm16: testPcm, sampleFrames: 480),
+          adpcmPayload.count == 8 + 480,
+          let orba = buildOrbaPacket(
+              codec: kAudioCodecImaAdpcm,
+              channels: 2,
+              sampleRateHz: 24_000,
+              sampleFrames: 480,
+              seq: 7,
+              timestampMs: 2048,
+              encoded: adpcmPayload
+          ),
+          orba.count == 16 + 8 + 480,
+          let orhAudio = buildOrhPacket(kind: kPacketKindAudio, payload: orba),
+          orhAudio.count == 8 + orba.count else {
+        fputs("ORBA/ORH audio packet self-test failed\n", stderr)
+        return 10
+    }
+
     let report: [String: Any] = [
         "ok": true,
         "platform": "darwin",
         "codec": "h264",
+        "audioOrbaBytes": orba.count,
         "width": w,
         "height": h,
         "frames": summaries,

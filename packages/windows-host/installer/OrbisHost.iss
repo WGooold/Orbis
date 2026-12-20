@@ -173,6 +173,15 @@ begin
     '"' + RuntimeRoot + '\packages\host\dist\claude-integration-install.js" "' + RuntimeRoot + '\packages\claude-mod" --settings "' + ExpandConstant('{localappdata}\Orbis\Orbis Host\settings.ini') + '"',
     '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
     Log('Could not register Orbis with Claude Code. The desktop app will retry when opened.');
+  { ADR-0120: When running elevated, register UDP P2P inbound + edge-traversal allowance so UPnP/Cone NAT hole-punching works on Public Wi-Fi without dropping 5G Symmetric NAT packets. }
+  if IsAdminInstallMode or IsAdmin then begin
+    Exec(ExpandConstant('{sys}\netsh.exe'),
+      'advfirewall firewall delete rule name="Orbis Host UDP P2P" program="' + RuntimeRoot + '\node\node.exe"',
+      '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+    Exec(ExpandConstant('{sys}\netsh.exe'),
+      'advfirewall firewall add rule name="Orbis Host UDP P2P" dir=in action=allow protocol=UDP program="' + RuntimeRoot + '\node\node.exe" edge=yes profile=any',
+      '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

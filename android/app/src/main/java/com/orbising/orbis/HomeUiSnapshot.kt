@@ -52,6 +52,7 @@ internal class HomeUiWorker {
             openCodeAvailability = source.openCodeAvailability, openClawBackendAdvice = source.openClawBackendAdvice,
             agentEnablementRevision = source.agentEnablementRevision, agentEnablementRows = source.agentEnablementRows,
             capabilities = source.capabilities, currentProviders = source.currentProviders,
+            supportsRemoteDesktop = source.supportsRemoteDesktop,
             supportsHostBot = source.supportsHostBot, botSnapshot = source.botSnapshot, botBusy = source.botBusy, botError = source.botError,
             sessionActivateRequests = source.sessionActivateRequests, ledger = OperationLedger(connection = source.ledger.connection, operations = source.ledger.operations.filter {
                 it.payload is LedgerPayload.Archive || it.payload is LedgerPayload.Quit

@@ -402,7 +402,7 @@ struct ChatHeaderView: View, Equatable {
                 .accessibilityAddTraits(.isButton)
         } trailing: {
             if actions.connection.supportsRemoteDesktop, let onRemoteDesktop {
-                OrbisIconButton(symbol: "desktopcomputer", label: L10n.tr("远程桌面")) {
+                OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面")) {
                     composerFocus.focused = false
                     onRemoteDesktop()
                 }

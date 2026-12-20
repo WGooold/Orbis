@@ -409,10 +409,11 @@ class RemoteDesktopTest {
         )
 
         try {
-            // Starts in View-Only mode by default
-            assertFalse(controller.uiState.value.controlEnabled)
+            // Starts in Control mode by default (Control-First Priority)
+            assertTrue(controller.uiState.value.controlEnabled)
+            assertFalse(controller.uiState.value.userRequestedViewOnly)
 
-            // Consumes host.desktop.state where allowInput = false -> blocks unlocking control
+            // Consumes host.desktop.state where allowInput = false -> enforces View-Only while keeping userRequestedViewOnly = false
             val stateMsg = buildJsonObject {
                 put("type", "host.desktop.state")
                 put("protocolVersion", 19)
@@ -437,10 +438,12 @@ class RemoteDesktopTest {
             }
             assertTrue(controller.consumeControlMessage(stateMsg))
             assertEquals("disp-1", controller.uiState.value.activeDisplay?.id)
+            assertFalse(controller.uiState.value.controlEnabled)
+            assertFalse(controller.uiState.value.userRequestedViewOnly)
             assertFalse(controller.setControlEnabled(true))
             assertFalse(controller.uiState.value.controlEnabled)
 
-            // Host grants allowInput = true -> unlocking control succeeds
+            // Host grants allowInput = true -> automatically restores Control mode immediately without needing another manual toggle!
             val allowInputMsg = buildJsonObject {
                 put("type", "host.desktop.state")
                 put("protocolVersion", 19)
@@ -451,8 +454,18 @@ class RemoteDesktopTest {
                 put("supportedCodecs", stateMsg["supportedCodecs"]!!)
             }
             assertTrue(controller.consumeControlMessage(allowInputMsg))
-            assertTrue(controller.setControlEnabled(true))
             assertTrue(controller.uiState.value.controlEnabled)
+            assertFalse(controller.uiState.value.userRequestedViewOnly)
+
+            // Only deliberate user opt-in enters View-Only, and exiting the screen resets back to Control-first for next visit
+            assertTrue(controller.setControlEnabled(false))
+            assertFalse(controller.uiState.value.controlEnabled)
+            assertTrue(controller.uiState.value.userRequestedViewOnly)
+            assertTrue(controller.consumeControlMessage(allowInputMsg))
+            assertFalse(controller.uiState.value.controlEnabled)
+            controller.onScreenExited()
+            assertTrue(controller.uiState.value.controlEnabled)
+            assertFalse(controller.uiState.value.userRequestedViewOnly)
 
             // HomeOverlay.RemoteDesktop mounts over Settings AND over an open Chat session cleanly (returning back to Chat!)
             val layers = resolveHomeOverlayLayers(
@@ -1258,6 +1271,127 @@ class RemoteDesktopTest {
         } finally {
             client.close()
             shiftedHostSocket.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun enablesControlDuringStartupCandidateGatherPreservesAcrossLifecycleAndHealsDesyncedState() {
+        val sentMessages = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-win",
+            sendControl = { msg ->
+                sentMessages.add(msg)
+                true
+            },
+            isReady = { true },
+        )
+
+        try {
+            // Simulate Android screen entry: ON_START fires onScreenStarted() and defaults straight to controlEnabled = true
+            // with zero UI-side setControlEnabled() call needed!
+            controller.onScreenStarted()
+            assertTrue(controller.uiState.value.controlEnabled)
+            val sid = controller.uiState.value.sessionId!!
+
+            // Wait for host.desktop.start to dispatch after candidate gather
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (
+                System.nanoTime() < deadline &&
+                sentMessages.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            ) {
+                Thread.sleep(15L)
+            }
+
+            // No premature host.desktop.configure was sent before host.desktop.start, and host.desktop.start itself carries controlEnabled = true!
+            val startIdx = sentMessages.indexOfFirst { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            assertTrue("Expected host.desktop.start to be sent", startIdx >= 0)
+            val preStartConfigure = sentMessages.subList(0, startIdx).any {
+                it["type"]?.jsonPrimitive?.content == "host.desktop.configure" && it["controlEnabled"] != null
+            }
+            assertFalse("Must not emit premature control configure before start", preStartConfigure)
+            assertEquals(true, sentMessages[startIdx]["controlEnabled"]?.jsonPrimitive?.boolean)
+
+            // If Host reports controlEnabled = false while policy.allowInput = true, client self-heals once via configure(controlEnabled = true)
+            val desyncedState = buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", 19)
+                put("platform", "win32")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", buildJsonArray {
+                    add(buildJsonObject {
+                        put("id", "1")
+                        put("name", "Win Display")
+                        put("width", 1920)
+                        put("height", 1080)
+                        put("physicalWidth", 1920)
+                        put("physicalHeight", 1080)
+                        put("scaleFactor", 1.0)
+                        put("originX", 0)
+                        put("originY", 0)
+                        put("isPrimary", true)
+                    })
+                })
+                put("activeSessionId", sid)
+                put("controlEnabled", false)
+            }
+            val beforeHealCount = sentMessages.size
+            assertTrue(controller.consumeControlMessage(desyncedState))
+            val healCfg = sentMessages.subList(beforeHealCount, sentMessages.size).firstOrNull {
+                it["type"]?.jsonPrimitive?.content == "host.desktop.configure" &&
+                    it["controlEnabled"]?.jsonPrimitive?.boolean == true
+            }
+            assertNotNull("Expected self-healing host.desktop.configure(controlEnabled = true)", healCfg)
+
+            // Background/lock -> foreground resume bumps surfaceEpoch so Android TextureView rebinds a fresh BufferQueue/Surface,
+            // and preserves controlEnabled = true across lifecycle, connection reset, and host.desktop.ended!
+            val epochBeforeStop = controller.uiState.value.surfaceEpoch
+            controller.onScreenStopped()
+            assertTrue(controller.uiState.value.controlEnabled)
+            controller.onConnectionReset()
+            assertTrue(controller.uiState.value.controlEnabled)
+            controller.onScreenStarted()
+            val sid2 = controller.uiState.value.sessionId!!
+            assertTrue("Expected surfaceEpoch to advance on background -> foreground resume", controller.uiState.value.surfaceEpoch > epochBeforeStop)
+            assertTrue(controller.uiState.value.controlEnabled)
+            assertTrue(
+                controller.consumeControlMessage(
+                    buildJsonObject {
+                        put("type", "host.desktop.ended")
+                        put("sessionId", sid2)
+                        put("reason", "replaced")
+                    },
+                ),
+            )
+            assertTrue(controller.uiState.value.controlEnabled)
+
+            // Large 150-chunk 2.5K IDR keyframe losing 14 chunks across a router burst + newer 1-chunk P-frame arriving
+            // must STILL emit NACKs across batches and reassemble 100% cleanly!
+            val idrReassembler = OrbuFrameReassembler(maxActiveFrames = 16)
+            val bigIdr = ByteArray(150 * 1000) { ((it * 31) and 0xFF).toByte() }
+            val droppedIdxs = (10 until 24).toSet() // 14 dropped chunks in early part of 150-chunk IDR!
+            for (idx in 0 until 150) {
+                if (idx in droppedIdxs) continue
+                val slice = bigIdr.copyOfRange(idx * 1000, (idx + 1) * 1000)
+                assertNull(idrReassembler.offer(OrbuDecodedPacket.MediaChunk(frameSeq = 900L, chunkIdx = idx, chunkCount = 150, payload = slice)))
+            }
+            // Newer 1-chunk delta P-frame (seq 901) arrives 16ms later
+            assertNotNull(idrReassembler.offer(OrbuDecodedPacket.MediaChunk(frameSeq = 901L, chunkIdx = 0, chunkCount = 1, payload = byteArrayOf(0x41))))
+            val nackedBatch = idrReassembler.drainPendingNacks(nowMs = 10_000L)
+            assertEquals(14, nackedBatch.size)
+            assertEquals(droppedIdxs, nackedBatch.map { it.chunkIdx }.toSet())
+            var completedBigIdr: ByteArray? = null
+            for (idx in droppedIdxs) {
+                val slice = bigIdr.copyOfRange(idx * 1000, (idx + 1) * 1000)
+                completedBigIdr = idrReassembler.offer(OrbuDecodedPacket.MediaChunk(frameSeq = 900L, chunkIdx = idx, chunkCount = 150, payload = slice)) ?: completedBigIdr
+            }
+            assertNotNull("Expected 150-chunk IDR keyframe to complete after NACK retransmission", completedBigIdr)
+            assertTrue(completedBigIdr!!.contentEquals(bigIdr))
+        } finally {
+            controller.close()
             scope.cancel()
         }
     }

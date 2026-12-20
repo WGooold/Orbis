@@ -165,6 +165,11 @@ internal class HostConnection(
             val cur = mutableState.value
             cur.e2eReady && cur.supportsRemoteDesktop && (cur.connection == RelayConnection.ONLINE || cur.path == "lan")
         },
+        relayUrlProvider = { pairing.relayUrl },
+        bindPhysicalSocket = { sock -> bindUdpSocketToPhysicalNetwork(application, sock) },
+        resolveOnPhysicalNetwork = { host ->
+            runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
+        },
     )
 
     fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null) {

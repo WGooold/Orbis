@@ -7,7 +7,9 @@ import {
   RemoteDesktopCursorStateSchema,
   RemoteDesktopDisplaySchema,
   RemoteDesktopPermissionsSchema,
+  decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
+  type RemoteDesktopAudioPacket,
   type RemoteDesktopCodec,
   type RemoteDesktopCursorState,
   type RemoteDesktopDisplay,
@@ -20,6 +22,7 @@ export const DESKTOP_HELPER_MAGIC = Uint8Array.from([0x4f, 0x52, 0x48]); // "ORH
 export const DESKTOP_HELPER_HEADER_BYTES = 8;
 export const DESKTOP_HELPER_PACKET_JSON = 1 as const;
 export const DESKTOP_HELPER_PACKET_FRAME = 2 as const;
+export const DESKTOP_HELPER_PACKET_AUDIO = 3 as const;
 export const DESKTOP_HELPER_MAX_PACKET_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_DESKTOP_HELPER_IDLE_TIMEOUT_MS = 15_000;
 export const DEFAULT_DESKTOP_HELPER_RPC_TIMEOUT_MS = 15_000;
@@ -73,6 +76,7 @@ export interface DesktopHelperStreamStartParams {
   maxFps: number;
   bitrateKbps: number;
   preferredCodecs?: RemoteDesktopCodec[];
+  audio?: boolean;
 }
 
 export interface DesktopHelperStreamStartResult {
@@ -88,6 +92,7 @@ export interface DesktopHelperStreamConfigureParams {
   maxFps?: number;
   bitrateKbps?: number;
   requestKeyframe?: boolean;
+  audio?: boolean;
 }
 
 export type DesktopHelperEnrichedInputEvent = RemoteDesktopInputEvent & {
@@ -122,6 +127,7 @@ export interface DesktopHelperClipboardResult {
 
 export interface DesktopHelperCallbacks {
   onFrame?: (rawOrbdFrame: Uint8Array, decoded: RemoteDesktopMediaFrame) => void;
+  onAudio?: (rawOrbaPacket: Uint8Array, decoded: RemoteDesktopAudioPacket) => void;
   onCursor?: (cursor: RemoteDesktopCursorState) => void;
   onUnexpectedExit?: (reason: string) => void;
 }
@@ -153,14 +159,19 @@ export interface SpawnedHelperProcess {
 
 export type DesktopHelperProcessSpawner = (executablePath: string) => SpawnedHelperProcess;
 
+export type DesktopHelperPacketKind =
+  | typeof DESKTOP_HELPER_PACKET_JSON
+  | typeof DESKTOP_HELPER_PACKET_FRAME
+  | typeof DESKTOP_HELPER_PACKET_AUDIO;
+
 /**
  * Encodes an 8-byte `"ORH"` length-prefixed packet produced by `orbis-desktop-helper`.
  * - Bytes 0..2: `"ORH"` (`0x4f, 0x52, 0x48`)
- * - Byte 3: `kind` (`1` = UTF-8 JSON, `2` = `"ORBD"` binary video frame)
+ * - Byte 3: `kind` (`1` = UTF-8 JSON, `2` = `"ORBD"` binary video frame, `3` = `"ORBA"` binary audio packet)
  * - Bytes 4..7: `uint32` Big-Endian payload length
  */
 export function encodeDesktopHelperPacket(
-  kind: typeof DESKTOP_HELPER_PACKET_JSON | typeof DESKTOP_HELPER_PACKET_FRAME,
+  kind: DesktopHelperPacketKind,
   payload: Uint8Array,
 ): Buffer {
   if (payload.byteLength > DESKTOP_HELPER_MAX_PACKET_BYTES) {
@@ -177,7 +188,7 @@ export function encodeDesktopHelperPacket(
 }
 
 export interface ParsedDesktopHelperPacket {
-  kind: typeof DESKTOP_HELPER_PACKET_JSON | typeof DESKTOP_HELPER_PACKET_FRAME;
+  kind: DesktopHelperPacketKind;
   payload: Buffer;
 }
 
@@ -203,7 +214,11 @@ export class DesktopHelperPacketParser {
         throw new Error("Invalid ORH packet magic from orbis-desktop-helper");
       }
       const kind = this.#buffer[offset + 3];
-      if (kind !== DESKTOP_HELPER_PACKET_JSON && kind !== DESKTOP_HELPER_PACKET_FRAME) {
+      if (
+        kind !== DESKTOP_HELPER_PACKET_JSON &&
+        kind !== DESKTOP_HELPER_PACKET_FRAME &&
+        kind !== DESKTOP_HELPER_PACKET_AUDIO
+      ) {
         throw new Error(`Invalid ORH packet kind from orbis-desktop-helper: ${String(kind)}`);
       }
       const payloadLength = this.#buffer.readUInt32BE(offset + 4);
@@ -498,6 +513,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
         ...(params.preferredCodecs !== undefined && params.preferredCodecs[0] !== undefined
           ? { codec: params.preferredCodecs[0], preferredCodecs: params.preferredCodecs }
           : {}),
+        ...(params.audio !== undefined ? { audio: params.audio } : {}),
       });
     } catch (err) {
       this.#streamActive = false;
@@ -523,6 +539,7 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
       ...(params.maxFps !== undefined ? { maxFps: params.maxFps } : {}),
       ...(params.bitrateKbps !== undefined ? { bitrateKbps: params.bitrateKbps } : {}),
       ...(params.requestKeyframe !== undefined ? { requestKeyframe: params.requestKeyframe } : {}),
+      ...(params.audio !== undefined ? { audio: params.audio } : {}),
     });
   }
 
@@ -711,6 +728,18 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
         return;
       }
       this.#callbacks.onFrame?.(packet.payload, decoded);
+      return;
+    }
+
+    if (packet.kind === DESKTOP_HELPER_PACKET_AUDIO) {
+      let decoded: RemoteDesktopAudioPacket;
+      try {
+        decoded = decodeRemoteDesktopAudioPacket(packet.payload);
+      } catch {
+        this.#options.log?.("Dropped malformed ORBA audio packet from orbis-desktop-helper");
+        return;
+      }
+      this.#callbacks.onAudio?.(packet.payload, decoded);
       return;
     }
 

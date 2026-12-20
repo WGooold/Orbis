@@ -703,6 +703,72 @@ struct OrbisIconButton: View {
     }
 }
 
+/// Bespoke 1:1 Remote Desktop vector glyph (rounded monitor frame + stand + pointer cursor arrow inside screen).
+struct OrbisRemoteDesktopGlyph: View {
+    var size: CGFloat = 20
+    var body: some View {
+        Canvas { context, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
+            let sx = w / 24.0
+            let sy = h / 24.0
+            let s = min(sx, sy)
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * sx, y: y * sy) }
+
+            var frame = Path()
+            frame.addRoundedRect(
+                in: CGRect(x: 2.6 * sx, y: 3.6 * sy, width: 18.8 * sx, height: 12.6 * sy),
+                cornerSize: CGSize(width: 2.4 * sx, height: 2.4 * sy)
+            )
+            frame.move(to: pt(12.0, 16.2))
+            frame.addLine(to: pt(12.0, 19.8))
+            frame.move(to: pt(8.2, 19.8))
+            frame.addLine(to: pt(15.8, 19.8))
+            context.stroke(
+                frame,
+                with: .foreground,
+                style: StrokeStyle(lineWidth: 1.85 * s, lineCap: .round, lineJoin: .round)
+            )
+
+            var cursor = Path()
+            cursor.move(to: pt(9.8, 6.8))
+            cursor.addLine(to: pt(9.8, 13.5))
+            cursor.addLine(to: pt(11.6, 11.9))
+            cursor.addLine(to: pt(12.9, 14.5))
+            cursor.addLine(to: pt(14.2, 13.8))
+            cursor.addLine(to: pt(12.9, 11.2))
+            cursor.addLine(to: pt(15.2, 11.2))
+            cursor.closeSubpath()
+            context.fill(cursor, with: .foreground)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Neumorphic icon button presenting `OrbisRemoteDesktopGlyph`, matching `OrbisIconButton` metrics.
+struct OrbisRemoteDesktopIconButton: View {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorScheme) private var scheme
+    let label: String
+    var tint: Color? = nil
+    var selected = false
+    var size: CGFloat = 40
+    var compact = false
+    let action: () -> Void
+    var body: some View {
+        let diameter: CGFloat = compact ? 36 : size
+        let glyphSize: CGFloat = compact ? 18 : size * 0.52
+        Button(action: action) {
+            OrbisRemoteDesktopGlyph(size: glyphSize)
+                .foregroundStyle(enabled ? (tint ?? OrbisPalette(scheme).secondary) : OrbisPalette(scheme).faint)
+                .frame(width: diameter, height: diameter)
+        }
+        .buttonStyle(NeuIconButtonStyle(selected: selected, size: diameter, compact: compact))
+        .accessibilityLabel(label)
+    }
+}
+
 struct NeuIconButtonStyle: ButtonStyle {
     @OrbisVisualActive private var visualActive
     @Environment(\.isFocused) private var keyboardFocused

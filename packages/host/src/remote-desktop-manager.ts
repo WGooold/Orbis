@@ -6,6 +6,7 @@ import {
   HostDesktopInputRequestSchema,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+  REMOTE_DESKTOP_TRANSFER_PREFIX,
   encodeArtifactChunkFrame,
   type DeviceE2ePayload,
   type HostDesktopClipboardRequest,
@@ -43,10 +44,11 @@ import {
 
 export const REMOTE_DESKTOP_POLICY_FILE = "remote-desktop-policy.json";
 export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 48;
-export const REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT = 48;
+export const REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT = 96;
 export const REMOTE_DESKTOP_E2EE_MIN_IN_FLIGHT_BYTES = 960 * 1024;
-export const REMOTE_DESKTOP_UDP_MIN_IN_FLIGHT_BYTES = 1_536 * 1024;
-export const REMOTE_DESKTOP_MAX_IN_FLIGHT_BYTES_CAP = 4 * 1024 * 1024;
+export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT_BYTES_CAP = 1_024 * 1024;
+export const REMOTE_DESKTOP_UDP_MIN_IN_FLIGHT_BYTES = 2_560 * 1024;
+export const REMOTE_DESKTOP_MAX_IN_FLIGHT_BYTES_CAP = 8 * 1024 * 1024;
 export const REMOTE_DESKTOP_IN_FLIGHT_STALE_MS = 2_400;
 export const REMOTE_DESKTOP_KEYFRAME_MIN_INTERVAL_MS = 180;
 export const MAX_DESKTOP_MCP_IMAGE_BYTES = Math.floor(2.5 * 1024 * 1024);
@@ -194,7 +196,9 @@ interface ActiveDesktopSession {
   quality: RemoteDesktopQualityPreset;
   explicitMaxDimension?: number | undefined;
   explicitMaxFps?: number | undefined;
+  clientMaxFps?: number | undefined;
   preferredCodecs?: RemoteDesktopCodec[] | undefined;
+  clientRequestedControl: boolean;
   controlEnabled: boolean;
   audioEnabled: boolean;
   transportMode: RemoteDesktopTransportMode;
@@ -218,8 +222,11 @@ interface ActiveDesktopSession {
   inFlightFrames: InFlightFrameEntry[];
   lastAckedSeq: number;
   needsKeyframe: boolean;
+  consecutivePliCount: number;
   sentFrames: number;
   droppedFrames: number;
+  stillSmallFrameStreak: number;
+  stillSinceMs?: number | undefined;
   lastAdaptedDropCount: number;
   lastAdaptedAtMs: number;
   startedAt: number;
@@ -247,21 +254,38 @@ export function selectDesktopStreamProfile(opts: {
   isDirectPath: boolean;
   explicitMaxDimension?: number | undefined;
   explicitMaxFps?: number | undefined;
+  clientMaxFps?: number | undefined;
+  hostDisplayRefreshHz?: number | undefined;
 }): StreamTargetProfile {
+  let directFps = 60;
+  if (opts.isDirectPath) {
+    const requestedClientFps =
+      opts.clientMaxFps !== undefined && Number.isFinite(opts.clientMaxFps)
+        ? Math.min(120, Math.max(60, Math.round(opts.clientMaxFps)))
+        : 60;
+    if (opts.hostDisplayRefreshHz !== undefined && Number.isFinite(opts.hostDisplayRefreshHz) && opts.hostDisplayRefreshHz >= 50) {
+      const hostCap = Math.min(120, Math.max(60, Math.round(opts.hostDisplayRefreshHz)));
+      directFps = Math.min(requestedClientFps, hostCap);
+    } else {
+      directFps = requestedClientFps;
+    }
+  }
+  const highRefreshScale = directFps > 60 ? 1.25 : 1.0;
+
   let base: StreamTargetProfile;
   if (opts.quality === "sharp") {
     base = opts.isDirectPath
-      ? { maxDimension: 2560, maxFps: 60, bitrateKbps: 16_000 }
+      ? { maxDimension: 3840, maxFps: directFps, bitrateKbps: Math.round(48_000 * highRefreshScale) }
       : { maxDimension: 1920, maxFps: 30, bitrateKbps: 3_800 };
   } else if (opts.quality === "fluency") {
     base = opts.isDirectPath
-      ? { maxDimension: 1920, maxFps: 60, bitrateKbps: 5_000 }
+      ? { maxDimension: 2560, maxFps: directFps, bitrateKbps: Math.round(18_000 * highRefreshScale) }
       : { maxDimension: 1280, maxFps: 30, bitrateKbps: 1_500 };
   } else {
-    // "auto" preset: native 2.5K @ 60fps on Direct (LAN / UDP P2P) and steady 1600p @ 30fps on Relay
-    // (2.5 Mbps -> ~415 KB/s after E2EE base64 framing, eliminating Relay/proxy queue saturation & IDR storms).
+    // "auto" preset: full native 4K/Retina (up to 3840px) @ 60..120fps (32..40 Mbps) on Direct (LAN / UDP P2P),
+    // and steady 1600p @ 30fps (2.5 Mbps -> ~415 KB/s after E2EE framing) on Relay.
     base = opts.isDirectPath
-      ? { maxDimension: 2560, maxFps: 60, bitrateKbps: 10_000 }
+      ? { maxDimension: 3840, maxFps: directFps, bitrateKbps: Math.round(32_000 * highRefreshScale) }
       : { maxDimension: 1600, maxFps: 30, bitrateKbps: 2_500 };
   }
   return {
@@ -437,6 +461,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
   readonly #sessions = new Map<string, ActiveDesktopSession>();
   readonly #startingSessions = new Map<string, ActiveDesktopSession>();
   readonly #pendingStartConfigures = new Map<string, HostDesktopConfigureRequest[]>();
+  readonly #preStartConfigures = new Map<string, { atMs: number; requests: HostDesktopConfigureRequest[] }>();
+
+  #prunePreStartConfigures(now = this.#now()): void {
+    for (const [key, entry] of this.#preStartConfigures.entries()) {
+      if (now - entry.atMs > 3_000) {
+        this.#preStartConfigures.delete(key);
+      }
+    }
+  }
 
   #transport: RemoteDesktopHostTransport | undefined;
   #policy: RemoteDesktopFullPolicy = { ...DEFAULT_REMOTE_DESKTOP_POLICY };
@@ -677,6 +710,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       this.#emitStatusChange();
     } else {
       for (const session of this.#sessions.values()) {
+        if (session.clientRequestedControl && !session.controlEnabled) {
+          session.controlEnabled = true;
+        }
         this.#sendStateToDevice(session.deviceId, session);
       }
       this.#emitStatusChange();
@@ -721,6 +757,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
    */
   handleDeviceDisconnected(deviceId: string): void {
     this.#bumpDeviceGeneration(deviceId);
+    for (const key of this.#preStartConfigures.keys()) {
+      if (key.startsWith(`${deviceId}|`)) {
+        this.#preStartConfigures.delete(key);
+      }
+    }
     const session = this.#sessions.get(deviceId);
     if (!session) return;
     this.#sessions.delete(deviceId);
@@ -754,6 +795,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       isDirectPath: isDirect,
       explicitMaxDimension: session.explicitMaxDimension,
       explicitMaxFps: session.explicitMaxFps,
+      clientMaxFps: session.clientMaxFps,
+      hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
     });
     session.ceilingProfile = profile;
     session.currentMaxDimension = profile.maxDimension;
@@ -827,7 +870,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const globalGen = this.#globalGeneration;
     const deviceGen = this.#bumpDeviceGeneration(deviceId);
     const pendingKey = `${deviceId}|${request.sessionId}`;
-    this.#pendingStartConfigures.set(pendingKey, []);
+    this.#prunePreStartConfigures();
+    const preQueued = this.#preStartConfigures.get(pendingKey)?.requests ?? [];
+    this.#preStartConfigures.delete(pendingKey);
+    this.#pendingStartConfigures.set(pendingKey, [...preQueued]);
 
     try {
       await this.#handleStartInner(deviceId, request, deviceGen, globalGen, pendingKey);
@@ -897,6 +943,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
       isDirectPath,
       explicitMaxDimension: request.maxDimension,
       explicitMaxFps: request.maxFps,
+      clientMaxFps: request.clientMaxFps,
+      hostDisplayRefreshHz: targetDisplay?.refreshHz,
     });
 
     const supportedCodecs: RemoteDesktopCodec[] = this.#cachedSupportedCodecs.length > 0
@@ -911,6 +959,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
         ? ["jpeg"]
         : [supportedCodecs[0]!];
 
+    const requestedControl = request.controlEnabled ?? true;
     const session: ActiveDesktopSession = {
       deviceId,
       sessionId: request.sessionId,
@@ -919,8 +968,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
       quality,
       explicitMaxDimension: request.maxDimension,
       explicitMaxFps: request.maxFps,
+      clientMaxFps: request.clientMaxFps,
       preferredCodecs: effectivePreferredCodecs,
-      controlEnabled: Boolean(request.controlEnabled && this.#policy.allowInput),
+      clientRequestedControl: requestedControl,
+      controlEnabled: Boolean(requestedControl && this.#policy.allowInput),
       audioEnabled: Boolean(request.audioEnabled),
       transportMode: "e2ee",
       ceilingProfile: profile,
@@ -939,8 +990,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
       inFlightFrames: [],
       lastAckedSeq: -1,
       needsKeyframe: true,
+      consecutivePliCount: 0,
       sentFrames: 0,
       droppedFrames: 0,
+      stillSmallFrameStreak: 0,
+      stillSinceMs: undefined,
       lastAdaptedDropCount: 0,
       lastAdaptedAtMs: this.#now(),
       startedAt: this.#now(),
@@ -953,8 +1007,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (earlyCfg.udpCandidates !== undefined) session.remoteUdpCandidates = earlyCfg.udpCandidates;
       if (earlyCfg.audioEnabled !== undefined) session.audioEnabled = earlyCfg.audioEnabled;
       if (earlyCfg.quality !== undefined) session.quality = earlyCfg.quality;
+      if (earlyCfg.clientMaxFps !== undefined) session.clientMaxFps = earlyCfg.clientMaxFps;
       if (earlyCfg.controlEnabled !== undefined) {
-        session.controlEnabled = Boolean(earlyCfg.controlEnabled && this.#policy.allowInput);
+        session.clientRequestedControl = Boolean(earlyCfg.controlEnabled);
+        session.controlEnabled = Boolean(session.clientRequestedControl && this.#policy.allowInput);
       }
     }
 
@@ -980,6 +1036,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
               isDirectPath: true,
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
+              clientMaxFps: session.clientMaxFps,
+              hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
             });
             session.ceilingProfile = directProfile;
             session.currentMaxDimension = directProfile.maxDimension;
@@ -990,6 +1048,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.baselineMinRttMs = undefined;
             session.lastCongestedAtMs = -Infinity;
             session.needsKeyframe = true;
+            session.consecutivePliCount = 0;
             if (this.#sessions.get(deviceId) === session) {
               void this.#reconfigureHelperForActiveSessions(true);
               this.#sendStateToDevice(deviceId, session, undefined, undefined, true);
@@ -997,7 +1056,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
             }
           },
           onCandidatesUpdated: (updatedOffer) => {
-            if (this.#sessions.get(deviceId) !== session) return;
+            if (this.#sessions.get(deviceId) !== session && this.#startingSessions.get(pendingKey) !== session) {
+              return;
+            }
             this.#options.log?.(
               `RemoteDesktop UDP offer updated for ${session.sessionId}: nat=${updatedOffer.natKind ?? "unknown"} candidates=${updatedOffer.candidates.map((c) => `${c.address}:${c.port}`).join(",")}`,
             );
@@ -1048,6 +1109,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
               isDirectPath: currentPath === "lan",
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
+              clientMaxFps: session.clientMaxFps,
+              hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
             });
             session.ceilingProfile = fallbackProfile;
             session.currentMaxDimension = fallbackProfile.maxDimension;
@@ -1058,6 +1121,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.baselineMinRttMs = undefined;
             session.lastCongestedAtMs = -Infinity;
             session.needsKeyframe = true;
+            session.consecutivePliCount = 0;
             void this.#reconfigureHelperForActiveSessions(true);
             this.#sendStateToDevice(deviceId, session, undefined, undefined, true);
             this.#emitStatusChange();
@@ -1073,8 +1137,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (session.udp) {
         const initialOffer = session.udp.offer;
         this.#options.log?.(
-          `RemoteDesktop UDP ready for ${session.sessionId}: hostNat=${initialOffer.natKind ?? "unknown"} hostCands=${initialOffer.candidates.map((c) => `${c.address}:${c.port}`).join(",")} clientNat=${session.remoteUdpNatKind ?? "unknown"} clientCands=${(session.remoteUdpCandidates ?? []).map((c) => `${c.address}:${c.port}`).join(",")}`,
+          `RemoteDesktop UDP ready for ${session.sessionId}: hostNat=${initialOffer.natKind ?? "unknown"} hostCands=${initialOffer.candidates.map((c) => `${c.address}:${c.port}`).join(",")} clientNat=${session.remoteUdpNatKind ?? "unknown"} delta=${session.remoteUdpPortDelta ?? 0} clientCands=${(session.remoteUdpCandidates ?? []).map((c) => `${c.address}:${c.port}`).join(",")}`,
         );
+        this.#sendStateToDevice(deviceId, session, undefined, undefined, true);
       }
       session.udp?.punchCandidates(session.remoteUdpCandidates, {
         natKind: session.remoteUdpNatKind,
@@ -1132,7 +1197,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     // Re-check allowInput after all awaits before committing controlEnabled.
-    session.controlEnabled = Boolean(session.controlEnabled && this.#policy.allowInput);
+    session.controlEnabled = Boolean(session.clientRequestedControl && this.#policy.allowInput);
 
     // Close any prior session owned by this device and any other device on a different displayId.
     const previous = this.#sessions.get(deviceId);
@@ -1182,6 +1247,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
         if (starting && starting.sessionId === request.sessionId) {
           if (request.udpNatKind !== undefined) starting.remoteUdpNatKind = request.udpNatKind;
           if (request.udpPortDelta !== undefined) starting.remoteUdpPortDelta = request.udpPortDelta;
+          if (request.audioEnabled !== undefined) starting.audioEnabled = request.audioEnabled;
+          if (request.quality !== undefined) starting.quality = request.quality;
+          if (request.clientMaxFps !== undefined) starting.clientMaxFps = request.clientMaxFps;
+          if (request.controlEnabled !== undefined) {
+            starting.clientRequestedControl = Boolean(request.controlEnabled);
+            starting.controlEnabled = Boolean(starting.clientRequestedControl && this.#policy.allowInput);
+          }
           if (request.udpCandidates !== undefined) {
             starting.remoteUdpCandidates = request.udpCandidates;
             this.#options.log?.(
@@ -1192,6 +1264,23 @@ export class RemoteDesktopManager implements DesktopMcpController {
               portDelta: starting.remoteUdpPortDelta,
             });
           }
+        }
+        return;
+      }
+      if (request.sessionId.startsWith(REMOTE_DESKTOP_TRANSFER_PREFIX)) {
+        const now = this.#now();
+        this.#prunePreStartConfigures(now);
+        const existingPre = this.#preStartConfigures.get(pendingKey);
+        if (existingPre) {
+          if (existingPre.requests.length < 8) {
+            existingPre.requests.push(request);
+          }
+        } else {
+          if (this.#preStartConfigures.size >= 32) {
+            const oldest = this.#preStartConfigures.keys().next().value;
+            if (oldest !== undefined) this.#preStartConfigures.delete(oldest);
+          }
+          this.#preStartConfigures.set(pendingKey, { atMs: now, requests: [request] });
         }
         return;
       }
@@ -1224,8 +1313,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
       session.explicitMaxFps = request.maxFps;
       requiresHelperUpdate = true;
     }
+    if (request.clientMaxFps !== undefined && request.clientMaxFps !== session.clientMaxFps) {
+      session.clientMaxFps = request.clientMaxFps;
+      requiresHelperUpdate = true;
+    }
     if (request.controlEnabled !== undefined) {
-      const nextControl = Boolean(request.controlEnabled && this.#policy.allowInput);
+      session.clientRequestedControl = Boolean(request.controlEnabled);
+      const nextControl = Boolean(session.clientRequestedControl && this.#policy.allowInput);
       if (session.controlEnabled && !nextControl) {
         this.#releaseHeldButtonsForSession(session);
       }
@@ -1264,6 +1358,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
         isDirectPath: isDirect,
         explicitMaxDimension: session.explicitMaxDimension,
         explicitMaxFps: session.explicitMaxFps,
+        clientMaxFps: session.clientMaxFps,
+        hostDisplayRefreshHz: this.#pickDisplay(session.displayId)?.refreshHz,
       });
       session.ceilingProfile = profile;
       session.currentMaxDimension = profile.maxDimension;
@@ -1325,7 +1421,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (!session || session.sessionId !== ack.sessionId) return;
 
     const now = this.#now();
-    session.udp?.noteFrameAck(ack.lastSeq);
+    if (ack.requestKeyframe === true) {
+      session.consecutivePliCount += 1;
+      session.udp?.touchLiveness();
+      session.udp?.noteFrameAck(ack.lastSeq);
+    } else {
+      session.consecutivePliCount = 0;
+      session.udp?.noteFrameAck(ack.lastSeq);
+    }
 
     let measuredRttMs: number | undefined;
     const remaining: InFlightFrameEntry[] = [];
@@ -1348,7 +1451,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (ack.requestKeyframe === true) {
         session.needsKeyframe = true;
       }
-      this.#requestHelperKeyframe(now);
+      this.#requestHelperKeyframe(now, ack.requestKeyframe === true && session.consecutivePliCount <= 2);
     }
 
     this.#adaptQualityOnAck(session, ack, measuredRttMs, now);
@@ -1360,12 +1463,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
     rttMs: number | undefined,
     now: number,
   ): void {
-    if (session.quality !== "auto") return;
+    const isUdp = session.transportMode === "udp_p2p" && Boolean(session.udp?.isActive);
+    const isDirect = isUdp || this.#transport?.getDevicePath?.(session.deviceId) === "lan";
     const hadNewDrops = session.droppedFrames > session.lastAdaptedDropCount;
     session.lastAdaptedDropCount = session.droppedFrames;
 
     // Measure standing queue delay above baseline path RTT (like nnDesk ABR) rather than raw RTT,
-    // so high-base-RTT Relay / 5G paths are never misclassified as congested when unqueued.
+    // so high-base-RTT Relay / 5G paths and brief Wi-Fi AWDL spikes are never misclassified as congested.
     if (rttMs !== undefined) {
       if (session.baselineMinRttMs === undefined || rttMs <= session.baselineMinRttMs) {
         session.baselineMinRttMs = rttMs;
@@ -1379,16 +1483,29 @@ export class RemoteDesktopManager implements DesktopMcpController {
         : 0;
 
     const highDecode = ack.decodeMs !== undefined && ack.decodeMs > 50;
-    const highQueueDelay = queueDelayMs > 140;
+    const highQueueDelay = isUdp ? queueDelayMs > 95 : isDirect ? queueDelayMs > 120 : queueDelayMs > 140;
     const congested = hadNewDrops || highDecode || highQueueDelay;
 
     const clearDecode = ack.decodeMs === undefined || ack.decodeMs <= 28;
-    const clearQueueDelay = queueDelayMs <= 60;
+    const clearQueueDelay = isDirect ? queueDelayMs <= 50 : queueDelayMs <= 60;
     const clear = !hadNewDrops && clearDecode && clearQueueDelay;
 
-    const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, 800);
-    // Keep motion locked at >= 30 FPS (even on Relay!) by adapting bitrate rather than halving FPS down to 15.
-    const fpsFloor = Math.min(session.ceilingProfile.maxFps, 30);
+    const rawBitrateFloor =
+      session.quality === "sharp"
+        ? (isDirect ? 2_500 : 1_200)
+        : session.quality === "fluency"
+          ? (isDirect ? 1_200 : 600)
+          : (isDirect ? 1_500 : 800);
+    const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, rawBitrateFloor);
+    // Keep motion locked at >= 60 FPS on Direct fluency, >= 45 FPS on Direct auto/sharp, and >= 30 FPS on Relay.
+    const rawFpsFloor = !isDirect ? 30 : session.quality === "fluency" ? 60 : 45;
+    const fpsFloor = Math.min(session.ceilingProfile.maxFps, rawFpsFloor);
+
+    // IdleHold (from nnDesk): freeze upward bitrate probing after >= 2s of continuous tiny static P_SKIP frames.
+    const inIdleHold =
+      session.stillSmallFrameStreak >= 45 &&
+      session.stillSinceMs !== undefined &&
+      now - session.stillSinceMs >= 2_000;
 
     let nextBitrate = session.currentBitrateKbps;
     let nextFps = session.currentFps;
@@ -1397,15 +1514,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
       nextBitrate = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.78));
       nextFps = Math.max(fpsFloor, Math.round(session.currentFps * 0.8));
       session.lastCongestedAtMs = now;
-    } else if (!congested && clear && now - session.lastAdaptedAtMs >= 400) {
+    } else if (!congested && clear && !inIdleHold && now - session.lastAdaptedAtMs >= (isDirect ? 350 : 400)) {
       if (session.currentBitrateKbps < session.ceilingProfile.bitrateKbps) {
         nextBitrate = Math.min(
           session.ceilingProfile.bitrateKbps,
-          Math.round(session.currentBitrateKbps * 1.15),
+          Math.round(session.currentBitrateKbps * (isDirect ? 1.2 : 1.15)),
         );
       }
       if (session.currentFps < session.ceilingProfile.maxFps) {
-        nextFps = Math.min(session.ceilingProfile.maxFps, session.currentFps + 5);
+        nextFps = Math.min(session.ceilingProfile.maxFps, session.currentFps + (isDirect ? 10 : 5));
       }
     }
 
@@ -1552,10 +1669,11 @@ export class RemoteDesktopManager implements DesktopMcpController {
   #maxInFlightBytesFor(session: ActiveDesktopSession): number {
     const isUdp = session.transportMode === "udp_p2p" && session.udp?.isActive;
     const minFloor = isUdp ? REMOTE_DESKTOP_UDP_MIN_IN_FLIGHT_BYTES : REMOTE_DESKTOP_E2EE_MIN_IN_FLIGHT_BYTES;
-    // Allow ~350ms on UDP P2P and ~650ms on E2EE Relay so Relay RTT jitter never breaks the H.264 P-frame chain.
+    const maxCap = isUdp ? REMOTE_DESKTOP_MAX_IN_FLIGHT_BYTES_CAP : REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT_BYTES_CAP;
+    // Allow ~350ms on UDP P2P (up to 8 MiB for 4K/120fps) and cap E2EE TCP at 1 MiB to prevent TCP bufferbloat.
     const windowSeconds = isUdp ? 0.35 : 0.65;
     const bdpBytes = Math.round(((session.currentBitrateKbps * 1_000) / 8) * windowSeconds);
-    return Math.min(REMOTE_DESKTOP_MAX_IN_FLIGHT_BYTES_CAP, Math.max(minFloor, bdpBytes));
+    return Math.min(maxCap, Math.max(minFloor, bdpBytes));
   }
 
   #pruneStaleInFlight(session: ActiveDesktopSession, now: number): void {
@@ -1654,15 +1772,26 @@ export class RemoteDesktopManager implements DesktopMcpController {
       return;
     }
 
-    // Path 1: Authenticated UDP P2P direct media transport
-    if (session.transportMode === "udp_p2p" && session.udp?.isActive) {
+    // Path 1: Authenticated UDP P2P direct media transport.
+    // Rescue rule: if the client has sent >= 2 consecutive PLIs without decoding a frame (e.g. a NAT router
+    // keeps dropping chunks of a 200-chunk 2.5K UDP IDR micro-burst), deliver this recovery IDR keyframe over
+    // lossless E2EE ArtifactChunkFrame when bulk credit permits while keeping 60fps P-frames on UDP P2P!
+    const rescueKeyframeViaE2ee =
+      decoded.keyframe &&
+      session.transportMode === "udp_p2p" &&
+      session.consecutivePliCount >= 2 &&
+      Boolean(this.#transport?.canSendBulk(session.deviceId, rawOrbdFrame.byteLength + 96));
+
+    if (!rescueKeyframeViaE2ee && session.transportMode === "udp_p2p" && session.udp?.isActive) {
       if (session.udp.sendMediaFrame(decoded.seq, rawOrbdFrame)) {
         session.needsKeyframe = false;
         session.sentFrames += 1;
+        this.#noteDeliveredFrameActivity(session, rawOrbdFrame.byteLength, decoded.keyframe, now);
         session.inFlightFrames.push({ seq: decoded.seq, sentAtMs: now, bytes: rawOrbdFrame.byteLength });
+        this.#applyProactiveSoftBackpressure(session, now, true);
         return;
       }
-      // Oversized frame (> 255 chunks) or socket error falls through to E2EE check below.
+      // Socket error or oversized frame falls through to E2EE check below.
     }
 
     // Path 2: E2EE ArtifactChunkFrame over DeviceLink bulk channel (pre-seal admission gate!)
@@ -1700,28 +1829,45 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
     session.needsKeyframe = false;
     session.sentFrames += 1;
+    this.#noteDeliveredFrameActivity(session, rawOrbdFrame.byteLength, decoded.keyframe, now);
     session.inFlightFrames.push({ seq: decoded.seq, sentAtMs: now, bytes: rawOrbdFrame.byteLength });
+    this.#applyProactiveSoftBackpressure(session, now, false);
+  }
 
-    // Proactive E2EE soft-backpressure: if Relay in-flight bytes cross 65% of window, trim encoder bitrate
-    // BEFORE hitting 100% so the H.264 P-frame reference chain stays unbroken at steady 30 FPS!
-    if (
-      session.transportMode === "e2ee" &&
-      session.quality === "auto" &&
-      session.inFlightFrames.length >= 6 &&
-      now - session.lastCongestedAtMs >= 750
-    ) {
-      let inFlightBytes = 0;
-      for (const entry of session.inFlightFrames) inFlightBytes += entry.bytes;
-      if (inFlightBytes > this.#maxInFlightBytesFor(session) * 0.65) {
-        const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, 800);
-        const trimmed = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.82));
-        if (trimmed < session.currentBitrateKbps) {
-          session.currentBitrateKbps = trimmed;
-          session.lastConfiguredBitrateKbps = trimmed;
-          session.lastCongestedAtMs = now;
-          session.lastAdaptedAtMs = now;
-          void this.#helper.configureStream({ bitrateKbps: trimmed }).catch(() => {});
-        }
+  #noteDeliveredFrameActivity(
+    session: ActiveDesktopSession,
+    byteLength: number,
+    keyframe: boolean,
+    now: number,
+  ): void {
+    if (!keyframe && byteLength <= 1_400) {
+      if (session.stillSmallFrameStreak === 0) {
+        session.stillSinceMs = now;
+      }
+      session.stillSmallFrameStreak += 1;
+    } else {
+      session.stillSmallFrameStreak = 0;
+      session.stillSinceMs = undefined;
+    }
+  }
+
+  #applyProactiveSoftBackpressure(session: ActiveDesktopSession, now: number, isUdp: boolean): void {
+    const minFrames = isUdp ? 10 : 6;
+    const fillRatio = isUdp ? 0.72 : 0.65;
+    if (session.inFlightFrames.length < minFrames || now - session.lastCongestedAtMs < 750) {
+      return;
+    }
+    let inFlightBytes = 0;
+    for (const entry of session.inFlightFrames) inFlightBytes += entry.bytes;
+    if (inFlightBytes > this.#maxInFlightBytesFor(session) * fillRatio) {
+      const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, isUdp ? 1_500 : 800);
+      const trimmed = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.82));
+      if (trimmed < session.currentBitrateKbps) {
+        session.currentBitrateKbps = trimmed;
+        session.lastConfiguredBitrateKbps = trimmed;
+        session.lastCongestedAtMs = now;
+        session.lastAdaptedAtMs = now;
+        void this.#helper.configureStream({ bitrateKbps: trimmed }).catch(() => {});
       }
     }
   }
@@ -1864,6 +2010,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       activeDisplayId: session?.displayId ?? null,
       activeCodec: session?.codec ?? null,
       ...(session ? {
+        controlEnabled: session.controlEnabled,
         audioEnabled: session.audioEnabled,
         transportMode: session.transportMode,
         targetBitrateKbps: session.currentBitrateKbps,

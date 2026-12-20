@@ -378,7 +378,6 @@ internal fun RemoteApp(
     val effectiveBotMode = state.prefersBotHome(OrbisAppModeState.current)
     val botTabAvailable = effectiveBotMode
     val actionHaptic = rememberActionHaptic()
-    val permanentDirectory = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
     val modelLifecycle = LocalLifecycleOwner.current
     DisposableEffect(model, modelLifecycle) {
         model.setFeedbackVisible(modelLifecycle.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
@@ -407,10 +406,18 @@ internal fun RemoteApp(
     var allDownloadsOpen by rememberSaveable { mutableStateOf(false) }
     var resourcesOpen by rememberSaveable { mutableStateOf(false) }
     var remoteDesktopOpen by rememberSaveable { mutableStateOf(false) }
+    var remoteDesktopMiniWindowOpen by rememberSaveable { mutableStateOf(false) }
     var sessionsOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var providersOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var settingsOverlayOpen by rememberSaveable { mutableStateOf(false) }
     var homeTab by rememberSaveable { mutableStateOf(if (effectiveBotMode) HomeTab.Bot else HomeTab.Chat) }
+    LaunchedEffect(remoteDesktopOpen) {
+        if (!remoteDesktopOpen && remoteDesktopMiniWindowOpen) {
+            remoteDesktopMiniWindowOpen = false
+        }
+    }
+    val permanentDirectory = !(remoteDesktopOpen && remoteDesktopMiniWindowOpen) &&
+        androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp >= 600
     // The inline draft owns visibility separately from an optional directory shortcut preset.
     var newSessionOpen by rememberSaveable { mutableStateOf(false) }
     var newSessionCwd by rememberSaveable { mutableStateOf<String?>(null) }
@@ -464,7 +471,7 @@ internal fun RemoteApp(
         if (nextTab == HomeTab.Bot) {
             allDownloadsOpen = false
             resourcesOpen = false
-            remoteDesktopOpen = false
+            if (!remoteDesktopMiniWindowOpen) remoteDesktopOpen = false
             sessionsOverlayOpen = false
             providersOverlayOpen = false
             settingsOverlayOpen = false
@@ -513,8 +520,9 @@ internal fun RemoteApp(
             switchRootTab(HomeTab.Bot)
         }
     }
+    val remoteDesktopBlocksWorkspace = remoteDesktopOpen && !remoteDesktopMiniWindowOpen
     val hasPendingSessionActivation = state.sessionActivateRequests.isNotEmpty() || state.activatedSessionToOpen != null
-    LaunchedEffect(homeTab, effectiveBotMode, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, remoteDesktopOpen, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
+    LaunchedEffect(homeTab, effectiveBotMode, activeBotRuntime?.runtimeId, state.selectedRuntimeId, state.selectedOfflineSessionId, viewingBotWorkerOverlay, hasPendingSessionActivation, addingHost, allDownloadsOpen, resourcesOpen, remoteDesktopBlocksWorkspace, sessionsOverlayOpen, providersOverlayOpen, settingsOverlayOpen) {
         if (viewingBotWorkerOverlay && !shouldRetainBotWorkerOverlay(
                 viewingBotWorkerOverlay = viewingBotWorkerOverlay,
                 isBotTab = homeTab == HomeTab.Bot,
@@ -533,7 +541,7 @@ internal fun RemoteApp(
             selectedRuntimeId = state.selectedRuntimeId,
             selectedOfflineSessionId = state.selectedOfflineSessionId,
             viewingBotWorkerOverlay = viewingBotWorkerOverlay,
-            hasBlockingOverlay = addingHost || allDownloadsOpen || resourcesOpen || remoteDesktopOpen || sessionsOverlayOpen || providersOverlayOpen || settingsOverlayOpen,
+            hasBlockingOverlay = addingHost || allDownloadsOpen || resourcesOpen || remoteDesktopBlocksWorkspace || sessionsOverlayOpen || providersOverlayOpen || settingsOverlayOpen,
             isSelectedBotMain = isSelectedBotMainRuntime(state.selectedRuntimeId, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot),
             isSelectedAnyBotMain = isSelectedAnyBotMainRuntime(state.selectedRuntimeId, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot),
         )
@@ -544,7 +552,7 @@ internal fun RemoteApp(
         cancelLaunchIntro()
         allDownloadsOpen = false
         resourcesOpen = false
-        remoteDesktopOpen = false
+        if (!remoteDesktopMiniWindowOpen) remoteDesktopOpen = false
         viewingBotWorkerOverlay = true
         model.selectRuntime(rt.runtimeId)
     }
@@ -554,7 +562,7 @@ internal fun RemoteApp(
         cancelLaunchIntro()
         allDownloadsOpen = false
         resourcesOpen = false
-        remoteDesktopOpen = false
+        if (!remoteDesktopMiniWindowOpen) remoteDesktopOpen = false
         viewingBotWorkerOverlay = true
         model.openSession(hostId, sessionId)
     }
@@ -578,7 +586,13 @@ internal fun RemoteApp(
     }
     val runtimeListStateHolder = rememberSaveableStateHolder()
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
-    val homeState = (homeUi?.state ?: state).copy(supportsHostBot = state.supportsHostBot, botSnapshot = state.botSnapshot, botBusy = state.botBusy, botError = state.botError)
+    val homeState = (homeUi?.state ?: state).copy(
+        supportsRemoteDesktop = state.supportsRemoteDesktop,
+        supportsHostBot = state.supportsHostBot,
+        botSnapshot = state.botSnapshot,
+        botBusy = state.botBusy,
+        botError = state.botError,
+    )
     val renderRuntimeList: @Composable ((() -> Unit)?) -> Unit = { onBack ->
         runtimeListStateHolder.SaveableStateProvider(if (onBack != null) "bot-standard-sessions" else "runtime-list") {
             BackHandler(enabled = LocalPageActive.current && newSessionOpen) {
@@ -623,6 +637,7 @@ internal fun RemoteApp(
                 },
                 onCloseRuntimes = model::closeRuntimesOn,
                 onOpenDownloads = { cancelLaunchIntro(); allDownloadsOpen = true },
+                onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); allDownloadsOpen = false; remoteDesktopOpen = true }),
                 onSelectHost = { hostId -> cancelLaunchIntro(); model.selectHost(hostId) },
                 onCatalogVisibility = model::setCatalogVisible,
                 onNextCatalogPage = model::loadNextCatalogPage,
@@ -673,7 +688,7 @@ internal fun RemoteApp(
                             onAbandonLaunch = { openNewSessionDraft(it) },
                             onOpenBotSettings = { model.refreshHostBot(); botSettingsOpen = true },
                             onOpenDownloads = { cancelLaunchIntro(); allDownloadsOpen = true },
-                            onOpenRemoteDesktop = { cancelLaunchIntro(); remoteDesktopOpen = true },
+                            onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); remoteDesktopOpen = true }),
                             onOpenWorkerItem = ::openBotWorkerItem,
                             onOpenDirectRuntime = ::openDirectRuntime,
                             onOpenExternalSession = ::openBotExternalSession,
@@ -727,6 +742,7 @@ internal fun RemoteApp(
                     onOpenSessions = { sessionsOverlayOpen = true },
                     onOpenProviders = { providersOverlayOpen = true },
                     onOpenSettings = { settingsOverlayOpen = true },
+                    onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); allDownloadsOpen = false; remoteDesktopOpen = true }),
                     onCloseDownloads = { allDownloadsOpen = false },
                     onNewSession = { host, cwd ->
                         model.selectRuntime(null); model.selectOfflineSession(null)
@@ -760,7 +776,7 @@ internal fun RemoteApp(
         !viewingBotWorkerOverlay &&
         (state.selectedRuntimeId == null || isSelectedAnyBotMainRuntime(state.selectedRuntimeId, activeBotRuntime.runtimeId, state.runtimes, state.botSnapshot)) &&
         state.selectedOfflineSessionId == null &&
-        !addingHost && !allDownloadsOpen && !resourcesOpen && !remoteDesktopOpen && !sessionsOverlayOpen && !providersOverlayOpen && !settingsOverlayOpen
+        !addingHost && !allDownloadsOpen && !resourcesOpen && !remoteDesktopBlocksWorkspace && !sessionsOverlayOpen && !providersOverlayOpen && !settingsOverlayOpen
     // Don't mount a stale Classic page over Bot root before device.ready arrives.
     val deferRestoredChat = !state.homeDirectoryReceived && effectiveBotMode && !viewingBotWorkerOverlay
     val overlayLayers = resolveHomeOverlayLayers(
@@ -823,6 +839,7 @@ internal fun RemoteApp(
                     onOpenSessions = { providersOverlayOpen = false; settingsOverlayOpen = false; sessionsOverlayOpen = true },
                     onOpenProviders = { sessionsOverlayOpen = false; settingsOverlayOpen = false; providersOverlayOpen = true },
                     onOpenSettings = { sessionsOverlayOpen = false; providersOverlayOpen = false; settingsOverlayOpen = true },
+                    onOpenRemoteDesktop = if (remoteDesktopOpen && remoteDesktopMiniWindowOpen) null else ({ cancelLaunchIntro(); allDownloadsOpen = false; remoteDesktopOpen = true }),
                     onCloseDownloads = { allDownloadsOpen = false },
                     onNewSession = { host, cwd ->
                         model.selectRuntime(null); model.selectOfflineSession(null)
@@ -890,122 +907,142 @@ internal fun RemoteApp(
                             .fillMaxWidth()
                             .then(if (bannerOccupiesTop) Modifier.consumeWindowInsets(WindowInsets.statusBars) else Modifier),
                     ) {
-                        // Three fixed page layers keep primary overlays (Sessions / Providers / Settings) and
-                        // detail pages (Chat / Downloads / Resources) mounted alive under RemoteDesktop so jumping
-                        // from an active Chat session into Remote Desktop and tapping Back reveals Chat immediately
-                        // without losing scroll/draft state or replaying Chat's push entrance animation.
-                        OrbisPageHost(
-                            onBack = { remoteDesktopOpen = false },
-                            open = overlayPage != null,
-                            contentKey = overlayPage,
-                            animateEnter = true,
-                            underlay = {
-                                OrbisPageHost(
-                                    onBack = {
-                                        when (topPage) {
-                                            HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
-                                            HomeOverlay.OfflineHistory -> {
-                                                model.selectOfflineSession(null)
-                                                if (homeTab == HomeTab.Bot && activeBotRuntime != null && basePage == null) {
-                                                    model.selectRuntime(activeBotRuntime.runtimeId)
-                                                }
-                                            }
-                                            HomeOverlay.Chat -> returnFromChatOverlay()
-                                            HomeOverlay.Downloads -> allDownloadsOpen = false
-                                            HomeOverlay.Resources -> resourcesOpen = false
-                                            else -> Unit
-                                        }
-                                    },
-                                    underlay = {
-                                        OrbisPageHost(
-                                            onBack = {
-                                                when (basePage) {
-                                                    HomeOverlay.Sessions -> if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false
-                                                    HomeOverlay.Providers -> providersOverlayOpen = false
-                                                    HomeOverlay.Settings -> settingsOverlayOpen = false
-                                                    else -> Unit
-                                                }
-                                            },
-                                            underlay = rootHome,
-                                            open = basePage != null,
-                                            contentKey = basePage,
-                                        ) {
-                                            when (basePage) {
-                                                HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false }
-                                                HomeOverlay.Providers -> ProviderDialScreen(
-                                                    state = state, hosts = hosts,
-                                                    onSelectHost = model::selectHost,
-                                                    onLoad = model::loadAgentProviders,
-                                                    onEnable = model::switchAgentProvider,
-                                                    onQuerySubscription = model::querySubscription,
-                                                    showBack = true,
-                                                    onAgentEnabled = model::setAgentEnabled,
-                                                    onAgentRefresh = model::refreshAgentEnablement,
-                                                    onDismissAgentReview = model::dismissAgentDialReview,
-                                                    onOpenExtensions = if (mobileAgentExtensionsEnabled) ({ extensionsSheetOpen = true }) else null,
-                                                )
-                                                HomeOverlay.Settings -> StatusScreen(
-                                                    state, model, model.pairingStatus(),
-                                                    onBack = { settingsOverlayOpen = false },
-                                                    root = false,
-                                                    onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
-                                                    onOpenResources = { resourcesOpen = true },
-                                                    onOpenRemoteDesktop = { remoteDesktopOpen = true },
-                                                )
-                                                else -> Unit
-                                            }
-                                        }
-                                    },
-                                    open = topPage != null,
-                                    contentKey = topPage,
-                                    animateEnter = true,
-                                    canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
-                                    expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
-                                ) {
+                        val miniWindowHostedInRemoteDesktop = overlayPage == HomeOverlay.RemoteDesktop && remoteDesktopMiniWindowOpen
+                        val latestWorkspaceTree by rememberUpdatedState<@Composable () -> Unit> {
+                            OrbisPageHost(
+                                onBack = {
                                     when (topPage) {
-                                        HomeOverlay.Pairing -> PairingScreen(
-                                            error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
-                                            pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { addingHost = false } },
-                                            clearError = { model.clearPairingError(); model.clearError() },
-                                            onCancel = { addingHost = false; model.clearPairingError() },
-                                        )
-                                        HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
-                                            OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
+                                        HomeOverlay.Pairing -> { addingHost = false; model.clearPairingError() }
+                                        HomeOverlay.OfflineHistory -> {
+                                            model.selectOfflineSession(null)
+                                            if (homeTab == HomeTab.Bot && activeBotRuntime != null && basePage == null) {
+                                                model.selectRuntime(activeBotRuntime.runtimeId)
+                                            }
                                         }
-                                        HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
-                                            state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
-                                            ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
-                                                onAbandonLaunch = { openNewSessionDraft(it) },
-                                                onOpenRemoteDesktop = { remoteDesktopOpen = true },
-                                                onBackOverride = ::returnFromChatOverlay)
-                                        }
-                                        HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
-                                        HomeOverlay.Resources -> ResourceManagerScreen(
-                                            snapshot = state.hostResourceSnapshot,
-                                            loading = state.hostResourcesLoading,
-                                            actionBusy = state.hostResourceActionBusy,
-                                            errorMessage = state.hostResourceError,
-                                            connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
-                                            supported = state.supportsHostResources,
-                                            onBack = { resourcesOpen = false },
-                                            onRefresh = model::refreshHostResources,
-                                            onRunAction = model::runHostResourceAction,
-                                            onDismissError = model::clearHostResourceError,
-                                            onOpenSession = { rid ->
-                                                resourcesOpen = false
-                                                val isBotMain = isSelectedAnyBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)
-                                                if (effectiveBotMode) {
-                                                    viewingBotWorkerOverlay = !isBotMain
-                                                    homeTab = HomeTab.Bot
-                                                } else {
-                                                    viewingBotWorkerOverlay = false
-                                                    homeTab = if (isBotMain) HomeTab.Bot else HomeTab.Chat
-                                                }
-                                                model.selectRuntime(rid)
-                                            },
-                                        )
+                                        HomeOverlay.Chat -> returnFromChatOverlay()
+                                        HomeOverlay.Downloads -> allDownloadsOpen = false
+                                        HomeOverlay.Resources -> resourcesOpen = false
                                         else -> Unit
                                     }
+                                },
+                                underlay = {
+                                    OrbisPageHost(
+                                        onBack = {
+                                            when (basePage) {
+                                                HomeOverlay.Sessions -> if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false
+                                                HomeOverlay.Providers -> providersOverlayOpen = false
+                                                HomeOverlay.Settings -> settingsOverlayOpen = false
+                                                else -> Unit
+                                            }
+                                        },
+                                        underlay = rootHome,
+                                        open = basePage != null,
+                                        contentKey = basePage,
+                                    ) {
+                                        when (basePage) {
+                                            HomeOverlay.Sessions -> renderRuntimeList { if (newSessionOpen) closeSessionDraft() else sessionsOverlayOpen = false }
+                                            HomeOverlay.Providers -> ProviderDialScreen(
+                                                state = state, hosts = hosts,
+                                                onSelectHost = model::selectHost,
+                                                onLoad = model::loadAgentProviders,
+                                                onEnable = model::switchAgentProvider,
+                                                onQuerySubscription = model::querySubscription,
+                                                showBack = true,
+                                                onAgentEnabled = model::setAgentEnabled,
+                                                onAgentRefresh = model::refreshAgentEnablement,
+                                                onDismissAgentReview = model::dismissAgentDialReview,
+                                                onOpenExtensions = if (mobileAgentExtensionsEnabled) ({ extensionsSheetOpen = true }) else null,
+                                            )
+                                            HomeOverlay.Settings -> StatusScreen(
+                                                state, model, model.pairingStatus(),
+                                                onBack = { settingsOverlayOpen = false },
+                                                root = false,
+                                                onOpenAgent = { settingsOverlayOpen = false; providersOverlayOpen = true },
+                                                onOpenResources = { resourcesOpen = true },
+                                                onOpenRemoteDesktop = if (miniWindowHostedInRemoteDesktop) ({ remoteDesktopMiniWindowOpen = false }) else ({ remoteDesktopOpen = true }),
+                                            )
+                                            else -> Unit
+                                        }
+                                    }
+                                },
+                                open = topPage != null,
+                                contentKey = topPage,
+                                animateEnter = true,
+                                canNavigateBack = topPage != HomeOverlay.Pairing || !pairingInProgress,
+                                expandFrom = draftOrigin.takeIf { topPage == HomeOverlay.Chat },
+                            ) {
+                                when (topPage) {
+                                    HomeOverlay.Pairing -> PairingScreen(
+                                        error = pairingError ?: state.pairingFailure, pairingInProgress = pairingInProgress,
+                                        pair = { relayUrl, code, qrRaw -> model.pair(relayUrl, code, qrRaw) { addingHost = false } },
+                                        clearError = { model.clearPairingError(); model.clearError() },
+                                        onCancel = { addingHost = false; model.clearPairingError() },
+                                    )
+                                    HomeOverlay.OfflineHistory -> AgentTheme(agentBrand(state.sessions[state.selectedOfflineSessionId]?.agentKind)) {
+                                        OfflineHistoryScreen(state, state.selectedOfflineSessionId, model, onBack = { model.selectOfflineSession(null) })
+                                    }
+                                    HomeOverlay.Chat -> AgentTheme(agentBrand(state.runtimes[state.selectedRuntimeId]?.agentKind ?: state.launchPage?.agentKind ?:
+                                        state.knownRuntimeSessions[state.selectedRuntimeId]?.let(state.sessions::get)?.agentKind)) {
+                                        ChatScreen(state, model, firstDraftSend = firstDraftSend, onFirstDraftSend = { firstDraftSend = null },
+                                            onAbandonLaunch = { openNewSessionDraft(it) },
+                                            onOpenRemoteDesktop = if (miniWindowHostedInRemoteDesktop) null else ({ remoteDesktopOpen = true }),
+                                            onBackOverride = ::returnFromChatOverlay)
+                                    }
+                                    HomeOverlay.Downloads -> HostDownloadsScreen(state, model, onBack = { allDownloadsOpen = false })
+                                    HomeOverlay.Resources -> ResourceManagerScreen(
+                                        snapshot = state.hostResourceSnapshot,
+                                        loading = state.hostResourcesLoading,
+                                        actionBusy = state.hostResourceActionBusy,
+                                        errorMessage = state.hostResourceError,
+                                        connected = state.e2eReady && state.connection == RelayConnection.ONLINE,
+                                        supported = state.supportsHostResources,
+                                        onBack = { resourcesOpen = false },
+                                        onRefresh = model::refreshHostResources,
+                                        onRunAction = model::runHostResourceAction,
+                                        onDismissError = model::clearHostResourceError,
+                                        onOpenSession = { rid ->
+                                            resourcesOpen = false
+                                            val isBotMain = isSelectedAnyBotMainRuntime(rid, activeBotRuntime?.runtimeId, state.runtimes, state.botSnapshot)
+                                            if (effectiveBotMode) {
+                                                viewingBotWorkerOverlay = !isBotMain
+                                                homeTab = HomeTab.Bot
+                                            } else {
+                                                viewingBotWorkerOverlay = false
+                                                homeTab = if (isBotMain) HomeTab.Bot else HomeTab.Chat
+                                            }
+                                            model.selectRuntime(rid)
+                                        },
+                                    )
+                                    else -> Unit
+                                }
+                            }
+                        }
+                        val movableWorkspaceTree = remember {
+                            androidx.compose.runtime.movableContentOf {
+                                latestWorkspaceTree()
+                            }
+                        }
+                        // Three fixed page layers keep primary overlays (Sessions / Providers / Settings) and
+                        // detail pages (Chat / Downloads / Resources) mounted alive under RemoteDesktop, and
+                        // move the live full-featured Orbis workspace seamlessly into the floating mini-window
+                        // when `remoteDesktopMiniWindowOpen` is active without losing scroll or draft state.
+                        OrbisPageHost(
+                            onBack = {
+                                if (remoteDesktopMiniWindowOpen) {
+                                    remoteDesktopMiniWindowOpen = false
+                                } else {
+                                    remoteDesktopOpen = false
+                                }
+                            },
+                            open = overlayPage != null,
+                            contentKey = overlayPage,
+                            canNavigateBack = !miniWindowHostedInRemoteDesktop,
+                            animateEnter = true,
+                            underlay = {
+                                if (!miniWindowHostedInRemoteDesktop) {
+                                    movableWorkspaceTree()
+                                } else {
+                                    Box(Modifier.fillMaxSize())
                                 }
                             },
                         ) {
@@ -1013,10 +1050,29 @@ internal fun RemoteApp(
                                 HomeOverlay.RemoteDesktop -> RemoteDesktopScreen(
                                     state = state,
                                     controller = model.remoteDesktopFor(state.hostId),
-                                    onBack = { remoteDesktopOpen = false },
+                                    onBack = {
+                                        remoteDesktopMiniWindowOpen = false
+                                        remoteDesktopOpen = false
+                                    },
                                     onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
-                                    onSelectChatRuntime = model::selectRuntime,
-                                    onSendChatMessage = { msg -> model.sendMessage(msg) },
+                                    miniWindowOpen = remoteDesktopMiniWindowOpen,
+                                    onMiniWindowOpenChange = { wantOpen ->
+                                        if (wantOpen) {
+                                            if (settingsOverlayOpen) settingsOverlayOpen = false
+                                            if (state.selectedRuntimeId == null && !effectiveBotMode && homeTab == HomeTab.Settings) {
+                                                homeTab = HomeTab.Chat
+                                            }
+                                        }
+                                        remoteDesktopMiniWindowOpen = wantOpen
+                                    },
+                                    miniWindowContent = {
+                                        CompositionLocalProvider(
+                                            LocalPageActive provides true,
+                                            LocalPageBackGate provides null,
+                                        ) {
+                                            movableWorkspaceTree()
+                                        }
+                                    },
                                 )
                                 else -> Unit
                             }
@@ -1125,6 +1181,7 @@ private fun RemoteAppCompactDrawerContent(
     onOpenSessions: () -> Unit,
     onOpenProviders: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     onCloseDownloads: () -> Unit,
     onNewSession: (String, String?) -> Unit,
 ) {
@@ -1166,6 +1223,12 @@ private fun RemoteAppCompactDrawerContent(
                 onCloseDrawer()
                 onOpenSettings()
             },
+            onOpenRemoteDesktop = if (onOpenRemoteDesktop != null) {
+                {
+                    onCloseDrawer()
+                    onOpenRemoteDesktop()
+                }
+            } else null,
             onReconnect = model::retryFeedbackConnection,
         )
     } else {
@@ -1217,6 +1280,7 @@ private fun RemoteAppPermanentDirectory(
     onOpenSessions: () -> Unit,
     onOpenProviders: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     onCloseDownloads: () -> Unit,
     onNewSession: (String, String?) -> Unit,
     onSelectPermanentTab: (HomeTab) -> Unit,
@@ -1236,6 +1300,7 @@ private fun RemoteAppPermanentDirectory(
                 onOpenSessions = onOpenSessions,
                 onOpenProviders = onOpenProviders,
                 onOpenSettings = onOpenSettings,
+                onOpenRemoteDesktop = onOpenRemoteDesktop,
                 onReconnect = model::retryFeedbackConnection,
                 permanent = true,
             )
@@ -1510,6 +1575,7 @@ internal fun RuntimeListScreen(
     onOpenRuntime: (String, String) -> Unit,
     onCloseRuntimes: (String, Set<String>, RuntimeClosePlan?, Boolean) -> Set<String>,
     onOpenDownloads: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     onUnpairHost: (String) -> Unit = {},
     onOpenSession: (String, String) -> Unit = { _, _ -> },
     onOpenHistory: (String, String) -> Unit = { _, _ -> },
@@ -1683,6 +1749,14 @@ internal fun RuntimeListScreen(
                     actions = {
                         SelectionToolbar(selecting = selecting, contentAlignment = Alignment.CenterEnd, normal = {
                             ExternalImportButton(importCount, onOpenImports)
+                            if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                                NeumorphIconButton(
+                                    onClick = onOpenRemoteDesktop,
+                                    icon = OrbisSymbols.RemoteDesktop,
+                                    contentDescription = L10n.tr("远程桌面"),
+                                    modifier = Modifier.testTag("home-remote-desktop"),
+                                )
+                            }
                             // New session rises from the source list instead of creating an empty remote session.
                             DownloadStatusButton(
                                 activeCount = preparedDownloadCount ?: state.downloads.count { it.value.status in setOf("queued", "downloading") },
@@ -1794,6 +1868,15 @@ internal fun RuntimeListScreen(
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Spacer(Modifier.height(14.dp))
                                 Text(L10n.tr("暂无在线会话"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                                    Spacer(Modifier.height(16.dp))
+                                    NeumorphActionButton(
+                                        onClick = onOpenRemoteDesktop,
+                                        text = L10n.tr("远程桌面"),
+                                        icon = OrbisSymbols.RemoteDesktop,
+                                        modifier = Modifier.testTag("home-empty-remote-desktop"),
+                                    )
+                                }
                             }
                         }
                     }
@@ -3177,7 +3260,7 @@ internal fun ChatScreen(
                                 chatFocusManager.clearFocus()
                                 onOpenRemoteDesktop()
                             },
-                            icon = OrbisSymbols.Computer,
+                            icon = OrbisSymbols.RemoteDesktop,
                             contentDescription = L10n.tr("远程桌面"),
                             size = 40.dp,
                             modifier = Modifier.testTag("chat-remote-desktop"),

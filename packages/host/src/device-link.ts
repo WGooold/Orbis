@@ -704,7 +704,7 @@ export class DeviceLink {
    * 而那条路已经在 `cdc1d80` 里翻过车。
    */
   /**
-   * Pre-seal admission check for real-time Remote Desktop video frames (ADR-0117 §3).
+   * Pre-seal admission check for real-time Remote Desktop video frames (ADR-0120 §3).
    * Verifies active E2EE session readiness, bulk token bucket budget, and bounded bulk queue headroom
    * without consuming any E2EE nonce or sequence number.
    */

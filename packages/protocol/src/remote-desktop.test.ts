@@ -7,13 +7,18 @@ import {
   REMOTE_DESKTOP_TRANSFER_PREFIX,
   RelayToDeviceMessageSchema,
   decodeArtifactChunkFrame,
+  decodeImaAdpcmPayload,
+  decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
   encodeArtifactChunkFrame,
+  encodeImaAdpcmStereo,
+  encodeRemoteDesktopAudioPacket,
   encodeRemoteDesktopMediaFrame,
+  isRemoteDesktopAudioPacket,
   isRemoteDesktopTransferId,
 } from "./index.js";
 
-describe("remote-desktop protocol contract (ADR-0117)", () => {
+describe("remote-desktop protocol contract (ADR-0120)", () => {
   it("exposes feature token and transfer identifier helpers", () => {
     expect(HOST_FEATURE_REMOTE_DESKTOP).toBe("host.desktop.v1");
     expect(REMOTE_DESKTOP_BINARY_RUNTIME_ID).toBe("host:desktop");
@@ -138,5 +143,62 @@ describe("remote-desktop protocol contract (ADR-0117)", () => {
       expect(decoded.timestampMs).toBe(123_456);
       expect(Buffer.from(decoded.data)).toEqual(Buffer.from(h264AnnexB));
     }
+  });
+
+  it("round-trips ORBA stereo IMA ADPCM audio packets with high SNR and supports audioEnabled schema fields", () => {
+    const start = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-audio",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      audioEnabled: true,
+    });
+    expect(start.type === "host.desktop.start" && start.audioEnabled).toBe(true);
+    expect(start.type === "host.desktop.start" && start.controlEnabled).toBe(true);
+
+    const sampleRate = 32_000;
+    const sampleFrames = 640; // 20ms
+    const pcm = new Int16Array(sampleFrames * 2);
+    for (let i = 0; i < sampleFrames; i += 1) {
+      pcm[i * 2] = Math.round(Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 18_000);
+      pcm[i * 2 + 1] = Math.round(Math.cos((2 * Math.PI * 880 * i) / sampleRate) * 14_000);
+    }
+
+    const leftState = { predictor: 0, stepIndex: 0 };
+    const rightState = { predictor: 0, stepIndex: 0 };
+    const adpcm = encodeImaAdpcmStereo(pcm, leftState, rightState);
+    expect(adpcm.byteLength).toBe(8 + sampleFrames);
+
+    const orba = encodeRemoteDesktopAudioPacket({
+      codec: "adpcm_ima",
+      channels: 2,
+      sampleRate,
+      sampleFrames,
+      seq: 7,
+      timestampMs: 98_765,
+      data: adpcm,
+    });
+    expect(isRemoteDesktopAudioPacket(orba)).toBe(true);
+
+    const parsed = decodeRemoteDesktopAudioPacket(orba);
+    expect(parsed.codec).toBe("adpcm_ima");
+    expect(parsed.channels).toBe(2);
+    expect(parsed.sampleRate).toBe(32_000);
+    expect(parsed.sampleFrames).toBe(640);
+    expect(parsed.seq).toBe(7);
+    expect(parsed.timestampMs).toBe(98_765);
+
+    const reconstructed = decodeImaAdpcmPayload(parsed.data, parsed.channels, parsed.sampleFrames);
+    expect(reconstructed.length).toBe(pcm.length);
+    let signalEnergy = 0;
+    let noiseEnergy = 0;
+    for (let i = 32; i < pcm.length; i += 1) {
+      const s = pcm[i]!;
+      const err = s - reconstructed[i]!;
+      signalEnergy += s * s;
+      noiseEnergy += err * err;
+    }
+    const snrDb = 10 * Math.log10(signalEnergy / Math.max(1, noiseEnergy));
+    expect(snrDb).toBeGreaterThan(28);
   });
 });

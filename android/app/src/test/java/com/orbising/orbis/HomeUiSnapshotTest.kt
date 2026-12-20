@@ -216,4 +216,19 @@ class HomeUiSnapshotTest {
         val unnegotiatedRows = unnegotiated.catalog.single().directories.single().sessions.associateBy { it.sessionId }
         assertEquals(L10n.tr("连接电脑后可操作"), drawerArchiveUnavailableReason(unnegotiatedRows.getValue(offlineId), unnegotiated.state))
     }
+
+    @Test fun `supportsRemoteDesktop survives home publication slice`() {
+        val worker = HomeUiWorker()
+        val source = RemoteState(
+            hostId = "h",
+            connection = RelayConnection.ONLINE,
+            e2eReady = true,
+            supportsRemoteDesktop = true,
+        )
+        val published = worker.resolve(source, listOf(HostSnapshot(pairing("h"), source)), AppLanguage.Chinese)
+        assertTrue(published.state.supportsRemoteDesktop)
+
+        val disabled = worker.resolve(source.copy(supportsRemoteDesktop = false), listOf(HostSnapshot(pairing("h"), source.copy(supportsRemoteDesktop = false))), AppLanguage.Chinese)
+        assertFalse(disabled.state.supportsRemoteDesktop)
+    }
 }

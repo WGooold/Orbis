@@ -1043,10 +1043,70 @@ internal fun OrbisBotTopBar(
             },
             actions = {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(end = 8.dp),
                 ) {
+                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                        val topFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
+                        NeumorphIconButton(
+                            onClick = {
+                                topFocusManager.clearFocus()
+                                onOpenRemoteDesktop()
+                            },
+                            icon = OrbisSymbols.RemoteDesktop,
+                            contentDescription = L10n.tr("远程桌面"),
+                            size = 40.dp,
+                            modifier = Modifier.testTag("orbis-bot-remote-desktop"),
+                        )
+                    }
+                    val hint = when {
+                        personal -> L10n.tr("工作台 {0} 项待确认", count)
+                        count > 0 -> L10n.tr("工作台 任务 {0} 项", count)
+                        else -> L10n.tr("打开工作台")
+                    }
+                    Box {
+                        val activeTint = if (personal) palette.warning else if (count > 0) palette.accent else null
+                        NeumorphIconButton(
+                            onClick = onOpenWorkbench,
+                            icon = Icons.Rounded.GridView,
+                            contentDescription = hint,
+                            tint = activeTint,
+                            size = 40.dp,
+                            modifier = Modifier.testTag("orbis-bot-workbench-entry"),
+                        )
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = count > 0,
+                            enter = fadeIn(tween(InteractionMotion.duration(InteractionMotion.State), easing = InteractionMotion.ReplyEase)) +
+                                scaleIn(tween(InteractionMotion.duration(InteractionMotion.State), easing = InteractionMotion.ReplyEase), initialScale = 0.72f),
+                            exit = fadeOut(tween(InteractionMotion.duration(InteractionMotion.Exit))) +
+                                scaleOut(tween(InteractionMotion.duration(InteractionMotion.Exit)), targetScale = 0.72f),
+                            modifier = Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-3).dp),
+                        ) {
+                            val tint = if (personal) palette.warning else palette.accent
+                            val badgeText = if (count > 99) "99+" else count.toString()
+                            val badgeHeight = 20.dp
+                            val hPad = if (badgeText.length <= 1) 0.dp else botCapsuleTextPadding(badgeHeight)
+                            Box(
+                                modifier = Modifier
+                                    .clearAndSetSemantics {}
+                                    .sizeIn(minWidth = badgeHeight, minHeight = badgeHeight)
+                                    .clip(CircleShape)
+                                    .background(palette.material.lift)
+                                    .background(tint.copy(alpha = 0.14f))
+                                    .border(1.dp, palette.material.base, CircleShape)
+                                    .padding(horizontal = hPad),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                MotionText(
+                                    text = badgeText,
+                                    color = tint,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                     Box {
                         NeumorphIconButton(
                             onClick = { actionsMenuOpen = true },
@@ -1123,72 +1183,12 @@ internal fun OrbisBotTopBar(
                                         onOpenRemoteDesktop()
                                     },
                                     leadingIcon = {
-                                        Icon(OrbisSymbols.Computer, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
+                                        Icon(OrbisSymbols.RemoteDesktop, contentDescription = null, tint = palette.muted, modifier = Modifier.size(18.dp))
                                     },
                                     modifier = Modifier.testTag("orbis-bot-remote-desktop-menu"),
                                 )
                             }
                             sessionMenuItems { actionsMenuOpen = false }
-                        }
-                    }
-                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
-                        val topFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
-                        NeumorphIconButton(
-                            onClick = {
-                                topFocusManager.clearFocus()
-                                onOpenRemoteDesktop()
-                            },
-                            icon = OrbisSymbols.Computer,
-                            contentDescription = L10n.tr("远程桌面"),
-                            size = 40.dp,
-                            modifier = Modifier.testTag("orbis-bot-remote-desktop"),
-                        )
-                    }
-                    val hint = when {
-                        personal -> L10n.tr("工作台 {0} 项待确认", count)
-                        count > 0 -> L10n.tr("工作台 任务 {0} 项", count)
-                        else -> L10n.tr("打开工作台")
-                    }
-                    Box {
-                        val activeTint = if (personal) palette.warning else if (count > 0) palette.accent else null
-                        NeumorphIconButton(
-                            onClick = onOpenWorkbench,
-                            icon = Icons.Rounded.GridView,
-                            contentDescription = hint,
-                            tint = activeTint,
-                            size = 40.dp,
-                            modifier = Modifier.testTag("orbis-bot-workbench-entry"),
-                        )
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = count > 0,
-                            enter = fadeIn(tween(InteractionMotion.duration(InteractionMotion.State), easing = InteractionMotion.ReplyEase)) +
-                                scaleIn(tween(InteractionMotion.duration(InteractionMotion.State), easing = InteractionMotion.ReplyEase), initialScale = 0.72f),
-                            exit = fadeOut(tween(InteractionMotion.duration(InteractionMotion.Exit))) +
-                                scaleOut(tween(InteractionMotion.duration(InteractionMotion.Exit)), targetScale = 0.72f),
-                            modifier = Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-3).dp),
-                        ) {
-                            val tint = if (personal) palette.warning else palette.accent
-                            val badgeText = if (count > 99) "99+" else count.toString()
-                            val badgeHeight = 20.dp
-                            val hPad = if (badgeText.length <= 1) 0.dp else botCapsuleTextPadding(badgeHeight)
-                            Box(
-                                modifier = Modifier
-                                    .clearAndSetSemantics {}
-                                    .sizeIn(minWidth = badgeHeight, minHeight = badgeHeight)
-                                    .clip(CircleShape)
-                                    .background(palette.material.lift)
-                                    .background(tint.copy(alpha = 0.14f))
-                                    .border(1.dp, palette.material.base, CircleShape)
-                                    .padding(horizontal = hPad),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                MotionText(
-                                    text = badgeText,
-                                    color = tint,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                    maxLines = 1,
-                                )
-                            }
                         }
                     }
                 }
@@ -1572,6 +1572,7 @@ internal fun OrbisBotDrawer(
     onOpenSessions: () -> Unit,
     onOpenProviders: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     onReconnect: () -> Unit,
     permanent: Boolean = false,
 ) {
@@ -2011,6 +2012,19 @@ internal fun OrbisBotDrawer(
                     palette = palette,
                     onClick = onOpenSessions,
                 )
+                if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                    BotDrawerNavRow(
+                        icon = OrbisSymbols.RemoteDesktop,
+                        title = L10n.tr("远程桌面"),
+                        tag = "orbis-bot-drawer-remote-desktop",
+                        badgeText = null,
+                        badgeAccent = false,
+                        showWarningDot = false,
+                        dark = dark,
+                        palette = palette,
+                        onClick = onOpenRemoteDesktop,
+                    )
+                }
                 BotDrawerNavRow(
                     icon = OrbisSymbols.Tune,
                     title = "Agent",
@@ -2488,6 +2502,7 @@ internal fun OrbisBotLiveWorkbench(
     onCloseCards: (WorkbenchCloseRequest) -> Boolean = { false },
     onRespond: (BotDispatchItemUi, String, String?) -> Unit,
     onReturn: () -> Unit,
+    onOpenRemoteDesktop: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val snap = state.botSnapshot
@@ -2556,7 +2571,17 @@ internal fun OrbisBotLiveWorkbench(
             },
             actions = {
                 SelectionToolbar(selecting = cards.selecting, contentAlignment = Alignment.CenterEnd, normal = {
-                    Spacer(Modifier.width(4.dp))
+                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                        NeumorphIconButton(
+                            onClick = onOpenRemoteDesktop,
+                            icon = OrbisSymbols.RemoteDesktop,
+                            contentDescription = L10n.tr("远程桌面"),
+                            size = 40.dp,
+                            modifier = Modifier.padding(end = 6.dp).testTag("orbis-bot-workbench-remote-desktop"),
+                        )
+                    } else {
+                        Spacer(Modifier.width(4.dp))
+                    }
                 }, selected = {
                     NeumorphTextButton(
                         text = L10n.tr("关闭"), onClick = { cards.close(cards.selected) },
@@ -3974,6 +3999,7 @@ internal fun OrbisBotWorkspaceScreen(
                             model.respondHostBotAction(item.id, reqId, decision, optionId)
                         },
                         onReturn = onReturn,
+                        onOpenRemoteDesktop = onOpenRemoteDesktop,
                     )
                 }
             },
@@ -4322,6 +4348,49 @@ private fun OrbisBotColdChat(
                         .testTag("orbis-bot-quick-prompts"),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                        val promptHeight = 38.dp
+                        val leadPad = botCapsuleIconPadding(promptHeight, 16.dp)
+                        val trailPad = botCapsuleTextPadding(promptHeight)
+                        val shiftX = botCapsuleOpticalShift(promptHeight, hasLeadingGlyph = true, hasTrailingGlyph = false)
+                        val dark = LocalOrbisDarkTheme.current
+                        Box(
+                            modifier = Modifier.heightIn(min = RemoteUi.TouchTarget),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            NeumorphSurface(
+                                modifier = Modifier.height(promptHeight).testTag("orbis-bot-cold-remote-desktop"),
+                                shape = CircleShape,
+                                shadowScale = 0.28f,
+                                enabled = state.e2eReady,
+                                onClick = onOpenRemoteDesktop,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .background(palette.accent.copy(alpha = if (dark) 0.14f else 0.08f))
+                                        .padding(start = leadPad, end = trailPad)
+                                        .offset(x = shiftX),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        OrbisSymbols.RemoteDesktop,
+                                        contentDescription = null,
+                                        tint = palette.accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        L10n.tr("远程桌面"),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = palette.accent,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     listOf(
                         L10n.tr("查看当前项目状态"),
                         L10n.tr("总结今天的工作进度"),

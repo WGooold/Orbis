@@ -30,7 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger
 internal class InboundFrameLanes(
     private val controlLimits: LaneLimits = LaneLimits(frames = 4_096, payload = 4_194_304),
     private val sessionLimits: LaneLimits = LaneLimits(frames = 256, payload = 4_194_304),
-    private val bulkLimits: LaneLimits = LaneLimits(frames = 64, payload = 16_777_216),
+    private val bulkLimits: LaneLimits = LaneLimits(frames = 256, payload = 16_777_216),
 ) {
     /** 一条面的「未取走」上界。文本按 `payload.length`（UTF-16 字符）计，分片按字节计。 */
     internal data class LaneLimits(val frames: Int, val payload: Int) {

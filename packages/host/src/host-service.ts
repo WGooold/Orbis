@@ -1113,7 +1113,17 @@ export class HostService {
     this.#ownsRemoteDesktopManager = options.remoteDesktopManager === undefined;
     this.#remoteDesktopManager = options.remoteDesktopManager ?? new RemoteDesktopManager({
       stateDir,
-      ...(options.log === undefined ? {} : { log: options.log }),
+      log: (line) => {
+        options.log?.(line);
+        this.recordDiagnostic({
+          scope: "host",
+          agentKind: null,
+          sessionId: null,
+          category: "desktop.p2p",
+          severity: "info",
+          message: line,
+        });
+      },
     });
     this.#remoteDesktopManager.attachHostTransport({
       sendMessage: (deviceId, message) => {
@@ -1129,6 +1139,7 @@ export class HostService {
       },
       getDevicePath: (deviceId) => this.#links.get(deviceId)?.active,
       getDeviceLabel: (deviceId) => findActiveDeviceRecord(this.#store, deviceId)?.label,
+      getRelayUrl: () => this.#options.relayUrl,
     });
     void this.#downloads.load().then(() => this.refreshHostFacts());
     this.#sessionSync = new SessionSyncTasks({
@@ -5529,7 +5540,7 @@ export class HostService {
     return this.#remoteDesktopManager;
   }
 
-  /** Pre-seal bulk headroom check for real-time Remote Desktop video frames (ADR-0117 §3). */
+  /** Pre-seal bulk headroom check for real-time Remote Desktop video frames (ADR-0120 §3). */
   canSendDesktopBinary(deviceId: string, byteLength: number): boolean {
     if (this.#serviceClosed) return false;
     return this.#links.get(deviceId)?.canSendDesktopBinary(byteLength) ?? false;

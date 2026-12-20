@@ -1048,7 +1048,9 @@ final class HostConnection: ObservableObject {
     private var openingBotId: String?
     private var botOpenCallbacks: [String: (String?) -> Void] = [:]
     @Published private(set) var supportsHostResources = false
-    @Published private(set) var supportsRemoteDesktop = false
+    @Published private(set) var supportsRemoteDesktop = false {
+        didSet { if oldValue != supportsRemoteDesktop { homeViewRevision &+= 1 } }
+    }
     let remoteDesktop = RemoteDesktopController()
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
     @Published private(set) var resourcesLoading = false
@@ -1770,6 +1772,9 @@ final class HostConnection: ObservableObject {
         remoteDesktop.send = { [weak self] payload in
             guard let self, self.connection == .secured, self.supportsRemoteDesktop else { return false }
             return self.transport.send(payload)
+        }
+        remoteDesktop.relayUrlProvider = { [weak self] in
+            self?.selectedHost?.relay.relayUrl
         }
         agentStateObservation = agentState.objectWillChange.sink { [weak self] _ in
             self?.markHomeMetadataChanged()

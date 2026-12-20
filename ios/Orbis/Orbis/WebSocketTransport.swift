@@ -737,6 +737,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             // Let receiving continue independently from history projection and
             // disk writes; each iteration rechecks control before session/bulk.
             await Task.yield()
+            var consecutiveBinary = 0
             while let self, self.deliveryGeneration == generation, !Task.isCancelled {
                 let overflow = self.inbound.drainOverflow()
                 if overflow.control > 0 || overflow.session > 0 {
@@ -744,10 +745,18 @@ final class RelayTransport: NSObject, OrbisTransport {
                 }
                 guard let frame = self.inbound.take() else { self.deliveryTask = nil; return }
                 self.receivedPayload = frame.payload
-                if frame.binary { self.receiveHandler?(["type": "_artifact.chunk", "data": frame.payload], frame.channel) }
-                else if let message = frame.message { self.receiveHandler?(message, frame.channel) }
+                if frame.binary {
+                    self.receiveHandler?(["type": "_artifact.chunk", "data": frame.payload], frame.channel)
+                    consecutiveBinary += 1
+                } else {
+                    if let message = frame.message { self.receiveHandler?(message, frame.channel) }
+                    consecutiveBinary = 0
+                }
                 self.receivedPayload = nil
-                await Task.yield()
+                if !frame.binary || consecutiveBinary >= 8 {
+                    consecutiveBinary = 0
+                    await Task.yield()
+                }
             }
         }
     }
@@ -868,7 +877,7 @@ final class InboundFrameLanes {
     private var droppedSession = 0
     init(control: Limits = .init(frames: 4096, payload: 4 * 1024 * 1024),
          session: Limits = .init(frames: 256, payload: 4 * 1024 * 1024),
-         bulk: Limits = .init(frames: 64, payload: 16 * 1024 * 1024)) {
+         bulk: Limits = .init(frames: 256, payload: 16 * 1024 * 1024)) {
         precondition([control, session, bulk].allSatisfy { $0.frames > 0 && $0.payload > 0 })
         self.control = Lane(limits: control); self.session = Lane(limits: session); self.bulk = Lane(limits: bulk)
     }

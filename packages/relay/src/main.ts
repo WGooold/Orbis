@@ -1,4 +1,4 @@
-import { createRelayServer } from "./index.js";
+import { createRelayServer, parseRelayStunPortsEnv } from "./index.js";
 import { RegistrationAuthority } from "./registration.js";
 import { verificationMailer } from "./verification-mail.js";
 import { orbisEnvironment } from "@orbis/protocol";
@@ -114,6 +114,7 @@ return createRelayServer({
   ...(mcpAuthVerifyUrl ? { mcpAuthVerifyUrl } : {}),
   ...(mcpVerifySecret ? { mcpVerifySecret } : {}),
   ...(mcpTelemetryReportUrl ? { mcpTelemetryReportUrl } : {}),
+  stunPorts: parseRelayStunPortsEnv(process.env.ORBIS_RELAY_STUN_PORTS),
   stateFile,
 });
 }
