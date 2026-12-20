@@ -95,14 +95,48 @@ export function getHarnessCapabilities(agentKind: AgentKind): HarnessObjectiveCa
   }
 }
 
+function extractCanonicalModelParts(rawModelId: string): { providerPrefix: string; leaf: string } {
+  const trimmed = rawModelId.trim();
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (Array.isArray(parsed) && parsed.length >= 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string") {
+        return {
+          providerPrefix: parsed[0].trim().toLowerCase(),
+          leaf: parsed[1].trim().toLowerCase().replace(/\[\d+[km]\]$/i, ""),
+        };
+      }
+    } catch {
+      // fall through
+    }
+  } else if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && typeof parsed.model === "string") {
+        return {
+          providerPrefix: typeof parsed.provider === "string" ? parsed.provider.trim().toLowerCase() : "",
+          leaf: parsed.model.trim().toLowerCase().replace(/\[\d+[km]\]$/i, ""),
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const slug = trimmed.toLowerCase();
+  const rawLeaf = slug.includes("/") ? slug.slice(slug.lastIndexOf("/") + 1) : slug;
+  const providerPrefix = slug.includes("/") ? slug.slice(0, slug.indexOf("/")) : "";
+  return {
+    providerPrefix,
+    leaf: rawLeaf.replace(/\[\d+[km]\]$/i, ""),
+  };
+}
+
 /**
  * ADR-0119: Objective model family inference (solely for cross-family review & compare diversity).
  */
 export function inferModelFamily(modelId: string, label?: string, agentKind?: AgentKind): string {
   const raw = `${modelId} ${label ?? ""}`.trim().toLowerCase();
-  const slug = modelId.trim().toLowerCase();
-  const leaf = slug.includes("/") ? slug.slice(slug.lastIndexOf("/") + 1) : slug;
-  const providerPrefix = slug.includes("/") ? slug.slice(0, slug.indexOf("/")) : "";
+  const { providerPrefix, leaf } = extractCanonicalModelParts(modelId);
 
   if (
     /^(gpt-|o1\b|o1-|o3\b|o3-|o4\b|o4-|codex\b|codex-|chatgpt-)/.test(leaf) ||
@@ -158,12 +192,11 @@ export type ModelCapabilityTier = "flagship" | "workhorse" | "fast";
  * so out-of-the-box L1–L4 routing stays accurate across new model releases without hardcoded version locks.
  */
 export function inferModelTier(modelId: string, label?: string, agentKind?: AgentKind): ModelCapabilityTier {
-  const slug = modelId.trim().toLowerCase();
-  const leaf = slug.includes("/") ? slug.slice(slug.lastIndexOf("/") + 1) : slug;
+  const { leaf } = extractCanonicalModelParts(modelId);
   const combined = `${leaf} ${(label ?? "").trim().toLowerCase()}`;
 
   // 1. Fast / lightweight models (word/separator bounded so "minimax" never matches "mini")
-  if (/(?:^|[-_/.\s])(haiku|mini|nano|flash|lite|spark|instant|small)(?:$|[-_/.\s\d])/.test(combined)) {
+  if (/(?:^|[-_/.\s])(haiku|mini|nano|flash|lite|spark|instant|small|fast)(?:$|[-_/.\s\d])/.test(combined)) {
     return "fast";
   }
 
@@ -333,10 +366,10 @@ function matchesAllowedModelEntry(candidate: string, allowedEntry: string): bool
   const a = normalizeModelToken(allowedEntry);
   if (!c || !a) return false;
   if (c === a) return true;
-  const cLeaf = c.includes("/") ? c.slice(c.lastIndexOf("/") + 1) : c;
-  const aLeaf = a.includes("/") ? a.slice(a.lastIndexOf("/") + 1) : a;
-  if (!a.includes("/") && cLeaf === aLeaf) return true;
-  if (!c.includes("/") && cLeaf === aLeaf) return true;
+  const { providerPrefix: cProv, leaf: cLeaf } = extractCanonicalModelParts(candidate);
+  const { providerPrefix: aProv, leaf: aLeaf } = extractCanonicalModelParts(allowedEntry);
+  if (!aProv && cLeaf === aLeaf) return true;
+  if (!cProv && cLeaf === aLeaf) return true;
   return false;
 }
 

@@ -982,6 +982,21 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
     expect(inferModelTier("glm-5")).toBe("workhorse");
     // "minimax" must NOT falsely match "mini" (fast) or "max" (flagship)
     expect(inferModelTier("minimax/minimax-m2.5")).toBe("workhorse");
+    // OpenCode JSON tuple, DSH JSON object, context window suffix [1m], and *-fast suffix
+    expect(inferModelTier('["openai","gpt-6.3-astra"]')).toBe("flagship");
+    expect(inferModelTier('["openai","gpt-6.3-astra-fast"]')).toBe("fast");
+    expect(inferModelTier('{"provider":"custom","model":"gpt-6.2-sol"}')).toBe("flagship");
+    expect(inferModelTier("claude-fable-5-2[1m]")).toBe("workhorse");
+    expect(
+      isModelAllowedInDispatchPool("opencode", '["openai","gpt-6.3-astra"]', {
+        allowedModels: { opencode: ["gpt-6.3-astra"] },
+      }),
+    ).toBe(true);
+    expect(
+      isModelAllowedInDispatchPool("dsh", '{"provider":"custom","model":"gpt-6.2-sol"}', {
+        allowedModels: { dsh: ["gpt-6.2-sol"] },
+      }),
+    ).toBe(true);
 
     const { repoDir, stateDir } = await makeTempGitRepo("orbis-adr0119-autowarm-");
     const { resolver } = makeFauxResolver();
@@ -1034,7 +1049,16 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
               { value: "claude-opus-4-7", label: "Claude Opus 4.7", thinking: [{ value: "high", label: "high" }, { value: "max", label: "max" }] },
               { value: "claude-haiku-4-5", label: "Claude Haiku 4.5", thinking: [] },
             ],
-            permissions: [],
+            permissions: [
+              {
+                id: "mode",
+                label: "Mode",
+                options: [
+                  { value: "default", label: "Default" },
+                  { value: "plan", label: "Plan (Read-Only)" },
+                ],
+              },
+            ],
           };
         }
         return { binding: "agy-isolated", defaults: {}, models: [], permissions: [] };
@@ -1057,6 +1081,92 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
       probeCalls.length = 0;
       await manager1.buildSystemPrompt();
       expect(probeCalls).toEqual([]);
+
+      // OpenAI strict-schema empty launchPermissions: [] and Claude mode=plan both succeed on readOnly=true,
+      // while Claude mode=default is still blocked from overriding readOnly protection
+      const { resolver: resolverRo, faux } = makeFauxResolver();
+      const mgrRo = new BotManager(join(stateDir, "ro-substate"), { modelResolver: resolverRo });
+      let roSeq = 0;
+      mgrRo.attachHost({
+        availableAgents: () => ["claude"],
+        listSessions: async () => [],
+        runtimeStatus: () => "running",
+        activateSession: async (launch) => ({
+          runtimeId: `rt-ro-${++roSeq}`,
+          sessionId: `s-ro-${roSeq}`,
+          agentKind: launch.target.agentKind,
+          cwd: repoDir,
+          binding: { confirmed: launch.configuration ?? {} },
+        }),
+        sendPrompt: async () => true,
+        workerLaunchOptions: async () => ({
+          binding: "claude-native",
+          defaults: { model: "claude-sonnet-4-6" },
+          models: [{ value: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", thinking: [] }],
+          permissions: [
+            {
+              id: "mode",
+              label: "Mode",
+              options: [
+                { value: "default", label: "Default" },
+                { value: "plan", label: "Plan" },
+              ],
+            },
+          ],
+        }),
+      });
+      try {
+        await mgrRo.configure({ projectDirs: [repoDir] });
+        const runCall = async (args: Record<string, unknown>) => {
+          let out = "";
+          let err = false;
+          faux.setResponses([
+            fauxAssistantMessage([fauxToolCall("dispatch_worker", args)]),
+            (ctx) => {
+              const last = ctx.messages.at(-1);
+              if (last?.role === "toolResult") {
+                err = Boolean((last as { isError?: boolean }).isError);
+                if (last.content[0]?.type === "text") out = last.content[0].text;
+              }
+              return fauxAssistantMessage([fauxText("done")]);
+            },
+          ]);
+          await mgrRo.promptFromOwner("go", "go");
+          return { err, out };
+        };
+        const emptyArrRes = await runCall({
+          title: "RO empty launchPermissions",
+          prompt: "audit",
+          repoPath: repoDir,
+          agentKind: "claude",
+          readOnly: true,
+          launchPermissions: [],
+        });
+        expect(emptyArrRes.err).toBe(false);
+
+        const planRes = await runCall({
+          title: "RO claude plan",
+          prompt: "audit",
+          repoPath: repoDir,
+          agentKind: "claude",
+          readOnly: true,
+          launchPermissions: [{ settingId: "mode", value: "plan" }],
+        });
+        expect(planRes.err).toBe(false);
+
+        const writableBlockedRes = await runCall({
+          title: "RO claude writable blocked",
+          prompt: "audit",
+          repoPath: repoDir,
+          agentKind: "claude",
+          readOnly: true,
+          launchPermissions: [{ settingId: "mode", value: "default" }],
+        });
+        expect(writableBlockedRes.err).toBe(true);
+        expect(writableBlockedRes.out).toContain("不得覆盖只读派工保护");
+      } finally {
+        await mgrRo.dispose();
+      }
     } finally {
       await manager1.dispose();
     }

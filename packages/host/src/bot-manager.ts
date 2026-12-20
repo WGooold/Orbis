@@ -645,6 +645,7 @@ export class BotManager {
   readonly #preparingWorkers = new Set<string>();
   readonly #cachedCatalogModels = new Map<AgentKind, BotDispatchPoolModelItem[]>();
   readonly #catalogProbedAt = new Map<AgentKind, number>();
+  readonly #catalogWarmupPendingKinds = new Set<AgentKind>();
   #catalogWarmupInFlight: Promise<boolean> | null = null;
   readonly #quotaCooldown = new QuotaExhaustedCooldownTracker();
   #dispatchesInOwnerEpoch = { conversation: -1, count: 0 };
@@ -2874,59 +2875,78 @@ export class BotManager {
     ledger: PersistedBotLedger,
     timeoutMs = 3_500,
   ): Promise<boolean> {
+    const PROBE_TTL_MS = 10 * 60_000;
+    const PROBE_FAIL_RETRY_MS = 15_000;
     const cb = this.#callbacks;
     if (!cb?.workerLaunchOptions || this.#disposed || !ledger.enabled) return false;
-    const missing = this.#needsCatalogWarmup(targets);
-    if (missing.length === 0) return false;
-    if (this.#catalogWarmupInFlight) {
-      return this.#catalogWarmupInFlight;
+    let anyDiscovered = false;
+    while (!this.#disposed && this.#callbacks === cb && ledger.enabled) {
+      const missing = this.#needsCatalogWarmup(targets);
+      if (missing.length === 0) return anyDiscovered;
+      if (this.#catalogWarmupInFlight) {
+        for (const k of missing) this.#catalogWarmupPendingKinds.add(k);
+        const prev = await this.#catalogWarmupInFlight;
+        if (prev) anyDiscovered = true;
+        continue;
+      }
+      const epoch = this.#authorizationEpoch;
+      for (const k of missing) this.#catalogWarmupPendingKinds.add(k);
+      const batchTargets = [...this.#catalogWarmupPendingKinds];
+      this.#catalogWarmupPendingKinds.clear();
+      const run = (async (): Promise<boolean> => {
+        if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
+        const toProbe = this.#needsCatalogWarmup(batchTargets);
+        if (toProbe.length === 0) return false;
+        const probeDir =
+          (ledger.projectDirs?.[0] && existsSync(ledger.projectDirs[0]) ? ledger.projectDirs[0] : null) ??
+          (await this.#discoverAllHostDirectories(ledger).catch(() => []))[0] ??
+          homedir();
+        if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
+        let discoveredNonEmpty = false;
+        await Promise.all(
+          toProbe.map(async (kind) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const cat = await Promise.race([
+              cb.workerLaunchOptions!(kind, probeDir).catch(() => null),
+              new Promise<null>((res) => {
+                timer = setTimeout(() => res(null), timeoutMs);
+                timer.unref?.();
+              }),
+            ]).finally(() => {
+              if (timer !== undefined) clearTimeout(timer);
+            });
+            if (this.#disposed || epoch !== this.#authorizationEpoch) return;
+            if (!cat) {
+              // Short 15s backoff on transient boot/timeout errors so slow-starting backends aren't locked out for 10m
+              this.#catalogProbedAt.set(kind, Date.now() - (PROBE_TTL_MS - PROBE_FAIL_RETRY_MS));
+              return;
+            }
+            this.#catalogProbedAt.set(kind, Date.now());
+            const items = catalogToPoolModelItems(kind, cat);
+            this.#cachedCatalogModels.set(kind, items);
+            if (items.length > 0) discoveredNonEmpty = true;
+          }),
+        );
+        if (discoveredNonEmpty && !this.#disposed && epoch === this.#authorizationEpoch) {
+          await this.#persistCachedCatalogModels();
+        }
+        return discoveredNonEmpty;
+      })().finally(() => {
+        if (this.#catalogWarmupInFlight === run) {
+          this.#catalogWarmupInFlight = null;
+        }
+      });
+      this.#catalogWarmupInFlight = run;
+      const batchDiscovered = await run;
+      if (batchDiscovered) anyDiscovered = true;
     }
-    const epoch = this.#authorizationEpoch;
-    const run = (async (): Promise<boolean> => {
-      if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
-      const toProbe = this.#needsCatalogWarmup(targets);
-      if (toProbe.length === 0) return false;
-      const probeDir =
-        (ledger.projectDirs?.[0] && existsSync(ledger.projectDirs[0]) ? ledger.projectDirs[0] : null) ??
-        (await this.#discoverAllHostDirectories(ledger).catch(() => []))[0] ??
-        homedir();
-      if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
-      let discoveredNonEmpty = false;
-      await Promise.all(
-        toProbe.map(async (kind) => {
-          this.#catalogProbedAt.set(kind, Date.now());
-          let timer: ReturnType<typeof setTimeout> | undefined;
-          const cat = await Promise.race([
-            cb.workerLaunchOptions!(kind, probeDir).catch(() => null),
-            new Promise<null>((res) => {
-              timer = setTimeout(() => res(null), timeoutMs);
-              timer.unref?.();
-            }),
-          ]).finally(() => {
-            if (timer !== undefined) clearTimeout(timer);
-          });
-          if (!cat || this.#disposed || epoch !== this.#authorizationEpoch) return;
-          const items = catalogToPoolModelItems(kind, cat);
-          this.#cachedCatalogModels.set(kind, items);
-          if (items.length > 0) discoveredNonEmpty = true;
-        }),
-      );
-      if (discoveredNonEmpty && !this.#disposed && epoch === this.#authorizationEpoch) {
-        await this.#persistCachedCatalogModels();
-      }
-      return discoveredNonEmpty;
-    })().finally(() => {
-      if (this.#catalogWarmupInFlight === run) {
-        this.#catalogWarmupInFlight = null;
-      }
-    });
-    this.#catalogWarmupInFlight = run;
-    return run;
+    return anyDiscovered;
   }
 
   #scheduleBackgroundCatalogWarmup(targets: readonly AgentKind[], ledger: PersistedBotLedger): void {
     if (this.#disposed || !ledger.enabled || !this.#callbacks?.workerLaunchOptions) return;
-    if (this.#catalogWarmupInFlight || this.#needsCatalogWarmup(targets).length === 0) return;
+    const missing = this.#needsCatalogWarmup(targets).filter((k) => !this.#catalogWarmupPendingKinds.has(k));
+    if (missing.length === 0) return;
     const epoch = this.#authorizationEpoch;
     void this.#probeMissingDispatchCatalogs(targets, ledger, 4_500)
       .then(async (discoveredNonEmpty) => {
@@ -4147,8 +4167,11 @@ export class BotManager {
       }
       const allowsReadOnlyLaunch =
         (isCodexKind(agentKind) && Object.keys(permissions).length === 1 && permissions.sandbox === "readOnly") ||
+        (agentKind === "claude" && Object.keys(permissions).length === 1 && permissions.mode === "plan") ||
         (agentKind === "agy" && Object.keys(permissions).length === 1 && AGY_APPROVAL_SETTING in permissions);
-      if (readOnly && !allowsReadOnlyLaunch) throw new BotError("不得覆盖只读派工保护");
+      if (readOnly && !allowsReadOnlyLaunch) {
+        throw new BotError("不得覆盖只读派工保护（readOnly=true 时请省略 launchPermissions 或传空数组 []，勿传可写权限模式）");
+      }
       parsedPermissions = permissions;
     }
 
