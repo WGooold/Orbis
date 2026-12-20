@@ -22,16 +22,21 @@ import {
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
   decodeArtifactChunkFrame,
+  decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
+  encodeImaAdpcmStereo,
+  encodeRemoteDesktopAudioPacket,
   encodeRemoteDesktopMediaFrame,
   type EnvelopeV2,
   type RelayToDeviceMessage,
+  type RemoteDesktopAudioPacket,
   type RemoteDesktopCursorState,
   type RemoteDesktopDisplay,
   type RemoteDesktopMediaFrame,
   type RemoteDesktopPermissions,
 } from "@orbis/protocol";
 import {
+  DESKTOP_HELPER_PACKET_AUDIO,
   DESKTOP_HELPER_PACKET_FRAME,
   DESKTOP_HELPER_PACKET_JSON,
   RemoteDesktopHelperClient,
@@ -51,11 +56,16 @@ import {
   type SpawnedHelperProcess,
 } from "./remote-desktop-helper-client.js";
 import {
+  DEFAULT_REMOTE_DESKTOP_UDP_STALL_TIMEOUT_MS,
   REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES,
   UdpMediaFrameReassembler,
+  decodeUdpAudioDatagram,
+  decodeUdpControlAck,
   decodeUdpHandshakePong,
   decodeUdpMediaChunk,
   discoverLocalUdpCandidates,
+  encodeUdpChunkNack,
+  encodeUdpControlPacket,
   encodeUdpHandshakePing,
 } from "./remote-desktop-udp.js";
 import {
@@ -205,6 +215,12 @@ class MockDesktopHelperDriver implements DesktopHelperDriver {
 
   emitCursor(cursor: RemoteDesktopCursorState): void {
     this.#callbacks.onCursor?.(cursor);
+  }
+
+  emitAudio(packet: RemoteDesktopAudioPacket): Uint8Array {
+    const encoded = encodeRemoteDesktopAudioPacket(packet);
+    this.#callbacks.onAudio?.(encoded, decodeRemoteDesktopAudioPacket(encoded));
+    return encoded;
   }
 
   simulateCrash(reason = "helper_segfault"): void {
@@ -585,11 +601,11 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       controlEnabled: false,
     });
 
-    // Relay auto preset: 1920px @ 30fps / 4500kbps
+    // Relay auto preset: 1600px @ 30fps / 2500kbps (steady >=30fps over Relay without buffer saturation)
     expect(h.helper.startedStreams[0]).toMatchObject({
-      maxDimension: 1920,
+      maxDimension: 1600,
       maxFps: 30,
-      bitrateKbps: 4500,
+      bitrateKbps: 2500,
     });
     expect(selectDesktopStreamProfile({ quality: "sharp", isDirectPath: true })).toEqual({
       maxDimension: 2560,
@@ -659,7 +675,20 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
         decodeMs: 10,
       });
     }
-    expect(hRelay.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(4500);
+    expect(hRelay.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBe(2500);
+    expect(hRelay.manager.getStatus().activeDevices[0]!.targetFps).toBe(30);
+
+    // Even under Relay congestion (high decodeMs), Relay FPS floor stays locked at >= 30 FPS while bitrate scales down!
+    hRelay.advanceClock(1_200);
+    await hRelay.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.frame.ack",
+      protocolVersion: PROTOCOL_VERSION,
+      sessionId: "orbis-desktop:5g-relay",
+      lastSeq: 6,
+      decodeMs: 90,
+    });
+    expect(hRelay.manager.getStatus().activeDevices[0]!.targetFps).toBe(30);
+    expect(hRelay.manager.getStatus().activeDevices[0]!.targetBitrateKbps).toBeLessThan(2500);
 
     // Clear ACK after cooldown (advance clock BEFORE frame emission so frame RTT is low = 15ms!) -> steps bitrate & FPS smoothly back up
     h.advanceClock(500);
@@ -758,8 +787,8 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     expect(decodedPost.seq).toBe(postIdrDeltaSeq);
     expect(decodedPost.keyframe).toBe(false);
 
-    // Verify dynamic BDP byte-budget admission: empty window always admits a large 550 KiB IDR,
-    // then blocks another oversized frame while 550 KiB is still un-ACKed!
+    // Verify dynamic BDP byte-budget admission: empty window always admits a large 920 KiB IDR,
+    // then blocks another oversized frame while 920 KiB is still un-ACKed!
     await h.manager.handleDeviceMessage("dev-1", {
       type: "host.desktop.frame.ack",
       protocolVersion: PROTOCOL_VERSION,
@@ -768,10 +797,10 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
     });
     const countBeforeBig = h.sentBinaries.length;
     const bigIdrSeq = postIdrDeltaSeq + 1;
-    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: bigIdrSeq, timestampMs: 700, data: new Uint8Array(550 * 1024) });
+    h.helper.emitFrame({ codec: "h264", keyframe: true, seq: bigIdrSeq, timestampMs: 700, data: new Uint8Array(920 * 1024) });
     expect(h.sentBinaries).toHaveLength(countBeforeBig + 1);
-    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: bigIdrSeq + 1, timestampMs: 716, data: new Uint8Array(64 * 1024) });
-    expect(h.sentBinaries).toHaveLength(countBeforeBig + 1); // Byte budget exceeded (< 20 frames, > ~400KB BDP)!
+    h.helper.emitFrame({ codec: "h264", keyframe: false, seq: bigIdrSeq + 1, timestampMs: 716, data: new Uint8Array(128 * 1024) });
+    expect(h.sentBinaries).toHaveLength(countBeforeBig + 1); // Byte budget exceeded (< 48 frames, > 960KB BDP)!
 
     // Recover window via ACK, then verify bulk backpressure (`canSendBulk === false`) drops before sealing and recovers via IDR
     await h.manager.handleDeviceMessage("dev-1", {
@@ -1035,6 +1064,241 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       display_relative: true,
       formula: "x = region.x + u * region.width; y = region.y + v * region.height; norm_x = (x / 1440) * 1000; norm_y = (y / 900) * 1000",
     });
+  });
+
+  it("streams ORBA system audio packets over E2EE Relay and UDP P2P and toggles audio capture cleanly", async () => {
+    const h = await createHarness({ path: "relay", enableUdp: true });
+    const sessionId = "orbis-desktop:audio-session-1";
+
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-audio-start",
+      sessionId,
+      quality: "auto",
+      audioEnabled: true,
+    });
+    expect(h.helper.startedStreams[0]?.audio).toBe(true);
+    const startState = h.sentMessages.at(-1)?.message;
+    expect(startState?.type === "host.desktop.state" ? startState.audioEnabled : undefined).toBe(true);
+
+    const pcm = new Int16Array(640 * 2);
+    for (let i = 0; i < 640; i += 1) {
+      pcm[i * 2] = 4000;
+      pcm[i * 2 + 1] = -4000;
+    }
+    const adpcm = encodeImaAdpcmStereo(pcm);
+    const rawOrba = h.helper.emitAudio({
+      codec: "adpcm_ima",
+      channels: 2,
+      sampleRate: 32_000,
+      sampleFrames: 640,
+      seq: 11,
+      timestampMs: 500,
+      data: adpcm,
+    });
+
+    // Before UDP handshake, audio forwards seamlessly over E2EE ArtifactChunkFrame without counting as video in-flight
+    expect(h.sentBinaries).toHaveLength(1);
+    const e2eeAudioChunk = decodeArtifactChunkFrame(h.sentBinaries[0]!.frame);
+    expect(e2eeAudioChunk.transferId).toBe(sessionId);
+    const decodedE2eeAudio = decodeRemoteDesktopAudioPacket(e2eeAudioChunk.data);
+    expect(decodedE2eeAudio.seq).toBe(11);
+    expect(decodedE2eeAudio.sampleRate).toBe(32_000);
+    expect(Buffer.from(e2eeAudioChunk.data)).toEqual(Buffer.from(rawOrba));
+
+    // Also verify ORH kind=3 helper framing round-trips ORBA packets
+    const framedOrh = encodeDesktopHelperPacket(DESKTOP_HELPER_PACKET_AUDIO, rawOrba);
+    expect(framedOrh[3]).toBe(DESKTOP_HELPER_PACKET_AUDIO);
+
+    // Upgrade to UDP P2P and verify kind=4 single-datagram ORBU audio delivery
+    const offer = startState?.type === "host.desktop.state" ? startState.udpOffer : undefined;
+    expect(offer).toBeDefined();
+    const phoneUdp = createSocket("udp4");
+    const udpDatagrams: Buffer[] = [];
+    phoneUdp.on("message", (msg) => udpDatagrams.push(Buffer.from(msg)));
+    await new Promise<void>((res) => phoneUdp.bind(0, "127.0.0.1", () => res()));
+    try {
+      const targetPort = offer!.candidates.find((c) => c.address === "127.0.0.1")!.port;
+      phoneUdp.send(encodeUdpHandshakePing(offer!.sessionKey, offer!.token, 9), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(udpDatagrams.length).toBeGreaterThanOrEqual(1));
+      udpDatagrams.length = 0;
+
+      h.helper.emitAudio({
+        codec: "adpcm_ima",
+        channels: 2,
+        sampleRate: 32_000,
+        sampleFrames: 640,
+        seq: 12,
+        timestampMs: 520,
+        data: adpcm,
+      });
+      await vi.waitFor(() => expect(udpDatagrams.length).toBe(1));
+      const decryptedOrba = decodeUdpAudioDatagram(udpDatagrams[0]!, offer!.sessionKey);
+      const parsedUdpAudio = decodeRemoteDesktopAudioPacket(decryptedOrba);
+      expect(parsedUdpAudio.seq).toBe(12);
+
+      // Mute audio via host.desktop.configure -> stops forwarding audio and reconfigures helper with audio: false
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-audio-mute",
+        sessionId,
+        audioEnabled: false,
+      });
+      expect(h.helper.configuredStreams.at(-1)?.audio).toBe(false);
+      udpDatagrams.length = 0;
+      const e2eeBeforeMuteTest = h.sentBinaries.length;
+      h.helper.emitAudio({
+        codec: "adpcm_ima",
+        channels: 2,
+        sampleRate: 32_000,
+        sampleFrames: 640,
+        seq: 13,
+        timestampMs: 540,
+        data: adpcm,
+      });
+      expect(udpDatagrams).toHaveLength(0);
+      expect(h.sentBinaries).toHaveLength(e2eeBeforeMuteTest);
+    } finally {
+      phoneUdp.close();
+      await h.manager.close();
+    }
+  });
+
+  it("retransmits missing UDP chunks on ORBU kind=5 NACK, fast-fails over on 360ms active stream stall, and re-upgrades via ICE Restart", async () => {
+    const h = await createHarness({ path: "relay", udpLivenessTimeoutMs: 4_000, enableUdp: true });
+    const sessionId = "orbis-desktop:udp-nack-fast-failover";
+
+    await h.manager.handleDeviceMessage("dev-1", {
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-nack-start",
+      sessionId,
+      quality: "auto",
+      controlEnabled: false,
+    });
+
+    const startState = h.sentMessages.find(
+      (m) => m.message.type === "host.desktop.state" && m.message.requestId === "req-nack-start",
+    )?.message;
+    if (startState?.type !== "host.desktop.state" || !startState.udpOffer) {
+      throw new Error("Expected UDP offer");
+    }
+    const offer = startState.udpOffer;
+    const targetPort = offer.candidates.find((c) => c.address === "127.0.0.1")!.port;
+
+    const phoneUdp = createSocket("udp4");
+    const udpDatagrams: Buffer[] = [];
+    phoneUdp.on("message", (msg) => udpDatagrams.push(Buffer.from(msg)));
+    await new Promise<void>((res) => phoneUdp.bind(0, "127.0.0.1", () => res()));
+
+    try {
+      // 1. Activate UDP P2P (Relay 30fps -> Direct 60fps)
+      phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
+      udpDatagrams.length = 0;
+
+      // 2. Emit a 4-chunk keyframe (4,000B payload), simulate Wi-Fi dropping chunkIndex=1
+      const rawOrbd = h.helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 200,
+        timestampMs: 1_000,
+        data: randomBytes(4_000),
+      });
+      await vi.waitFor(() => expect(udpDatagrams).toHaveLength(4));
+
+      const reassembler = new UdpMediaFrameReassembler();
+      for (const dgram of udpDatagrams) {
+        const decoded = decodeUdpMediaChunk(dgram, offer.sessionKey);
+        if (decoded.chunkIndex === 1) continue; // Simulate 1 lost Wi-Fi UDP slice!
+        expect(reassembler.push(decoded)).toBeUndefined();
+      }
+      const missing = reassembler.drainMissingChunks();
+      expect(missing).toEqual([{ frameSeq: 200, chunkIndex: 1 }]);
+
+      // Forged NACK with wrong token must be ignored
+      udpDatagrams.length = 0;
+      phoneUdp.send(encodeUdpChunkNack(offer.sessionKey, "forged-token-000000", missing), targetPort, "127.0.0.1");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(udpDatagrams).toHaveLength(0);
+
+      // Authentic ORBU kind=5 NACK -> Host retransmits ONLY chunkIndex=1 and frame 200 reassembles bit-exact!
+      phoneUdp.send(encodeUdpChunkNack(offer.sessionKey, offer.token, missing), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(udpDatagrams).toHaveLength(1));
+      const rtxChunk = decodeUdpMediaChunk(udpDatagrams[0]!, offer.sessionKey);
+      expect(rtxChunk.frameSeq).toBe(200);
+      expect(rtxChunk.chunkIndex).toBe(1);
+      const completed = reassembler.push(rtxChunk);
+      expect(completed).toBeDefined();
+      expect(Buffer.compare(completed!, Buffer.from(rawOrbd))).toBe(0);
+
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        lastSeq: 200,
+      });
+
+      // 3. Fast sub-400ms active-stream stall failover (without waiting 4,000ms idle timeout!):
+      // Emit 4 UDP P-frames across 380ms with NO frame ACKs and NO UDP pings (simulating walking out of Wi-Fi).
+      const e2eeBeforeStall = h.sentBinaries.length;
+      for (let i = 1; i <= 4; i += 1) {
+        h.advanceClock(20);
+        h.helper.emitFrame({
+          codec: "h264",
+          keyframe: false,
+          seq: 200 + i,
+          timestampMs: 1_000 + i * 20,
+          data: Uint8Array.from([0, 0, 0, 1, 0x41, i]),
+        });
+      }
+      expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p");
+
+      // Advance past DEFAULT_REMOTE_DESKTOP_UDP_STALL_TIMEOUT_MS (360ms << 4,000ms) and emit next frame:
+      // sendMediaFrame immediately detects the active stall, clears stale UDP in-flight frames,
+      // switches to Relay E2EE 30fps, and delivers the recovery IDR frame immediately over E2EE!
+      h.advanceClock(DEFAULT_REMOTE_DESKTOP_UDP_STALL_TIMEOUT_MS + 20);
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 205,
+        timestampMs: 1_500,
+        data: Uint8Array.from([0, 0, 0, 1, 0x65, 99]),
+      });
+      expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("e2ee");
+      expect(h.manager.getStatus().activeDevices[0]?.targetFps).toBe(30);
+      expect(h.sentBinaries.length).toBe(e2eeBeforeStall + 1);
+
+      // Fallback state message retains udpOffer so mobile client can ICE-Restart when Wi-Fi returns!
+      const fallbackState = [...h.sentMessages]
+        .reverse()
+        .find((m) => m.message.type === "host.desktop.state")?.message;
+      expect(fallbackState?.type === "host.desktop.state" ? fallbackState.udpOffer : undefined).toBeDefined();
+
+      // 4. ICE Restart: phone reconnects to home Wi-Fi, sends updated udpCandidates via configure + fresh UDP probe ->
+      // session seamlessly upgrades BACK from Relay 30fps to Direct UDP P2P 60fps mid-session!
+      const phonePort = phoneUdp.address().port;
+      udpDatagrams.length = 0;
+      await h.manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-ice-restart",
+        sessionId,
+        udpCandidates: [{ address: "127.0.0.1", port: phonePort, family: "ipv4" }],
+      });
+      // Host immediately hole-punches back toward phone's new candidate!
+      await vi.waitFor(() => expect(udpDatagrams.length).toBeGreaterThanOrEqual(1));
+
+      phoneUdp.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 2), targetPort, "127.0.0.1");
+      await vi.waitFor(() => expect(h.manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
+      expect(h.manager.getStatus().activeDevices[0]?.targetFps).toBe(60);
+      expect(h.manager.getStatus().activeDevices[0]?.targetBitrateKbps).toBe(10_000);
+    } finally {
+      phoneUdp.close();
+      await h.manager.close();
+    }
   });
 });
 
@@ -1323,5 +1587,225 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     ]);
 
     await manager.close();
+  });
+
+  it("buffers concurrent early host.desktop.configure (mobile STUN srflx) arriving during cold-start helper launch without unknown_desktop_session", async () => {
+    const { createSocket } = await import("node:dgram");
+    const mobileSock = createSocket("udp4");
+    await new Promise<void>((res, rej) => {
+      mobileSock.once("error", rej);
+      mobileSock.once("listening", () => res());
+      mobileSock.bind(0, "127.0.0.1");
+    });
+    const mobilePort = (mobileSock.address() as { port: number }).port;
+    const mobileReceived: Buffer[] = [];
+    mobileSock.on("message", (msg) => mobileReceived.push(Buffer.from(msg)));
+
+    const helper = new MockDesktopHelperDriver();
+    let releaseStartStream!: () => void;
+    const origStartStream = helper.startStream.bind(helper);
+    helper.startStream = async (opts) => {
+      await new Promise<void>((res) => {
+        releaseStartStream = res;
+      });
+      return origStartStream(opts);
+    };
+
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+      },
+      sendMessage: (_did, payload) => sent.push(payload),
+    });
+
+    try {
+      const sessionId = "orbis-desktop:cold-start-race-1";
+      const startPromise = manager.handleDeviceMessage("dev-race", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-cold-start",
+        sessionId,
+      });
+
+      await vi.waitFor(() => expect(releaseStartStream).toBeTypeOf("function"));
+
+      // Arrive while startStream is still awaiting cold helper launch!
+      await manager.handleDeviceMessage("dev-race", {
+        type: "host.desktop.configure",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-early-srflx",
+        sessionId,
+        udpNatKind: "cone",
+        udpCandidates: [{ address: "127.0.0.1", port: mobilePort, family: "ipv4" }],
+      });
+
+      // Must NOT have emitted `unknown_desktop_session`, and must ALREADY have punched mobilePort!
+      expect(sent.some((m) => (m as { error?: string }).error === "unknown_desktop_session")).toBe(false);
+      await vi.waitFor(() => expect(mobileReceived.length).toBeGreaterThanOrEqual(1));
+
+      releaseStartStream();
+      await startPromise;
+      expect(sent.some((m) => (m as { error?: string }).error === "unknown_desktop_session")).toBe(false);
+    } finally {
+      mobileSock.close();
+      await manager.close();
+    }
+  });
+
+  it("delivers direct UDP mouse/key input with monotonic move drop, reliable click ACK dedup, and UDP frame ACK", async () => {
+    const mobileSock = createSocket("udp4");
+    await new Promise<void>((res, rej) => {
+      mobileSock.once("error", rej);
+      mobileSock.once("listening", () => res());
+      mobileSock.bind(0, "127.0.0.1");
+    });
+    const mobileReceived: Buffer[] = [];
+    mobileSock.on("message", (msg) => mobileReceived.push(Buffer.from(msg)));
+
+    const helper = new MockDesktopHelperDriver();
+    const sent: RelayToDeviceMessage[] = [];
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+      },
+    });
+    manager.attachHostTransport({
+      sendMessage: (_did, payload) => sent.push(payload),
+      sendBinaryFrame: () => true,
+      getDevicePath: () => "relay",
+    });
+
+    try {
+      const sessionId = "orbis-desktop:udp-direct-input-1";
+      await manager.handleDeviceMessage("dev-udp-in", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-start-udp-in",
+        sessionId,
+        quality: "auto",
+        controlEnabled: true,
+      });
+
+      const stateMsg = sent.find(
+        (m): m is Extract<RelayToDeviceMessage, { type: "host.desktop.state" }> =>
+          m.type === "host.desktop.state" && m.udpOffer !== undefined,
+      );
+      expect(stateMsg?.udpOffer?.supportsDirectControl).toBe(true);
+      const offer = stateMsg!.udpOffer!;
+      const cand = offer.candidates.find((c) => c.family === "ipv4")!;
+
+      // Activate UDP peer via ping
+      const ping = encodeUdpHandshakePing(offer.sessionKey, offer.token, 1);
+      mobileSock.send(ping, cand.port, cand.address);
+      await vi.waitFor(() => expect(mobileReceived.some((pkt) => pkt[4] === 2)).toBe(true));
+
+      // Send seq=10 move, then stale seq=9 move (should drop), then newer seq=11 move
+      const move10 = encodeUdpControlPacket(
+        offer.sessionKey,
+        offer.token,
+        10,
+        {
+          type: "host.desktop.input",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId,
+          events: [{ kind: "mouse", action: "move", normX: 500, normY: 500 }],
+        },
+        false,
+      );
+      const move9Stale = encodeUdpControlPacket(
+        offer.sessionKey,
+        offer.token,
+        9,
+        {
+          type: "host.desktop.input",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId,
+          events: [{ kind: "mouse", action: "move", normX: 100, normY: 100 }],
+        },
+        false,
+      );
+      const move11 = encodeUdpControlPacket(
+        offer.sessionKey,
+        offer.token,
+        11,
+        {
+          type: "host.desktop.input",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId,
+          events: [{ kind: "mouse", action: "move", normX: 750, normY: 250 }],
+        },
+        false,
+      );
+      mobileSock.send(move10, cand.port, cand.address);
+      await vi.waitFor(() => expect(helper.receivedInputs.length).toBe(1));
+      mobileSock.send(move9Stale, cand.port, cand.address);
+      mobileSock.send(move11, cand.port, cand.address);
+      await vi.waitFor(() => expect(helper.receivedInputs.length).toBe(2));
+      expect((helper.receivedInputs[0]!.events[0] as { normX?: number }).normX).toBe(500);
+      expect((helper.receivedInputs[1]!.events[0] as { normX?: number }).normX).toBe(750);
+
+      // Reliable click seq=42 sent twice (simulating UDP retry): Host ACKs both times, injects only ONCE!
+      const click42 = encodeUdpControlPacket(
+        offer.sessionKey,
+        offer.token,
+        42,
+        {
+          type: "host.desktop.input",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId,
+          events: [{ kind: "mouse", action: "click", button: "left", normX: 750, normY: 250 }],
+        },
+        true,
+      );
+      mobileSock.send(click42, cand.port, cand.address);
+      await vi.waitFor(() =>
+        expect(
+          mobileReceived.some((pkt) => {
+            if (pkt[4] !== 7) return false;
+            return decodeUdpControlAck(pkt, offer.sessionKey, offer.token).controlSeq === 42;
+          }),
+        ).toBe(true),
+      );
+      expect(helper.receivedInputs.length).toBe(3);
+
+      // Retransmit same seq=42 -> ACKed again, not re-injected!
+      const ackCountBefore = mobileReceived.filter((pkt) => pkt[4] === 7).length;
+      mobileSock.send(click42, cand.port, cand.address);
+      await vi.waitFor(() =>
+        expect(mobileReceived.filter((pkt) => pkt[4] === 7).length).toBeGreaterThan(ackCountBefore),
+      );
+      expect(helper.receivedInputs.length).toBe(3);
+
+      // Direct UDP frame.ack with requestKeyframe triggers helper keyframe request
+      const configuresBefore = helper.configuredStreams.length;
+      const frameAck = encodeUdpControlPacket(
+        offer.sessionKey,
+        offer.token,
+        43,
+        {
+          type: "host.desktop.frame.ack",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId,
+          lastSeq: 5,
+          decodeMs: 3.2,
+          requestKeyframe: true,
+        },
+        false,
+      );
+      mobileSock.send(frameAck, cand.port, cand.address);
+      await vi.waitFor(() => expect(helper.configuredStreams.length).toBeGreaterThan(configuresBefore));
+    } finally {
+      mobileSock.close();
+      await manager.close();
+    }
   });
 });

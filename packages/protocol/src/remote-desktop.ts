@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-/** ADR-0117 capability token advertising Remote Desktop viewing and input support. */
+/** ADR-0120 capability token advertising Remote Desktop viewing and input support. */
 export const HOST_FEATURE_REMOTE_DESKTOP = "host.desktop.v1";
 
 /** Runtime identifier embedded in ArtifactChunkFrame envelopes carrying desktop video frames. */
@@ -11,6 +11,13 @@ export const REMOTE_DESKTOP_TRANSFER_PREFIX = "orbis-desktop:";
 export const REMOTE_DESKTOP_MEDIA_MAGIC = Uint8Array.from([0x4f, 0x52, 0x42, 0x44]); // "ORBD"
 export const REMOTE_DESKTOP_MEDIA_HEADER_BYTES = 20;
 export const REMOTE_DESKTOP_MAX_FRAME_BYTES = 960 * 1024;
+
+export const REMOTE_DESKTOP_AUDIO_MAGIC = Uint8Array.from([0x4f, 0x52, 0x42, 0x41]); // "ORBA"
+export const REMOTE_DESKTOP_AUDIO_HEADER_BYTES = 16;
+export const REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES = 16 * 1024;
+
+export const RemoteDesktopAudioCodecSchema = z.enum(["adpcm_ima", "pcm16le"]);
+export type RemoteDesktopAudioCodec = z.infer<typeof RemoteDesktopAudioCodecSchema>;
 
 export const RemoteDesktopCodecSchema = z.enum(["h264", "jpeg"]);
 export type RemoteDesktopCodec = z.infer<typeof RemoteDesktopCodecSchema>;
@@ -55,11 +62,17 @@ export const RemoteDesktopUdpCandidateSchema = z.strictObject({
 });
 export type RemoteDesktopUdpCandidate = z.infer<typeof RemoteDesktopUdpCandidateSchema>;
 
+export const RemoteDesktopNatKindSchema = z.enum(["cone", "easy_sym", "hard_sym", "unknown"]);
+export type RemoteDesktopNatKind = z.infer<typeof RemoteDesktopNatKindSchema>;
+
 export const RemoteDesktopUdpOfferSchema = z.strictObject({
   /** 32-byte session AEAD key encoded in base64url (no padding). */
   sessionKey: z.string().min(42).max(64).regex(/^[A-Za-z0-9_-]+$/),
   token: z.string().min(16).max(64).regex(/^[A-Za-z0-9_-]+$/),
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
+  natKind: RemoteDesktopNatKindSchema.optional(),
+  portDelta: z.number().int().min(-64).max(64).optional(),
+  supportsDirectControl: z.boolean().optional(),
 });
 export type RemoteDesktopUdpOffer = z.infer<typeof RemoteDesktopUdpOfferSchema>;
 
@@ -122,7 +135,10 @@ export const HostDesktopStartRequestSchema = z.strictObject({
   maxFps: z.number().int().min(1).max(60).optional(),
   preferredCodecs: z.array(RemoteDesktopCodecSchema).min(1).max(2).optional(),
   controlEnabled: z.boolean().default(false),
+  audioEnabled: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
+  udpNatKind: RemoteDesktopNatKindSchema.optional(),
+  udpPortDelta: z.number().int().min(-64).max(64).optional(),
 });
 export type HostDesktopStartRequest = z.infer<typeof HostDesktopStartRequestSchema>;
 
@@ -135,8 +151,11 @@ export const HostDesktopConfigureRequestSchema = z.strictObject({
   maxDimension: z.number().int().min(320).max(3840).optional(),
   maxFps: z.number().int().min(1).max(60).optional(),
   controlEnabled: z.boolean().optional(),
+  audioEnabled: z.boolean().optional(),
   requestKeyframe: z.boolean().optional(),
   udpCandidates: z.array(RemoteDesktopUdpCandidateSchema).max(16).optional(),
+  udpNatKind: RemoteDesktopNatKindSchema.optional(),
+  udpPortDelta: z.number().int().min(-64).max(64).optional(),
 });
 export type HostDesktopConfigureRequest = z.infer<typeof HostDesktopConfigureRequestSchema>;
 
@@ -185,6 +204,7 @@ export const HostDesktopStateMessageSchema = z.strictObject({
   activeSessionId: z.string().min(16).max(128).nullable().optional(),
   activeDisplayId: z.string().min(1).max(128).nullable().optional(),
   activeCodec: RemoteDesktopCodecSchema.nullable().optional(),
+  audioEnabled: z.boolean().optional(),
   transportMode: RemoteDesktopTransportModeSchema.optional(),
   targetBitrateKbps: z.number().int().positive().max(50_000).optional(),
   targetFps: z.number().int().positive().max(60).optional(),
@@ -303,3 +323,653 @@ export function decodeRemoteDesktopMediaFrame(input: Uint8Array): RemoteDesktopM
     data: input.subarray(REMOTE_DESKTOP_MEDIA_HEADER_BYTES),
   };
 }
+
+// ── Binary Audio Packet Header ("ORBA", 16 bytes) + IMA ADPCM Codec ──
+// Byte 0..3 : "ORBA" (0x4f 0x52 0x42 0x41)
+// Byte 4    : codec (1 = adpcm_ima, 2 = pcm16le)
+// Byte 5    : channels (1 or 2)
+// Byte 6..7 : sampleRate / 100 (uint16 BE, e.g. 320 = 32_000 Hz, 480 = 48_000 Hz)
+// Byte 8..9 : sampleFrames per channel (uint16 BE, e.g. 640 or 960 for 20ms)
+// Byte 10..11: audio sequence number (uint16 BE, wrapping)
+// Byte 12..15: capture monotonic timestamp ms low32 (uint32 BE)
+// Byte 16..N : encoded audio payload
+
+export type RemoteDesktopAudioPacket = {
+  codec: RemoteDesktopAudioCodec;
+  channels: 1 | 2;
+  sampleRate: number;
+  sampleFrames: number;
+  seq: number;
+  timestampMs: number;
+  data: Uint8Array;
+};
+
+export function isRemoteDesktopAudioPacket(input: Uint8Array): boolean {
+  return (
+    input.byteLength > REMOTE_DESKTOP_AUDIO_HEADER_BYTES &&
+    input[0] === REMOTE_DESKTOP_AUDIO_MAGIC[0] &&
+    input[1] === REMOTE_DESKTOP_AUDIO_MAGIC[1] &&
+    input[2] === REMOTE_DESKTOP_AUDIO_MAGIC[2] &&
+    input[3] === REMOTE_DESKTOP_AUDIO_MAGIC[3]
+  );
+}
+
+export function encodeRemoteDesktopAudioPacket(packet: RemoteDesktopAudioPacket): Uint8Array {
+  const sampleRateDiv100 = Math.round(packet.sampleRate / 100);
+  if (
+    (packet.channels !== 1 && packet.channels !== 2) ||
+    sampleRateDiv100 < 80 ||
+    sampleRateDiv100 > 1920 ||
+    sampleRateDiv100 * 100 !== packet.sampleRate ||
+    !Number.isInteger(packet.sampleFrames) ||
+    packet.sampleFrames < 1 ||
+    packet.sampleFrames > 8192 ||
+    !Number.isInteger(packet.seq) ||
+    packet.seq < 0 ||
+    packet.data.byteLength < 1 ||
+    packet.data.byteLength + REMOTE_DESKTOP_AUDIO_HEADER_BYTES > REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES
+  ) {
+    throw new Error("invalid_remote_desktop_audio_packet");
+  }
+  const out = new Uint8Array(REMOTE_DESKTOP_AUDIO_HEADER_BYTES + packet.data.byteLength);
+  out.set(REMOTE_DESKTOP_AUDIO_MAGIC, 0);
+  const view = new DataView(out.buffer);
+  view.setUint8(4, packet.codec === "adpcm_ima" ? 1 : 2);
+  view.setUint8(5, packet.channels);
+  view.setUint16(6, sampleRateDiv100);
+  view.setUint16(8, packet.sampleFrames);
+  view.setUint16(10, packet.seq & 0xffff);
+  view.setUint32(12, Math.trunc(packet.timestampMs) >>> 0);
+  out.set(packet.data, REMOTE_DESKTOP_AUDIO_HEADER_BYTES);
+  return out;
+}
+
+export function decodeRemoteDesktopAudioPacket(input: Uint8Array): RemoteDesktopAudioPacket {
+  if (
+    !isRemoteDesktopAudioPacket(input) ||
+    input.byteLength > REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES
+  ) {
+    throw new Error("invalid_remote_desktop_audio_packet");
+  }
+  const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+  const codecCode = view.getUint8(4);
+  if (codecCode !== 1 && codecCode !== 2) {
+    throw new Error("invalid_remote_desktop_audio_packet");
+  }
+  const channels = view.getUint8(5);
+  if (channels !== 1 && channels !== 2) {
+    throw new Error("invalid_remote_desktop_audio_packet");
+  }
+  const sampleRateDiv100 = view.getUint16(6);
+  const sampleFrames = view.getUint16(8);
+  if (sampleRateDiv100 < 80 || sampleRateDiv100 > 1920 || sampleFrames < 1 || sampleFrames > 8192) {
+    throw new Error("invalid_remote_desktop_audio_packet");
+  }
+  const seq = view.getUint16(10);
+  const timestampMs = view.getUint32(12);
+  const payload = input.subarray(REMOTE_DESKTOP_AUDIO_HEADER_BYTES);
+  const expectedBytes =
+    codecCode === 1
+      ? channels === 2
+        ? 8 + sampleFrames
+        : 4 + Math.ceil(sampleFrames / 2)
+      : sampleFrames * channels * 2;
+  if (payload.byteLength !== expectedBytes) {
+    throw new Error("invalid_remote_desktop_audio_packet");
+  }
+  return {
+    codec: codecCode === 1 ? "adpcm_ima" : "pcm16le",
+    channels,
+    sampleRate: sampleRateDiv100 * 100,
+    sampleFrames,
+    seq,
+    timestampMs,
+    data: payload,
+  };
+}
+
+const IMA_INDEX_TABLE = Int8Array.from([-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]);
+const IMA_STEP_TABLE = Int32Array.from([
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+  50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+  253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+  1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+  3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+  11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+  32767,
+]);
+
+export interface ImaAdpcmChannelState {
+  predictor: number;
+  stepIndex: number;
+}
+
+function encodeImaSample(sample: number, state: ImaAdpcmChannelState): number {
+  const step = IMA_STEP_TABLE[state.stepIndex]!;
+  let diff = sample - state.predictor;
+  let sign = 0;
+  if (diff < 0) {
+    sign = 8;
+    diff = -diff;
+  }
+  let code = 0;
+  let vpdiff = step >> 3;
+  if (diff >= step) {
+    code |= 4;
+    diff -= step;
+    vpdiff += step;
+  }
+  const halfStep = step >> 1;
+  if (diff >= halfStep) {
+    code |= 2;
+    diff -= halfStep;
+    vpdiff += halfStep;
+  }
+  const quarterStep = step >> 2;
+  if (diff >= quarterStep) {
+    code |= 1;
+    vpdiff += quarterStep;
+  }
+  let pred = sign !== 0 ? state.predictor - vpdiff : state.predictor + vpdiff;
+  if (pred > 32767) pred = 32767;
+  else if (pred < -32768) pred = -32768;
+  state.predictor = pred;
+  code |= sign;
+  let nextIdx = state.stepIndex + IMA_INDEX_TABLE[code]!;
+  if (nextIdx < 0) nextIdx = 0;
+  else if (nextIdx > 88) nextIdx = 88;
+  state.stepIndex = nextIdx;
+  return code;
+}
+
+function decodeImaNibble(code: number, state: ImaAdpcmChannelState): number {
+  const step = IMA_STEP_TABLE[state.stepIndex]!;
+  let vpdiff = step >> 3;
+  if ((code & 4) !== 0) vpdiff += step;
+  if ((code & 2) !== 0) vpdiff += step >> 1;
+  if ((code & 1) !== 0) vpdiff += step >> 2;
+  let pred = (code & 8) !== 0 ? state.predictor - vpdiff : state.predictor + vpdiff;
+  if (pred > 32767) pred = 32767;
+  else if (pred < -32768) pred = -32768;
+  state.predictor = pred;
+  let nextIdx = state.stepIndex + IMA_INDEX_TABLE[code & 0x0f]!;
+  if (nextIdx < 0) nextIdx = 0;
+  else if (nextIdx > 88) nextIdx = 88;
+  state.stepIndex = nextIdx;
+  return pred;
+}
+
+export function encodeImaAdpcmStereo(
+  interleavedPcm16: Int16Array,
+  leftState: ImaAdpcmChannelState = { predictor: 0, stepIndex: 0 },
+  rightState: ImaAdpcmChannelState = { predictor: 0, stepIndex: 0 },
+): Uint8Array {
+  if (interleavedPcm16.length < 2 || interleavedPcm16.length % 2 !== 0) {
+    throw new Error("invalid_stereo_pcm_samples");
+  }
+  const sampleFrames = interleavedPcm16.length / 2;
+  const out = new Uint8Array(8 + sampleFrames);
+  const view = new DataView(out.buffer);
+  leftState.predictor = Math.max(-32768, Math.min(32767, Math.trunc(leftState.predictor)));
+  leftState.stepIndex = Math.max(0, Math.min(88, Math.trunc(leftState.stepIndex)));
+  rightState.predictor = Math.max(-32768, Math.min(32767, Math.trunc(rightState.predictor)));
+  rightState.stepIndex = Math.max(0, Math.min(88, Math.trunc(rightState.stepIndex)));
+  view.setInt16(0, leftState.predictor, true);
+  view.setUint8(2, leftState.stepIndex);
+  view.setUint8(3, 0);
+  view.setInt16(4, rightState.predictor, true);
+  view.setUint8(6, rightState.stepIndex);
+  view.setUint8(7, 0);
+  for (let i = 0; i < sampleFrames; i += 1) {
+    const l = encodeImaSample(interleavedPcm16[i * 2]!, leftState);
+    const r = encodeImaSample(interleavedPcm16[i * 2 + 1]!, rightState);
+    out[8 + i] = ((r & 0x0f) << 4) | (l & 0x0f);
+  }
+  return out;
+}
+
+export function decodeImaAdpcmPayload(
+  payload: Uint8Array,
+  channels: 1 | 2,
+  sampleFrames: number,
+): Int16Array {
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  if (channels === 2) {
+    if (payload.byteLength < 8 + sampleFrames) {
+      throw new Error("invalid_adpcm_stereo_payload");
+    }
+    const left: ImaAdpcmChannelState = {
+      predictor: view.getInt16(0, true),
+      stepIndex: Math.min(88, view.getUint8(2)),
+    };
+    const right: ImaAdpcmChannelState = {
+      predictor: view.getInt16(4, true),
+      stepIndex: Math.min(88, view.getUint8(6)),
+    };
+    const out = new Int16Array(sampleFrames * 2);
+    for (let i = 0; i < sampleFrames; i += 1) {
+      const byte = payload[8 + i]!;
+      out[i * 2] = decodeImaNibble(byte & 0x0f, left);
+      out[i * 2 + 1] = decodeImaNibble((byte >> 4) & 0x0f, right);
+    }
+    return out;
+  }
+  const needed = 4 + Math.ceil(sampleFrames / 2);
+  if (payload.byteLength < needed) {
+    throw new Error("invalid_adpcm_mono_payload");
+  }
+  const mono: ImaAdpcmChannelState = {
+    predictor: view.getInt16(0, true),
+    stepIndex: Math.min(88, view.getUint8(2)),
+  };
+  const out = new Int16Array(sampleFrames);
+  for (let i = 0; i < sampleFrames; i += 1) {
+    const byte = payload[4 + (i >> 1)]!;
+    const nibble = (i & 1) === 0 ? byte & 0x0f : (byte >> 4) & 0x0f;
+    out[i] = decodeImaNibble(nibble, mono);
+  }
+  return out;
+}
+
+// ── RFC 5389 / 8489 Minimal STUN Binding Codec & China/Campus NAT Classifier ──
+
+export const STUN_MAGIC_COOKIE = 0x2112a442;
+export const STUN_HEADER_BYTES = 20;
+export const STUN_BINDING_REQUEST = 0x0001;
+export const STUN_BINDING_SUCCESS_RESPONSE = 0x0101;
+export const STUN_ATTR_MAPPED_ADDRESS = 0x0001;
+export const STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020;
+
+export const DEFAULT_CHINA_STUN_SERVERS: ReadonlyArray<{ host: string; port: number }> = Object.freeze([
+  { host: "stun.miwifi.com", port: 3478 },
+  { host: "stun.chat.bilibili.com", port: 3478 },
+  { host: "stun.hitv.com", port: 3478 },
+]);
+
+export interface StunMappedEndpoint {
+  transactionId: Uint8Array;
+  address: string;
+  port: number;
+  family: "ipv4" | "ipv6";
+}
+
+export function isStunPacket(buf: Uint8Array): boolean {
+  if (buf.byteLength < STUN_HEADER_BYTES) return false;
+  if ((buf[0]! & 0xc0) !== 0) return false;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return view.getUint32(4) === STUN_MAGIC_COOKIE;
+}
+
+export function encodeStunBindingRequest(transactionId?: Uint8Array): Uint8Array {
+  if (transactionId && transactionId.byteLength !== 12) {
+    throw new Error("STUN transactionId must be 12 bytes");
+  }
+  const out = new Uint8Array(STUN_HEADER_BYTES);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, STUN_BINDING_REQUEST);
+  view.setUint16(2, 0);
+  view.setUint32(4, STUN_MAGIC_COOKIE);
+  if (transactionId) {
+    out.set(transactionId, 8);
+  } else {
+    for (let i = 8; i < 20; i += 1) {
+      out[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return out;
+}
+
+function parseIpv4Octets(ip: string): [number, number, number, number] | undefined {
+  const parts = ip.trim().split(".");
+  if (parts.length !== 4) return undefined;
+  const nums = parts.map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (nums.some((n) => n < 0 || n > 255)) return undefined;
+  return nums as [number, number, number, number];
+}
+
+function parseIpv6Bytes(ip: string): Uint8Array | undefined {
+  const clean = ip.trim().split("%")[0]!;
+  if (!clean.includes(":")) return undefined;
+  const halves = clean.split("::");
+  if (halves.length > 2) return undefined;
+  const parseGroups = (part: string): number[] | undefined => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (i === tokens.length - 1 && tok.includes(".")) {
+        const v4 = parseIpv4Octets(tok);
+        if (!v4) return undefined;
+        groups.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return undefined;
+        groups.push(parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+  const left = parseGroups(halves[0]!);
+  if (!left) return undefined;
+  let full: number[];
+  if (halves.length === 2) {
+    const right = parseGroups(halves[1]!);
+    if (!right) return undefined;
+    const fill = 8 - left.length - right.length;
+    if (fill < 1) return undefined;
+    full = [...left, ...new Array<number>(fill).fill(0), ...right];
+  } else {
+    if (left.length !== 8) return undefined;
+    full = left;
+  }
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i += 1) {
+    bytes[i * 2] = (full[i]! >> 8) & 0xff;
+    bytes[i * 2 + 1] = full[i]! & 0xff;
+  }
+  return bytes;
+}
+
+function formatIpv6Bytes(bytes: Uint8Array): { address: string; family: "ipv4" | "ipv6" } {
+  // Unmap IPv4-mapped IPv6 ::ffff:a.b.c.d (Tailscale #5602 safeguard)
+  let isV4Mapped = bytes[10] === 0xff && bytes[11] === 0xff;
+  for (let i = 0; i < 10 && isV4Mapped; i += 1) {
+    if (bytes[i] !== 0) isV4Mapped = false;
+  }
+  if (isV4Mapped) {
+    return {
+      address: `${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`,
+      family: "ipv4",
+    };
+  }
+  const groups: number[] = [];
+  for (let i = 0; i < 8; i += 1) {
+    groups.push((bytes[i * 2]! << 8) | bytes[i * 2 + 1]!);
+  }
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if (groups[i] === 0) {
+      if (curStart < 0) curStart = i;
+      curLen += 1;
+      if (curLen > bestLen && curLen >= 2) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestStart < 0) {
+    return { address: groups.map((g) => g.toString(16)).join(":"), family: "ipv6" };
+  }
+  const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+  const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+  return { address: `${left}::${right}`, family: "ipv6" };
+}
+
+export function decodeStunBindingRequest(buf: Uint8Array): Uint8Array | undefined {
+  if (!isStunPacket(buf)) return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const msgType = view.getUint16(0);
+  const msgLen = view.getUint16(2);
+  if (msgType !== STUN_BINDING_REQUEST) return undefined;
+  if (STUN_HEADER_BYTES + msgLen > buf.byteLength) return undefined;
+  return Uint8Array.from(buf.subarray(8, 20));
+}
+
+export function encodeStunBindingSuccessResponse(
+  transactionId: Uint8Array,
+  address: string,
+  port: number,
+): Uint8Array {
+  if (transactionId.byteLength !== 12 || port < 1 || port > 65_535) {
+    throw new Error("Invalid STUN response parameters");
+  }
+  const unmappedV4 = address.toLowerCase().startsWith("::ffff:")
+    ? parseIpv4Octets(address.slice(7))
+    : parseIpv4Octets(address);
+
+  const cookieBytes = new Uint8Array([0x21, 0x12, 0xa4, 0x42]);
+  if (unmappedV4) {
+    const attrLen = 8;
+    const out = new Uint8Array(STUN_HEADER_BYTES + 4 + attrLen);
+    const view = new DataView(out.buffer);
+    view.setUint16(0, STUN_BINDING_SUCCESS_RESPONSE);
+    view.setUint16(2, 4 + attrLen);
+    view.setUint32(4, STUN_MAGIC_COOKIE);
+    out.set(transactionId, 8);
+    view.setUint16(20, STUN_ATTR_XOR_MAPPED_ADDRESS);
+    view.setUint16(22, attrLen);
+    out[24] = 0;
+    out[25] = 0x01; // IPv4
+    view.setUint16(26, (port ^ (STUN_MAGIC_COOKIE >>> 16)) & 0xffff);
+    for (let i = 0; i < 4; i += 1) {
+      out[28 + i] = unmappedV4[i]! ^ cookieBytes[i]!;
+    }
+    return out;
+  }
+
+  const v6Bytes = parseIpv6Bytes(address);
+  if (!v6Bytes) {
+    throw new Error(`Invalid STUN IP address: ${address}`);
+  }
+  const attrLen = 20;
+  const out = new Uint8Array(STUN_HEADER_BYTES + 4 + attrLen);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, STUN_BINDING_SUCCESS_RESPONSE);
+  view.setUint16(2, 4 + attrLen);
+  view.setUint32(4, STUN_MAGIC_COOKIE);
+  out.set(transactionId, 8);
+  view.setUint16(20, STUN_ATTR_XOR_MAPPED_ADDRESS);
+  view.setUint16(22, attrLen);
+  out[24] = 0;
+  out[25] = 0x02; // IPv6
+  view.setUint16(26, (port ^ (STUN_MAGIC_COOKIE >>> 16)) & 0xffff);
+  for (let i = 0; i < 4; i += 1) {
+    out[28 + i] = v6Bytes[i]! ^ cookieBytes[i]!;
+  }
+  for (let i = 0; i < 12; i += 1) {
+    out[32 + i] = v6Bytes[4 + i]! ^ transactionId[i]!;
+  }
+  return out;
+}
+
+export function decodeStunBindingResponse(
+  buf: Uint8Array,
+  expectedTransactionId?: Uint8Array,
+): StunMappedEndpoint | undefined {
+  if (!isStunPacket(buf)) return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const msgType = view.getUint16(0);
+  const msgLen = view.getUint16(2);
+  if (msgType !== STUN_BINDING_SUCCESS_RESPONSE || STUN_HEADER_BYTES + msgLen > buf.byteLength) {
+    return undefined;
+  }
+  const txId = Uint8Array.from(buf.subarray(8, 20));
+  if (expectedTransactionId) {
+    if (expectedTransactionId.byteLength !== 12) return undefined;
+    for (let i = 0; i < 12; i += 1) {
+      if (txId[i] !== expectedTransactionId[i]) return undefined;
+    }
+  }
+
+  const cookieBytes = new Uint8Array([0x21, 0x12, 0xa4, 0x42]);
+  let fallbackMapped: StunMappedEndpoint | undefined;
+  let offset = STUN_HEADER_BYTES;
+  const end = STUN_HEADER_BYTES + msgLen;
+  while (offset + 4 <= end) {
+    const attrType = view.getUint16(offset);
+    const attrLen = view.getUint16(offset + 2);
+    const valStart = offset + 4;
+    const valEnd = valStart + attrLen;
+    if (valEnd > end) break;
+
+    if (
+      (attrType === STUN_ATTR_XOR_MAPPED_ADDRESS || attrType === STUN_ATTR_MAPPED_ADDRESS) &&
+      attrLen >= 8
+    ) {
+      const isXor = attrType === STUN_ATTR_XOR_MAPPED_ADDRESS;
+      const familyByte = buf[valStart + 1]!;
+      const rawPort = view.getUint16(valStart + 2);
+      const port = isXor ? ((rawPort ^ (STUN_MAGIC_COOKIE >>> 16)) & 0xffff) : rawPort;
+      if (port >= 1 && port <= 65_535) {
+        if (familyByte === 0x01 && attrLen >= 8) {
+          const octets = [0, 1, 2, 3].map((i) =>
+            isXor ? (buf[valStart + 4 + i]! ^ cookieBytes[i]!) : buf[valStart + 4 + i]!,
+          );
+          const parsed: StunMappedEndpoint = {
+            transactionId: txId,
+            address: `${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}`,
+            port,
+            family: "ipv4",
+          };
+          if (isXor) return parsed;
+          fallbackMapped ??= parsed;
+        } else if (familyByte === 0x02 && attrLen >= 20) {
+          const rawAddr = new Uint8Array(16);
+          for (let i = 0; i < 16; i += 1) {
+            const mask = i < 4 ? cookieBytes[i]! : txId[i - 4]!;
+            rawAddr[i] = isXor ? (buf[valStart + 4 + i]! ^ mask) : buf[valStart + 4 + i]!;
+          }
+          const formatted = formatIpv6Bytes(rawAddr);
+          const parsed: StunMappedEndpoint = {
+            transactionId: txId,
+            address: formatted.address,
+            port,
+            family: formatted.family,
+          };
+          if (isXor) return parsed;
+          fallbackMapped ??= parsed;
+        }
+      }
+    }
+    offset = valStart + ((attrLen + 3) & ~3);
+  }
+  return fallbackMapped;
+}
+
+/**
+ * Classifies endpoint mapping behavior across 2+ STUN Binding Responses from the same local socket:
+ * - Same public IP & identical mapped port -> `"cone"` (EIM: NAT1 / NAT2 / NAT3)
+ * - Same public IP & bounded step `1 <= |p1 - p0| <= 16` -> `"easy_sym"` (sequential delta NAT4)
+ * - Multi-WAN IP pool (`ip0 !== ip1`, common on Chinese university campus networks) or random jump -> `"hard_sym"`
+ */
+export function classifyDualStunSamples(
+  samples: ReadonlyArray<{ address: string; port: number }>,
+): { natKind: RemoteDesktopNatKind; portDelta?: number } {
+  if (samples.length < 2) {
+    return { natKind: "unknown" };
+  }
+  const s0 = samples[0]!;
+  const s1 = samples[1]!;
+  if (s0.address !== s1.address) {
+    return { natKind: "hard_sym" };
+  }
+  const delta = s1.port - s0.port;
+  if (delta === 0) {
+    return { natKind: "cone" };
+  }
+  if (Math.abs(delta) <= 16) {
+    return { natKind: "easy_sym", portDelta: delta };
+  }
+  return { natKind: "hard_sym" };
+}
+
+/**
+ * Default non-3478 UDP ports for Orbis Relay's built-in Dual-Port RFC 5389 STUN responder,
+ * bypassing university campus firewalls that block external `UDP 3478`.
+ */
+export const DEFAULT_ORBIS_RELAY_STUN_PORTS = [34780, 34781] as const;
+
+export function extractRelayStunServers(
+  relayUrl: string | undefined,
+  options: { ports?: readonly number[]; allowLoopback?: boolean } = {},
+): Array<{ host: string; port: number }> {
+  if (!relayUrl || !relayUrl.trim()) return [];
+  let hostname: string;
+  try {
+    const parsed = new URL(relayUrl.trim());
+    hostname = parsed.hostname.replace(/^\[|\]$/g, "").trim();
+  } catch {
+    return [];
+  }
+  if (!hostname) return [];
+  const lower = hostname.toLowerCase();
+  const isLoopback =
+    lower === "localhost" ||
+    lower === "::1" ||
+    lower.startsWith("127.") ||
+    lower === "0.0.0.0";
+  if (isLoopback && !options.allowLoopback) {
+    return [];
+  }
+  const ports = options.ports ?? DEFAULT_ORBIS_RELAY_STUN_PORTS;
+  return ports
+    .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65_535)
+    .map((port) => ({ host: hostname, port }));
+}
+
+// ── RFC 6886 NAT-PMP Local Sub-Router Port Mapping Codec (Lab / Home Sub-Router Traversal) ──
+
+export const NAT_PMP_PORT = 5351;
+
+export function encodeNatPmpExternalAddressRequest(): Uint8Array {
+  return new Uint8Array([0x00, 0x00]);
+}
+
+export function decodeNatPmpExternalAddressResponse(buf: Uint8Array): string | undefined {
+  if (buf.byteLength < 12) return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const version = buf[0]!;
+  const op = buf[1]!;
+  const resultCode = view.getUint16(2);
+  if (version !== 0 || op !== 128 || resultCode !== 0) return undefined;
+  const a = buf[8]!;
+  const b = buf[9]!;
+  const c = buf[10]!;
+  const d = buf[11]!;
+  if (a === 0 || a === 127 || a >= 224 || (a === 169 && b === 254)) return undefined;
+  return `${a}.${b}.${c}.${d}`;
+}
+
+export function encodeNatPmpUdpMappingRequest(
+  internalPort: number,
+  suggestedExternalPort = internalPort,
+  lifetimeSec = 3600,
+): Uint8Array {
+  if (internalPort < 1 || internalPort > 65_535) {
+    throw new Error(`Invalid NAT-PMP internalPort: ${internalPort}`);
+  }
+  const out = new Uint8Array(12);
+  const view = new DataView(out.buffer);
+  out[0] = 0; // version 0
+  out[1] = 1; // opcode 1 = UDP mapping
+  view.setUint16(2, 0);
+  view.setUint16(4, internalPort);
+  view.setUint16(6, Math.min(65_535, Math.max(0, suggestedExternalPort)));
+  view.setUint32(8, Math.max(0, Math.floor(lifetimeSec)) >>> 0);
+  return out;
+}
+
+export function decodeNatPmpUdpMappingResponse(
+  buf: Uint8Array,
+  expectedInternalPort?: number,
+): { internalPort: number; mappedExternalPort: number; lifetimeSec: number } | undefined {
+  if (buf.byteLength < 16) return undefined;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const version = buf[0]!;
+  const op = buf[1]!;
+  const resultCode = view.getUint16(2);
+  if (version !== 0 || op !== 129 || resultCode !== 0) return undefined;
+  const internalPort = view.getUint16(8);
+  const mappedExternalPort = view.getUint16(10);
+  const lifetimeSec = view.getUint32(12);
+  if (internalPort < 1 || mappedExternalPort < 1) return undefined;
+  if (expectedInternalPort !== undefined && internalPort !== expectedInternalPort) return undefined;
+  return { internalPort, mappedExternalPort, lifetimeSec };
+}
+

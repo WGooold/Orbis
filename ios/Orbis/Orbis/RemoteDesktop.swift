@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Combine
 import CryptoKit
 import Network
@@ -16,9 +17,12 @@ let hostRemoteDesktopFeature = "host.desktop.v1"
 let remoteDesktopBinaryRuntimeId = "host:desktop"
 let remoteDesktopTransferPrefix = "orbis-desktop:"
 let remoteDesktopMediaHeaderBytes = 20
+let remoteDesktopAudioHeaderBytes = 16
 let remoteDesktopMaxFrameBytes = 960 * 1024
+let remoteDesktopMaxAudioPacketBytes = 16 * 1024
 
 private let remoteDesktopMediaMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x44] // "ORBD"
+private let remoteDesktopAudioMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x41] // "ORBA"
 private let remoteDesktopUdpMagic: [UInt8] = [0x4f, 0x52, 0x42, 0x55]   // "ORBU"
 
 func readyAdmitsRemoteDesktop(_ ready: [String: Any]) -> Bool {
@@ -149,6 +153,25 @@ struct RemoteDesktopUdpOffer: Equatable, Sendable {
     let sessionKey: String
     let token: String
     let candidates: [RemoteDesktopUdpCandidate]
+    let natKind: String?
+    let portDelta: Int?
+    let supportsDirectControl: Bool
+
+    init(
+        sessionKey: String,
+        token: String,
+        candidates: [RemoteDesktopUdpCandidate],
+        natKind: String? = nil,
+        portDelta: Int? = nil,
+        supportsDirectControl: Bool = false
+    ) {
+        self.sessionKey = sessionKey
+        self.token = token
+        self.candidates = candidates
+        self.natKind = natKind
+        self.portDelta = portDelta
+        self.supportsDirectControl = supportsDirectControl
+    }
 }
 
 struct RemoteDesktopCursorState: Equatable, Sendable {
@@ -169,6 +192,7 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
     let activeSessionId: String?
     let activeDisplayId: String?
     let activeCodec: RemoteDesktopCodec?
+    let audioEnabled: Bool?
     let transportMode: RemoteDesktopTransportMode?
     let targetBitrateKbps: Int?
     let targetFps: Int?
@@ -807,7 +831,10 @@ func buildHostDesktopStartMessage(
     maxFps: Int? = nil,
     preferredCodecs: [RemoteDesktopCodec]? = [.h264, .jpeg],
     controlEnabled: Bool = false,
-    udpCandidates: [RemoteDesktopUdpCandidate]? = nil
+    audioEnabled: Bool? = nil,
+    udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
+    udpNatKind: String? = nil,
+    udpPortDelta: Int? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.start",
@@ -817,6 +844,9 @@ func buildHostDesktopStartMessage(
         "quality": quality.rawValue,
         "controlEnabled": controlEnabled,
     ]
+    if let audioEnabled {
+        msg["audioEnabled"] = audioEnabled
+    }
     if let displayId, !displayId.isEmpty {
         msg["displayId"] = displayId
     }
@@ -832,6 +862,12 @@ func buildHostDesktopStartMessage(
     if let udpCandidates, !udpCandidates.isEmpty {
         msg["udpCandidates"] = Array(udpCandidates.prefix(16)).map { $0.toWireObject() }
     }
+    if let udpNatKind, ["cone", "easy_sym", "hard_sym", "unknown"].contains(udpNatKind) {
+        msg["udpNatKind"] = udpNatKind
+    }
+    if let udpPortDelta {
+        msg["udpPortDelta"] = min(64, max(-64, udpPortDelta))
+    }
     return msg
 }
 
@@ -844,8 +880,11 @@ func buildHostDesktopConfigureMessage(
     maxDimension: Int? = nil,
     maxFps: Int? = nil,
     controlEnabled: Bool? = nil,
+    audioEnabled: Bool? = nil,
     requestKeyframe: Bool? = nil,
-    udpCandidates: [RemoteDesktopUdpCandidate]? = nil
+    udpCandidates: [RemoteDesktopUdpCandidate]? = nil,
+    udpNatKind: String? = nil,
+    udpPortDelta: Int? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.configure",
@@ -858,9 +897,16 @@ func buildHostDesktopConfigureMessage(
     if let maxDimension { msg["maxDimension"] = min(3840, max(320, maxDimension)) }
     if let maxFps { msg["maxFps"] = min(60, max(1, maxFps)) }
     if let controlEnabled { msg["controlEnabled"] = controlEnabled }
+    if let audioEnabled { msg["audioEnabled"] = audioEnabled }
     if let requestKeyframe { msg["requestKeyframe"] = requestKeyframe }
     if let udpCandidates, !udpCandidates.isEmpty {
         msg["udpCandidates"] = Array(udpCandidates.prefix(16)).map { $0.toWireObject() }
+    }
+    if let udpNatKind, ["cone", "easy_sym", "hard_sym", "unknown"].contains(udpNatKind) {
+        msg["udpNatKind"] = udpNatKind
+    }
+    if let udpPortDelta {
+        msg["udpPortDelta"] = min(64, max(-64, udpPortDelta))
     }
     return msg
 }
@@ -1020,10 +1066,23 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
             guard (1...65_535).contains(port) else { return nil }
             return RemoteDesktopUdpCandidate(address: address, port: port, family: family)
         }
-        udpOffer = RemoteDesktopUdpOffer(sessionKey: sessionKey, token: token, candidates: candidates)
+        let natKind = rdOptionalString(offerDict["natKind"]).flatMap {
+            ["cone", "easy_sym", "hard_sym", "unknown"].contains($0) ? $0 : nil
+        }
+        let portDelta = rdOptionalInt(offerDict["portDelta"])
+        let supportsDirectControl = (offerDict["supportsDirectControl"] as? Bool) ?? false
+        udpOffer = RemoteDesktopUdpOffer(
+            sessionKey: sessionKey,
+            token: token,
+            candidates: candidates,
+            natKind: natKind,
+            portDelta: portDelta,
+            supportsDirectControl: supportsDirectControl
+        )
     }
 
     let activeCodec = rdOptionalString(raw["activeCodec"]).flatMap { RemoteDesktopCodec(rawValue: $0) }
+    let audioEnabled = raw["audioEnabled"] as? Bool
     let transportMode = rdOptionalString(raw["transportMode"]).flatMap { RemoteDesktopTransportMode(rawValue: $0) }
 
     return HostDesktopStateSnapshot(
@@ -1036,6 +1095,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         activeSessionId: rdOptionalString(raw["activeSessionId"]),
         activeDisplayId: rdOptionalString(raw["activeDisplayId"]),
         activeCodec: activeCodec,
+        audioEnabled: audioEnabled,
         transportMode: transportMode,
         targetBitrateKbps: rdOptionalInt(raw["targetBitrateKbps"]),
         targetFps: rdOptionalInt(raw["targetFps"]),
@@ -1093,8 +1153,202 @@ func parseHostDesktopClipboardResultMessage(_ raw: [String: Any]) -> HostDesktop
 
 enum RemoteDesktopProtocolError: Error, Equatable {
     case invalidMediaFrame
+    case invalidAudioPacket
     case invalidUdpPacket
     case invalidSessionKey
+}
+
+// MARK: - Binary Audio Packet ("ORBA", 16 bytes + IMA ADPCM / PCM16LE)
+
+enum RemoteDesktopAudioCodec: String, Equatable, Sendable {
+    case adpcmIma = "adpcm_ima"
+    case pcm16le = "pcm16le"
+}
+
+struct RemoteDesktopAudioPacket: Equatable, Sendable {
+    let codec: RemoteDesktopAudioCodec
+    let channels: Int
+    let sampleRate: Int
+    let sampleFrames: Int
+    let seq: UInt16
+    let timestampMs: UInt32
+    let data: Data
+
+    static func isAudioPacket(_ input: Data) -> Bool {
+        guard input.count > remoteDesktopAudioHeaderBytes else { return false }
+        let s = input.startIndex
+        return input[s] == remoteDesktopAudioMagic[0] &&
+            input[s + 1] == remoteDesktopAudioMagic[1] &&
+            input[s + 2] == remoteDesktopAudioMagic[2] &&
+            input[s + 3] == remoteDesktopAudioMagic[3]
+    }
+
+    func encode() throws -> Data {
+        let srDiv100 = sampleRate / 100
+        guard (channels == 1 || channels == 2),
+              (80...1920).contains(srDiv100), srDiv100 * 100 == sampleRate,
+              (1...8192).contains(sampleFrames),
+              !data.isEmpty,
+              data.count + remoteDesktopAudioHeaderBytes <= remoteDesktopMaxAudioPacketBytes else {
+            throw RemoteDesktopProtocolError.invalidAudioPacket
+        }
+        var out = Data(capacity: remoteDesktopAudioHeaderBytes + data.count)
+        out.append(contentsOf: remoteDesktopAudioMagic)
+        out.append(codec == .adpcmIma ? 1 : 2)
+        out.append(UInt8(channels))
+        out.append(UInt8((srDiv100 >> 8) & 0xff))
+        out.append(UInt8(srDiv100 & 0xff))
+        out.append(UInt8((sampleFrames >> 8) & 0xff))
+        out.append(UInt8(sampleFrames & 0xff))
+        out.append(UInt8((seq >> 8) & 0xff))
+        out.append(UInt8(seq & 0xff))
+        out.append(UInt8((timestampMs >> 24) & 0xff))
+        out.append(UInt8((timestampMs >> 16) & 0xff))
+        out.append(UInt8((timestampMs >> 8) & 0xff))
+        out.append(UInt8(timestampMs & 0xff))
+        out.append(data)
+        return out
+    }
+
+    static func decode(_ input: Data) throws -> RemoteDesktopAudioPacket {
+        guard isAudioPacket(input), input.count <= remoteDesktopMaxAudioPacketBytes else {
+            throw RemoteDesktopProtocolError.invalidAudioPacket
+        }
+        return try input.withUnsafeBytes { raw -> RemoteDesktopAudioPacket in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                throw RemoteDesktopProtocolError.invalidAudioPacket
+            }
+            let codecCode = base[4]
+            let codec: RemoteDesktopAudioCodec
+            switch codecCode {
+            case 1: codec = .adpcmIma
+            case 2: codec = .pcm16le
+            default: throw RemoteDesktopProtocolError.invalidAudioPacket
+            }
+            let channels = Int(base[5])
+            guard channels == 1 || channels == 2 else {
+                throw RemoteDesktopProtocolError.invalidAudioPacket
+            }
+            let srDiv100 = (Int(base[6]) << 8) | Int(base[7])
+            let sampleFrames = (Int(base[8]) << 8) | Int(base[9])
+            guard (80...1920).contains(srDiv100), (1...8192).contains(sampleFrames) else {
+                throw RemoteDesktopProtocolError.invalidAudioPacket
+            }
+            let seq = (UInt16(base[10]) << 8) | UInt16(base[11])
+            let ts = (UInt32(base[12]) << 24) | (UInt32(base[13]) << 16) | (UInt32(base[14]) << 8) | UInt32(base[15])
+            let payloadLen = input.count - remoteDesktopAudioHeaderBytes
+            let expectedLen: Int
+            if codec == .adpcmIma {
+                expectedLen = channels == 2 ? (8 + sampleFrames) : (4 + (sampleFrames + 1) / 2)
+            } else {
+                expectedLen = sampleFrames * channels * 2
+            }
+            guard payloadLen == expectedLen else {
+                throw RemoteDesktopProtocolError.invalidAudioPacket
+            }
+            let payload = Data(bytes: base.advanced(by: remoteDesktopAudioHeaderBytes), count: payloadLen)
+            return RemoteDesktopAudioPacket(
+                codec: codec,
+                channels: channels,
+                sampleRate: srDiv100 * 100,
+                sampleFrames: sampleFrames,
+                seq: seq,
+                timestampMs: ts,
+                data: payload
+            )
+        }
+    }
+
+    func decodeInterleavedPcm16() throws -> [Int16] {
+        switch codec {
+        case .adpcmIma:
+            return try RemoteDesktopImaAdpcm.decodePayload(data, channels: channels, sampleFrames: sampleFrames)
+        case .pcm16le:
+            let totalSamples = sampleFrames * channels
+            guard data.count >= totalSamples * 2 else {
+                throw RemoteDesktopProtocolError.invalidAudioPacket
+            }
+            var out = [Int16](repeating: 0, count: totalSamples)
+            data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for i in 0..<totalSamples {
+                    let lo = UInt16(base[i * 2])
+                    let hi = UInt16(base[i * 2 + 1]) << 8
+                    out[i] = Int16(bitPattern: lo | hi)
+                }
+            }
+            return out
+        }
+    }
+}
+
+enum RemoteDesktopImaAdpcm {
+    private static let indexTable: [Int] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
+    private static let stepTable: [Int] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+        50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+        253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+        1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+        3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+        11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+        32767,
+    ]
+
+    @inline(__always)
+    private static func decodeNibble(_ code: UInt8, predictor: inout Int, stepIndex: inout Int) -> Int16 {
+        let step = stepTable[stepIndex]
+        var vpdiff = step >> 3
+        if (code & 4) != 0 { vpdiff += step }
+        if (code & 2) != 0 { vpdiff += step >> 1 }
+        if (code & 1) != 0 { vpdiff += step >> 2 }
+        var pred = (code & 8) != 0 ? (predictor - vpdiff) : (predictor + vpdiff)
+        if pred > 32767 { pred = 32767 }
+        else if pred < -32768 { pred = -32768 }
+        predictor = pred
+        var nextIdx = stepIndex + indexTable[Int(code & 0x0f)]
+        if nextIdx < 0 { nextIdx = 0 }
+        else if nextIdx > 88 { nextIdx = 88 }
+        stepIndex = nextIdx
+        return Int16(pred)
+    }
+
+    static func decodePayload(_ payload: Data, channels: Int, sampleFrames: Int) throws -> [Int16] {
+        return try payload.withUnsafeBytes { raw -> [Int16] in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                throw RemoteDesktopProtocolError.invalidAudioPacket
+            }
+            if channels == 2 {
+                guard payload.count >= 8 + sampleFrames else {
+                    throw RemoteDesktopProtocolError.invalidAudioPacket
+                }
+                var predL = Int(Int16(bitPattern: UInt16(base[0]) | (UInt16(base[1]) << 8)))
+                var idxL = min(88, Int(base[2]))
+                var predR = Int(Int16(bitPattern: UInt16(base[4]) | (UInt16(base[5]) << 8)))
+                var idxR = min(88, Int(base[6]))
+                var out = [Int16](repeating: 0, count: sampleFrames * 2)
+                for i in 0..<sampleFrames {
+                    let b = base[8 + i]
+                    out[i * 2] = decodeNibble(b & 0x0f, predictor: &predL, stepIndex: &idxL)
+                    out[i * 2 + 1] = decodeNibble((b >> 4) & 0x0f, predictor: &predR, stepIndex: &idxR)
+                }
+                return out
+            } else {
+                let needed = 4 + (sampleFrames + 1) / 2
+                guard payload.count >= needed else {
+                    throw RemoteDesktopProtocolError.invalidAudioPacket
+                }
+                var pred = Int(Int16(bitPattern: UInt16(base[0]) | (UInt16(base[1]) << 8)))
+                var idx = min(88, Int(base[2]))
+                var out = [Int16](repeating: 0, count: sampleFrames)
+                for i in 0..<sampleFrames {
+                    let b = base[4 + (i >> 1)]
+                    let nib = (i & 1) == 0 ? (b & 0x0f) : ((b >> 4) & 0x0f)
+                    out[i] = decodeNibble(nib, predictor: &pred, stepIndex: &idx)
+                }
+                return out
+            }
+        }
+    }
 }
 
 struct RemoteDesktopMediaFrame: Equatable, Sendable {
@@ -1216,6 +1470,19 @@ enum RemoteDesktopUdpPacket {
     static let pingType: UInt8 = 0x01
     static let pongType: UInt8 = 0x02
     static let mediaChunkType: UInt8 = 0x03
+    static let audioType: UInt8 = 0x04
+    static let nackType: UInt8 = 0x05
+    static let controlType: UInt8 = 0x06
+    static let controlAckType: UInt8 = 0x07
+    static let controlFlagRequiresAck: UInt8 = 0x01
+    static let maxDatagramBytes = 1200
+    static let maxNackEntries = 16
+    static let maxChunkRetransmits = 2
+
+    struct ChunkRef: Equatable, Hashable, Sendable {
+        let frameSeq: UInt32
+        let chunkIndex: UInt8
+    }
 
     struct MediaChunk: Equatable, Sendable {
         let frameSeq: UInt32
@@ -1337,6 +1604,38 @@ enum RemoteDesktopUdpPacket {
         return token
     }
 
+    /// `"ORBU" + 0x06 + flags + 0x00,0x00 + 12B nonce + AES.GCM.seal(tokenUtf8 + uint32BE(controlSeq) + jsonData)`
+    static func encodeDirectControl(
+        token: String,
+        controlSeq: UInt32,
+        jsonData: Data,
+        requiresAck: Bool,
+        key: SymmetricKey,
+        nonce: AES.GCM.Nonce? = nil
+    ) throws -> Data {
+        let tokenBytes = Data(token.utf8)
+        let totalLen = 8 + 12 + tokenBytes.count + 4 + jsonData.count + 16
+        guard jsonData.count >= 2, totalLen <= maxDatagramBytes else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let flags: UInt8 = requiresAck ? controlFlagRequiresAck : 0x00
+        let header = Data(remoteDesktopUdpMagic + [controlType, flags, 0x00, 0x00])
+        var plaintext = Data(capacity: tokenBytes.count + 4 + jsonData.count)
+        plaintext.append(tokenBytes)
+        var be = controlSeq.bigEndian
+        withUnsafeBytes(of: &be) { plaintext.append(contentsOf: $0) }
+        plaintext.append(jsonData)
+
+        let actualNonce = nonce ?? AES.GCM.Nonce()
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: actualNonce, authenticating: header)
+        var out = Data(capacity: totalLen)
+        out.append(header)
+        out.append(contentsOf: actualNonce)
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
     /// `"ORBU" + 0x03 + chunkIdx + chunkCount + 0x00 + frameSeq(4B BE) + 12B nonce + ciphertext+16B tag`
     static func encodeMediaChunk(
         frameSeq: UInt32,
@@ -1402,6 +1701,128 @@ enum RemoteDesktopUdpPacket {
         let plaintext = try AES.GCM.open(sealed, using: key, authenticating: header)
         return MediaChunk(frameSeq: frameSeq, chunkIndex: chunkIdx, chunkCount: chunkCount, payload: plaintext)
     }
+
+    static func encodeAudioDatagram(
+        orbaPayload: Data,
+        key: SymmetricKey,
+        nonce: AES.GCM.Nonce? = nil
+    ) throws -> Data {
+        guard !orbaPayload.isEmpty, orbaPayload.count <= remoteDesktopMaxAudioPacketBytes else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = Data(remoteDesktopUdpMagic + [audioType, 0x00, 0x00, 0x00])
+        let actualNonce = nonce ?? AES.GCM.Nonce()
+        let sealed = try AES.GCM.seal(orbaPayload, using: key, nonce: actualNonce, authenticating: header)
+        var out = Data(capacity: 8 + 12 + sealed.ciphertext.count + sealed.tag.count)
+        out.append(header)
+        out.append(contentsOf: actualNonce)
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
+    static func decodeAudioDatagram(_ packet: Data, key: SymmetricKey) throws -> Data {
+        guard packet.count >= 8 + 12 + 16 + remoteDesktopAudioHeaderBytes else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let s = packet.startIndex
+        guard packet[s] == remoteDesktopUdpMagic[0],
+              packet[s + 1] == remoteDesktopUdpMagic[1],
+              packet[s + 2] == remoteDesktopUdpMagic[2],
+              packet[s + 3] == remoteDesktopUdpMagic[3],
+              packet[s + 4] == audioType,
+              packet[s + 5] == 0x00,
+              packet[s + 6] == 0x00,
+              packet[s + 7] == 0x00 else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = packet.subdata(in: s..<(s + 8))
+        let nonceData = packet.subdata(in: (s + 8)..<(s + 20))
+        let tagStart = packet.endIndex - 16
+        let ciphertext = packet.subdata(in: (s + 20)..<tagStart)
+        let tag = packet.subdata(in: tagStart..<packet.endIndex)
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let sealed = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+        return try AES.GCM.open(sealed, using: key, authenticating: header)
+    }
+
+    /// `"ORBU" + 0x05 + count(1..16) + 0x00,0x00 + 12B nonce + AES.GCM.seal(tokenUtf8 + count*(frameSeq:4B BE + chunkIndex:1B))`
+    static func encodeNack(
+        token: String,
+        key: SymmetricKey,
+        missing: [ChunkRef],
+        nonce: AES.GCM.Nonce? = nil
+    ) throws -> Data {
+        let entries = Array(missing.prefix(maxNackEntries))
+        guard !entries.isEmpty else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = Data(remoteDesktopUdpMagic + [nackType, UInt8(entries.count), 0x00, 0x00])
+        let actualNonce = nonce ?? AES.GCM.Nonce()
+        var plaintext = Data(token.utf8)
+        plaintext.reserveCapacity(plaintext.count + entries.count * 5)
+        for item in entries {
+            plaintext.append(UInt8((item.frameSeq >> 24) & 0xff))
+            plaintext.append(UInt8((item.frameSeq >> 16) & 0xff))
+            plaintext.append(UInt8((item.frameSeq >> 8) & 0xff))
+            plaintext.append(UInt8(item.frameSeq & 0xff))
+            plaintext.append(item.chunkIndex)
+        }
+        let sealed = try AES.GCM.seal(plaintext, using: key, nonce: actualNonce, authenticating: header)
+        var out = Data(capacity: 8 + 12 + sealed.ciphertext.count + sealed.tag.count)
+        out.append(header)
+        out.append(contentsOf: actualNonce)
+        out.append(sealed.ciphertext)
+        out.append(sealed.tag)
+        return out
+    }
+
+    static func decodeNack(
+        _ packet: Data,
+        key: SymmetricKey,
+        expectedToken: String
+    ) throws -> [ChunkRef] {
+        guard packet.count >= 8 + 12 + 16 + 5 else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let s = packet.startIndex
+        let count = Int(packet[s + 5])
+        guard packet[s] == remoteDesktopUdpMagic[0],
+              packet[s + 1] == remoteDesktopUdpMagic[1],
+              packet[s + 2] == remoteDesktopUdpMagic[2],
+              packet[s + 3] == remoteDesktopUdpMagic[3],
+              packet[s + 4] == nackType,
+              (1...maxNackEntries).contains(count),
+              packet[s + 6] == 0x00,
+              packet[s + 7] == 0x00 else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        let header = packet.subdata(in: s..<(s + 8))
+        let nonceData = packet.subdata(in: (s + 8)..<(s + 20))
+        let tagStart = packet.endIndex - 16
+        let ciphertext = packet.subdata(in: (s + 20)..<tagStart)
+        let tag = packet.subdata(in: tagStart..<packet.endIndex)
+        let nonce = try AES.GCM.Nonce(data: nonceData)
+        let sealed = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+        let opened = try AES.GCM.open(sealed, using: key, authenticating: header)
+        let tokenBytes = Data(expectedToken.utf8)
+        guard opened.count == tokenBytes.count + count * 5,
+              opened.prefix(tokenBytes.count) == tokenBytes else {
+            throw RemoteDesktopProtocolError.invalidUdpPacket
+        }
+        var refs: [ChunkRef] = []
+        refs.reserveCapacity(count)
+        let base = opened.startIndex + tokenBytes.count
+        for i in 0..<count {
+            let off = base + i * 5
+            let seq = (UInt32(opened[off]) << 24)
+                | (UInt32(opened[off + 1]) << 16)
+                | (UInt32(opened[off + 2]) << 8)
+                | UInt32(opened[off + 3])
+            refs.append(ChunkRef(frameSeq: seq, chunkIndex: opened[off + 4]))
+        }
+        return refs
+    }
 }
 
 final class RemoteDesktopUdpReassembler {
@@ -1409,6 +1830,9 @@ final class RemoteDesktopUdpReassembler {
         let chunkCount: Int
         var chunks: [Int: Data]
         var totalBytes: Int
+        var highestIndex: Int
+        var nackCounts: [Int: Int]
+        var lastNackedAtNs: [Int: UInt64]
         let createdAtNs: UInt64
     }
 
@@ -1417,6 +1841,7 @@ final class RemoteDesktopUdpReassembler {
     private var partials: [UInt32: PartialFrame] = [:]
     private var completedRecent: Set<UInt32> = []
     private var completedOrder: [UInt32] = []
+    private var latestFrameSeq: UInt32?
 
     init(maxInFlightFrames: Int = 16, ttlNs: UInt64 = 1_500_000_000) {
         self.maxInFlightFrames = max(2, maxInFlightFrames)
@@ -1427,6 +1852,7 @@ final class RemoteDesktopUdpReassembler {
         partials.removeAll()
         completedRecent.removeAll()
         completedOrder.removeAll()
+        latestFrameSeq = nil
     }
 
     func ingest(
@@ -1444,6 +1870,14 @@ final class RemoteDesktopUdpReassembler {
             return nil
         }
 
+        if let prevLatest = latestFrameSeq {
+            if chunk.frameSeq > prevLatest || (prevLatest - chunk.frameSeq) > 0x8000_0000 {
+                latestFrameSeq = chunk.frameSeq
+            }
+        } else {
+            latestFrameSeq = chunk.frameSeq
+        }
+
         evictExpired(nowNs: nowNs)
 
         if chunk.chunkCount == 1 {
@@ -1455,11 +1889,18 @@ final class RemoteDesktopUdpReassembler {
             chunkCount: chunk.chunkCount,
             chunks: [:],
             totalBytes: 0,
+            highestIndex: -1,
+            nackCounts: [:],
+            lastNackedAtNs: [:],
             createdAtNs: nowNs
         )
         guard entry.chunkCount == chunk.chunkCount else {
             partials.removeValue(forKey: chunk.frameSeq)
             return nil
+        }
+
+        if chunk.chunkIndex > entry.highestIndex {
+            entry.highestIndex = chunk.chunkIndex
         }
 
         if entry.chunks[chunk.chunkIndex] == nil {
@@ -1490,6 +1931,58 @@ final class RemoteDesktopUdpReassembler {
         }
         partials[chunk.frameSeq] = entry
         return nil
+    }
+
+    func drainPendingNacks(
+        nowNs: UInt64 = DispatchTime.now().uptimeNanoseconds,
+        minRetryGapNs: UInt64 = 25_000_000
+    ) -> [RemoteDesktopUdpPacket.ChunkRef] {
+        guard !partials.isEmpty else { return [] }
+        var out: [RemoteDesktopUdpPacket.ChunkRef] = []
+        let sortedKeys = partials.keys.sorted()
+        for seq in sortedKeys {
+            guard var entry = partials[seq] else { continue }
+            let missingTotal = entry.chunkCount - entry.chunks.count
+            if missingTotal <= 0 { continue }
+            let newerArrived: Bool
+            if let newest = latestFrameSeq, newest > seq, (newest - seq) <= 8 {
+                newerArrived = true
+            } else {
+                newerArrived = false
+            }
+            if newerArrived && missingTotal > 8 {
+                continue
+            }
+            let tailReceived = entry.chunks[entry.chunkCount - 1] != nil
+            let scanLimit = (newerArrived || tailReceived) ? (entry.chunkCount - 1) : (entry.highestIndex - 1)
+            guard scanLimit >= 0 else { continue }
+            var mutated = false
+            for idx in 0...scanLimit where entry.chunks[idx] == nil {
+                let sentCount = entry.nackCounts[idx] ?? 0
+                guard sentCount < RemoteDesktopUdpPacket.maxChunkRetransmits else { continue }
+                if let lastAt = entry.lastNackedAtNs[idx], nowNs >= lastAt, (nowNs - lastAt) < minRetryGapNs {
+                    continue
+                }
+                entry.nackCounts[idx] = sentCount + 1
+                entry.lastNackedAtNs[idx] = nowNs
+                mutated = true
+                out.append(RemoteDesktopUdpPacket.ChunkRef(frameSeq: seq, chunkIndex: UInt8(idx)))
+                if out.count >= RemoteDesktopUdpPacket.maxNackEntries {
+                    partials[seq] = entry
+                    return out
+                }
+            }
+            if mutated {
+                partials[seq] = entry
+            }
+        }
+        return out
+    }
+
+    func hasOlderInFlightFrame(before frameSeq: UInt32) -> Bool {
+        partials.keys.contains { seq in
+            seq < frameSeq && (frameSeq - seq) <= 4
+        }
     }
 
     private func evictExpired(nowNs: UInt64) {
@@ -1533,6 +2026,19 @@ func classifyRemoteDesktopUdpIpv4(_ address: String, allowLoopback: Bool = false
     return 4
 }
 
+func remoteDesktopCandidatePriorityRank(_ address: String) -> Int {
+    let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
+    let clean = raw.lowercased().hasPrefix("::ffff:") ? String(raw.dropFirst(7)) : raw
+    if clean.contains(":") {
+        let lower = clean.split(separator: "%", maxSplits: 1).first.map { String($0).lowercased() } ?? clean.lowercased()
+        if lower == "::1" { return 0 }
+        if lower.hasPrefix("fd7a:115c:a1e0:") { return 3 }
+        if lower.hasPrefix("2") || lower.hasPrefix("3") { return 2 }
+        return 99
+    }
+    return classifyRemoteDesktopUdpIpv4(clean, allowLoopback: true) ?? 99
+}
+
 func rankRemoteDesktopUdpCandidates(
     _ candidates: [RemoteDesktopUdpCandidate],
     allowLoopback: Bool = true,
@@ -1546,16 +2052,37 @@ func rankRemoteDesktopUdpCandidates(
         let addr = rawAddr.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawAddr
         guard !addr.isEmpty else { continue }
         let rank: Int
+        let isIpv6: Bool
         if cand.family.lowercased() == "ipv4" || (!addr.contains(":") && addr.contains(".")) {
             guard let ipv4Rank = classifyRemoteDesktopUdpIpv4(addr, allowLoopback: allowLoopback) else { continue }
             rank = ipv4Rank
+            isIpv6 = false
         } else {
             let lower = addr.lowercased()
-            if lower == "::" || lower.hasPrefix("fe80:") || lower.hasPrefix("ff") { continue }
-            if lower == "::1" && !allowLoopback { continue }
-            rank = 5
+            if lower == "::"
+                || lower.hasPrefix("fe8")
+                || lower.hasPrefix("fe9")
+                || lower.hasPrefix("fea")
+                || lower.hasPrefix("feb")
+                || lower.hasPrefix("ff")
+                || lower.hasPrefix("::ffff:")
+                || lower.hasPrefix("2001:0:")
+                || lower.hasPrefix("2001:0000:") {
+                continue
+            }
+            if lower == "::1" {
+                guard allowLoopback else { continue }
+                rank = 0
+            } else if lower.hasPrefix("fd7a:115c:a1e0:") {
+                rank = 3
+            } else if lower.hasPrefix("fc") || lower.hasPrefix("fd") {
+                continue
+            } else {
+                rank = 5
+            }
+            isIpv6 = true
         }
-        let family = rank <= 4 ? "ipv4" : "ipv6"
+        let family = isIpv6 ? "ipv6" : "ipv4"
         let key = "\(family)|\(addr)|\(cand.port)"
         guard seen.insert(key).inserted else { continue }
         ranked.append((RemoteDesktopUdpCandidate(address: addr, port: cand.port, family: family), rank, idx))
@@ -1567,30 +2094,255 @@ func rankRemoteDesktopUdpCandidates(
     return Array(ranked.prefix(maxCount).map(\.candidate))
 }
 
+private func isDarwinTunnelInterfaceName(_ name: String) -> Bool {
+    let lower = name.lowercased()
+    return lower.hasPrefix("utun")
+        || lower.hasPrefix("tun")
+        || lower.hasPrefix("tap")
+        || lower.hasPrefix("ppp")
+        || lower.hasPrefix("ipsec")
+        || lower.hasPrefix("wg")
+        || lower.hasPrefix("zt")
+}
+
+private func isDarwinProxyTunAddress(ifName: String, ip: String) -> Bool {
+    if ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") { return true }
+    if ip.hasPrefix("172.19.0.") && isDarwinTunnelInterfaceName(ifName) { return true }
+    return false
+}
+
+func discoverLocalRemoteDesktopUdpCandidates(port: Int, ipv6Port: Int = 0, overlayPort: Int = 0) -> [RemoteDesktopUdpCandidate] {
+    guard (1...65_535).contains(port) || (1...65_535).contains(ipv6Port) || (1...65_535).contains(overlayPort) else { return [] }
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let firstAddr = ifaddrPtr else { return [] }
+    defer { freeifaddrs(ifaddrPtr) }
+
+    var raw: [RemoteDesktopUdpCandidate] = []
+    var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddr
+    while let ifa = cursor?.pointee {
+        defer { cursor = ifa.ifa_next }
+        let flags = Int32(ifa.ifa_flags)
+        guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+              let sa = ifa.ifa_addr else { continue }
+        let ifName = String(cString: ifa.ifa_name)
+        let isTunnelIf = isDarwinTunnelInterfaceName(ifName)
+        if sa.pointee.sa_family == sa_family_t(AF_INET) {
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(
+                sa,
+                socklen_t(MemoryLayout<sockaddr_in>.size),
+                &hostBuf,
+                socklen_t(hostBuf.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            ) == 0 {
+                let ip = String(cString: hostBuf)
+                if isDarwinProxyTunAddress(ifName: ifName, ip: ip) { continue }
+                let isTailscale = ip.split(separator: ".").compactMap({ Int($0) }).letCheckTailscale
+                let chosenPort = ((isTunnelIf || isTailscale) && (1...65_535).contains(overlayPort)) ? overlayPort : port
+                if (1...65_535).contains(chosenPort) {
+                    raw.append(RemoteDesktopUdpCandidate(address: ip, port: chosenPort, family: "ipv4"))
+                }
+            }
+        } else if sa.pointee.sa_family == sa_family_t(AF_INET6) {
+            let v6Port = (1...65_535).contains(ipv6Port) ? ipv6Port : port
+            guard (1...65_535).contains(v6Port) else { continue }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(
+                sa,
+                socklen_t(MemoryLayout<sockaddr_in6>.size),
+                &hostBuf,
+                socklen_t(hostBuf.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            ) == 0 {
+                let rawIp = String(cString: hostBuf)
+                let clean = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+                raw.append(RemoteDesktopUdpCandidate(address: clean, port: v6Port, family: "ipv6"))
+            }
+        }
+    }
+    return rankRemoteDesktopUdpCandidates(raw, allowLoopback: false, maxCount: 12)
+}
+
+private extension Array where Element == Int {
+    var letCheckTailscale: Bool {
+        count == 4 && self[0] == 100 && (64...127).contains(self[1])
+    }
+}
+
+/// Minimal RFC 5389 STUN Binding Codec for same-socket `srflx` & sequential delta classification on iOS.
+enum RemoteDesktopStunCodec {
+    static let magicCookie: UInt32 = 0x2112A442
+    static let relayStunPorts: [UInt16] = [34780, 34781]
+    static let chinaStunHosts: [(host: String, port: UInt16)] = [
+        ("stun.miwifi.com", 3478),
+        ("stun.chat.bilibili.com", 3478),
+    ]
+
+    static func relayStunHosts(relayUrl: String?) -> [(host: String, port: UInt16)] {
+        var list: [(host: String, port: UInt16)] = []
+        if let raw = relayUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let parsed = URL(string: raw),
+           let host = parsed.host?.trimmingCharacters(in: CharacterSet(charactersIn: "[]")),
+           !host.isEmpty {
+            let lower = host.lowercased()
+            let isLoopback = lower == "localhost" || lower == "::1" || lower == "0.0.0.0" || lower.hasPrefix("127.")
+            if !isLoopback {
+                for port in relayStunPorts {
+                    list.append((host, port))
+                }
+            }
+        }
+        if list.count < 2 {
+            list.append(("stun.cloudflare.com", 3478))
+        }
+        return list
+    }
+
+    static func isStunDatagram(_ data: Data) -> Bool {
+        guard data.count >= 20 else { return false }
+        let s = data.startIndex
+        guard (data[s] & 0xc0) == 0 else { return false }
+        let cookie = (UInt32(data[s + 4]) << 24)
+            | (UInt32(data[s + 5]) << 16)
+            | (UInt32(data[s + 6]) << 8)
+            | UInt32(data[s + 7])
+        return cookie == magicCookie
+    }
+
+    static func encodeBindingRequest() -> (packet: Data, txHex: String) {
+        var tx = [UInt8](repeating: 0, count: 12)
+        for i in 0..<12 { tx[i] = UInt8.random(in: 0...255) }
+        var out = Data(capacity: 20)
+        out.append(contentsOf: [0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42])
+        out.append(contentsOf: tx)
+        let hex = tx.map { String(format: "%02x", $0) }.joined()
+        return (out, hex)
+    }
+
+    static func decodeBindingResponse(_ data: Data) -> (txHex: String, address: String, port: Int)? {
+        guard isStunDatagram(data) else { return nil }
+        let s = data.startIndex
+        let msgType = (UInt16(data[s]) << 8) | UInt16(data[s + 1])
+        let msgLen = Int((UInt16(data[s + 2]) << 8) | UInt16(data[s + 3]))
+        guard msgType == 0x0101, 20 + msgLen <= data.count else { return nil }
+        let txBytes = Array(data[(s + 8)..<(s + 20)])
+        let txHex = txBytes.map { String(format: "%02x", $0) }.joined()
+        let cookieBytes: [UInt8] = [0x21, 0x12, 0xa4, 0x42]
+
+        var fallback: (String, String, Int)?
+        var offset = s + 20
+        let end = s + 20 + msgLen
+        while offset + 4 <= end {
+            let attrType = (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+            let attrLen = Int((UInt16(data[offset + 2]) << 8) | UInt16(data[offset + 3]))
+            let valStart = offset + 4
+            let valEnd = valStart + attrLen
+            if valEnd > end { break }
+            if (attrType == 0x0020 || attrType == 0x0001) && attrLen >= 8 {
+                let isXor = attrType == 0x0020
+                let family = data[valStart + 1]
+                let rawPort = (UInt16(data[valStart + 2]) << 8) | UInt16(data[valStart + 3])
+                let port = Int(isXor ? (rawPort ^ 0x2112) : rawPort)
+                if (1...65_535).contains(port) && family == 0x01 {
+                    let octs = (0..<4).map { i -> Int in
+                        let b = data[valStart + 4 + i]
+                        return Int(isXor ? (b ^ cookieBytes[i]) : b)
+                    }
+                    let ip = "\(octs[0]).\(octs[1]).\(octs[2]).\(octs[3])"
+                    if isXor { return (txHex, ip, port) }
+                    if fallback == nil { fallback = (txHex, ip, port) }
+                }
+            }
+            offset = valStart + ((attrLen + 3) & ~3)
+        }
+        return fallback
+    }
+
+    static func classifySamples(_ samples: [(ip: String, port: Int)]) -> (natKind: String, portDelta: Int?) {
+        guard samples.count >= 2 else { return ("unknown", nil) }
+        if samples[0].ip != samples[1].ip { return ("hard_sym", nil) }
+        let delta = samples[1].port - samples[0].port
+        if delta == 0 { return ("cone", nil) }
+        if abs(delta) <= 16 { return ("easy_sym", delta) }
+        return ("hard_sym", nil)
+    }
+}
+
+/// Unconnected dual-stack POSIX UDP client (`AF_INET` + `AF_INET6` `IPV6_V6ONLY`) supporting:
+/// - Peer-Reflexive (`prflx`) inbound acceptance from any Campus/ISP Symmetric NAT port via `recvfrom`
+/// - Same-socket RFC 5389 STUN `srflx` public IP:port discovery + sequential delta classification
+/// - Bidirectional CERNET2 / China 5G IPv6 Stateful SPI Firewall pinhole punching
+/// - `ORBU kind=5` selective chunk NACK + 30ms reorder buffer + 900ms fast stall detection + `NWPathMonitor` ICE Restart
 final class RemoteDesktopUdpClient {
+    private static let clientLivenessTimeoutNs: UInt64 = 900_000_000
+    private static let nackReorderHoldNs: UInt64 = 30_000_000
+
+    private struct UdpEndpoint: Equatable {
+        let address: String
+        let port: UInt16
+        let isIPv6: Bool
+        let rawSockaddr: Data
+    }
+
     private let queue = DispatchQueue(label: "com.orbis.remote-desktop.udp", qos: .userInteractive)
     private let reassembler = RemoteDesktopUdpReassembler()
-    private var connections: [NWConnection] = []
+    private var sock4: Int32 = -1
+    private var overlaySock4: Int32 = -1
+    private var sock6: Int32 = -1
+    private var boundPort4: Int = 0
+    private var overlayBoundPort4: Int = 0
+    private var boundPort6: Int = 0
+    private var readSource4: DispatchSourceRead?
+    private var overlayReadSource4: DispatchSourceRead?
+    private var readSource6: DispatchSourceRead?
+    private var candidateEndpoints: [UdpEndpoint] = []
+    private var predictedEndpoints: [UdpEndpoint] = []
+    private var verifiedPeer: UdpEndpoint?
+    private var verifiedSockFd: Int32 = -1
     private var activeOffer: RemoteDesktopUdpOffer?
     private var symmetricKey: SymmetricKey?
     private var pingTimer: DispatchSourceTimer?
+    private var pathMonitor: NWPathMonitor?
+    private var lastPathSignature: String?
+    private var reprobeWorkItem: DispatchWorkItem?
+    private var advertisedLocalSignature: String?
+    private var pendingStunTx: [String: String] = [:]
+    private var srflxSamples: [(serverKey: String, ip: String, port: Int)] = []
+    private var detectedNatKind: String = "unknown"
+    private var detectedPortDelta: Int?
     private var pingCount = 0
     private var nextPingSeq: UInt32 = 1
     private var pingSentAtNs: [UInt32: UInt64] = [:]
+    private var nextControlSeq: UInt32 = 1
+    private var pendingControlAcks: Set<UInt32> = []
+    private var lastInboundAtNs: UInt64 = 0
+    private var heldFrames: [(frame: RemoteDesktopMediaFrame, storedAtNs: UInt64)] = []
     private var markedActive = false
     private var stopped = true
 
     var onMediaFrame: ((RemoteDesktopMediaFrame) -> Void)?
+    var onAudioPacket: ((RemoteDesktopAudioPacket) -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
     var onRttMs: ((Int) -> Void)?
+    var onLocalCandidatesRefreshed: (([RemoteDesktopUdpCandidate], String, Int?) -> Void)?
+    var relayUrlProvider: (() -> String?)?
 
     func connect(offer: RemoteDesktopUdpOffer) {
         queue.async { [weak self] in
             guard let self else { return }
             if !self.stopped, self.activeOffer == offer {
+                if !self.markedActive {
+                    self.pingCount = 0
+                    self.probeAllCandidates(includePredicted: true)
+                }
                 return
             }
-            self.stopOnQueue()
+            let hadSockets = !self.stopped && (self.sock4 >= 0 || self.sock6 >= 0)
             guard !offer.candidates.isEmpty,
                   let key = try? RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: offer.sessionKey) else {
                 return
@@ -1599,24 +2351,96 @@ final class RemoteDesktopUdpClient {
             self.symmetricKey = key
             self.stopped = false
             self.pingCount = 0
-            self.markedActive = false
+            self.verifiedPeer = nil
+            self.verifiedSockFd = -1
+            self.lastInboundAtNs = 0
+            self.flushAllHeldFrames()
             self.reassembler.reset()
 
-            let sortedCandidates = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 8)
-            guard !sortedCandidates.isEmpty else { return }
-
-            for candidate in sortedCandidates {
-                guard (1...65_535).contains(candidate.port),
-                      let port = NWEndpoint.Port(rawValue: UInt16(candidate.port)) else { continue }
-                let params = NWParameters.udp
-                params.serviceClass = .interactiveVideo
-                let conn = NWConnection(host: NWEndpoint.Host(candidate.address), port: port, using: params)
-                self.connections.append(conn)
-                self.setupConnection(conn, token: offer.token, key: key)
-                conn.start(queue: self.queue)
+            if !hadSockets {
+                self.bindSocketsOnQueue()
+            } else {
+                self.advertisedLocalSignature = nil
+                self.emitLocalCandidatesIfChanged()
             }
+            self.resolveOfferEndpointsOnQueue(offer: offer)
+            self.probeAllCandidates(includePredicted: true)
 
-            self.startPingTimer(token: offer.token, key: key)
+            if self.pingTimer == nil {
+                self.startPingTimer()
+            }
+            if self.pathMonitor == nil {
+                self.startPathMonitorOnQueue()
+            }
+        }
+    }
+
+    func restartProbing() {
+        queue.async { [weak self] in
+            self?.rebuildAndReprobeOnQueue()
+        }
+    }
+
+    func sendDirectControl(
+        jsonData: Data,
+        requiresAck: Bool,
+        onFallback: (() -> Void)? = nil
+    ) {
+        queue.async { [weak self] in
+            guard let self else {
+                onFallback?()
+                return
+            }
+            guard !self.stopped,
+                  self.markedActive,
+                  let peer = self.verifiedPeer,
+                  let offer = self.activeOffer,
+                  offer.supportsDirectControl,
+                  let key = self.symmetricKey else {
+                onFallback?()
+                return
+            }
+            let seq = self.nextControlSeq
+            self.nextControlSeq &+= 1
+            if self.nextControlSeq == 0 { self.nextControlSeq = 1 }
+            guard let packet = try? RemoteDesktopUdpPacket.encodeDirectControl(
+                token: offer.token,
+                controlSeq: seq,
+                jsonData: jsonData,
+                requiresAck: requiresAck,
+                key: key
+            ) else {
+                onFallback?()
+                return
+            }
+            self.sendRaw(packet, to: peer, isProbing: false)
+            guard requiresAck else { return }
+
+            self.pendingControlAcks.insert(seq)
+            self.scheduleDirectControlRetry(seq: seq, attempt: 1, packet: packet, onFallback: onFallback)
+        }
+    }
+
+    private func scheduleDirectControlRetry(
+        seq: UInt32,
+        attempt: Int,
+        packet: Data,
+        onFallback: (() -> Void)?
+    ) {
+        let delayMs: Int = attempt == 1 ? 28 : (attempt == 2 ? 42 : 65)
+        queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+            guard let self, !self.stopped, self.pendingControlAcks.contains(seq) else { return }
+            guard self.markedActive, let peer = self.verifiedPeer else {
+                self.pendingControlAcks.remove(seq)
+                onFallback?()
+                return
+            }
+            if attempt <= 2 {
+                self.sendRaw(packet, to: peer, isProbing: false)
+                self.scheduleDirectControlRetry(seq: seq, attempt: attempt + 1, packet: packet, onFallback: onFallback)
+            } else {
+                self.pendingControlAcks.remove(seq)
+            }
         }
     }
 
@@ -1626,61 +2450,649 @@ final class RemoteDesktopUdpClient {
         }
     }
 
-    private func setupConnection(_ conn: NWConnection, token: String, key: SymmetricKey) {
-        conn.stateUpdateHandler = { [weak self, weak conn] state in
-            guard let self, let conn, !self.stopped else { return }
-            if case .ready = state {
-                self.sendPing(on: conn, token: token, key: key)
-                self.receiveLoop(on: conn, expectedToken: token, key: key)
+    private static func makeEndpoint(ip: String, port: Int) -> UdpEndpoint? {
+        guard (1...65_535).contains(port) else { return nil }
+        let port16 = UInt16(port)
+        let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "%", maxSplits: 1)
+            .first
+            .map(String.init) ?? ip
+        if !clean.contains(":") {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = port16.bigEndian
+            guard clean.withCString({ inet_pton(AF_INET, $0, &sin.sin_addr) }) == 1 else { return nil }
+            let raw = withUnsafeBytes(of: &sin) { Data($0) }
+            return UdpEndpoint(address: clean, port: port16, isIPv6: false, rawSockaddr: raw)
+        } else {
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            sin6.sin6_port = port16.bigEndian
+            guard clean.withCString({ inet_pton(AF_INET6, $0, &sin6.sin6_addr) }) == 1 else { return nil }
+            let raw = withUnsafeBytes(of: &sin6) { Data($0) }
+            return UdpEndpoint(address: clean, port: port16, isIPv6: true, rawSockaddr: raw)
+        }
+    }
+
+    private static func extractEndpoint(from storage: inout sockaddr_storage, length: socklen_t) -> UdpEndpoint? {
+        let family = Int32(storage.ss_family)
+        guard family == AF_INET || family == AF_INET6 else { return nil }
+        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+        var servBuf = [CChar](repeating: 0, count: Int(NI_MAXSERV))
+        let rc = withUnsafePointer(to: &storage) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getnameinfo(
+                    sa,
+                    length,
+                    &hostBuf,
+                    socklen_t(hostBuf.count),
+                    &servBuf,
+                    socklen_t(servBuf.count),
+                    NI_NUMERICHOST | NI_NUMERICSERV
+                )
+            }
+        }
+        guard rc == 0, let port = UInt16(String(cString: servBuf)), port > 0 else { return nil }
+        let rawIp = String(cString: hostBuf)
+        let cleanIp = rawIp.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIp
+        let rawData = withUnsafeBytes(of: &storage) { Data($0.prefix(Int(length))) }
+        return UdpEndpoint(address: cleanIp, port: port, isIPv6: family == AF_INET6, rawSockaddr: rawData)
+    }
+
+    private static func isTailscaleIpv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        return parts[0] == 100 && (64...127).contains(parts[1])
+    }
+
+    private static func isPrivateOrOverlayIpv4(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        let a = parts[0], b = parts[1]
+        if a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 100 && (64...127).contains(b) { return true }
+        return false
+    }
+
+    /// Queries the Darwin kernel routing table via a zero-packet UDP `connect()` probe first:
+    /// - If no `utun`/`tun`/`tap`/`ppp`/`ipsec` VPN owns the default route (standard user without VPN),
+    ///   returns `boundIfIndex = 0, needsOverlaySocket = false` so Darwin's native routing table handles multi-NIC cleanly!
+    /// - Only when a VPN tunnel hijacks the default route (e.g. Shadowrocket / Surge / Clash / Sing-box `utun`,
+    ///   or WireGuard / Corporate VPN), binds the primary socket via `IP_BOUND_IF` to the active physical
+    ///   `en*` / `pdp_ip*` interface while opening `overlaySock4` (`boundIfIndex = 0`) for VPN/overlay routes.
+    private static func detectPhysicalBindStrategy() -> (boundIfIndex: UInt32, needsOverlaySocket: Bool) {
+        var defaultRouteIp: String?
+        for targetIp in ["223.5.5.5", "1.1.1.1"] {
+            let probeFd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard probeFd >= 0 else { continue }
+            defer { Darwin.close(probeFd) }
+            var dst = sockaddr_in()
+            dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            dst.sin_family = sa_family_t(AF_INET)
+            dst.sin_port = UInt16(53).bigEndian
+            guard targetIp.withCString({ inet_pton(AF_INET, $0, &dst.sin_addr) }) == 1 else { continue }
+            let connected = withUnsafePointer(to: &dst) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.connect(probeFd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            guard connected else { continue }
+            var local = sockaddr_in()
+            var localLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let gotName = withUnsafeMutablePointer(to: &local) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    getsockname(probeFd, sa, &localLen) == 0
+                }
+            }
+            guard gotName else { continue }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            let gotIp = withUnsafePointer(to: &local) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    getnameinfo(sa, localLen, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0
+                }
+            }
+            if gotIp {
+                let ip = String(cString: hostBuf)
+                if !ip.isEmpty && ip != "0.0.0.0" && !ip.hasPrefix("127.") {
+                    defaultRouteIp = ip
+                    break
+                }
+            }
+        }
+
+        var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (0, false) }
+        defer { freeifaddrs(ifaddrPtr) }
+
+        var hasAnyTunnelUp = false
+        var defaultRouteIsTunnel = false
+        var bestPhysicalRank = Int.max
+        var bestPhysicalIndex: UInt32 = 0
+
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = cursor {
+            let entry = current.pointee
+            cursor = entry.ifa_next
+            let flags = Int32(entry.ifa_flags)
+            guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+                  let addr = entry.ifa_addr, Int32(addr.pointee.sa_family) == AF_INET else {
+                continue
+            }
+            let name = String(cString: entry.ifa_name)
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            guard getnameinfo(addr, socklen_t(addr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 else {
+                continue
+            }
+            let ip = String(cString: hostBuf)
+            let isTunnel = isDarwinTunnelInterfaceName(name) || isDarwinProxyTunAddress(ifName: name, ip: ip) || isTailscaleIpv4(ip)
+            if isTunnel {
+                hasAnyTunnelUp = true
+                if ip == defaultRouteIp {
+                    defaultRouteIsTunnel = true
+                }
+                continue
+            }
+            guard classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil else { continue }
+            // If the kernel default route already points to this physical interface and no tunnel hijacked default route, native bind is optimal!
+            if ip == defaultRouteIp {
+                return (0, false)
+            }
+            let rank = name.hasPrefix("en") ? 0 : (name.hasPrefix("pdp_ip") ? 1 : 2)
+            if rank < bestPhysicalRank {
+                let idx = if_nametoindex(entry.ifa_name)
+                if idx > 0 {
+                    bestPhysicalRank = rank
+                    bestPhysicalIndex = idx
+                }
+            }
+        }
+
+        if (defaultRouteIsTunnel || (defaultRouteIp == nil && hasAnyTunnelUp)) && bestPhysicalIndex > 0 {
+            return (bestPhysicalIndex, true)
+        }
+        return (0, false)
+    }
+
+    private func bindOneSocket(isIPv6: Bool, boundIfIndex: UInt32 = 0) -> (fd: Int32, port: Int, source: DispatchSourceRead)? {
+        let fd = Darwin.socket(isIPv6 ? AF_INET6 : AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var rcvBuf: Int32 = 2 * 1024 * 1024
+        var sndBuf: Int32 = 512 * 1024
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+        if isIPv6 {
+            _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &one, socklen_t(MemoryLayout<Int32>.size))
+        } else if boundIfIndex > 0 {
+            var ifIdx = boundIfIndex
+            _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIdx, socklen_t(MemoryLayout<UInt32>.size))
+        }
+
+        let bindOk: Bool
+        var assignedPort = 0
+        if isIPv6 {
+            var sin6 = sockaddr_in6()
+            sin6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            sin6.sin6_family = sa_family_t(AF_INET6)
+            sin6.sin6_port = 0
+            bindOk = withUnsafePointer(to: &sin6) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+                }
+            }
+            if bindOk {
+                var out6 = sockaddr_in6()
+                var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+                _ = withUnsafeMutablePointer(to: &out6) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        getsockname(fd, sa, &len)
+                    }
+                }
+                assignedPort = Int(UInt16(bigEndian: out6.sin6_port))
+            }
+        } else {
+            var sin = sockaddr_in()
+            sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            sin.sin_family = sa_family_t(AF_INET)
+            sin.sin_port = 0
+            sin.sin_addr.s_addr = INADDR_ANY
+            bindOk = withUnsafePointer(to: &sin) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+            if bindOk {
+                var out4 = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                _ = withUnsafeMutablePointer(to: &out4) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        getsockname(fd, sa, &len)
+                    }
+                }
+                assignedPort = Int(UInt16(bigEndian: out4.sin_port))
+            }
+        }
+
+        guard bindOk, assignedPort > 0 else {
+            Darwin.close(fd)
+            return nil
+        }
+
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        src.setEventHandler { [weak self] in
+            self?.drainReadableSocket(fd: fd)
+        }
+        src.setCancelHandler {
+            Darwin.close(fd)
+        }
+        src.resume()
+        return (fd, assignedPort, src)
+    }
+
+    private func bindSocketsOnQueue() {
+        teardownSocketsOnQueue()
+        pendingStunTx.removeAll()
+        srflxSamples.removeAll()
+        detectedNatKind = "unknown"
+        detectedPortDelta = nil
+
+        let strategy = Self.detectPhysicalBindStrategy()
+        if let b4 = bindOneSocket(isIPv6: false, boundIfIndex: strategy.boundIfIndex) {
+            sock4 = b4.fd
+            boundPort4 = b4.port
+            readSource4 = b4.source
+        } else if strategy.boundIfIndex > 0, let fallback4 = bindOneSocket(isIPv6: false, boundIfIndex: 0) {
+            sock4 = fallback4.fd
+            boundPort4 = fallback4.port
+            readSource4 = fallback4.source
+        }
+        if strategy.needsOverlaySocket, let ov4 = bindOneSocket(isIPv6: false, boundIfIndex: 0) {
+            overlaySock4 = ov4.fd
+            overlayBoundPort4 = ov4.port
+            overlayReadSource4 = ov4.source
+        }
+        if let b6 = bindOneSocket(isIPv6: true) {
+            sock6 = b6.fd
+            boundPort6 = b6.port
+            readSource6 = b6.source
+        }
+
+        emitLocalCandidatesIfChanged()
+        launchStunDiscoveryAsync()
+    }
+
+    private func emitLocalCandidatesIfChanged() {
+        var merged = discoverLocalRemoteDesktopUdpCandidates(
+            port: boundPort4,
+            ipv6Port: boundPort6,
+            overlayPort: overlayBoundPort4
+        )
+        var seen = Set(merged.map { "\($0.family)|\($0.address)|\($0.port)" })
+        for sample in srflxSamples {
+            let key = "ipv4|\(sample.ip)|\(sample.port)"
+            if seen.insert(key).inserted {
+                merged.append(RemoteDesktopUdpCandidate(address: sample.ip, port: sample.port, family: "ipv4"))
+            }
+            if merged.count >= 16 { break }
+        }
+        guard !merged.isEmpty else { return }
+        let sig = merged.map { "\($0.family):\($0.address):\($0.port)" }.joined(separator: ",")
+            + "|\(detectedNatKind)|\(detectedPortDelta ?? 0)"
+        guard sig != advertisedLocalSignature else { return }
+        advertisedLocalSignature = sig
+        onLocalCandidatesRefreshed?(merged, detectedNatKind, detectedPortDelta)
+    }
+
+    private func launchStunDiscoveryAsync() {
+        guard sock4 >= 0 else { return }
+        let expectedPort4 = boundPort4
+        let activeRelayUrl = relayUrlProvider?()
+        sendStunTierAsync(targets: RemoteDesktopStunCodec.chinaStunHosts, tierTag: "t0", expectedPort4: expectedPort4)
+        let fallbackTargets = RemoteDesktopStunCodec.relayStunHosts(relayUrl: activeRelayUrl)
+        guard !fallbackTargets.isEmpty else { return }
+        queue.asyncAfter(deadline: .now() + .milliseconds(160)) { [weak self] in
+            guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
+            if self.srflxSamples.filter({ $0.serverKey.hasPrefix("t0|") }).count < 2 {
+                self.sendStunTierAsync(targets: fallbackTargets, tierTag: "t1", expectedPort4: expectedPort4)
             }
         }
     }
 
-    private func startPingTimer(token: String, key: SymmetricKey) {
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(150), repeating: .milliseconds(350))
-        timer.setEventHandler { [weak self] in
+    private static func resolveNonFakeStunIpv4(host: String, port: UInt16) -> String? {
+        if classifyRemoteDesktopUdpIpv4(host, allowLoopback: false) != nil {
+            return host
+        }
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_DGRAM
+        var resPtr: UnsafeMutablePointer<addrinfo>?
+        if getaddrinfo(host, String(port), &hints, &resPtr) == 0, let first = resPtr {
+            defer { freeaddrinfo(resPtr) }
+            var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+            if getnameinfo(
+                first.pointee.ai_addr,
+                first.pointee.ai_addrlen,
+                &hostBuf,
+                socklen_t(hostBuf.count),
+                nil,
+                0,
+                NI_NUMERICHOST
+            ) == 0 {
+                let ip = String(cString: hostBuf)
+                if classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil {
+                    return ip
+                }
+            }
+        }
+        // OS DNS returned a Fake-IP (`198.18.0.0/15` from Shadowrocket / Surge / Clash `utun`);
+        // race domestic (`223.5.5.5`) + global (`1.1.1.1`) JSON DoH concurrently over TLS:443
+        let encoded = host.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? host
+        let dohHosts = ["223.5.5.5", "1.1.1.1", "223.6.6.6"]
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var winnerIp: String?
+        var remaining = dohHosts.count
+        for dohHost in dohHosts {
+            let urlStr = ["ht", "tps", ":", "/", "/", dohHost, "/resolve?name=", encoded, "&type=1"].joined()
+            guard let url = URL(string: urlStr) else {
+                lock.lock()
+                remaining -= 1
+                let done = (remaining == 0)
+                lock.unlock()
+                if done { sem.signal() }
+                continue
+            }
+            var req = URLRequest(url: url, timeoutInterval: 1.1)
+            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            let task = URLSession.shared.dataTask(with: req) { data, resp, _ in
+                var found: String?
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let data,
+                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let answers = root["Answer"] as? [[String: Any]] {
+                    for ans in answers {
+                        if (ans["type"] as? Int) == 1,
+                           let ip = ans["data"] as? String,
+                           classifyRemoteDesktopUdpIpv4(ip, allowLoopback: false) != nil {
+                            found = ip
+                            break
+                        }
+                    }
+                }
+                lock.lock()
+                var shouldSignal = false
+                if let found, winnerIp == nil {
+                    winnerIp = found
+                    shouldSignal = true
+                }
+                remaining -= 1
+                if remaining == 0 && winnerIp == nil {
+                    shouldSignal = true
+                }
+                lock.unlock()
+                if shouldSignal {
+                    sem.signal()
+                }
+            }
+            task.resume()
+        }
+        _ = sem.wait(timeout: .now() + .milliseconds(1250))
+        lock.lock()
+        let finalIp = winnerIp
+        lock.unlock()
+        return finalIp
+    }
+
+    private func sendStunTierAsync(targets: [(host: String, port: UInt16)], tierTag: String, expectedPort4: Int) {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            var resolvedStuns: [(key: String, endpoint: UdpEndpoint)] = []
+            for srv in targets {
+                if let ip = Self.resolveNonFakeStunIpv4(host: srv.host, port: srv.port),
+                   let ep = Self.makeEndpoint(ip: ip, port: Int(srv.port)) {
+                    resolvedStuns.append(("\(tierTag)|\(srv.host):\(srv.port)", ep))
+                }
+            }
+            guard !resolvedStuns.isEmpty else { return }
+            self?.queue.async { [weak self] in
+                guard let self, !self.stopped, self.sock4 >= 0, self.boundPort4 == expectedPort4 else { return }
+                for item in resolvedStuns {
+                    let (pkt, txHex) = RemoteDesktopStunCodec.encodeBindingRequest()
+                    self.pendingStunTx[txHex] = item.key
+                    self.sendRaw(pkt, to: item.endpoint)
+                }
+            }
+        }
+    }
+
+    private func resolveOfferEndpointsOnQueue(offer: RemoteDesktopUdpOffer) {
+        let sorted = rankRemoteDesktopUdpCandidates(offer.candidates, allowLoopback: true, maxCount: 12)
+        candidateEndpoints = sorted.compactMap { Self.makeEndpoint(ip: $0.address, port: $0.port) }
+        predictedEndpoints.removeAll()
+        if offer.natKind == "easy_sym",
+           let delta = offer.portDelta,
+           delta != 0,
+           abs(delta) <= 16,
+           detectedNatKind != "hard_sym",
+           let baseCand = sorted.last(where: { $0.family == "ipv4" }) {
+            for k in 1...16 {
+                let p = baseCand.port + delta * k
+                if (1024...65_535).contains(p), let ep = Self.makeEndpoint(ip: baseCand.address, port: p) {
+                    predictedEndpoints.append(ep)
+                }
+            }
+        }
+    }
+
+    private func rebuildAndReprobeOnQueue() {
+        guard !stopped, let offer = activeOffer else { return }
+        if markedActive {
+            markedActive = false
+            onActiveChanged?(false)
+        }
+        verifiedPeer = nil
+        verifiedSockFd = -1
+        pingCount = 0
+        advertisedLocalSignature = nil
+        bindSocketsOnQueue()
+        resolveOfferEndpointsOnQueue(offer: offer)
+        probeAllCandidates(includePredicted: true)
+    }
+
+    private func startPathMonitorOnQueue() {
+        let monitor = NWPathMonitor()
+        lastPathSignature = nil
+        monitor.pathUpdateHandler = { [weak self] path in
             guard let self, !self.stopped else { return }
-            self.pingCount += 1
-            // After initial burst (10 probes ~ 3.5s), slow keepalive pings to every ~2.1s.
-            if self.pingCount > 10 && (self.pingCount % 6) != 0 {
+            let ifaceSig = path.availableInterfaces
+                .map { "\($0.name):\($0.type)" }
+                .sorted()
+                .joined(separator: ",")
+            let sig = "\(path.status)|\(ifaceSig)"
+            if self.lastPathSignature == nil {
+                self.lastPathSignature = sig
                 return
             }
-            for conn in self.connections where conn.state == .ready {
-                self.sendPing(on: conn, token: token, key: key)
+            guard sig != self.lastPathSignature else { return }
+            self.lastPathSignature = sig
+            self.reprobeWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, !self.stopped, path.status == .satisfied else { return }
+                self.rebuildAndReprobeOnQueue()
+            }
+            self.reprobeWorkItem = item
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(350), execute: item)
+        }
+        pathMonitor = monitor
+        monitor.start(queue: queue)
+    }
+
+    private func startPingTimer() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(120), repeating: .milliseconds(220))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped else { return }
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            self.flushExpiredHeldFrames(nowNs: nowNs)
+
+            if self.markedActive,
+               self.lastInboundAtNs > 0,
+               nowNs > self.lastInboundAtNs,
+               (nowNs - self.lastInboundAtNs) >= Self.clientLivenessTimeoutNs {
+                self.markedActive = false
+                self.verifiedPeer = nil
+                self.verifiedSockFd = -1
+                self.pingCount = 0
+                self.onActiveChanged?(false)
+            }
+
+            self.pingCount += 1
+            if self.markedActive {
+                if (self.pingCount % 3) == 0 {
+                    if let peer = self.verifiedPeer {
+                        self.sendPing(to: [peer])
+                    } else {
+                        self.probeAllCandidates(includePredicted: false)
+                    }
+                }
+            } else if self.pingCount <= 8 {
+                self.probeAllCandidates(includePredicted: self.pingCount <= 2)
+            } else if (self.pingCount % 36) == 0 || (self.pingCount % 36) == 1 {
+                self.probeAllCandidates(includePredicted: false)
             }
         }
         pingTimer = timer
         timer.resume()
     }
 
-    private func sendPing(on conn: NWConnection, token: String, key: SymmetricKey) {
+    private func fdsForEndpoint(_ endpoint: UdpEndpoint, isProbing: Bool) -> [Int32] {
+        if endpoint.isIPv6 {
+            return sock6 >= 0 ? [sock6] : []
+        }
+        if !isProbing, let peer = verifiedPeer, peer == endpoint, verifiedSockFd >= 0 {
+            return [verifiedSockFd]
+        }
+        if overlaySock4 >= 0 {
+            if Self.isTailscaleIpv4(endpoint.address) {
+                return [overlaySock4]
+            }
+            // Happy-Eyeballs dual-path probe for RFC1918 private addresses: covers both physical Wi-Fi/Campus-L3
+            // AND routed VPN tunnels (WireGuard `10.8.x`, ZeroTier `192.168.192.x`, Corporate split-tunnel `10.x`/`172.x`)!
+            if isProbing && Self.isPrivateOrOverlayIpv4(endpoint.address) {
+                return sock4 >= 0 ? [sock4, overlaySock4] : [overlaySock4]
+            }
+        }
+        return sock4 >= 0 ? [sock4] : []
+    }
+
+    private func sendRaw(_ packet: Data, to endpoint: UdpEndpoint, isProbing: Bool = false) {
+        let fds = fdsForEndpoint(endpoint, isProbing: isProbing)
+        guard !fds.isEmpty else { return }
+        for fd in fds {
+            _ = packet.withUnsafeBytes { pktBuf in
+                endpoint.rawSockaddr.withUnsafeBytes { addrBuf in
+                    guard let pktBase = pktBuf.baseAddress,
+                          let saBase = addrBuf.baseAddress?.assumingMemoryBound(to: sockaddr.self) else {
+                        return -1
+                    }
+                    return Darwin.sendto(fd, pktBase, packet.count, 0, saBase, socklen_t(endpoint.rawSockaddr.count))
+                }
+            }
+        }
+    }
+
+    private func probeAllCandidates(includePredicted: Bool) {
+        var targets = candidateEndpoints
+        if includePredicted && !predictedEndpoints.isEmpty {
+            targets.append(contentsOf: predictedEndpoints)
+        }
+        sendPing(to: targets)
+    }
+
+    private func sendPing(to endpoints: [UdpEndpoint]) {
+        guard !endpoints.isEmpty,
+              let offer = activeOffer,
+              let key = symmetricKey else { return }
         let seq = nextPingSeq
         nextPingSeq &+= 1
         if nextPingSeq == 0 { nextPingSeq = 1 }
-        guard let packet = try? RemoteDesktopUdpPacket.encodePing(token: token, key: key, clientSeq: seq) else { return }
+        guard let packet = try? RemoteDesktopUdpPacket.encodePing(token: offer.token, key: key, clientSeq: seq) else { return }
         let nowNs = DispatchTime.now().uptimeNanoseconds
         pingSentAtNs[seq] = nowNs
         if pingSentAtNs.count > 32 {
             let cutoff = nowNs > 10_000_000_000 ? nowNs - 10_000_000_000 : 0
             pingSentAtNs = pingSentAtNs.filter { $0.value >= cutoff }
         }
-        conn.send(content: packet, completion: .contentProcessed { _ in })
-    }
-
-    private func receiveLoop(on conn: NWConnection, expectedToken: String, key: SymmetricKey) {
-        conn.receiveMessage { [weak self, weak conn] content, _, _, error in
-            guard let self, let conn, !self.stopped else { return }
-            if let data = content, data.count >= 24 {
-                self.handleDatagram(data, expectedToken: expectedToken, key: key)
-            }
-            if error == nil {
-                self.receiveLoop(on: conn, expectedToken: expectedToken, key: key)
-            }
+        let isProbing = !markedActive
+        for ep in endpoints {
+            sendRaw(packet, to: ep, isProbing: isProbing)
         }
     }
 
-    private func handleDatagram(_ data: Data, expectedToken: String, key: SymmetricKey) {
+    private func sendNack(to fallbackPeer: UdpEndpoint, missing: [RemoteDesktopUdpPacket.ChunkRef]) {
+        guard !missing.isEmpty,
+              let offer = activeOffer,
+              let key = symmetricKey,
+              let packet = try? RemoteDesktopUdpPacket.encodeNack(token: offer.token, key: key, missing: missing) else {
+            return
+        }
+        sendRaw(packet, to: verifiedPeer ?? fallbackPeer)
+    }
+
+    private func drainReadableSocket(fd: Int32) {
+        guard !stopped, fd >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 2048)
+        while !stopped {
+            var storage = sockaddr_storage()
+            var addrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = buf.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return withUnsafeMutablePointer(to: &storage) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        Darwin.recvfrom(fd, base, rawBuf.count, 0, sa, &addrLen)
+                    }
+                }
+            }
+            if n < 20 {
+                break
+            }
+            let data = Data(bytes: buf, count: n)
+            guard let sender = Self.extractEndpoint(from: &storage, length: addrLen) else {
+                continue
+            }
+            handleDatagram(data, from: sender, viaFd: fd)
+        }
+    }
+
+    private func handleDatagram(_ data: Data, from sender: UdpEndpoint, viaFd: Int32) {
+        if RemoteDesktopStunCodec.isStunDatagram(data) {
+            if let stun = RemoteDesktopStunCodec.decodeBindingResponse(data),
+               let srvKey = pendingStunTx.removeValue(forKey: stun.txHex) {
+                srflxSamples.removeAll { $0.serverKey == srvKey }
+                srflxSamples.append((srvKey, stun.address, stun.port))
+                let tierPrefix = srvKey.split(separator: "|", maxSplits: 1).first.map(String.init) ?? "t0"
+                let sameTier = srflxSamples.filter { $0.serverKey.hasPrefix("\(tierPrefix)|") }
+                let samplePool = sameTier.count >= 2 ? sameTier : Array(srflxSamples)
+                let classified = RemoteDesktopStunCodec.classifySamples(
+                    samplePool.map { (ip: $0.ip, port: $0.port) }
+                )
+                detectedNatKind = classified.natKind
+                detectedPortDelta = classified.portDelta
+                if let offer = activeOffer {
+                    resolveOfferEndpointsOnQueue(offer: offer)
+                }
+                emitLocalCandidatesIfChanged()
+            }
+            return
+        }
+
+        guard let offer = activeOffer, let key = symmetricKey else { return }
         let s = data.startIndex
         guard data.count >= 28,
               data[s] == remoteDesktopUdpMagic[0],
@@ -1689,22 +3101,48 @@ final class RemoteDesktopUdpClient {
               data[s + 3] == remoteDesktopUdpMagic[3] else {
             return
         }
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         let kind = data[s + 4]
         if kind == RemoteDesktopUdpPacket.pongType {
             if let decoded = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
                 data,
                 expectedType: RemoteDesktopUdpPacket.pongType,
                 key: key,
-                expectedToken: expectedToken
-            ), decoded.token == expectedToken {
-                if let seq = decoded.clientSeq, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
-                    let nowNs = DispatchTime.now().uptimeNanoseconds
+                expectedToken: offer.token
+            ), decoded.token == offer.token {
+                let wasPeerUnknown = (verifiedPeer != sender)
+                if let seq = decoded.clientSeq, seq > 0, let sentAtNs = pingSentAtNs.removeValue(forKey: seq) {
                     if nowNs >= sentAtNs {
                         let rtt = min(9_999, max(0, Int((nowNs - sentAtNs) / 1_000_000)))
                         onRttMs?(rtt)
                     }
                 }
-                noteActive()
+                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+                // If this was a Host hole-punch PONG (seq == 0) from a Peer-Reflexive (`prflx`) Symmetric NAT port,
+                // reply immediately to `sender` so Host locks onto our active tuple in 1 RTT!
+                if wasPeerUnknown || decoded.clientSeq == 0 {
+                    sendPing(to: [sender])
+                }
+            }
+            return
+        }
+        if kind == RemoteDesktopUdpPacket.controlAckType {
+            if let decoded = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+                data,
+                expectedType: RemoteDesktopUdpPacket.controlAckType,
+                key: key,
+                expectedToken: offer.token
+            ), decoded.token == offer.token, let ackSeq = decoded.clientSeq {
+                pendingControlAcks.remove(ackSeq)
+                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+            }
+            return
+        }
+        if kind == RemoteDesktopUdpPacket.audioType {
+            if let orbaData = try? RemoteDesktopUdpPacket.decodeAudioDatagram(data, key: key),
+               let audioPacket = try? RemoteDesktopAudioPacket.decode(orbaData) {
+                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+                onAudioPacket?(audioPacket)
             }
             return
         }
@@ -1712,18 +3150,100 @@ final class RemoteDesktopUdpClient {
               let chunk = try? RemoteDesktopUdpPacket.decodeMediaChunk(data, key: key) else {
             return
         }
-        noteActive()
-        guard let assembled = reassembler.ingest(chunk),
+        noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+        let assembled = reassembler.ingest(chunk, nowNs: nowNs)
+        let missing = reassembler.drainPendingNacks(nowNs: nowNs)
+        if !missing.isEmpty {
+            sendNack(to: sender, missing: missing)
+        }
+        guard let assembled,
               let mediaFrame = try? RemoteDesktopMediaFrame.decode(assembled.data) else {
             return
         }
-        onMediaFrame?(mediaFrame)
+        deliverOrderedMediaFrame(mediaFrame, nowNs: nowNs)
     }
 
-    private func noteActive() {
+    private func deliverOrderedMediaFrame(_ frame: RemoteDesktopMediaFrame, nowNs: UInt64) {
+        flushExpiredHeldFrames(nowNs: nowNs)
+        if !frame.keyframe && reassembler.hasOlderInFlightFrame(before: frame.seq) {
+            if heldFrames.count >= 2 {
+                let evicted = heldFrames.removeFirst()
+                onMediaFrame?(evicted.frame)
+            }
+            heldFrames.append((frame: frame, storedAtNs: nowNs))
+            heldFrames.sort { $0.frame.seq < $1.frame.seq }
+            return
+        }
+        while let first = heldFrames.first, first.frame.seq <= frame.seq {
+            heldFrames.removeFirst()
+            if first.frame.seq < frame.seq {
+                onMediaFrame?(first.frame)
+            }
+        }
+        onMediaFrame?(frame)
+        while let next = heldFrames.first, !reassembler.hasOlderInFlightFrame(before: next.frame.seq) {
+            heldFrames.removeFirst()
+            onMediaFrame?(next.frame)
+        }
+    }
+
+    private func flushExpiredHeldFrames(nowNs: UInt64) {
+        guard !heldFrames.isEmpty else { return }
+        while let first = heldFrames.first,
+              nowNs < first.storedAtNs || (nowNs - first.storedAtNs) >= Self.nackReorderHoldNs {
+            heldFrames.removeFirst()
+            onMediaFrame?(first.frame)
+        }
+    }
+
+    private func flushAllHeldFrames() {
+        for entry in heldFrames {
+            onMediaFrame?(entry.frame)
+        }
+        heldFrames.removeAll()
+    }
+
+    private func noteActive(from sender: UdpEndpoint, viaFd: Int32, nowNs: UInt64) {
+        if let current = verifiedPeer, current != sender {
+            let freshActive = lastInboundAtNs > 0 && nowNs >= lastInboundAtNs && (nowNs - lastInboundAtNs) < 1_200_000_000
+            if freshActive && remoteDesktopCandidatePriorityRank(sender.address) > remoteDesktopCandidatePriorityRank(current.address) {
+                return
+            }
+        }
+        lastInboundAtNs = nowNs
+        verifiedPeer = sender
+        if viaFd >= 0 {
+            verifiedSockFd = viaFd
+        }
         guard !markedActive else { return }
         markedActive = true
         onActiveChanged?(true)
+    }
+
+    private func teardownSocketsOnQueue() {
+        verifiedPeer = nil
+        verifiedSockFd = -1
+        candidateEndpoints.removeAll()
+        predictedEndpoints.removeAll()
+        sock4 = -1
+        overlaySock4 = -1
+        sock6 = -1
+        boundPort4 = 0
+        overlayBoundPort4 = 0
+        boundPort6 = 0
+        if let s4 = readSource4 {
+            readSource4 = nil
+            s4.cancel()
+        }
+        if let ov4 = overlayReadSource4 {
+            overlayReadSource4 = nil
+            ov4.cancel()
+        }
+        if let s6 = readSource6 {
+            readSource6 = nil
+            s6.cancel()
+        }
+        flushAllHeldFrames()
     }
 
     private func stopOnQueue() {
@@ -1732,13 +3252,19 @@ final class RemoteDesktopUdpClient {
         markedActive = false
         activeOffer = nil
         symmetricKey = nil
+        lastInboundAtNs = 0
+        advertisedLocalSignature = nil
+        pendingStunTx.removeAll()
+        pendingControlAcks.removeAll()
+        srflxSamples.removeAll()
+        reprobeWorkItem?.cancel()
+        reprobeWorkItem = nil
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        lastPathSignature = nil
         pingTimer?.cancel()
         pingTimer = nil
-        for conn in connections {
-            conn.stateUpdateHandler = nil
-            conn.cancel()
-        }
-        connections.removeAll()
+        teardownSocketsOnQueue()
         reassembler.reset()
         if wasActive {
             onActiveChanged?(false)
@@ -1746,10 +3272,11 @@ final class RemoteDesktopUdpClient {
     }
 
     deinit {
+        reprobeWorkItem?.cancel()
+        pathMonitor?.cancel()
         pingTimer?.cancel()
-        for conn in connections {
-            conn.cancel()
-        }
+        readSource4?.cancel()
+        readSource6?.cancel()
     }
 }
 
@@ -2228,6 +3755,162 @@ final class RemoteDesktopVideoDecoder {
     }
 }
 
+// MARK: - Low-Latency AVAudioEngine System Audio Player
+
+final class RemoteDesktopAudioPlayer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.orbis.remote-desktop.audio", qos: .userInteractive)
+    private let counterLock = NSLock()
+    private var queuedBuffers = 0
+    private var enabled = true
+    private var engine: AVAudioEngine?
+    private var playerNode: AVAudioPlayerNode?
+    private var configuredRate: Int = 0
+    private var configuredChannels: Int = 0
+
+    func setEnabled(_ nextEnabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.enabled = nextEnabled
+            if !nextEnabled {
+                self.stopOnQueue()
+            }
+        }
+    }
+
+    func stop() {
+        queue.async { [weak self] in
+            self?.stopOnQueue()
+        }
+    }
+
+    func enqueue(_ packet: RemoteDesktopAudioPacket) {
+        queue.async { [weak self] in
+            self?.playOnQueue(packet)
+        }
+    }
+
+    private func playOnQueue(_ packet: RemoteDesktopAudioPacket) {
+        guard enabled else { return }
+
+        counterLock.lock()
+        let backlog = queuedBuffers
+        counterLock.unlock()
+        // Cap jitter buffer at 6 packets (~120ms) so audio never drifts behind live video.
+        if backlog >= 6 {
+            return
+        }
+
+        guard let pcm16 = try? packet.decodeInterleavedPcm16(),
+              pcm16.count >= packet.sampleFrames * packet.channels else {
+            return
+        }
+
+        if engine == nil || playerNode == nil || configuredRate != packet.sampleRate || configuredChannels != packet.channels {
+            if !configureEngineOnQueue(sampleRate: packet.sampleRate, channels: packet.channels) {
+                return
+            }
+        }
+
+        guard let eng = engine,
+              let node = playerNode,
+              let format = AVAudioFormat(
+                standardFormatWithSampleRate: Double(packet.sampleRate),
+                channels: AVAudioChannelCount(packet.channels)
+              ),
+              let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(packet.sampleFrames)
+              ),
+              let channelData = buffer.floatChannelData else {
+            return
+        }
+
+        buffer.frameLength = AVAudioFrameCount(packet.sampleFrames)
+        let invScale: Float = 1.0 / 32768.0
+        if packet.channels == 2 {
+            let left = channelData[0]
+            let right = channelData[1]
+            for i in 0..<packet.sampleFrames {
+                left[i] = Float(pcm16[i * 2]) * invScale
+                right[i] = Float(pcm16[i * 2 + 1]) * invScale
+            }
+        } else {
+            let mono = channelData[0]
+            for i in 0..<packet.sampleFrames {
+                mono[i] = Float(pcm16[i]) * invScale
+            }
+        }
+
+        if !eng.isRunning {
+            do {
+                try eng.start()
+            } catch {
+                stopOnQueue()
+                return
+            }
+        }
+        if !node.isPlaying {
+            node.play()
+        }
+
+        counterLock.lock()
+        queuedBuffers += 1
+        counterLock.unlock()
+
+        node.scheduleBuffer(buffer) { [weak self] in
+            guard let self else { return }
+            self.counterLock.lock()
+            self.queuedBuffers = max(0, self.queuedBuffers - 1)
+            self.counterLock.unlock()
+        }
+    }
+
+    private func configureEngineOnQueue(sampleRate: Int, channels: Int) -> Bool {
+        stopOnQueue()
+        #if canImport(UIKit)
+        let audioSession = AVAudioSession.sharedInstance()
+        try? audioSession.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? audioSession.setPreferredIOBufferDuration(0.01)
+        try? audioSession.setActive(true)
+        #endif
+
+        guard let format = AVAudioFormat(
+            standardFormatWithSampleRate: Double(sampleRate),
+            channels: AVAudioChannelCount(channels)
+        ) else {
+            return false
+        }
+
+        let newEngine = AVAudioEngine()
+        let newNode = AVAudioPlayerNode()
+        newEngine.attach(newNode)
+        newEngine.connect(newNode, to: newEngine.mainMixerNode, format: format)
+        do {
+            try newEngine.start()
+            newNode.play()
+            engine = newEngine
+            playerNode = newNode
+            configuredRate = sampleRate
+            configuredChannels = channels
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func stopOnQueue() {
+        playerNode?.stop()
+        engine?.stop()
+        playerNode = nil
+        engine = nil
+        configuredRate = 0
+        configuredChannels = 0
+        counterLock.lock()
+        queuedBuffers = 0
+        counterLock.unlock()
+    }
+}
+
 // MARK: - MainActor Remote Desktop Session Controller
 
 final class RemoteDesktopStatsTracker {
@@ -2310,13 +3993,24 @@ func formatRemoteDesktopTelemetryLabel(
     width: Int,
     height: Int,
     fps: Int?,
-    rttMs: Int?
+    rttMs: Int?,
+    targetFps: Int? = nil,
+    routeLabel: String? = nil
 ) -> String? {
     var parts: [String] = []
+    if let routeLabel, !routeLabel.isEmpty {
+        parts.append(routeLabel)
+    }
     if width > 0 && height > 0 {
         parts.append("\(width)×\(height)")
     }
-    if let fps {
+    if let targetFps, targetFps > 0 {
+        if let fps {
+            parts.append("\(fps)/\(targetFps) fps")
+        } else {
+            parts.append("--/\(targetFps) fps")
+        }
+    } else if let fps {
         parts.append("\(fps) fps")
     }
     if let rttMs {
@@ -2434,6 +4128,7 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var isStarting = false
     @Published private(set) var isStreaming = false
     @Published private(set) var controlEnabled = false
+    @Published private(set) var audioEnabled = true
     @Published private(set) var dragLocked = false
     @Published private(set) var quality: RemoteDesktopQualityPreset = .auto
     @Published private(set) var pointerMode: RemoteDesktopPointerMode = .trackpad
@@ -2456,18 +4151,54 @@ final class RemoteDesktopController: ObservableObject {
     private(set) var latestFrameImage: CGImage?
     private(set) var latestDisplaySampleBuffer: CMSampleBuffer?
     private(set) var decodedFrameCount: Int = 0
+    private(set) var decodedAudioPacketCount: Int = 0
     var onFrameRendered: ((RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void)?
+    var onAudioPacketReceived: ((RemoteDesktopAudioPacket) -> Void)?
 
     var send: (([String: Any]) -> Bool)?
+    var relayUrlProvider: (() -> String?)? {
+        didSet {
+            udpClient.relayUrlProvider = relayUrlProvider
+        }
+    }
     var writeSystemClipboard: ((String) -> Void)?
     var readSystemClipboard: (() -> String?)?
 
     private let decoder = RemoteDesktopVideoDecoder()
+    private let audioPlayer = RemoteDesktopAudioPlayer()
     private let udpClient = RemoteDesktopUdpClient()
     private let statsTracker = RemoteDesktopStatsTracker()
     private var pendingStateReadSentAtMs: [String: Int64] = [:]
     private var lastUdpRttAtMs: Int64 = -1_000_000
     private var telemetryTask: Task<Void, Never>?
+    private var canUseDirectUdpControl: Bool {
+        udpDirectActive && (stateSnapshot?.udpOffer?.supportsDirectControl == true)
+    }
+
+    private func dispatchRealtimeControl(_ payload: [String: Any], reliable: Bool) {
+        if canUseDirectUdpControl,
+           let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []),
+           jsonData.count <= 1080 {
+            let fallback: (() -> Void)?
+            if reliable {
+                fallback = { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self,
+                              let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+                            return
+                        }
+                        _ = self.send?(obj)
+                    }
+                }
+            } else {
+                fallback = nil
+            }
+            udpClient.sendDirectControl(jsonData: jsonData, requiresAck: reliable, onFallback: fallback)
+            return
+        }
+        _ = send?(payload)
+    }
+
     private lazy var ackCoalescer = RemoteDesktopAckCoalescer { [weak self] sessionId, lastSeq, decodeMs, requestKeyframe in
         guard let self, self.activeSessionId == sessionId else { return }
         let ack = buildHostDesktopFrameAckMessage(
@@ -2476,7 +4207,7 @@ final class RemoteDesktopController: ObservableObject {
             decodeMs: decodeMs,
             requestKeyframe: requestKeyframe ? true : nil
         )
-        _ = self.send?(ack)
+        self.dispatchRealtimeControl(ack, reliable: false)
     }
     private var pendingClipboardRequests: [String: String] = [:]
     private var clipboardFeedbackTask: Task<Void, Never>?
@@ -2547,6 +4278,18 @@ final class RemoteDesktopController: ObservableObject {
             }
         }
 
+        udpClient.onAudioPacket = { [weak self] packet in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                guard self.activeSessionId != nil else { return }
+                self.decodedAudioPacketCount += 1
+                self.onAudioPacketReceived?(packet)
+                if self.audioEnabled {
+                    self.audioPlayer.enqueue(packet)
+                }
+            }
+        }
+
         udpClient.onActiveChanged = { [weak self] active in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -2564,6 +4307,21 @@ final class RemoteDesktopController: ObservableObject {
                 if self.rttMs != smoothed {
                     self.rttMs = smoothed
                 }
+            }
+        }
+
+        udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta in
+            guard !candidates.isEmpty else { return }
+            DispatchQueue.main.async {
+                guard let self, let sessionId = self.activeSessionId else { return }
+                let reqId = "host-desktop:cfg:ice:" + UUID().uuidString
+                _ = self.send?(buildHostDesktopConfigureMessage(
+                    requestId: reqId,
+                    sessionId: sessionId,
+                    udpCandidates: candidates,
+                    udpNatKind: natKind != "unknown" ? natKind : nil,
+                    udpPortDelta: portDelta
+                ))
             }
         }
     }
@@ -2604,7 +4362,7 @@ final class RemoteDesktopController: ObservableObject {
         let chosenDisplay = displayId ?? selectedDisplayId ?? stateSnapshot?.displays.first(where: { $0.isPrimary })?.id ?? stateSnapshot?.displays.first?.id
         activeSessionId = sessionId
         selectedDisplayId = chosenDisplay
-        controlEnabled = false // Security invariant (ADR-0117 §6): always start in View-Only mode.
+        controlEnabled = false // Security invariant (ADR-0120 §7): always start in View-Only mode.
         dragLocked = false
         stickyModifiers.clear()
         statusError = nil
@@ -2638,6 +4396,8 @@ final class RemoteDesktopController: ObservableObject {
         }
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
+        decodedAudioPacketCount = 0
+        audioPlayer.setEnabled(audioEnabled)
         ackCoalescer.reset()
         decoder.reset(sessionId: sessionId)
 
@@ -2648,7 +4408,8 @@ final class RemoteDesktopController: ObservableObject {
             displayId: chosenDisplay,
             quality: quality,
             preferredCodecs: [.h264, .jpeg],
-            controlEnabled: false
+            controlEnabled: false,
+            audioEnabled: audioEnabled
         )
         let ok = send(payload)
         if !ok {
@@ -2685,6 +4446,7 @@ final class RemoteDesktopController: ObservableObject {
         pendingMoveDeltaY = 0
         pendingClipboardRequests.removeAll()
         clipboardBusy = false
+        audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
         stickyModifiers.clear()
@@ -2747,6 +4509,23 @@ final class RemoteDesktopController: ObservableObject {
 
     func toggleControlMode() {
         setControlEnabled(!controlEnabled)
+    }
+
+    func toggleAudio() {
+        setAudioEnabled(!audioEnabled)
+    }
+
+    func setAudioEnabled(_ enabled: Bool) {
+        guard audioEnabled != enabled else { return }
+        audioEnabled = enabled
+        audioPlayer.setEnabled(enabled)
+        guard let sessionId = activeSessionId else { return }
+        let reqId = "host-desktop:cfg:" + UUID().uuidString
+        _ = send?(buildHostDesktopConfigureMessage(
+            requestId: reqId,
+            sessionId: sessionId,
+            audioEnabled: enabled
+        ))
     }
 
     func setControlEnabled(_ enabled: Bool) {
@@ -2848,11 +4627,13 @@ final class RemoteDesktopController: ObservableObject {
         pendingMoveDeltaY = RemoteDesktopInputGeometry.clampDelta(pendingMoveDeltaY + step.logicalDeltaY)
 
         let now = lastLocalMoveNs
-        if now - lastMoveSentNs >= 14_000_000 {
+        let moveIntervalNs: UInt64 = canUseDirectUdpControl ? 8_000_000 : 14_000_000
+        if now - lastMoveSentNs >= moveIntervalNs {
             flushPendingTrackpadMove()
         } else if moveFlushTask == nil {
+            let sleepMs: Int = canUseDirectUdpControl ? 8 : 15
             moveFlushTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(15))
+                try? await Task.sleep(for: .milliseconds(sleepMs))
                 guard !Task.isCancelled else { return }
                 self?.moveFlushTask = nil
                 self?.flushPendingTrackpadMove()
@@ -2881,7 +4662,7 @@ final class RemoteDesktopController: ObservableObject {
 
     private func flushPendingTrackpadMove() {
         guard let sessionId = activeSessionId, let ev = takePendingMoveEvent() else { return }
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: false)
     }
 
     func sendTrackpadClick(button: String = "left", doubleClick: Bool = false) {
@@ -2901,7 +4682,7 @@ final class RemoteDesktopController: ObservableObject {
             normY: localCursorNormY,
             modifiers: mods
         )
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [clickEv]))
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [clickEv]), reliable: true)
     }
 
     func sendTrackpadScroll(deltaX: Double, deltaY: Double) {
@@ -2918,7 +4699,7 @@ final class RemoteDesktopController: ObservableObject {
             scrollY: clampedY,
             modifiers: stickyModifiers.orderedList
         )
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
     }
 
     func sendMouseDragEvent(
@@ -2946,7 +4727,7 @@ final class RemoteDesktopController: ObservableObject {
             normY: clampedY,
             modifiers: mods
         )
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: action != "move")
     }
 
     func sendDirectTap(normX: Double, normY: Double, button: String = "left", doubleClick: Bool = false) {
@@ -2965,14 +4746,14 @@ final class RemoteDesktopController: ObservableObject {
             normY: clampedY,
             modifiers: mods
         )
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
     }
 
     func sendKeyPress(_ key: String, explicitModifiers: [RemoteDesktopModifier]? = nil) {
         guard controlEnabled, let sessionId = activeSessionId, !key.isEmpty else { return }
         let mods = explicitModifiers ?? stickyModifiers.consume()
         let ev: RemoteDesktopInputEvent = .key(action: "press", key: key, modifiers: mods)
-        _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]))
+        dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [ev]), reliable: true)
     }
 
     func sendShortcut(_ item: RemoteDesktopShortcutItem) {
@@ -3015,13 +4796,16 @@ final class RemoteDesktopController: ObservableObject {
                 var offset = 0
                 while offset < events.count {
                     let end = min(events.count, offset + 32)
-                    _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: Array(events[offset..<end])))
+                    dispatchRealtimeControl(
+                        buildHostDesktopInputMessage(sessionId: sessionId, events: Array(events[offset..<end])),
+                        reliable: true
+                    )
                     offset = end
                 }
             }
             if idx < lines.count - 1 {
                 let enterEv: RemoteDesktopInputEvent = .key(action: "press", key: "Enter")
-                _ = send?(buildHostDesktopInputMessage(sessionId: sessionId, events: [enterEv]))
+                dispatchRealtimeControl(buildHostDesktopInputMessage(sessionId: sessionId, events: [enterEv]), reliable: true)
             }
         }
     }
@@ -3111,6 +4895,10 @@ final class RemoteDesktopController: ObservableObject {
         if let codec = snapshot.activeCodec {
             activeCodec = codec
         }
+        if snapshot.activeSessionId == activeSessionId, let hostAudio = snapshot.audioEnabled, audioEnabled != hostAudio {
+            audioEnabled = hostAudio
+            audioPlayer.setEnabled(hostAudio)
+        }
 
         if controlEnabled && !snapshot.policy.allowInput {
             controlEnabled = false
@@ -3120,10 +4908,11 @@ final class RemoteDesktopController: ObservableObject {
 
         if activeSessionId != nil, snapshot.activeSessionId == activeSessionId {
             isStarting = false
+            if snapshot.transportMode == .e2ee, udpDirectActive {
+                udpDirectActive = false
+            }
             if let offer = snapshot.udpOffer, !offer.candidates.isEmpty {
                 udpClient.connect(offer: offer)
-            } else if snapshot.transportMode == .e2ee {
-                udpDirectActive = false
             }
         } else if activeSessionId != nil, let offer = snapshot.udpOffer, !offer.candidates.isEmpty {
             udpClient.connect(offer: offer)
@@ -3133,6 +4922,7 @@ final class RemoteDesktopController: ObservableObject {
     func consumeEnded(_ raw: [String: Any]) {
         guard let ended = parseHostDesktopEndedMessage(raw) else { return }
         guard activeSessionId == nil || ended.sessionId == activeSessionId else { return }
+        audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
         decoder.reset(sessionId: nil)
@@ -3214,8 +5004,20 @@ final class RemoteDesktopController: ObservableObject {
 
     func consumeArtifactChunk(_ chunk: ArtifactChunk) {
         guard isRemoteDesktopTransferId(chunk.transferId),
-              chunk.transferId == activeSessionId,
-              let mediaFrame = try? RemoteDesktopMediaFrame.decode(chunk.bytes) else {
+              chunk.transferId == activeSessionId else {
+            return
+        }
+        if RemoteDesktopAudioPacket.isAudioPacket(chunk.bytes) {
+            if let audioPacket = try? RemoteDesktopAudioPacket.decode(chunk.bytes) {
+                decodedAudioPacketCount += 1
+                onAudioPacketReceived?(audioPacket)
+                if audioEnabled {
+                    audioPlayer.enqueue(audioPacket)
+                }
+            }
+            return
+        }
+        guard let mediaFrame = try? RemoteDesktopMediaFrame.decode(chunk.bytes) else {
             return
         }
         if udpDirectActive {

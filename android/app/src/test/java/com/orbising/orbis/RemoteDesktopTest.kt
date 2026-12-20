@@ -332,6 +332,7 @@ class RemoteDesktopTest {
                             family = "ipv4",
                         ),
                     ),
+                    supportsDirectControl = true,
                 ),
             )
 
@@ -357,6 +358,38 @@ class RemoteDesktopTest {
             assertTrue(activeLatch.await(3, TimeUnit.SECONDS))
             assertTrue(frameLatch.await(3, TimeUnit.SECONDS))
             assertEquals(expectedFrame, receivedFrame.get())
+
+            // Verify direct UDP input packet (kind=6) + reliable ACK (kind=7) over active loopback socket
+            assertTrue(client.canSendDirectControl())
+            val inputPayload = buildHostDesktopInputPayload(
+                sessionId = "orbis-desktop:udp-input-test",
+                events = listOf(
+                    RemoteDesktopInputEvent.Mouse(
+                        action = "click",
+                        button = "left",
+                        normX = 420.0,
+                        normY = 640.0,
+                    ),
+                ),
+            )
+            assertTrue(client.sendDirectControl(inputPayload, requiresAck = true))
+            var gotDirectCtrl: OrbuDecodedPacket.DirectControl? = null
+            hostSocket.soTimeout = 1_500
+            for (attempt in 1..4) {
+                val ctrlBuf = ByteArray(1500)
+                val ctrlPkt = DatagramPacket(ctrlBuf, ctrlBuf.size)
+                hostSocket.receive(ctrlPkt)
+                val dec = decodeOrbuPacket(sessionKey, ctrlPkt.data, ctrlPkt.length)
+                if (dec is OrbuDecodedPacket.DirectControl) {
+                    gotDirectCtrl = dec
+                    val seqBytes = dec.plaintext.copyOfRange(0, tokenBytes.size + 4)
+                    val ackPkt = encodeOrbuControlPacket(ORBU_KIND_CONTROL_ACK, sessionKey, seqBytes)
+                    hostSocket.send(DatagramPacket(ackPkt, ackPkt.size, ctrlPkt.socketAddress))
+                    break
+                }
+            }
+            assertNotNull(gotDirectCtrl)
+            assertEquals(ORBU_CONTROL_FLAG_REQUIRES_ACK, gotDirectCtrl!!.flags)
         } finally {
             client.close()
             hostSocket.close()
@@ -1035,6 +1068,198 @@ class RemoteDesktopTest {
         assertEquals("1920×1080 · 30 fps", formatRemoteDesktopTelemetryLabel(1920, 1080, 30, null))
         assertEquals("1440×900", formatRemoteDesktopTelemetryLabel(1440, 900, null, null))
         assertEquals(null, formatRemoteDesktopTelemetryLabel(0, 0, null, null))
+        assertEquals(
+            "中继 · 1600×1000 · 30/30 fps · 24 ms",
+            formatRemoteDesktopTelemetryLabel(1600, 1000, 30, 24, targetFps = 30, routeLabel = "中继"),
+        )
+        assertEquals(
+            "直连 · 2560×1600 · 60/60 fps · 8 ms",
+            formatRemoteDesktopTelemetryLabel(2560, 1600, 60, 8, targetFps = 60, routeLabel = "直连"),
+        )
+        assertEquals(
+            "中继 · 1600×1000 · --/30 fps",
+            formatRemoteDesktopTelemetryLabel(1600, 1000, null, null, targetFps = 30, routeLabel = "中继"),
+        )
+
+        // ORBA 16-byte audio framing, IMA ADPCM decoding, and ORBU_KIND_AUDIO AES-256-GCM datagram
+        val adpcmBytes = ByteArray(8 + 640)
+        java.nio.ByteBuffer.wrap(adpcmBytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+            putShort(0, 1200.toShort())
+            put(2, 12.toByte())
+            putShort(4, (-900).toShort())
+            put(6, 10.toByte())
+        }
+        for (i in 0 until 640) {
+            adpcmBytes[8 + i] = ((i * 13) and 0xFF).toByte()
+        }
+        val audioPacket = RemoteDesktopAudioPacket(
+            codec = "adpcm_ima",
+            channels = 2,
+            sampleRate = 32_000,
+            sampleFrames = 640,
+            seq = 42,
+            timestampMs = 12_345L,
+            data = adpcmBytes,
+        )
+        val rawOrba = encodeRemoteDesktopAudioPacket(audioPacket)
+        assertTrue(isRemoteDesktopAudioPacket(rawOrba))
+        val decodedAudio = decodeRemoteDesktopAudioPacket(rawOrba)
+        assertEquals(audioPacket, decodedAudio)
+        val pcm16 = decodeAudioPacketPcm16(decodedAudio)
+        assertEquals(640 * 2, pcm16.size)
+
+        val sessionKey = ByteArray(32) { 0x37.toByte() }
+        val udpAudioDatagram = encodeOrbuAudioPacket(sessionKey, rawOrba)
+        val openedUdp = decodeOrbuPacket(sessionKey, udpAudioDatagram)
+        assertTrue(openedUdp is OrbuDecodedPacket.Audio)
+        assertTrue((openedUdp as OrbuDecodedPacket.Audio).orbaPayload.contentEquals(rawOrba))
+
+        // ORBU kind=5 selective chunk NACK round-trip & live loopback retransmit recovery
+        val tokenStr = "nack_session_token_987654"
+        val tokenBytes = tokenStr.toByteArray(Charsets.UTF_8)
+        val refs = listOf(OrbuChunkRef(frameSeq = 401L, chunkIdx = 1), OrbuChunkRef(frameSeq = 401L, chunkIdx = 3))
+        val nackPkt = encodeOrbuNackPacket(sessionKey, tokenBytes, refs)
+        assertEquals(refs, decodeOrbuNackPacket(sessionKey, tokenBytes, nackPkt))
+        assertNull(decodeOrbuNackPacket(sessionKey, "wrong_token".toByteArray(Charsets.UTF_8), nackPkt))
+
+        val hostSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        hostSocket.soTimeout = 3_000
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val recoveredFrame = AtomicReference<RemoteDesktopMediaFrame?>(null)
+        val recoveredLatch = CountDownLatch(1)
+        val client = RemoteDesktopUdpClient(
+            scope = scope,
+            onUdpActive = {},
+            onMediaFrame = { f ->
+                recoveredFrame.set(f)
+                recoveredLatch.countDown()
+            },
+        )
+        try {
+            client.applyOffer(
+                RemoteDesktopUdpOffer(
+                    sessionKey = Crypto.toBase64Url(sessionKey),
+                    token = tokenStr,
+                    candidates = listOf(RemoteDesktopUdpCandidate("127.0.0.1", hostSocket.localPort, "ipv4")),
+                ),
+            )
+            val rxBuf = ByteArray(1500)
+            val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
+            hostSocket.receive(rxPkt) // initial probe
+            val clientAddr = rxPkt.socketAddress
+
+            val frame401 = RemoteDesktopMediaFrame(
+                codec = "jpeg",
+                keyframe = true,
+                width = 1600,
+                height = 1000,
+                scalePercent = 150,
+                seq = 401L,
+                timestampMs = 888L,
+                data = ByteArray(3100) { ((it * 17) and 0xFF).toByte() },
+            )
+            val dgrams = encodeOrbuMediaPackets(sessionKey, frameSeq = 401L, orbdPayload = encodeRemoteDesktopMediaFrame(frame401), maxChunkBytes = 900)
+            assertEquals(4, dgrams.size)
+            // Send chunks 0, 2, 3 (deliberately drop chunk 1!)
+            for (idx in listOf(0, 2, 3)) {
+                hostSocket.send(DatagramPacket(dgrams[idx], dgrams[idx].size, clientAddr))
+            }
+
+            // Wait for client's automatic ORBU kind=5 NACK requesting chunk 1
+            var nackedRefs: List<OrbuChunkRef>? = null
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (System.nanoTime() < deadline && nackedRefs == null) {
+                rxPkt.length = rxBuf.size
+                hostSocket.receive(rxPkt)
+                nackedRefs = decodeOrbuNackPacket(sessionKey, tokenBytes, rxPkt.data, rxPkt.length)
+            }
+            assertEquals(listOf(OrbuChunkRef(frameSeq = 401L, chunkIdx = 1)), nackedRefs)
+
+            // Retransmit ONLY chunk 1 -> client reassembles and delivers frame 401 without IDR!
+            hostSocket.send(DatagramPacket(dgrams[1], dgrams[1].size, clientAddr))
+            assertTrue(recoveredLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(frame401, recoveredFrame.get())
+        } finally {
+            client.close()
+            hostSocket.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun campusSymmetricNatPortPredictionPrflxAndStunClassification() {
+        assertEquals("cone" to null, classifyMobileStunSamples(listOf("202.112.10.5" to 42000, "202.112.10.5" to 42000)))
+        assertEquals("easy_sym" to 2, classifyMobileStunSamples(listOf("114.247.50.8" to 31000, "114.247.50.8" to 31002)))
+        assertEquals("hard_sym" to null, classifyMobileStunSamples(listOf("202.112.10.11" to 31000, "202.112.10.12" to 31000)))
+
+        val v6Ranked = rankRemoteDesktopUdpCandidates(
+            listOf(
+                RemoteDesktopUdpCandidate("fd12:3456:789a::1", 50000, "ipv6"),
+                RemoteDesktopUdpCandidate("2001:0:4136:e378::1", 50000, "ipv6"),
+                RemoteDesktopUdpCandidate("2001:da8:201:1208::88", 50000, "ipv6"),
+                RemoteDesktopUdpCandidate("fd7a:115c:a1e0::42", 50000, "ipv6"),
+            ),
+            allowLoopback = false,
+        )
+        assertEquals(listOf("fd7a:115c:a1e0::42", "2001:da8:201:1208::88"), v6Ranked.map { it.address })
+
+        // Simulate Easy-Symmetric NAT (+2 delta): Host's actual NAT pinhole is advertisedPort + 4 (k=2)
+        val shiftedHostSocket = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        shiftedHostSocket.soTimeout = 3_000
+        val advertisedPort = shiftedHostSocket.localPort - 4
+        val sessionKey = Crypto.randomBytes(32)
+        val token = "campus_android_sym_token_2026"
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val activeLatch = CountDownLatch(1)
+        val frameLatch = CountDownLatch(1)
+        val delivered = AtomicReference<RemoteDesktopMediaFrame?>(null)
+        val client = RemoteDesktopUdpClient(
+            scope = scope,
+            onUdpActive = { activeLatch.countDown() },
+            onMediaFrame = {
+                delivered.set(it)
+                frameLatch.countDown()
+            },
+        )
+        try {
+            client.applyOffer(
+                RemoteDesktopUdpOffer(
+                    sessionKey = Crypto.toBase64Url(sessionKey),
+                    token = token,
+                    candidates = listOf(RemoteDesktopUdpCandidate("127.0.0.1", advertisedPort, "ipv4")),
+                    natKind = "easy_sym",
+                    portDelta = 2,
+                ),
+            )
+            val rxBuf = ByteArray(1024)
+            val rxPkt = DatagramPacket(rxBuf, rxBuf.size)
+            shiftedHostSocket.receive(rxPkt) // Receives predicted probe at advertisedPort + 4!
+            val probe = decodeOrbuPacket(sessionKey, rxPkt.data, rxPkt.length) as? OrbuDecodedPacket.Control
+            assertNotNull(probe)
+            val pong = encodeOrbuControlPacket(ORBU_KIND_PONG, sessionKey, probe!!.plaintext)
+            shiftedHostSocket.send(DatagramPacket(pong, pong.size, rxPkt.socketAddress))
+
+            val expected = RemoteDesktopMediaFrame(
+                codec = "jpeg",
+                keyframe = true,
+                width = 1600,
+                height = 1000,
+                scalePercent = 150,
+                seq = 91L,
+                timestampMs = 555L,
+                data = ByteArray(1600) { (it and 0xFF).toByte() },
+            )
+            for (dgram in encodeOrbuMediaPackets(sessionKey, frameSeq = 91L, orbdPayload = encodeRemoteDesktopMediaFrame(expected), maxChunkBytes = 900)) {
+                shiftedHostSocket.send(DatagramPacket(dgram, dgram.size, rxPkt.socketAddress))
+            }
+            assertTrue(activeLatch.await(3, TimeUnit.SECONDS))
+            assertTrue(frameLatch.await(3, TimeUnit.SECONDS))
+            assertEquals(expected, delivered.get())
+        } finally {
+            client.close()
+            shiftedHostSocket.close()
+            scope.cancel()
+        }
     }
 
     private fun assertThrowsIllegalArg(block: () -> Unit) {

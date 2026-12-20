@@ -9,7 +9,7 @@ import UniformTypeIdentifiers
 import Testing
 @testable import OrbisCore
 
-@Suite("Remote Desktop protocol, media codec, UDP crypto, decoder and store routing (ADR-0117)")
+@Suite("Remote Desktop protocol, media codec, UDP crypto, decoder and store routing (ADR-0120)")
 @MainActor
 struct RemoteDesktopTests {
     private final class Storage: SecureStorage {
@@ -965,6 +965,45 @@ struct RemoteDesktopTests {
         #expect(formatRemoteDesktopTelemetryLabel(width: 1920, height: 1080, fps: 30, rttMs: nil) == "1920×1080 · 30 fps")
         #expect(formatRemoteDesktopTelemetryLabel(width: 1440, height: 900, fps: nil, rttMs: nil) == "1440×900")
         #expect(formatRemoteDesktopTelemetryLabel(width: 0, height: 0, fps: nil, rttMs: nil) == nil)
+        // Option 2 Dual-FPS + Path HUD format
+        #expect(formatRemoteDesktopTelemetryLabel(width: 1600, height: 1000, fps: 30, rttMs: 24, targetFps: 30, routeLabel: "中继") == "中继 · 1600×1000 · 30/30 fps · 24 ms")
+        #expect(formatRemoteDesktopTelemetryLabel(width: 2560, height: 1600, fps: 60, rttMs: 8, targetFps: 60, routeLabel: "直连") == "直连 · 2560×1600 · 60/60 fps · 8 ms")
+        #expect(formatRemoteDesktopTelemetryLabel(width: 1600, height: 1000, fps: nil, rttMs: nil, targetFps: 30, routeLabel: "中继") == "中继 · 1600×1000 · --/30 fps")
+
+        // Verify ORBA 16-byte audio framing, IMA ADPCM decoding, and ORBU kind=4 UDP audio datagram
+        var adpcmBytes = Data(repeating: 0, count: 8 + 480)
+        // Seed predictor L = 1200, stepIndex = 12; predictor R = -900, stepIndex = 10
+        let predL = Int16(1200)
+        let predR = Int16(-900)
+        adpcmBytes[0] = UInt8(truncatingIfNeeded: predL)
+        adpcmBytes[1] = UInt8(truncatingIfNeeded: predL >> 8)
+        adpcmBytes[2] = 12
+        adpcmBytes[4] = UInt8(truncatingIfNeeded: predR)
+        adpcmBytes[5] = UInt8(truncatingIfNeeded: predR >> 8)
+        adpcmBytes[6] = 10
+        for i in 0..<480 {
+            adpcmBytes[8 + i] = UInt8((i * 13) & 0xff)
+        }
+        let audioPkt = RemoteDesktopAudioPacket(
+            codec: .adpcmIma,
+            channels: 2,
+            sampleRate: 24_000,
+            sampleFrames: 480,
+            seq: 42,
+            timestampMs: 12_345,
+            data: adpcmBytes
+        )
+        let rawOrba = try audioPkt.encode()
+        #expect(RemoteDesktopAudioPacket.isAudioPacket(rawOrba))
+        let decodedAudio = try RemoteDesktopAudioPacket.decode(rawOrba)
+        #expect(decodedAudio == audioPkt)
+        let pcm16 = try decodedAudio.decodeInterleavedPcm16()
+        #expect(pcm16.count == 480 * 2)
+
+        let audioKey = SymmetricKey(data: Data(repeating: 0x37, count: 32))
+        let udpAudio = try RemoteDesktopUdpPacket.encodeAudioDatagram(orbaPayload: rawOrba, key: audioKey)
+        let openedOrba = try RemoteDesktopUdpPacket.decodeAudioDatagram(udpAudio, key: audioKey)
+        #expect(openedOrba == rawOrba)
 
         // Verify ORBU ping/pong echoes 4-byte uint32 clientSeq for RTT measurement.
         let key = SymmetricKey(data: Data(repeating: 0x42, count: 32))
@@ -982,5 +1021,216 @@ struct RemoteDesktopTests {
         )
         #expect(decoded.token == "tok-1234567890ab")
         #expect(decoded.clientSeq == 0x01020304)
+
+        // Verify ORBU kind=6 direct control & kind=7 control ACK round-trip
+        let ctrlJson = try JSONSerialization.data(withJSONObject: [
+            "type": "host.desktop.input",
+            "sessionId": "orbis-desktop:test-direct-ctrl",
+            "events": [["kind": "mouse", "action": "click", "normX": 500, "normY": 500]],
+        ])
+        let ctrlPkt = try RemoteDesktopUdpPacket.encodeDirectControl(
+            token: "tok-1234567890ab",
+            controlSeq: 77,
+            jsonData: ctrlJson,
+            requiresAck: true,
+            key: key
+        )
+        #expect(ctrlPkt[4] == RemoteDesktopUdpPacket.controlType)
+        #expect(ctrlPkt[5] == RemoteDesktopUdpPacket.controlFlagRequiresAck)
+        let ctrlAckPkt = try RemoteDesktopUdpPacket.encodePing(
+            token: "tok-1234567890ab",
+            key: key,
+            clientSeq: 77,
+            packetType: RemoteDesktopUdpPacket.controlAckType
+        )
+        let decodedCtrlAck = try RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+            ctrlAckPkt,
+            expectedType: RemoteDesktopUdpPacket.controlAckType,
+            key: key,
+            expectedToken: "tok-1234567890ab"
+        )
+        #expect(decodedCtrlAck.clientSeq == 77)
+
+        // Verify ORBU kind=5 selective chunk NACK round-trip and reassembler gap detection
+        let nackRefs = [
+            RemoteDesktopUdpPacket.ChunkRef(frameSeq: 301, chunkIndex: 1),
+            RemoteDesktopUdpPacket.ChunkRef(frameSeq: 301, chunkIndex: 3),
+        ]
+        let nackPkt = try RemoteDesktopUdpPacket.encodeNack(
+            token: "tok-1234567890ab",
+            key: key,
+            missing: nackRefs
+        )
+        let decodedNack = try RemoteDesktopUdpPacket.decodeNack(
+            nackPkt,
+            key: key,
+            expectedToken: "tok-1234567890ab"
+        )
+        #expect(decodedNack == nackRefs)
+
+        let reassembler = RemoteDesktopUdpReassembler()
+        #expect(reassembler.ingest(.init(frameSeq: 500, chunkIndex: 0, chunkCount: 4, payload: Data([1])), nowNs: 1_000_000) == nil)
+        #expect(reassembler.ingest(.init(frameSeq: 500, chunkIndex: 2, chunkCount: 4, payload: Data([3])), nowNs: 1_000_000) == nil)
+        // Gap at chunkIndex 1 detected immediately when chunkIndex 2 arrives!
+        let missing1 = reassembler.drainPendingNacks(nowNs: 1_000_000)
+        #expect(missing1 == [.init(frameSeq: 500, chunkIndex: 1)])
+        // Throttled within 25ms retry gap
+        #expect(reassembler.drainPendingNacks(nowNs: 5_000_000).isEmpty)
+        #expect(reassembler.hasOlderInFlightFrame(before: 501))
+        // Arrival of frame 501 reveals tail chunk 3 of frame 500 is also missing
+        #expect(reassembler.ingest(.init(frameSeq: 501, chunkIndex: 0, chunkCount: 1, payload: Data([9])), nowNs: 2_000_000)?.frameSeq == 501)
+        let missingTail = reassembler.drainPendingNacks(nowNs: 2_000_000)
+        #expect(missingTail == [.init(frameSeq: 500, chunkIndex: 3)])
+        // Retransmitted chunks 1 & 3 complete frame 500 cleanly!
+        #expect(reassembler.ingest(.init(frameSeq: 500, chunkIndex: 1, chunkCount: 4, payload: Data([2])), nowNs: 3_000_000) == nil)
+        let completed500 = try #require(reassembler.ingest(.init(frameSeq: 500, chunkIndex: 3, chunkCount: 4, payload: Data([4])), nowNs: 3_000_000))
+        #expect(completed500.data == Data([1, 2, 3, 4]))
+        #expect(!reassembler.hasOlderInFlightFrame(before: 501))
+    }
+
+    @Test("Campus P2P: unconnected POSIX UDP client punches Easy-Symmetric predicted port, accepts prflx replies, and classifies STUN samples")
+    func campusSymmetricNatPrflxAndBoundedPortPrediction() async throws {
+        // 1. Verify STUN sample classification (Cone, Easy-Symmetric <= 16, Multi-WAN Hard-Symmetric)
+        let cone = RemoteDesktopStunCodec.classifySamples([("202.112.10.5", 41200), ("202.112.10.5", 41200)])
+        #expect(cone.natKind == "cone" && cone.portDelta == nil)
+        let easySym = RemoteDesktopStunCodec.classifySamples([("114.247.50.8", 30010), ("114.247.50.8", 30012)])
+        #expect(easySym.natKind == "easy_sym" && easySym.portDelta == 2)
+        let multiWanHard = RemoteDesktopStunCodec.classifySamples([("202.112.10.11", 30010), ("202.112.10.12", 30010)])
+        #expect(multiWanHard.natKind == "hard_sym" && multiWanHard.portDelta == nil)
+
+        // 2. Verify IPv6 ULA & Teredo filtering while keeping CERNET2 (2001:da8::) & Tailscale (fd7a:115c:a1e0::)
+        let v6Ranked = rankRemoteDesktopUdpCandidates([
+            RemoteDesktopUdpCandidate(address: "fd12:3456:789a::1", port: 50000, family: "ipv6"),
+            RemoteDesktopUdpCandidate(address: "2001:0:4136:e378::1", port: 50000, family: "ipv6"),
+            RemoteDesktopUdpCandidate(address: "2001:da8:201:1208::88", port: 50000, family: "ipv6"),
+            RemoteDesktopUdpCandidate(address: "fd7a:115c:a1e0::42", port: 50000, family: "ipv6"),
+        ], allowLoopback: false)
+        #expect(v6Ranked.map(\.address) == ["fd7a:115c:a1e0::42", "2001:da8:201:1208::88"])
+
+        // 3. Simulate Campus/ISP Easy-Symmetric NAT (+2 port delta):
+        // Host's STUN sample saw port P, so the next pinhole allocated for the mobile peer is P + 4 (k = 2 * delta(+2)).
+        // Bind a real POSIX UDP socket representing the shifted Symmetric NAT pinhole!
+        let hostSock = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        #expect(hostSock >= 0)
+        defer { Darwin.close(hostSock) }
+
+        var hostSin = sockaddr_in()
+        hostSin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        hostSin.sin_family = sa_family_t(AF_INET)
+        hostSin.sin_port = 0
+        _ = "127.0.0.1".withCString { inet_pton(AF_INET, $0, &hostSin.sin_addr) }
+        let bindRc = withUnsafePointer(to: &hostSin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(hostSock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(bindRc == 0)
+        var actualSin = sockaddr_in()
+        var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actualSin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(hostSock, $0, &actualLen)
+            }
+        }
+        let shiftedNatPort = Int(UInt16(bigEndian: actualSin.sin_port))
+        #expect(shiftedNatPort > 1030)
+        // Advertise base STUN port = shiftedNatPort - 4 with natKind = "easy_sym", portDelta = +2 (so k=2 hits shiftedNatPort!)
+        let advertisedStunPort = shiftedNatPort - 4
+
+        var tv = timeval(tv_sec: 2, tv_usec: 0)
+        _ = setsockopt(hostSock, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let rawKey = Data((0..<32).map { UInt8(($0 * 7 + 3) & 0xff) })
+        let keyB64 = Base64URL.encode(rawKey)
+        let key = try RemoteDesktopUdpPacket.symmetricKey(fromBase64URL: keyB64)
+        let token = "campus_sym_token_202612"
+
+        final class FrameBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var active = false
+            var rtt: Int?
+            var frame: RemoteDesktopMediaFrame?
+            func setActive(_ v: Bool) { lock.withLock { if v { active = true } } }
+            func setRtt(_ v: Int) { lock.withLock { rtt = v } }
+            func setFrame(_ f: RemoteDesktopMediaFrame) { lock.withLock { frame = f } }
+            func snapshot() -> (Bool, Int?, RemoteDesktopMediaFrame?) { lock.withLock { (active, rtt, frame) } }
+        }
+        let box = FrameBox()
+        let client = RemoteDesktopUdpClient()
+        defer { client.stop() }
+        client.onActiveChanged = { box.setActive($0) }
+        client.onRttMs = { box.setRtt($0) }
+        client.onMediaFrame = { box.setFrame($0) }
+
+        client.connect(offer: RemoteDesktopUdpOffer(
+            sessionKey: keyB64,
+            token: token,
+            candidates: [RemoteDesktopUdpCandidate(address: "127.0.0.1", port: advertisedStunPort, family: "ipv4")],
+            natKind: "easy_sym",
+            portDelta: 2
+        ))
+
+        let expectedFrame = RemoteDesktopMediaFrame(
+            codec: .jpeg,
+            keyframe: true,
+            width: 1600,
+            height: 1000,
+            scalePercent: 150,
+            seq: 77,
+            timestampMs: 4321,
+            data: Data((0..<1500).map { UInt8($0 & 0xff) })
+        )
+        let orbd = try expectedFrame.encode()
+        let chunk0 = try RemoteDesktopUdpPacket.encodeMediaChunk(frameSeq: 77, chunkIndex: 0, chunkCount: 2, payload: orbd.subdata(in: 0..<800), key: key)
+        let chunk1 = try RemoteDesktopUdpPacket.encodeMediaChunk(frameSeq: 77, chunkIndex: 1, chunkCount: 2, payload: orbd.subdata(in: 800..<orbd.count), key: key)
+
+        // Receive predicted probe on shiftedNatPort (NOT advertisedStunPort!) and reply from shiftedNatPort (prflx!)
+        let hostTask = Task.detached { () -> Bool in
+            var buf = [UInt8](repeating: 0, count: 1024)
+            var peerStorage = sockaddr_storage()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &peerStorage) { sPtr in
+                sPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.recvfrom(hostSock, &buf, buf.count, 0, saPtr, &peerLen)
+                }
+            }
+            guard n > 0 else { return false }
+            let pkt = Data(bytes: buf, count: n)
+            guard let probe = try? RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+                pkt,
+                expectedType: RemoteDesktopUdpPacket.pingType,
+                key: key,
+                expectedToken: token
+            ),
+            let pong = try? RemoteDesktopUdpPacket.encodePing(
+                token: token,
+                key: key,
+                clientSeq: probe.clientSeq,
+                packetType: RemoteDesktopUdpPacket.pongType
+            ) else { return false }
+
+            withUnsafePointer(to: &peerStorage) { sPtr in
+                sPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    for outPkt in [pong, chunk0, chunk1] {
+                        outPkt.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress {
+                                _ = Darwin.sendto(hostSock, base, raw.count, 0, saPtr, peerLen)
+                            }
+                        }
+                    }
+                }
+            }
+            return true
+        }
+
+        #expect(await hostTask.value)
+        for _ in 0..<50 {
+            if box.snapshot().2 != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let (isActive, rttMs, deliveredFrame) = box.snapshot()
+        #expect(isActive)
+        #expect(rttMs != nil)
+        #expect(deliveredFrame == expectedFrame)
     }
 }

@@ -1,6 +1,9 @@
 package com.orbising.orbis
 
 import android.graphics.BitmapFactory
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
@@ -47,24 +50,37 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** ADR-0117 runtime identifier embedded in ArtifactChunkFrame envelopes carrying desktop video frames. */
+/** ADR-0120 runtime identifier embedded in ArtifactChunkFrame envelopes carrying desktop video frames. */
 internal const val REMOTE_DESKTOP_BINARY_RUNTIME_ID = "host:desktop"
 
-/** ADR-0117 prefix for transferId / sessionId values identifying active remote desktop stream sessions. */
+/** ADR-0120 prefix for transferId / sessionId values identifying active remote desktop stream sessions. */
 internal const val REMOTE_DESKTOP_TRANSFER_PREFIX = "orbis-desktop:"
 
 internal const val REMOTE_DESKTOP_MEDIA_HEADER_BYTES = 20
+internal const val REMOTE_DESKTOP_AUDIO_HEADER_BYTES = 16
 internal const val REMOTE_DESKTOP_MAX_FRAME_BYTES = 960 * 1024
+internal const val REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES = 16 * 1024
 internal const val REMOTE_DESKTOP_MOVE_INTERVAL_MS = 16L
+internal const val REMOTE_DESKTOP_UDP_DIRECT_MOVE_INTERVAL_MS = 8L
 internal const val REMOTE_DESKTOP_CURSOR_ECHO_SUPPRESS_MS = 1_500L
 
 internal const val ORBU_KIND_PROBE = 0x01
 internal const val ORBU_KIND_PONG = 0x02
 internal const val ORBU_KIND_MEDIA = 0x03
+internal const val ORBU_KIND_AUDIO = 0x04
+internal const val ORBU_KIND_NACK = 0x05
+internal const val ORBU_KIND_CONTROL = 0x06
+internal const val ORBU_KIND_CONTROL_ACK = 0x07
+internal const val ORBU_CONTROL_FLAG_REQUIRES_ACK = 0x01
+internal const val ORBU_MAX_NACK_ENTRIES = 16
+internal const val ORBU_MAX_CHUNK_RETRANSMITS = 2
+internal const val REMOTE_DESKTOP_UDP_CLIENT_STALL_MS = 900L
+internal const val REMOTE_DESKTOP_UDP_NACK_HOLD_MS = 30L
 private const val ORBU_CONTROL_HEADER_BYTES = 8
 private const val ORBU_MEDIA_HEADER_BYTES = 12
 private const val ORBU_NONCE_BYTES = 12
 private const val ORBU_TAG_BYTES = 16
+private const val ORBU_MAX_DATAGRAM_BYTES = 1200
 internal const val ORBU_MAX_ACTIVE_FRAMES = 16
 internal const val REMOTE_DESKTOP_DECODER_MAX_PENDING_FRAMES = 32
 internal const val REMOTE_DESKTOP_ACK_COALESCE_FRAMES = 4
@@ -134,6 +150,9 @@ internal data class RemoteDesktopUdpOffer(
     val sessionKey: String,
     val token: String,
     val candidates: List<RemoteDesktopUdpCandidate>,
+    val natKind: String? = null,
+    val portDelta: Int? = null,
+    val supportsDirectControl: Boolean = false,
 )
 
 internal data class RemoteDesktopCursorStateUi(
@@ -218,6 +237,7 @@ internal data class HostDesktopStateUi(
     val activeSessionId: String? = null,
     val activeDisplayId: String? = null,
     val activeCodec: String? = null,
+    val audioEnabled: Boolean? = null,
     val transportMode: String? = null,
     val targetBitrateKbps: Int? = null,
     val targetFps: Int? = null,
@@ -265,7 +285,10 @@ internal fun buildHostDesktopStartPayload(
     maxFps: Int? = null,
     preferredCodecs: List<String>? = listOf("h264", "jpeg"),
     controlEnabled: Boolean = false,
+    audioEnabled: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
+    udpNatKind: String? = null,
+    udpPortDelta: Int? = null,
 ): JsonObject {
     require(isRemoteDesktopTransferId(sessionId) && sessionId.length in 16..128) {
         "sessionId must start with $REMOTE_DESKTOP_TRANSFER_PREFIX"
@@ -283,11 +306,16 @@ internal fun buildHostDesktopStartPayload(
             ?.takeIf { it.isNotEmpty() }
             ?.let { codecs -> put("preferredCodecs", JsonArray(codecs.map(::JsonPrimitive))) }
         put("controlEnabled", controlEnabled)
+        audioEnabled?.let { put("audioEnabled", it) }
         udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
             put("udpCandidates", encodeUdpCandidatesJson(candidates))
         }
+        udpNatKind?.takeIf { it in ALLOWED_NAT_KINDS }?.let { put("udpNatKind", it) }
+        udpPortDelta?.let { put("udpPortDelta", it.coerceIn(-64, 64)) }
     }
 }
+
+private val ALLOWED_NAT_KINDS = setOf("cone", "easy_sym", "hard_sym", "unknown")
 
 internal fun buildHostDesktopConfigurePayload(
     sessionId: String,
@@ -298,8 +326,11 @@ internal fun buildHostDesktopConfigurePayload(
     maxDimension: Int? = null,
     maxFps: Int? = null,
     controlEnabled: Boolean? = null,
+    audioEnabled: Boolean? = null,
     requestKeyframe: Boolean? = null,
     udpCandidates: List<RemoteDesktopUdpCandidate>? = null,
+    udpNatKind: String? = null,
+    udpPortDelta: Int? = null,
 ): JsonObject = buildJsonObject {
     put("type", "host.desktop.configure")
     put("protocolVersion", protocolVersion)
@@ -310,10 +341,13 @@ internal fun buildHostDesktopConfigurePayload(
     maxDimension?.let { put("maxDimension", it.coerceIn(320, 3840)) }
     maxFps?.let { put("maxFps", it.coerceIn(1, 60)) }
     controlEnabled?.let { put("controlEnabled", it) }
+    audioEnabled?.let { put("audioEnabled", it) }
     requestKeyframe?.let { put("requestKeyframe", it) }
     udpCandidates?.take(16)?.takeIf { it.isNotEmpty() }?.let { candidates ->
         put("udpCandidates", encodeUdpCandidatesJson(candidates))
     }
+    udpNatKind?.takeIf { it in ALLOWED_NAT_KINDS }?.let { put("udpNatKind", it) }
+    udpPortDelta?.let { put("udpPortDelta", it.coerceIn(-64, 64)) }
 }
 
 internal fun buildHostDesktopStopPayload(
@@ -451,7 +485,17 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
                 if (port !in 1..65_535 || (family != "ipv4" && family != "ipv6")) null
                 else RemoteDesktopUdpCandidate(addr, port, family)
             }
-            RemoteDesktopUdpOffer(sessionKey = sessionKey, token = token, candidates = candidates)
+            val natKind = offerObj.str("natKind")?.takeIf { it in ALLOWED_NAT_KINDS }
+            val portDelta = (offerObj["portDelta"] as? JsonPrimitive)?.intOrNull
+            val supportsDirectControl = offerObj.bool("supportsDirectControl", false)
+            RemoteDesktopUdpOffer(
+                sessionKey = sessionKey,
+                token = token,
+                candidates = candidates,
+                natKind = natKind,
+                portDelta = portDelta,
+                supportsDirectControl = supportsDirectControl,
+            )
         }
     }
 
@@ -465,6 +509,7 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
         activeSessionId = obj.str("activeSessionId"),
         activeDisplayId = obj.str("activeDisplayId"),
         activeCodec = obj.str("activeCodec"),
+        audioEnabled = (obj["audioEnabled"] as? JsonPrimitive)?.booleanOrNull,
         transportMode = obj.str("transportMode"),
         targetBitrateKbps = (obj["targetBitrateKbps"] as? JsonPrimitive)?.intOrNull,
         targetFps = (obj["targetFps"] as? JsonPrimitive)?.intOrNull,
@@ -620,21 +665,205 @@ internal fun decodeRemoteDesktopMediaFrame(input: ByteArray): RemoteDesktopMedia
     )
 }
 
+// ── Binary Audio Packet ("ORBA", 16 bytes + IMA ADPCM / PCM16LE) ──
+
+internal data class RemoteDesktopAudioPacket(
+    val codec: String,
+    val channels: Int,
+    val sampleRate: Int,
+    val sampleFrames: Int,
+    val seq: Int,
+    val timestampMs: Long,
+    val data: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RemoteDesktopAudioPacket) return false
+        return codec == other.codec &&
+            channels == other.channels &&
+            sampleRate == other.sampleRate &&
+            sampleFrames == other.sampleFrames &&
+            seq == other.seq &&
+            timestampMs == other.timestampMs &&
+            data.contentEquals(other.data)
+    }
+
+    override fun hashCode(): Int {
+        var result = codec.hashCode()
+        result = 31 * result + channels
+        result = 31 * result + sampleRate
+        result = 31 * result + sampleFrames
+        result = 31 * result + seq
+        result = 31 * result + timestampMs.hashCode()
+        result = 31 * result + data.contentHashCode()
+        return result
+    }
+}
+
+internal fun isRemoteDesktopAudioPacket(input: ByteArray): Boolean =
+    input.size > REMOTE_DESKTOP_AUDIO_HEADER_BYTES &&
+        input[0] == 'O'.code.toByte() &&
+        input[1] == 'R'.code.toByte() &&
+        input[2] == 'B'.code.toByte() &&
+        input[3] == 'A'.code.toByte()
+
+internal fun encodeRemoteDesktopAudioPacket(packet: RemoteDesktopAudioPacket): ByteArray {
+    val srDiv100 = packet.sampleRate / 100
+    if (
+        (packet.codec != "adpcm_ima" && packet.codec != "pcm16le") ||
+        (packet.channels != 1 && packet.channels != 2) ||
+        srDiv100 !in 80..1920 || srDiv100 * 100 != packet.sampleRate ||
+        packet.sampleFrames !in 1..8192 ||
+        packet.data.isEmpty() ||
+        packet.data.size + REMOTE_DESKTOP_AUDIO_HEADER_BYTES > REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES
+    ) {
+        throw IllegalArgumentException("invalid_remote_desktop_audio_packet")
+    }
+    val out = ByteArray(REMOTE_DESKTOP_AUDIO_HEADER_BYTES + packet.data.size)
+    out[0] = 'O'.code.toByte()
+    out[1] = 'R'.code.toByte()
+    out[2] = 'B'.code.toByte()
+    out[3] = 'A'.code.toByte()
+    out[4] = (if (packet.codec == "adpcm_ima") 1 else 2).toByte()
+    out[5] = packet.channels.toByte()
+    val buf = ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN)
+    buf.putShort(6, srDiv100.toShort())
+    buf.putShort(8, packet.sampleFrames.toShort())
+    buf.putShort(10, (packet.seq and 0xFFFF).toShort())
+    buf.putInt(12, (packet.timestampMs and 0xFFFFFFFFL).toInt())
+    packet.data.copyInto(out, REMOTE_DESKTOP_AUDIO_HEADER_BYTES)
+    return out
+}
+
+internal fun decodeRemoteDesktopAudioPacket(input: ByteArray): RemoteDesktopAudioPacket {
+    if (!isRemoteDesktopAudioPacket(input) || input.size > REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES) {
+        throw IllegalArgumentException("invalid_remote_desktop_audio_packet")
+    }
+    val codecCode = input[4].toInt() and 0xFF
+    if (codecCode != 1 && codecCode != 2) {
+        throw IllegalArgumentException("invalid_remote_desktop_audio_packet")
+    }
+    val channels = input[5].toInt() and 0xFF
+    if (channels != 1 && channels != 2) {
+        throw IllegalArgumentException("invalid_remote_desktop_audio_packet")
+    }
+    val buf = ByteBuffer.wrap(input).order(ByteOrder.BIG_ENDIAN)
+    val srDiv100 = buf.getShort(6).toInt() and 0xFFFF
+    val sampleFrames = buf.getShort(8).toInt() and 0xFFFF
+    if (srDiv100 !in 80..1920 || sampleFrames !in 1..8192) {
+        throw IllegalArgumentException("invalid_remote_desktop_audio_packet")
+    }
+    val seq = buf.getShort(10).toInt() and 0xFFFF
+    val timestampMs = buf.getInt(12).toLong() and 0xFFFFFFFFL
+    val payloadLen = input.size - REMOTE_DESKTOP_AUDIO_HEADER_BYTES
+    val expectedBytes = if (codecCode == 1) {
+        if (channels == 2) 8 + sampleFrames else 4 + (sampleFrames + 1) / 2
+    } else {
+        sampleFrames * channels * 2
+    }
+    if (payloadLen != expectedBytes) {
+        throw IllegalArgumentException("invalid_remote_desktop_audio_packet")
+    }
+    return RemoteDesktopAudioPacket(
+        codec = if (codecCode == 1) "adpcm_ima" else "pcm16le",
+        channels = channels,
+        sampleRate = srDiv100 * 100,
+        sampleFrames = sampleFrames,
+        seq = seq,
+        timestampMs = timestampMs,
+        data = input.copyOfRange(REMOTE_DESKTOP_AUDIO_HEADER_BYTES, input.size),
+    )
+}
+
+private val IMA_ADPCM_INDEX_TABLE = intArrayOf(
+    -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
+)
+private val IMA_ADPCM_STEP_TABLE = intArrayOf(
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45,
+    50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230,
+    253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
+    1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327,
+    3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442,
+    11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+    32767,
+)
+
+internal fun decodeImaAdpcmPayload(
+    payload: ByteArray,
+    channels: Int,
+    sampleFrames: Int,
+): ShortArray {
+    fun decodeNibble(code: Int, state: IntArray): Short {
+        val step = IMA_ADPCM_STEP_TABLE[state[1]]
+        var vpdiff = step shr 3
+        if ((code and 4) != 0) vpdiff += step
+        if ((code and 2) != 0) vpdiff += step shr 1
+        if ((code and 1) != 0) vpdiff += step shr 2
+        val pred = (if ((code and 8) != 0) state[0] - vpdiff else state[0] + vpdiff)
+            .coerceIn(-32768, 32767)
+        state[0] = pred
+        state[1] = (state[1] + IMA_ADPCM_INDEX_TABLE[code and 0x0F]).coerceIn(0, 88)
+        return pred.toShort()
+    }
+
+    val le = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+    if (channels == 2) {
+        require(payload.size >= 8 + sampleFrames) { "invalid_adpcm_stereo_payload" }
+        val left = intArrayOf(le.getShort(0).toInt(), (payload[2].toInt() and 0xFF).coerceIn(0, 88))
+        val right = intArrayOf(le.getShort(4).toInt(), (payload[6].toInt() and 0xFF).coerceIn(0, 88))
+        val out = ShortArray(sampleFrames * 2)
+        for (i in 0 until sampleFrames) {
+            val b = payload[8 + i].toInt() and 0xFF
+            out[i * 2] = decodeNibble(b and 0x0F, left)
+            out[i * 2 + 1] = decodeNibble((b ushr 4) and 0x0F, right)
+        }
+        return out
+    }
+    val needed = 4 + (sampleFrames + 1) / 2
+    require(payload.size >= needed) { "invalid_adpcm_mono_payload" }
+    val mono = intArrayOf(le.getShort(0).toInt(), (payload[2].toInt() and 0xFF).coerceIn(0, 88))
+    val out = ShortArray(sampleFrames)
+    for (i in 0 until sampleFrames) {
+        val b = payload[4 + (i ushr 1)].toInt() and 0xFF
+        val nibble = if ((i and 1) == 0) (b and 0x0F) else ((b ushr 4) and 0x0F)
+        out[i] = decodeNibble(nibble, mono)
+    }
+    return out
+}
+
+internal fun decodeAudioPacketPcm16(packet: RemoteDesktopAudioPacket): ShortArray =
+    if (packet.codec == "adpcm_ima") {
+        decodeImaAdpcmPayload(packet.data, packet.channels, packet.sampleFrames)
+    } else {
+        val count = packet.sampleFrames * packet.channels
+        require(packet.data.size >= count * 2) { "invalid_pcm16le_payload" }
+        val out = ShortArray(count)
+        ByteBuffer.wrap(packet.data).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(out)
+        out
+    }
+
 // ── Authenticated UDP P2P ("ORBU" AES-256-GCM) ──
+
+internal data class OrbuChunkRef(
+    val frameSeq: Long,
+    val chunkIdx: Int,
+)
 
 internal sealed interface OrbuDecodedPacket {
     data class Control(val kind: Int, val plaintext: ByteArray) : OrbuDecodedPacket
+    data class DirectControl(val flags: Int, val plaintext: ByteArray) : OrbuDecodedPacket
     data class MediaChunk(
         val frameSeq: Long,
         val chunkIdx: Int,
         val chunkCount: Int,
         val payload: ByteArray,
     ) : OrbuDecodedPacket
+    data class Audio(val orbaPayload: ByteArray) : OrbuDecodedPacket
 }
 
 /**
- * Builds an `"ORBU"` `kind = 1` (probe) or `kind = 2` (pong) packet:
- * `header = "ORBU" + kind + 0x00,0x00,0x00 + 12B nonce`, `AAD = header[0..8]`, `plaintext = tokenBytes`.
+ * Builds an `"ORBU"` `kind = 1` (probe), `kind = 2` (pong), or `kind = 7` (control ACK) packet:
+ * `header = "ORBU" + kind + 0x00,0x00,0x00 + 12B nonce`, `AAD = header[0..8]`, `plaintext = tokenBytes[+seq]`.
  */
 internal fun encodeOrbuControlPacket(
     kind: Int = ORBU_KIND_PROBE,
@@ -642,7 +871,9 @@ internal fun encodeOrbuControlPacket(
     plaintext: ByteArray,
     nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
 ): ByteArray {
-    require(kind == ORBU_KIND_PROBE || kind == ORBU_KIND_PONG) { "invalid ORBU control kind" }
+    require(kind == ORBU_KIND_PROBE || kind == ORBU_KIND_PONG || kind == ORBU_KIND_CONTROL_ACK) {
+        "invalid ORBU control kind"
+    }
     require(nonce.size == ORBU_NONCE_BYTES) { "nonce must be 12 bytes" }
     val aad = byteArrayOf(
         'O'.code.toByte(),
@@ -654,6 +885,47 @@ internal fun encodeOrbuControlPacket(
         0,
         0,
     )
+    val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
+    val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
+    aad.copyInto(out, 0)
+    nonce.copyInto(out, ORBU_CONTROL_HEADER_BYTES)
+    sealed.copyInto(out, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+    return out
+}
+
+/**
+ * Builds a client -> Host `"ORBU"` `kind = 6` direct encrypted control packet carrying
+ * `host.desktop.input` or `host.desktop.frame.ack` directly over P2P UDP (`<= 1200B` MTU-safe).
+ */
+internal fun encodeOrbuDirectControlPacket(
+    sessionKey: ByteArray,
+    tokenBytes: ByteArray,
+    controlSeq: Long,
+    jsonBytes: ByteArray,
+    requiresAck: Boolean,
+    nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
+): ByteArray {
+    require(nonce.size == ORBU_NONCE_BYTES) { "nonce must be 12 bytes" }
+    val totalLen = ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + tokenBytes.size + 4 + jsonBytes.size + ORBU_TAG_BYTES
+    require(jsonBytes.size >= 2 && totalLen <= ORBU_MAX_DATAGRAM_BYTES) {
+        "ORBU direct control packet exceeds MTU budget"
+    }
+    val aad = byteArrayOf(
+        'O'.code.toByte(),
+        'R'.code.toByte(),
+        'B'.code.toByte(),
+        'U'.code.toByte(),
+        ORBU_KIND_CONTROL.toByte(),
+        (if (requiresAck) ORBU_CONTROL_FLAG_REQUIRES_ACK else 0).toByte(),
+        0,
+        0,
+    )
+    val plaintext = ByteArray(tokenBytes.size + 4 + jsonBytes.size)
+    tokenBytes.copyInto(plaintext, 0)
+    ByteBuffer.wrap(plaintext, tokenBytes.size, 4)
+        .order(ByteOrder.BIG_ENDIAN)
+        .putInt((controlSeq and 0xFFFFFFFFL).toInt())
+    jsonBytes.copyInto(plaintext, tokenBytes.size + 4)
     val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
     val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
     aad.copyInto(out, 0)
@@ -705,6 +977,113 @@ internal fun encodeOrbuMediaPackets(
     return packets
 }
 
+internal fun encodeOrbuAudioPacket(
+    sessionKey: ByteArray,
+    orbaPayload: ByteArray,
+    nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
+): ByteArray {
+    require(orbaPayload.isNotEmpty() && orbaPayload.size <= REMOTE_DESKTOP_MAX_AUDIO_PACKET_BYTES) {
+        "invalid ORBA payload size"
+    }
+    require(nonce.size == ORBU_NONCE_BYTES) { "nonce must be 12 bytes" }
+    val aad = byteArrayOf(
+        'O'.code.toByte(),
+        'R'.code.toByte(),
+        'B'.code.toByte(),
+        'U'.code.toByte(),
+        ORBU_KIND_AUDIO.toByte(),
+        0,
+        0,
+        0,
+    )
+    val sealed = Crypto.sealAead(sessionKey, nonce, aad, orbaPayload)
+    val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
+    aad.copyInto(out, 0)
+    nonce.copyInto(out, ORBU_CONTROL_HEADER_BYTES)
+    sealed.copyInto(out, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+    return out
+}
+
+/**
+ * Builds a client -> Host `"ORBU"` `kind = 5` selective chunk NACK packet requesting 1-RTT
+ * retransmission of up to 16 missing `(frameSeq, chunkIdx)` slices.
+ */
+internal fun encodeOrbuNackPacket(
+    sessionKey: ByteArray,
+    tokenBytes: ByteArray,
+    missing: List<OrbuChunkRef>,
+    nonce: ByteArray = Crypto.randomBytes(ORBU_NONCE_BYTES),
+): ByteArray {
+    val entries = missing.take(ORBU_MAX_NACK_ENTRIES)
+    require(entries.isNotEmpty()) { "ORBU NACK requires at least 1 missing chunk" }
+    require(nonce.size == ORBU_NONCE_BYTES) { "nonce must be 12 bytes" }
+    val aad = byteArrayOf(
+        'O'.code.toByte(),
+        'R'.code.toByte(),
+        'B'.code.toByte(),
+        'U'.code.toByte(),
+        ORBU_KIND_NACK.toByte(),
+        entries.size.toByte(),
+        0,
+        0,
+    )
+    val plaintext = ByteArray(tokenBytes.size + entries.size * 5)
+    tokenBytes.copyInto(plaintext, 0)
+    val buf = ByteBuffer.wrap(plaintext).order(ByteOrder.BIG_ENDIAN)
+    var offset = tokenBytes.size
+    for (item in entries) {
+        buf.putInt(offset, (item.frameSeq and 0xFFFFFFFFL).toInt())
+        plaintext[offset + 4] = (item.chunkIdx and 0xFF).toByte()
+        offset += 5
+    }
+    val sealed = Crypto.sealAead(sessionKey, nonce, aad, plaintext)
+    val out = ByteArray(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + sealed.size)
+    aad.copyInto(out, 0)
+    nonce.copyInto(out, ORBU_CONTROL_HEADER_BYTES)
+    sealed.copyInto(out, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+    return out
+}
+
+internal fun decodeOrbuNackPacket(
+    sessionKey: ByteArray,
+    expectedTokenBytes: ByteArray,
+    packet: ByteArray,
+    length: Int = packet.size,
+): List<OrbuChunkRef>? {
+    if (length < ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES + 5 || length > packet.size) {
+        return null
+    }
+    if (
+        packet[0] != 'O'.code.toByte() ||
+        packet[1] != 'R'.code.toByte() ||
+        packet[2] != 'B'.code.toByte() ||
+        packet[3] != 'U'.code.toByte() ||
+        (packet[4].toInt() and 0xFF) != ORBU_KIND_NACK ||
+        packet[6].toInt() != 0 ||
+        packet[7].toInt() != 0
+    ) {
+        return null
+    }
+    val count = packet[5].toInt() and 0xFF
+    if (count !in 1..ORBU_MAX_NACK_ENTRIES) return null
+    val aad = packet.copyOfRange(0, ORBU_CONTROL_HEADER_BYTES)
+    val nonce = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+    val sealed = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES, length)
+    val plain = runCatching { Crypto.openAead(sessionKey, nonce, aad, sealed) }.getOrNull() ?: return null
+    if (plain.size != expectedTokenBytes.size + count * 5) return null
+    if (!plain.copyOfRange(0, expectedTokenBytes.size).contentEquals(expectedTokenBytes)) return null
+    val buf = ByteBuffer.wrap(plain).order(ByteOrder.BIG_ENDIAN)
+    val out = ArrayList<OrbuChunkRef>(count)
+    var offset = expectedTokenBytes.size
+    for (i in 0 until count) {
+        val seq = buf.getInt(offset).toLong() and 0xFFFFFFFFL
+        val idx = plain[offset + 4].toInt() and 0xFF
+        out.add(OrbuChunkRef(frameSeq = seq, chunkIdx = idx))
+        offset += 5
+    }
+    return out
+}
+
 internal fun decodeOrbuPacket(
     sessionKey: ByteArray,
     packet: ByteArray,
@@ -723,12 +1102,24 @@ internal fun decodeOrbuPacket(
     }
     val kind = packet[4].toInt() and 0xFF
     return when (kind) {
-        ORBU_KIND_PROBE, ORBU_KIND_PONG -> {
+        ORBU_KIND_PROBE, ORBU_KIND_PONG, ORBU_KIND_CONTROL_ACK -> {
+            if (packet[5].toInt() != 0 || packet[6].toInt() != 0 || packet[7].toInt() != 0) return null
             val aad = packet.copyOfRange(0, ORBU_CONTROL_HEADER_BYTES)
             val nonce = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
             val sealed = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES, length)
             val plain = runCatching { Crypto.openAead(sessionKey, nonce, aad, sealed) }.getOrNull() ?: return null
             OrbuDecodedPacket.Control(kind = kind, plaintext = plain)
+        }
+        ORBU_KIND_CONTROL -> {
+            val flags = packet[5].toInt() and 0xFF
+            if ((flags and ORBU_CONTROL_FLAG_REQUIRES_ACK.inv()) != 0 || packet[6].toInt() != 0 || packet[7].toInt() != 0) {
+                return null
+            }
+            val aad = packet.copyOfRange(0, ORBU_CONTROL_HEADER_BYTES)
+            val nonce = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+            val sealed = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES, length)
+            val plain = runCatching { Crypto.openAead(sessionKey, nonce, aad, sealed) }.getOrNull() ?: return null
+            OrbuDecodedPacket.DirectControl(flags = flags, plaintext = plain)
         }
         ORBU_KIND_MEDIA -> {
             if (length < ORBU_MEDIA_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES + 1) return null
@@ -748,6 +1139,22 @@ internal fun decodeOrbuPacket(
                 payload = plain,
             )
         }
+        ORBU_KIND_AUDIO -> {
+            if (
+                length < ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + ORBU_TAG_BYTES + REMOTE_DESKTOP_AUDIO_HEADER_BYTES ||
+                packet[5].toInt() != 0 ||
+                packet[6].toInt() != 0 ||
+                packet[7].toInt() != 0
+            ) {
+                return null
+            }
+            val aad = packet.copyOfRange(0, ORBU_CONTROL_HEADER_BYTES)
+            val nonce = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES, ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES)
+            val sealed = packet.copyOfRange(ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES, length)
+            val plain = runCatching { Crypto.openAead(sessionKey, nonce, aad, sealed) }.getOrNull() ?: return null
+            if (!isRemoteDesktopAudioPacket(plain)) return null
+            OrbuDecodedPacket.Audio(orbaPayload = plain)
+        }
         else -> null
     }
 }
@@ -757,14 +1164,18 @@ internal class OrbuFrameReassembler(
 ) {
     private class PartialFrame(val chunkCount: Int) {
         val chunks = arrayOfNulls<ByteArray>(chunkCount)
+        val nackCounts = IntArray(chunkCount)
+        val lastNackedAtMs = LongArray(chunkCount) { Long.MIN_VALUE / 2 }
+        var highestIdx = -1
         var receivedCount = 0
         var totalBytes = 0
     }
 
     private val lock = Any()
     private val active = LinkedHashMap<Long, PartialFrame>()
-    private val completedHistory = ArrayDeque<Long>(32)
-    private val completedSet = HashSet<Long>(32)
+    private val completedHistory = ArrayDeque<Long>(64)
+    private val completedSet = HashSet<Long>(64)
+    private var latestFrameSeq: Long = -1L
 
     val activeFrameCount: Int
         get() = synchronized(lock) { active.size }
@@ -773,12 +1184,13 @@ internal class OrbuFrameReassembler(
         active.clear()
         completedHistory.clear()
         completedSet.clear()
+        latestFrameSeq = -1L
     }
 
     private fun markCompletedLocked(seq: Long) {
         if (completedSet.add(seq)) {
             completedHistory.addLast(seq)
-            while (completedHistory.size > 32) {
+            while (completedHistory.size > 64) {
                 val evicted = completedHistory.removeFirst()
                 completedSet.remove(evicted)
             }
@@ -789,6 +1201,10 @@ internal class OrbuFrameReassembler(
         if (chunk.chunkCount < 1 || chunk.chunkIdx !in 0 until chunk.chunkCount) return null
         if (chunk.payload.isEmpty() || chunk.payload.size > REMOTE_DESKTOP_MAX_FRAME_BYTES) return null
         if (chunk.frameSeq in completedSet) return null
+
+        if (latestFrameSeq < 0L || chunk.frameSeq > latestFrameSeq) {
+            latestFrameSeq = chunk.frameSeq
+        }
 
         if (chunk.chunkCount == 1) {
             active.remove(chunk.frameSeq)
@@ -810,6 +1226,9 @@ internal class OrbuFrameReassembler(
             active[chunk.frameSeq] = partial
         }
 
+        if (chunk.chunkIdx > partial.highestIdx) {
+            partial.highestIdx = chunk.chunkIdx
+        }
         if (partial.chunks[chunk.chunkIdx] != null) {
             return null
         }
@@ -836,6 +1255,37 @@ internal class OrbuFrameReassembler(
         }
         return out
     }
+
+    fun drainPendingNacks(
+        nowMs: Long = System.nanoTime() / 1_000_000L,
+        minRetryGapMs: Long = 25L,
+    ): List<OrbuChunkRef> = synchronized(lock) {
+        if (active.isEmpty()) return emptyList()
+        val out = ArrayList<OrbuChunkRef>()
+        for ((seq, partial) in active.entries) {
+            val missingTotal = partial.chunkCount - partial.receivedCount
+            if (missingTotal <= 0) continue
+            val newerArrived = latestFrameSeq > seq && (latestFrameSeq - seq) <= 8L
+            if (newerArrived && missingTotal > 8) continue
+            val tailReceived = partial.chunks[partial.chunkCount - 1] != null
+            val scanLimit = if (newerArrived || tailReceived) partial.chunkCount - 1 else partial.highestIdx - 1
+            if (scanLimit < 0) continue
+            for (idx in 0..scanLimit) {
+                if (partial.chunks[idx] != null) continue
+                if (partial.nackCounts[idx] >= ORBU_MAX_CHUNK_RETRANSMITS) continue
+                if (nowMs - partial.lastNackedAtMs[idx] < minRetryGapMs) continue
+                partial.nackCounts[idx] += 1
+                partial.lastNackedAtMs[idx] = nowMs
+                out.add(OrbuChunkRef(frameSeq = seq, chunkIdx = idx))
+                if (out.size >= ORBU_MAX_NACK_ENTRIES) return out
+            }
+        }
+        out
+    }
+
+    fun hasOlderIncompleteFrame(frameSeq: Long): Boolean = synchronized(lock) {
+        active.keys.any { seq -> seq < frameSeq && (frameSeq - seq) <= 4L }
+    }
 }
 
 /**
@@ -861,6 +1311,19 @@ internal fun classifyRemoteDesktopUdpIpv4(address: String, allowLoopback: Boolea
     return 4
 }
 
+internal fun remoteDesktopCandidatePriorityRank(address: String): Int {
+    val trimmed = address.trim().removePrefix("/").substringBefore('%')
+    val clean = if (trimmed.lowercase().startsWith("::ffff:")) trimmed.substring(7) else trimmed
+    if (clean.contains(':')) {
+        val lower = clean.lowercase()
+        if (lower == "::1") return 0
+        if (lower.startsWith("fd7a:115c:a1e0:")) return 3
+        if (lower.startsWith("2") || lower.startsWith("3")) return 2
+        return 99
+    }
+    return classifyRemoteDesktopUdpIpv4(clean, allowLoopback = true) ?: 99
+}
+
 internal fun rankRemoteDesktopUdpCandidates(
     candidates: List<RemoteDesktopUdpCandidate>,
     allowLoopback: Boolean,
@@ -879,13 +1342,34 @@ internal fun rankRemoteDesktopUdpCandidates(
             classifyRemoteDesktopUdpIpv4(addr, allowLoopback = allowLoopback) ?: return@forEachIndexed
         } else {
             val lower = addr.lowercase()
-            if (lower == "::" || lower.startsWith("fe80:") || lower.startsWith("ff")) return@forEachIndexed
-            if (lower == "::1" && !allowLoopback) return@forEachIndexed
-            5
+            if (
+                lower == "::" ||
+                lower.startsWith("fe8") ||
+                lower.startsWith("fe9") ||
+                lower.startsWith("fea") ||
+                lower.startsWith("feb") ||
+                lower.startsWith("ff") ||
+                lower.startsWith("::ffff:") ||
+                lower.startsWith("2001:0:") ||
+                lower.startsWith("2001:0000:")
+            ) {
+                return@forEachIndexed
+            }
+            if (lower == "::1") {
+                if (!allowLoopback) return@forEachIndexed
+                0
+            } else if (lower.startsWith("fd7a:115c:a1e0:")) {
+                3
+            } else if (lower.startsWith("fc") || lower.startsWith("fd")) {
+                return@forEachIndexed
+            } else {
+                5
+            }
         }
+        val isIpv6 = addr.contains(':')
         ranked.add(
             Ranked(
-                candidate = cand.copy(address = addr, family = if (rank <= 4) "ipv4" else "ipv6"),
+                candidate = cand.copy(address = addr, family = if (isIpv6) "ipv6" else "ipv4"),
                 rank = rank,
                 order = idx,
             ),
@@ -897,14 +1381,48 @@ internal fun rankRemoteDesktopUdpCandidates(
         .map { it.candidate }
 }
 
-internal fun discoverLocalUdpCandidates(port: Int): List<RemoteDesktopUdpCandidate> {
-    if (port !in 1..65_535) return emptyList()
+private fun isMobileVpnOrTunInterfaceName(ifaceName: String): Boolean {
+    val lower = ifaceName.trim().lowercase()
+    return lower.startsWith("tun") ||
+        lower.startsWith("utun") ||
+        lower.startsWith("tap") ||
+        lower.startsWith("ppp") ||
+        lower.startsWith("ipsec") ||
+        lower.contains("wireguard") ||
+        lower == "wg" ||
+        lower.startsWith("wg") ||
+        lower.contains("tailscale") ||
+        lower.contains("zerotier") ||
+        lower.startsWith("zt")
+}
+
+private fun isMobileProxyTunAddress(ifaceName: String, ip: String): Boolean {
+    val lower = ifaceName.trim().lowercase()
+    if (ip.startsWith("198.18.") || ip.startsWith("198.19.")) return true
+    if (ip.startsWith("172.19.0.") && (lower.startsWith("tun") || lower.startsWith("utun"))) return true
+    if (
+        lower == "meta" ||
+        lower.contains("mihomo") ||
+        lower.contains("clash") ||
+        lower.contains("sing-box") ||
+        lower.contains("singbox") ||
+        lower.contains("surge")
+    ) {
+        return true
+    }
+    return false
+}
+
+internal fun discoverLocalUdpCandidates(port: Int, overlayPort: Int = 0): List<RemoteDesktopUdpCandidate> {
+    if (port !in 1..65_535 && overlayPort !in 1..65_535) return emptyList()
     val rawCandidates = ArrayList<RemoteDesktopUdpCandidate>()
     val interfaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return emptyList()
     while (interfaces.hasMoreElements() && rawCandidates.size < 32) {
         val nif = interfaces.nextElement() ?: continue
         val up = runCatching { nif.isUp && !nif.isLoopback }.getOrDefault(false)
         if (!up) continue
+        val ifName = nif.name.orEmpty()
+        val isVpnIf = isMobileVpnOrTunInterfaceName(ifName)
         val addrs = nif.inetAddresses
         while (addrs.hasMoreElements() && rawCandidates.size < 32) {
             val addr = addrs.nextElement() ?: continue
@@ -914,13 +1432,20 @@ internal fun discoverLocalUdpCandidates(port: Int): List<RemoteDesktopUdpCandida
             when (addr) {
                 is Inet4Address -> {
                     val host = addr.hostAddress ?: continue
-                    rawCandidates.add(RemoteDesktopUdpCandidate(address = host, port = port, family = "ipv4"))
+                    if (isMobileProxyTunAddress(ifName, host)) continue
+                    val chosenPort = if ((isVpnIf || isTailscaleOverlayTarget(host)) && overlayPort in 1..65_535) overlayPort else port
+                    if (chosenPort in 1..65_535) {
+                        rawCandidates.add(RemoteDesktopUdpCandidate(address = host, port = chosenPort, family = "ipv4"))
+                    }
                 }
                 is Inet6Address -> {
                     val raw = addr.hostAddress ?: continue
                     val clean = raw.substringBefore('%')
                     if (clean.isNotBlank()) {
-                        rawCandidates.add(RemoteDesktopUdpCandidate(address = clean, port = port, family = "ipv6"))
+                        val chosenPort = if ((isVpnIf || isTailscaleOverlayTarget(clean)) && overlayPort in 1..65_535) overlayPort else port
+                        if (chosenPort in 1..65_535) {
+                            rawCandidates.add(RemoteDesktopUdpCandidate(address = clean, port = chosenPort, family = "ipv6"))
+                        }
                     }
                 }
             }
@@ -929,26 +1454,317 @@ internal fun discoverLocalUdpCandidates(port: Int): List<RemoteDesktopUdpCandida
     return rankRemoteDesktopUdpCandidates(rawCandidates, allowLoopback = false, maxCount = 16)
 }
 
+// ── Minimal RFC 5389 STUN Binding Codec for Same-Socket China `srflx` & NAT Delta Detection ──
+
+private const val STUN_MAGIC_COOKIE_INT = 0x2112A442
+private val ORBIS_RELAY_STUN_PORTS = listOf(34780, 34781)
+private val CHINA_MAINLAND_STUN_HOSTS = listOf(
+    "stun.miwifi.com" to 3478,
+    "stun.chat.bilibili.com" to 3478,
+)
+
+internal fun relayMobileStunHosts(relayUrl: String?): List<Pair<String, Int>> {
+    val out = ArrayList<Pair<String, Int>>(3)
+    val raw = relayUrl?.trim().orEmpty()
+    if (raw.isNotEmpty()) {
+        val host = runCatching { java.net.URI(raw).host?.trim('[', ']') }.getOrNull().orEmpty()
+        val lower = host.lowercase()
+        val isLoopback = lower.isEmpty() || lower == "localhost" || lower == "::1" || lower == "0.0.0.0" || lower.startsWith("127.")
+        if (!isLoopback) {
+            for (p in ORBIS_RELAY_STUN_PORTS) {
+                out.add(host to p)
+            }
+        }
+    }
+    if (out.size < 2) {
+        out.add("stun.cloudflare.com" to 3478)
+    }
+    return out
+}
+
+internal fun isStunBindingDatagram(buf: ByteArray, length: Int = buf.size): Boolean {
+    if (length < 20 || length > buf.size) return false
+    if ((buf[0].toInt() and 0xC0) != 0) return false
+    return ByteBuffer.wrap(buf, 4, 4).order(ByteOrder.BIG_ENDIAN).int == STUN_MAGIC_COOKIE_INT
+}
+
+internal fun encodeStunBindingRequestDatagram(txId: ByteArray = Crypto.randomBytes(12)): Pair<ByteArray, String> {
+    require(txId.size == 12) { "STUN txId must be 12 bytes" }
+    val out = ByteArray(20)
+    ByteBuffer.wrap(out).order(ByteOrder.BIG_ENDIAN).apply {
+        putShort(0, 0x0001)
+        putShort(2, 0)
+        putInt(4, STUN_MAGIC_COOKIE_INT)
+    }
+    txId.copyInto(out, 8)
+    val hex = txId.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    return out to hex
+}
+
+internal fun decodeStunBindingResponseDatagram(
+    buf: ByteArray,
+    length: Int = buf.size,
+): Triple<String, String, Int>? {
+    if (!isStunBindingDatagram(buf, length)) return null
+    val bb = ByteBuffer.wrap(buf, 0, length).order(ByteOrder.BIG_ENDIAN)
+    val msgType = bb.getShort(0).toInt() and 0xFFFF
+    val msgLen = bb.getShort(2).toInt() and 0xFFFF
+    if (msgType != 0x0101 || 20 + msgLen > length) return null
+    val txBytes = buf.copyOfRange(8, 20)
+    val txHex = txBytes.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    val cookieBytes = byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)
+
+    var fallback: Triple<String, String, Int>? = null
+    var offset = 20
+    val end = 20 + msgLen
+    while (offset + 4 <= end) {
+        val attrType = bb.getShort(offset).toInt() and 0xFFFF
+        val attrLen = bb.getShort(offset + 2).toInt() and 0xFFFF
+        val valStart = offset + 4
+        val valEnd = valStart + attrLen
+        if (valEnd > end) break
+        if ((attrType == 0x0020 || attrType == 0x0001) && attrLen >= 8) {
+            val isXor = attrType == 0x0020
+            val family = buf[valStart + 1].toInt() and 0xFF
+            val rawPort = bb.getShort(valStart + 2).toInt() and 0xFFFF
+            val port = if (isXor) (rawPort xor (STUN_MAGIC_COOKIE_INT ushr 16)) and 0xFFFF else rawPort
+            if (port in 1..65_535 && family == 0x01) {
+                val octets = IntArray(4) { i ->
+                    val b = buf[valStart + 4 + i].toInt() and 0xFF
+                    if (isXor) b xor (cookieBytes[i].toInt() and 0xFF) else b
+                }
+                val ip = "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}"
+                val res = Triple(txHex, ip, port)
+                if (isXor) return res
+                if (fallback == null) fallback = res
+            }
+        }
+        offset = valStart + ((attrLen + 3) and -4)
+    }
+    return fallback
+}
+
+internal fun classifyMobileStunSamples(samples: List<Pair<String, Int>>): Pair<String, Int?> {
+    if (samples.size < 2) return "unknown" to null
+    val (ip0, p0) = samples[0]
+    val (ip1, p1) = samples[1]
+    if (ip0 != ip1) return "hard_sym" to null
+    val delta = p1 - p0
+    if (delta == 0) return "cone" to null
+    if (kotlin.math.abs(delta) <= 16) return "easy_sym" to delta
+    return "hard_sym" to null
+}
+
+private val mobileStunDnsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+
+private fun isUsablePublicOrLanIpv4(ip: String): Boolean =
+    classifyRemoteDesktopUdpIpv4(ip, allowLoopback = false) != null
+
+private fun resolveNonFakeStunAddress(
+    host: String,
+    resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
+): InetAddress? {
+    if (host.all { it.isDigit() || it == '.' }) {
+        return if (isUsablePublicOrLanIpv4(host)) runCatching { InetAddress.getByName(host) }.getOrNull() else null
+    }
+    val now = System.currentTimeMillis()
+    mobileStunDnsCache[host]?.let { (cachedIp, exp) ->
+        if (exp > now) {
+            return runCatching { InetAddress.getByName(cachedIp) }.getOrNull()
+        }
+    }
+    // 1. Prefer physical non-VPN Network DNS resolver when available
+    val physAddr = runCatching { resolveOnPhysicalNetwork?.invoke(host) }.getOrNull()
+    val physIp = physAddr?.hostAddress
+    if (physAddr != null && physIp != null && isUsablePublicOrLanIpv4(physIp)) {
+        mobileStunDnsCache[host] = physIp to (now + 600_000L)
+        return physAddr
+    }
+    // 2. Try OS default DNS if not Fake-IP (`198.18.0.0/15`)
+    val osAddr = runCatching { InetAddress.getByName(host) }.getOrNull()
+    val osIp = osAddr?.hostAddress
+    if (osAddr != null && osIp != null && isUsablePublicOrLanIpv4(osIp)) {
+        mobileStunDnsCache[host] = osIp to (now + 600_000L)
+        return osAddr
+    }
+    // 3. Concurrent domestic (`223.5.5.5`) + global (`1.1.1.1`) JSON DoH fallback over TLS:443 to bypass Fake-IP `any:53` hijacking worldwide
+    val latch = java.util.concurrent.CountDownLatch(1)
+    val winnerRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    val finished = java.util.concurrent.atomic.AtomicInteger(0)
+    val dohHosts = listOf("223.5.5.5", "1.1.1.1", "223.6.6.6")
+    for (dohHost in dohHosts) {
+        Thread {
+            val dohIp = runCatching {
+                val endpoint = listOf("ht", "tps", ":", "/", "/", dohHost, "/resolve?name=", java.net.URLEncoder.encode(host, "UTF-8"), "&type=1").joinToString("")
+                val conn = (java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 1_100
+                    readTimeout = 1_100
+                    setRequestProperty("Accept", "application/dns-json")
+                }
+                try {
+                    if (conn.responseCode != 200) null
+                    else {
+                        val body = conn.inputStream.bufferedReader().use { it.readText() }
+                        val root = kotlinx.serialization.json.Json.parseToJsonElement(body) as? JsonObject
+                        val answers = root?.get("Answer") as? JsonArray
+                        answers?.firstNotNullOfOrNull { el ->
+                            val obj = el as? JsonObject ?: return@firstNotNullOfOrNull null
+                            val t = (obj["type"] as? JsonPrimitive)?.intOrNull
+                            val d = (obj["data"] as? JsonPrimitive)?.contentOrNull
+                            if (t == 1 && d != null && isUsablePublicOrLanIpv4(d)) d else null
+                        }
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+            if (dohIp != null && winnerRef.compareAndSet(null, dohIp)) {
+                latch.countDown()
+            } else if (finished.incrementAndGet() >= dohHosts.size) {
+                latch.countDown()
+            }
+        }.apply { isDaemon = true }.start()
+    }
+    runCatching { latch.await(1_250, java.util.concurrent.TimeUnit.MILLISECONDS) }
+    val dohWinner = winnerRef.get()
+    if (dohWinner != null) {
+        mobileStunDnsCache[host] = dohWinner to (now + 600_000L)
+        return runCatching { InetAddress.getByName(dohWinner) }.getOrNull()
+    }
+    return null
+}
+
+internal fun hasActiveVpnTransport(context: android.content.Context): Boolean {
+    return runCatching {
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return false
+        cm.allNetworks.any { net ->
+            cm.getNetworkCapabilities(net)?.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+    }.getOrDefault(false)
+}
+
+internal fun findBestPhysicalNetwork(context: android.content.Context): android.net.Network? {
+    return runCatching {
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java) ?: return null
+        cm.allNetworks.mapNotNull { net ->
+            val caps = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+            if (
+                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) ||
+                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                return@mapNotNull null
+            }
+            val score = when {
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> 1
+                caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+                else -> 3
+            }
+            score to net
+        }.minByOrNull { it.first }?.second
+    }.getOrNull()
+}
+
+/**
+ * Only binds the primary UDP socket to a specific physical `NET_CAPABILITY_NOT_VPN` network when
+ * an active `TRANSPORT_VPN` tunnel exists on the device. On standard non-VPN devices, returns `false`
+ * so Android uses its native multi-path OS routing table with a single `DatagramSocket`.
+ */
+internal fun bindUdpSocketToPhysicalNetwork(context: android.content.Context, socket: DatagramSocket): Boolean {
+    return runCatching {
+        if (!hasActiveVpnTransport(context)) return false
+        val chosen = findBestPhysicalNetwork(context) ?: return false
+        chosen.bindSocket(socket)
+        true
+    }.getOrDefault(false)
+}
+
+private fun isPrivateOrOverlayTarget(address: String): Boolean {
+    val lower = address.trim().lowercase()
+    if (lower.startsWith("fd7a:115c:a1e0:")) return true
+    val parts = lower.split('.')
+    if (parts.size == 4) {
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        if (a == 10) return true
+        if (a == 192 && b == 168) return true
+        if (a == 172 && b in 16..31) return true
+        if (a == 100 && b in 64..127) return true
+    }
+    return false
+}
+
+private fun isTailscaleOverlayTarget(address: String): Boolean {
+    val lower = address.trim().lowercase()
+    if (lower.startsWith("fd7a:115c:a1e0:")) return true
+    val parts = lower.split('.')
+    if (parts.size == 4) {
+        val a = parts[0].toIntOrNull() ?: return false
+        val b = parts[1].toIntOrNull() ?: return false
+        return a == 100 && b in 64..127
+    }
+    return false
+}
+
 internal class RemoteDesktopUdpClient(
     private val scope: CoroutineScope,
     private val onUdpActive: () -> Unit,
     private val onMediaFrame: (RemoteDesktopMediaFrame) -> Unit,
+    private val onAudioPacket: (RemoteDesktopAudioPacket) -> Unit = {},
     private val onRttMs: (Int) -> Unit = {},
+    private val onUdpInactive: () -> Unit = {},
+    private val onSrflxUpdated: (candidates: List<RemoteDesktopUdpCandidate>, natKind: String, portDelta: Int?) -> Unit = { _, _, _ -> },
+    private val enableStunDiscovery: Boolean = false,
+    private val relayUrl: String? = null,
+    private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
 ) {
+    private data class HeldMediaFrame(
+        val frame: RemoteDesktopMediaFrame,
+        val storedAtMs: Long,
+    )
+
     private val lock = Any()
+    private val holdLock = Any()
+    private val heldFrames = ArrayList<HeldMediaFrame>(2)
     private val closed = AtomicBoolean(false)
+    private val signaledActive = AtomicBoolean(false)
     private val reassembler = OrbuFrameReassembler(ORBU_MAX_ACTIVE_FRAMES)
     private val probeSeq = java.util.concurrent.atomic.AtomicInteger(1)
     private val probeSentAtMs = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    private val controlSeq = java.util.concurrent.atomic.AtomicInteger(1)
+    private val pendingControlAcks = java.util.concurrent.ConcurrentHashMap<Long, Boolean>()
+    private val txExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "orbis-rdp-udp-tx").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+        }
+    }
+    private val pendingStunTx = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val srflxSamples = java.util.concurrent.CopyOnWriteArrayList<Triple<String, String, Int>>()
+    @Volatile private var detectedNatKind: String = "unknown"
+    @Volatile private var detectedPortDelta: Int? = null
     @Volatile private var socket: DatagramSocket? = null
+    @Volatile private var overlaySocket: DatagramSocket? = null
     @Volatile private var localCandidates: List<RemoteDesktopUdpCandidate> = emptyList()
+    @Volatile private var lastLocalIpSignature: String = ""
+    @Volatile private var currentOffer: RemoteDesktopUdpOffer? = null
+    @Volatile private var supportsDirectControl: Boolean = false
     @Volatile private var sessionKeyBytes: ByteArray? = null
     @Volatile private var tokenBytes: ByteArray? = null
     @Volatile private var remoteTargets: List<InetSocketAddress> = emptyList()
     @Volatile private var verifiedPeer: SocketAddress? = null
+    @Volatile private var verifiedSocket: DatagramSocket? = null
+    @Volatile private var lastInboundMs: Long = 0L
     @Volatile private var activeOfferSignature: String? = null
     private var receiveJob: Job? = null
+    private var overlayReceiveJob: Job? = null
     private var probeJob: Job? = null
+
+    private fun monoMs(): Long = System.nanoTime() / 1_000_000L
+
+    private fun ipSignature(cands: List<RemoteDesktopUdpCandidate>): String =
+        cands.map { "${it.family}:${it.address}" }.sorted().joinToString(",")
 
     fun ensureBound(): List<RemoteDesktopUdpCandidate> {
         if (closed.get()) return emptyList()
@@ -965,29 +1781,178 @@ internal class RemoteDesktopUdpClient(
                     runCatching { sendBufferSize = 512 * 1024 }
                 }
             }.getOrNull() ?: return emptyList()
+            val boundPhysical = bindPhysicalSocket?.invoke(created) == true
+            val createdOverlay = if (boundPhysical) {
+                runCatching {
+                    DatagramSocket(0).apply {
+                        reuseAddress = true
+                        runCatching { receiveBufferSize = 1024 * 1024 }
+                        runCatching { sendBufferSize = 512 * 1024 }
+                    }
+                }.getOrNull()
+            } else {
+                null
+            }
             socket = created
-            localCandidates = discoverLocalUdpCandidates(created.localPort)
-            startReceiveLoopLocked(created)
+            overlaySocket = createdOverlay
+            pendingStunTx.clear()
+            srflxSamples.clear()
+            detectedNatKind = "unknown"
+            detectedPortDelta = null
+            val discovered = discoverLocalUdpCandidates(
+                port = created.localPort,
+                overlayPort = createdOverlay?.localPort ?: 0,
+            )
+            localCandidates = discovered
+            lastLocalIpSignature = ipSignature(discovered)
+            startReceiveLoopLocked(created, isOverlay = false)
+            if (createdOverlay != null) {
+                startReceiveLoopLocked(createdOverlay, isOverlay = true)
+            }
+            if (enableStunDiscovery) {
+                launchStunProbeAsync(created)
+            }
             return localCandidates
+        }
+    }
+
+    suspend fun awaitInitialCandidates(maxWaitMs: Long = 140L): Triple<List<RemoteDesktopUdpCandidate>, String, Int?> {
+        ensureBound()
+        if (enableStunDiscovery && maxWaitMs > 0L) {
+            var waited = 0L
+            while (waited < maxWaitMs && !closed.get() && srflxSamples.size < 2) {
+                delay(20L)
+                waited += 20L
+            }
+        }
+        return Triple(mergedCandidatesWithSrflx(), detectedNatKind, detectedPortDelta)
+    }
+
+    private fun socketsForProbingTarget(target: SocketAddress, fallback: DatagramSocket): List<DatagramSocket> {
+        val phys = socket?.takeIf { !it.isClosed } ?: fallback
+        val ov = overlaySocket?.takeIf { !it.isClosed } ?: return listOf(phys)
+        val hostAddr = (target as? InetSocketAddress)?.address?.hostAddress ?: return listOf(phys)
+        if (isTailscaleOverlayTarget(hostAddr)) {
+            return listOf(ov)
+        }
+        // Happy-Eyeballs dual-path probe for RFC1918 private addresses: covers both physical Wi-Fi/Campus-L3
+        // AND routed VPN tunnels (WireGuard `10.8.x`, ZeroTier `192.168.192.x`, Corporate split-tunnel `10.x`/`172.x`)!
+        if (isPrivateOrOverlayTarget(hostAddr)) {
+            return listOf(phys, ov)
+        }
+        // Public WAN `srflx` always probes via physical non-VPN socket so Fake-IP TUN never hijacks hole-punching
+        return listOf(phys)
+    }
+
+    private fun launchStunProbeAsync(sock: DatagramSocket) {
+        scope.launch(Dispatchers.IO) {
+            for ((host, port) in CHINA_MAINLAND_STUN_HOSTS) {
+                if (closed.get() || sock.isClosed) break
+                val addr = resolveNonFakeStunAddress(host, resolveOnPhysicalNetwork) ?: continue
+                val (reqBytes, txHex) = encodeStunBindingRequestDatagram()
+                pendingStunTx[txHex] = "t0|$host:$port"
+                runCatching {
+                    sock.send(DatagramPacket(reqBytes, reqBytes.size, InetSocketAddress(addr, port)))
+                }
+            }
+            val fallbackHosts = relayMobileStunHosts(relayUrl)
+            if (fallbackHosts.isEmpty()) return@launch
+            delay(160L)
+            if (closed.get() || sock.isClosed) return@launch
+            if (srflxSamples.count { it.first.startsWith("t0|") } < 2) {
+                for ((host, port) in fallbackHosts) {
+                    if (closed.get() || sock.isClosed) break
+                    val addr = resolveNonFakeStunAddress(host, resolveOnPhysicalNetwork) ?: continue
+                    val (reqBytes, txHex) = encodeStunBindingRequestDatagram()
+                    pendingStunTx[txHex] = "t1|$host:$port"
+                    runCatching {
+                        sock.send(DatagramPacket(reqBytes, reqBytes.size, InetSocketAddress(addr, port)))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun mergedCandidatesWithSrflx(): List<RemoteDesktopUdpCandidate> {
+        val seen = HashSet<String>()
+        val merged = ArrayList<RemoteDesktopUdpCandidate>(16)
+        for (c in localCandidates) {
+            if (seen.add("${c.family}|${c.address}|${c.port}")) merged.add(c)
+        }
+        for ((_, ip, port) in srflxSamples) {
+            if (merged.size >= 16) break
+            if (seen.add("ipv4|$ip|$port")) {
+                merged.add(RemoteDesktopUdpCandidate(address = ip, port = port, family = "ipv4"))
+            }
+        }
+        return merged
+    }
+
+    /**
+     * Checks whether the phone's active network interfaces changed (e.g., 5G -> Home Wi-Fi or SSID switch).
+     * When changed, rebinds a fresh UDP socket on the new OS route and restarts fast hole-punch probing (ICE Restart),
+     * returning the new `RemoteDesktopUdpCandidate` list to advertise to Host via `host.desktop.configure`.
+     */
+    fun checkNetworkChangeAndReprobe(): List<RemoteDesktopUdpCandidate>? {
+        if (closed.get()) return null
+        val currentPort = socket?.takeIf { !it.isClosed }?.localPort ?: 0
+        val probePort = if (currentPort in 1..65_535) currentPort else 9999
+        val freshSample = discoverLocalUdpCandidates(probePort)
+        val freshSig = ipSignature(freshSample)
+        if (freshSig == lastLocalIpSignature) return null
+
+        synchronized(lock) {
+            if (closed.get()) return null
+            runCatching { socket?.close() }
+            runCatching { overlaySocket?.close() }
+            socket = null
+            overlaySocket = null
+            verifiedPeer = null
+            verifiedSocket = null
+            if (signaledActive.compareAndSet(true, false)) {
+                onUdpInactive()
+            }
+            val rebound = ensureBound()
+            lastLocalIpSignature = ipSignature(rebound)
+            val offer = currentOffer
+            if (offer != null) {
+                activeOfferSignature = null
+                applyOffer(offer)
+            }
+            return rebound
         }
     }
 
     fun applyOffer(offer: RemoteDesktopUdpOffer) {
         if (closed.get()) return
-        val signature = "${offer.sessionKey}|${offer.token}|${offer.candidates.joinToString(",") { "${it.address}:${it.port}" }}"
-        if (signature == activeOfferSignature) return
+        val signature = "${offer.sessionKey}|${offer.token}|${offer.natKind}|${offer.portDelta}|${offer.candidates.joinToString(",") { "${it.address}:${it.port}" }}"
+        if (signature == activeOfferSignature) {
+            if (!signaledActive.get() && probeJob?.isActive != true) {
+                activeOfferSignature = null
+            } else {
+                return
+            }
+        }
         val key = runCatching {
             Crypto.fromBase64UrlFixed(offer.sessionKey, Crypto.SYMMETRIC_KEY_BYTES, "udpOffer.sessionKey")
         }.getOrNull() ?: return
         val tok = offer.token.toByteArray(Charsets.UTF_8)
 
         ensureBound()
+        var resyncSrflx: Triple<List<RemoteDesktopUdpCandidate>, String, Int?>? = null
         synchronized(lock) {
             if (closed.get()) return
+            currentOffer = offer
+            supportsDirectControl = offer.supportsDirectControl
             activeOfferSignature = signature
             sessionKeyBytes = key
             tokenBytes = tok
             verifiedPeer = null
+            verifiedSocket = null
+            if (srflxSamples.isNotEmpty()) {
+                resyncSrflx = Triple(mergedCandidatesWithSrflx(), detectedNatKind, detectedPortDelta)
+            }
+            flushAllHeldFrames()
             reassembler.clear()
             probeJob?.cancel()
             val currentSock = socket ?: return
@@ -998,52 +1963,331 @@ internal class RemoteDesktopUdpClient(
                         InetSocketAddress(InetAddress.getByName(cand.address), cand.port)
                     }.getOrNull()
                 }
-                remoteTargets = resolved
-                if (resolved.isEmpty()) return@launch
-                var attempt = 0
-                while (isActive && !closed.get() && !currentSock.isClosed) {
-                    val activeKey = sessionKeyBytes ?: break
-                    val activeToken = tokenBytes ?: break
-                    val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
-                    val pingPlaintext = ByteArray(activeToken.size + 4)
-                    activeToken.copyInto(pingPlaintext, 0)
-                    ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
-                        .order(ByteOrder.BIG_ENDIAN)
-                        .putInt(seq.toInt())
-                    val probeBytes = runCatching {
-                        encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
-                    }.getOrNull() ?: break
-                    val sentAt = SystemClock.elapsedRealtime()
-                    probeSentAtMs[seq] = sentAt
-                    if (probeSentAtMs.size > 32) {
-                        val cutoff = sentAt - 10_000L
-                        probeSentAtMs.entries.removeIf { it.value < cutoff }
-                    }
-                    val peer = verifiedPeer
-                    if (peer != null) {
-                        runCatching {
-                            currentSock.send(DatagramPacket(probeBytes, probeBytes.size, peer))
-                        }
-                    } else {
-                        for (target in resolved) {
-                            runCatching {
-                                currentSock.send(DatagramPacket(probeBytes, probeBytes.size, target))
+                // Campus-safe bounded linear prediction (<= 16 ports) when Host reports sequential EasySymmetric NAT4
+                val predictedTargets = buildList {
+                    val delta = offer.portDelta
+                    if (
+                        offer.natKind == "easy_sym" &&
+                        delta != null &&
+                        delta != 0 &&
+                        kotlin.math.abs(delta) <= 16 &&
+                        detectedNatKind != "hard_sym"
+                    ) {
+                        val baseCand = filteredCandidates.lastOrNull { it.family == "ipv4" }
+                        val baseAddr = baseCand?.let { runCatching { InetAddress.getByName(it.address) }.getOrNull() }
+                        if (baseCand != null && baseAddr != null) {
+                            for (k in 1..16) {
+                                val p = baseCand.port + delta * k
+                                if (p in 1024..65_535) {
+                                    add(InetSocketAddress(baseAddr, p))
+                                }
                             }
                         }
                     }
-                    attempt += 1
-                    delay(if (attempt <= 5 && verifiedPeer == null) 220L else 2_000L)
+                }
+                remoteTargets = resolved
+                if (resolved.isEmpty()) return@launch
+                var tick = 0
+                var burstRemaining = 8
+                while (isActive && !closed.get() && !currentSock.isClosed) {
+                    val now = monoMs()
+                    flushExpiredHeldFrames(now)
+
+                    // Fast 900ms client stall watchdog when Wi-Fi drops mid-stream
+                    if (
+                        signaledActive.get() &&
+                        lastInboundMs > 0L &&
+                        now - lastInboundMs >= REMOTE_DESKTOP_UDP_CLIENT_STALL_MS
+                    ) {
+                        verifiedPeer = null
+                        if (signaledActive.compareAndSet(true, false)) {
+                            onUdpInactive()
+                        }
+                        burstRemaining = 8
+                    }
+
+                    val activeKey = sessionKeyBytes ?: break
+                    val activeToken = tokenBytes ?: break
+                    val isCurrentlyActive = signaledActive.get()
+                    val shouldSendProbe = when {
+                        !isCurrentlyActive && burstRemaining > 0 -> {
+                            burstRemaining -= 1
+                            true
+                        }
+                        isCurrentlyActive -> (tick % 3) == 0 // ~660ms steady keepalive + RTT probe
+                        else -> (tick % 36) == 0 || (tick % 36) == 1 // ~8s background Relay->P2P upgrade re-probe
+                    }
+
+                    if (shouldSendProbe) {
+                        val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
+                        val pingPlaintext = ByteArray(activeToken.size + 4)
+                        activeToken.copyInto(pingPlaintext, 0)
+                        ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
+                            .order(ByteOrder.BIG_ENDIAN)
+                            .putInt(seq.toInt())
+                        val probeBytes = runCatching {
+                            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
+                        }.getOrNull() ?: break
+                        probeSentAtMs[seq] = now
+                        if (probeSentAtMs.size > 32) {
+                            val cutoff = now - 10_000L
+                            probeSentAtMs.entries.removeIf { it.value < cutoff }
+                        }
+                        val peer = verifiedPeer
+                        if (peer != null && isCurrentlyActive) {
+                            val activeSock = verifiedSocket?.takeIf { !it.isClosed }
+                                ?: socketsForProbingTarget(peer, currentSock).firstOrNull()
+                                ?: currentSock
+                            runCatching {
+                                activeSock.send(DatagramPacket(probeBytes, probeBytes.size, peer))
+                            }
+                        } else {
+                            for (target in resolved) {
+                                for (targetSock in socketsForProbingTarget(target, currentSock)) {
+                                    runCatching {
+                                        targetSock.send(DatagramPacket(probeBytes, probeBytes.size, target))
+                                    }
+                                }
+                            }
+                            if (burstRemaining >= 6 && predictedTargets.isNotEmpty()) {
+                                for (pred in predictedTargets) {
+                                    for (predSock in socketsForProbingTarget(pred, currentSock)) {
+                                        runCatching {
+                                            predSock.send(DatagramPacket(probeBytes, probeBytes.size, pred))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    tick += 1
+                    delay(220L)
+                }
+            }
+        }
+        resyncSrflx?.let { (cands, kind, delta) ->
+            onSrflxUpdated(cands, kind, delta)
+        }
+    }
+
+    fun canSendDirectControl(): Boolean =
+        !closed.get() &&
+            signaledActive.get() &&
+            supportsDirectControl &&
+            verifiedPeer != null &&
+            sessionKeyBytes != null &&
+            tokenBytes != null
+
+    private fun dispatchControlDatagram(pktBytes: ByteArray) {
+        if (closed.get()) return
+        runCatching {
+            txExecutor.execute {
+                if (closed.get()) return@execute
+                val peer = verifiedPeer ?: return@execute
+                val fallbackSock = socket?.takeIf { !it.isClosed } ?: return@execute
+                val activeSock = verifiedSocket?.takeIf { !it.isClosed }
+                    ?: socketsForProbingTarget(peer, fallbackSock).firstOrNull()
+                    ?: fallbackSock
+                runCatching {
+                    activeSock.send(DatagramPacket(pktBytes, pktBytes.size, peer))
                 }
             }
         }
     }
 
-    private fun startReceiveLoopLocked(sock: DatagramSocket) {
-        receiveJob?.cancel()
-        receiveJob = scope.launch(Dispatchers.IO) {
+    /**
+     * Sends `host.desktop.input` or `host.desktop.frame.ack` directly over the active P2P UDP socket
+     * on a dedicated non-UI high-priority sender thread (bypassing overseas Relay WebSocket TCP & main-thread locks).
+     * Discrete inputs (`requiresAck = true`) retry idempotently over UDP at +28ms/+70ms and fall back to E2EE if UDP drops.
+     */
+    fun sendDirectControl(
+        payload: JsonObject,
+        requiresAck: Boolean,
+        onFallback: (() -> Unit)? = null,
+    ): Boolean {
+        if (!canSendDirectControl()) return false
+        val key = sessionKeyBytes ?: return false
+        val tok = tokenBytes ?: return false
+        val jsonBytes = payload.toString().toByteArray(Charsets.UTF_8)
+        if (ORBU_CONTROL_HEADER_BYTES + ORBU_NONCE_BYTES + tok.size + 4 + jsonBytes.size + ORBU_TAG_BYTES > ORBU_MAX_DATAGRAM_BYTES) {
+            return false
+        }
+        val seq = controlSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
+        val pktBytes = runCatching {
+            encodeOrbuDirectControlPacket(
+                sessionKey = key,
+                tokenBytes = tok,
+                controlSeq = seq,
+                jsonBytes = jsonBytes,
+                requiresAck = requiresAck,
+            )
+        }.getOrNull() ?: return false
+
+        if (!requiresAck) {
+            dispatchControlDatagram(pktBytes)
+            return true
+        }
+
+        pendingControlAcks[seq] = true
+        dispatchControlDatagram(pktBytes)
+        scope.launch(Dispatchers.IO) {
+            val delays = longArrayOf(28L, 42L, 65L)
+            for (i in delays.indices) {
+                delay(delays[i])
+                if (closed.get() || !pendingControlAcks.containsKey(seq)) return@launch
+                if (!signaledActive.get() || verifiedPeer == null) {
+                    if (pendingControlAcks.remove(seq) != null) {
+                        onFallback?.invoke()
+                    }
+                    return@launch
+                }
+                if (i < delays.lastIndex) {
+                    dispatchControlDatagram(pktBytes)
+                }
+            }
+            pendingControlAcks.remove(seq)
+        }
+        return true
+    }
+
+    private fun sendImmediateProbeTo(sock: DatagramSocket, peerAddress: SocketAddress) {
+        val activeKey = sessionKeyBytes ?: return
+        val activeToken = tokenBytes ?: return
+        val seq = probeSeq.getAndIncrement().toLong() and 0xFFFFFFFFL
+        val pingPlaintext = ByteArray(activeToken.size + 4)
+        activeToken.copyInto(pingPlaintext, 0)
+        ByteBuffer.wrap(pingPlaintext, activeToken.size, 4)
+            .order(ByteOrder.BIG_ENDIAN)
+            .putInt(seq.toInt())
+        val probeBytes = runCatching {
+            encodeOrbuControlPacket(ORBU_KIND_PROBE, activeKey, pingPlaintext)
+        }.getOrNull() ?: return
+        probeSentAtMs[seq] = monoMs()
+        runCatching {
+            sock.send(DatagramPacket(probeBytes, probeBytes.size, peerAddress))
+        }
+    }
+
+    private fun noteVerifiedInbound(sock: DatagramSocket, peerAddress: SocketAddress, nowMs: Long): Boolean {
+        val existing = verifiedPeer
+        if (existing != null && existing != peerAddress) {
+            val freshActive = lastInboundMs > 0L && (nowMs - lastInboundMs) < 1_200L
+            val curIp = (existing as? InetSocketAddress)?.address?.hostAddress
+            val newIp = (peerAddress as? InetSocketAddress)?.address?.hostAddress
+            if (
+                freshActive &&
+                curIp != null &&
+                newIp != null &&
+                remoteDesktopCandidatePriorityRank(newIp) > remoteDesktopCandidatePriorityRank(curIp)
+            ) {
+                return false
+            }
+        }
+        val changed = existing != peerAddress
+        lastInboundMs = nowMs
+        verifiedPeer = peerAddress
+        verifiedSocket = sock
+        if (signaledActive.compareAndSet(false, true)) {
+            onUdpActive()
+        }
+        return changed
+    }
+
+    private fun sendNackIfNeeded(sock: DatagramSocket, peerAddress: SocketAddress, key: ByteArray, nowMs: Long) {
+        val tok = tokenBytes ?: return
+        val missing = reassembler.drainPendingNacks(nowMs = nowMs)
+        if (missing.isEmpty()) return
+        val pktBytes = runCatching { encodeOrbuNackPacket(key, tok, missing) }.getOrNull() ?: return
+        val dest = verifiedPeer ?: peerAddress
+        runCatching {
+            sock.send(DatagramPacket(pktBytes, pktBytes.size, dest))
+        }
+    }
+
+    private fun deliverOrderedMediaFrame(frame: RemoteDesktopMediaFrame, nowMs: Long) {
+        flushExpiredHeldFrames(nowMs)
+        val toEmit = ArrayList<RemoteDesktopMediaFrame>(3)
+        synchronized(holdLock) {
+            if (!frame.keyframe && reassembler.hasOlderIncompleteFrame(frame.seq)) {
+                if (heldFrames.size >= 2) {
+                    toEmit.add(heldFrames.removeAt(0).frame)
+                }
+                heldFrames.add(HeldMediaFrame(frame, nowMs))
+                heldFrames.sortBy { it.frame.seq }
+            } else {
+                val iter = heldFrames.iterator()
+                while (iter.hasNext()) {
+                    val item = iter.next()
+                    if (item.frame.seq <= frame.seq) {
+                        iter.remove()
+                        if (item.frame.seq < frame.seq) {
+                            toEmit.add(item.frame)
+                        }
+                    } else {
+                        break
+                    }
+                }
+                toEmit.add(frame)
+                val postIter = heldFrames.iterator()
+                while (postIter.hasNext()) {
+                    val next = postIter.next()
+                    if (!reassembler.hasOlderIncompleteFrame(next.frame.seq)) {
+                        postIter.remove()
+                        toEmit.add(next.frame)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        for (f in toEmit) {
+            onMediaFrame(f)
+        }
+    }
+
+    private fun flushExpiredHeldFrames(nowMs: Long) {
+        val expired: List<RemoteDesktopMediaFrame> = synchronized(holdLock) {
+            if (heldFrames.isEmpty()) return
+            val out = ArrayList<RemoteDesktopMediaFrame>(heldFrames.size)
+            val iter = heldFrames.iterator()
+            while (iter.hasNext()) {
+                val item = iter.next()
+                if (nowMs - item.storedAtMs >= REMOTE_DESKTOP_UDP_NACK_HOLD_MS) {
+                    iter.remove()
+                    out.add(item.frame)
+                } else {
+                    break
+                }
+            }
+            out
+        }
+        for (f in expired) {
+            onMediaFrame(f)
+        }
+    }
+
+    private fun flushAllHeldFrames() {
+        val remaining: List<RemoteDesktopMediaFrame> = synchronized(holdLock) {
+            if (heldFrames.isEmpty()) return
+            val out = heldFrames.map { it.frame }
+            heldFrames.clear()
+            out
+        }
+        for (f in remaining) {
+            onMediaFrame(f)
+        }
+    }
+
+    private fun startReceiveLoopLocked(sock: DatagramSocket, isOverlay: Boolean = false) {
+        if (isOverlay) {
+            overlayReceiveJob?.cancel()
+        } else {
+            receiveJob?.cancel()
+        }
+        val job = scope.launch(Dispatchers.IO) {
             val buffer = ByteArray(2048)
             val packet = DatagramPacket(buffer, buffer.size)
-            var signaledActive = false
             while (isActive && !closed.get() && !sock.isClosed) {
                 try {
                     packet.length = buffer.size
@@ -1052,47 +2296,91 @@ internal class RemoteDesktopUdpClient(
                     if (closed.get() || sock.isClosed) break
                     continue
                 }
+                if (isStunBindingDatagram(packet.data, packet.length)) {
+                    val stunResp = decodeStunBindingResponseDatagram(packet.data, packet.length)
+                    if (stunResp != null) {
+                        val (txHex, mappedIp, mappedPort) = stunResp
+                        val srvKey = pendingStunTx.remove(txHex)
+                        if (srvKey != null) {
+                            srflxSamples.removeAll { it.first == srvKey }
+                            srflxSamples.add(Triple(srvKey, mappedIp, mappedPort))
+                            val tierPrefix = srvKey.substringBefore('|', "t0")
+                            val sameTier = srflxSamples.filter { it.first.startsWith("$tierPrefix|") }
+                            val pool = if (sameTier.size >= 2) sameTier else srflxSamples
+                            val (kind, delta) = classifyMobileStunSamples(pool.map { it.second to it.third })
+                            detectedNatKind = kind
+                            detectedPortDelta = delta
+                            onSrflxUpdated(mergedCandidatesWithSrflx(), kind, delta)
+                        }
+                    }
+                    continue
+                }
                 val key = sessionKeyBytes ?: continue
                 val decoded = decodeOrbuPacket(key, packet.data, packet.length) ?: continue
+                val now = monoMs()
                 when (decoded) {
                     is OrbuDecodedPacket.Control -> {
                         val expected = tokenBytes
                         if (
-                            decoded.kind == ORBU_KIND_PONG &&
+                            (decoded.kind == ORBU_KIND_PONG || decoded.kind == ORBU_KIND_PROBE) &&
                             expected != null &&
                             (decoded.plaintext.contentEquals(expected) ||
                                 (decoded.plaintext.size == expected.size + 4 &&
                                     decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)))
                         ) {
+                            var echoedSeq = -1L
                             if (decoded.plaintext.size == expected.size + 4) {
-                                val echoedSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
+                                echoedSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
                                     .order(ByteOrder.BIG_ENDIAN)
                                     .int.toLong() and 0xFFFFFFFFL
-                                val sentAt = probeSentAtMs.remove(echoedSeq)
-                                if (sentAt != null) {
-                                    val rtt = (SystemClock.elapsedRealtime() - sentAt).coerceIn(0L, 9_999L).toInt()
-                                    onRttMs(rtt)
+                                if (decoded.kind == ORBU_KIND_PONG && echoedSeq > 0L) {
+                                    val sentAt = probeSentAtMs.remove(echoedSeq)
+                                    if (sentAt != null) {
+                                        val rtt = (now - sentAt).coerceIn(0L, 9_999L).toInt()
+                                        onRttMs(rtt)
+                                    }
                                 }
                             }
-                            verifiedPeer = packet.socketAddress
-                            if (!signaledActive) {
-                                signaledActive = true
-                                onUdpActive()
+                            val peerChanged = noteVerifiedInbound(sock, packet.socketAddress, now)
+                            // When receiving a Host hole-punch PONG (seq == 0) or new prflx endpoint,
+                            // reply immediately on the same socket so Host locks `#peer` in 0.5 RTT!
+                            if (peerChanged || echoedSeq == 0L || decoded.kind == ORBU_KIND_PROBE) {
+                                sendImmediateProbeTo(sock, packet.socketAddress)
                             }
+                        } else if (
+                            decoded.kind == ORBU_KIND_CONTROL_ACK &&
+                            expected != null &&
+                            decoded.plaintext.size == expected.size + 4 &&
+                            decoded.plaintext.copyOfRange(0, expected.size).contentEquals(expected)
+                        ) {
+                            val ackSeq = ByteBuffer.wrap(decoded.plaintext, expected.size, 4)
+                                .order(ByteOrder.BIG_ENDIAN)
+                                .int.toLong() and 0xFFFFFFFFL
+                            pendingControlAcks.remove(ackSeq)
+                            noteVerifiedInbound(sock, packet.socketAddress, now)
                         }
                     }
+                    is OrbuDecodedPacket.DirectControl -> Unit
                     is OrbuDecodedPacket.MediaChunk -> {
-                        verifiedPeer = packet.socketAddress
-                        if (!signaledActive) {
-                            signaledActive = true
-                            onUdpActive()
-                        }
-                        val assembled = reassembler.offer(decoded) ?: continue
-                        val frame = runCatching { decodeRemoteDesktopMediaFrame(assembled) }.getOrNull() ?: continue
-                        onMediaFrame(frame)
+                        noteVerifiedInbound(sock, packet.socketAddress, now)
+                        val assembled = reassembler.offer(decoded)
+                        sendNackIfNeeded(sock, packet.socketAddress, key, now)
+                        val bytes = assembled ?: continue
+                        val frame = runCatching { decodeRemoteDesktopMediaFrame(bytes) }.getOrNull() ?: continue
+                        deliverOrderedMediaFrame(frame, now)
+                    }
+                    is OrbuDecodedPacket.Audio -> {
+                        noteVerifiedInbound(sock, packet.socketAddress, now)
+                        val audio = runCatching { decodeRemoteDesktopAudioPacket(decoded.orbaPayload) }.getOrNull() ?: continue
+                        onAudioPacket(audio)
                     }
                 }
             }
+        }
+        if (isOverlay) {
+            overlayReceiveJob = job
+        } else {
+            receiveJob = job
         }
     }
 
@@ -1103,14 +2391,25 @@ internal class RemoteDesktopUdpClient(
             probeJob = null
             receiveJob?.cancel()
             receiveJob = null
+            overlayReceiveJob?.cancel()
+            overlayReceiveJob = null
             runCatching { socket?.close() }
+            runCatching { overlaySocket?.close() }
             socket = null
+            overlaySocket = null
+            currentOffer = null
             sessionKeyBytes = null
             tokenBytes = null
             remoteTargets = emptyList()
             verifiedPeer = null
+            verifiedSocket = null
+            supportsDirectControl = false
             activeOfferSignature = null
+            pendingControlAcks.clear()
+            signaledActive.set(false)
+            flushAllHeldFrames()
             reassembler.clear()
+            runCatching { txExecutor.shutdownNow() }
         }
     }
 }
@@ -1457,6 +2756,135 @@ internal class RemoteDesktopDecoder(
                 releaseCodecInternal()
                 surface = null
             }
+        }
+        executor.shutdown()
+    }
+}
+
+// ── Low-Latency AudioTrack System Audio Player ──
+
+internal class RemoteDesktopAudioPlayer {
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "orbis-remote-desktop-audio").apply { isDaemon = true }
+    }
+    private val closed = AtomicBoolean(false)
+    private val enabled = AtomicBoolean(true)
+    private val queuedPackets = AtomicInteger(0)
+
+    private var audioTrack: AudioTrack? = null
+    private var configuredSampleRate = 0
+    private var configuredChannels = 0
+
+    fun setEnabled(nextEnabled: Boolean) {
+        enabled.set(nextEnabled)
+        if (!nextEnabled && !closed.get()) {
+            runCatching {
+                executor.execute { releaseTrackInternal() }
+            }
+        }
+    }
+
+    fun stop() {
+        if (closed.get()) return
+        runCatching {
+            executor.execute { releaseTrackInternal() }
+        }
+    }
+
+    fun submitPacket(packet: RemoteDesktopAudioPacket) {
+        if (closed.get() || !enabled.get()) return
+        val pending = queuedPackets.incrementAndGet()
+        // Cap audio jitter backlog at 6 packets (~120ms) so audio never drifts behind live video.
+        if (pending > 6) {
+            queuedPackets.decrementAndGet()
+            return
+        }
+        try {
+            executor.execute {
+                try {
+                    playInternal(packet)
+                } finally {
+                    queuedPackets.decrementAndGet()
+                }
+            }
+        } catch (_: Exception) {
+            queuedPackets.decrementAndGet()
+        }
+    }
+
+    private fun playInternal(packet: RemoteDesktopAudioPacket) {
+        if (closed.get() || !enabled.get()) return
+        val pcm16 = runCatching { decodeAudioPacketPcm16(packet) }.getOrNull() ?: return
+        if (pcm16.isEmpty()) return
+
+        if (
+            audioTrack == null ||
+            configuredSampleRate != packet.sampleRate ||
+            configuredChannels != packet.channels
+        ) {
+            if (!configureTrackInternal(packet.sampleRate, packet.channels)) return
+        }
+        val track = audioTrack ?: return
+        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            runCatching { track.play() }
+        }
+        runCatching {
+            track.write(pcm16, 0, pcm16.size, AudioTrack.WRITE_BLOCKING)
+        }
+    }
+
+    private fun configureTrackInternal(sampleRate: Int, channels: Int): Boolean {
+        releaseTrackInternal()
+        val channelMask = if (channels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return false
+        val fortyMsBytes = (sampleRate / 25) * channels * 2
+        val bufBytes = maxOf(minBuf, fortyMsBytes)
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelMask)
+            .build()
+
+        return runCatching {
+            val builder = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(bufBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            val track = builder.build()
+            track.play()
+            audioTrack = track
+            configuredSampleRate = sampleRate
+            configuredChannels = channels
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun releaseTrackInternal() {
+        val current = audioTrack
+        audioTrack = null
+        configuredSampleRate = 0
+        configuredChannels = 0
+        if (current != null) {
+            runCatching { current.pause() }
+            runCatching { current.flush() }
+            runCatching { current.release() }
+        }
+    }
+
+    fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching {
+            executor.execute { releaseTrackInternal() }
         }
         executor.shutdown()
     }
@@ -1991,6 +3419,7 @@ internal data class RemoteDesktopUiState(
     val selectedDisplayId: String? = null,
     val quality: RemoteDesktopQualityPreset = RemoteDesktopQualityPreset.Auto,
     val controlEnabled: Boolean = false,
+    val audioEnabled: Boolean = true,
     val dragLocked: Boolean = false,
     val pointerMode: RemoteDesktopPointerMode = RemoteDesktopPointerMode.Trackpad,
     val stickyModifiers: Set<RemoteDesktopModifier> = emptySet(),
@@ -2104,12 +3533,23 @@ internal fun formatRemoteDesktopTelemetryLabel(
     height: Int,
     fps: Int?,
     rttMs: Int?,
+    targetFps: Int? = null,
+    routeLabel: String? = null,
 ): String? {
-    val parts = ArrayList<String>(3)
+    val parts = ArrayList<String>(4)
+    if (!routeLabel.isNullOrEmpty()) {
+        parts.add(routeLabel)
+    }
     if (width > 0 && height > 0) {
         parts.add("${width}×${height}")
     }
-    if (fps != null) {
+    if (targetFps != null && targetFps > 0) {
+        if (fps != null) {
+            parts.add("$fps/$targetFps fps")
+        } else {
+            parts.add("--/$targetFps fps")
+        }
+    } else if (fps != null) {
         parts.add("$fps fps")
     }
     if (rttMs != null) {
@@ -2246,6 +3686,9 @@ internal class RemoteDesktopController(
     val hostId: String,
     private val sendControl: (JsonObject) -> Boolean,
     private val isReady: () -> Boolean,
+    private val relayUrlProvider: () -> String? = { null },
+    private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
+    private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
@@ -2283,21 +3726,38 @@ internal class RemoteDesktopController(
 
     @Volatile private var screenOpen = false
     @Volatile private var udpClient: RemoteDesktopUdpClient? = null
+    private val audioPlayer = RemoteDesktopAudioPlayer()
     private val statsTracker = RemoteDesktopStatsTracker()
     private val pendingStateReadSentAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     @Volatile private var lastUdpRttAtMs: Long = Long.MIN_VALUE / 2
     private var telemetryJob: Job? = null
 
+    private fun dispatchRealtimeControl(payload: JsonObject, reliable: Boolean) {
+        val sentViaUdp = udpClient?.sendDirectControl(
+            payload = payload,
+            requiresAck = reliable,
+            onFallback = if (reliable) {
+                { if (isReady()) sendControl(payload) }
+            } else {
+                null
+            },
+        ) == true
+        if (!sentViaUdp) {
+            sendControl(payload)
+        }
+    }
+
     private val ackCoalescer = RemoteDesktopAckCoalescer(
         scope = scope,
         onEmitAck = { sid, seq, decodeMs, reqKeyframe ->
-            sendControl(
-                buildHostDesktopFrameAckPayload(
+            dispatchRealtimeControl(
+                payload = buildHostDesktopFrameAckPayload(
                     sessionId = sid,
                     lastSeq = seq,
                     decodeMs = decodeMs,
                     requestKeyframe = reqKeyframe.takeIf { it },
                 ),
+                reliable = false,
             )
         },
     )
@@ -2374,10 +3834,12 @@ internal class RemoteDesktopController(
         val sessionId = newRemoteDesktopSessionId()
         val current = mutableUi.value
         val control = if (resetControlToViewOnly) false else current.controlEnabled
+        val audio = current.audioEnabled
         val quality = current.quality
         val displayId = current.selectedDisplayId
 
         closeUdpInternal()
+        audioPlayer.setEnabled(audio)
         telemetryJob?.cancel()
         telemetryJob = null
         statsTracker.reset()
@@ -2394,9 +3856,37 @@ internal class RemoteDesktopController(
             onUdpActive = {
                 mutableUi.update { if (it.sessionId == sessionId) it.copy(udpMediaActive = true) else it }
             },
+            onUdpInactive = {
+                mutableUi.update { if (it.sessionId == sessionId && it.udpMediaActive) it.copy(udpMediaActive = false) else it }
+            },
+            enableStunDiscovery = true,
+            relayUrl = relayUrlProvider(),
+            bindPhysicalSocket = bindPhysicalSocket,
+            resolveOnPhysicalNetwork = resolveOnPhysicalNetwork,
+            onSrflxUpdated = { cands, natKind, portDelta ->
+                if (mutableUi.value.sessionId == sessionId && isReady() && cands.isNotEmpty()) {
+                    val cfgReqId = connectionRequestId()
+                    trackedRequestIds.add(cfgReqId)
+                    sendControl(
+                        buildHostDesktopConfigurePayload(
+                            sessionId = sessionId,
+                            requestId = cfgReqId,
+                            udpCandidates = cands,
+                            udpNatKind = natKind.takeIf { it != "unknown" },
+                            udpPortDelta = portDelta,
+                        ),
+                    )
+                }
+            },
             onMediaFrame = { mediaFrame ->
                 if (mutableUi.value.sessionId == sessionId) {
                     decoder.submitFrame(sessionId, mediaFrame)
+                }
+            },
+            onAudioPacket = { audioPacket ->
+                val active = mutableUi.value
+                if (active.sessionId == sessionId && active.audioEnabled) {
+                    audioPlayer.submitPacket(audioPacket)
                 }
             },
             onRttMs = { sampleMs ->
@@ -2445,6 +3935,20 @@ internal class RemoteDesktopController(
                         }
                     }
                 }
+                if (tick % 2 == 0 && isReady()) {
+                    val refreshedCands = udpClient?.checkNetworkChangeAndReprobe()
+                    if (!refreshedCands.isNullOrEmpty()) {
+                        val cfgReqId = connectionRequestId()
+                        trackedRequestIds.add(cfgReqId)
+                        sendControl(
+                            buildHostDesktopConfigurePayload(
+                                sessionId = sessionId,
+                                requestId = cfgReqId,
+                                udpCandidates = refreshedCands,
+                            ),
+                        )
+                    }
+                }
                 val udpFresh = (SystemClock.elapsedRealtime() - lastUdpRttAtMs) < 5_000L
                 if (!udpFresh && tick % 3 == 0 && isReady()) {
                     val pingReqId = connectionRequestId()
@@ -2456,7 +3960,7 @@ internal class RemoteDesktopController(
         }
 
         scope.launch(Dispatchers.IO) {
-            val candidates = nextUdp.ensureBound()
+            val (candidates, initNatKind, initPortDelta) = nextUdp.awaitInitialCandidates(140L)
             if (mutableUi.value.sessionId != sessionId) return@launch
             val stateReqId = connectionRequestId()
             val startReqId = connectionRequestId()
@@ -2472,7 +3976,10 @@ internal class RemoteDesktopController(
                     quality = quality,
                     preferredCodecs = listOf("h264", "jpeg"),
                     controlEnabled = control,
+                    audioEnabled = audio,
                     udpCandidates = candidates.takeIf { it.isNotEmpty() },
+                    udpNatKind = initNatKind.takeIf { it != "unknown" },
+                    udpPortDelta = initPortDelta,
                 ),
             )
             if (!sent) {
@@ -2496,11 +4003,13 @@ internal class RemoteDesktopController(
                     selectedDisplayId = if (preservePreferences) current.selectedDisplayId else null,
                     quality = if (preservePreferences) current.quality else RemoteDesktopQualityPreset.Auto,
                     pointerMode = if (preservePreferences) current.pointerMode else RemoteDesktopPointerMode.Trackpad,
+                    audioEnabled = if (preservePreferences) current.audioEnabled else true,
                     controlEnabled = false,
                     dragLocked = false,
                 )
             }
         }
+        audioPlayer.stop()
         closeUdpInternal()
         telemetryJob?.cancel()
         telemetryJob = null
@@ -2598,6 +4107,29 @@ internal class RemoteDesktopController(
                 ),
             )
         }
+    }
+
+    fun setAudioEnabled(enabled: Boolean) {
+        val current = mutableUi.value
+        if (current.audioEnabled == enabled) return
+        mutableUi.update { it.copy(audioEnabled = enabled) }
+        audioPlayer.setEnabled(enabled)
+        val sid = current.sessionId
+        if (sid != null && isReady()) {
+            val reqId = connectionRequestId()
+            trackedRequestIds.add(reqId)
+            sendControl(
+                buildHostDesktopConfigurePayload(
+                    sessionId = sid,
+                    requestId = reqId,
+                    audioEnabled = enabled,
+                ),
+            )
+        }
+    }
+
+    fun toggleAudio() {
+        setAudioEnabled(!mutableUi.value.audioEnabled)
     }
 
     fun setPointerMode(mode: RemoteDesktopPointerMode) {
@@ -2774,7 +4306,12 @@ internal class RemoteDesktopController(
             )
             val now = clockMs()
             val elapsed = now - lastMoveSentMs
-            if (elapsed >= REMOTE_DESKTOP_MOVE_INTERVAL_MS) {
+            val moveIntervalMs = if (udpClient?.canSendDirectControl() == true) {
+                REMOTE_DESKTOP_UDP_DIRECT_MOVE_INTERVAL_MS
+            } else {
+                REMOTE_DESKTOP_MOVE_INTERVAL_MS
+            }
+            if (elapsed >= moveIntervalMs) {
                 pendingMove = null
                 moveFlushJob?.cancel()
                 moveFlushJob = null
@@ -2790,7 +4327,7 @@ internal class RemoteDesktopController(
             } else {
                 pendingMove = merged
                 if (moveFlushJob?.isActive != true) {
-                    val waitMs = (REMOTE_DESKTOP_MOVE_INTERVAL_MS - elapsed).coerceIn(1L, REMOTE_DESKTOP_MOVE_INTERVAL_MS)
+                    val waitMs = (moveIntervalMs - elapsed).coerceIn(1L, moveIntervalMs)
                     moveFlushJob = scope.launch {
                         delay(waitMs)
                         flushPendingMouseMove()
@@ -2800,7 +4337,10 @@ internal class RemoteDesktopController(
         }
 
         immediateEvent?.let { ev ->
-            sendControl(buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)))
+            dispatchRealtimeControl(
+                payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+                reliable = false,
+            )
         }
     }
 
@@ -2823,7 +4363,10 @@ internal class RemoteDesktopController(
             )
         }
         if (ev != null && sid != null && current.controlEnabled && isReady()) {
-            sendControl(buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)))
+            dispatchRealtimeControl(
+                payload = buildHostDesktopInputPayload(sessionId = sid, events = listOf(ev)),
+                reliable = false,
+            )
         }
     }
 
@@ -2858,7 +4401,11 @@ internal class RemoteDesktopController(
         var index = 0
         while (index < effectiveEvents.size) {
             val batch = effectiveEvents.subList(index, minOf(index + 32, effectiveEvents.size))
-            sendControl(buildHostDesktopInputPayload(sessionId = sid, events = batch))
+            val allMoves = batch.all { it is RemoteDesktopInputEvent.Mouse && it.action == "move" }
+            dispatchRealtimeControl(
+                payload = buildHostDesktopInputPayload(sessionId = sid, events = batch),
+                reliable = !allMoves,
+            )
             index += 32
         }
         if (clearStickyAfter && current.stickyModifiers.isNotEmpty()) {
@@ -2979,6 +4526,15 @@ internal class RemoteDesktopController(
         if (currentSid == null || frame.transferId != currentSid) {
             return true
         }
+        if (isRemoteDesktopAudioPacket(frame.data)) {
+            if (mutableUi.value.audioEnabled) {
+                val audio = runCatching { decodeRemoteDesktopAudioPacket(frame.data) }.getOrNull()
+                if (audio != null) {
+                    audioPlayer.submitPacket(audio)
+                }
+            }
+            return true
+        }
         val media = runCatching { decodeRemoteDesktopMediaFrame(frame.data) }.getOrNull() ?: return true
         // Media arriving over E2EE ArtifactChunkFrame means UDP P2P is not carrying the active stream.
         if (mutableUi.value.udpMediaActive) {
@@ -3019,17 +4575,23 @@ internal class RemoteDesktopController(
                         ?: parsed.displays.firstOrNull()?.id
                     val nextUdpMediaActive = if (
                         matchesActiveSession &&
-                        parsed.transportMode == "e2ee" &&
-                        offer == null
+                        parsed.transportMode == "e2ee"
                     ) {
                         false
                     } else {
                         current.udpMediaActive
                     }
+                    val nextAudio = if (matchesActiveSession && parsed.audioEnabled != null) {
+                        parsed.audioEnabled
+                    } else {
+                        current.audioEnabled
+                    }
+                    audioPlayer.setEnabled(nextAudio)
                     current.copy(
                         hostState = parsed,
                         selectedDisplayId = nextDisplay,
                         controlEnabled = nextControl,
+                        audioEnabled = nextAudio,
                         dragLocked = if (nextControl) current.dragLocked else false,
                         stickyModifiers = if (nextControl) current.stickyModifiers else emptySet(),
                         lockedModifiers = if (nextControl) current.lockedModifiers else emptySet(),
@@ -3050,6 +4612,7 @@ internal class RemoteDesktopController(
                 val ended = parseHostDesktopEndedMessage(message) ?: return true
                 val currentSid = mutableUi.value.sessionId
                 if (currentSid == null || ended.sessionId == currentSid) {
+                    audioPlayer.stop()
                     closeUdpInternal()
                     resetPendingMoveInternal(resetActivity = true)
                     decoder.resetForSession(null)
