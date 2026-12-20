@@ -8,7 +8,7 @@ struct RemoteDesktopView: View {
     let onBack: () -> Void
     var previewMode: Bool = false
     var previewDesktop: RemoteDesktopController? = nil
-    var initialImmersive: Bool = false
+    var initialImmersive: Bool = true
     var initialSettingsOpen: Bool = false
     var initialGesturesOpen: Bool = false
     var initialHudVisible: Bool = true
@@ -184,6 +184,9 @@ private struct RemoteDesktopSessionContent: View {
             if desktop.activeSessionId == nil {
                 _ = desktop.startSession()
             }
+            if !desktop.controlEnabled && desktop.hostState?.policy.allowInput != false {
+                desktop.setControlEnabled(true)
+            }
         }
         .onChange(of: scenePhase) { _, nextPhase in
             if nextPhase != .active {
@@ -228,9 +231,11 @@ private struct RemoteDesktopSessionContent: View {
             inputPanel = .systemIme
             directKeyboardActive = true
         } else {
+            // Update panel state before dismissing IME so delayed blur callbacks
+            // never wipe out pcKeyboard / shortcuts.
+            inputPanel = target
             directKeyboardActive = false
             composingPreview = ""
-            inputPanel = target
         }
     }
 
@@ -239,7 +244,8 @@ private struct RemoteDesktopSessionContent: View {
         if inputPanel == .pcKeyboard || inputPanel == .systemIme || directKeyboardActive {
             selectInputPanel(.none)
         } else {
-            selectInputPanel(.pcKeyboard)
+            // Default to phone IME first for faster typing.
+            selectInputPanel(.systemIme)
         }
     }
 
@@ -401,6 +407,16 @@ private struct RemoteDesktopSessionContent: View {
             controlModePill(palette: palette)
 
             OrbisIconButton(
+                symbol: desktop.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                label: desktop.audioEnabled ? L10n.tr("静音电脑声音") : L10n.tr("开启电脑声音"),
+                action: {
+                    OrbisHaptics.selectionChanged()
+                    desktop.toggleAudio()
+                }
+            )
+            .accessibilityIdentifier("remote-desktop-audio-toggle")
+
+            OrbisIconButton(
                 symbol: "arrow.up.left.and.arrow.down.right",
                 label: L10n.tr("全屏"),
                 action: { toggleImmersive(currentIsLandscape: false) }
@@ -417,56 +433,80 @@ private struct RemoteDesktopSessionContent: View {
     private func immersiveLayout(palette: OrbisPalette, isLandscape: Bool) -> some View {
         let darkHud = darkHudPalette(for: palette)
         let activePanel: RemoteDesktopInputPanel = (inputPanel == .none && directKeyboardActive) ? .systemIme : inputPanel
-        VStack(spacing: 0) {
-            ZStack {
-                canvasArea(palette: palette, isImmersive: true)
-                    .ignoresSafeArea(.container)
+        ZStack {
+            canvasArea(palette: palette, isImmersive: true)
+                .ignoresSafeArea(.container)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                // Top floating translucent HUD capsule or minimal grabber handle
-                VStack(spacing: 0) {
-                    if hudVisible {
-                        immersiveTopHud(palette: palette, isLandscape: isLandscape)
-                            .padding(.top, isLandscape ? 8 : 50)
-                            .padding(.horizontal, 16)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    } else {
-                        Button(action: revealHud) {
-                            HStack(spacing: 6) {
-                                OrbisStatusDot(
-                                    tone: desktop.isStreaming ? darkHud.success : darkHud.warning,
-                                    working: desktop.isStarting && !desktop.isStreaming,
-                                    hollow: !connected
-                                )
-                                Capsule()
-                                    .fill(darkHud.text.opacity(0.65))
-                                    .frame(width: 28, height: 3.5)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(darkHud.base.opacity(0.86), in: Capsule())
-                            .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.8), lineWidth: 0.75))
-                            .frame(minWidth: 64, minHeight: 44)
-                            .contentShape(Rectangle())
+            // Top floating translucent HUD capsule or minimal grabber handle
+            VStack(spacing: 0) {
+                if hudVisible {
+                    immersiveTopHud(palette: palette, isLandscape: isLandscape)
+                        .padding(.top, isLandscape ? 8 : 50)
+                        .padding(.horizontal, 16)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                } else {
+                    Button(action: revealHud) {
+                        HStack(spacing: 6) {
+                            OrbisStatusDot(
+                                tone: desktop.isStreaming ? darkHud.success : darkHud.warning,
+                                working: desktop.isStarting && !desktop.isStreaming,
+                                hollow: !connected
+                            )
+                            Capsule()
+                                .fill(darkHud.text.opacity(0.65))
+                                .frame(width: 28, height: 3.5)
                         }
-                        .buttonStyle(.plain)
-                        .padding(.top, isLandscape ? 4 : 44)
-                        .accessibilityLabel(L10n.tr("显示工具栏"))
-                        .accessibilityIdentifier("remote-desktop-hud-reveal")
-                        .transition(.opacity)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(darkHud.base.opacity(0.86), in: Capsule())
+                        .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.8), lineWidth: 0.75))
+                        .frame(minWidth: 64, minHeight: 44)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .padding(.top, isLandscape ? 4 : 44)
+                    .accessibilityLabel(L10n.tr("显示工具栏"))
+                    .accessibilityIdentifier("remote-desktop-hud-reveal")
+                    .transition(.opacity)
+                }
 
-                    Spacer(minLength: 0)
+                Spacer(minLength: 0)
+
+                if desktop.controlEnabled && activePanel != .none && connected && desktopSupported {
+                    immersiveBottomInputTray(palette: palette, activePanel: activePanel, compact: isLandscape)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if desktop.controlEnabled && activePanel != .none && connected && desktopSupported {
-                immersiveBottomInputTray(palette: palette, activePanel: activePanel, compact: isLandscape)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            // Persistent top-level floating Keyboard entry (independent of HUD auto-hide)
+            if desktop.controlEnabled && activePanel == .none && connected && desktopSupported {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            selectInputPanel(.systemIme)
+                        } label: {
+                            Image(systemName: "keyboard")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(darkHud.text)
+                                .frame(width: 44, height: 44)
+                                .background(darkHud.base.opacity(0.84), in: Circle())
+                                .overlay(Circle().strokeBorder(darkHud.outline.opacity(0.75), lineWidth: 0.75))
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("打开键盘"))
+                        .accessibilityIdentifier("remote-desktop-fab-keyboard")
+                    }
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 10)
+                }
             }
         }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
     @ViewBuilder
@@ -534,6 +574,18 @@ private struct RemoteDesktopSessionContent: View {
                 .accessibilityValue(desktop.controlEnabled ? L10n.tr("操控") : L10n.tr("仅查看"))
                 .accessibilityAddTraits(desktop.controlEnabled ? [.isToggle, .isSelected] : [.isToggle])
                 .accessibilityIdentifier("remote-desktop-control-latch")
+
+                hudIconButton(
+                    symbol: desktop.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                    label: desktop.audioEnabled ? L10n.tr("静音电脑声音") : L10n.tr("开启电脑声音"),
+                    active: desktop.audioEnabled,
+                    darkHud: darkHud,
+                    id: "remote-desktop-hud-audio"
+                ) {
+                    OrbisHaptics.selectionChanged()
+                    desktop.toggleAudio()
+                    scheduleHudAutoHide()
+                }
 
                 if desktop.controlEnabled {
                     hudIconButton(
@@ -963,26 +1015,73 @@ private struct RemoteDesktopSessionContent: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            if zoomScale > 1.02 {
-                let zoomText = String(format: "%.1fx", locale: Locale(identifier: "en_US_POSIX"), Double(zoomScale))
-                Button {
-                    OrbisHaptics.selectionChanged()
-                    resetZoomToken += 1
-                } label: {
-                    Text(zoomText)
-                        .font(.orbisCaption(.semibold, mono: true))
-                        .foregroundStyle(darkHud.text)
-                        .padding(.horizontal, 11)
-                        .frame(minHeight: 32)
-                        .background(darkHud.base.opacity(0.86), in: Capsule())
-                        .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
+            let isDirectPath = desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P || store.activePath == "lan"
+            let routeLabel = isDirectPath ? L10n.tr("直连") : L10n.tr("中继")
+            let targetFps = desktop.stateSnapshot?.targetFps ?? (isDirectPath ? 60 : 30)
+            let resolvedSize = desktop.frameSize.width > 0 && desktop.frameSize.height > 0
+                ? desktop.frameSize
+                : CGSize(width: desktop.activeDisplay?.width ?? 0, height: desktop.activeDisplay?.height ?? 0)
+            let showStats = desktop.isStreaming || desktop.isStarting
+            let telemetryText = showStats
+                ? formatRemoteDesktopTelemetryLabel(
+                    width: Int(resolvedSize.width.rounded()),
+                    height: Int(resolvedSize.height.rounded()),
+                    fps: desktop.fps,
+                    rttMs: desktop.rttMs,
+                    targetFps: targetFps,
+                    routeLabel: routeLabel
+                )
+                : nil
+
+            if zoomScale > 1.02 || telemetryText != nil {
+                HStack(spacing: 6) {
+                    if zoomScale > 1.02 {
+                        let zoomText = String(format: "%.1fx", locale: Locale(identifier: "en_US_POSIX"), Double(zoomScale))
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            resetZoomToken += 1
+                        } label: {
+                            Text(zoomText)
+                                .font(.orbisCaption(.semibold, mono: true))
+                                .foregroundStyle(darkHud.text)
+                                .padding(.horizontal, 11)
+                                .frame(minHeight: 32)
+                                .background(darkHud.base.opacity(0.86), in: Capsule())
+                                .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.75))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(L10n.tr("重置缩放")) \(zoomText)")
+                        .accessibilityIdentifier("remote-desktop-zoom-reset")
+                    }
+
+                    if let telemetryText {
+                        let latencyColor: Color = {
+                            guard let rtt = desktop.rttMs else { return Color.white.opacity(0.55) }
+                            if rtt < 40 { return Color(red: 0.29, green: 0.87, blue: 0.50) }
+                            if rtt <= 100 { return Color(red: 0.98, green: 0.75, blue: 0.14) }
+                            return Color(red: 0.97, green: 0.44, blue: 0.44)
+                        }()
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(latencyColor)
+                                .frame(width: 6, height: 6)
+                            Text(telemetryText)
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(darkHud.text.opacity(0.92))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(darkHud.base.opacity(0.78), in: Capsule())
+                        .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.7), lineWidth: 0.75))
+                        .allowsHitTesting(false)
+                        .accessibilityIdentifier("remote-desktop-stats-pill")
+                    }
                 }
-                .buttonStyle(.plain)
                 .padding(8)
-                .accessibilityLabel("\(L10n.tr("重置缩放")) \(zoomText)")
-                .accessibilityIdentifier("remote-desktop-zoom-reset")
             }
         }
         .overlay(alignment: .top) {
@@ -1010,42 +1109,6 @@ private struct RemoteDesktopSessionContent: View {
                     .padding(.top, isImmersive ? 54 : 10)
                     .allowsHitTesting(false)
                     .accessibilityIdentifier("remote-desktop-mode-pill")
-            }
-        }
-        .overlay(alignment: .bottomLeading) {
-            let resolvedSize = desktop.frameSize.width > 0 && desktop.frameSize.height > 0
-                ? desktop.frameSize
-                : CGSize(width: desktop.activeDisplay?.width ?? 0, height: desktop.activeDisplay?.height ?? 0)
-            if desktop.isStreaming,
-               let telemetryText = formatRemoteDesktopTelemetryLabel(
-                width: Int(resolvedSize.width.rounded()),
-                height: Int(resolvedSize.height.rounded()),
-                fps: desktop.fps,
-                rttMs: desktop.rttMs
-               ) {
-                let latencyColor: Color = {
-                    guard let rtt = desktop.rttMs else { return Color.white.opacity(0.55) }
-                    if rtt < 40 { return Color(red: 0.29, green: 0.87, blue: 0.50) }
-                    if rtt <= 100 { return Color(red: 0.98, green: 0.75, blue: 0.14) }
-                    return Color(red: 0.97, green: 0.44, blue: 0.44)
-                }()
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(latencyColor)
-                        .frame(width: 6, height: 6)
-                    Text(telemetryText)
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(darkHud.text.opacity(0.92))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(darkHud.base.opacity(0.78), in: Capsule())
-                .overlay(Capsule().strokeBorder(darkHud.outline.opacity(0.7), lineWidth: 0.75))
-                .padding(8)
-                .allowsHitTesting(false)
-                .accessibilityIdentifier("remote-desktop-stats-pill")
             }
         }
         .overlay(alignment: .bottomTrailing) {

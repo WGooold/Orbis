@@ -1015,6 +1015,8 @@ internal fun RemoteApp(
                                     controller = model.remoteDesktopFor(state.hostId),
                                     onBack = { remoteDesktopOpen = false },
                                     onFeedback = { msg -> model.showShortFeedback(msg, "remote-desktop:${java.util.UUID.randomUUID()}") },
+                                    onSelectChatRuntime = model::selectRuntime,
+                                    onSendChatMessage = { msg -> model.sendMessage(msg) },
                                 )
                                 else -> Unit
                             }

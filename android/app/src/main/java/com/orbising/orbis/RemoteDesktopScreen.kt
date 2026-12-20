@@ -42,18 +42,28 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Backspace
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
@@ -80,6 +90,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -199,6 +210,10 @@ private class RemoteDesktopDirectImeView(context: Context) : View(context) {
         imm?.hideSoftInputFromWindow(windowToken, 0)
         activity?.window?.let { win ->
             WindowCompat.getInsetsController(win, this).hide(WindowInsetsCompat.Type.ime())
+        }
+        // Immediately release focus so touch/mouse events return to the viewport with zero delay.
+        if (hasFocus()) {
+            clearFocus()
         }
     }
 
@@ -392,6 +407,8 @@ internal fun RemoteDesktopScreen(
     controller: RemoteDesktopController?,
     onBack: () -> Unit,
     onFeedback: ((String) -> Unit)? = null,
+    onSelectChatRuntime: ((String) -> Unit)? = null,
+    onSendChatMessage: ((String) -> Unit)? = null,
 ) {
     val ui by (controller?.uiState?.collectAsState() ?: remember { mutableStateOf(RemoteDesktopUiState()) })
     val remoteCursor by (controller?.cursorState?.collectAsState() ?: remember { mutableStateOf(null) })
@@ -408,7 +425,10 @@ internal fun RemoteDesktopScreen(
     var settingsSheetOpen by remember { mutableStateOf(false) }
     var clipboardSheetOpen by remember { mutableStateOf(false) }
     var gestureGuideOpen by remember { mutableStateOf(false) }
-    var immersiveRequested by rememberSaveable { mutableStateOf(false) }
+    var miniChatOpen by rememberSaveable { mutableStateOf(false) }
+    var miniChatIsBot by rememberSaveable { mutableStateOf(false) }
+    var immersiveRequested by rememberSaveable { mutableStateOf(true) }
+    var autoControlApplied by rememberSaveable { mutableStateOf(false) }
     var hudVisible by remember { mutableStateOf(true) }
     var wheelModeLocked by remember { mutableStateOf(false) }
     var inputPanel by remember { mutableStateOf(RemoteDesktopInputPanel.None) }
@@ -419,24 +439,28 @@ internal fun RemoteDesktopScreen(
 
     val systemImeVisible = WindowInsets.isImeVisible
     var hadSystemImeVisible by remember { mutableStateOf(false) }
-    LaunchedEffect(systemImeVisible) {
+    LaunchedEffect(systemImeVisible, miniChatOpen) {
         if (systemImeVisible) {
-            hadSystemImeVisible = true
-            imeRequested = true
-            if (inputPanel != RemoteDesktopInputPanel.SystemIme) {
-                inputPanel = RemoteDesktopInputPanel.SystemIme
+            // Only treat IME as the remote-desktop phone IME when the proxy view holds focus.
+            if (directImeView?.hasFocus() == true) {
+                hadSystemImeVisible = true
+                imeRequested = true
+                if (inputPanel != RemoteDesktopInputPanel.SystemIme) {
+                    inputPanel = RemoteDesktopInputPanel.SystemIme
+                }
             }
         } else if (hadSystemImeVisible) {
             hadSystemImeVisible = false
             imeRequested = false
             composingPreview = ""
             directImeView?.resetComposing()
+            directImeView?.clearFocus()
             if (inputPanel == RemoteDesktopInputPanel.SystemIme) {
                 inputPanel = RemoteDesktopInputPanel.None
             }
         }
     }
-    val imeActive = systemImeVisible || imeRequested
+    val imeActive = (systemImeVisible && directImeView?.hasFocus() == true) || imeRequested
     val panelOpen = inputPanel != RemoteDesktopInputPanel.None || imeActive
 
     val configuration = LocalConfiguration.current
@@ -444,22 +468,42 @@ internal fun RemoteDesktopScreen(
     val isImmersive = isLandscape || immersiveRequested
     val hostActivity = remember(context) { context.findHostActivity() }
 
+    // Open directly in interactive mode when Host policy allows input.
+    LaunchedEffect(controller, connected, supported, ui.hostState?.policy?.allowInput, autoControlApplied) {
+        if (!autoControlApplied && controller != null && connected && supported) {
+            val allowInput = ui.hostState?.policy?.allowInput
+            if (allowInput != false) {
+                autoControlApplied = true
+                if (!ui.controlEnabled) {
+                    controller.setControlEnabled(true)
+                }
+            }
+        }
+    }
+
     LaunchedEffect(hostActivity, immersiveRequested) {
         if (immersiveRequested) {
             hostActivity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
     }
 
+    // Prevent the phone soft keyboard from resizing/squishing the remote desktop viewport.
     DisposableEffect(hostActivity) {
+        val window = hostActivity?.window
+        val previousSoftInputMode = window?.attributes?.softInputMode
+        window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         onDispose {
+            if (window != null && previousSoftInputMode != null && hostActivity?.isChangingConfigurations != true) {
+                window.setSoftInputMode(previousSoftInputMode)
+            }
             if (hostActivity != null && !hostActivity.isChangingConfigurations) {
                 hostActivity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
     }
 
-    LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, gestureGuideOpen) {
-        if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !gestureGuideOpen) {
+    LaunchedEffect(isImmersive, hudVisible, panelOpen, settingsSheetOpen, gestureGuideOpen, miniChatOpen) {
+        if (isImmersive && hudVisible && !panelOpen && !settingsSheetOpen && !gestureGuideOpen && !miniChatOpen) {
             delay(4500L)
             hudVisible = false
         }
@@ -475,10 +519,13 @@ internal fun RemoteDesktopScreen(
                 imeRequested = true
                 directImeView?.showKeyboard(hostActivity)
             } else {
+                // Switch panel state FIRST so the delayed systemImeVisible=false callback
+                // never wipes out PcKeyboard/Shortcuts when leaving SystemIme.
+                inputPanel = target
                 imeRequested = false
+                hadSystemImeVisible = false
                 composingPreview = ""
                 directImeView?.hideKeyboard(hostActivity)
-                inputPanel = target
             }
         }
     }
@@ -533,7 +580,8 @@ internal fun RemoteDesktopScreen(
             val next = if (inputPanel == RemoteDesktopInputPanel.PcKeyboard || inputPanel == RemoteDesktopInputPanel.SystemIme || imeActive) {
                 RemoteDesktopInputPanel.None
             } else {
-                RemoteDesktopInputPanel.PcKeyboard
+                // Default to phone IME first for faster typing.
+                RemoteDesktopInputPanel.SystemIme
             }
             selectInputPanel(next)
         }
@@ -744,18 +792,15 @@ internal fun RemoteDesktopScreen(
     }
 
     if (isImmersive) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(RemoteDesktopTokens.StageBackground)
                 .contentOwnsHorizontalDrag(enabled = true)
-                .imePadding()
                 .testTag("remote-desktop-screen"),
         ) {
             Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
+                modifier = Modifier.fillMaxSize(),
             ) {
                 val emptyState = resolveRemoteDesktopBlocker(
                     connected = connected,
@@ -773,6 +818,7 @@ internal fun RemoteDesktopScreen(
                 } else {
                     RemoteDesktopViewport(
                         ui = ui,
+                        isDirectPath = ui.isUdpTransport || state.path == "lan",
                         remoteCursor = remoteCursor,
                         jpegBitmap = jpegBitmap,
                         controller = controller,
@@ -860,6 +906,15 @@ internal fun RemoteDesktopScreen(
                                     )
                                 }
                             }
+                            ImmersiveHudIconButton(
+                                icon = if (ui.audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+                                contentDescription = if (ui.audioEnabled) L10n.tr("静音电脑声音") else L10n.tr("开启电脑声音"),
+                                active = ui.audioEnabled,
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    controller?.toggleAudio()
+                                },
+                            )
                             if (ui.controlEnabled) {
                                 ImmersiveHudIconButton(
                                     icon = if (ui.pointerMode == RemoteDesktopPointerMode.Trackpad) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
@@ -953,10 +1008,114 @@ internal fun RemoteDesktopScreen(
                 }
             }
 
+            // Persistent top-level floating quick actions (Keyboard + Chat Mini-Window)
+            // Always accessible regardless of top HUD auto-hide state.
+            if (!panelOpen && connected && supported) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(end = 12.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (onSendChatMessage != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (miniChatOpen) MaterialTheme.colorScheme.primary.copy(alpha = 0.92f)
+                                    else RemoteDesktopTokens.HudGlassFill,
+                                )
+                                .border(
+                                    1.dp,
+                                    if (miniChatOpen) MaterialTheme.colorScheme.primary
+                                    else RemoteDesktopTokens.HudGlassBorder,
+                                    CircleShape,
+                                )
+                                .clickable(role = Role.Button) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    miniChatOpen = !miniChatOpen
+                                }
+                                .testTag("remote-desktop-fab-chat")
+                                .semantics { contentDescription = if (miniChatOpen) L10n.tr("收起聊天小窗") else L10n.tr("打开聊天小窗") },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (miniChatIsBot) Icons.Rounded.AutoAwesome else Icons.Rounded.ChatBubbleOutline,
+                                contentDescription = null,
+                                tint = if (miniChatOpen) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDark,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                    if (ui.controlEnabled) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(RemoteDesktopTokens.HudGlassFill)
+                                .border(1.dp, RemoteDesktopTokens.HudGlassBorder, CircleShape)
+                                .clickable(role = Role.Button) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    selectInputPanel(RemoteDesktopInputPanel.SystemIme)
+                                }
+                                .testTag("remote-desktop-fab-keyboard")
+                                .semantics { contentDescription = L10n.tr("打开键盘") },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Keyboard,
+                                contentDescription = null,
+                                tint = RemoteDesktopTokens.HudOnDark,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (miniChatOpen && onSendChatMessage != null) {
+                RemoteDesktopMiniChatWindow(
+                    state = state,
+                    isBotMode = miniChatIsBot,
+                    onSwitchMode = { wantBot ->
+                        miniChatIsBot = wantBot
+                        val targetId = resolveMiniChatRuntimeId(state, wantBot)
+                        if (targetId != null) {
+                            onSelectChatRuntime?.invoke(targetId)
+                        }
+                    },
+                    onSendMessage = { text ->
+                        val targetId = resolveMiniChatRuntimeId(state, miniChatIsBot)
+                        if (targetId != null && state.selectedRuntimeId != targetId) {
+                            onSelectChatRuntime?.invoke(targetId)
+                        }
+                        onSendChatMessage(text)
+                    },
+                    onClose = { miniChatOpen = false },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .statusBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(top = 56.dp, start = 12.dp),
+                )
+            }
+
             if (ui.controlEnabled && panelOpen && connected && supported) {
+                val effectivePanel = if (inputPanel == RemoteDesktopInputPanel.None && imeActive) {
+                    RemoteDesktopInputPanel.SystemIme
+                } else {
+                    inputPanel
+                }
+                val isImeOnlyBar = effectivePanel == RemoteDesktopInputPanel.SystemIme
                 Box(
                     modifier = Modifier
+                        .align(Alignment.BottomCenter)
                         .fillMaxWidth()
+                        .then(if (isImeOnlyBar) Modifier.imePadding() else Modifier.navigationBarsPadding())
                         .displayCutoutPadding()
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                         .clip(RoundedCornerShape(16.dp))
@@ -966,11 +1125,7 @@ internal fun RemoteDesktopScreen(
                     RemoteDesktopControlDock(
                         ui = ui,
                         isMacHost = isMacHost,
-                        inputPanel = if (inputPanel == RemoteDesktopInputPanel.None && imeActive) {
-                            RemoteDesktopInputPanel.SystemIme
-                        } else {
-                            inputPanel
-                        },
+                        inputPanel = effectivePanel,
                         imeActive = imeActive,
                         wheelModeLocked = wheelModeLocked,
                         isCompactHeight = true,
@@ -1025,9 +1180,14 @@ internal fun RemoteDesktopScreen(
                     connecting = ui.connecting,
                     connected = connected && supported,
                     controlEnabled = ui.controlEnabled,
+                    audioEnabled = ui.audioEnabled,
                     onBack = leaveRemoteDesktop,
                     onOpenSettings = { settingsSheetOpen = true },
                     onToggleControl = toggleControl,
+                    onToggleAudio = {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        controller?.toggleAudio()
+                    },
                     onToggleFullscreen = toggleImmersive,
                 )
             },
@@ -1097,6 +1257,7 @@ internal fun RemoteDesktopScreen(
                     } else {
                         RemoteDesktopViewport(
                             ui = ui,
+                            isDirectPath = ui.isUdpTransport || state.path == "lan",
                             remoteCursor = remoteCursor,
                             jpegBitmap = jpegBitmap,
                             controller = controller,
@@ -1372,9 +1533,11 @@ private fun RemoteDesktopTopBar(
     connecting: Boolean,
     connected: Boolean,
     controlEnabled: Boolean,
+    audioEnabled: Boolean,
     onBack: () -> Unit,
     onOpenSettings: () -> Unit,
     onToggleControl: () -> Unit,
+    onToggleAudio: () -> Unit,
     onToggleFullscreen: () -> Unit,
 ) {
     val palette = LocalOrbisPalette.current
@@ -1466,6 +1629,14 @@ private fun RemoteDesktopTopBar(
             enabled = connected,
             tag = "remote-desktop-control-toggle",
             onClick = onToggleControl,
+        )
+
+        NeumorphIconButton(
+            onClick = onToggleAudio,
+            icon = if (audioEnabled) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+            contentDescription = if (audioEnabled) L10n.tr("静音电脑声音") else L10n.tr("开启电脑声音"),
+            compact = true,
+            modifier = Modifier.testTag("remote-desktop-audio-button"),
         )
 
         NeumorphIconButton(
@@ -1642,6 +1813,7 @@ private fun RemoteDesktopEmptyCard(
 @Composable
 private fun RemoteDesktopViewport(
     ui: RemoteDesktopUiState,
+    isDirectPath: Boolean = false,
     remoteCursor: RemoteDesktopCursorStateUi?,
     jpegBitmap: androidx.compose.ui.graphics.ImageBitmap?,
     controller: RemoteDesktopController?,
@@ -2656,13 +2828,17 @@ private fun RemoteDesktopViewport(
             }
         }
 
-        // Floating live telemetry badge (resolution · fps · latency)
-        val telemetryText = if (ui.streaming) {
+        // Floating live telemetry badge (Option 2: 直连/中继 · resolution · 实测/目标 fps · latency)
+        val routeLabel = if (isDirectPath) L10n.tr("直连") else L10n.tr("中继")
+        val targetFps = ui.hostState?.targetFps ?: if (isDirectPath) 60 else 30
+        val telemetryText = if (ui.streaming || ui.connecting) {
             formatRemoteDesktopTelemetryLabel(
                 width = ui.effectiveWidth,
                 height = ui.effectiveHeight,
                 fps = ui.fps,
                 rttMs = ui.rttMs,
+                targetFps = targetFps,
+                routeLabel = routeLabel,
             )
         } else {
             null
@@ -4013,6 +4189,271 @@ private fun DockKeyCap(
                             .background(contentColor),
                     )
                 }
+            }
+        }
+    }
+}
+
+private fun resolveMiniChatRuntimeId(state: RemoteState, isBotMode: Boolean): String? {
+    val botRuntimeId = resolveEffectiveBotRuntime(state.runtimes, state.botSnapshot)?.runtimeId
+    if (isBotMode) {
+        return botRuntimeId
+    }
+    val selected = state.selectedRuntimeId
+    if (selected != null && selected != botRuntimeId && state.runtimes.containsKey(selected)) {
+        return selected
+    }
+    return state.runtimes.values
+        .filter { it.runtimeId != botRuntimeId }
+        .maxByOrNull { state.conversations[it.runtimeId]?.messages?.lastOrNull()?.timestamp ?: 0L }
+        ?.runtimeId
+        ?: state.runtimes.keys.firstOrNull { it != botRuntimeId }
+}
+
+private fun extractMiniChatMessageText(message: ChatMessage): String =
+    message.content
+        .mapNotNull { it.text?.takeIf(String::isNotBlank) }
+        .joinToString("\n")
+        .trim()
+
+@Composable
+private fun RemoteDesktopMiniChatWindow(
+    state: RemoteState,
+    isBotMode: Boolean,
+    onSwitchMode: (Boolean) -> Unit,
+    onSendMessage: (String) -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    var offsetX by remember { mutableStateOf(0f) }
+    var offsetY by remember { mutableStateOf(0f) }
+    var draft by remember { mutableStateOf("") }
+
+    val maxDragX = with(density) { (configuration.screenWidthDp.dp - 320.dp).coerceAtLeast(0.dp).toPx() }
+    val maxDragY = with(density) { (configuration.screenHeightDp.dp - 260.dp).coerceAtLeast(0.dp).toPx() }
+
+    val runtimeId = remember(state.runtimes, state.botSnapshot, state.selectedRuntimeId, isBotMode) {
+        resolveMiniChatRuntimeId(state, isBotMode)
+    }
+    val runtime = runtimeId?.let(state.runtimes::get)
+    val messages = remember(runtimeId, state.conversations) {
+        if (runtimeId == null) {
+            emptyList()
+        } else {
+            state.conversations[runtimeId]?.messages
+                .orEmpty()
+                .filter { it.role == "user" || it.role == "assistant" }
+                .mapNotNull { msg ->
+                    val text = extractMiniChatMessageText(msg)
+                    if (text.isEmpty()) null else Triple(msg.messageId, msg.role, text)
+                }
+                .takeLast(30)
+        }
+    }
+    val listState = rememberLazyListState()
+    LaunchedEffect(messages.size, messages.lastOrNull()?.third?.length) {
+        if (messages.isNotEmpty()) {
+            listState.scrollToItem(messages.lastIndex)
+        }
+    }
+
+    val sendDraft = {
+        val text = draft.trim()
+        if (text.isNotEmpty() && runtimeId != null) {
+            onSendMessage(text)
+            draft = ""
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .offset { IntOffset(offsetX.toInt(), offsetY.toInt()) }
+            .width(304.dp)
+            .height(228.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xE8121418))
+            .border(1.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(16.dp))
+            .testTag("remote-desktop-mini-chat"),
+    ) {
+        // Draggable header with Agent / BOT switcher
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color.White.copy(alpha = 0.06f))
+                .pointerInput(maxDragX, maxDragY) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        offsetX = (offsetX + dragAmount.x).coerceIn(0f, maxDragX)
+                        offsetY = (offsetY + dragAmount.y).coerceIn(0f, maxDragY)
+                    }
+                }
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.09f))
+                    .padding(2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                listOf(false to L10n.tr("聊天"), true to "BOT").forEach { (botTab, label) ->
+                    val active = isBotMode == botTab
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (active) MaterialTheme.colorScheme.primary else Color.Transparent)
+                            .clickable(role = Role.Tab) { onSwitchMode(botTab) }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = if (active) MaterialTheme.colorScheme.onPrimary else Color.White.copy(alpha = 0.78f),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            Text(
+                text = runtime?.sessionName?.takeIf(String::isNotBlank)
+                    ?: runtime?.name?.takeIf(String::isNotBlank)
+                    ?: if (isBotMode) "Orbis Bot" else L10n.tr("未选择会话"),
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.65f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .clickable(role = Role.Button, onClick = onClose),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = OrbisSymbols.Close,
+                    contentDescription = L10n.tr("关闭聊天小窗"),
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+
+        // Messages
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (messages.isEmpty()) {
+                item {
+                    Text(
+                        text = if (runtimeId == null) {
+                            if (isBotMode) L10n.tr("当前未启用 BOT 会话") else L10n.tr("暂无进行中的 Agent 会话")
+                        } else {
+                            L10n.tr("直接在这里边看屏幕边对话")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.55f),
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                }
+            } else {
+                items(messages, key = { it.first }) { (_, role, text) ->
+                    val isUser = role == "user"
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .widthIn(max = 236.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (isUser) MaterialTheme.colorScheme.primary.copy(alpha = 0.88f)
+                                    else Color.White.copy(alpha = 0.12f),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = text,
+                                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 16.sp),
+                                color = if (isUser) MaterialTheme.colorScheme.onPrimary else Color.White.copy(alpha = 0.94f),
+                                maxLines = 8,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Input row
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, end = 6.dp, top = 4.dp, bottom = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(34.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.10f))
+                    .border(1.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .padding(horizontal = 12.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (draft.isEmpty()) {
+                    Text(
+                        text = if (isBotMode) L10n.tr("发给 BOT…") else L10n.tr("发给 Agent…"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.White.copy(alpha = 0.45f),
+                        maxLines = 1,
+                    )
+                }
+                BasicTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    enabled = runtimeId != null,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(color = Color.White),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { sendDraft() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (draft.isNotBlank() && runtimeId != null) MaterialTheme.colorScheme.primary
+                        else Color.White.copy(alpha = 0.10f),
+                    )
+                    .clickable(enabled = draft.isNotBlank() && runtimeId != null, role = Role.Button) { sendDraft() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.Send,
+                    contentDescription = L10n.tr("发送"),
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp),
+                )
             }
         }
     }
