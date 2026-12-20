@@ -2451,6 +2451,7 @@ private final class PreviewTransport: OrbisTransport {
                 "transportMode": "e2ee",
                 "targetBitrateKbps": 1200,
                 "targetFps": 24,
+                "uploadDirectory": "/Users/demo/Downloads/Orbis",
             ]
             if let reqId = object["requestId"] as? String {
                 state["requestId"] = reqId
@@ -2460,12 +2461,26 @@ private final class PreviewTransport: OrbisTransport {
             if let sid = object["sessionId"] as? String {
                 receive?(["type": "host.desktop.ended", "sessionId": sid, "reason": "stopped"], "ctl")
             }
+        } else if object["type"] as? String == "file.upload.init",
+                  let reqId = object["requestId"] as? String,
+                  reqId.hasPrefix("host-desktop:upload:") {
+            let fileName = (object["fileName"] as? String) ?? "upload.png"
+            let size = (object["size"] as? Int) ?? (object["size"] as? Int64).map(Int.init) ?? 0
+            let sha = (object["sha256"] as? String) ?? String(repeating: "a", count: 64)
+            let uploadId = "preview-rd-upload-" + UUID().uuidString.lowercased()
+            receive?(["type": "file.upload.ready", "protocolVersion": orbisProtocolVersion, "requestId": reqId, "uploadId": uploadId, "chunkSize": 65536, "receivedBytes": 0], "ctl")
+            receive?(["type": "file.upload.finished", "protocolVersion": orbisProtocolVersion, "uploadId": uploadId, "path": "/Users/demo/Downloads/Orbis/\(fileName)", "size": size, "sha256": sha], "ctl")
         } else if object["type"] as? String == "host.desktop.clipboard" {
             let sid = (object["sessionId"] as? String) ?? "orbis-desktop:preview-session-0001"
             let reqId = (object["requestId"] as? String) ?? "preview-clip"
-            let isRead = (object["action"] as? String) == "read"
+            let action = (object["action"] as? String) ?? "read"
             var reply: [String: Any] = ["type": "host.desktop.clipboard.result", "requestId": reqId, "sessionId": sid, "ok": true]
-            if isRead { reply["text"] = "Orbis Remote Desktop Preview" }
+            if action == "read" {
+                reply["text"] = "Orbis Remote Desktop Preview"
+            } else if action == "write_files" {
+                reply["paths"] = (object["paths"] as? [String]) ?? []
+                reply["pasted"] = (object["paste"] as? Bool) ?? true
+            }
             receive?(reply, "ctl")
         } else if object["type"] as? String == "provider.switch", let kind = object["kind"] as? String, let id = object["id"] as? String {
             if kind == "pi" {

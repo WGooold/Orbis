@@ -100,6 +100,15 @@ struct OrbisApp: App {
                 prepareReplyNotifications()
                 Task.detached { SecureStore.shared.deleteRetiredVoiceCleanupAPIConfig() }
                 #if DEBUG
+                if ProcessInfo.processInfo.environment["ORBIS_DEBUG_SEED_PASTEBOARD_IMAGE"] == "1" {
+                    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 180))
+                    UIPasteboard.general.image = renderer.image { ctx in
+                        UIColor(red: 0.14, green: 0.36, blue: 0.78, alpha: 1.0).setFill()
+                        ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 180))
+                        UIColor.white.setFill()
+                        ctx.fill(CGRect(x: 20, y: 20, width: 280, height: 140))
+                    }
+                }
                 if store.pairings.isEmpty {
                     if let b64 = ProcessInfo.processInfo.environment["ORBIS_DEBUG_AUTOPAIR_QR_B64"],
                        let decoded = Data(base64Encoded: b64.trimmingCharacters(in: .whitespacesAndNewlines)),

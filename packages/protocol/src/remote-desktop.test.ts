@@ -245,4 +245,42 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
     expect(state.type === "host.desktop.state" && state.targetBitrateKbps).toBe(60_000);
     expect(state.type === "host.desktop.state" && state.displays[0]?.refreshHz).toBe(144);
   });
+
+  it("validates Remote Desktop uploadDirectory state and write_files clipboard paste contract", () => {
+    const state = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.state",
+      protocolVersion: PROTOCOL_VERSION,
+      platform: "darwin",
+      policy: { enabled: true, allowInput: true },
+      permissions: { screenRecording: "granted", accessibility: "granted" },
+      displays: [],
+      supportedCodecs: ["h264"],
+      uploadDirectory: "/Users/orbis/Downloads/Orbis",
+    });
+    expect(state.type === "host.desktop.state" && state.uploadDirectory).toBe("/Users/orbis/Downloads/Orbis");
+
+    const req = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.clipboard",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "clip-files-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      action: "write_files",
+      paths: ["/Users/orbis/Downloads/Orbis/shot.png", "/Users/orbis/Downloads/Orbis/spec.pdf"],
+      paste: true,
+      pasteMode: "auto",
+    });
+    expect(req.type === "host.desktop.clipboard" && req.action).toBe("write_files");
+    expect(req.type === "host.desktop.clipboard" && req.paths?.length).toBe(2);
+
+    const res = RelayToDeviceMessageSchema.parse({
+      type: "host.desktop.clipboard.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "clip-files-1",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      ok: true,
+      paths: ["/Users/orbis/Downloads/Orbis/shot.png", "/Users/orbis/Downloads/Orbis/spec.pdf"],
+      pasted: true,
+    });
+    expect(res.type === "host.desktop.clipboard.result" && res.pasted).toBe(true);
+  });
 });

@@ -54,5 +54,6 @@
   "已将 {0} 个文件加入下载队列": "Added {0} file to downloads",
   "已引用 {0} 个文件": "Cited {0} file",
   "含 {0} 个较大依赖": "{0} large dependency",
-  "共 {0} 项 · {1}": "{0} item · {1}"
+  "共 {0} 项 · {1}": "{0} item · {1}",
+  "已输入 {0} 个文件到电脑": "Inserted {0} file on computer"
 }

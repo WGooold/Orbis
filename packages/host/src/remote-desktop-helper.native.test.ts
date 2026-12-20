@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,6 +88,61 @@ describeMac("orbis-desktop-helper native macOS binary integration (ADR-0120)", (
       await new Promise((r) => setTimeout(r, 260));
       expect(client.isRunning).toBe(false);
     } finally {
+      await client.stop();
+    }
+  });
+
+  it("populates macOS NSPasteboard with PNG image data and file URLs via write_files without pasting when paste=false", async () => {
+    const client = new RemoteDesktopHelperClient({
+      executablePath: helperBin,
+      idleTimeoutMs: 500,
+      rpcTimeoutMs: 10_000,
+    });
+    const priorClip = await client.clipboard({ action: "read" }).catch(() => ({ text: "" }));
+    try {
+      // Minimal valid 1x1 transparent PNG
+      const tinyPng = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+        "base64",
+      );
+      const pngPath = join(tempDir, "tiny.png");
+      const docPath = join(tempDir, "notes.txt");
+      const spacedDocPath = join(tempDir, "my notes.txt");
+      await writeFile(pngPath, tinyPng);
+      await writeFile(docPath, "hello remote desktop input", "utf8");
+      await writeFile(spacedDocPath, "spaced file path check", "utf8");
+
+      const imgRes = await client.clipboard({
+        action: "write_files",
+        paths: [pngPath],
+        paste: false,
+        pasteMode: "clipboard_only",
+      });
+      expect(imgRes.pasted).toBe(false);
+      expect(imgRes.paths).toEqual([pngPath]);
+
+      const pathRes = await client.clipboard({
+        action: "write_files",
+        paths: [docPath],
+        paste: false,
+        pasteMode: "path_text",
+      });
+      expect(pathRes.pasted).toBe(false);
+      const readBack = await client.clipboard({ action: "read" });
+      expect(readBack.text).toBe(docPath);
+
+      await client.clipboard({
+        action: "write_files",
+        paths: [spacedDocPath],
+        paste: false,
+        pasteMode: "path_text",
+      });
+      const spacedReadBack = await client.clipboard({ action: "read" });
+      expect(spacedReadBack.text).toBe(`'${spacedDocPath}'`);
+    } finally {
+      if (typeof priorClip.text === "string" && priorClip.text.length > 0) {
+        await client.clipboard({ action: "write", text: priorClip.text }).catch(() => {});
+      }
       await client.stop();
     }
   });

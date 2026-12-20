@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { realpathSync as nodeRealpathSync } from "node:fs";
+import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   HostDesktopFrameAckSchema,
   HostDesktopInputRequestSchema,
@@ -97,6 +99,39 @@ export interface RemoteDesktopFullPolicy {
   mcpMode: RemoteDesktopMcpMode;
 }
 
+export function sanitizeDesktopUploadFileName(raw: string): string {
+  let name = raw.replace(/[<>:"/\\|?*\x00-\x1f]/gu, "_").replace(/[. ]+$/u, "");
+  if (!name || name === "." || name === ".." || /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/iu.test(name)) {
+    name = `file-${name || "upload"}`;
+  }
+  const suffix = extname(name);
+  const extension = Buffer.byteLength(suffix) <= 32 ? suffix : "";
+  let stem = "";
+  for (const ch of name.slice(0, name.length - extension.length)) {
+    if (Buffer.byteLength(stem + ch + extension) > 200) break;
+    stem += ch;
+  }
+  return (stem || "file") + extension;
+}
+
+function isInsideSystemTmp(candidateDir: string): boolean {
+  const safeReal = (p: string): string => {
+    try {
+      return (nodeRealpathSync.native ?? nodeRealpathSync)(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+  const resolvedCandidate = safeReal(candidateDir);
+  for (const root of new Set([resolve(tmpdir()), safeReal(tmpdir())])) {
+    const rel = relative(root, resolvedCandidate);
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const DEFAULT_REMOTE_DESKTOP_POLICY: Readonly<RemoteDesktopFullPolicy> = Object.freeze({
   enabled: true,
   allowInput: true,
@@ -141,6 +176,8 @@ export interface RemoteDesktopHostTransport {
 export interface RemoteDesktopManagerOptions extends Partial<RemoteDesktopHostTransport> {
   /** Directory to persist `remote-desktop-policy.json`. */
   stateDir?: string;
+  /** Optional directory where mobile Remote Desktop file/image inputs are staged before pasting. */
+  uploadDir?: string;
   /** Optional injected helper driver for unit tests. */
   helper?: DesktopHelperDriver;
   /** Options forwarded to default `RemoteDesktopHelperClient` when `helper` is omitted. */
@@ -684,6 +721,48 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   get policy(): RemoteDesktopFullPolicy {
     return { ...this.#policy };
+  }
+
+  /**
+   * Resolves the Host directory where mobile files/images sent from Remote Desktop's
+   * input bar are staged on disk before native clipboard + paste injection.
+   */
+  resolveUploadDirectory(): string {
+    if (this.#options.uploadDir?.trim()) {
+      return resolve(this.#options.uploadDir.trim());
+    }
+    if (this.#options.stateDir && isInsideSystemTmp(this.#options.stateDir)) {
+      return join(resolve(this.#options.stateDir), "desktop-uploads");
+    }
+    const home = homedir()?.trim();
+    if (home) {
+      return join(resolve(home), "Downloads", "Orbis");
+    }
+    if (this.#options.stateDir) {
+      return join(resolve(this.#options.stateDir), "desktop-uploads");
+    }
+    return join(resolve(tmpdir()), "orbis-desktop-uploads");
+  }
+
+  /**
+   * Verifies that `deviceId` currently holds an active, control-enabled Remote Desktop
+   * session permitted by Host policy to upload and paste files/images into the desktop.
+   */
+  canAcceptDeviceFileInput(deviceId: string): { ok: true } | { ok: false; error: string } {
+    if (!this.#policy.enabled) {
+      return { ok: false, error: "Remote desktop is disabled on this computer." };
+    }
+    if (!this.#policy.allowInput) {
+      return { ok: false, error: "Remote desktop input is disabled by Host policy." };
+    }
+    const session = this.#sessions.get(deviceId);
+    if (!session) {
+      return { ok: false, error: "No active remote desktop session for this device." };
+    }
+    if (!session.controlEnabled) {
+      return { ok: false, error: "Remote desktop session is in view-only mode; file input is denied." };
+    }
+    return { ok: true };
   }
 
   async ensureLoaded(): Promise<void> {
@@ -1804,11 +1883,57 @@ export class RemoteDesktopManager implements DesktopMcpController {
         return;
       }
     }
+    let verifiedPaths: string[] | undefined;
+    if (request.action === "write_files") {
+      if (!this.#policy.allowInput || !session.controlEnabled) {
+        deny("Remote desktop session is in view-only mode; file input is denied.");
+        return;
+      }
+      if (!Array.isArray(request.paths) || request.paths.length === 0) {
+        deny("Clipboard write_files requires at least one staged file path.");
+        return;
+      }
+      try {
+        const uploadDir = this.resolveUploadDirectory();
+        await mkdir(uploadDir, { recursive: true });
+        const realUploadDir = await realpath(uploadDir);
+        verifiedPaths = [];
+        for (const rawPath of request.paths) {
+          if (!isAbsolute(rawPath)) {
+            deny("File input path must be an absolute staged path.");
+            return;
+          }
+          const realCandidate = await realpath(rawPath);
+          const rel = relative(realUploadDir, realCandidate);
+          if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+            deny("File input path is outside the Remote Desktop staging directory.");
+            return;
+          }
+          const info = await lstat(realCandidate);
+          if (!info.isFile()) {
+            deny("File input path must reference a regular file.");
+            return;
+          }
+          verifiedPaths.push(realCandidate);
+        }
+      } catch (err) {
+        deny(`Staged file unavailable: ${(err instanceof Error ? err.message : String(err)).slice(0, 240)}`);
+        return;
+      }
+    }
 
     try {
+      const wantPaste = request.paste ?? true;
       const res = await this.#helper.clipboard({
         action: request.action,
         ...(request.action === "write" && request.text !== undefined ? { text: request.text } : {}),
+        ...(request.action === "write_files" && verifiedPaths !== undefined
+          ? {
+              paths: verifiedPaths,
+              paste: wantPaste,
+              pasteMode: request.pasteMode ?? "auto",
+            }
+          : {}),
       });
       this.#sendToDevice(deviceId, {
         type: "host.desktop.clipboard.result",
@@ -1817,6 +1942,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
         sessionId: request.sessionId,
         ok: true,
         ...(request.action === "read" ? { text: res.text ?? "" } : {}),
+        ...(request.action === "write_files"
+          ? {
+              paths: res.paths ?? verifiedPaths ?? [],
+              pasted: res.pasted ?? wantPaste,
+            }
+          : {}),
       });
     } catch (err) {
       deny((err instanceof Error ? err.message : String(err)).slice(0, 512));
@@ -2217,6 +2348,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       activeSessionId: session?.sessionId ?? null,
       activeDisplayId: session?.displayId ?? null,
       activeCodec: session?.codec ?? null,
+      uploadDirectory: this.resolveUploadDirectory(),
       ...(session ? {
         controlEnabled: session.controlEnabled,
         audioEnabled: session.audioEnabled,

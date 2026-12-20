@@ -5,6 +5,7 @@ import CryptoKit
 import Network
 import CoreGraphics
 import ImageIO
+import UniformTypeIdentifiers
 import CoreMedia
 import CoreVideo
 import VideoToolbox
@@ -199,7 +200,61 @@ struct HostDesktopStateSnapshot: Equatable, Sendable {
     let targetBitrateKbps: Int?
     let targetFps: Int?
     let udpOffer: RemoteDesktopUdpOffer?
+    let uploadDirectory: String?
     let error: String?
+
+    init(
+        requestId: String? = nil,
+        platform: String,
+        policy: RemoteDesktopPolicy,
+        permissions: RemoteDesktopPermissions,
+        displays: [RemoteDesktopDisplay],
+        supportedCodecs: [RemoteDesktopCodec],
+        activeSessionId: String? = nil,
+        activeDisplayId: String? = nil,
+        activeCodec: RemoteDesktopCodec? = nil,
+        controlEnabled: Bool? = nil,
+        audioEnabled: Bool? = nil,
+        transportMode: RemoteDesktopTransportMode? = nil,
+        targetBitrateKbps: Int? = nil,
+        targetFps: Int? = nil,
+        udpOffer: RemoteDesktopUdpOffer? = nil,
+        uploadDirectory: String? = nil,
+        error: String? = nil
+    ) {
+        self.requestId = requestId
+        self.platform = platform
+        self.policy = policy
+        self.permissions = permissions
+        self.displays = displays
+        self.supportedCodecs = supportedCodecs
+        self.activeSessionId = activeSessionId
+        self.activeDisplayId = activeDisplayId
+        self.activeCodec = activeCodec
+        self.controlEnabled = controlEnabled
+        self.audioEnabled = audioEnabled
+        self.transportMode = transportMode
+        self.targetBitrateKbps = targetBitrateKbps
+        self.targetFps = targetFps
+        self.udpOffer = udpOffer
+        self.uploadDirectory = uploadDirectory
+        self.error = error
+    }
+}
+
+struct RemoteDesktopStagedInputFile: Sendable {
+    let fileURL: URL
+    let displayName: String
+    let mimeType: String?
+    let cleanupURLs: [URL]
+
+    init(fileURL: URL, displayName: String? = nil, mimeType: String? = nil, cleanupURLs: [URL] = []) {
+        self.fileURL = fileURL
+        let raw = (displayName?.isEmpty == false ? displayName! : fileURL.lastPathComponent)
+        self.displayName = raw.isEmpty ? "orbis-input.dat" : raw
+        self.mimeType = mimeType
+        self.cleanupURLs = cleanupURLs
+    }
 }
 
 struct HostDesktopEndedEvent: Equatable, Sendable {
@@ -213,7 +268,27 @@ struct HostDesktopClipboardResult: Equatable, Sendable {
     let sessionId: String
     let ok: Bool
     let text: String?
+    let paths: [String]
+    let pasted: Bool?
     let error: String?
+
+    init(
+        requestId: String,
+        sessionId: String,
+        ok: Bool,
+        text: String? = nil,
+        paths: [String] = [],
+        pasted: Bool? = nil,
+        error: String? = nil
+    ) {
+        self.requestId = requestId
+        self.sessionId = sessionId
+        self.ok = ok
+        self.text = text
+        self.paths = paths
+        self.pasted = pasted
+        self.error = error
+    }
 }
 
 enum RemoteDesktopInputEvent: Equatable, Sendable {
@@ -985,7 +1060,10 @@ func buildHostDesktopClipboardMessage(
     requestId: String,
     sessionId: String,
     action: String,
-    text: String? = nil
+    text: String? = nil,
+    paths: [String]? = nil,
+    paste: Bool? = nil,
+    pasteMode: String? = nil
 ) -> [String: Any] {
     var msg: [String: Any] = [
         "type": "host.desktop.clipboard",
@@ -996,6 +1074,11 @@ func buildHostDesktopClipboardMessage(
     ]
     if let text {
         msg["text"] = text.count > 262_144 ? String(text.prefix(262_144)) : text
+    }
+    if action == "write_files", let paths, !paths.isEmpty {
+        msg["paths"] = Array(paths.prefix(16)).map { $0.count > 4096 ? String($0.prefix(4096)) : $0 }
+        if let paste { msg["paste"] = paste }
+        if let pasteMode { msg["pasteMode"] = pasteMode }
     }
     return msg
 }
@@ -1121,6 +1204,7 @@ func parseHostDesktopStateMessage(_ raw: [String: Any]) -> HostDesktopStateSnaps
         targetBitrateKbps: rdOptionalInt(raw["targetBitrateKbps"]),
         targetFps: rdOptionalInt(raw["targetFps"]),
         udpOffer: udpOffer,
+        uploadDirectory: rdOptionalString(raw["uploadDirectory"]),
         error: rdOptionalString(raw["error"])
     )
 }
@@ -1161,11 +1245,14 @@ func parseHostDesktopClipboardResultMessage(_ raw: [String: Any]) -> HostDesktop
           let sessionId = rdOptionalString(raw["sessionId"]) else {
         return nil
     }
+    let paths = (raw["paths"] as? [String] ?? []).filter { !$0.isEmpty }
     return HostDesktopClipboardResult(
         requestId: requestId,
         sessionId: sessionId,
         ok: raw["ok"] as? Bool ?? false,
         text: raw["text"] as? String,
+        paths: paths,
+        pasted: raw["pasted"] as? Bool,
         error: rdOptionalString(raw["error"])
     )
 }
@@ -4498,6 +4585,9 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var endedReason: String?
     @Published private(set) var clipboardFeedback: String?
     @Published private(set) var clipboardBusy = false
+    @Published private(set) var fileInputBusy = false
+    @Published private(set) var fileInputLabel: String?
+    @Published private(set) var fileInputProgress: Double?
 
     /// Non-published latest decoded frame so 24fps frames bypass SwiftUI view-tree diffing.
     private(set) var latestFrameImage: CGImage?
@@ -4508,6 +4598,7 @@ final class RemoteDesktopController: ObservableObject {
     var onAudioPacketReceived: ((RemoteDesktopAudioPacket) -> Void)?
 
     var send: (([String: Any]) -> Bool)?
+    var sendBinary: ((Data) -> Bool)?
     var relayUrlProvider: (() -> String?)? {
         didSet {
             udpClient.relayUrlProvider = relayUrlProvider
@@ -4526,6 +4617,52 @@ final class RemoteDesktopController: ObservableObject {
     private var idrWatchdogTask: Task<Void, Never>?
     private var startDispatchedSessionId: String?
     private var healedControlSessionId: String?
+
+    private final class ActiveDesktopFileUpload {
+        let requestId: String
+        let fileURL: URL
+        let displayName: String
+        let size: Int64
+        let sha256: String
+        let priorBatchBytes: Int64
+        let totalBatchBytes: Int64
+        var uploadId: String?
+        var lastActivityAt: Date = Date()
+        var isReadingChunk = false
+        var continuation: CheckedContinuation<Result<String, Error>, Never>?
+        var settledResult: Result<String, Error>?
+
+        init(
+            requestId: String,
+            fileURL: URL,
+            displayName: String,
+            size: Int64,
+            sha256: String,
+            priorBatchBytes: Int64,
+            totalBatchBytes: Int64
+        ) {
+            self.requestId = requestId
+            self.fileURL = fileURL
+            self.displayName = displayName
+            self.size = size
+            self.sha256 = sha256
+            self.priorBatchBytes = priorBatchBytes
+            self.totalBatchBytes = totalBatchBytes
+        }
+
+        func finish(_ result: Result<String, Error>) {
+            guard settledResult == nil else { return }
+            settledResult = result
+            if let cont = continuation {
+                continuation = nil
+                cont.resume(returning: result)
+            }
+        }
+    }
+
+    private var activeFileUpload: ActiveDesktopFileUpload?
+    private var fileInputTask: Task<Void, Never>?
+    private var pendingFilePasteCompletions: [String: (Result<[String], Error>) -> Void] = [:]
     private var canUseDirectUdpControl: Bool {
         udpDirectActive && (stateSnapshot?.udpOffer?.supportsDirectControl == true)
     }
@@ -4856,7 +4993,9 @@ final class RemoteDesktopController: ObservableObject {
         pendingMoveDeltaX = 0
         pendingMoveDeltaY = 0
         pendingClipboardRequests.removeAll()
+        pendingFilePasteCompletions.removeAll()
         clipboardBusy = false
+        cancelFileInput(sendCancel: sendStop)
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
@@ -5008,6 +5147,7 @@ final class RemoteDesktopController: ObservableObject {
             pendingMoveDeltaY = 0
             moveFlushTask?.cancel()
             moveFlushTask = nil
+            cancelFileInput(sendCancel: true)
         }
         controlEnabled = enabled
         guard let sessionId = activeSessionId else { return }
@@ -5308,6 +5448,360 @@ final class RemoteDesktopController: ObservableObject {
         return ok
     }
 
+    // MARK: - Mobile File & Image Input -> Remote Input Box
+
+    func cancelFileInput(sendCancel: Bool = true) {
+        if let active = activeFileUpload {
+            activeFileUpload = nil
+            let uid = active.uploadId
+            active.finish(.failure(CancellationError()))
+            if sendCancel, let uid, !uid.isEmpty {
+                _ = send?([
+                    "type": "file.upload.cancel",
+                    "protocolVersion": orbisProtocolVersion,
+                    "uploadId": uid,
+                ])
+            }
+        }
+        fileInputTask?.cancel()
+        fileInputTask = nil
+        fileInputBusy = false
+        fileInputLabel = nil
+        fileInputProgress = nil
+    }
+
+    private nonisolated static func prepareStagedFileOnDisk(
+        item: RemoteDesktopStagedInputFile,
+        isWindowsHost: Bool
+    ) throws -> (url: URL, name: String, mime: String?, size: Int64, sha256: String, extraCleanup: URL?) {
+        let ext = item.fileURL.pathExtension.lowercased()
+        var workingURL = item.fileURL
+        var workingName = item.displayName
+        var workingMime = item.mimeType
+        var extraCleanup: URL? = nil
+
+        if isWindowsHost && (ext == "heic" || ext == "heif" || workingMime?.lowercased() == "image/heic" || workingMime?.lowercased() == "image/heif") {
+            if let src = CGImageSourceCreateWithURL(item.fileURL as CFURL, nil) {
+                let rawImage = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+                let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? rawImage?.width ?? 0
+                let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? rawImage?.height ?? 0
+                let maxDim = max(pw, ph)
+                var opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                ]
+                if maxDim > 0 {
+                    opts[kCGImageSourceThumbnailMaxPixelSize] = maxDim
+                }
+                let orientedImage = maxDim > 0 ? CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) : nil
+                if let cg = orientedImage ?? rawImage {
+                    let stem = (workingName as NSString).deletingPathExtension
+                    let pngName = (stem.isEmpty ? "photo" : stem) + ".png"
+                    let outURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("orbis-rd-win-\(UUID().uuidString)-\(pngName)")
+                    if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
+                        CGImageDestinationAddImage(dest, cg, nil)
+                        if CGImageDestinationFinalize(dest) {
+                            workingURL = outURL
+                            workingName = pngName
+                            workingMime = "image/png"
+                            extraCleanup = outURL
+                        }
+                    }
+                }
+            }
+        }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: workingURL.path)
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0, size <= 100 * 1024 * 1024 else {
+            if let extraCleanup { try? FileManager.default.removeItem(at: extraCleanup) }
+            throw NSError(
+                domain: "OrbisRemoteDesktop",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: size > 100 * 1024 * 1024 ? L10n.tr("文件超过 100 MB 上限") : L10n.tr("文件输入失败")]
+            )
+        }
+
+        let handle = try FileHandle(forReadingFrom: workingURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 64 * 1024) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (workingURL, workingName, workingMime, size, sha, extraCleanup)
+    }
+
+    private nonisolated static func readFileSlice(url: URL, offset: Int64, length: Int) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: UInt64(offset))
+        let data = try handle.read(upToCount: length) ?? Data()
+        guard data.count == length else {
+            throw NSError(domain: "OrbisRemoteDesktop", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])
+        }
+        return data
+    }
+
+    func sendFilesToRemoteInput(
+        _ files: [RemoteDesktopStagedInputFile],
+        pasteMode: String = "auto",
+        completion: ((Result<[String], Error>) -> Void)? = nil
+    ) {
+        let cleanupInputFiles: ([URL]) -> Void = { urls in
+            DispatchQueue.global(qos: .utility).async {
+                for url in urls {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
+        let allInputCleanups = files.flatMap(\.cleanupURLs)
+        guard controlEnabled, let sessionId = activeSessionId else {
+            cleanupInputFiles(allInputCleanups)
+            let err = NSError(domain: "OrbisRemoteDesktop", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("请先开启操控模式")])
+            showClipboardNotice(err.localizedDescription)
+            completion?(.failure(err))
+            return
+        }
+        let bounded = Array(files.prefix(16))
+        guard !bounded.isEmpty else {
+            cleanupInputFiles(allInputCleanups)
+            let err = NSError(domain: "OrbisRemoteDesktop", code: 4, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])
+            completion?(.failure(err))
+            return
+        }
+        if fileInputBusy {
+            cancelFileInput(sendCancel: true)
+        }
+
+        let isWin = (stateSnapshot?.platform == "win32")
+        fileInputBusy = true
+        fileInputLabel = bounded[0].displayName
+        fileInputProgress = 0.0
+        statusError = nil
+
+        fileInputTask = Task { @MainActor [weak self] in
+            var extraCleanups: [URL] = []
+            defer {
+                cleanupInputFiles(allInputCleanups + extraCleanups)
+            }
+            guard let self else { return }
+            do {
+                let prepared = try await Task.detached(priority: .userInitiated) {
+                    var list: [(url: URL, name: String, mime: String?, size: Int64, sha256: String, extraCleanup: URL?)] = []
+                    for item in bounded {
+                        try Task.checkCancellation()
+                        list.append(try Self.prepareStagedFileOnDisk(item: item, isWindowsHost: isWin))
+                    }
+                    return list
+                }.value
+                extraCleanups = prepared.compactMap(\.extraCleanup)
+
+                let totalBytes = max(1, prepared.reduce(Int64(0)) { $0 + $1.size })
+                var completedBytes: Int64 = 0
+                var verifiedPaths: [String] = []
+
+                for entry in prepared {
+                    try Task.checkCancellation()
+                    guard self.controlEnabled, self.activeSessionId == sessionId else {
+                        throw NSError(domain: "OrbisRemoteDesktop", code: 5, userInfo: [NSLocalizedDescriptionKey: L10n.tr("远程桌面未连接")])
+                    }
+                    let reqId = "host-desktop:upload:" + UUID().uuidString.lowercased()
+                    let active = ActiveDesktopFileUpload(
+                        requestId: reqId,
+                        fileURL: entry.url,
+                        displayName: entry.name,
+                        size: entry.size,
+                        sha256: entry.sha256,
+                        priorBatchBytes: completedBytes,
+                        totalBatchBytes: totalBytes
+                    )
+                    self.activeFileUpload = active
+                    self.fileInputLabel = entry.name
+                    self.fileInputProgress = min(0.99, Double(completedBytes) / Double(totalBytes))
+
+                    let targetDir = self.stateSnapshot?.uploadDirectory ?? "/orbis-desktop-uploads"
+                    var initMsg: [String: Any] = [
+                        "type": "file.upload.init",
+                        "protocolVersion": orbisProtocolVersion,
+                        "requestId": reqId,
+                        "runtimeId": remoteDesktopBinaryRuntimeId,
+                        "directory": targetDir,
+                        "fileName": entry.name,
+                        "size": entry.size,
+                        "sha256": entry.sha256,
+                    ]
+                    if let mime = entry.mime, !mime.isEmpty {
+                        initMsg["mimeType"] = mime
+                    }
+                    guard self.send?(initMsg) == true else {
+                        self.activeFileUpload = nil
+                        throw NSError(domain: "OrbisRemoteDesktop", code: 6, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])
+                    }
+
+                    let watchdog = Task { @MainActor [weak self, weak active] in
+                        while !Task.isCancelled {
+                            try? await Task.sleep(for: .seconds(2))
+                            guard let self, let active, self.activeFileUpload === active else { return }
+                            if Date().timeIntervalSince(active.lastActivityAt) > 45 {
+                                if let uid = active.uploadId {
+                                    _ = self.send?(["type": "file.upload.cancel", "protocolVersion": orbisProtocolVersion, "uploadId": uid])
+                                }
+                                active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 7, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])))
+                                return
+                            }
+                        }
+                    }
+                    let uploadOutcome: Result<String, Error> = await withCheckedContinuation { cont in
+                        if let settled = active.settledResult {
+                            cont.resume(returning: settled)
+                        } else {
+                            active.continuation = cont
+                        }
+                    }
+                    watchdog.cancel()
+                    self.activeFileUpload = nil
+
+                    let remotePath = try uploadOutcome.get()
+                    verifiedPaths.append(remotePath)
+                    completedBytes += entry.size
+                }
+
+                self.fileInputProgress = 1.0
+                let clipReqId = "host-desktop:clip:files:" + UUID().uuidString.lowercased()
+                let pasteOutcome: Result<[String], Error> = await withCheckedContinuation { cont in
+                    self.pendingClipboardRequests[clipReqId] = pasteMode == "path_text" ? "write_files_path" : "write_files"
+                    self.pendingFilePasteCompletions[clipReqId] = { res in cont.resume(returning: res) }
+                    self.clipboardBusy = true
+                    let ok = self.send?(buildHostDesktopClipboardMessage(
+                        requestId: clipReqId,
+                        sessionId: sessionId,
+                        action: "write_files",
+                        paths: verifiedPaths,
+                        paste: pasteMode != "clipboard_only",
+                        pasteMode: pasteMode
+                    )) ?? false
+                    if !ok {
+                        self.pendingClipboardRequests.removeValue(forKey: clipReqId)
+                        let cb = self.pendingFilePasteCompletions.removeValue(forKey: clipReqId)
+                        self.clipboardBusy = !self.pendingClipboardRequests.isEmpty
+                        cb?(.failure(NSError(domain: "OrbisRemoteDesktop", code: 8, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])))
+                    }
+                }
+                let finalPaths = try pasteOutcome.get()
+                self.fileInputBusy = false
+                self.fileInputLabel = nil
+                self.fileInputProgress = nil
+                completion?(.success(finalPaths))
+            } catch is CancellationError {
+                self.fileInputBusy = false
+                self.fileInputLabel = nil
+                self.fileInputProgress = nil
+            } catch {
+                self.activeFileUpload = nil
+                self.fileInputBusy = false
+                self.fileInputLabel = nil
+                self.fileInputProgress = nil
+                self.showClipboardNotice(error.localizedDescription)
+                completion?(.failure(error))
+            }
+        }
+    }
+
+    func consumeUploadMessage(_ raw: [String: Any]) -> Bool {
+        guard let type = raw["type"] as? String,
+              type.hasPrefix("file.upload.") else { return false }
+        let reqId = raw["requestId"] as? String
+        let uid = raw["uploadId"] as? String
+        guard let active = activeFileUpload,
+              (reqId != nil && reqId == active.requestId) || (uid != nil && uid == active.uploadId) else {
+            if let reqId, reqId.hasPrefix("host-desktop:upload:") {
+                if type == "file.upload.ready", let uid, !uid.isEmpty {
+                    _ = send?(["type": "file.upload.cancel", "protocolVersion": orbisProtocolVersion, "uploadId": uid])
+                }
+                return true
+            }
+            return false
+        }
+
+        switch type {
+        case "file.upload.ready":
+            let received = Int64(rdInt(raw["receivedBytes"], default: -1))
+            guard let uid, !uid.isEmpty, received >= 0, received <= active.size else {
+                active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 9, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])))
+                return true
+            }
+            active.uploadId = uid
+            active.lastActivityAt = Date()
+            fileInputProgress = min(0.99, Double(active.priorBatchBytes + received) / Double(active.totalBatchBytes))
+
+        case "file.upload.read":
+            let offset = Int64(rdInt(raw["offset"], default: -1))
+            let length = rdInt(raw["length"], default: 0)
+            guard let assigned = active.uploadId, uid == assigned,
+                  offset >= 0, length > 0, Int64(length) <= active.size - offset,
+                  !active.isReadingChunk else {
+                return true
+            }
+            active.isReadingChunk = true
+            active.lastActivityAt = Date()
+            let fileURL = active.fileURL
+            Task { @MainActor [weak self, weak active] in
+                defer { active?.isReadingChunk = false }
+                guard let self, let active, self.activeFileUpload === active else { return }
+                do {
+                    let slice = try await Task.detached(priority: .userInitiated) {
+                        try Self.readFileSlice(url: fileURL, offset: offset, length: length)
+                    }.value
+                    guard self.activeFileUpload === active else { return }
+                    let encoded = try ArtifactChunk(
+                        runtimeId: remoteDesktopBinaryRuntimeId,
+                        transferId: assigned,
+                        offset: offset,
+                        bytes: slice
+                    ).encoded()
+                    guard self.sendBinary?(encoded) == true else {
+                        active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 10, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])))
+                        return
+                    }
+                    self.fileInputProgress = min(0.99, Double(active.priorBatchBytes + offset + Int64(length)) / Double(active.totalBatchBytes))
+                } catch {
+                    active.finish(.failure(error))
+                }
+            }
+
+        case "file.upload.progress":
+            let received = Int64(rdInt(raw["receivedBytes"], default: -1))
+            if received >= 0 && received <= active.size {
+                active.lastActivityAt = Date()
+                fileInputProgress = min(0.99, Double(active.priorBatchBytes + received) / Double(active.totalBatchBytes))
+            }
+
+        case "file.upload.finished":
+            let path = rdOptionalString(raw["path"])
+            let sha = rdOptionalString(raw["sha256"])
+            let sz = Int64(rdInt(raw["size"], default: Int(active.size)))
+            if let path, (sha == nil || sha == active.sha256), sz == active.size {
+                active.finish(.success(path))
+            } else {
+                active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 11, userInfo: [NSLocalizedDescriptionKey: L10n.tr("文件输入失败")])))
+            }
+
+        case "file.upload.failed":
+            let msg = rdOptionalString(raw["message"]) ?? L10n.tr("文件输入失败")
+            active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 12, userInfo: [NSLocalizedDescriptionKey: msg])))
+
+        default:
+            break
+        }
+        return true
+    }
+
     private func showClipboardNotice(_ message: String) {
         clipboardFeedback = message
         clipboardFeedbackTask?.cancel()
@@ -5458,9 +5952,12 @@ final class RemoteDesktopController: ObservableObject {
     func consumeClipboardResult(_ raw: [String: Any]) {
         guard let result = parseHostDesktopClipboardResultMessage(raw) else { return }
         let action = pendingClipboardRequests.removeValue(forKey: result.requestId)
+        let fileCb = pendingFilePasteCompletions.removeValue(forKey: result.requestId)
         clipboardBusy = !pendingClipboardRequests.isEmpty
         guard result.ok else {
-            showClipboardNotice(result.error ?? L10n.tr("剪贴板同步失败"))
+            let errMsg = result.error ?? L10n.tr("剪贴板同步失败")
+            showClipboardNotice(errMsg)
+            fileCb?(.failure(NSError(domain: "OrbisRemoteDesktop", code: 13, userInfo: [NSLocalizedDescriptionKey: errMsg])))
             return
         }
         if action == "read" {
@@ -5470,14 +5967,37 @@ final class RemoteDesktopController: ObservableObject {
             showClipboardNotice(L10n.tr("已复制到手机剪贴板"))
         } else if action == "write" {
             showClipboardNotice(L10n.tr("已写入电脑剪贴板"))
+        } else if action == "write_files" || action == "write_files_path" {
+            let notice: String
+            if action == "write_files_path" {
+                notice = L10n.tr("已输入文件路径到电脑")
+            } else if result.paths.count > 1 {
+                notice = L10n.tr("已输入 {0} 个文件到电脑", result.paths.count)
+            } else {
+                notice = L10n.tr("已输入到电脑")
+            }
+            showClipboardNotice(notice)
+            fileCb?(.success(result.paths))
         }
     }
 
     func consumeProtocolError(requestId: String?, detail: String?) -> Bool {
         guard let requestId, requestId.hasPrefix("host-desktop:") else { return false }
+        if requestId.hasPrefix("host-desktop:upload:") {
+            if let active = activeFileUpload, active.requestId == requestId {
+                let errMsg = detail ?? L10n.tr("文件输入失败")
+                active.finish(.failure(NSError(domain: "OrbisRemoteDesktop", code: 14, userInfo: [NSLocalizedDescriptionKey: errMsg])))
+            }
+            return true
+        }
         if requestId.hasPrefix("host-desktop:clip:") {
             pendingClipboardRequests.removeValue(forKey: requestId)
+            let fileCb = pendingFilePasteCompletions.removeValue(forKey: requestId)
             clipboardBusy = !pendingClipboardRequests.isEmpty
+            if let fileCb {
+                let errMsg = detail ?? L10n.tr("文件输入失败")
+                fileCb(.failure(NSError(domain: "OrbisRemoteDesktop", code: 15, userInfo: [NSLocalizedDescriptionKey: errMsg])))
+            }
         }
         if requestId.hasPrefix("host-desktop:start:") {
             isStarting = false

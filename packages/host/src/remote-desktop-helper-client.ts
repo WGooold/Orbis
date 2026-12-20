@@ -10,6 +10,7 @@ import {
   decodeRemoteDesktopAudioPacket,
   decodeRemoteDesktopMediaFrame,
   type RemoteDesktopAudioPacket,
+  type RemoteDesktopClipboardPasteMode,
   type RemoteDesktopCodec,
   type RemoteDesktopCursorState,
   type RemoteDesktopDisplay,
@@ -296,12 +297,17 @@ export interface DesktopHelperInputParams {
 }
 
 export interface DesktopHelperClipboardParams {
-  action: "read" | "write";
+  action: "read" | "write" | "write_files";
   text?: string;
+  paths?: string[];
+  paste?: boolean;
+  pasteMode?: RemoteDesktopClipboardPasteMode;
 }
 
 export interface DesktopHelperClipboardResult {
   text?: string;
+  paths?: string[];
+  pasted?: boolean;
 }
 
 export interface DesktopHelperCallbacks {
@@ -868,10 +874,18 @@ export class RemoteDesktopHelperClient implements DesktopHelperDriver {
     const raw = await this.#call("clipboard", {
       action: params.action,
       ...(params.text !== undefined ? { text: params.text } : {}),
+      ...(params.paths !== undefined ? { paths: params.paths } : {}),
+      ...(params.paste !== undefined ? { paste: params.paste } : {}),
+      ...(params.pasteMode !== undefined ? { pasteMode: params.pasteMode } : {}),
     });
     const obj = isRecord(raw) ? raw : {};
+    const paths = Array.isArray(obj.paths)
+      ? obj.paths.filter((item): item is string => typeof item === "string" && item.length > 0)
+      : undefined;
     return {
       ...(typeof obj.text === "string" ? { text: obj.text } : {}),
+      ...(paths !== undefined ? { paths } : {}),
+      ...(typeof obj.pasted === "boolean" ? { pasted: obj.pasted } : {}),
     };
   }
 

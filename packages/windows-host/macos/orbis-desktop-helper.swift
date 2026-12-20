@@ -3718,6 +3718,70 @@ private final class HelperServer: @unchecked Sendable {
         }
     }
 
+    private static func shellQuotePathIfNeeded(_ path: String) -> String {
+        let unsafe = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`$&|;<>()*?[]{}!#\\"))
+        guard path.rangeOfCharacter(from: unsafe) != nil else { return path }
+        return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func isTerminalOrFinderFrontmost() -> Bool {
+        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? ""
+        if bundle.isEmpty { return false }
+        if bundle == "com.apple.finder" ||
+            bundle == "com.apple.terminal" ||
+            bundle == "com.googlecode.iterm2" {
+            return true
+        }
+        for token in ["warp", "ghostty", "kitty", "alacritty", "wezterm", "hyper", "tabby"] {
+            if bundle.contains(token) { return true }
+        }
+        return false
+    }
+
+    private static func decodeImagePasteboardData(from fileURL: URL) -> (png: Data, tiff: Data?)? {
+        let ext = fileURL.pathExtension.lowercased()
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic", "heif"]
+        guard imageExts.contains(ext) else { return nil }
+        guard let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orientation = (props?[kCGImagePropertyOrientation] as? Int) ?? 1
+        var maxDim = max(
+            (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0,
+            (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        )
+        if maxDim <= 0, let rawCg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+            maxDim = max(rawCg.width, rawCg.height)
+        }
+        var thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if maxDim > 0 {
+            thumbOpts[kCGImageSourceThumbnailMaxPixelSize] = maxDim
+        }
+        let orientedCg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(src, 0, nil)
+        guard let cgImage = orientedCg, cgImage.width > 0, cgImage.height > 0 else { return nil }
+
+        var pngData: Data?
+        if ext == "png" && orientation == 1 {
+            pngData = try? Data(contentsOf: fileURL)
+        }
+        if pngData == nil {
+            let mutable = NSMutableData()
+            if let dest = CGImageDestinationCreateWithData(mutable, UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, cgImage, nil)
+                if CGImageDestinationFinalize(dest) {
+                    pngData = mutable as Data
+                }
+            }
+        }
+        guard let finalPng = pngData, !finalPng.isEmpty else { return nil }
+        let tiffData = NSBitmapImageRep(cgImage: cgImage).tiffRepresentation
+        return (png: finalPng, tiff: tiffData)
+    }
+
     private func handleClipboard(id: String, params: [String: Any]) {
         guard let action = params["action"] as? String else {
             writer.sendError(id: id, error: "invalid_clipboard_action")
@@ -3741,6 +3805,85 @@ private final class HelperServer: @unchecked Sendable {
             } else {
                 writer.sendError(id: id, error: "clipboard_write_failed")
             }
+        case "write_files":
+            guard let rawPaths = params["paths"] as? [String], !rawPaths.isEmpty else {
+                writer.sendError(id: id, error: "invalid_clipboard_paths")
+                return
+            }
+            var urls: [URL] = []
+            for raw in rawPaths.prefix(16) {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: raw, isDirectory: &isDir), !isDir.boolValue {
+                    urls.append(URL(fileURLWithPath: raw))
+                }
+            }
+            guard !urls.isEmpty else {
+                writer.sendError(id: id, error: "clipboard_file_not_found")
+                return
+            }
+            let wantPaste = (params["paste"] as? Bool) ?? true
+            let pasteMode = ((params["pasteMode"] as? String) ?? "auto").lowercased()
+
+            let preDecodedImage: (png: Data, tiff: Data?)? =
+                (pasteMode != "path_text" && urls.count == 1)
+                ? Self.decodeImagePasteboardData(from: urls[0])
+                : nil
+
+            let wroteOk: Bool = runOnMainSync {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                if pasteMode == "path_text" {
+                    let formatted = urls.map { Self.shellQuotePathIfNeeded($0.path) }.joined(separator: " ")
+                    return pb.setString(formatted, forType: .string)
+                }
+                if let img = preDecodedImage, !Self.isTerminalOrFinderFrontmost() {
+                    let item = NSPasteboardItem()
+                    item.setData(img.png, forType: .png)
+                    if let tiff = img.tiff {
+                        item.setData(tiff, forType: .tiff)
+                    }
+                    let ok = pb.writeObjects([item])
+                    if ok {
+                        pb.addTypes([.fileURL], owner: nil)
+                        (urls[0] as NSURL).write(to: pb)
+                    }
+                    return ok
+                }
+                return pb.writeObjects(urls.map { $0 as NSURL })
+            }
+            guard wroteOk else {
+                writer.sendError(id: id, error: "clipboard_write_failed")
+                return
+            }
+
+            var didPaste = false
+            if wantPaste && pasteMode != "clipboard_only" {
+                Thread.sleep(forTimeInterval: 0.02)
+                let pasteEvents: [[String: Any]] = [
+                    ["kind": "key", "action": "press", "key": "v", "modifiers": ["meta"]],
+                ]
+                let pasteRes: Result<Int, HelperError> = inputQueue.sync {
+                    self.coalescedMoveLock.lock()
+                    let flushedMove = self.pendingCoalescedMove
+                    self.pendingCoalescedMove = nil
+                    self.coalescedMoveLock.unlock()
+                    if let flushedMove {
+                        _ = self.inputInjector.apply(events: [flushedMove])
+                    }
+                    return self.inputInjector.apply(events: pasteEvents)
+                }
+                switch pasteRes {
+                case .success:
+                    didPaste = true
+                case .failure(let err):
+                    writer.sendError(id: id, error: err.code)
+                    return
+                }
+            }
+            writer.sendOk(id: id, result: [
+                "paths": urls.map(\.path),
+                "pasted": didPaste,
+            ])
         default:
             writer.sendError(id: id, error: "invalid_clipboard_action")
         }

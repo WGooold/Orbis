@@ -1531,6 +1531,133 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun streamsMobileFilesAndImagesToRemoteInputWithReceiverDrivenUploadAndAutoPaste() {
+        val sentMessages = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val sentChunks = java.util.Collections.synchronizedList(ArrayList<Triple<String, Long, ByteArray>>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val pendingUploads = java.util.concurrent.ConcurrentHashMap<String, Triple<String, Long, String>>()
+        lateinit var controller: RemoteDesktopController
+        controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-file-input",
+            sendControl = { msg ->
+                sentMessages.add(msg)
+                when (msg["type"]?.jsonPrimitive?.content) {
+                    "file.upload.init" -> {
+                        val reqId = msg["requestId"]!!.jsonPrimitive.content
+                        val size = msg["size"]!!.jsonPrimitive.long
+                        val sha = msg["sha256"]!!.jsonPrimitive.content
+                        val fileName = msg["fileName"]!!.jsonPrimitive.content
+                        val uploadId = "upload-$fileName"
+                        pendingUploads[uploadId] = Triple(fileName, size, sha)
+                        controller.consumeControlMessage(buildJsonObject {
+                            put("type", "file.upload.ready")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            put("requestId", reqId)
+                            put("uploadId", uploadId)
+                            put("chunkSize", 65536)
+                            put("receivedBytes", 0)
+                        })
+                        controller.consumeControlMessage(buildJsonObject {
+                            put("type", "file.upload.read")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            put("uploadId", uploadId)
+                            put("offset", 0)
+                            put("length", size.toInt())
+                        })
+                    }
+                    "host.desktop.clipboard" -> {
+                        if (msg["action"]?.jsonPrimitive?.content == "write_files") {
+                            controller.consumeControlMessage(buildJsonObject {
+                                put("type", "host.desktop.clipboard.result")
+                                put("protocolVersion", PROTOCOL_VERSION)
+                                put("requestId", msg["requestId"]!!.jsonPrimitive.content)
+                                put("sessionId", msg["sessionId"]!!.jsonPrimitive.content)
+                                put("ok", true)
+                                put("paths", msg["paths"]!!)
+                                put("pasted", true)
+                            })
+                        }
+                    }
+                }
+                true
+            },
+            isReady = { true },
+            sendUploadChunk = { transferId, offset, bytes ->
+                sentChunks.add(Triple(transferId, offset, bytes))
+                pendingUploads.remove(transferId)?.let { (fileName, size, sha) ->
+                    controller.consumeControlMessage(buildJsonObject {
+                        put("type", "file.upload.finished")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("uploadId", transferId)
+                        put("path", "/Users/orbis/Downloads/Orbis/$fileName")
+                        put("size", size)
+                        put("sha256", sha)
+                    })
+                }
+                true
+            },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+
+        val tempImg = java.io.File.createTempFile("rd-test-shot-", ".png")
+        val tempDoc = java.io.File.createTempFile("rd-test-spec-", ".pdf")
+        try {
+            val imgBytes = "PNG_IMAGE_PAYLOAD_12345".toByteArray(Charsets.UTF_8)
+            val docBytes = "PDF_DOCUMENT_PAYLOAD_67890".toByteArray(Charsets.UTF_8)
+            tempImg.writeBytes(imgBytes)
+            tempDoc.writeBytes(docBytes)
+
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId!!
+            controller.consumeControlMessage(buildJsonObject {
+                put("type", "host.desktop.state")
+                put("protocolVersion", PROTOCOL_VERSION)
+                put("platform", "darwin")
+                put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                put("displays", buildJsonArray {})
+                put("activeSessionId", sid)
+                put("controlEnabled", true)
+                put("uploadDirectory", "/Users/orbis/Downloads/Orbis")
+            })
+            assertEquals("/Users/orbis/Downloads/Orbis", controller.uiState.value.hostState?.uploadDirectory)
+
+            var completedPaths: List<String>? = null
+            controller.sendFilesToRemoteInput(
+                files = listOf(
+                    RemoteDesktopStagedInputFile(tempImg, "shot.png", "image/png", deleteAfterUpload = true),
+                    RemoteDesktopStagedInputFile(tempDoc, "spec.pdf", "application/pdf", deleteAfterUpload = true),
+                ),
+                pasteMode = "auto",
+            ) { res ->
+                completedPaths = res.getOrThrow()
+            }
+
+            assertEquals(
+                listOf("/Users/orbis/Downloads/Orbis/shot.png", "/Users/orbis/Downloads/Orbis/spec.pdf"),
+                completedPaths,
+            )
+            assertEquals(2, sentChunks.size)
+            assertArrayEquals(imgBytes, sentChunks[0].third)
+            assertArrayEquals(docBytes, sentChunks[1].third)
+
+            val clipWrite = sentMessages.last { it["type"]?.jsonPrimitive?.content == "host.desktop.clipboard" }
+            assertEquals("write_files", clipWrite["action"]?.jsonPrimitive?.content)
+            assertEquals(true, clipWrite["paste"]?.jsonPrimitive?.boolean)
+            assertEquals("auto", clipWrite["pasteMode"]?.jsonPrimitive?.content)
+            assertFalse(controller.uiState.value.fileInputBusy)
+            assertFalse("Staged temp files must be cleaned after upload", tempImg.exists() || tempDoc.exists())
+        } finally {
+            tempImg.delete()
+            tempDoc.delete()
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

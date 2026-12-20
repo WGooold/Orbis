@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.view.Surface
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -32,7 +34,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import java.io.File
+import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -249,7 +255,15 @@ internal data class HostDesktopStateUi(
     val targetBitrateKbps: Int? = null,
     val targetFps: Int? = null,
     val udpOffer: RemoteDesktopUdpOffer? = null,
+    val uploadDirectory: String? = null,
     val error: String? = null,
+)
+
+internal data class RemoteDesktopStagedInputFile(
+    val file: File,
+    val displayName: String,
+    val mimeType: String? = null,
+    val deleteAfterUpload: Boolean = true,
 )
 
 internal data class HostDesktopEndedUi(
@@ -268,6 +282,8 @@ internal data class HostDesktopClipboardResultUi(
     val sessionId: String,
     val ok: Boolean,
     val text: String? = null,
+    val paths: List<String> = emptyList(),
+    val pasted: Boolean? = null,
     val error: String? = null,
 )
 
@@ -409,6 +425,9 @@ internal fun buildHostDesktopClipboardPayload(
     sessionId: String,
     action: String,
     text: String? = null,
+    paths: List<String>? = null,
+    paste: Boolean? = null,
+    pasteMode: String? = null,
     requestId: String = connectionRequestId(),
     protocolVersion: Int = PROTOCOL_VERSION,
 ): JsonObject = buildJsonObject {
@@ -419,6 +438,13 @@ internal fun buildHostDesktopClipboardPayload(
     put("action", action)
     if (action == "write" && text != null) {
         put("text", text.take(262_144))
+    }
+    if (action == "write_files" && !paths.isNullOrEmpty()) {
+        put("paths", buildJsonArray {
+            paths.take(16).forEach { add(JsonPrimitive(it.take(4096))) }
+        })
+        paste?.let { put("paste", it) }
+        pasteMode?.let { put("pasteMode", it) }
     }
 }
 
@@ -527,6 +553,7 @@ internal fun parseHostDesktopStateMessage(obj: JsonObject): HostDesktopStateUi {
         targetBitrateKbps = (obj["targetBitrateKbps"] as? JsonPrimitive)?.intOrNull,
         targetFps = (obj["targetFps"] as? JsonPrimitive)?.intOrNull,
         udpOffer = udpOffer,
+        uploadDirectory = obj.str("uploadDirectory"),
         error = obj.str("error"),
     )
 }
@@ -563,12 +590,18 @@ internal fun parseHostDesktopClipboardResultMessage(obj: JsonObject): HostDeskto
     val sessionId = (obj["sessionId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull ?: return null
     val ok = (obj["ok"] as? JsonPrimitive)?.booleanOrNull ?: false
     val text = (obj["text"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+    val paths = (obj["paths"] as? JsonArray).orEmpty().mapNotNull { el ->
+        (el as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
+    }
+    val pasted = (obj["pasted"] as? JsonPrimitive)?.booleanOrNull
     val error = (obj["error"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
     return HostDesktopClipboardResultUi(
         requestId = requestId,
         sessionId = sessionId,
         ok = ok,
         text = text,
+        paths = paths,
+        pasted = pasted,
         error = error,
     )
 }
@@ -3762,6 +3795,9 @@ internal data class RemoteDesktopUiState(
     val error: String? = null,
     val clipboardBusy: Boolean = false,
     val clipboardNotice: String? = null,
+    val fileInputBusy: Boolean = false,
+    val fileInputLabel: String? = null,
+    val fileInputProgress: Float? = null,
 ) {
     val activeDisplay: RemoteDesktopDisplayUi?
         get() {
@@ -4014,12 +4050,31 @@ internal class RemoteDesktopController(
     val hostId: String,
     private val sendControl: (JsonObject) -> Boolean,
     private val isReady: () -> Boolean,
+    private val sendUploadChunk: (transferId: String, offset: Long, bytes: ByteArray) -> Boolean = { _, _, _ -> false },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val relayUrlProvider: () -> String? = { null },
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val callbackDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
+    private class ActiveDesktopFileUpload(
+        val requestId: String,
+        val file: File,
+        val displayName: String,
+        val size: Long,
+        val sha256: String,
+        val priorBatchBytes: Long,
+        val totalBatchBytes: Long,
+    ) {
+        @Volatile var uploadId: String? = null
+        @Volatile var lastActivityMs: Long = System.currentTimeMillis()
+        val reading = AtomicBoolean(false)
+        val result = CompletableDeferred<Result<String>>()
+    }
+
+    @Volatile private var activeFileUpload: ActiveDesktopFileUpload? = null
+    @Volatile private var fileInputBatchJob: Job? = null
     private data class PendingMouseMove(
         val displayId: String?,
         val normX: Double,
@@ -4487,6 +4542,7 @@ internal class RemoteDesktopController(
         pendingClipboardReads.clear()
         pendingClipboardWrites.clear()
         trackedRequestIds.clear()
+        cancelFileInput(sendCancel = sendStop && isReady())
         if (sendStop && prevSessionId != null && isReady()) {
             sendControl(buildHostDesktopStopPayload(sessionId = prevSessionId))
         }
@@ -4511,6 +4567,7 @@ internal class RemoteDesktopController(
                 setDragLocked(false)
             }
             resetPendingMoveInternal(resetActivity = false)
+            cancelFileInput(sendCancel = isReady())
         }
         mutableUi.update {
             it.copy(
@@ -5047,6 +5104,376 @@ internal class RemoteDesktopController(
         mutableUi.update { if (it.clipboardNotice == null) it else it.copy(clipboardNotice = null) }
     }
 
+    fun cancelFileInput(sendCancel: Boolean = true) {
+        val currentUpload = activeFileUpload
+        activeFileUpload = null
+        fileInputBatchJob?.cancel()
+        fileInputBatchJob = null
+        if (currentUpload != null) {
+            if (!currentUpload.result.isCompleted) {
+                currentUpload.result.complete(Result.failure(java.util.concurrent.CancellationException(L10n.tr("已取消输入文件"))))
+            }
+            val uid = currentUpload.uploadId
+            if (sendCancel && uid != null && isReady()) {
+                sendControl(buildJsonObject {
+                    put("type", "file.upload.cancel")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("uploadId", uid)
+                })
+            }
+        }
+        mutableUi.update {
+            if (!it.fileInputBusy && it.fileInputLabel == null && it.fileInputProgress == null) it
+            else it.copy(fileInputBusy = false, fileInputLabel = null, fileInputProgress = null)
+        }
+    }
+
+    fun writeRemoteFilesClipboard(
+        paths: List<String>,
+        paste: Boolean = true,
+        pasteMode: String = "auto",
+        onResult: (Result<Unit>) -> Unit,
+    ) {
+        val current = mutableUi.value
+        val sid = current.sessionId
+        if (sid == null || !isReady() || !current.controlEnabled) {
+            onResult(Result.failure(IllegalStateException(L10n.tr("请先开启操控模式"))))
+            return
+        }
+        val cleanPaths = paths.filter { it.isNotBlank() }.take(16)
+        if (cleanPaths.isEmpty()) {
+            onResult(Result.failure(IllegalArgumentException(L10n.tr("文件输入失败"))))
+            return
+        }
+        val reqId = connectionRequestId()
+        trackedRequestIds.add(reqId)
+        pendingClipboardWrites[reqId] = onResult
+        mutableUi.update { it.copy(clipboardBusy = true, clipboardNotice = null) }
+        val sent = sendControl(
+            buildHostDesktopClipboardPayload(
+                sessionId = sid,
+                action = "write_files",
+                paths = cleanPaths,
+                paste = paste,
+                pasteMode = pasteMode,
+                requestId = reqId,
+            ),
+        )
+        if (!sent) {
+            pendingClipboardWrites.remove(reqId)
+            trackedRequestIds.remove(reqId)
+            mutableUi.update { it.copy(clipboardBusy = false) }
+            onResult(Result.failure(IllegalStateException(L10n.tr("文件输入失败"))))
+        }
+    }
+
+    private fun computeSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered(64 * 1024).use { stream ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val got = stream.read(buf)
+                if (got <= 0) break
+                digest.update(buf, 0, got)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun sendFilesToRemoteInput(
+        files: List<RemoteDesktopStagedInputFile>,
+        pasteMode: String = "auto",
+        onResult: (Result<List<String>>) -> Unit,
+    ) {
+        val cleanupStaged = {
+            for (item in files) {
+                if (item.deleteAfterUpload) {
+                    runCatching { item.file.delete() }
+                }
+            }
+        }
+        val current = mutableUi.value
+        val policyBlocksInput = current.hostState?.policy?.allowInput == false
+        if (userRequestedViewOnly || policyBlocksInput || (!screenOpen && (current.sessionId == null || !isReady() || !current.controlEnabled))) {
+            scope.launch(ioDispatcher) { cleanupStaged() }
+            onResult(Result.failure(IllegalStateException(L10n.tr("请先开启操控模式"))))
+            return
+        }
+        if (!screenOpen && !current.controlEnabled) {
+            scope.launch(ioDispatcher) { cleanupStaged() }
+            onResult(Result.failure(IllegalStateException(L10n.tr("请先开启操控模式"))))
+            return
+        }
+        val bounded = files.take(16)
+        if (bounded.isEmpty()) {
+            onResult(Result.failure(IllegalArgumentException(L10n.tr("文件输入失败"))))
+            return
+        }
+        if (current.fileInputBusy) {
+            cancelFileInput(sendCancel = true)
+        }
+
+        mutableUi.update {
+            it.copy(
+                fileInputBusy = true,
+                fileInputLabel = bounded.first().displayName,
+                fileInputProgress = 0f,
+                error = null,
+            )
+        }
+
+        val job = scope.launch(ioDispatcher) {
+            val verifiedPaths = ArrayList<String>(bounded.size)
+            try {
+                var sid = mutableUi.value.sessionId
+                if (sid == null || !isReady() || !mutableUi.value.controlEnabled) {
+                    val waitDeadline = System.currentTimeMillis() + 12_000L
+                    while (isActive && System.currentTimeMillis() < waitDeadline) {
+                        if (userRequestedViewOnly || mutableUi.value.hostState?.policy?.allowInput == false) {
+                            throw IllegalStateException(L10n.tr("请先开启操控模式"))
+                        }
+                        if (isReady() && mutableUi.value.sessionId == null && screenOpen) {
+                            startOrResumeSession()
+                        }
+                        val live = mutableUi.value
+                        if (isReady() && live.sessionId != null && live.controlEnabled) {
+                            sid = live.sessionId
+                            break
+                        }
+                        delay(100L)
+                    }
+                }
+                if (sid == null || !isReady() || !mutableUi.value.controlEnabled) {
+                    throw IllegalStateException(L10n.tr("请先开启操控模式"))
+                }
+                data class PreparedItem(
+                    val staged: RemoteDesktopStagedInputFile,
+                    val size: Long,
+                    val sha256: String,
+                )
+                val prepared = ArrayList<PreparedItem>(bounded.size)
+                var totalBytes = 0L
+                for (item in bounded) {
+                    if (!item.file.isFile) {
+                        throw IllegalStateException(L10n.tr("文件输入失败"))
+                    }
+                    val size = item.file.length()
+                    if (size <= 0L || size > 100L * 1024L * 1024L) {
+                        throw IllegalStateException(
+                            if (size > 100L * 1024L * 1024L) L10n.tr("文件超过 100 MB 上限")
+                            else L10n.tr("文件输入失败"),
+                        )
+                    }
+                    val sha = computeSha256Hex(item.file)
+                    prepared.add(PreparedItem(item, size, sha))
+                    totalBytes += size
+                }
+
+                var completedBytes = 0L
+                for (entry in prepared) {
+                    val liveUi = mutableUi.value
+                    if (!isActive || liveUi.sessionId != sid || !liveUi.controlEnabled || !isReady()) {
+                        throw IllegalStateException(L10n.tr("远程桌面未连接"))
+                    }
+                    val reqId = "host-desktop:upload:" + UUID.randomUUID().toString()
+                    val upload = ActiveDesktopFileUpload(
+                        requestId = reqId,
+                        file = entry.staged.file,
+                        displayName = entry.staged.displayName,
+                        size = entry.size,
+                        sha256 = entry.sha256,
+                        priorBatchBytes = completedBytes,
+                        totalBatchBytes = totalBytes.coerceAtLeast(1L),
+                    )
+                    activeFileUpload = upload
+                    mutableUi.update {
+                        it.copy(
+                            fileInputBusy = true,
+                            fileInputLabel = entry.staged.displayName,
+                            fileInputProgress = (completedBytes.toFloat() / totalBytes.coerceAtLeast(1L).toFloat()).coerceIn(0f, 0.99f),
+                        )
+                    }
+                    val targetDir = mutableUi.value.hostState?.uploadDirectory?.takeIf { it.isNotBlank() }
+                        ?: "/orbis-desktop-uploads"
+                    val sent = sendControl(buildJsonObject {
+                        put("type", "file.upload.init")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("requestId", reqId)
+                        put("runtimeId", REMOTE_DESKTOP_BINARY_RUNTIME_ID)
+                        put("directory", targetDir)
+                        put("fileName", entry.staged.displayName)
+                        put("size", entry.size)
+                        put("sha256", entry.sha256)
+                        entry.staged.mimeType?.takeIf { it.isNotBlank() }?.let { put("mimeType", it) }
+                    })
+                    if (!sent) {
+                        throw IllegalStateException(L10n.tr("文件输入失败"))
+                    }
+
+                    var uploadedPath: String? = null
+                    while (isActive) {
+                        if (System.currentTimeMillis() - upload.lastActivityMs > 45_000L) {
+                            upload.uploadId?.let { uid ->
+                                sendControl(buildJsonObject {
+                                    put("type", "file.upload.cancel")
+                                    put("protocolVersion", PROTOCOL_VERSION)
+                                    put("uploadId", uid)
+                                })
+                            }
+                            throw IllegalStateException(L10n.tr("文件输入失败"))
+                        }
+                        val settled = withTimeoutOrNull(250L) { upload.result.await() }
+                        if (settled != null) {
+                            uploadedPath = settled.getOrThrow()
+                            break
+                        }
+                    }
+                    val finalPath = uploadedPath ?: throw IllegalStateException(L10n.tr("文件输入失败"))
+                    verifiedPaths.add(finalPath)
+                    completedBytes += entry.size
+                    activeFileUpload = null
+                }
+
+                mutableUi.update {
+                    it.copy(
+                        fileInputBusy = true,
+                        fileInputProgress = 1f,
+                    )
+                }
+
+                val pasteDeferred = CompletableDeferred<Result<Unit>>()
+                writeRemoteFilesClipboard(
+                    paths = verifiedPaths,
+                    paste = pasteMode != "clipboard_only",
+                    pasteMode = pasteMode,
+                    onResult = { pasteDeferred.complete(it) },
+                )
+                val pasteRes = withTimeoutOrNull(15_000L) { pasteDeferred.await() }
+                    ?: Result.failure(IllegalStateException(L10n.tr("文件输入失败")))
+                pasteRes.getOrThrow()
+
+                mutableUi.update {
+                    it.copy(
+                        fileInputBusy = false,
+                        fileInputLabel = null,
+                        fileInputProgress = null,
+                    )
+                }
+                dispatchClipboardCallback { onResult(Result.success(verifiedPaths)) }
+            } catch (cancelled: java.util.concurrent.CancellationException) {
+                mutableUi.update {
+                    it.copy(fileInputBusy = false, fileInputLabel = null, fileInputProgress = null)
+                }
+                throw cancelled
+            } catch (err: Throwable) {
+                activeFileUpload = null
+                mutableUi.update {
+                    it.copy(fileInputBusy = false, fileInputLabel = null, fileInputProgress = null)
+                }
+                dispatchClipboardCallback { onResult(Result.failure(err)) }
+            } finally {
+                if (activeFileUpload != null) {
+                    activeFileUpload = null
+                }
+                cleanupStaged()
+            }
+        }
+        fileInputBatchJob = job
+    }
+
+    private fun consumeDesktopUploadMessage(type: String, message: JsonObject): Boolean {
+        val reqId = (message["requestId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val uid = (message["uploadId"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val active = activeFileUpload
+        val matchesActive = active != null &&
+            ((reqId != null && reqId == active.requestId) || (uid != null && uid == active.uploadId))
+        if (!matchesActive) {
+            if (reqId?.startsWith("host-desktop:upload:") == true) {
+                if (type == "file.upload.ready" && !uid.isNullOrBlank()) {
+                    sendControl(buildJsonObject {
+                        put("type", "file.upload.cancel")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("uploadId", uid)
+                    })
+                }
+                return true
+            }
+            return false
+        }
+        val upload = active ?: return true
+        when (type) {
+            "file.upload.ready" -> {
+                val received = (message["receivedBytes"] as? JsonPrimitive)?.longOrNull ?: -1L
+                if (uid.isNullOrBlank() || received !in 0L..upload.size) {
+                    upload.result.complete(Result.failure(IllegalStateException(L10n.tr("文件输入失败"))))
+                    return true
+                }
+                upload.uploadId = uid
+                upload.lastActivityMs = System.currentTimeMillis()
+                val pct = ((upload.priorBatchBytes + received).toFloat() / upload.totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
+                mutableUi.update { if (it.fileInputBusy) it.copy(fileInputProgress = pct) else it }
+            }
+            "file.upload.read" -> {
+                val assigned = upload.uploadId
+                val offset = (message["offset"] as? JsonPrimitive)?.longOrNull ?: return true
+                val length = (message["length"] as? JsonPrimitive)?.intOrNull ?: return true
+                if (assigned == null || uid != assigned || offset !in 0L..upload.size ||
+                    length <= 0 || length.toLong() > upload.size - offset ||
+                    !upload.reading.compareAndSet(false, true)
+                ) {
+                    return true
+                }
+                upload.lastActivityMs = System.currentTimeMillis()
+                scope.launch(ioDispatcher) {
+                    try {
+                        if (activeFileUpload !== upload || upload.result.isCompleted) return@launch
+                        val buf = ByteArray(length)
+                        RandomAccessFile(upload.file, "r").use { raf ->
+                            raf.seek(offset)
+                            raf.readFully(buf)
+                        }
+                        if (activeFileUpload === upload && !upload.result.isCompleted) {
+                            if (!sendUploadChunk(assigned, offset, buf)) {
+                                upload.result.complete(Result.failure(IllegalStateException(L10n.tr("文件输入失败"))))
+                                return@launch
+                            }
+                            val pct = ((upload.priorBatchBytes + offset + length).toFloat() / upload.totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
+                            mutableUi.update { if (it.fileInputBusy) it.copy(fileInputProgress = pct) else it }
+                        }
+                    } catch (err: Throwable) {
+                        upload.result.complete(Result.failure(err))
+                    } finally {
+                        upload.reading.set(false)
+                    }
+                }
+            }
+            "file.upload.progress" -> {
+                val received = (message["receivedBytes"] as? JsonPrimitive)?.longOrNull ?: return true
+                if (received in 0L..upload.size) {
+                    upload.lastActivityMs = System.currentTimeMillis()
+                    val pct = ((upload.priorBatchBytes + received).toFloat() / upload.totalBatchBytes.toFloat()).coerceIn(0f, 0.99f)
+                    mutableUi.update { if (it.fileInputBusy) it.copy(fileInputProgress = pct) else it }
+                }
+            }
+            "file.upload.finished" -> {
+                val path = (message["path"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                val sha = (message["sha256"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                val sz = (message["size"] as? JsonPrimitive)?.longOrNull
+                if (path.isNullOrBlank() || (sha != null && sha != upload.sha256) || (sz != null && sz != upload.size)) {
+                    upload.result.complete(Result.failure(IllegalStateException(L10n.tr("文件输入失败"))))
+                } else {
+                    upload.result.complete(Result.success(path))
+                }
+            }
+            "file.upload.failed", "protocol.error" -> {
+                val errMsg = (message["message"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                    ?: L10n.tr("文件输入失败")
+                upload.result.complete(Result.failure(IllegalStateException(errMsg)))
+            }
+        }
+        return true
+    }
+
     fun consumeBinaryFrame(frame: ArtifactChunkFrame): Boolean {
         if (!isRemoteDesktopTransferId(frame.transferId)) return false
         val currentSid = mutableUi.value.sessionId
@@ -5078,6 +5505,11 @@ internal class RemoteDesktopController(
 
     fun consumeControlMessage(message: JsonObject): Boolean {
         val type = (message["type"] as? JsonPrimitive)?.contentOrNull ?: return false
+        if (type.startsWith("file.upload.") || (type == "protocol.error" &&
+                ((message["requestId"] as? JsonPrimitive)?.contentOrNull?.startsWith("host-desktop:upload:") == true))
+        ) {
+            if (consumeDesktopUploadMessage(type, message)) return true
+        }
         when (type) {
             "host.desktop.state" -> {
                 val parsed = parseHostDesktopStateMessage(message)

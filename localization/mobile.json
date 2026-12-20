@@ -2746,5 +2746,18 @@
   "，进行中": ", in progress",
   "，重置 ": ", resets ",
   "：": ": ",
-  "：{0}": ": {0}"
+  "：{0}": ": {0}",
+  "传图/文件": "Image / File",
+  "输入图片或文件": "Insert image or file",
+  "相册图片": "Photo library",
+  "选择文件": "Choose files",
+  "手机剪贴板图片": "Clipboard image",
+  "仅输入文件路径": "Insert file path",
+  "正在输入 {0}…": "Sending {0}…",
+  "已输入到电脑": "Inserted on computer",
+  "已输入 {0} 个文件到电脑": "Inserted {0} files on computer",
+  "已输入文件路径到电脑": "Inserted file path on computer",
+  "已取消输入文件": "File input cancelled",
+  "文件输入失败": "File input failed",
+  "文件超过 100 MB 上限": "File exceeds 100 MB limit"
 }

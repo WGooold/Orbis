@@ -185,12 +185,18 @@ export const HostDesktopInputRequestSchema = z.strictObject({
 });
 export type HostDesktopInputRequest = z.infer<typeof HostDesktopInputRequestSchema>;
 
+export const RemoteDesktopClipboardPasteModeSchema = z.enum(["auto", "clipboard_only", "path_text"]);
+export type RemoteDesktopClipboardPasteMode = z.infer<typeof RemoteDesktopClipboardPasteModeSchema>;
+
 export const HostDesktopClipboardRequestSchema = z.strictObject({
   type: z.literal("host.desktop.clipboard"),
   requestId: z.string().min(1).max(128),
   sessionId: z.string().min(16).max(128),
-  action: z.enum(["read", "write"]),
+  action: z.enum(["read", "write", "write_files"]),
   text: z.string().max(262_144).optional(),
+  paths: z.array(z.string().min(1).max(4096)).min(1).max(16).optional(),
+  paste: z.boolean().optional(),
+  pasteMode: RemoteDesktopClipboardPasteModeSchema.optional(),
 });
 export type HostDesktopClipboardRequest = z.infer<typeof HostDesktopClipboardRequestSchema>;
 
@@ -213,6 +219,7 @@ export const HostDesktopStateMessageSchema = z.strictObject({
   targetBitrateKbps: z.number().int().positive().max(100_000).optional(),
   targetFps: z.number().int().positive().max(120).optional(),
   udpOffer: RemoteDesktopUdpOfferSchema.optional(),
+  uploadDirectory: z.string().min(1).max(4096).optional(),
   error: z.string().max(512).optional(),
 });
 export type HostDesktopStateMessage = z.infer<typeof HostDesktopStateMessageSchema>;
@@ -238,6 +245,8 @@ export const HostDesktopClipboardResultMessageSchema = z.strictObject({
   sessionId: z.string().min(16).max(128),
   ok: z.boolean(),
   text: z.string().max(262_144).optional(),
+  paths: z.array(z.string().min(1).max(4096)).max(16).optional(),
+  pasted: z.boolean().optional(),
   error: z.string().max(512).optional(),
 });
 export type HostDesktopClipboardResultMessage = z.infer<typeof HostDesktopClipboardResultMessageSchema>;
