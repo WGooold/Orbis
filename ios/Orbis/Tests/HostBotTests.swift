@@ -646,6 +646,145 @@ struct HostBotTests {
         _ = dummyHost
     }
 
+    @Test("Dispatch pool negotiates, parses, and serializes configure payload")
+    func dispatchPoolSnapshotAndConfigureRoundTrip() {
+        let ready: [String: Any] = [
+            "hostFeatures": ["device.features", hostBotFeature, hostBotDispatchPoolFeature],
+            "deviceFeatures": [hostBotFeature, hostBotDispatchPoolFeature],
+        ]
+        #expect(deviceAgentFeatures(ready).contains(hostBotDispatchPoolFeature))
+        #expect(readyAdmitsHostBotDispatchPool(ready))
+
+        var raw = Self.makeSnapshotRaw()
+        raw["dispatchPool"] = [
+            "config": [
+                "enabledAgents": ["claude", "codex"],
+                "allowedModels": ["codex": ["gpt-5.4"]],
+                "defaultWorker": ["agentKind": "codex", "model": "gpt-5.4"],
+            ],
+            "agents": [
+                [
+                    "agentKind": "claude",
+                    "enabled": true,
+                    "nativeReadOnlySandbox": false,
+                    "livePermissionChange": true,
+                    "liveModelChange": true,
+                    "models": [
+                        ["id": "claude-sonnet-4-6", "label": "Sonnet 4.6", "family": "anthropic", "thinkingLevels": ["medium", "high"]]
+                    ],
+                ],
+                [
+                    "agentKind": "codex",
+                    "enabled": true,
+                    "nativeReadOnlySandbox": true,
+                    "livePermissionChange": true,
+                    "liveModelChange": true,
+                    "models": [
+                        ["id": "gpt-5.4", "label": "GPT-5.4", "family": "openai"]
+                    ],
+                ],
+            ],
+        ]
+        let snap = parseHostBotSnapshot(raw)
+        #expect(snap?.dispatchPool?.config.enabledAgents == ["claude", "codex"])
+        #expect(snap?.dispatchPool?.config.allowedModels?["codex"] == ["gpt-5.4"])
+        #expect(snap?.dispatchPool?.config.defaultWorker?.agentKind == "codex")
+        #expect(snap?.dispatchPool?.agents.count == 2)
+        #expect(snap?.dispatchPool?.agents.last?.nativeReadOnlySandbox == true)
+
+        let cfg = BotDispatchPoolConfigUi(
+            enabledAgents: ["claude"],
+            allowedModels: nil,
+            defaultWorker: nil
+        )
+        let msg = buildHostBotConfigureMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "cfg-pool",
+            expectedRevision: 3,
+            dispatchPool: cfg
+        )
+        let poolWire = msg["dispatchPool"] as? [String: Any]
+        #expect(poolWire?["enabledAgents"] as? [String] == ["claude"])
+        #expect(poolWire?["allowedModels"] is NSNull)
+        #expect(poolWire?["defaultWorker"] is NSNull)
+
+        // Empty model allowlist ("未开放模型") round-trip
+        var emptyAllowRaw = Self.makeSnapshotRaw()
+        emptyAllowRaw["dispatchPool"] = [
+            "config": [
+                "enabledAgents": ["codex"],
+                "allowedModels": ["codex": [String]()],
+            ],
+            "agents": [["agentKind": "codex", "enabled": true]],
+        ]
+        let emptySnap = parseHostBotSnapshot(emptyAllowRaw)
+        #expect(emptySnap?.dispatchPool?.config.allowedModels?["codex"] == [])
+        let emptyMsg = buildHostBotConfigureMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "cfg-empty-models",
+            expectedRevision: 4,
+            dispatchPool: BotDispatchPoolConfigUi(enabledAgents: ["codex"], allowedModels: ["codex": []], defaultWorker: nil)
+        )
+        let emptyPoolWire = emptyMsg["dispatchPool"] as? [String: Any]
+        #expect((emptyPoolWire?["allowedModels"] as? [String: [String]])?["codex"] == [])
+    }
+
+    @Test("refresh_dispatch_pool updates snapshot during in-flight save without bumping botResultSequence or clearing botError")
+    @MainActor
+    func refreshDispatchPoolDoesNotPrematurelyCompleteSave() async throws {
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-1",
+            "runtimes": [],
+            "hostFeatures": ["device.features", hostBotFeature, hostBotDispatchPoolFeature],
+            "deviceFeatures": [hostBotFeature, hostBotDispatchPoolFeature],
+            "dshDesktop": NSNull(),
+        ])
+
+        var initialSnap = Self.makeSnapshotRaw()
+        initialSnap["dispatchPool"] = [
+            "config": ["enabledAgents": ["codex"]],
+            "agents": [["agentKind": "codex", "enabled": true]],
+        ]
+        await transport.emit(["type": "host.bot.snapshot", "snapshot": initialSnap])
+
+        store.controlHostBot(action: "refresh_dispatch_pool")
+        let refreshReq = try #require(transport.sent.last { ($0["action"] as? String) == "refresh_dispatch_pool" })
+        let refreshReqId = try #require(refreshReq["requestId"] as? String)
+        #expect(refreshReqId.hasPrefix("host-bot-pool:"))
+
+        store.configureHostBot(expectedRevision: 1, soul: "Updated soul")
+        let seqAtSaveStart = store.botResultSequence
+        #expect(store.botBusy)
+
+        var refreshedSnap = initialSnap
+        refreshedSnap["dispatchPool"] = [
+            "config": ["enabledAgents": ["codex"]],
+            "agents": [[
+                "agentKind": "codex",
+                "enabled": true,
+                "models": [["id": "gpt-5.4", "label": "GPT-5.4", "family": "openai"]],
+            ]],
+        ]
+        await transport.emit([
+            "type": "host.bot.result",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": refreshReqId,
+            "status": "applied",
+            "snapshot": refreshedSnap,
+        ])
+
+        // Model list updated, while in-flight save stays pending and botResultSequence did NOT advance!
+        #expect(store.botSnapshot?.dispatchPool?.agents.first?.models.first?.id == "gpt-5.4")
+        #expect(store.botBusy)
+        #expect(store.botResultSequence == seqAtSaveStart)
+    }
+
     @Test("Codex worker presets are optional, opaque and explicitly resettable")
     func workerPermissions() {
         var raw = Self.makeSnapshotRaw()

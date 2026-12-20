@@ -72,6 +72,16 @@ describe("shared Bot prompt (ADR-0116)", () => {
     expect(backgroundWithAgy).toContain("agy-tool-approval");
     expect(backgroundWithAgy).toContain("auto-tools");
     expect(backgroundWithAgy).toContain("worker_launch_options");
+
+    // ADR-0116 KV-cache invariant: Layer 1 + Layer 2 prefix ahead of `## 当前环境与授权` stays identical
+    const fgSameAgents = buildBotForemanSystemPrompt({
+      ...base,
+      isBackgroundWakeup: false,
+      availableAgents: ["codex", "agy"],
+    });
+    const fgPrefix = fgSameAgents.slice(0, fgSameAgents.indexOf("## 当前环境与授权"));
+    const bgPrefix = backgroundWithAgy.slice(0, backgroundWithAgy.indexOf("## 当前环境与授权"));
+    expect(bgPrefix).toBe(fgPrefix);
   });
 
   it("renders high-signal workbench overview prioritizing needs_you and running items, waits, and unwatched external sessions", () => {

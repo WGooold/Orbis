@@ -409,12 +409,46 @@ data class HostBotSnapshotUi(
     val modelId: String? = null,
     val availableModels: List<BotModelOptionUi> = emptyList(),
     val codexWorkerPermissionSettings: List<RuntimePermissionSetting> = emptyList(),
+    val dispatchPool: BotDispatchPoolSnapshotUi? = null,
     val engineKind: String = "orbis",
     val availableEngines: List<BotEngineOptionUi> = emptyList(),
 ) {
     val codexWorkerPermissions: Map<String, String> get() = codexWorkerPermissionSettings
         .associate { it.id to it.currentValue.orEmpty() }
 }
+
+data class BotDispatchDefaultWorkerUi(
+    val agentKind: String,
+    val model: String? = null,
+    val thinking: String? = null,
+)
+
+data class BotDispatchPoolModelItemUi(
+    val id: String,
+    val label: String,
+    val family: String,
+    val thinkingLevels: List<String> = emptyList(),
+)
+
+data class BotDispatchPoolConfigUi(
+    val enabledAgents: List<String>? = null,
+    val allowedModels: Map<String, List<String>>? = null,
+    val defaultWorker: BotDispatchDefaultWorkerUi? = null,
+)
+
+data class BotDispatchPoolCatalogAgentUi(
+    val agentKind: String,
+    val enabled: Boolean,
+    val nativeReadOnlySandbox: Boolean = false,
+    val livePermissionChange: Boolean = false,
+    val liveModelChange: Boolean = false,
+    val models: List<BotDispatchPoolModelItemUi> = emptyList(),
+)
+
+data class BotDispatchPoolSnapshotUi(
+    val config: BotDispatchPoolConfigUi,
+    val agents: List<BotDispatchPoolCatalogAgentUi>,
+)
 
 internal fun HostBotSnapshotUi?.resolvedAvailableEngines(): List<BotEngineOptionUi> =
     this?.availableEngines?.takeIf { it.isNotEmpty() } ?: DEFAULT_BOT_ENGINE_OPTIONS
@@ -430,6 +464,7 @@ internal fun HostBotSnapshotUi.externalEngineUnavailableReason(): String? {
 }
 
 internal const val BOT_MODEL_AUTO_SENTINEL = "__auto__"
+internal const val BOT_POOL_REFRESH_PREFIX = "host-bot-pool:"
 
 data class BotModelOptionUi(
     val id: String,
@@ -629,8 +664,59 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         codexWorkerPermissionSettings = (obj["codexWorkerPermissionSettings"] as? JsonArray)?.let {
             runCatching { Json.decodeFromJsonElement<List<RuntimePermissionSetting>>(it) }.getOrNull()
         }.orEmpty(),
+        dispatchPool = parseBotDispatchPoolSnapshot(obj["dispatchPool"] as? JsonObject),
         engineKind = normalizeBotEngineKind((obj["engineKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull),
         availableEngines = parseBotEngineOptions(obj["availableEngines"] as? JsonArray),
+    )
+}
+
+internal fun parseBotDispatchPoolSnapshot(obj: JsonObject?): BotDispatchPoolSnapshotUi? {
+    if (obj == null) return null
+    val cfg = obj["config"] as? JsonObject
+    val enabledAgents = (cfg?.get("enabledAgents") as? JsonArray)?.mapNotNull {
+        (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+    }
+    val allowedModels = (cfg?.get("allowedModels") as? JsonObject)?.entries?.mapNotNull { (k, v) ->
+        val arr = (v as? JsonArray)?.mapNotNull {
+            (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+        } ?: return@mapNotNull null
+        k to arr
+    }?.toMap()?.takeIf { it.isNotEmpty() }
+    val dwObj = cfg?.get("defaultWorker") as? JsonObject
+    val defaultWorker = dwObj?.let { dw ->
+        val kind = (dw["agentKind"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+            ?: return@let null
+        val model = (dw["model"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+        val thinking = (dw["thinking"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+        BotDispatchDefaultWorkerUi(agentKind = kind, model = model, thinking = thinking)
+    }
+    val agents = (obj["agents"] as? JsonArray).orEmpty().mapNotNull { el ->
+        val row = el as? JsonObject ?: return@mapNotNull null
+        val kind = (row["agentKind"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+            ?: return@mapNotNull null
+        val models = (row["models"] as? JsonArray).orEmpty().mapNotNull { mEl ->
+            val m = mEl as? JsonObject ?: return@mapNotNull null
+            val id = (m["id"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+                ?: return@mapNotNull null
+            val label = (m["label"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) ?: id
+            val family = (m["family"] as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) ?: "other"
+            val levels = (m["thinkingLevels"] as? JsonArray).orEmpty().mapNotNull {
+                (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+            }
+            BotDispatchPoolModelItemUi(id = id, label = label, family = family, thinkingLevels = levels)
+        }
+        BotDispatchPoolCatalogAgentUi(
+            agentKind = kind,
+            enabled = (row["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true,
+            nativeReadOnlySandbox = (row["nativeReadOnlySandbox"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            livePermissionChange = (row["livePermissionChange"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            liveModelChange = (row["liveModelChange"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            models = models,
+        )
+    }
+    return BotDispatchPoolSnapshotUi(
+        config = BotDispatchPoolConfigUi(enabledAgents = enabledAgents, allowedModels = allowedModels, defaultWorker = defaultWorker),
+        agents = agents,
     )
 }
 
@@ -1058,6 +1144,7 @@ internal fun buildHostBotConfigurePayload(
     decisionMode: String? = null,
     memoryTopics: List<HostBotMemoryTopicPatch>? = null,
     engineKind: String? = null,
+    dispatchPool: BotDispatchPoolConfigUi? = null,
 ): JsonObject = buildJsonObject {
     if (!botId.isNullOrBlank()) put("botId", botId)
     if (codexWorkerPermissions != null) put("codexWorkerPermissions", buildJsonObject {
@@ -1087,6 +1174,34 @@ internal fun buildHostBotConfigurePayload(
     if (projectDirs != null) {
         val cleaned = projectDirs.map { it.trim() }.filter { it.isNotEmpty() }
         put("projectDirs", JsonArray(cleaned.map(::JsonPrimitive)))
+    }
+    if (dispatchPool != null) {
+        put("dispatchPool", buildJsonObject {
+            if (dispatchPool.enabledAgents != null) {
+                put("enabledAgents", JsonArray(dispatchPool.enabledAgents.map(::JsonPrimitive)))
+            } else {
+                put("enabledAgents", JsonNull)
+            }
+            if (!dispatchPool.allowedModels.isNullOrEmpty()) {
+                put("allowedModels", buildJsonObject {
+                    dispatchPool.allowedModels.forEach { (k, list) ->
+                        put(k, JsonArray(list.map(::JsonPrimitive)))
+                    }
+                })
+            } else {
+                put("allowedModels", JsonNull)
+            }
+            val dw = dispatchPool.defaultWorker
+            if (dw != null && dw.agentKind.isNotBlank()) {
+                put("defaultWorker", buildJsonObject {
+                    put("agentKind", dw.agentKind)
+                    if (!dw.model.isNullOrBlank()) put("model", dw.model)
+                    if (!dw.thinking.isNullOrBlank()) put("thinking", dw.thinking)
+                })
+            } else {
+                put("defaultWorker", JsonNull)
+            }
+        })
     }
 }
 internal fun buildHostBotResetPayload(v: Int, reqId: String = "bot-rst-${UUID.randomUUID()}", botId: String? = null): JsonObject =
@@ -1340,6 +1455,7 @@ internal fun projectOptimisticBotSelection(
         modelReady = true,
         thinkingLevel = "medium",
         codexWorkerPermissionSettings = emptyList(),
+        dispatchPool = null,
         items = emptyList(),
         settledRecords = emptyList(),
         collabGroups = emptyList(),
@@ -1521,6 +1637,27 @@ internal fun reduceHostBotWireMessage(
             if (reqId.startsWith(BOT_FOLDER_REQUEST_PREFIX)) {
                 val next = current.finishBotFolderSave(reqId, selectedBotId, status, b, errMessage)
                 return HostBotWireReduction(next, pendingReqId, null, false, selectedBotId)
+            }
+            if (reqId.startsWith(BOT_POOL_REFRESH_PREFIX)) {
+                val prev = current.botSnapshot
+                val merged = b?.let { snap ->
+                    if (snap.availableEngines.isEmpty() && prev != null && prev.availableEngines.isNotEmpty()) {
+                        snap.copy(availableEngines = prev.availableEngines)
+                    } else snap
+                } ?: return ignore()
+                val nextCache = current.botSnapshotsById + (merged.botId to merged)
+                val nextSnap = if (merged.botId == selectedBotId && (prev == null || merged.revision >= prev.revision)) merged else prev
+                return HostBotWireReduction(
+                    nextState = current.copy(
+                        botSnapshot = nextSnap,
+                        botSnapshotsById = nextCache,
+                        botPoolRefreshSequence = current.botPoolRefreshSequence + 1,
+                    ),
+                    nextPendingReqId = pendingReqId,
+                    selectRuntimeId = null,
+                    deselectOldBot = false,
+                    nextSelectedBotId = selectedBotId,
+                )
             }
             // A separate watch/dismiss cannot settle the foreground request. Discard expired
             // opens even when the user has already switched back to the same Bot.

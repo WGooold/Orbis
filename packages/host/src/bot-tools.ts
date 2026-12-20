@@ -57,6 +57,7 @@ export interface BotForemanToolCallbacks {
     readOnly?: boolean;
     attachments?: string[];
     relatedItemIds?: string[];
+    dependsOn?: string[];
     relation?: "review" | "followup" | "compare";
   }): Promise<unknown>;
   retryWorkerConfiguration?(args: WorkerSelection & { itemId: string; agentKind?: AgentKind }): Promise<unknown>;
@@ -189,8 +190,12 @@ const PermissionChoiceSchema = Type.Object({
 }, { additionalProperties: false });
 
 const WorkerSelectionFields = {
-  model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 1024 }), Type.Null()], { description: "用户指定的原生模型值或完整名称；不猜 ID" })),
-  thinking: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()], { description: "原生思考档值或完整名称；最高档传 highest，不可确认时阻止派发" })),
+  model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 1024 }), Type.Null()], {
+    description: "从环境「可调度 Model 元数据」或 worker_launch_options 返回列表中选定的原生模型 ID（按用户指定 > 记忆/默认工人 > L1–L4 梯队 fast/workhorse/flagship 显式传入，不猜未列出的 ID；仅未暴露模型清单的 Agent 保持留空）",
+  })),
+  thinking: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 64 }), Type.Null()], {
+    description: "从该模型支持的档位中按难度显式传入（L1 轻量快跑 low/minimal，L2 日常主力 medium，L3 核心攻坚与独立审查 high，L4 疑难深水区传 highest 自动映射最高档；若该模型未列出该档位则选最接近的支持档位，无可选档位则留空）",
+  })),
 };
 
 /**
@@ -404,7 +409,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
       (args: { sessionId: string; agentKind: AgentKind; watch?: boolean }) => cb.resumeSession(args),
     ),
     ...(cb.workerLaunchOptions ? [makeTool("worker_launch_options", "查询派工选项",
-      "在派工前查询指定项目和 Agent 的原生启动权限选项（供 dispatch_worker 的 launchPermissions 使用，支持订阅的 Agent 同时附带当前官方订阅配额、备用订阅余量与低额度预警），不创建会话。按 Host 返回的原生选项接续，不猜 ID、顺序或能力；空目录不代表运行中可改。",
+      "在派工前查询指定项目和 Agent 的可选模型与思考档位（models/thinking，已按可调度池过滤）、原生启动权限选项（供 dispatch_worker 的 launchPermissions 使用）及实时订阅配额与备用订阅余量，不创建会话。当环境中某 Agent 模型列表尚未展开或被折叠（>12 个）、或需要配置启动权限时先调用本工具；严格按 Host 返回的原生 ID 接续，不猜 ID、顺序或能力。",
       Type.Object({ agentKind: AgentKindUnion, repoPath: Type.Optional(Type.String({ minLength: 1 })) }),
       (args: { agentKind: AgentKind; repoPath?: string }) => cb.workerLaunchOptions!(args), "safe")] : []),
     ...(cb.workerSettings ? [makeTool("worker_settings", "查询或调整会话配置",
@@ -415,15 +420,17 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "dispatch_worker",
       "拉起编码工人会话",
-      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。单点小改、修改业务代码/配置/文档、修 Bug、深查代码库、跨文件阅读、构建或测试均必须派工，不在主工作区动手或使用底座自带子代理。传已有工作树路径到 cwd 并设 readOnly=true 可直接派独立审查；按用户语义传 agentKind/model/thinking（最高档传 highest，未指定省略，不写入提示词代替），需要启动权限时先查 worker_launch_options 再传 launchPermissions。若目标 Agent 或模型池订阅额度已耗尽（返回 code=QUOTA_EXHAUSTED），不要盲目重试同一耗尽引擎、不得违背用户指定偷偷换引擎或静默切号，应结合 availableAlternatives（含同引擎有额度的备用订阅账号、其他模型池或可用 Agent）告知配额与重置时间，或用 propose_decision 供用户确认（确认切号后再调 switch_subscription_account）。",
+      "在隔离 Git 工作树中拉起外部编码 Agent 执行任务，并将实时进度同步到用户手机端 Orbis 工作台（完工后自动唤醒你核验推进）。分流与编排：1–2 个已知文件轻量核查、简单状态命令或纯讨论直接亲自处理；单模块修改/修 Bug/构建测试单派隔离 Worktree；涉及核心逻辑/协议/架构改动完工后，传原工作树路径到 cwd 并设 readOnly=true、relation=\"review\" 派跨 family 模型的独立审查；仅互不重叠文件/目录才并行派多个写工人；高不确定性选型或疑难根因排查派 2 个跨 family 模型的 readOnly=true 并行比稿（relation=\"compare\"，Host 自动隔离输出并等全齐合批唤醒）。选型优先级与出厂默认偏好（用户当轮指定 > MEMORY.md 偏好与默认兜底工人 > 以下默认策略，只要目标 Agent 有可见模型清单就显式传 agentKind + model + thinking，不偷懒留空、不猜未列出的原生 ID）：① 场景软倾向（配额 >20% 时优先，未安装或低额度时平滑切其他可用家族）：前端/移动端 UIUX/视觉动效/多文件组件改写优先 anthropic 家族（如 claude 壳的 Sonnet，复杂大型界面用 Opus），次选 google Gemini Pro 或 codex；后端架构/并发状态机/协议安全/构建排障/深层 Bug 优先 openai 家族（codex 壳主力旗舰）或 anthropic Opus；readOnly=true 独立审查与比稿壳子优先带原生只读沙箱的 codex，且审查模型须与实现工人跨 family 交叉；大跨度多文件全仓只读摸底优先长上下文 Gemini Pro 或原生只读沙箱主力；常规任务在多家均胜任时向剩余配额充裕方倾斜，主力池 <=20% 时将 L1/L2 分流至有余量池。② L1–L4 难度挂挡：L1 轻量快跑（改文案/样式常量/机械替换/跑测探路）选 tier=fast（Haiku/Mini/Flash）或单旗舰 + thinking=\"low\"；L2 日常主力（约七成常规功能/UI 页面/明确报错 Bug/写单测）选 tier=workhorse（Sonnet/Coder/K2.5/V3）或单旗舰（如 Codex gpt-5.4）+ thinking=\"medium\"；L3 核心攻坚与独立审查（跨模块联动/并发/鉴权/协议改动/relation=\"review\"）选 tier=flagship（GPT-5.4/Opus/Gemini Pro/R1）+ thinking=\"high\"；L4 疑难深水区（偶发竞态死锁/反复返工硬骨头/架构裁决 compare，克制使用）选顶级 tier=flagship + thinking=\"highest\"（自动映射 xhigh/max）。需要启动权限时先查 worker_launch_options 再传 launchPermissions。工人 prompt 仅写三要素（目标 + 允许/禁止修改范围 + 具体验收命令或现象），Host 自动注入工作区身份及 relatedItemIds 前置 git diff 交接包；传 dependsOn 可让下游任务零 Token 排队等前置完成后自动接力启动。若返回 code=QUOTA_EXHAUSTED，严禁盲目重试同一耗尽引擎、不得违背用户指定偷偷换引擎或静默切号，应结合 availableAlternatives 告知配额与重置时间并用 propose_decision 请用户确认（确认切号后再调 switch_subscription_account）。",
       Type.Object({
         title: Type.String({ minLength: 1 }),
         prompt: Type.String({ minLength: 1 }),
         repoPath: Type.Optional(Type.String({ minLength: 1, description: "仓库或项目目录路径；已绑定管辖目录时可传目录名或省略" })),
-        agentKind: Type.Optional(AgentKindUnion),
+        agentKind: Type.Optional(Type.Union(AgentKindUnion.anyOf, {
+          description: "目标编码 Agent；优先遵从用户当轮指定、MEMORY.md 偏好或默认兜底工人，均未限定时按场景倾向（UI/前端优先 claude，后端深水区与严格只读沙箱审查优先 codex，跨家族互审）与实时配额余量显式指定",
+        })),
         ...WorkerSelectionFields,
-        launchPermissions: Type.Optional(Type.Array(PermissionChoiceSchema, { minItems: 1, maxItems: 16,
-          description: "从 worker_launch_options 选择本次派工的原生权限（授权边界内派 AGY 干活或 readOnly=true 只读审查时，按需设 agy-tool-approval=auto-tools 以免逐条命令弹窗确认）。" })),
+        launchPermissions: Type.Optional(Type.Array(PermissionChoiceSchema, { maxItems: 16,
+          description: "可选：从 worker_launch_options 选择本次派工的原生权限；无需特殊权限或 readOnly=true 只读派工时请省略或传空数组 []（AGY 按需设 agy-tool-approval=auto-tools，Claude 只读也可传 mode=plan，Codex 只读自动启用 sandbox=readOnly）。" })),
         worktree: Type.Optional(Type.Boolean({ description: "是否创建隔离 Git 工作树；未传 cwd 且非只读时在 Git 仓库下默认为 true" })),
         branch: Type.Optional(Type.String({ description: "隔离工作树使用的语义化分支名" })),
         cwd: Type.Optional(Type.String({ minLength: 1, description: "仅当复用已有工作树或指定目录且不新建工作树时填写（如派只读审查员进入实现工人的工作树）；新建隔离工作树时请勿填 cwd，只传 repoPath 与 branch" })),
@@ -431,14 +438,18 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
         attachments: Type.Optional(Type.Array(Type.String({ minLength: 1 }))),
         relatedItemIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
           maxItems: 8,
-          description: "可选：仅用于工作台拓扑图归组显示，填写本任务关联的前序/对比任务 itemId（如被审查的实现任务 ID）",
+          description: "可选：关联的前序或比稿任务 itemId（非 compare 模式下 Host 会自动提取前置任务的 git diff --stat 与结论摘要装配进新工人背景，并同步工作台拓扑归组）",
+        })),
+        dependsOn: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 128 }), {
+          maxItems: 8,
+          description: "可选：前置依赖任务 itemId；若前置任务仍在运行，本任务将先排队挂起，待前置全部 completed 后由 Host 零 Token 自动拉起并注入最新 diff 交接包（前置失败或停止时自动取消排队）",
         })),
         relation: Type.Optional(Type.Union([
           Type.Literal("review"),
           Type.Literal("followup"),
           Type.Literal("compare"),
         ], {
-          description: "可选：与 relatedItemIds 的协作关系（review 审查 / followup 接力 / compare 方案对比）",
+          description: "可选：与 relatedItemIds 的协作关系（review 跨家族独立审查 / followup 前置接力 / compare 隔离并行比稿并在全齐后合批唤醒）",
         })),
       }),
       (args: Parameters<BotForemanToolCallbacks["dispatchWorker"]>[0]) => cb.dispatchWorker(args),
@@ -461,7 +472,7 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
     makeTool(
       "send_to_worker",
       "向工人发送追加指令、答复或返工",
-      "向已有工人发送答复、纠偏或返工指令；若会话已自动释放则自动恢复原会话继续。",
+      "向已有工人发送答复、带真实报错/diff 的精准纠偏或返工指令（若原会话已释放或休眠断开，Host 会在同一工作树自动恢复或附带现有 diff 背景无感续接）；同一问题连续 2 轮返工无实质进展或发现前提有误时，应立即止损重拆或向用户确认。",
       Type.Object({
         itemId: Type.String({ minLength: 1 }),
         message: Type.String({ minLength: 1 }),

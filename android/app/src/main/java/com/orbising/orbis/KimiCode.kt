@@ -36,6 +36,7 @@ internal fun deviceAgentFeatures(
         HOST_FEATURE_RESOURCES,
         HOST_FEATURE_SHARED_WORKSPACE,
         HOST_FEATURE_BOT,
+        HOST_FEATURE_BOT_DISPATCH_POOL,
     ).filter { it in advertised }
 }
 

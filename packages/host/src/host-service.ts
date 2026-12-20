@@ -116,6 +116,7 @@ import {
   AGENT_ENABLEMENT_REVIEW_FEATURE,
   AGENT_EXTENSIONS_FEATURE,
   HOST_FEATURE_BOT,
+  HOST_FEATURE_BOT_DISPATCH_POOL,
   PROTOCOL_VERSION,
   type HostResourceAction,
   type HostResourceSnapshot,
@@ -2593,7 +2594,20 @@ export class HostService {
     const sharedCodexProvider = category.type?.startsWith("provider.") && category.kind === "codex" && allowsAgent(view, "codexDesktop");
     let visible = sharedCodexProvider || canonicalArchive || unifiedList ? message : projectAgentMessage(view, message);
     if (visible === undefined) return undefined;
-    const visObj = visible as Record<string, unknown>;
+    let visObj = visible as Record<string, unknown>;
+    if (
+      (visObj.type === "host.bot.snapshot" || visObj.type === "host.bot.result") &&
+      !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_BOT_DISPATCH_POOL) &&
+      visObj.snapshot &&
+      typeof visObj.snapshot === "object" &&
+      !Array.isArray(visObj.snapshot) &&
+      "dispatchPool" in (visObj.snapshot as Record<string, unknown>)
+    ) {
+      const legacySnapshot: Record<string, unknown> = { ...(visObj.snapshot as Record<string, unknown>) };
+      delete legacySnapshot.dispatchPool;
+      visObj = { ...visObj, snapshot: legacySnapshot };
+      visible = visObj;
+    }
     if (visObj.type === "device.ready" && Array.isArray(visObj.runtimes)) {
       const filteredRuntimes = visObj.runtimes.filter((row): row is { runtimeId: string } & Record<string, unknown> =>
         Boolean(row && typeof row === "object" && typeof (row as { runtimeId?: unknown }).runtimeId === "string" &&
@@ -2885,7 +2899,7 @@ export class HostService {
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
         ...(this.#managedPolicy ? [AGENT_ENABLEMENT_FEATURE, AGENT_ENABLEMENT_REVIEW_FEATURE] : []),
         ...(this.#options.extensionManager ? [AGENT_EXTENSIONS_FEATURE] : []),
-        ...(this.#options.botManager ? [HOST_FEATURE_BOT] : []),
+        ...(this.#options.botManager ? [HOST_FEATURE_BOT, HOST_FEATURE_BOT_DISPATCH_POOL] : []),
         HOST_FEATURE_IMPORT_TARGET,
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
@@ -2908,7 +2922,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-        ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && features.has(HOST_FEATURE_BOT))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -5320,6 +5334,7 @@ export class HostService {
         }
         const res = await manager.configure({
           ...(message.codexWorkerPermissions === undefined ? {} : { codexWorkerPermissions: message.codexWorkerPermissions }),
+          ...(message.dispatchPool === undefined ? {} : { dispatchPool: message.dispatchPool }),
           ...(targetBotId ? { botId: targetBotId } : {}),
           expectedRevision: message.expectedRevision,
           ...(message.avatarColor !== undefined ? { avatarColor: message.avatarColor } : {}),
@@ -5777,7 +5792,10 @@ export class HostService {
         !!previous?.has(feature) !== message.features.includes(feature));
       const codexViewChanged = this.#unifiedCodex(deviceId) !== message.features.includes(CODEX_UNIFIED_HISTORY);
       const extensionsChanged = !!this.#options.extensionManager && !!previous?.has(AGENT_EXTENSIONS_FEATURE) !== message.features.includes(AGENT_EXTENSIONS_FEATURE);
-      const botChanged = !!this.#options.botManager && !!previous?.has(HOST_FEATURE_BOT) !== message.features.includes(HOST_FEATURE_BOT);
+      const botChanged = !!this.#options.botManager && (
+        !!previous?.has(HOST_FEATURE_BOT) !== message.features.includes(HOST_FEATURE_BOT) ||
+        !!previous?.has(HOST_FEATURE_BOT_DISPATCH_POOL) !== message.features.includes(HOST_FEATURE_BOT_DISPATCH_POOL)
+      );
       const allowedRuntimesBefore = new Set(this.#runtimesSnapshot().filter(r => this.#allowsDeviceRuntime(deviceId, r.runtimeId)).map(r => r.runtimeId));
       const managementChanged = !!this.#managedPolicy && (!!previous?.has(AGENT_ENABLEMENT_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_FEATURE) ||
         !!previous?.has(AGENT_ENABLEMENT_REVIEW_FEATURE) !== message.features.includes(AGENT_ENABLEMENT_REVIEW_FEATURE) ||

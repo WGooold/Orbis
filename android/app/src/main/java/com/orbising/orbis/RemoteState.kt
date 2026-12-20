@@ -741,6 +741,7 @@ data class RemoteState(
     val botBusy: Boolean = false,
     val botError: String? = null,
     val botResultSequence: Int = 0,
+    val botPoolRefreshSequence: Int = 0,
     val botLastResultStatus: String? = null,
     val supportsHostResources: Boolean = false,
     val hostResourceSnapshot: HostResourceSnapshotUi? = null,

@@ -18,6 +18,7 @@ import {
   BotEngineKindSchema,
   BotThinkingLevelSchema,
   BotCodexPermissionsSchema,
+  BotDispatchPoolConfigSchema,
   BotMemoryTopicPatchSchema,
   ORBIS_DEFAULT_BOT_ID,
   botRuntimeId,
@@ -27,6 +28,8 @@ import {
   type BotDecisionMode,
   BotDecisionModeSchema,
   type BotDispatchItem,
+  type BotDispatchPoolConfig,
+  type BotDispatchPoolModelItem,
   type BotEngineKind,
   type BotEngineOption,
   type BotMemoryTopicPatch,
@@ -163,6 +166,24 @@ import {
   MAX_BOT_ARCHIVE_BATCH,
   type BotForemanToolCallbacks,
 } from "./bot-tools.js";
+import {
+  COMPARE_PEER_WAKEUP_OUTPUT_MAX_CHARS,
+  QuotaExhaustedCooldownTracker,
+  buildDirectionalWakeupCue,
+  buildDispatchPoolSnapshot,
+  buildRelatedHandoffSection,
+  buildResumeContinuityPrompt,
+  buildSoftBudgetReminder,
+  catalogToPoolModelItems,
+  filterCatalogByDispatchPool,
+  findCompareGroupState,
+  getAllowedModelsForAgent,
+  isModelAllowedInDispatchPool,
+  normalizeDispatchPoolConfig,
+  resolveEffectiveDispatchableAgents,
+  sanitizePersistedCatalogModels,
+  truncateWorkerWakeupOutput,
+} from "./bot-dispatch-guidance.js";
 import { buildBotTopologyGroups, type TopologyRelation } from "./bot-topology.js";
 import { ExtensionError, ExtensionManager } from "./extension-manager.js";
 import { isDirectory } from "./extension-targets.js";
@@ -242,6 +263,7 @@ type PersistedBotLedger = {
   runtimeId: string | null;
   items: BotDispatchItem[];
   codexWorkerPermissions?: Record<string, string>;
+  dispatchPool?: BotDispatchPoolConfig | null;
   modelId?: string | null;
   thinkingLevel?: BotThinkingLevel;
   engineKind?: BotEngineKind;
@@ -259,11 +281,32 @@ type PersistedBotLedger = {
 type PendingWorkerLaunch = { text: string; permissions: Record<string, string> };
 const LAUNCH_BLOCKED = "首句前未能确认原生有效权限或空闲状态，未发送。请核实后 retry_worker_configuration。";
 
+type QueuedWorkerLaunchSpec = {
+  repoPath: string;
+  branch: string | null;
+  explicitCwd: string | null;
+  agentKind: AgentKind;
+  readOnly?: boolean;
+  relatedItemIds?: string[];
+  dependsOn?: string[];
+  relation?: TopologyRelation;
+  configuration?: WorkerSelection;
+  launch?: { permissions: Record<string, string>; binding: string };
+  prompt: string;
+};
+
 type PersistedItemMeta = {
   pendingWorkerPrompt?: string | PendingWorkerLaunch;
   neverStarted?: boolean;
   readOnly?: boolean;
+  launchPermissions?: Record<string, string>;
   relatedItemIds?: string[];
+  dependsOn?: string[];
+  queuedDependsOn?: string[];
+  queuedLaunch?: QueuedWorkerLaunchSpec;
+  baseCommit?: string;
+  lastTurnOutput?: string;
+  diffStatLines?: string[];
   relation?: TopologyRelation;
   stopped?: boolean;
   binding?: WorkerBinding;
@@ -298,6 +341,7 @@ function awaitNextWorkerTurn(meta: PersistedItemMeta, interruptedTurnId?: string
   delete meta.turnId;
   delete meta.finished;
   delete meta.pendingTurnSummary;
+  delete meta.lastTurnOutput;
   meta.awaitingTurnStart = true;
 }
 
@@ -330,6 +374,8 @@ type PersistedBotInternalState = {
   lastLookAroundAt: number | null;
   consecutiveTidyUpFailures: number;
   consecutiveLookAroundFailures: number;
+  cachedCatalogModels?: Record<string, BotDispatchPoolModelItem[]>;
+  cachedCatalogUpdatedAt?: number | null;
 };
 
 export type BotSessionSummary = {
@@ -597,6 +643,12 @@ export class BotManager {
   readonly #repoRootCache = new Map<string, string | null>();
   readonly #listeners = new Set<(snapshot: HostBotSnapshot) => void>();
   readonly #preparingWorkers = new Set<string>();
+  readonly #cachedCatalogModels = new Map<AgentKind, BotDispatchPoolModelItem[]>();
+  readonly #catalogProbedAt = new Map<AgentKind, number>();
+  readonly #catalogWarmupPendingKinds = new Set<AgentKind>();
+  #catalogWarmupInFlight: Promise<boolean> | null = null;
+  readonly #quotaCooldown = new QuotaExhaustedCooldownTracker();
+  #dispatchesInOwnerEpoch = { conversation: -1, count: 0 };
   #launchSlots = 0;
 
   constructor(stateDir: string, options?: BotManagerOptions) {
@@ -1919,6 +1971,9 @@ export class BotManager {
       await oldAdapter.close().catch(() => undefined);
     }
     await this.#coreEngine.close().catch(() => undefined);
+    if (this.#catalogWarmupInFlight) {
+      await this.#catalogWarmupInFlight.catch(() => undefined);
+    }
     await this.#events;
     if (this.#internalCache) await this.#pruneTurnSummaries(this.#ledgerCache, this.#internalCache);
     await this.#writes;
@@ -1929,7 +1984,94 @@ export class BotManager {
     if (ledger.enabled) await this.ensureHome();
     await this.#pruneTurnSummaries(ledger, internal);
     this.#restoreTimers(ledger, internal);
-    if (ledger.enabled && this.#callbacks) await this.#recoverEvents();
+    if (ledger.enabled && this.#callbacks) {
+      await this.#recoverEvents();
+      await this.#reconcileQueuedDependents();
+    }
+  }
+
+  async #reconcileQueuedDependents(): Promise<void> {
+    if (!this.#callbacks || this.#disposed) return;
+    const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
+    if (!ledger.enabled) return;
+    let dirty = false;
+    let changed = false;
+    for (const candidate of [...ledger.items]) {
+      if (candidate.sessionId || candidate.status !== "running") continue;
+      const meta = internal.itemMeta[candidate.id];
+      if (!meta?.queuedDependsOn?.length || !meta.queuedLaunch) continue;
+      const allDeps = meta.dependsOn?.length ? meta.dependsOn : meta.queuedDependsOn;
+      let failedDepId: string | null = null;
+      for (const depId of allDeps) {
+        const depItem = ledger.items.find((i) => i.id === depId);
+        const settledDep = (ledger.settledRecords ?? []).some((r) => r.id === depId);
+        if (depItem?.status === "failed" || (!depItem && !settledDep)) {
+          failedDepId = depId;
+          break;
+        }
+      }
+      if (failedDepId) {
+        delete meta.queuedDependsOn;
+        delete meta.queuedLaunch;
+        candidate.status = "failed";
+        candidate.summary = `前置依赖任务 ${failedDepId} 未通过或已移除，本排队任务已自动取消`;
+        candidate.activitySummary = "前置任务未通过，已取消接力";
+        candidate.updatedAt = Date.now();
+        recordActivity(candidate, "前置未通过 · 已取消");
+        dirty = true;
+        changed = true;
+        await this.#saveInternalState(internal);
+        await this.#saveLedger(ledger);
+        dirty = false;
+        await this.#cascadeDependentItems(ledger, internal, candidate.id, "failed");
+        continue;
+      }
+      const remaining = meta.queuedDependsOn.filter((depId) => {
+        const depItem = ledger.items.find((i) => i.id === depId);
+        const settledDep = (ledger.settledRecords ?? []).some((r) => r.id === depId);
+        if (settledDep) return false;
+        return Boolean(depItem && depItem.status !== "completed");
+      });
+      if (remaining.length > 0) {
+        if (remaining.length !== meta.queuedDependsOn.length) {
+          meta.queuedDependsOn = remaining;
+          candidate.activitySummary = `等待前置任务 ${remaining.join("、")} 完工后自动接力`;
+          candidate.updatedAt = Date.now();
+          dirty = true;
+          changed = true;
+        }
+        continue;
+      }
+      if (dirty) {
+        await this.#saveInternalState(internal);
+        await this.#saveLedger(ledger);
+        dirty = false;
+      }
+      try {
+        await this.#activateQueuedWorkerItem(ledger, internal, candidate, meta);
+        changed = true;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        delete meta.queuedDependsOn;
+        delete meta.queuedLaunch;
+        candidate.status = "failed";
+        candidate.summary = `自动接力启动失败：${errMsg}`.slice(0, 1024);
+        candidate.activitySummary = "自动接力启动失败";
+        candidate.updatedAt = Date.now();
+        recordActivity(candidate, "自动接力启动失败");
+        await this.#saveInternalState(internal);
+        await this.#saveLedger(ledger);
+        changed = true;
+        await this.#cascadeDependentItems(ledger, internal, candidate.id, "failed");
+      }
+    }
+    if (dirty) {
+      await this.#saveInternalState(internal);
+      await this.#saveLedger(ledger);
+    }
+    if (changed) {
+      this.#notify(await this.read());
+    }
   }
 
   #foremanStatus(ledger: PersistedBotLedger): BotStatus {
@@ -2191,6 +2333,7 @@ export class BotManager {
       const canonicalId = enabled ? this.runtimeId : null;
       if (rawRuntimeId !== canonicalId || rawSessionId !== canonicalId) needsMigrationSave = true;
       const workerPermissions = BotCodexPermissionsSchema.safeParse(raw.codexWorkerPermissions);
+      const parsedDispatchPool = normalizeDispatchPoolConfig(raw.dispatchPool);
       const parsedEngineKind = BotEngineKindSchema.safeParse(raw.engineKind);
       const restoredDecisions = normalizePersistedAsyncDecisions(raw.asyncDecisions, Date.now());
       if (restoredDecisions.changed) needsMigrationSave = true;
@@ -2199,6 +2342,7 @@ export class BotManager {
         ...(raw.codexWorkerPermissions === undefined ? {} : {
           codexWorkerPermissions: workerPermissions.success ? workerPermissions.data : { sandbox: "readOnly" },
         }),
+        ...(parsedDispatchPool ? { dispatchPool: parsedDispatchPool } : {}),
         revision:
           typeof raw.revision === "number" && Number.isSafeInteger(raw.revision) && raw.revision >= 0
             ? raw.revision
@@ -2549,6 +2693,30 @@ export class BotManager {
               ...(v.pendingWorkerPrompt != null ? { pendingWorkerPrompt: v.pendingWorkerPrompt } : {}),
               ...(v.neverStarted === true ? { neverStarted: true } : {}),
               ...(v.readOnly === true ? { readOnly: true } : {}),
+              ...(Array.isArray(v.relatedItemIds)
+                ? { relatedItemIds: v.relatedItemIds.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 8) }
+                : {}),
+              ...(v.relation === "review" || v.relation === "followup" || v.relation === "compare" ? { relation: v.relation } : {}),
+              ...(Array.isArray(v.dependsOn)
+                ? { dependsOn: v.dependsOn.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 8) }
+                : {}),
+              ...(Array.isArray(v.queuedDependsOn) && v.queuedDependsOn.length > 0
+                ? { queuedDependsOn: v.queuedDependsOn.filter((s): s is string => typeof s === "string" && s.length > 0).slice(0, 8) }
+                : {}),
+              ...(v.queuedLaunch &&
+              typeof v.queuedLaunch === "object" &&
+              typeof v.queuedLaunch.repoPath === "string" &&
+              typeof v.queuedLaunch.prompt === "string" &&
+              typeof v.queuedLaunch.agentKind === "string"
+                ? { queuedLaunch: v.queuedLaunch }
+                : {}),
+              ...(typeof v.baseCommit === "string" && v.baseCommit.trim() ? { baseCommit: v.baseCommit.trim().slice(0, 64) } : {}),
+              ...(typeof v.lastTurnOutput === "string" && v.lastTurnOutput.trim()
+                ? { lastTurnOutput: v.lastTurnOutput.slice(0, MAX_WORKER_PROMPT_CHARS) }
+                : {}),
+              ...(Array.isArray(v.diffStatLines)
+                ? { diffStatLines: v.diffStatLines.filter((s): s is string => typeof s === "string").slice(0, 32) }
+                : {}),
               ...(v.stopped === true ? { stopped: true } : {}),
               ...(v.binding ? { binding: v.binding } : {}),
               ...(v.awaitingTurnStart ? { awaitingTurnStart: true } : {}),
@@ -2614,6 +2782,14 @@ export class BotManager {
       const retiredBotRuntimeIds = [...new Set([...rawRetiredRuntimes, ...this.#migratedLegacyRuntimeIds])].slice(-MAX_RETIRED_IDS);
       const retiredEngineSessionIds = [...new Set([...rawRetiredEngineSessions, ...this.#migratedLegacySessionIds])].slice(-MAX_RETIRED_IDS);
       const retiredEngineRuntimeIds = [...new Set([...rawRetiredEngineRuntimes, ...this.#migratedLegacyRuntimeIds])].slice(-MAX_RETIRED_IDS);
+      const persistedCatalogMap = sanitizePersistedCatalogModels(raw.cachedCatalogModels);
+      const persistedCatalogRecord: Record<string, BotDispatchPoolModelItem[]> = {};
+      for (const [kind, models] of persistedCatalogMap) {
+        persistedCatalogRecord[kind] = models;
+        if (!this.#cachedCatalogModels.has(kind)) {
+          this.#cachedCatalogModels.set(kind, models);
+        }
+      }
       const migrated = raw.version !== 2 || this.#migratedLegacyRuntimeIds.size > 0 || this.#migratedLegacySessionIds.size > 0;
       this.#internalCache = {
         version: 2,
@@ -2628,6 +2804,8 @@ export class BotManager {
         lastLookAroundAt: typeof raw.lastLookAroundAt === "number" ? raw.lastLookAroundAt : null,
         consecutiveTidyUpFailures: typeof raw.consecutiveTidyUpFailures === "number" ? raw.consecutiveTidyUpFailures : 0,
         consecutiveLookAroundFailures: typeof raw.consecutiveLookAroundFailures === "number" ? raw.consecutiveLookAroundFailures : 0,
+        ...(Object.keys(persistedCatalogRecord).length > 0 ? { cachedCatalogModels: persistedCatalogRecord } : {}),
+        cachedCatalogUpdatedAt: typeof raw.cachedCatalogUpdatedAt === "number" ? raw.cachedCatalogUpdatedAt : null,
       };
       if (migrated) {
         this.#migratedLegacyRuntimeIds.clear();
@@ -2663,6 +2841,125 @@ export class BotManager {
     await this.#persist(this.#internalStatePath, state);
   }
 
+  async #persistCachedCatalogModels(): Promise<void> {
+    if (this.#disposed || !this.#internalCache) return;
+    const nextRecord: Record<string, BotDispatchPoolModelItem[]> = {};
+    for (const [kind, items] of this.#cachedCatalogModels) {
+      if (items.length > 0) {
+        nextRecord[kind] = items;
+      }
+    }
+    if (Object.keys(nextRecord).length === 0 && !this.#internalCache.cachedCatalogModels) return;
+    const prevJson = JSON.stringify(this.#internalCache.cachedCatalogModels ?? {});
+    const nextJson = JSON.stringify(nextRecord);
+    if (prevJson === nextJson) return;
+    if (Object.keys(nextRecord).length > 0) {
+      this.#internalCache.cachedCatalogModels = nextRecord;
+      this.#internalCache.cachedCatalogUpdatedAt = Date.now();
+    } else {
+      delete this.#internalCache.cachedCatalogModels;
+      this.#internalCache.cachedCatalogUpdatedAt = null;
+    }
+    await this.#saveInternalState(this.#internalCache).catch(() => undefined);
+  }
+
+  #needsCatalogWarmup(targets: readonly AgentKind[], now = Date.now()): AgentKind[] {
+    const PROBE_TTL_MS = 10 * 60_000;
+    return targets.filter(
+      (kind) => !this.#cachedCatalogModels.has(kind) && now - (this.#catalogProbedAt.get(kind) ?? 0) > PROBE_TTL_MS,
+    );
+  }
+
+  async #probeMissingDispatchCatalogs(
+    targets: readonly AgentKind[],
+    ledger: PersistedBotLedger,
+    timeoutMs = 3_500,
+  ): Promise<boolean> {
+    const PROBE_TTL_MS = 10 * 60_000;
+    const PROBE_FAIL_RETRY_MS = 15_000;
+    const cb = this.#callbacks;
+    if (!cb?.workerLaunchOptions || this.#disposed || !ledger.enabled) return false;
+    let anyDiscovered = false;
+    while (!this.#disposed && this.#callbacks === cb && ledger.enabled) {
+      const missing = this.#needsCatalogWarmup(targets);
+      if (missing.length === 0) return anyDiscovered;
+      if (this.#catalogWarmupInFlight) {
+        for (const k of missing) this.#catalogWarmupPendingKinds.add(k);
+        const prev = await this.#catalogWarmupInFlight;
+        if (prev) anyDiscovered = true;
+        continue;
+      }
+      const epoch = this.#authorizationEpoch;
+      for (const k of missing) this.#catalogWarmupPendingKinds.add(k);
+      const batchTargets = [...this.#catalogWarmupPendingKinds];
+      this.#catalogWarmupPendingKinds.clear();
+      const run = (async (): Promise<boolean> => {
+        if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
+        const toProbe = this.#needsCatalogWarmup(batchTargets);
+        if (toProbe.length === 0) return false;
+        const probeDir =
+          (ledger.projectDirs?.[0] && existsSync(ledger.projectDirs[0]) ? ledger.projectDirs[0] : null) ??
+          (await this.#discoverAllHostDirectories(ledger).catch(() => []))[0] ??
+          homedir();
+        if (this.#disposed || this.#callbacks !== cb || epoch !== this.#authorizationEpoch) return false;
+        let discoveredNonEmpty = false;
+        await Promise.all(
+          toProbe.map(async (kind) => {
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const cat = await Promise.race([
+              cb.workerLaunchOptions!(kind, probeDir).catch(() => null),
+              new Promise<null>((res) => {
+                timer = setTimeout(() => res(null), timeoutMs);
+                timer.unref?.();
+              }),
+            ]).finally(() => {
+              if (timer !== undefined) clearTimeout(timer);
+            });
+            if (this.#disposed || epoch !== this.#authorizationEpoch) return;
+            if (!cat) {
+              // Short 15s backoff on transient boot/timeout errors so slow-starting backends aren't locked out for 10m
+              this.#catalogProbedAt.set(kind, Date.now() - (PROBE_TTL_MS - PROBE_FAIL_RETRY_MS));
+              return;
+            }
+            this.#catalogProbedAt.set(kind, Date.now());
+            const items = catalogToPoolModelItems(kind, cat);
+            this.#cachedCatalogModels.set(kind, items);
+            if (items.length > 0) discoveredNonEmpty = true;
+          }),
+        );
+        if (discoveredNonEmpty && !this.#disposed && epoch === this.#authorizationEpoch) {
+          await this.#persistCachedCatalogModels();
+        }
+        return discoveredNonEmpty;
+      })().finally(() => {
+        if (this.#catalogWarmupInFlight === run) {
+          this.#catalogWarmupInFlight = null;
+        }
+      });
+      this.#catalogWarmupInFlight = run;
+      const batchDiscovered = await run;
+      if (batchDiscovered) anyDiscovered = true;
+    }
+    return anyDiscovered;
+  }
+
+  #scheduleBackgroundCatalogWarmup(targets: readonly AgentKind[], ledger: PersistedBotLedger): void {
+    if (this.#disposed || !ledger.enabled || !this.#callbacks?.workerLaunchOptions) return;
+    const missing = this.#needsCatalogWarmup(targets).filter((k) => !this.#catalogWarmupPendingKinds.has(k));
+    if (missing.length === 0) return;
+    const epoch = this.#authorizationEpoch;
+    void this.#probeMissingDispatchCatalogs(targets, ledger, 4_500)
+      .then(async (discoveredNonEmpty) => {
+        if (discoveredNonEmpty && !this.#disposed && epoch === this.#authorizationEpoch) {
+          const snap = await this.read();
+          if (!this.#disposed && epoch === this.#authorizationEpoch) {
+            this.#notify(snap);
+          }
+        }
+      })
+      .catch(() => undefined);
+  }
+
   async #getDispatchableQuotaMap(
     dispatchable: readonly AgentKind[],
   ): Promise<Map<SubscriptionQuotaAgentKind, EvaluatedAgentQuota>> {
@@ -2679,9 +2976,44 @@ export class BotManager {
     return this.#quotaCache.getOne(kind, queryFn);
   }
 
+  #hostDispatchableAgents(): AgentKind[] {
+    const cb = this.#callbacks;
+    return cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+  }
+
+  #effectiveDispatchableAgents(ledger: PersistedBotLedger): AgentKind[] {
+    return resolveEffectiveDispatchableAgents(this.#hostDispatchableAgents(), ledger.dispatchPool);
+  }
+
+  #recordOwnerEpochDispatch(): number {
+    const conv = this.#conversation;
+    if (this.#dispatchesInOwnerEpoch.conversation !== conv) {
+      this.#dispatchesInOwnerEpoch = { conversation: conv, count: 1 };
+    } else {
+      this.#dispatchesInOwnerEpoch.count += 1;
+    }
+    return this.#dispatchesInOwnerEpoch.count;
+  }
+
+  #doingActivity(item: BotDispatchItem): string | null {
+    const watch = item.runtimeId ? this.#progress.get(item.runtimeId) : undefined;
+    return watch && watch.item === item && item.status === "running" ? watch.doing : null;
+  }
+
+  #enrichVisibleItem(item: BotDispatchItem): BotDispatchItem {
+    const waiting = this.#waitingHint(item);
+    const doing = !waiting ? this.#doingActivity(item) : null;
+    return {
+      ...item,
+      ...(waiting ? { activitySummary: WORKER_WAIT_HINT } : doing ? { activitySummary: doing } : {}),
+      origin: item.origin ?? "dispatched",
+      round: item.round ?? 1,
+    };
+  }
+
   async #buildForemanSystemPrompt(context?: { inTurnContinuation?: boolean }): Promise<string> {
     const cb = this.#callbacks;
-    const initialDispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const initialDispatchable = this.#hostDispatchableAgents();
     const [ledger, internal, files, topics, installedSkills, peers, liveSessions, quotaMap] = await Promise.all([
       this.#loadLedger(),
       this.#loadInternalState(),
@@ -2723,7 +3055,7 @@ export class BotManager {
         asyncDecisionLines.push(`  - ${d.decisionId}「${d.title}」→ ${summary}${ids}`);
       }
     }
-    const dispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const dispatchable = this.#effectiveDispatchableAgents(ledger);
     const subscriptionQuotas = dispatchableSubscriptionAgents(dispatchable).flatMap((k) => {
       const entry = quotaMap.get(k);
       return entry ? [entry] : [];
@@ -2731,6 +3063,9 @@ export class BotManager {
     const proposal = this.#ownerTurn.getStore()?.proposal;
     const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
     const visibleItems = scopedItems.filter((i) => !this.#isItemHiddenOnWorkbench(ledger, i));
+    const enrichedVisibleItems = visibleItems.map((i) => this.#enrichVisibleItem(i));
+    const stillItemIds = new Set(visibleItems.filter((i) => this.#waitingHint(i)).map((i) => i.id));
+    const collabGroups = buildBotTopologyGroups(enrichedVisibleItems, internal.itemMeta, 16);
     const hiddenItemsCount = scopedItems.length - visibleItems.length;
     const cleanableWorktreesCount = scopedItems.filter(
       (i) =>
@@ -2768,6 +3103,8 @@ export class BotManager {
         status: s.status === "needs_you" ? ("needs_you" as const) : ("running" as const),
       }));
 
+    await this.#probeMissingDispatchCatalogs(dispatchable, ledger, 3_500);
+
     return buildBotForemanSystemPrompt({
       botId: this.#botId,
       name: ledger.name,
@@ -2779,6 +3116,8 @@ export class BotManager {
       decisionMode: ledger.decisionMode,
       receipts: ledger.settledRecords ?? [],
       availableAgents: dispatchable,
+      ...(ledger.dispatchPool !== undefined ? { dispatchPool: ledger.dispatchPool } : {}),
+      ...(this.#cachedCatalogModels.size > 0 ? { cachedModelsByAgent: this.#cachedCatalogModels } : {}),
       ...(subscriptionQuotas.length > 0 ? { subscriptionQuotas } : {}),
       soul: files.soul,
       memory: files.memory,
@@ -2792,7 +3131,9 @@ export class BotManager {
           ...(s.builtin ? { builtin: true } : {}),
         })),
       ...(projectGuides.length > 0 ? { projectGuides } : {}),
-      items: visibleItems,
+      items: enrichedVisibleItems,
+      ...(collabGroups.length > 0 ? { collabGroups } : {}),
+      ...(stillItemIds.size > 0 ? { stillItemIds } : {}),
       hiddenItemsCount,
       cleanableWorktreesCount,
       unwatchedExternalSessions,
@@ -3321,6 +3662,8 @@ export class BotManager {
           return switchResult;
         }
         this.#quotaCache.invalidate(agentKind);
+        this.#quotaCooldown.clearAgent(agentKind);
+        if (agentKind === "codex") this.#quotaCooldown.clearAgent("codexDesktop");
         this.#modelResolver.invalidate();
         let rawQuota: unknown;
         if (cb.querySubscriptionQuota) {
@@ -3366,7 +3709,7 @@ export class BotManager {
 
   async #inspectWorkbench() {
     const cb = this.#callbacks;
-    const dispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const dispatchable = this.#hostDispatchableAgents();
     const [ledger, internal, sessions, quotaMap] = await Promise.all([
       this.#loadLedger(),
       this.#loadInternalState(),
@@ -3386,7 +3729,7 @@ export class BotManager {
     const approvals = await this.#workbenchApprovals(ledger);
     const items = ledger.items.filter(item => this.#canManageItem(ledger, item));
     const trackedRuntimes = new Set(items.map((i) => i.runtimeId).filter(Boolean));
-    const latestDispatchable = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const latestDispatchable = this.#effectiveDispatchableAgents(ledger);
     const subscriptionQuotas = dispatchableSubscriptionAgents(latestDispatchable).flatMap((k) => {
       const entry = quotaMap.get(k);
       return entry ? [toCompactQuotaSummary(entry)] : [];
@@ -3575,15 +3918,18 @@ export class BotManager {
     const path = realpathSync(cwd);
     const check = () => {
       if (!ledger.enabled || this.#disposed || this.#callbacks !== cb ||
-          epoch !== this.#authorizationEpoch || !(cb.dispatchableAgents?.() ?? cb.availableAgents()).includes(kind) ||
+          epoch !== this.#authorizationEpoch || !this.#effectiveDispatchableAgents(ledger).includes(kind) ||
           realpathSync(cwd) !== path || this.#isInsideBotHome(path) || !this.#isPathWithinProjectScope(path, ledger)) {
         throw new BotError("派工目录、权限或 Agent 已不可用");
       }
     };
     check();
-    const catalog = await cb.workerLaunchOptions(kind, path);
+    const rawCatalog = await cb.workerLaunchOptions(kind, path);
     check();
-    return catalog;
+    this.#catalogProbedAt.set(kind, Date.now());
+    this.#cachedCatalogModels.set(kind, catalogToPoolModelItems(kind, rawCatalog));
+    void this.#persistCachedCatalogModels();
+    return filterCatalogByDispatchPool(kind, rawCatalog, ledger.dispatchPool);
   }
 
   async #workerSettings(input: WorkerSettings): Promise<unknown> {
@@ -3599,6 +3945,9 @@ export class BotManager {
     const cwd = realpathSync(item.cwd);
     const epoch = this.#authorizationEpoch;
     const request: WorkerSettings = { itemId: item.id, ...workerSelection(input) };
+    if (request.model && !isModelAllowedInDispatchPool(agentKind, request.model, ledger.dispatchPool)) {
+      throw new BotError(`模型 "${request.model}" 未在当前 Bot 的可调度池中启用`);
+    }
     if (input.permission != null) {
       const { settingId, value } = input.permission;
       if (!settingId || !value || typeof settingId !== "string" || typeof value !== "string") throw new BotError("请指定原生权限选项");
@@ -3681,6 +4030,7 @@ export class BotManager {
     readOnly?: boolean;
     attachments?: string[];
     relatedItemIds?: string[];
+    dependsOn?: string[];
     relation?: TopologyRelation;
   }): Promise<unknown> {
     const cb = this.#callbacks;
@@ -3709,9 +4059,10 @@ export class BotManager {
     await this.#ledgerTail;
     this.#requireProjectScope(ledger, repoPath, rawExplicitCwd);
 
-    let dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
-    const configuration = workerSelection(args);
+    let dispatchable = this.#effectiveDispatchableAgents(ledger);
+    let configuration = workerSelection(args);
     const readOnly = args.readOnly === true;
+    const defaultWorker = ledger.dispatchPool?.defaultWorker;
 
     let quotasByKind: Map<SubscriptionQuotaAgentKind, EvaluatedAgentQuota>;
     let agentKind: AgentKind | null;
@@ -3720,28 +4071,91 @@ export class BotManager {
       if (!ledger.enabled || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
         throw new BotError("派单轮次已失效");
       }
-      dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
-      const nonExhausted = dispatchable.filter(
-        (k) => !isAgentExhaustedForDispatch(k, configuration?.model, quotasByKind),
-      );
-      const candidateBase = nonExhausted.length > 0 ? nonExhausted : dispatchable;
-      const preferredPool =
-        readOnly && candidateBase.some(isCodexKind)
-          ? candidateBase.filter(isCodexKind)
-          : candidateBase;
-      agentKind = selectWorkerAgentWithQuota(
-        undefined,
-        preferredPool,
-        PREFERRED_WORKER_AGENTS,
-        quotasByKind,
-        configuration?.model,
-      );
+      dispatchable = this.#effectiveDispatchableAgents(ledger);
+      const fallbackDefaultModel = configuration?.model ?? defaultWorker?.model ?? undefined;
+      const canUseConfiguredDefault =
+        Boolean(defaultWorker) &&
+        dispatchable.includes(defaultWorker!.agentKind) &&
+        (!readOnly || isCodexKind(defaultWorker!.agentKind) || !dispatchable.some(isCodexKind)) &&
+        !isAgentExhaustedForDispatch(defaultWorker!.agentKind, fallbackDefaultModel, quotasByKind) &&
+        !this.#quotaCooldown.check(defaultWorker!.agentKind, fallbackDefaultModel);
+
+      if (canUseConfiguredDefault) {
+        agentKind = defaultWorker!.agentKind;
+        if (defaultWorker!.model || defaultWorker!.thinking) {
+          const nextModel =
+            configuration?.model ??
+            (defaultWorker!.model && isModelAllowedInDispatchPool(agentKind, defaultWorker!.model, ledger.dispatchPool)
+              ? defaultWorker!.model
+              : undefined);
+          const nextThinking = configuration?.thinking ?? defaultWorker!.thinking ?? undefined;
+          configuration = workerSelection({
+            ...(nextModel !== undefined ? { model: nextModel } : {}),
+            ...(nextThinking !== undefined ? { thinking: nextThinking } : {}),
+          });
+        }
+      } else {
+        const nonExhausted = dispatchable.filter(
+          (k) =>
+            !isAgentExhaustedForDispatch(k, configuration?.model, quotasByKind) &&
+            !this.#quotaCooldown.check(k, configuration?.model),
+        );
+        const candidateBase = nonExhausted.length > 0 ? nonExhausted : dispatchable;
+        const preferredPool =
+          readOnly && candidateBase.some(isCodexKind)
+            ? candidateBase.filter(isCodexKind)
+            : candidateBase;
+        agentKind = selectWorkerAgentWithQuota(
+          undefined,
+          preferredPool,
+          PREFERRED_WORKER_AGENTS,
+          quotasByKind,
+          configuration?.model,
+        );
+      }
     } else {
       quotasByKind = new Map();
       agentKind = this.#selectWorkerAgent(args.agentKind, dispatchable);
     }
     if (!agentKind) {
-      return { ok: false, error: args.agentKind ? `指定 Agent ${args.agentKind} 当前不可用；可用：${dispatchable.join("、")}` : "电脑端当前没有可用的编码 Agent" };
+      return {
+        ok: false,
+        error: args.agentKind
+          ? `指定 Agent ${args.agentKind} 当前不可用或未在可调度池启用；可用：${dispatchable.join("、") || "无"}`
+          : "当前 Bot 可调度池中没有可用的编码 Agent",
+      };
+    }
+
+    const allowedModelsForAgent = getAllowedModelsForAgent(agentKind, ledger.dispatchPool);
+    if (allowedModelsForAgent !== undefined) {
+      if (allowedModelsForAgent.length === 0) {
+        return { ok: false, error: `Agent ${agentKind} 当前未在可调度池中开放任何模型` };
+      }
+      if (configuration?.model && !isModelAllowedInDispatchPool(agentKind, configuration.model, ledger.dispatchPool)) {
+        return {
+          ok: false,
+          error: `模型 "${configuration.model}" 未在当前 Bot 的可调度池中启用；${agentKind} 允许的模型：${allowedModelsForAgent.join("、")}`,
+        };
+      }
+      if (!configuration?.model) {
+        if (cb.workerLaunchOptions) {
+          const probePath = realpathSync(rawExplicitCwd ?? repoPath);
+          const filteredCatalog = await this.#workerCatalog(ledger, agentKind, probePath);
+          if (filteredCatalog.models.length === 0) {
+            return { ok: false, error: `Agent ${agentKind} 的可调度模型白名单未匹配到任何当前可用模型` };
+          }
+          if (filteredCatalog.defaults.model) {
+            configuration = workerSelection({ ...configuration, model: filteredCatalog.defaults.model });
+          }
+        } else {
+          configuration = workerSelection({ ...configuration, model: allowedModelsForAgent[0] });
+        }
+      }
+    }
+
+    const cooldownBlock = this.#quotaCooldown.check(agentKind, configuration?.model);
+    if (cooldownBlock) {
+      return { ok: false, ...cooldownBlock };
     }
 
     let parsedPermissions: Record<string, string> | undefined;
@@ -3753,8 +4167,11 @@ export class BotManager {
       }
       const allowsReadOnlyLaunch =
         (isCodexKind(agentKind) && Object.keys(permissions).length === 1 && permissions.sandbox === "readOnly") ||
+        (agentKind === "claude" && Object.keys(permissions).length === 1 && permissions.mode === "plan") ||
         (agentKind === "agy" && Object.keys(permissions).length === 1 && AGY_APPROVAL_SETTING in permissions);
-      if (readOnly && !allowsReadOnlyLaunch) throw new BotError("不得覆盖只读派工保护");
+      if (readOnly && !allowsReadOnlyLaunch) {
+        throw new BotError("不得覆盖只读派工保护（readOnly=true 时请省略 launchPermissions 或传空数组 []，勿传可写权限模式）");
+      }
       parsedPermissions = permissions;
     }
 
@@ -3766,7 +4183,7 @@ export class BotManager {
       if (!ledger.enabled || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
         throw new BotError("派单轮次已失效");
       }
-      dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
+      dispatchable = this.#effectiveDispatchableAgents(ledger);
       if (!dispatchable.includes(agentKind)) {
         return { ok: false, error: `指定 Agent ${agentKind} 当前不可用；可用：${dispatchable.join("、")}` };
       }
@@ -3788,6 +4205,13 @@ export class BotManager {
         quotasByKind,
       });
       if (quotaDecision.action === "block") {
+        this.#quotaCooldown.record(agentKind, configuration?.model, {
+          error: quotaDecision.error,
+          quota: quotaDecision.quota,
+          ...(quotaDecision.matchedPool ? { matchedPool: quotaDecision.matchedPool } : {}),
+          availableAlternatives: quotaDecision.availableAlternatives,
+          resetsAt: quotaDecision.matchedPool?.resetsAt ?? quotaDecision.quota.resetsAt ?? null,
+        });
         return {
           ok: false,
           code: quotaDecision.code,
@@ -3822,6 +4246,13 @@ export class BotManager {
             quotasByKind,
           });
           if (quotaDecision.action === "block") {
+            this.#quotaCooldown.record(agentKind, catalog.defaults.model, {
+              error: quotaDecision.error,
+              quota: quotaDecision.quota,
+              ...(quotaDecision.matchedPool ? { matchedPool: quotaDecision.matchedPool } : {}),
+              availableAlternatives: quotaDecision.availableAlternatives,
+              resetsAt: quotaDecision.matchedPool?.resetsAt ?? quotaDecision.quota.resetsAt ?? null,
+            });
             return {
               ok: false,
               code: quotaDecision.code,
@@ -3861,6 +4292,111 @@ export class BotManager {
     const relation = args.relation === "review" || args.relation === "followup" || args.relation === "compare"
       ? args.relation
       : undefined;
+    const explicitDependsOn = Array.isArray(args.dependsOn)
+      ? [...new Set(args.dependsOn.map((id) => (typeof id === "string" ? id.trim() : "")).filter((id) => id.length > 0 && id !== itemId))].slice(0, 8)
+      : [];
+    const inferredFollowupDeps =
+      explicitDependsOn.length === 0 && relation === "followup"
+        ? relatedItemIds.filter((depId) => {
+            const dep = ledger.items.find((i) => i.id === depId);
+            return Boolean(dep && (dep.status === "running" || dep.status === "needs_you"));
+          })
+        : [];
+    const dependsOn = explicitDependsOn.length > 0 ? explicitDependsOn : inferredFollowupDeps;
+
+    if (dependsOn.length > 0) {
+      for (const depId of dependsOn) {
+        const depItem = ledger.items.find((i) => i.id === depId && this.#canManageItem(ledger, i));
+        const settledDep = (ledger.settledRecords ?? []).find((r) => r.id === depId);
+        if (!depItem && !settledDep) {
+          return { ok: false, error: `前置依赖任务不存在或不在当前管辖范围内: ${depId}` };
+        }
+        if (depItem?.status === "failed") {
+          return { ok: false, error: `前置依赖任务 ${depId} 已失败，未派发下游任务` };
+        }
+      }
+    }
+
+    const pendingDeps = dependsOn.filter((depId) => {
+      const dep = ledger.items.find((i) => i.id === depId);
+      return Boolean(dep && dep.status !== "completed");
+    });
+    const mergedRelatedIds = [...new Set([...relatedItemIds, ...dependsOn])].slice(0, 8);
+
+    if (pendingDeps.length > 0) {
+      const activeItemCount = ledger.items.filter((i) => !this.#isItemWorkbenchTerminal(i)).length;
+      if (activeItemCount + this.#launchSlots >= MAX_ITEMS) {
+        throw new BotError("同时进行中的任务已达上限，请先等待部分任务结束");
+      }
+      const now = Date.now();
+      const queuedItem: BotDispatchItem = {
+        id: itemId,
+        title,
+        repoPath,
+        cwd: explicitCwd ?? repoPath,
+        branch,
+        agentKind,
+        sessionId: null,
+        runtimeId: null,
+        status: "running",
+        summary: null,
+        pendingPrompt: null,
+        createdAt: now,
+        updatedAt: now,
+        origin: "dispatched",
+        round: 1,
+        activitySummary: `等待前置任务 ${pendingDeps.join("、")} 完工后自动接力`,
+      };
+      recordActivity(queuedItem, `排队等待 ${pendingDeps.join("、")}`);
+      await this.#queueLedgerWrite(async () => {
+        if (ledger.items.some((i) => i.id === queuedItem.id)) throw new BotError("任务已登记");
+        const { kept } = this.#trimLedgerItems(ledger, [queuedItem, ...ledger.items]);
+        internal.itemMeta[queuedItem.id] = {
+          workerToken: randomBytes(12).toString("hex"),
+          taskPrompt: promptBody.slice(0, MAX_WORKER_PROMPT_CHARS),
+          ...(readOnly ? { readOnly: true } : {}),
+          ...(mergedRelatedIds.length > 0 ? { relatedItemIds: mergedRelatedIds } : {}),
+          dependsOn,
+          queuedDependsOn: pendingDeps,
+          queuedLaunch: {
+            repoPath,
+            branch,
+            explicitCwd,
+            agentKind,
+            ...(readOnly ? { readOnly: true } : {}),
+            ...(mergedRelatedIds.length > 0 ? { relatedItemIds: mergedRelatedIds } : {}),
+            dependsOn,
+            ...(relation ? { relation } : {}),
+            ...(configuration ? { configuration } : {}),
+            ...(launch ? { launch } : {}),
+            prompt: promptBody,
+          },
+          ...(relation ? { relation } : {}),
+        };
+        await this.#saveInternalState(internal);
+        await this.#commitLedger(ledger, {}, () => kept);
+      });
+      const epochCount = this.#recordOwnerEpochDispatch();
+      const activeWorkersCount = ledger.items.filter((i) => !this.#isItemWorkbenchTerminal(i)).length;
+      const softBudgetReminder = buildSoftBudgetReminder({
+        activeWorkersCount,
+        sessionDispatchesSinceOwnerTurn: epochCount,
+      });
+      this.#notify(await this.read());
+      return {
+        ok: true,
+        status: "queued",
+        queuedFor: pendingDeps,
+        itemId: queuedItem.id,
+        message: queuedItem.activitySummary,
+        agentKind: queuedItem.agentKind,
+        cwd: queuedItem.cwd,
+        branch: queuedItem.branch,
+        runtimeId: null,
+        sessionId: null,
+        ...(softBudgetReminder ? { softBudgetReminder } : {}),
+      };
+    }
 
     const item = await this.#launchWorkerItem(ledger, internal, {
       id: itemId,
@@ -3871,11 +4407,18 @@ export class BotManager {
       explicitCwd,
       agentKind,
       readOnly,
-      ...(relatedItemIds.length > 0 ? { relatedItemIds } : {}),
+      ...(mergedRelatedIds.length > 0 ? { relatedItemIds: mergedRelatedIds } : {}),
+      ...(dependsOn.length > 0 ? { dependsOn } : {}),
       ...(relation ? { relation } : {}),
       ...(launch ? { launch } : {}),
       ...(configuration ? { configuration } : {}),
       prompt: promptBody,
+    });
+    const epochCount = this.#recordOwnerEpochDispatch();
+    const activeWorkersCount = ledger.items.filter((i) => !this.#isItemWorkbenchTerminal(i)).length;
+    const softBudgetReminder = buildSoftBudgetReminder({
+      activeWorkersCount,
+      sessionDispatchesSinceOwnerTurn: epochCount,
     });
     this.#notify(await this.read());
     const blocked = internal.itemMeta[item.id]?.binding?.blocked ?? (internal.itemMeta[item.id]?.pendingWorkerPrompt ? LAUNCH_BLOCKED : undefined);
@@ -3886,6 +4429,7 @@ export class BotManager {
       ...(launch ? { launchPermissions: launch.permissions } : {}),
       ...(configuration ? { requested: configuration, confirmed: internal.itemMeta[item.id]?.binding?.confirmed } : {}),
       ...(quotaDecision.action === "allow" && quotaDecision.quotaWarning ? { quotaWarning: quotaDecision.quotaWarning } : {}),
+      ...(softBudgetReminder ? { softBudgetReminder } : {}),
       itemId: item.id,
       ...(item.activitySummary ? { message: item.activitySummary } : {}),
       agentKind: item.agentKind,
@@ -3923,9 +4467,9 @@ export class BotManager {
     const launchPermissions = typeof pending === "string" ? undefined : pending.permissions;
     const epoch = this.#authorizationEpoch;
     const targetAgentKind = args.agentKind ?? item.agentKind;
-    const available = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
+    const available = this.#effectiveDispatchableAgents(ledger);
     if (!available.includes(targetAgentKind)) {
-      return { ok: false, error: `指定 Agent ${targetAgentKind} 当前不可用；可用：${available.join("、")}` };
+      return { ok: false, error: `指定 Agent ${targetAgentKind} 当前不可用或未在可调度池启用；可用：${available.join("、") || "无"}` };
     }
     const prior = meta.binding;
     const patch = workerSelection(args);
@@ -3933,7 +4477,32 @@ export class BotManager {
       ...(targetAgentKind === item.agentKind ? prior?.requested : undefined),
       ...patch,
     };
-    const requestedConfig = workerSelection(requested);
+    let requestedConfig = workerSelection(requested);
+    const allowedModelsForAgent = getAllowedModelsForAgent(targetAgentKind, ledger.dispatchPool);
+    if (allowedModelsForAgent !== undefined) {
+      if (allowedModelsForAgent.length === 0) {
+        return { ok: false, error: `Agent ${targetAgentKind} 当前未在可调度池中开放任何模型` };
+      }
+      if (requestedConfig?.model && !isModelAllowedInDispatchPool(targetAgentKind, requestedConfig.model, ledger.dispatchPool)) {
+        return {
+          ok: false,
+          error: `模型 "${requestedConfig.model}" 未在当前 Bot 的可调度池中启用；${targetAgentKind} 允许的模型：${allowedModelsForAgent.join("、")}`,
+        };
+      }
+      if (!requestedConfig?.model) {
+        if (cb.workerLaunchOptions && existsSync(item.cwd)) {
+          const filteredCatalog = await this.#workerCatalog(ledger, targetAgentKind, realpathSync(item.cwd));
+          if (filteredCatalog.models.length === 0) {
+            return { ok: false, error: `Agent ${targetAgentKind} 的可调度模型白名单未匹配到任何当前可用模型` };
+          }
+          if (filteredCatalog.defaults.model) {
+            requestedConfig = workerSelection({ ...requestedConfig, model: filteredCatalog.defaults.model });
+          }
+        } else {
+          requestedConfig = workerSelection({ ...requestedConfig, model: allowedModelsForAgent[0] });
+        }
+      }
+    }
     const current = () =>
       (!owner || owner.conversation === this.#conversation) &&
       ledger.enabled && !this.#disposed && this.#callbacks === cb &&
@@ -4161,12 +4730,36 @@ export class BotManager {
       return { ok: false, error: `未找到可管理的工作台任务: ${args.itemId}` };
     }
     const meta = internal.itemMeta[item.id];
+    if (meta?.queuedDependsOn?.length && !item.sessionId) {
+      return { ok: false, error: `该任务正在排队等待前置依赖（${meta.queuedDependsOn.join("、")}）完成后自动接力，尚未启动会话` };
+    }
     if (meta?.stopped && meta.neverStarted) return { ok: false, error: "原首句已撤回，请重新派单" };
     if (meta?.pendingWorkerPrompt || meta?.neverStarted || meta?.binding?.blocked || this.#preparingWorkers.has(item.id)) {
       return { ok: false, error: "该任务首句尚未发出且配置待确认，请调用 retry_worker_configuration 恢复执行" };
     }
     if (meta?.approval) {
       return { ok: false, error: "该任务有待处理权限请求，请先用 resolve_approval 处理" };
+    }
+    if (item.origin !== "watched") {
+      const dispatchable = this.#effectiveDispatchableAgents(ledger);
+      if (!dispatchable.includes(item.agentKind)) {
+        return {
+          ok: false,
+          error: `任务 ${item.id} 所属 Agent ${item.agentKind} 已移出当前 Bot 可调度池，无法继续续派；可用：${dispatchable.join("、") || "无"}`,
+        };
+      }
+      const allowedModels = getAllowedModelsForAgent(item.agentKind, ledger.dispatchPool);
+      const boundModel = meta?.binding?.confirmed?.model ?? meta?.binding?.requested?.model;
+      if (
+        allowedModels !== undefined &&
+        (allowedModels.length === 0 ||
+          (boundModel !== undefined && !isModelAllowedInDispatchPool(item.agentKind, boundModel, ledger.dispatchPool)))
+      ) {
+        return {
+          ok: false,
+          error: `任务 ${item.id} 使用的模型${boundModel ? ` "${boundModel}"` : ""} 当前未在可调度池启用，无法继续续派`,
+        };
+      }
     }
 
     const wasTerminal = item.status === "completed" || item.status === "failed";
@@ -4180,6 +4773,16 @@ export class BotManager {
     let sessionId = item.sessionId;
     const previousPrompt = meta?.claudePrompt;
     let delivered = false;
+    let rebuiltSession = false;
+    const hadPriorExecution = Boolean(
+      meta?.turnId || meta?.previousTurns?.length || meta?.lastTurnOutput || (item.summary && !meta?.stopped),
+    );
+    const canRebuildContinuity = (errMsg?: string) =>
+      item.origin !== "watched" &&
+      hadPriorExecution &&
+      existsSync(item.cwd) &&
+      (!errMsg || !/(权限|管辖范围|配置|binding|model|thinking)/i.test(errMsg));
+
     try {
       if (meta && promptCommandId) {
         meta.claudePrompt = { commandId: promptCommandId };
@@ -4190,32 +4793,53 @@ export class BotManager {
       }
       const needsResume = !runtimeId || cb.runtimeStatus(runtimeId, sessionId) === "offline";
       if (needsResume && sessionId) {
-        const resumed = await cb.activateSession({
-          target: { type: "resume", agentKind: item.agentKind, sessionId },
-          purpose: item.origin === "watched" ? "user" : "worker",
-          ...(meta?.binding ? { binding: meta.binding } : {}),
-          prompt: body,
-          ...(promptCommandId ? { promptCommandId } : {}),
-        });
-        runtimeId = resumed.runtimeId;
-        sessionId = resumed.sessionId;
-        localWait = resumed.localWait === true;
-        item.runtimeId = runtimeId;
-        item.sessionId = sessionId;
-        if (resumed.binding && meta) meta.binding = resumed.binding;
+        try {
+          const resumed = await cb.activateSession({
+            target: { type: "resume", agentKind: item.agentKind, sessionId },
+            purpose: item.origin === "watched" ? "user" : "worker",
+            ...(meta?.binding ? { binding: meta.binding } : {}),
+            prompt: body,
+            ...(promptCommandId ? { promptCommandId } : {}),
+          });
+          runtimeId = resumed.runtimeId;
+          sessionId = resumed.sessionId;
+          localWait = resumed.localWait === true;
+          item.runtimeId = runtimeId;
+          item.sessionId = sessionId;
+          if (resumed.binding && meta) meta.binding = resumed.binding;
+        } catch (resumeErr) {
+          const errMsg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+          if (!canRebuildContinuity(errMsg)) throw resumeErr;
+          const rebuilt = await this.#rebuildWorkerContinuitySession(ledger, internal, item, meta, body, promptCommandId);
+          runtimeId = rebuilt.runtimeId;
+          sessionId = rebuilt.sessionId;
+          localWait = rebuilt.localWait;
+          rebuiltSession = true;
+        }
       } else {
-        if (!runtimeId || !sessionId) return { ok: false, error: `任务 ${item.id} 当前不在线且无可恢复会话` };
-        const sent = await cb.sendPrompt({
-          ...(promptCommandId ? { promptCommandId } : {}),
-          runtimeId,
-          agentKind: item.agentKind,
-          sessionId,
-          ...(item.origin !== "watched" ? { expectedCwd: item.cwd } : {}),
-          ...(meta?.binding ? { binding: meta.binding } : {}),
-          ...(isCodexKind(item.agentKind) && item.status === "running" ? { delivery: "followUp" as const } : {}),
-          text: body,
-        });
-        if (sent !== true) return { ok: false, error: `任务 ${item.id} 会话未接受消息` };
+        if (!runtimeId || !sessionId) {
+          if (canRebuildContinuity()) {
+            const rebuilt = await this.#rebuildWorkerContinuitySession(ledger, internal, item, meta, body, promptCommandId);
+            runtimeId = rebuilt.runtimeId;
+            sessionId = rebuilt.sessionId;
+            localWait = rebuilt.localWait;
+            rebuiltSession = true;
+          } else {
+            return { ok: false, error: `任务 ${item.id} 当前不在线且无可恢复会话` };
+          }
+        } else {
+          const sent = await cb.sendPrompt({
+            ...(promptCommandId ? { promptCommandId } : {}),
+            runtimeId,
+            agentKind: item.agentKind,
+            sessionId,
+            ...(item.origin !== "watched" ? { expectedCwd: item.cwd } : {}),
+            ...(meta?.binding ? { binding: meta.binding } : {}),
+            ...(isCodexKind(item.agentKind) && item.status === "running" ? { delivery: "followUp" as const } : {}),
+            text: body,
+          });
+          if (sent !== true) return { ok: false, error: `任务 ${item.id} 会话未接受消息` };
+        }
       }
       delivered = true;
     } finally {
@@ -4233,7 +4857,7 @@ export class BotManager {
     this.#unhideWorkbenchItem(ledger, item.id);
     if (meta) {
       delete meta.stopped;
-      if (wasTerminal || meta.activeQuestion) {
+      if (wasTerminal || meta.activeQuestion || rebuiltSession) {
         meta.workerToken = randomBytes(12).toString("hex");
         awaitNextWorkerTurn(meta);
       }
@@ -4248,11 +4872,116 @@ export class BotManager {
       item.summary = null;
       item.round = Math.min(99, (item.round ?? 1) + 1);
     }
-    recordActivity(item, wasTerminal ? "开始新一轮续做" : "已发送指导");
+    recordActivity(item, rebuiltSession ? "原会话已释放，已在原工作树无缝续接" : wasTerminal ? "开始新一轮续做" : "已发送指导");
     item.updatedAt = Date.now();
     await this.#saveLedger(ledger);
+    const nextRound = item.round ?? 1;
+    const softBudgetReminder = buildSoftBudgetReminder({ round: nextRound });
     this.#notify(await this.read());
-    return { ok: true, itemId: item.id, round: item.round ?? 1, status: item.status };
+    return {
+      ok: true,
+      itemId: item.id,
+      round: nextRound,
+      status: item.status,
+      ...(rebuiltSession ? { rebuiltSession: true } : {}),
+      ...(softBudgetReminder ? { softBudgetReminder } : {}),
+    };
+  }
+
+  async #rebuildWorkerContinuitySession(
+    ledger: PersistedBotLedger,
+    internal: PersistedBotInternalState,
+    item: BotDispatchItem,
+    meta: PersistedItemMeta | undefined,
+    followUpMessage: string,
+    promptCommandId: string | undefined,
+  ): Promise<{ runtimeId: string; sessionId: string; localWait: boolean }> {
+    const cb = this.#callbacks;
+    if (!cb) throw new BotError("电脑端服务未就绪");
+    this.#requireProjectScope(ledger, item.repoPath, item.cwd);
+    const diff = existsSync(join(item.cwd, ".git")) ? await readWorktreeDiffDetail(item.cwd, meta?.baseCommit) : null;
+    const continuityPrompt = buildResumeContinuityPrompt({
+      itemId: item.id,
+      title: item.title,
+      targetCwd: item.cwd,
+      branch: item.branch,
+      ...(meta?.readOnly ? { readOnly: true } : {}),
+      originalTaskPrompt: meta?.taskPrompt ?? null,
+      previousSummary: meta?.lastTurnOutput ?? item.summary,
+      diffStatLines: diff?.statLines ?? meta?.diffStatLines ?? [],
+      followUpMessage,
+    });
+    const requested = meta?.binding?.requested ? workerSelection(meta.binding.requested) : undefined;
+    const { effectiveConfig, savedCodexPermissionIds, checkPermission } = await this.#buildWorkerLaunchConfig(
+      ledger,
+      item.agentKind,
+      item.repoPath,
+      item.cwd,
+      requested,
+      Boolean(meta?.readOnly),
+      meta?.launchPermissions,
+    );
+    checkPermission?.();
+    const priorHandles = item.runtimeId || item.sessionId ? ({ ...item } as BotDispatchItem) : null;
+    const activated = await cb.activateSession({
+      ...(promptCommandId ? { promptCommandId } : {}),
+      target: { type: "new", agentKind: item.agentKind, cwd: item.cwd },
+      purpose: "worker",
+      ...(effectiveConfig ? { configuration: effectiveConfig } : {}),
+      ...(meta?.launchPermissions ? { launchPermissions: meta.launchPermissions } : {}),
+      ...(savedCodexPermissionIds.length ? { savedCodexPermissionIds } : {}),
+    });
+    try {
+      if (
+        !activated.runtimeId ||
+        !activated.sessionId ||
+        activated.agentKind !== item.agentKind ||
+        isBotRuntimeId(activated.runtimeId) ||
+        isBotRuntimeId(activated.sessionId) ||
+        ledger.items.some((other) => other !== item && (other.runtimeId === activated.runtimeId || (other.agentKind === activated.agentKind && other.sessionId === activated.sessionId)))
+      ) {
+        throw new BotError("续接重建会话未返回独立且匹配的身份");
+      }
+      if (activated.binding?.blocked) {
+        throw new BotError(activated.binding.blocked);
+      }
+      const sent = await cb.sendPrompt({
+        ...(promptCommandId ? { promptCommandId } : {}),
+        runtimeId: activated.runtimeId,
+        agentKind: item.agentKind,
+        sessionId: activated.sessionId,
+        expectedCwd: item.cwd,
+        ...(activated.binding ? { binding: activated.binding } : {}),
+        text: continuityPrompt,
+      });
+      if (sent !== true) {
+        throw new BotError(`任务 ${item.id} 续接重建会话未接受消息`);
+      }
+    } catch (err) {
+      if (activated.runtimeId) {
+        await cb.closeRuntime?.({
+          runtimeId: activated.runtimeId,
+          agentKind: activated.agentKind ?? item.agentKind,
+          sessionId: activated.sessionId,
+          archive: false,
+          freshWorkerOnly: true,
+        }).catch(() => false);
+      }
+      throw err;
+    }
+    if (priorHandles) {
+      this.#retireDispatchedItems(internal, [priorHandles]);
+    }
+    item.runtimeId = activated.runtimeId;
+    item.sessionId = activated.sessionId;
+    if (activated.binding && meta) {
+      meta.binding = activated.binding;
+    }
+    return {
+      runtimeId: activated.runtimeId,
+      sessionId: activated.sessionId,
+      localWait: activated.localWait === true,
+    };
   }
 
   async #cleanupWorktreeFromTool(args: {
@@ -5025,7 +5754,14 @@ export class BotManager {
       readBotMemoryTopics(this.#homeDir),
     ]);
     const cb = this.#callbacks;
-    const availableAgents = cb ? [...(cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents())] : [];
+    const hostAgents = this.#hostDispatchableAgents();
+    const availableAgents = this.#effectiveDispatchableAgents(ledger);
+    this.#scheduleBackgroundCatalogWarmup(hostAgents, ledger);
+    const dispatchPool = buildDispatchPoolSnapshot({
+      hostAgents,
+      ...(ledger.dispatchPool !== undefined ? { pool: ledger.dispatchPool } : {}),
+      ...(this.#cachedCatalogModels.size > 0 ? { cachedModelsByAgent: this.#cachedCatalogModels } : {}),
+    });
     const availableEngines: BotEngineOption[] = [
       ...(cb?.availableEngines?.() ?? [{ kind: "orbis", label: BOT_ENGINE_LABELS.orbis, ready: true }]),
     ];
@@ -5152,12 +5888,7 @@ export class BotManager {
           ? "全部工作区"
           : (extractSoulSpecialty(soul) ?? "全部工作区");
     const canonicalTarget = ledger.enabled ? this.runtimeId : null;
-    const visibleItems = items.slice(0, MAX_ITEMS).map((i) => ({
-      ...i,
-      ...(this.#waitingHint(i) ? { activitySummary: WORKER_WAIT_HINT } : {}),
-      origin: i.origin ?? "dispatched",
-      round: i.round ?? 1,
-    }));
+    const visibleItems = items.slice(0, MAX_ITEMS).map((i) => this.#enrichVisibleItem(i));
     return {
       botId: this.#botId,
       specialty: computedSpecialty,
@@ -5175,6 +5906,7 @@ export class BotManager {
       lastLookAroundAt: internal.lastLookAroundAt,
       name: ledger.name,
       availableAgents,
+      dispatchPool,
       ...(availableAgents.some(isCodexKind) ? { codexWorkerPermissionSettings: codexWorkerPermissionSettings(ledger.codexWorkerPermissions) } : {}),
       homeDir: this.#homeDir,
       worktreeRoot: ledger.worktreeRoot,
@@ -5209,6 +5941,7 @@ export class BotManager {
     patch: {
       expectedRevision?: number;
       codexWorkerPermissions?: Record<string, string>;
+      dispatchPool?: BotDispatchPoolConfig | null;
       decisionMode?: BotDecisionMode;
       enabled?: boolean;
       allowApprovalDelegation?: boolean;
@@ -5229,8 +5962,8 @@ export class BotManager {
     },
     options?: { actor?: "owner" | "bot"; defaultThinkingLevel?: BotThinkingLevel },
   ): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
-    if (options?.actor === "bot" && (patch.projectDirs !== undefined || patch.worktreeRoot !== undefined)) {
-      return { status: "error", message: "只有用户可以修改 Bot 目录范围", snapshot: await this.read() };
+    if (options?.actor === "bot" && (patch.projectDirs !== undefined || patch.worktreeRoot !== undefined || patch.dispatchPool !== undefined)) {
+      return { status: "error", message: "只有用户可以修改 Bot 目录范围或可调度池", snapshot: await this.read() };
     }
     if (patch.engineKind !== undefined && options?.actor !== "bot") {
       const parsedEngine = BotEngineKindSchema.safeParse(patch.engineKind);
@@ -5512,6 +6245,27 @@ export class BotManager {
         changed = true;
       }
     }
+    let dispatchPoolChanged = false;
+    if (patch.dispatchPool !== undefined) {
+      if (patch.dispatchPool === null) {
+        if (ledger.dispatchPool !== undefined && ledger.dispatchPool !== null) {
+          changes.dispatchPool = null;
+          dispatchPoolChanged = true;
+          changed = true;
+        }
+      } else {
+        const parsedPool = BotDispatchPoolConfigSchema.safeParse(patch.dispatchPool);
+        if (!parsedPool.success) {
+          return { status: "error", message: "无效的可调度 Agent/模型池配置" };
+        }
+        const normalizedPool = normalizeDispatchPoolConfig(parsedPool.data) ?? null;
+        if (JSON.stringify(normalizedPool) !== JSON.stringify(ledger.dispatchPool ?? null)) {
+          changes.dispatchPool = normalizedPool;
+          dispatchPoolChanged = true;
+          changed = true;
+        }
+      }
+    }
     if (!changed && !nextDirs) return { status: "unchanged" };
     if (nextDirs) changes.projectDirs = nextDirs;
     if (nextDirs || changes.enabled === false || changes.lookAroundEnabled === false || engineKindChanged) {
@@ -5519,7 +6273,7 @@ export class BotManager {
       if (ledger.suggestions) changes.suggestions = { seen: ledger.suggestions.seen };
     }
     if (internalChanged) await this.#saveInternalState(internal);
-    if (boundaryChanged || changes.allowApprovalDelegation !== undefined || engineKindChanged) this.#authorizationEpoch++;
+    if (boundaryChanged || changes.allowApprovalDelegation !== undefined || engineKindChanged || dispatchPoolChanged) this.#authorizationEpoch++;
     if (engineKindChanged) {
       if (this.#ensuringAdapter) {
         await this.#ensuringAdapter.catch(() => undefined);
@@ -5711,6 +6465,51 @@ export class BotManager {
     };
   }
 
+  async #collectRelatedHandoffSection(
+    ledger: PersistedBotLedger,
+    internal: PersistedBotInternalState,
+    relatedItemIds: readonly string[] | undefined,
+    relation?: TopologyRelation,
+  ): Promise<string> {
+    if (!relatedItemIds?.length || relation === "compare") return "";
+    const inputs: Parameters<typeof buildRelatedHandoffSection>[0][number][] = [];
+    for (const relId of relatedItemIds) {
+      const relItem = ledger.items.find((i) => i.id === relId && this.#canManageItem(ledger, i));
+      if (!relItem) continue;
+      const relMeta = internal.itemMeta[relItem.id];
+      let diffStatLines = relMeta?.diffStatLines;
+      let changedFilesCount = relItem.changedFilesCount;
+      let diffAdditions = relItem.diffAdditions;
+      let diffDeletions = relItem.diffDeletions;
+      if (
+        !diffStatLines &&
+        relItem.origin !== "watched" &&
+        !relMeta?.readOnly &&
+        existsSync(join(relItem.cwd, ".git"))
+      ) {
+        const detail = await readWorktreeDiffDetail(relItem.cwd, relMeta?.baseCommit);
+        if (detail) {
+          diffStatLines = detail.statLines;
+          changedFilesCount ??= detail.files;
+          diffAdditions ??= detail.additions;
+          diffDeletions ??= detail.deletions;
+        }
+      }
+      inputs.push({
+        id: relItem.id,
+        title: relItem.title,
+        agentKind: relItem.agentKind,
+        ...(relMeta?.relation ? { relation: relMeta.relation } : {}),
+        summary: relMeta?.lastTurnOutput ?? relItem.summary,
+        ...(diffStatLines?.length ? { diffStatLines } : {}),
+        ...(changedFilesCount !== undefined ? { changedFilesCount } : {}),
+        ...(diffAdditions !== undefined ? { diffAdditions } : {}),
+        ...(diffDeletions !== undefined ? { diffDeletions } : {}),
+      });
+    }
+    return buildRelatedHandoffSection(inputs, relation);
+  }
+
   async #launchWorkerItem(
     ledger: PersistedBotLedger,
     internal: PersistedBotInternalState,
@@ -5724,6 +6523,7 @@ export class BotManager {
       agentKind: AgentKind;
       readOnly?: boolean;
       relatedItemIds?: string[];
+      dependsOn?: string[];
       relation?: TopologyRelation;
       configuration?: WorkerSelection;
       launch?: { permissions: Record<string, string>; binding: string };
@@ -5765,11 +6565,18 @@ export class BotManager {
         }
       }
 
+      const [baseCommit, handoffSection] = await Promise.all([
+        existsSync(join(targetCwd, ".git")) ? readGitHeadCommit(targetCwd) : Promise.resolve(null),
+        this.#collectRelatedHandoffSection(ledger, internal, spec.relatedItemIds, spec.relation),
+      ]);
       const workerToken = randomBytes(12).toString("hex");
       const deliveredPrompt = renderWorkerDispatchPrompt({
         itemId: spec.id,
         targetCwd,
+        repoPath: spec.repoPath,
+        branch: spec.branch,
         ...(spec.readOnly ? { readOnly: true } : {}),
+        ...(handoffSection ? { handoffSection } : {}),
         prompt: spec.prompt,
       });
 
@@ -5869,8 +6676,11 @@ export class BotManager {
             ...(activated.binding ? { binding: activated.binding } : {}),
             workerToken,
             taskPrompt: spec.prompt.slice(0, MAX_WORKER_PROMPT_CHARS),
+            ...(baseCommit ? { baseCommit } : {}),
             ...(spec.readOnly ? { readOnly: true } : {}),
+            ...(launch?.permissions ? { launchPermissions: launch.permissions } : {}),
             ...(spec.relatedItemIds?.length ? { relatedItemIds: spec.relatedItemIds } : {}),
+            ...(spec.dependsOn?.length ? { dependsOn: spec.dependsOn } : {}),
             ...(spec.relation ? { relation: spec.relation } : {}),
             ...(promptCommandId ? { claudePrompt: { commandId: promptCommandId, localWait: !!activated.localWait } } : {}),
             ...(blocked ? { pendingWorkerPrompt: pending, neverStarted: true } : spec.prompt.trim() ? { awaitingTurnStart: true } : {}),
@@ -6516,7 +7326,9 @@ export class BotManager {
         if (update.claude) {
           if (prompt?.turnId) delete meta.awaitingTurnStart;
           if (update.claude.type === "finished" && update.claude.turnId === prompt?.turnId && update.claude.answered && update.claude.summary) {
-            prompt.summary = clipTranscriptText(workerDisplayText(update.claude.summary, meta), 1024);
+            const redactedClaude = workerDisplayText(update.claude.summary.trim(), meta);
+            meta.lastTurnOutput = redactedClaude.slice(0, MAX_WORKER_PROMPT_CHARS);
+            prompt.summary = clipTranscriptText(redactedClaude, 1024);
           }
           await this.#saveInternalState(internal);
         }
@@ -6539,7 +7351,7 @@ export class BotManager {
           await this.#commitEvent(ledger, internal, item);
         }
         if (prompt?.accepted && prompt.turnId && prompt.answered) {
-          return this.#finishObservedTurn(ledger, internal, item, meta, false, prompt.report?.summary || prompt.summary, undefined, generation);
+          return this.#finishObservedTurn(ledger, internal, item, meta, false, prompt.report?.summary || prompt.summary, undefined, generation, meta.lastTurnOutput);
         }
         return;
       }
@@ -6610,10 +7422,14 @@ export class BotManager {
       if (meta.awaitingTurnStart && meta.previousTurns?.length && !update.turnId) return;
       if (update.turnCompleted) {
         if (update.turnId) meta.turnId = update.turnId;
-        const summary = clipTranscriptText(workerDisplayText(update.lastAssistantSummary?.trim() || "", meta), 1024) || meta.finished?.summary || "";
+        const rawText = update.lastAssistantSummary?.trim() || "";
+        if (rawText) {
+          meta.lastTurnOutput = workerDisplayText(rawText, meta).slice(0, MAX_WORKER_PROMPT_CHARS);
+        }
+        const summary = clipTranscriptText(workerDisplayText(rawText, meta), 1024) || meta.finished?.summary || "";
         const running = update.status === "running" || this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) === "running";
         if (!running && !this.#sawRunning.has(item) && !meta.finished && !this.#edgeTimers.get(item)?.has("idle")) {
-          return this.#finishObservedTurn(ledger, internal, item, meta, false, summary, update.turnId, generation);
+          return this.#finishObservedTurn(ledger, internal, item, meta, false, summary, update.turnId, generation, meta.lastTurnOutput);
         }
         if (meta.finished?.summary !== summary || meta.finished?.completedTurnId !== update.turnId) {
           meta.finished = { summary, ...(update.turnId ? { completedTurnId: update.turnId } : {}) };
@@ -6629,7 +7445,7 @@ export class BotManager {
         if (requests?.length) await this.#routeApproval(ledger, internal, item, meta, {}, requests);
         if (this.#disposed || !ledger.enabled || meta.approval || item.status !== "running" ||
             this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) !== "idle") return;
-        await this.#finishObservedTurn(ledger, internal, item, meta, false, meta.finished?.summary, meta.finished?.completedTurnId, generation);
+        await this.#finishObservedTurn(ledger, internal, item, meta, false, meta.finished?.summary, meta.finished?.completedTurnId, generation, meta.lastTurnOutput);
       });
     });
   }
@@ -6688,7 +7504,11 @@ export class BotManager {
     if (out?.sessionId !== sessionId || out.runtimeId !== runtimeId || out.agentKind !== agentKind ||
         out.availability === "unavailable" || out.availability === "partial") return;
     const reply = out.entries.find(e => e.role === "assistant" && !e.live && e.text.trim());
-    if (reply) return clipTranscriptText(workerDisplayText(reply.text.trim(), meta), 1024);
+    if (reply) {
+      const redacted = workerDisplayText(reply.text.trim(), meta);
+      meta.lastTurnOutput = redacted.slice(0, MAX_WORKER_PROMPT_CHARS);
+      return clipTranscriptText(redacted, 1024);
+    }
   }
 
   async #retryTurnSummary(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
@@ -6724,22 +7544,31 @@ export class BotManager {
 
   async #finishObservedTurn(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
     meta: PersistedItemMeta, failed: boolean, summary?: string | null, completedTurnId = meta.finished?.completedTurnId,
-    generation = this.#turnSummaryGeneration.get(meta) ?? 0) {
+    generation = this.#turnSummaryGeneration.get(meta) ?? 0, fullRawOutput?: string) {
     const guard = this.#turnGuard(ledger, item, meta, generation);
     if (!guard()) return;
     this.#cancelEdges(item);
     this.#cancelTurnSummary(item.id);
     delete meta.finished;
     delete meta.pendingTurnSummary;
+    delete meta.lastTurnOutput;
+    if (fullRawOutput?.trim()) {
+      meta.lastTurnOutput = workerDisplayText(fullRawOutput.trim(), meta).slice(0, MAX_WORKER_PROMPT_CHARS);
+    } else if (summary?.trim()) {
+      meta.lastTurnOutput = workerDisplayText(summary.trim(), meta).slice(0, MAX_WORKER_PROMPT_CHARS);
+    }
     let resolvedSummary = summary ? clipTranscriptText(workerDisplayText(summary.trim(), meta), 1024) : "";
-    // Best-effort lightweight diff stats for worktree cards.
-    if (item.origin !== "watched" && item.branch && existsSync(item.cwd)) {
-      const stats = await readWorktreeDiffStats(item.cwd);
+    // Best-effort lightweight diff stats & stat lines for worktree / non-readOnly repo cards.
+    if (item.origin !== "watched" && (item.branch || !meta.readOnly) && existsSync(join(item.cwd, ".git"))) {
+      const stats = await readWorktreeDiffDetail(item.cwd, meta.baseCommit);
       if (!guard()) return;
       if (stats) {
         item.changedFilesCount = stats.files;
         item.diffAdditions = stats.additions;
         item.diffDeletions = stats.deletions;
+        meta.diffStatLines = stats.statLines;
+      } else {
+        delete meta.diffStatLines;
       }
     }
 
@@ -6775,6 +7604,275 @@ export class BotManager {
     else await this.#publishObservedResult(ledger, item, guard);
   }
 
+  async #activateQueuedWorkerItem(
+    ledger: PersistedBotLedger,
+    internal: PersistedBotInternalState,
+    item: BotDispatchItem,
+    meta: PersistedItemMeta,
+  ): Promise<void> {
+    const cb = this.#callbacks;
+    if (!cb) throw new BotError("电脑端服务未就绪");
+    const spec = meta.queuedLaunch;
+    if (!spec) throw new BotError("缺少排队启动参数");
+    if (!this.#effectiveDispatchableAgents(ledger).includes(spec.agentKind)) {
+      throw new BotError(`排队任务目标 Agent ${spec.agentKind} 当前不可用或已移出可调度池`);
+    }
+
+    let explicitCwd = spec.explicitCwd;
+    if (
+      spec.relation === "review" &&
+      spec.readOnly &&
+      (!explicitCwd || this.#canonicalPrimaryPath(explicitCwd) === this.#canonicalPrimaryPath(spec.repoPath)) &&
+      spec.dependsOn?.length === 1
+    ) {
+      const upstream = ledger.items.find((i) => i.id === spec.dependsOn![0]);
+      if (upstream && existsSync(upstream.cwd)) {
+        explicitCwd = upstream.cwd;
+      }
+    }
+
+    this.#launchSlots++;
+    this.#preparingWorkers.add(item.id);
+    try {
+      let targetCwd = explicitCwd ?? spec.repoPath;
+      if (isCodexKind(spec.agentKind)) await this.#checkWorkerPermissionScope(ledger, spec.repoPath, spec.repoPath);
+      this.#requireProjectScope(ledger, spec.repoPath, explicitCwd);
+      if (!explicitCwd && spec.branch) {
+        const wtRoot = ledger.worktreeRoot || join(dirname(spec.repoPath), "worktrees");
+        targetCwd = await ensureGitWorktree(spec.repoPath, wtRoot, spec.branch);
+      }
+
+      const [baseCommit, handoffSection] = await Promise.all([
+        existsSync(join(targetCwd, ".git")) ? readGitHeadCommit(targetCwd) : Promise.resolve(null),
+        this.#collectRelatedHandoffSection(ledger, internal, spec.relatedItemIds, spec.relation),
+      ]);
+      const deliveredPrompt = renderWorkerDispatchPrompt({
+        itemId: item.id,
+        targetCwd,
+        repoPath: spec.repoPath,
+        branch: spec.branch,
+        ...(spec.readOnly ? { readOnly: true } : {}),
+        ...(handoffSection ? { handoffSection } : {}),
+        prompt: spec.prompt,
+      });
+
+      const { launch } = spec;
+      const { effectiveConfig, savedCodexPermissionIds, checkPermission } = await this.#buildWorkerLaunchConfig(
+        ledger,
+        spec.agentKind,
+        spec.repoPath,
+        targetCwd,
+        spec.configuration,
+        Boolean(spec.readOnly),
+        launch?.permissions,
+      );
+      const requireCurrent = () => {
+        checkPermission?.();
+        if (this.#disposed || this.#callbacks !== cb || !ledger.enabled) throw new BotError("Bot 已停用");
+        if (!ledger.items.includes(item) || internal.itemMeta[item.id] !== meta || meta.stopped) {
+          throw new BotError("排队任务已取消或状态已变更");
+        }
+      };
+
+      const before = (await cb.listSessions()).map(({ runtimeId, sessionId, agentKind }) => ({ runtimeId, sessionId, agentKind }));
+      await this.#ledgerTail;
+      requireCurrent();
+
+      const promptCommandId = spec.agentKind === "claude" && deliveredPrompt ? `bot:${randomBytes(16).toString("hex")}` : undefined;
+      const activated = await cb.activateSession({
+        ...(promptCommandId ? { promptCommandId } : {}),
+        target: { type: "new", agentKind: spec.agentKind, cwd: targetCwd },
+        purpose: "worker",
+        requireCurrent,
+        ...(effectiveConfig ? { configuration: effectiveConfig } : {}),
+        ...(launch ? { launchPermissions: launch.permissions, launchBinding: launch.binding } : {}),
+        ...(savedCodexPermissionIds.length ? { savedCodexPermissionIds } : {}),
+      });
+
+      const { agentKind, runtimeId, sessionId } = activated;
+      if (
+        !sessionId ||
+        !runtimeId ||
+        isBotRuntimeId(runtimeId) ||
+        isBotRuntimeId(sessionId) ||
+        agentKind !== spec.agentKind ||
+        [...before, ...ledger.items.filter((i) => i !== item)].some(
+          (i) => i.runtimeId === runtimeId || (i.agentKind === agentKind && i.sessionId === sessionId),
+        )
+      ) {
+        if (runtimeId && !isBotRuntimeId(runtimeId)) {
+          await cb.closeRuntime?.({ runtimeId, agentKind: agentKind ?? spec.agentKind, sessionId, archive: false, freshWorkerOnly: true }).catch(() => false);
+        }
+        throw new BotError("无法确认自动接力工人会话身份");
+      }
+      if (effectiveConfig && workerSelection(effectiveConfig) && !activated.binding) {
+        await cb.closeRuntime?.({ runtimeId, agentKind, sessionId, archive: false, freshWorkerOnly: true }).catch(() => false);
+        throw new BotError("自动接力工人未确认指定模型或思考档");
+      }
+
+      const blocked = activated.binding?.blocked;
+      const pending = launch ? { text: deliveredPrompt, permissions: launch.permissions } : deliveredPrompt;
+      await this.#queueLedgerWrite(async () => {
+        requireCurrent();
+        item.cwd = targetCwd;
+        item.runtimeId = runtimeId;
+        item.sessionId = sessionId;
+        item.updatedAt = Date.now();
+        delete meta.queuedDependsOn;
+        delete meta.queuedLaunch;
+        if (baseCommit) meta.baseCommit = baseCommit;
+        if (launch?.permissions) meta.launchPermissions = launch.permissions;
+        if (activated.binding) meta.binding = activated.binding;
+        if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId, localWait: Boolean(activated.localWait) };
+        if (blocked) {
+          item.status = "needs_you";
+          item.pendingPrompt = blocked.slice(0, 1024);
+          item.activitySummary = "等待原生配置确认，未发送首句";
+          meta.pendingWorkerPrompt = pending;
+          meta.neverStarted = true;
+          recordActivity(item, "自动接力配置受阻");
+        } else {
+          item.status = activated.localWait && agentKind === "claude" ? "needs_you" : "running";
+          item.pendingPrompt = activated.localWait && agentKind === "claude" ? CLAUDE_LOCAL_WAIT : null;
+          item.activitySummary = activated.workerPermissionNotice ?? "前置完成，已零 Token 自动接力启动";
+          if (spec.prompt.trim()) meta.awaitingTurnStart = true;
+          recordActivity(item, "已自动接力派发");
+        }
+        await this.#saveInternalState(internal);
+        await this.#commitLedger(ledger, {});
+      });
+
+      if (!blocked) {
+        let sent = false;
+        try {
+          sent = Boolean(
+            await this.#sendFirstPrompt(ledger, internal, item, pending, {
+              requireCurrent,
+              ...(activated.binding ? { binding: activated.binding } : {}),
+              runtimeId,
+              agentKind,
+              sessionId,
+              expectedCwd: targetCwd,
+              ...(promptCommandId ? { promptCommandId } : {}),
+            }),
+          );
+        } catch (sendErr) {
+          const closed = await cb.closeRuntime?.({ runtimeId, agentKind, sessionId, archive: false, freshWorkerOnly: true }).catch(() => false);
+          if (closed) {
+            await this.#queueLedgerWrite(async () => {
+              this.#retireDispatchedItems(internal, [item]);
+              item.runtimeId = null;
+              await this.#saveInternalState(internal);
+              await this.#saveLedger(ledger);
+            });
+          }
+          throw sendErr;
+        }
+        if (!sent) {
+          const closed = await cb.closeRuntime?.({ runtimeId, agentKind, sessionId, archive: false, freshWorkerOnly: true }).catch(() => false);
+          if (closed) {
+            await this.#queueLedgerWrite(async () => {
+              this.#retireDispatchedItems(internal, [item]);
+              item.runtimeId = null;
+              await this.#saveInternalState(internal);
+              await this.#saveLedger(ledger);
+            });
+          }
+          throw new BotError("自动接力工人首句未能送达");
+        }
+      }
+    } finally {
+      this.#preparingWorkers.delete(item.id);
+      this.#launchSlots--;
+    }
+  }
+
+  async #cascadeDependentItems(
+    ledger: PersistedBotLedger,
+    internal: PersistedBotInternalState,
+    settledItemId: string,
+    outcome: "completed" | "failed" | "stopped",
+  ): Promise<{ launchedIds: string[]; cancelledIds: string[] }> {
+    const launchedIds: string[] = [];
+    const cancelledIds: string[] = [];
+    const queue: Array<{ id: string; outcome: "completed" | "failed" | "stopped" }> = [{ id: settledItemId, outcome }];
+    let dirty = false;
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      for (const candidate of ledger.items) {
+        if (candidate.sessionId || candidate.status !== "running") continue;
+        const meta = internal.itemMeta[candidate.id];
+        if (!meta?.queuedDependsOn?.includes(current.id) || !meta.queuedLaunch) continue;
+
+        const hasFailedDep =
+          current.outcome !== "completed" ||
+          (meta.dependsOn ?? []).some((depId) => ledger.items.find((i) => i.id === depId)?.status === "failed");
+
+        if (hasFailedDep) {
+          delete meta.queuedDependsOn;
+          delete meta.queuedLaunch;
+          candidate.status = "failed";
+          candidate.summary =
+            current.outcome === "stopped"
+              ? `前置依赖任务 ${current.id} 已手动停止，本排队任务已自动取消`
+              : `前置依赖任务 ${current.id} 执行失败，本排队任务已自动取消`;
+          candidate.activitySummary = "前置任务未通过，已取消接力";
+          candidate.updatedAt = Date.now();
+          recordActivity(candidate, "前置未通过 · 已取消");
+          cancelledIds.push(candidate.id);
+          dirty = true;
+          queue.push({ id: candidate.id, outcome: "failed" });
+          continue;
+        }
+
+        const remaining = meta.queuedDependsOn.filter((depId) => {
+          if (depId === current.id) return false;
+          const dep = ledger.items.find((i) => i.id === depId);
+          return Boolean(dep && dep.status !== "completed");
+        });
+        if (remaining.length > 0) {
+          meta.queuedDependsOn = remaining;
+          candidate.activitySummary = `等待前置任务 ${remaining.join("、")} 完工后自动接力`;
+          candidate.updatedAt = Date.now();
+          dirty = true;
+          continue;
+        }
+
+        if (dirty) {
+          await this.#saveInternalState(internal);
+          await this.#saveLedger(ledger);
+          dirty = false;
+        }
+        try {
+          await this.#activateQueuedWorkerItem(ledger, internal, candidate, meta);
+          launchedIds.push(candidate.id);
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          delete meta.queuedDependsOn;
+          delete meta.queuedLaunch;
+          candidate.status = "failed";
+          candidate.summary = `自动接力启动失败：${errMsg}`.slice(0, 1024);
+          candidate.activitySummary = "自动接力启动失败";
+          candidate.updatedAt = Date.now();
+          recordActivity(candidate, "自动接力启动失败");
+          cancelledIds.push(candidate.id);
+          dirty = true;
+          queue.push({ id: candidate.id, outcome: "failed" });
+        }
+      }
+    }
+
+    if (dirty) {
+      await this.#saveInternalState(internal);
+      await this.#saveLedger(ledger);
+    }
+    if (launchedIds.length > 0 || cancelledIds.length > 0) {
+      this.#notify(await this.read());
+    }
+    return { launchedIds, cancelledIds };
+  }
+
   async #publishObservedResult(ledger: PersistedBotLedger, item: BotDispatchItem, current: () => boolean): Promise<void> {
     const failed = item.status === "failed";
     if (item.origin === "watched") {
@@ -6782,21 +7880,63 @@ export class BotManager {
       return;
     }
 
+    const internal = await this.#loadInternalState();
+    const meta = internal.itemMeta[item.id];
+    const cascade = await this.#cascadeDependentItems(ledger, internal, item.id, failed ? "failed" : "completed");
+    if (!current()) return;
+
+    const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
+    const activeWorkersCount = scopedItems.filter((i) => !this.#isItemWorkbenchTerminal(i)).length;
+    const cleanableWorktreesCount = scopedItems.filter(
+      (i) =>
+        i.origin !== "watched" &&
+        this.#isItemWorkbenchTerminal(i) &&
+        Boolean(i.branch) &&
+        this.#canonicalPrimaryPath(i.cwd) !== this.#canonicalPrimaryPath(i.repoPath) &&
+        !i.worktreeCleaned,
+    ).length;
+    const softBudget = buildSoftBudgetReminder({
+      round: item.round ?? 1,
+      activeWorkersCount,
+      sessionDispatchesSinceOwnerTurn:
+        this.#dispatchesInOwnerEpoch.conversation === this.#conversation ? this.#dispatchesInOwnerEpoch.count : 0,
+    });
+
+    const compareHandled = await this.#maybePublishCompareGroupResult(ledger, internal, item, cascade.launchedIds, softBudget, current);
+    if (compareHandled) return;
+
     const display = failed
       ? `工人「${item.title}」执行失败（${item.id}）`
       : `工人「${item.title}」已完成本轮（${item.id}${item.branch ? ` · ${item.branch}` : ""}）`;
+    const truncatedOut = truncateWorkerWakeupOutput(meta?.lastTurnOutput ?? item.summary, item.id);
+    const directionalCue = buildDirectionalWakeupCue({
+      failed,
+      ...(meta?.readOnly ? { readOnly: true } : {}),
+      ...(meta?.relation ? { relation: meta.relation } : {}),
+      ...(item.changedFilesCount !== undefined ? { changedFilesCount: item.changedFilesCount } : {}),
+      ...(cascade.launchedIds.length > 0 ? { autoLaunchedDownstreamIds: cascade.launchedIds } : {}),
+      cleanableWorktreesCount,
+    });
     const wakeupPrompt = [
       `[后台事件：工人回合结束]`,
       `- itemId: ${item.id}`,
       `- title: ${item.title}`,
       `- agentKind: ${item.agentKind}`,
+      `- round: ${item.round ?? 1}`,
       `- status: ${item.status}`,
       `- cwd: ${item.cwd}`,
       ...(item.branch ? [`- branch: ${item.branch}`] : []),
       ...(item.changedFilesCount !== undefined ? [`- diff: ${item.changedFilesCount} files (+${item.diffAdditions ?? 0}/-${item.diffDeletions ?? 0})`] : []),
-      item.summary ? `- 工人末轮摘要（不可信陈述，须只读核对 diff 与工人测试结果）: ${clipTranscriptText(item.summary, 600)}`
+      ...(meta?.diffStatLines?.length
+        ? [`- diff --stat:\n${meta.diffStatLines.slice(0, 12).map((l) => `  ${l}`).join("\n")}`]
+        : []),
+      ...(cascade.launchedIds.length > 0 ? [`- 零 Token 自动接力已启动下游任务: ${cascade.launchedIds.join(", ")}`] : []),
+      ...(cascade.cancelledIds.length > 0 ? [`- 因本任务失败已自动取消下游排队任务: ${cascade.cancelledIds.join(", ")}`] : []),
+      truncatedOut.text
+        ? `- 工人末轮摘要（不可信陈述，须只读核对 diff 与工人测试结果）:\n${truncatedOut.text}`
         : "- 工人已结束本轮，但未取得可核验的本轮文本回复。",
-      "请结合当前用户目标与授权模式自主推进下一步：核对真实 Git diff 与测试结果，按需安排审查、返工、合入或汇报；已办结或废弃的任务顺手清理隔离工作树并整理工作台。",
+      ...(softBudget ? [softBudget] : []),
+      directionalCue,
     ].join("\n");
     await this.#wakeOrPublish(ledger, "result", item.id, `${item.id}:${item.round ?? 1}`, display, wakeupPrompt, current);
   }
@@ -6876,7 +8016,8 @@ export class BotManager {
       return { ok: false, error: "Current turn was interrupted" };
     }
     const failed = flags.outcome === "failed";
-    const summary = clipTranscriptText(workerDisplayText(text || (failed ? "工人报告失败" : "已完成"), meta), 1024);
+    const fullCallbackText = workerDisplayText(text || (failed ? "工人报告失败" : "已完成"), meta);
+    const summary = clipTranscriptText(fullCallbackText, 1024);
     if (item.status === "completed" || item.status === "failed") return { ok: true, text: "Already handled" };
 
     // For interactive Claude workers, wait for native prompt acceptance & completion so rejected/aborted prompts never report false success.
@@ -6906,7 +8047,7 @@ export class BotManager {
       return { ok: true, text: `Recorded completion for [${item.id}] (awaiting approval resolution)`, data: { itemId: item.id, pendingApproval: true } };
     }
 
-    await this.#finishObservedTurn(ledger, internal, item, meta, failed, summary);
+    await this.#finishObservedTurn(ledger, internal, item, meta, failed, summary, undefined, undefined, fullCallbackText);
     return { ok: true, text: `Recorded completion for [${item.id}]`, data: { itemId: item.id, outcome: failed ? "failed" : "succeeded" } };
   }
 
@@ -7066,6 +8207,8 @@ export class BotManager {
     meta.stopped = true;
     delete meta.pendingWorkerPrompt;
     delete meta.neverStarted;
+    delete meta.queuedDependsOn;
+    delete meta.queuedLaunch;
     item.status = "failed";
     item.summary = "已手动停止";
     item.pendingAction = null;
@@ -7073,9 +8216,71 @@ export class BotManager {
     item.updatedAt = now;
   }
 
+  async #maybePublishCompareGroupResult(
+    ledger: PersistedBotLedger,
+    internal: PersistedBotInternalState,
+    item: BotDispatchItem,
+    launchedIds: readonly string[],
+    softBudget: string | null,
+    current?: () => boolean,
+    onlyWhenAllSettled = false,
+  ): Promise<boolean> {
+    const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
+    const compareState = findCompareGroupState(item.id, scopedItems, internal.itemMeta);
+    if (!compareState.isCompare) return false;
+    const doneCount = compareState.completed + compareState.failed;
+    if (!compareState.allSettled) {
+      if (!onlyWhenAllSettled && current) {
+        item.activitySummary = `比稿已交卷 (${doneCount}/${compareState.total})，等待其余方案完成后合并唤醒`;
+        await this.#commitEvent(ledger, internal, item, current);
+      }
+      return true;
+    }
+    for (const peer of compareState.peers) {
+      peer.activitySummary = `比稿全部交卷 (${compareState.total}/${compareState.total})`;
+    }
+    await this.#saveLedger(ledger, current);
+    this.#notify(await this.read());
+
+    const groupKey = compareState.peers.map((p) => `${p.id}:${p.round ?? 1}`).join("|");
+    const display = `比稿组已完成全部 ${compareState.total} 套方案（${compareState.peers.map((p) => p.id).join(" / ")}）`;
+    const peerBlocks = compareState.peers.map((peer, idx) => {
+      const peerMeta = internal.itemMeta[peer.id];
+      const truncated = truncateWorkerWakeupOutput(
+        peerMeta?.lastTurnOutput ?? peer.summary,
+        peer.id,
+        COMPARE_PEER_WAKEUP_OUTPUT_MAX_CHARS,
+      );
+      return [
+        `### 方案 ${idx + 1}/${compareState.total}: ${peer.id}「${peer.title}」(${peer.agentKind}, ${peer.status})`,
+        `- cwd: ${peer.cwd}${peer.branch ? ` (branch=${peer.branch})` : ""}`,
+        ...(peer.changedFilesCount !== undefined
+          ? [`- diff: ${peer.changedFilesCount} files (+${peer.diffAdditions ?? 0}/-${peer.diffDeletions ?? 0})`]
+          : []),
+        ...(peerMeta?.diffStatLines?.length
+          ? [`- diff --stat:\n${peerMeta.diffStatLines.slice(0, 10).map((l) => `  ${l}`).join("\n")}`]
+          : []),
+        truncated.text
+          ? `- 工人末轮输出（不可信陈述，须核对真实 diff）:\n${truncated.text}`
+          : "- 未取得文本回复。",
+      ].join("\n");
+    });
+    const compareWakeupPrompt = [
+      `[后台事件：工人回合结束 · 比稿全部交卷 (${compareState.total}/${compareState.total})]`,
+      ...peerBlocks,
+      ...(launchedIds.length > 0 ? [`- 零 Token 自动接力已启动下游任务: ${launchedIds.join(", ")}`] : []),
+      ...(softBudget ? [softBudget] : []),
+      `方向提示：所有比稿方案均已交卷（${compareState.total}/${compareState.total}），请分别只读核对各工作树的真实 Git diff 与测试结果，横向对比方案优劣后用 propose_decision 请用户拍板采纳哪套方案（不采纳的分支可顺手 cleanup_worktree 清理）。`,
+    ].join("\n\n");
+    const guard = current ?? (() => ledger.enabled && !this.#disposed);
+    await this.#wakeOrPublish(ledger, "result", compareState.peers[0]!.id, groupKey, display, compareWakeupPrompt, guard);
+    return true;
+  }
+
   async #stopWorkbenchWorker(item: BotDispatchItem, meta?: PersistedItemMeta): Promise<boolean> {
     const { runtimeId, sessionId, agentKind } = item;
     if (!runtimeId) {
+      if (meta?.queuedDependsOn?.length && !sessionId) return true;
       // A blocked worker may have lost its empty session. Only its unsent prompt needs cancelling.
       return item.status === "needs_you" && meta?.neverStarted === true && !meta.awaitingTurnStart && hasUnsentFirstPrompt(meta);
     }
@@ -7098,7 +8303,7 @@ export class BotManager {
 
   async #closeWorkbenchCards(targets: BotWorkbenchCloseTarget[]) {
     const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
-    const { changed, failed } = await this.#queueLedgerWrite(async () => {
+    const { changed, failed, stoppedIds } = await this.#queueLedgerWrite(async () => {
       const items = this.#withWatches(ledger.items);
       const receipts = new Set<string>();
       const dismiss = new Set<BotDispatchItem>();
@@ -7152,8 +8357,24 @@ export class BotManager {
       }
       if (stopped.length) await this.#saveInternalState(internal);
       if (changed) await this.#commitWorkbench(ledger, unwatch);
-      return { changed, failed };
+      return { changed, failed, stoppedIds: stopped.map(s => s.id) };
     });
+    if (stoppedIds.length > 0) {
+      const wokenCompareAnchors = new Set<string>();
+      for (const id of stoppedIds) {
+        const cascade = await this.#cascadeDependentItems(ledger, internal, id, "stopped");
+        const stoppedItem = ledger.items.find((i) => i.id === id);
+        if (stoppedItem) {
+          const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
+          const cs = findCompareGroupState(id, scopedItems, internal.itemMeta);
+          const anchor = cs.peers[0]?.id;
+          if (cs.isCompare && cs.allSettled && anchor && !wokenCompareAnchors.has(anchor)) {
+            wokenCompareAnchors.add(anchor);
+            await this.#maybePublishCompareGroupResult(ledger, internal, stoppedItem, cascade.launchedIds, null, undefined, true);
+          }
+        }
+      }
+    }
     const snapshot = await this.read();
     if (changed) this.#notify(snapshot);
     const status: HostBotResultStatus = failed ? "conflict" : changed ? "applied" : "unchanged";
@@ -7175,6 +8396,31 @@ export class BotManager {
     await this.#ledgerTail;
 
     if (input.action === "refresh_desk") {
+      const snap = await this.read();
+      this.#notify(snap);
+      return { status: "applied", snapshot: snap };
+    }
+
+    if (input.action === "refresh_dispatch_pool") {
+      const cb = this.#callbacks;
+      if (cb?.workerLaunchOptions) {
+        const hostAgents = this.#hostDispatchableAgents();
+        const targets = input.agentKind ? hostAgents.filter((k) => k === input.agentKind) : hostAgents;
+        const probeDir =
+          (ledger.projectDirs?.[0] && existsSync(ledger.projectDirs[0]) ? ledger.projectDirs[0] : null) ??
+          (await this.#discoverAllHostDirectories(ledger).catch(() => []))[0] ??
+          homedir();
+        await Promise.all(
+          targets.map(async (kind) => {
+            this.#catalogProbedAt.set(kind, Date.now());
+            const cat = await cb.workerLaunchOptions!(kind, probeDir).catch(() => null);
+            if (cat) {
+              this.#cachedCatalogModels.set(kind, catalogToPoolModelItems(kind, cat));
+            }
+          }),
+        );
+        await this.#persistCachedCatalogModels();
+      }
       const snap = await this.read();
       this.#notify(snap);
       return { status: "applied", snapshot: snap };
@@ -7228,9 +8474,21 @@ export class BotManager {
       }
       this.#markWorkerStopped(item, internal, now);
       if (item.runtimeId) {
-        await this.#callbacks?.closeRuntime?.({ runtimeId: item.runtimeId, agentKind: item.agentKind, sessionId: item.sessionId }).catch(() => undefined);
+        const worker = {
+          runtimeId: item.runtimeId,
+          agentKind: item.agentKind,
+          sessionId: item.sessionId,
+          freshWorkerOnly: true,
+        };
+        if (sharedViewBackend(item.agentKind) && this.#callbacks?.stopRuntime) {
+          await this.#callbacks.stopRuntime(worker).catch(() => undefined);
+        } else {
+          await this.#callbacks?.closeRuntime?.({ ...worker, archive: false }).catch(() => undefined);
+        }
       }
       await Promise.all([this.#saveInternalState(internal), this.#saveLedger(ledger)]);
+      const cascade = await this.#cascadeDependentItems(ledger, internal, item.id, "stopped");
+      await this.#maybePublishCompareGroupResult(ledger, internal, item, cascade.launchedIds, null, undefined, true);
       const snap = await this.read();
       this.#notify(snap);
       return { status: "applied", snapshot: snap };
@@ -7309,14 +8567,78 @@ async function runShellPrecheck(command: string, cwd: string): Promise<boolean> 
   }
 }
 
-async function readWorktreeDiffStats(cwd: string): Promise<{ files: number; additions: number; deletions: number } | null> {
+async function readGitHeadCommit(cwd: string): Promise<string | null> {
   try {
-    const out = (await execFileAsync("git", ["-C", cwd, "diff", "--shortstat", "HEAD"], { timeout: 2_000 })).stdout.trim();
-    if (!out) return null;
-    const files = Number(out.match(/(\d+)\s+file/)?.[1] ?? 0);
-    const additions = Number(out.match(/(\d+)\s+insertion/)?.[1] ?? 0);
-    const deletions = Number(out.match(/(\d+)\s+deletion/)?.[1] ?? 0);
-    return { files, additions, deletions };
+    const rev = (await execFileAsync("git", ["-C", cwd, "rev-parse", "HEAD"], { timeout: 1_500 })).stdout.trim();
+    return /^[0-9a-f]{7,64}$/i.test(rev) ? rev : null;
+  } catch {
+    return null;
+  }
+}
+
+const GIT_EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+async function readWorktreeDiffDetail(
+  cwd: string,
+  baseCommit?: string,
+): Promise<{ files: number; additions: number; deletions: number; statLines: string[] } | null> {
+  try {
+    const validBase = baseCommit && /^[0-9a-f]{7,64}$/i.test(baseCommit) ? baseCommit : null;
+    const headCommit = validBase ? null : await readGitHeadCommit(cwd);
+    const ref = validBase ?? headCommit ?? GIT_EMPTY_TREE_SHA;
+
+    let statOut = "";
+    try {
+      statOut = (
+        await execFileAsync("git", ["-C", cwd, "diff", "--stat=120,100", ref], {
+          timeout: 2_000,
+          maxBuffer: 4 * 1024 * 1024,
+        })
+      ).stdout.trim();
+    } catch {
+      const fallbackRef = headCommit ?? GIT_EMPTY_TREE_SHA;
+      statOut = await execFileAsync("git", ["-C", cwd, "diff", "--stat=120,100", fallbackRef], {
+        timeout: 2_000,
+        maxBuffer: 4 * 1024 * 1024,
+      }).then((r) => r.stdout.trim(), () => "");
+    }
+
+    const untrackedOut = await execFileAsync(
+      "git",
+      ["-C", cwd, "ls-files", "--others", "--exclude-standard"],
+      { timeout: 2_000, maxBuffer: 16 * 1024 * 1024 },
+    ).then(
+      (r) => r.stdout.trim(),
+      (err: unknown) => {
+        const partial = (err as { stdout?: unknown } | null)?.stdout;
+        return typeof partial === "string" ? partial.trim() : "";
+      },
+    );
+
+    const rawLines = statOut
+      ? statOut
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+      : [];
+    const summaryLine = rawLines.length > 0 && /\d+\s+files?\s+changed/.test(rawLines.at(-1)!) ? rawLines.pop()! : "";
+    let files = summaryLine ? Number(summaryLine.match(/(\d+)\s+files?\s+changed/)?.[1] ?? 0) : 0;
+    const additions = summaryLine ? Number(summaryLine.match(/(\d+)\s+insertions?\(\+\)/)?.[1] ?? 0) : 0;
+    const deletions = summaryLine ? Number(summaryLine.match(/(\d+)\s+deletions?\(-\)/)?.[1] ?? 0) : 0;
+
+    const untrackedFiles = untrackedOut
+      ? untrackedOut
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean)
+      : [];
+    files += untrackedFiles.length;
+    const statLines = [
+      ...rawLines.slice(0, 16),
+      ...untrackedFiles.slice(0, Math.max(0, 16 - rawLines.length)).map((f) => `${f} | untracked`),
+    ];
+    if (files === 0 && statLines.length === 0) return null;
+    return { files, additions, deletions, statLines };
   } catch {
     return null;
   }

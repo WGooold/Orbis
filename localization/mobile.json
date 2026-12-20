@@ -2584,5 +2584,17 @@
   "返回选项": "Back to options",
   "补充说明": "Add note",
   "确认选择": "Confirm",
-  "推荐": "Recommended"
+  "推荐": "Recommended",
+  "可调度 Agent 与模型": "Dispatchable agents & models",
+  "勾选允许此 Bot 派工调度的编码 Agent 与模型；未启用的不会暴露给 Bot。跨任务选型偏好可在 MEMORY.md 中记录。": "Select coding agents and models this Bot is allowed to dispatch; disabled ones stay hidden from the Bot. Record cross-task routing habits in MEMORY.md.",
+  "全部模型": "All models",
+  "全部模型 ({0})": "All models ({0})",
+  "未启用调度": "Disabled for dispatch",
+  "未开放模型": "No models allowed",
+  "已选 {0}/{1} 个模型": "Selected {0}/{1} models",
+  "已限定 {0} 个模型": "Restricted to {0} models",
+  "默认工人": "Default worker",
+  "自动择优": "Auto select",
+  "刷新模型列表": "Refresh models",
+  "正在读取模型…": "Loading models…"
 }

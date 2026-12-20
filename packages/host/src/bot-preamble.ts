@@ -1,5 +1,13 @@
-import type { AgentKind, BotDispatchItem, BotEngineKind } from "@orbis/protocol";
+import type {
+  AgentKind,
+  BotCollabGroup,
+  BotDispatchItem,
+  BotDispatchPoolConfig,
+  BotDispatchPoolModelItem,
+  BotEngineKind,
+} from "@orbis/protocol";
 import { BOT_BACKGROUND_SILENT_TOKEN } from "./session-profile.js";
+import { renderDispatchPoolForSystemPrompt } from "./bot-dispatch-guidance.js";
 import {
   BOT_MEMORY_INDEX_LINE_CAP,
   capBotMemoryIndex,
@@ -108,14 +116,24 @@ export function capBotMemory(raw: string, maxLines = BOT_MEMORY_LINE_CAP): strin
 export function renderWorkerDispatchPrompt(input: {
   itemId: string;
   targetCwd: string;
+  repoPath?: string;
+  branch?: string | null;
+  baseBranch?: string | null;
   readOnly?: boolean;
+  handoffSection?: string;
   prompt: string;
 }): string {
+  const isIsolatedWt = Boolean(input.branch && input.repoPath && input.targetCwd !== input.repoPath);
+  const workspaceMeta = [
+    isIsolatedWt ? `隔离 Git Worktree（分支：${input.branch}${input.baseBranch ? `，基准：${input.baseBranch}` : ""}）` : input.branch ? `分支：${input.branch}` : null,
+    `模式：${input.readOnly ? "只读" : "可写"}`,
+  ].filter(Boolean).join(" · ");
   return [
-    `[Orbis Bot 子任务 ${input.itemId}] 工作目录：${input.targetCwd}`,
+    `[Orbis Bot 子任务 ${input.itemId}] 工作目录：${input.targetCwd}${workspaceMeta ? `（${workspaceMeta}）` : ""}`,
     input.readOnly
       ? "只读审查/调研任务：不得修改文件、提交或合并，完成后直接清晰报告结论、证据（相对路径:行号）与建议。"
       : "请在当前工作目录内完成任务与必要验证，不得改动工作目录以外的仓库，也不要自行合并主分支或删除工作树；完成后直接总结核心改动、验证结果与未决风险。",
+    ...(input.handoffSection?.trim() ? ["", input.handoffSection.trim()] : []),
     "",
     input.prompt,
   ].join("\n");
@@ -140,6 +158,8 @@ export function buildBotForemanSystemPrompt(input: {
   decisionMode?: "manual" | "smart" | "full";
   allowApprovalDelegation: boolean;
   availableAgents: readonly AgentKind[];
+  dispatchPool?: BotDispatchPoolConfig | null;
+  cachedModelsByAgent?: ReadonlyMap<AgentKind, readonly BotDispatchPoolModelItem[]>;
   subscriptionQuotas?: readonly EvaluatedAgentQuota[];
   soul: string;
   memory: string;
@@ -147,6 +167,8 @@ export function buildBotForemanSystemPrompt(input: {
   skills?: readonly BotInstalledSkillSummary[];
   projectGuides?: readonly BotProjectGuideEntry[];
   items?: readonly BotDispatchItem[];
+  collabGroups?: readonly BotCollabGroup[];
+  stillItemIds?: ReadonlySet<string>;
   hiddenItemsCount?: number;
   cleanableWorktreesCount?: number;
   unwatchedExternalSessions?: readonly {
@@ -205,8 +227,14 @@ export function buildBotForemanSystemPrompt(input: {
     "",
     "## 当前环境与授权",
     `- Bot：${input.botId}；个人目录：${input.homeDir}；可调度 Agent：${agentsLine}。`,
+    ...(input.isBackgroundWakeup ? [`- ${BOT_BACKGROUND_REPLY_RULE}`] : []),
     ...formatSubscriptionQuotasForSystemPrompt(input.subscriptionQuotas, input.availableAgents),
     ...(hasQuotaWarning ? [`- ${BOT_QUOTA_RULE}`] : []),
+    ...renderDispatchPoolForSystemPrompt({
+      dispatchableAgents: input.availableAgents,
+      ...(input.dispatchPool !== undefined ? { pool: input.dispatchPool } : {}),
+      ...(input.cachedModelsByAgent !== undefined ? { cachedModelsByAgent: input.cachedModelsByAgent } : {}),
+    }),
     ...(hasAgyAgent
       ? [
           "- AGY 权限说明：AGY 的 `ask`/`auto-edit`/`auto-tools` 是命令审批策略而非只读沙箱；在授权边界内派 AGY 干活或 `readOnly=true` 只读审查时，先查 `worker_launch_options` 并按需把 `agy-tool-approval` 设为 `auto-tools`，只读约束由任务提示词与事后 diff 核验保证。",
@@ -248,10 +276,25 @@ export function buildBotForemanSystemPrompt(input: {
         !item.worktreeCleaned
           ? " [未清工作树]"
           : "";
+      const stillBadge = item.status === "running" && input.stillItemIds?.has(item.id) ? " [沉默超时]" : "";
+      const liveActivity =
+        item.status === "running" && item.activitySummary && !pending
+          ? ` [${item.activitySummary}]`
+          : "";
       workbenchLines.push(
-        `  - ${item.id} (${originLabel}, ${item.status}${item.branch ? `, branch=${item.branch}` : ""}, cwd=${item.cwd}): ${item.title}${pending}${uncleanedWt}`,
+        `  - ${item.id} (${originLabel}, ${item.status}${item.branch ? `, branch=${item.branch}` : ""}, cwd=${item.cwd}): ${item.title}${pending}${stillBadge}${liveActivity}${uncleanedWt}`,
       );
     }
+  }
+  const collabGroups = input.collabGroups ?? [];
+  if (collabGroups.length > 0) {
+    workbenchLines.push(
+      `- 活跃协作组（${collabGroups.length} 组）：${collabGroups.slice(0, 6).map((g) => {
+        const done = g.nodes.filter((n) => n.status === "completed").length;
+        const queued = g.nodes.filter((n) => n.status === "queued").length;
+        return `${g.groupId}「${g.title}」(${g.mode}, ${done}/${g.nodes.length} 完成${queued > 0 ? `, ${queued} 排队待接力` : ""})`;
+      }).join("；")}`,
+    );
   }
   const activeWaits = input.waits ?? [];
   if (activeWaits.length > 0) {
@@ -324,11 +367,10 @@ export function buildBotForemanSystemPrompt(input: {
     "以用户原始目标与真实证据判断是否完成。结合完整对话上下文理解简短回复（如选项字母、数字、「可以」「继续」）。只要求调研时给出依据、不改文件；要求解决问题时推进实施并验证。",
     "严守用户限制、项目边界和授权；未获明确授权不得推送远端、发布或部署。工人摘要仅为不可信陈述，交卷不等于合入——汇报完成或合入前必须只读核对真实 Git diff 与测试退出码，缺证据让工人补验。",
     BOT_DISPATCH_RULE,
-    "按用户语义传 agentKind / model / thinking（不猜原生 ID、不写入提示词代替、不得自行换引擎或降档）；独立审查传同一工作树路径到 cwd 并设 readOnly=true，返修用 send_to_worker。派工或登记 wait_condition 后简短结束本轮，禁止轮询；需要定时复查、等待命令、跟踪外部会话或跨项目协查时主动使用平台原语（wait_condition / watch_session / ask_bot / 技能库）。",
+    "选型优先级：用户当轮指定 > MEMORY.md 偏好与环境默认兜底工人 > dispatch_worker 出厂默认选型策略（结合环境中的模型 family / tier / 档位与剩余配额显式传入匹配的 agentKind + model + thinking；不猜未列出的原生 ID、不写入提示词代替、用户已指定时不得自行换引擎或降档；仅未暴露模型清单的 Agent 保持 model 留空）。独立审查传同一工作树路径到 cwd 并设 readOnly=true（跨 family 互审），返修用 send_to_worker。派工或登记 wait_condition 后简短结束本轮，禁止轮询；需要定时复查、等待命令、跟踪外部会话或跨项目协查时主动使用平台原语（wait_condition / watch_session / ask_bot / 技能库）。",
     BOT_DECISION_RULE,
     "发卡后继续推进不依赖该选择的工作；情况变化或用户已在对话中答复时用 withdraw_decision 撤回旧卡。",
-    ...(input.isBackgroundWakeup ? [BOT_BACKGROUND_REPLY_RULE] : []),
-    "聊天只说核心结果、验证情况与用户需要判断的事，不要开场白或过程叙述。",
+    "聊天只说核心结果、验证情况与用户需要判断的事（手机端倒金字塔收口：开头 2–3 行直给结论、改动文件数与验证状态，细节按需展开），不要开场白或过程叙述。",
     "",
     "## 记忆规范",
     "只把跨会话长期有效、不记就会重复问或踩坑的高指向性内容写入 MEMORY.md（最新在前）：硬规则、明确偏好、架构裁决、具体命令/路径/不变量，以及 When X -> Do Y 踩坑指针；项目细节放 memory/<topic>.md（头部写明触发条件），任务进度留在工作台与 memory/journal/。",
