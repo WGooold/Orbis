@@ -289,6 +289,7 @@ export class DesktopRuntime {
   #installationCommitted = false;
   #batchCancelled = false;
   #codexReloadPending = false;
+  #codexRecoveryTimer: NodeJS.Timeout | undefined;
   #dshReloadPending = false;
   #reloadingAgent = false;
   #selectionError = false;
@@ -1845,6 +1846,10 @@ export class DesktopRuntime {
   }
 
   async #prepareCodex(settings: DesktopSettings, current: () => boolean): Promise<CodexRuntime | undefined> {
+    if (this.#codexRecoveryTimer !== undefined) {
+      clearTimeout(this.#codexRecoveryTimer);
+      this.#codexRecoveryTimer = undefined;
+    }
     const controller = new AbortController();
     this.#codexPrepare = controller;
     this.#emit({ event: "preparation", kind: "codex", state: "preparing" });
@@ -1859,7 +1864,20 @@ export class DesktopRuntime {
       }
       const server = await CodexAppServer.create({
         log: line => this.log(line),
-        onExit: () => this.log("Codex 终端后端已断开，可暂停后重新启动 Host"),
+        onExit: () => {
+          if (this.#codex !== server) return;
+          if (this.#desired === settings && settings.codexEnabled && !controller.signal.aborted && current()) {
+            this.log("Codex 终端后端已意外断开，将在 1.5s 后自动重连");
+            if (this.#codexRecoveryTimer !== undefined) clearTimeout(this.#codexRecoveryTimer);
+            this.#codexRecoveryTimer = setTimeout(() => {
+              this.#codexRecoveryTimer = undefined;
+              if (this.#desired === settings && current()) void this.#ensureCodex(settings);
+            }, 1_500);
+            this.#codexRecoveryTimer.unref?.();
+          } else {
+            this.log("Codex 终端后端已断开，下次访问会话时将按需自动重连");
+          }
+        },
       });
       // 这次接入可能已经因为暂停或改设置而作废：不留没人要的后台进程。
       if (this.#desired !== settings || controller.signal.aborted || !current()) { await server.stop().catch(() => undefined); return; }
@@ -1904,6 +1922,10 @@ export class DesktopRuntime {
   /** 停止终端 Codex 后端（app-server 子进程与它的 runtime）。 */
   async #stopCodex(): Promise<void> {
     this.#codexReloadPending = false;
+    if (this.#codexRecoveryTimer !== undefined) {
+      clearTimeout(this.#codexRecoveryTimer);
+      this.#codexRecoveryTimer = undefined;
+    }
     this.#codexPrepare?.abort(); this.#codexPending = undefined;
     await this.#releaseCodex().catch(error => this.log(String(error)));
   }

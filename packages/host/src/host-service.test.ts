@@ -51,7 +51,7 @@ import {
   CODEX_UNIFIED_HISTORY,
   PROTOCOL_VERSION,
   HOST_FEATURE_IMPORT_TARGET,
-  HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW, HOST_FEATURE_IMAGE_THUMBNAIL, HOST_FEATURE_RESOURCES, HOST_FEATURE_SHARED_WORKSPACE, HOST_FEATURE_REMOTE_DESKTOP, NATIVE_FILE_PREVIEW_BYTES, FILE_PREVIEW_CHUNK_BYTES,
+  HOST_FEATURE_WEB_PREVIEW, HOST_FEATURE_NATIVE_FILE_PREVIEW, HOST_FEATURE_IMAGE_THUMBNAIL, HOST_FEATURE_RESOURCES, HOST_FEATURE_SHARED_WORKSPACE, HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_SESSION_P2P, NATIVE_FILE_PREVIEW_BYTES, FILE_PREVIEW_CHUNK_BYTES,
   RelayToDeviceMessageSchema,
   ToolInventorySource, createToolSummary, createToolContentPage,
   selectSessionSyncSnapshot,
@@ -4414,6 +4414,116 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect(await reply("downgrade")).toMatchObject({ sessions: [{ agentKind: "codexDesktop", sessionId: `codex-desktop:${id}` }] });
   });
 
+  it("revives a crashed terminal Codex backend automatically when resuming a unified codex-history session", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-codex-crash-revive-"));
+    relay = await startRelayLocal(stateDir);
+    const historyHome = join(stateDir, "codex");
+    const id = "pool-switched-thread";
+    const saved = {
+      id,
+      cwd: stateDir,
+      name: "Account pool thread",
+      preview: "hello after pool switch",
+      createdAt: 1_780_000_100,
+      updatedAt: 1_780_000_200,
+      modelProvider: "sub2api",
+      path: join(historyHome, "sessions", "rollout-pool.jsonl"),
+      status: { type: "notLoaded" },
+    };
+    const makeRpc = () =>
+      vi.fn(async (method: string) => {
+        if (method === "thread/list") return { data: [saved], nextCursor: null };
+        if (method === "thread/loaded/list") return { data: [] };
+        if (method === "thread/read") return { thread: saved };
+        if (method === "thread/resume") return { thread: { ...saved, turns: [], status: { type: "idle" } } };
+        if (method === "config/read") return { config: { model_provider: "sub2api" } };
+        return { data: [] };
+      });
+    const firstServer = {
+      mode: "owned",
+      historyHome,
+      request: makeRpc(),
+      notify: vi.fn(),
+      stop: vi.fn(async () => {}),
+      onExit: undefined as ((code: number | null) => void) | undefined,
+    };
+    const firstRuntime = new CodexRuntime({
+      server: firstServer as unknown as CodexAppServer,
+      onEvent: () => {},
+    });
+    const revivedRpc = makeRpc();
+    const revivedRuntime = new CodexRuntime({
+      server: {
+        mode: "owned",
+        historyHome,
+        request: revivedRpc,
+        notify: vi.fn(),
+        stop: vi.fn(async () => {}),
+      } as unknown as CodexAppServer,
+      onEvent: () => {},
+    });
+    const ensureCodexRuntime = vi.fn(async () => revivedRuntime);
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      reconnect: false,
+      lan: false,
+      codexRuntime: firstRuntime,
+      ensureCodexRuntime,
+    });
+    await host.start();
+    const connected = await readyDeviceCapturing({ host, relay });
+    device = connected.device;
+    const send = (message: Record<string, unknown>) =>
+      sendRequest(device!, { ...message, protocolVersion: PROTOCOL_VERSION });
+    const next = async (matches: (row: Record<string, unknown>) => boolean) => {
+      for (let i = 0; i < 60; i++) {
+        const row = (await device!.receiveMessage()) as Record<string, unknown>;
+        if (matches(row)) return row;
+      }
+      throw new Error("Expected correlated Codex revival response");
+    };
+    const reply = (requestId: string) => next(row => row.requestId === requestId);
+
+    send({ type: "device.features", features: [CODEX_UNIFIED_HISTORY] });
+    await next(row => row.type === "device.ready");
+
+    send({
+      type: "agent.state.request",
+      requestId: "cat-1",
+      scope: "host",
+      domains: ["catalog"],
+      subscribe: true,
+      includeArchived: false,
+    });
+    await reply("cat-1");
+    const idOnWire = codexHistoryId(host.hostId, `local:${historyHome}`, id);
+    expect(ensureCodexRuntime).not.toHaveBeenCalled();
+
+    // Simulate external account-pool switcher killing codex app-server after catalog read
+    firstServer.onExit?.(1);
+    expect(firstRuntime.isReady()).toBe(false);
+
+    // Resuming the unified codex-history session revives Codex automatically via ensureCodexRuntime
+    send({
+      type: "session.activate",
+      requestId: "revive-resume",
+      target: { type: "resume", agentKind: "codex", sessionId: idOnWire },
+      spawnMode: "headless",
+    });
+    expect(await reply("revive-resume")).toMatchObject({
+      type: "session.activated",
+      sessionId: id,
+      codexCatalogId: idOnWire,
+    });
+    expect(ensureCodexRuntime).toHaveBeenCalledOnce();
+    expect(revivedRpc.mock.calls.some(([method]) => method === "thread/resume")).toBe(true);
+  });
+
   // CODEX-SOURCE-04: the real Host/Relay must replace a capped Desktop checkpoint
   // and its tool inventory together, including a history request racing native reconciliation.
   it("recovers latest messages, history and live updates after the Desktop epoch budget is full", async () => {
@@ -5190,6 +5300,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       HOST_FEATURE_RESOURCES,
       HOST_FEATURE_SHARED_WORKSPACE,
       HOST_FEATURE_REMOTE_DESKTOP,
+      HOST_FEATURE_SESSION_P2P,
       DEVICE_FEATURE_EXPLICIT_TUI,
       "message.content-render.v1",
       "agent.openclaw",
@@ -6425,6 +6536,8 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       stateDir,
       reconnect: false,
       lan: false,
+      openClaw: false,
+      opencodeConnection: false,
       sessionsRoot: join(stateDir, "no-such-sessions"),
       codexRuntime: runtime,
     });

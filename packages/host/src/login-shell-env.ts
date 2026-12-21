@@ -19,17 +19,32 @@ const MARKER = "__ORBIS_LOGIN_ENV__";
 const ADOPTED = [...AGENT_LAUNCH_ENV_KEYS.filter(key => key !== "PATH"), "CLAUDE_CONFIG_DIR",
   "OPENCODE_CONFIG_DIR", "XDG_CONFIG_HOME", ...CLI_DISCOVERY_ENV_KEYS] as const;
 
-/**
- * GitHub CLI 认证目录、令牌与网络代理上下文仅保存在模块私有表中，只在调用 `gh` 子进程时注入，
- * 不写入 Host 自身的 `process.env`，避免影响 Relay 或本地 Agent 进程环境。
- */
-const GITHUB_CLI_CONTEXT_KEYS = [
-  "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST",
+export const PROXY_ENV_KEYS = [
   "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY",
   "https_proxy", "http_proxy", "all_proxy", "no_proxy",
 ] as const;
 
+/**
+ * GitHub CLI 认证目录、令牌与网络代理上下文仅保存在模块私有表中，只在调用 `gh` 或按需桥接本地 Agent 子进程时读取，
+ * 不写入 Host 自身的 `process.env`，避免污染 Relay 或本地回环连接。
+ */
+const GITHUB_CLI_CONTEXT_KEYS = [
+  "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST",
+  ...PROXY_ENV_KEYS,
+] as const;
+
 const githubCliShellContext = new Map<string, string>();
+
+export function shellProxyEnvironment(): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const key of PROXY_ENV_KEYS) {
+    const value = githubCliShellContext.get(key);
+    if (typeof value === "string" && value.trim().length > 0) {
+      result[key] = value.trim();
+    }
+  }
+  return result;
+}
 
 export function recordGitHubCliShellContext(source: Record<string, string | undefined>): void {
   for (const key of GITHUB_CLI_CONTEXT_KEYS) {

@@ -1,6 +1,7 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
+import { isLoopbackEndpointUrl } from "./codex-terminal-environment.js";
 
 export type CodexTerminalConnection = {
   readonly endpoint: string;
@@ -80,7 +81,10 @@ export async function createCodexTerminalConnection(input: CodexTerminalConnecti
     if (closed || request.url !== "/" || request.headers.origin || active !== undefined) { socket.destroy(); return; }
     wss.handleUpgrade(request, socket, head, client => {
       active = client;
-      const upstream = new WebSocket(input.upstreamEndpoint);
+      const upstream = new WebSocket(
+        input.upstreamEndpoint,
+        isLoopbackEndpointUrl(input.upstreamEndpoint) ? { agent: false } : undefined,
+      );
       sockets.add(client); sockets.add(upstream);
       const queued: Array<{ data: RawData; binary: boolean }> = [];
       let queuedBytes = 0;

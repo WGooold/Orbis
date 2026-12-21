@@ -497,4 +497,94 @@ describe("CodexAppServer owned 模式启动", () => {
     const syntaxErr = sanitizeCodexStderrLine('TOML parse error at line 1: unexpected token: "="');
     expect(syntaxErr).toBe('TOML parse error at line 1: unexpected token: "="');
   });
+
+  it("bypasses hostile HTTP_PROXY on loopback healthz/WS, recovers from a hung initial healthz probe, and fans out onExit to both server.onExit and options.onExit", async () => {
+    let proxyHits = 0;
+    const hostileProxy = createServer((_req, res) => {
+      proxyHits += 1;
+      res.writeHead(502);
+      res.end("proxy hijack");
+    });
+    await new Promise<void>(resolve => hostileProxy.listen(0, "127.0.0.1", resolve));
+    const proxyPort = (hostileProxy.address() as { port: number }).port;
+
+    let healthzHits = 0;
+    const hungSockets: import("node:net").Socket[] = [];
+    const appHttp = createServer((req, res) => {
+      if (req.url === "/healthz") {
+        healthzHits += 1;
+        if (healthzHits === 1) {
+          // Hang first /healthz probe forever to verify per-attempt timeout & retry!
+          hungSockets.push(req.socket);
+          return;
+        }
+        res.writeHead(200);
+        res.end("ok");
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const appWs = new WebSocketServer({ server: appHttp });
+    let wsClient: WebSocket | undefined;
+    appWs.on("connection", socket => {
+      wsClient = socket;
+      socket.on("message", raw => {
+        const msg = JSON.parse(raw.toString()) as { id?: number; method?: string };
+        if (msg.method === "initialize" && msg.id !== undefined) {
+          socket.send(JSON.stringify({ id: msg.id, result: {} }));
+        }
+      });
+    });
+
+    vi.stubEnv("HTTP_PROXY", `http://127.0.0.1:${proxyPort}`);
+    vi.stubEnv("HTTPS_PROXY", `http://127.0.0.1:${proxyPort}`);
+    vi.stubEnv("ALL_PROXY", `http://127.0.0.1:${proxyPort}`);
+    vi.stubEnv("NODE_USE_ENV_PROXY", "1");
+    vi.stubEnv("NO_PROXY", "");
+
+    const optionExit = vi.fn();
+    const attachedExit = vi.fn();
+    let child: ChildProcess | undefined;
+    try {
+      const server = await CodexAppServer.create({
+        requestTimeoutMs: 6_000,
+        onExit: optionExit,
+        resolveCli: async () => ({ command: process.execPath, prefixArgs: [] }),
+        spawnImpl: (command, args, options) => {
+          expect(options?.env?.NO_PROXY).toContain("127.0.0.1");
+          expect(options?.env?.no_proxy).toContain("127.0.0.1");
+          const port = Number(new URL(args[args.indexOf("--listen") + 1]!).port);
+          appHttp.listen(port, "127.0.0.1");
+          child = spawn(command, ["-e", "setInterval(() => {}, 1000)"], options!);
+          return child;
+        },
+      });
+      server.onExit = attachedExit;
+      expect(proxyHits).toBe(0);
+      expect(healthzHits).toBeGreaterThanOrEqual(2);
+
+      wsClient?.terminate();
+      await vi.waitFor(() => {
+        expect(attachedExit).toHaveBeenCalledOnce();
+        expect(optionExit).toHaveBeenCalledOnce();
+      });
+      await server.stop();
+    } finally {
+      vi.unstubAllEnvs();
+      for (const s of hungSockets) s.destroy();
+      wsClient?.terminate();
+      appWs.close();
+      appHttp.close();
+      hostileProxy.close();
+      if (child?.pid) {
+        try {
+          if (process.platform !== "win32") process.kill(-child.pid, "SIGKILL");
+          else child.kill("SIGKILL");
+        } catch {
+          // already exited
+        }
+      }
+    }
+  });
 });

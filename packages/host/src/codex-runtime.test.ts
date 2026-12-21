@@ -2049,7 +2049,7 @@ describe("CodexRuntime", () => {
   it("catalog：归档参数透传到 thread/list，并保留 archived 标记", async () => {
     const h = makeHarness();
     const pending = h.runtime.catalog(true);
-    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [], archived: true });
+    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [], archived: true }, 8_000, { maxResponseBytes: 4 * 1024 * 1024 });
     h.resolveNext({
       data: [{ id: "archived-1", cwd: "D:/repo", createdAt: 100, updatedAt: 200, turns: [] }],
     });
@@ -2061,7 +2061,7 @@ describe("CodexRuntime", () => {
   it("catalog：thread/list 的结果映射成 agentKind=codex 的目录条目（Unix 秒 → 毫秒）", async () => {
     const h = makeHarness();
     const pending = h.runtime.catalog();
-    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [] });
+    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [] }, 8_000, { maxResponseBytes: 4 * 1024 * 1024 });
     h.resolveNext({
       data: [
         {
@@ -4417,5 +4417,57 @@ describe("Codex all-state input lifecycle (AIN-04)", () => {
     h.notify("thread/settings/updated", { threadId: "th-1", threadSettings: { cwd: "/other/repo" } });
     expect(catalogChanges).toHaveBeenCalledTimes(4);
     h.server.onExit?.(0);
+  });
+
+  it("sessionConfiguration degrades gracefully and deduplicates model/list when an account pool fails /v1/models", async () => {
+    let modelCalls = 0;
+    const server = {
+      mode: "owned",
+      request: vi.fn(async (method: string, _params?: unknown, timeoutMs?: number) => {
+        if (method === "model/list") {
+          modelCalls += 1;
+          expect(timeoutMs).toBe(8_000);
+          throw new Error("HTTP 404 /v1/models unsupported by account pool");
+        }
+        if (method === "config/read") {
+          expect(timeoutMs).toBe(8_000);
+          return {
+            config: {
+              model: "gpt-5.4",
+              model_reasoning_effort: "high",
+              model_provider: "sub2api-pool",
+              sandbox_mode: "workspace-write",
+              approval_policy: "on-request",
+              sandbox_workspace_write: { network_access: true },
+            },
+          };
+        }
+        return { data: [] };
+      }),
+      notify: vi.fn(),
+      stop: vi.fn(async () => {}),
+    } as unknown as CodexAppServer;
+
+    const runtime = new CodexRuntime({ server, onEvent: () => {} });
+    try {
+      const [first, second] = await Promise.all([
+        runtime.sessionConfiguration("/repo/a"),
+        runtime.sessionConfiguration("/repo/b"),
+      ]);
+      expect(modelCalls).toBe(1);
+      expect(first.models).toEqual([]);
+      expect(first.defaults).toEqual({
+        model: "gpt-5.4",
+        thinking: "high",
+        permissions: {
+          sandbox: "workspaceWrite",
+          approvals: "on-request",
+          network: "enabled",
+        },
+      });
+      expect(second.binding).toBe(first.binding);
+    } finally {
+      server.onExit?.(0);
+    }
   });
 });

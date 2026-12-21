@@ -22,6 +22,8 @@ import {
 
 export const DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS = 6_000;
 export const DEFAULT_SESSION_P2P_ACTIVE_STALL_MS = 2_400;
+export const DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS = 120_000;
+export const SESSION_P2P_SUSTAINED_ACK_BYTES = 16 * 1024;
 
 const P2pWireFrameSchema = V2FrameSchema.extend({
   protocolVersion: RelayWireProtocolVersionSchema,
@@ -82,7 +84,13 @@ interface ActiveSessionP2pEntry {
   drainListener: (() => void) | undefined;
   tickTimer: ReturnType<typeof setInterval> | undefined;
   lastKcpInboundAt: number;
+  outboundAckedBytes: number;
   closed: boolean;
+}
+
+interface DeviceP2pStallState {
+  consecutiveStalls: number;
+  cooldownUntil: number;
 }
 
 /**
@@ -95,6 +103,7 @@ export class SessionP2pManager {
   readonly #sessions = new Map<string, ActiveSessionP2pEntry>();
   readonly #generations = new Map<string, number>();
   readonly #pendingCandidates = new Map<string, HostP2pCandidatesMessage[]>();
+  readonly #stallState = new Map<string, DeviceP2pStallState>();
   #closed = false;
 
   constructor(options: SessionP2pManagerOptions) {
@@ -127,6 +136,21 @@ export class SessionP2pManager {
 
   async handleOpen(deviceId: string, request: HostP2pOpenRequest): Promise<void> {
     if (this.#closed || !this.#options.resolveDevice(deviceId)) return;
+
+    const stall = this.#stallState.get(deviceId);
+    const now = this.#now();
+    if (stall && now < stall.cooldownUntil) {
+      this.#options.log?.(
+        `SessionP2P cooldown active for ${deviceId} (${stall.cooldownUntil - now}ms remaining); declining P2P to stay on Relay`,
+      );
+      this.#options.sendSignaling(deviceId, {
+        type: "host.p2p.close",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: request.sessionId,
+        reason: "timeout",
+      });
+      return;
+    }
 
     const gen = (this.#generations.get(deviceId) ?? 0) + 1;
     this.#generations.set(deviceId, gen);
@@ -169,7 +193,7 @@ export class SessionP2pManager {
         },
         onFallback: () => {
           if (!entryRef || entryRef.closed) return;
-          this.#destroyEntry(deviceId, entryRef, true);
+          this.#destroyEntry(deviceId, entryRef, true, "timeout", false);
         },
         ...(this.#options.log ? { log: this.#options.log } : {}),
       });
@@ -230,6 +254,7 @@ export class SessionP2pManager {
       drainListener: undefined,
       tickTimer: undefined,
       lastKcpInboundAt: this.#now(),
+      outboundAckedBytes: 0,
       closed: false,
     };
     entryRef = entry;
@@ -290,6 +315,7 @@ export class SessionP2pManager {
   }
 
   handleDeviceDisconnected(deviceId: string): void {
+    this.#stallState.delete(deviceId);
     this.#generations.set(deviceId, (this.#generations.get(deviceId) ?? 0) + 1);
     this.#destroyEntry(deviceId, undefined, true);
   }
@@ -297,6 +323,7 @@ export class SessionP2pManager {
   closeAll(): void {
     this.#closed = true;
     this.#pendingCandidates.clear();
+    this.#stallState.clear();
     for (const deviceId of [...this.#sessions.keys()]) {
       this.#destroyEntry(deviceId, undefined, false);
     }
@@ -319,19 +346,23 @@ export class SessionP2pManager {
         frames = entry.decoder.push(orderedBytes);
       }
     } catch {
-      this.#destroyEntry(entry.deviceId, entry, true);
+      this.#destroyEntry(entry.deviceId, entry, true, "timeout", false);
       return;
     }
 
     // Flush ACKs and newly unblocked window segments immediately on the same tick
     entry.kcp.flush(now);
     if (entry.kcp.isDeadLink) {
-      this.#destroyEntry(entry.deviceId, entry, true);
+      this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
       return;
     }
 
     // Wake OutboundChannelMux immediately whenever KCP pendingBytes drained!
     if (entry.kcp.pendingBytes < backlogBefore) {
+      entry.outboundAckedBytes += backlogBefore - entry.kcp.pendingBytes;
+      if (entry.outboundAckedBytes >= SESSION_P2P_SUSTAINED_ACK_BYTES) {
+        this.#stallState.delete(entry.deviceId);
+      }
       entry.drainListener?.();
     }
     this.#syncTimer(entry);
@@ -342,18 +373,18 @@ export class SessionP2pManager {
       try {
         parsed = P2pWireFrameSchema.safeParse(JSON.parse(rawFrame) as unknown);
       } catch {
-        this.#destroyEntry(entry.deviceId, entry, true);
+        this.#destroyEntry(entry.deviceId, entry, true, "timeout", false);
         return;
       }
       if (!parsed.success) {
-        this.#destroyEntry(entry.deviceId, entry, true);
+        this.#destroyEntry(entry.deviceId, entry, true, "timeout", false);
         return;
       }
       if (
         entry.protocolVersion !== undefined &&
         parsed.data.protocolVersion !== entry.protocolVersion
       ) {
-        this.#destroyEntry(entry.deviceId, entry, true);
+        this.#destroyEntry(entry.deviceId, entry, true, "timeout", false);
         return;
       }
       const { envelope } = parsed.data;
@@ -363,12 +394,12 @@ export class SessionP2pManager {
           envelope.hdr.from !== entry.deviceId ||
           !this.#options.resolveDevice(entry.deviceId)
         ) {
-          this.#destroyEntry(entry.deviceId, entry, true);
+          this.#destroyEntry(entry.deviceId, entry, true, "timeout", false);
           return;
         }
         entry.firstHandshakeSeen = true;
       } else if (envelope.hdr.from !== entry.deviceId) {
-        this.#destroyEntry(entry.deviceId, entry, true);
+        this.#destroyEntry(entry.deviceId, entry, true, "timeout", false);
         return;
       }
       entry.protocolVersion = parsed.data.protocolVersion;
@@ -385,14 +416,14 @@ export class SessionP2pManager {
     if (entry.closed) return;
     const now = this.#now();
     if (entry.kcp.pendingBytes > 0 && now - entry.lastKcpInboundAt >= DEFAULT_SESSION_P2P_ACTIVE_STALL_MS) {
-      this.#destroyEntry(entry.deviceId, entry, true);
+      this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
       return;
     }
     if (entry.kcp.hasPendingWork()) {
       entry.kcp.flush(now);
     }
     if (entry.kcp.isDeadLink) {
-      this.#destroyEntry(entry.deviceId, entry, true);
+      this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
       return;
     }
     this.#syncTimer(entry);
@@ -419,6 +450,8 @@ export class SessionP2pManager {
     deviceId: string,
     target: ActiveSessionP2pEntry | undefined,
     notifyOffline: boolean,
+    remoteCloseReason?: "timeout",
+    recordActiveStall = false,
   ): void {
     const current = target ?? this.#sessions.get(deviceId);
     if (!current) return;
@@ -434,6 +467,26 @@ export class SessionP2pManager {
     }
     current.decoder.reset();
     current.udp.close();
+    if (recordActiveStall && current.outboundAckedBytes < SESSION_P2P_SUSTAINED_ACK_BYTES) {
+      const now = this.#now();
+      const prev = this.#stallState.get(deviceId);
+      const consecutiveStalls = (prev?.consecutiveStalls ?? 0) + 1;
+      const cooldownUntil = consecutiveStalls >= 2 ? now + DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS : 0;
+      this.#stallState.set(deviceId, { consecutiveStalls, cooldownUntil });
+      this.#options.log?.(
+        `SessionP2P active outbound stall #${consecutiveStalls} on ${deviceId} (acked=${current.outboundAckedBytes}B)${
+          cooldownUntil > 0 ? `; entering ${DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS}ms Relay cooldown` : ""
+        }`,
+      );
+    }
+    if (!this.#closed && remoteCloseReason !== undefined && this.#options.resolveDevice(deviceId)) {
+      this.#options.sendSignaling(deviceId, {
+        type: "host.p2p.close",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: current.sessionId,
+        reason: remoteCloseReason,
+      });
+    }
     if (notifyOffline) {
       this.#options.onDeviceOffline(deviceId);
     }

@@ -484,6 +484,7 @@ export class CodexRuntime implements AgentBackend {
     /** 模型 id → 该模型支持的 reasoning effort 选项（`/thinking` 用）。 */
     effortsByModel: Map<string, RuntimeSlashCommandOption[]>;
   } | undefined;
+  #modelListInFlight: Promise<void> | undefined;
   #integrationCatalog = new Map<string, IntegrationCatalog>();
   /** Each TUI has a private endpoint. Its successful selection response binds
    * the current thread to that endpoint for both monitoring and close. */
@@ -770,6 +771,7 @@ export class CodexRuntime implements AgentBackend {
       this.#nativeWatcher = undefined;
       if (this.#desktopClientWatcher !== undefined) clearInterval(this.#desktopClientWatcher);
       this.#desktopClientWatcher = undefined;
+      this.#modelListInFlight = undefined;
       this.#desktopThreads.clear();
       this.#desktopSuppressed.clear();
       this.#legacyDesktopProbes.clear();
@@ -799,6 +801,7 @@ export class CodexRuntime implements AgentBackend {
 
   async reloadProviderConfiguration(current = (): boolean => true): Promise<void> {
     this.#modelListCache = undefined;
+    this.#modelListInFlight = undefined;
     if (!this.#started || isDesktopAppServer(this.#server) || this.#activating > 0 || this.#permissionUpdates.size > 0 || this.#terminalConnections.size > 0
       || [...this.#threads.values()].some(thread => this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       return;
@@ -1374,8 +1377,18 @@ export class CodexRuntime implements AgentBackend {
    * 快照不带 model，`thread/list` 也只有 modelProvider——离开这份缓存就没法告诉手机
    * 「你正在用哪个模型」。失败静默（metadata 就不带 model，APP 自然降级）。
    */
-  async #loadModelList(): Promise<void> {
-    const result = (await this.#server.request("model/list", {})) as { data?: unknown };
+  #loadModelList(): Promise<void> {
+    if (this.#modelListInFlight) return this.#modelListInFlight;
+    const server = this.#server;
+    const task = this.#loadModelListOnce(server).finally(() => {
+      if (this.#modelListInFlight === task) this.#modelListInFlight = undefined;
+    });
+    return this.#modelListInFlight = task;
+  }
+
+  async #loadModelListOnce(server: CodexAppServer): Promise<void> {
+    const result = (await server.request("model/list", {}, 8_000)) as { data?: unknown };
+    if (server !== this.#server) return;
     const list = Array.isArray(result.data) ? result.data : [];
     const byId = new Map<string, {
       provider: string;
@@ -1656,12 +1669,17 @@ export class CodexRuntime implements AgentBackend {
   }
 
   async sessionConfiguration(cwd: string): Promise<SessionConfigurationCatalog> {
-    await this.#loadModelList();
-    const config = object(object(await this.#server.request("config/read", { cwd, includeLayers: false })).config);
-    const cache = this.#modelListCache!;
-    const model = typeof config.model === "string" ? config.model : cache.defaultId;
+    const [, rawConfig] = await Promise.all([
+      this.#loadModelList().catch(error => {
+        this.#options.log?.(`读取 Codex 模型清单失败，降级使用配置默认值：${describeError(error)}`);
+      }),
+      this.#server.request("config/read", { cwd, includeLayers: false }, 8_000),
+    ]);
+    const config = object(object(rawConfig).config);
+    const cache = this.#modelListCache;
+    const model = typeof config.model === "string" ? config.model : cache?.defaultId;
     const thinking = typeof config.model_reasoning_effort === "string" ? config.model_reasoning_effort
-      : model === undefined ? undefined : cache.byId.get(model)?.defaultReasoningEffort;
+      : model === undefined ? undefined : cache?.byId.get(model)?.defaultReasoningEffort;
     const sandbox: Record<string, string> = { "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" };
     const permissionValues: Record<string, string> = {};
     if (typeof config.sandbox_mode === "string" && sandbox[config.sandbox_mode]) permissionValues.sandbox = sandbox[config.sandbox_mode]!;
@@ -1671,9 +1689,11 @@ export class CodexRuntime implements AgentBackend {
     if (typeof network === "boolean") permissionValues.network = network ? "enabled" : "restricted";
     const provider = typeof config.model_provider === "string" ? config.model_provider : "openai";
     const binding = createHash("sha256").update(JSON.stringify([this.kind, provider, object(config.model_providers)[provider] ?? null])).digest("hex");
-    const models = cache.models.map(item => ({ value: item.value, label: item.label,
-      thinking: cache.effortsByModel.get(item.value) ?? [],
-      ...(cache.byId.get(item.value)?.defaultReasoningEffort === undefined ? {} : { defaultThinking: cache.byId.get(item.value)!.defaultReasoningEffort! }) }));
+    const models = cache
+      ? cache.models.map(item => ({ value: item.value, label: item.label,
+        thinking: cache.effortsByModel.get(item.value) ?? [],
+        ...(cache.byId.get(item.value)?.defaultReasoningEffort === undefined ? {} : { defaultThinking: cache.byId.get(item.value)!.defaultReasoningEffort! }) }))
+      : [];
     return { binding, defaults: { ...(model === undefined ? {} : { model }),
       ...(thinking === undefined ? {} : { thinking }), permissions: permissionValues }, models,
       permissions: codexPermissionSettings(permissionValues) };
@@ -1745,8 +1765,7 @@ export class CodexRuntime implements AgentBackend {
     try {
       for (let page = 0; page < maxPages; page++) {
         const params = { limit, modelProviders: [], ...(archived ? { archived: true } : {}), ...(cursor === undefined ? {} : { cursor }) };
-        const result = object(await (page === 0 ? server.request("thread/list", params)
-          : server.request("thread/list", params, 5_000, { maxResponseBytes: 4 * 1024 * 1024 })));
+        const result = object(await server.request("thread/list", params, page === 0 ? 8_000 : 5_000, { maxResponseBytes: 4 * 1024 * 1024 }));
         if (!Array.isArray(result.data)) throw new Error("thread/list 响应缺少 data");
         pages.push(result.data.flatMap((raw): AgentSessionSummary[] => {
           const thread = object(raw);
