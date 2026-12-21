@@ -431,6 +431,8 @@ type ThreadState = {
   /** Source-side checkpoint identity; independent from transport sequence numbers. */
   sourceEpoch: string;
   sourceSeq: number;
+  /** Bot RPC reads can span live text patches, but not changes to the underlying history. */
+  botHistoryRevision: number;
   /** 分页预处理缓存（ADR-0035 §10）。条目集变化时 invalidate。 */
   preparer: SessionSyncPreparer;
   sourceReady: boolean;
@@ -933,6 +935,7 @@ export class CodexRuntime implements AgentBackend {
       lastNativeCheckAt: Date.now(),
       sourceEpoch: randomUUID(),
       sourceSeq: 0,
+      botHistoryRevision: 0,
       preparer: new SessionSyncPreparer(),
       sourceReady: false,
       sourceCommittedEntries: [],
@@ -1957,14 +1960,15 @@ export class CodexRuntime implements AgentBackend {
     const server = this.#server, store = this.historyStore;
     const live = this.#threads.get(threadId);
     if (live && (live.cwd !== target.cwd || live.closing || live.sessionChanging || live.reconcilePromise || live.nativeMutationPromise)) return unavailable;
-    const epoch = live?.sourceEpoch, seq = live?.sourceSeq, generation = live?.reconcileGeneration;
+    const epoch = live?.sourceEpoch, generation = live?.reconcileGeneration;
+    const revision = live?.botHistoryRevision, seq = live?.sourceSeq;
     // Order by request start, not RPC response order. A verified later read (even
     // an empty page without a revert notification) supersedes older snapshots.
     const { key, state } = this.#botHistoryState(threadId);
     const ticket = ++state.issued;
     const current = () => server === this.#server && store === this.historyStore && this.#threads.get(threadId) === live &&
       this.#botHistory.get(key) === state && ticket >= state.observed && !(this.kind === "codex" && this.#desktopKnown.has(threadId)) &&
-      epoch === live?.sourceEpoch && seq === live?.sourceSeq && generation === live?.reconcileGeneration &&
+      epoch === live?.sourceEpoch && revision === live?.botHistoryRevision && generation === live?.reconcileGeneration &&
       !live?.sessionChanging && !live?.closing && !live?.reconcilePromise && !live?.nativeMutationPromise;
     const result = (messages: TranscriptMessage[], availability: NativeTranscript["availability"], firstMessage: string | null = null,
       truncated = false): NativeTranscript => !current() ? unavailable : ({ messages: messages.slice(-limit), availability, firstMessage,
@@ -2104,13 +2108,14 @@ export class CodexRuntime implements AgentBackend {
     const { index, mask } = this.#evictedAuthorityBit(key);
     const fenced = () => state.observed !== 0 || (this.#evictedBotAuthority[index]! & mask) !== 0;
     if (fenced()) return unavailable;
-    if (ready && live) {
+    // A local fallback, unlike a native RPC page, still depends on the exact source snapshot.
+    if (ready && live && seq === live.sourceSeq) {
       if (turnId) {
         if (live.lastTurn?.turnId !== turnId || live.lastTurn.outcome !== "completed" || live.retiredTurnIds.has(turnId)) return unavailable;
         const final = finalCodexReply([...live.completedItems.values()].filter(row => row.turnId === turnId).map(row => row.item));
         if (final) return result([final], "verified");
         const saved = await disk(path ?? live.rolloutPath, new Set([turnId]), true);
-        return current() && !fenced() && saved?.messages.length ? result(saved.messages, "verified") : unavailable;
+        return current() && seq === live.sourceSeq && !fenced() && saved?.messages.length ? result(saved.messages, "verified") : unavailable;
       }
       const rows = live.entries.flatMap(entry => {
         const msg = entry.type === "message" ? transcriptMessage(entry.data.message) : undefined;
@@ -5314,7 +5319,7 @@ export class CodexRuntime implements AgentBackend {
       if (thread.sourceBatchDepth === 0 && thread.sourceDirty) {
         thread.sourceDirty = false;
         thread.nativeSourceDirty = true;
-        this.#touchSource(thread);
+        this.#touchSource(thread, method);
       }
     }
   }
@@ -5739,11 +5744,14 @@ export class CodexRuntime implements AgentBackend {
     }
   }
 
-  #touchSource(thread: ThreadState): void {
+  #touchSource(thread: ThreadState, notification?: string): void {
     if (thread.sourceBatchDepth > 0) {
       thread.sourceDirty = true;
       return;
     }
+    // Invalidate at the mutation, not at publication: a later delta in the same
+    // coalescing window must not mask a commit that already changed history.
+    if (notification !== "item/agentMessage/delta") ++thread.botHistoryRevision;
     const windowMs = Math.max(0, this.#options.sourceCoalesceMs ?? 0);
     // Unknown/new epochs must be published before any ready patch of that epoch.
     if (windowMs === 0 || !thread.sourceReady) {
