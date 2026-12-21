@@ -557,6 +557,7 @@ internal suspend fun ownedDownloadUri(context: Context, task: ArtifactDownload, 
             val file = File(location)
             val roots = listOfNotNull(context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), File(context.filesDir, Environment.DIRECTORY_DOWNLOADS))
             check(file.isFile && roots.any { file.canonicalFile.parentFile == it.canonicalFile })
+            file.setLastModified(System.currentTimeMillis())
             val authority = "${context.packageName}.downloaded-files"
             if (shareOriginal) {
                 FileProvider.getUriForFile(context, authority, file, safeShareFilename(task.artifact?.fileName ?: task.displayName))
@@ -669,6 +670,10 @@ internal fun DownloadedFileReaderPage(
         }
     }
 
+    DisposableEffect(task.taskId) {
+        previewingDownloads.add(task.taskId)
+        onDispose { previewingDownloads.remove(task.taskId) }
+    }
     LaunchedEffect(task.taskId, task.savedLocation) {
         uri = ownedDownloadUri(context, task)
         checked = true

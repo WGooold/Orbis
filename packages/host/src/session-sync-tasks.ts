@@ -44,6 +44,7 @@ type Options = {
     Partial<Pick<DeviceLink, "sessionSyncRejection">>) | undefined;
   dispatch: (runtimeId: string, commandId: string, command: SessionSyncRequest) => "handled" | "offline" | "unsupported";
   encodeEvent: (runtimeId: string, event: RuntimeEvent, deviceId: string) => Buffer;
+  deferSnapshot?: (deviceId: string, runtimeId: string, range: SessionSyncRequest["range"], deliver: () => void) => boolean;
   acceptSnapshot?: (runtimeId: string, event: Extract<RuntimeEvent, { type: "session.snapshot" }>, verifiedPreview: boolean) => boolean | "baseline-required";
   needsBaseline?: (runtimeId: string, command: SessionSyncRequest) => boolean;
   sendEvent: (deviceId: string, runtimeId: string, event: RuntimeEvent) => void;
@@ -236,33 +237,10 @@ export class SessionSyncTasks {
       }
       task.stage = "sending";
       task.responseStarted = true;
-      const start = this.#now();
-      task.lastProgressAt = start;
-      const link = this.#options.link(task.deviceId);
-      this.#log(task, "response", `entries=${event.entries.length} plaintextBytes=${payload.byteLength} wireBytes=${sessionSyncWireBytes(payload.byteLength)} queueBytes=${link?.sessionSyncQueuedBytes ?? 0} elapsedMs=${start - task.createdAt}`);
-      const accepted = link?.sendSessionSnapshot(payload, (written) => {
-        if (!this.#current(task) || task.stage !== "sending" || task.backendId !== id) return;
-        if (!written) this.#fail(task, "session_sync_path_lost");
-        else {
-          task.stage = "delivered";
-          task.lastProgressAt = this.#now();
-          task.reserved = 0;
-          this.#log(task, "socket", `sendMs=${this.#now() - start}`);
-          this.#schedule();
-        }
-      }, () => {
-        if (!this.#current(task) || task.stage !== "sending" || task.backendId !== id) return;
-        task.lastProgressAt = this.#now();
-        // Notify the device on actual writes, not on a periodic heartbeat.
-        if (task.lastProgressAt - (task.lastNoticeAt ?? task.createdAt) >= DELIVERY_LEASE_MS / 2) this.#notifyPending(task);
-      }, {
-        type: "runtime.event", eventType: event.type, runtimeId, sessionId: event.sessionId, payloadBytes: payload.byteLength,
-      }, task.command.range) ?? false;
-      if (!accepted && task.stage === "sending") {
-        const rejection = link?.sessionSyncRejection;
-        this.#log(task, "rejected", `reason=${rejection?.reason ?? "unknown"} path=${rejection?.path ?? link?.active ?? "none"} deliveries=${rejection?.deliveries ?? 0} syncQueueBytes=${rejection?.syncQueuedBytes ?? link?.sessionSyncQueuedBytes ?? 0} nonBulkQueueBytes=${rejection?.nonBulkQueuedBytes ?? 0} bulkQueueBytes=${rejection?.bulkQueuedBytes ?? 0} wireBytes=${sessionSyncWireBytes(payload.byteLength)}`);
-        this.#fail(task, "session_sync_busy_or_unavailable");
-      }
+      // Only snapshots actually sealed on msg share the receiver’s watermark with chat.
+      const entries = event.entries.length;
+      const deliver = () => this.#deliverSnapshot(task, id, payload, entries);
+      if (!this.#options.deferSnapshot?.(task.deviceId, runtimeId, task.command.range, deliver)) deliver();
     } else if (event.type === "command.result") {
       // A success ACK is independent of snapshot delivery. It does not release the reservation.
       if (event.ok || event.status === "pending") {
@@ -276,6 +254,37 @@ export class SessionSyncTasks {
       this.#fail(task, "session_sync_backend_failed", event.message);
     }
     return true;
+  }
+
+  #deliverSnapshot(task: Task, id: string, payload: Buffer, entries: number): void {
+    if (!this.#current(task) || task.stage !== "sending" || task.backendId !== id) return;
+    const start = this.#now();
+    task.lastProgressAt = start;
+    const link = this.#options.link(task.deviceId);
+    this.#log(task, "response", `entries=${entries} plaintextBytes=${payload.byteLength} wireBytes=${sessionSyncWireBytes(payload.byteLength)} queueBytes=${link?.sessionSyncQueuedBytes ?? 0} elapsedMs=${start - task.createdAt}`);
+    const accepted = link?.sendSessionSnapshot(payload, (written) => {
+      if (!this.#current(task) || task.stage !== "sending" || task.backendId !== id) return;
+      if (!written) this.#fail(task, "session_sync_path_lost");
+      else {
+        task.stage = "delivered";
+        task.lastProgressAt = this.#now();
+        task.reserved = 0;
+        this.#log(task, "socket", `sendMs=${this.#now() - start}`);
+        this.#schedule();
+      }
+    }, () => {
+      if (!this.#current(task) || task.stage !== "sending" || task.backendId !== id) return;
+      task.lastProgressAt = this.#now();
+      // Notify the device on actual writes, not on a periodic heartbeat.
+      if (task.lastProgressAt - (task.lastNoticeAt ?? task.createdAt) >= DELIVERY_LEASE_MS / 2) this.#notifyPending(task);
+    }, {
+      type: "runtime.event", eventType: "session.snapshot", runtimeId: task.runtimeId, sessionId: task.command.sessionId, payloadBytes: payload.byteLength,
+    }, task.command.range) ?? false;
+    if (!accepted && task.stage === "sending") {
+      const rejection = link?.sessionSyncRejection;
+      this.#log(task, "rejected", `reason=${rejection?.reason ?? "unknown"} path=${rejection?.path ?? link?.active ?? "none"} deliveries=${rejection?.deliveries ?? 0} syncQueueBytes=${rejection?.syncQueuedBytes ?? link?.sessionSyncQueuedBytes ?? 0} nonBulkQueueBytes=${rejection?.nonBulkQueuedBytes ?? 0} bulkQueueBytes=${rejection?.bulkQueuedBytes ?? 0} wireBytes=${sessionSyncWireBytes(payload.byteLength)}`);
+      this.#fail(task, "session_sync_busy_or_unavailable");
+    }
   }
 
   #restartWithBaseline(task: Task, runtimeId: string, reason: string): void {

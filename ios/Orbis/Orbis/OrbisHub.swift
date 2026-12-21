@@ -79,7 +79,8 @@ final class OrbisStore: ObservableObject {
 
     init(secure: SecureStorage = SecureStore.shared, transport: OrbisTransport? = nil, deviceName: String? = nil,
          autoConnect: Bool = true, preferences: UserDefaults? = .standard, transferRoot: URL? = nil,
-         transportFactory: ((HostPairing) -> OrbisTransport)? = nil, localStores: HostLocalStores? = nil) {
+         transportFactory: ((HostPairing) -> OrbisTransport)? = nil, localStores: HostLocalStores? = nil,
+         historyWorker: SessionHistoryWorker? = nil) {
         let stored = secure.confirmedPairings()
         self.secure = secure; self.preferences = preferences; pairingInventoryConfirmed = stored != nil
         self.localStores = localStores ?? HostLocalStores()
@@ -90,7 +91,7 @@ final class OrbisStore: ObservableObject {
         #endif
         root = transferRoot ?? (preferences == nil ? FileManager.default.temporaryDirectory.appendingPathComponent("orbis-preview-" + UUID().uuidString) :
             FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Orbis"))
-        historyWorker = SessionHistoryWorker(root: root.appendingPathComponent("SessionHistory", isDirectory: true))
+        self.historyWorker = historyWorker ?? SessionHistoryWorker(root: root.appendingPathComponent("SessionHistory", isDirectory: true))
         var supplied = transport
         factory = transportFactory ?? { _ in
             if let value = supplied { supplied = nil; return value }
@@ -140,6 +141,10 @@ final class OrbisStore: ObservableObject {
         started.remove(pairing.hostId)
         let connection = HostConnection(secure: secure, transport: factory(pairing), deviceName: deviceName,
             autoConnect: false, preferences: preferences, transferRoot: root, initialPairing: pairing, isolated: true, historyWorker: historyWorker, localStores: localStores)
+        connection.didEvictHistory = { [weak self] evicted in
+            guard let self else { return }
+            for owner in self.connections.values { owner.forgetEvictedHistory(evicted) }
+        }
         connection.didUpdatePairing = { [weak self] updated in self?.updatePairing(updated) }
         connection.didChangeRuntimeSelection = { [weak self, weak connection] in
             guard let self, self.screenPublicationsReady, let connection, self.activeConnection === connection else { return }

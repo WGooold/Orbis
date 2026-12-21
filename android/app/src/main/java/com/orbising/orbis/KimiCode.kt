@@ -28,6 +28,7 @@ internal fun deviceAgentFeatures(
         AGENT_DIAL_REVIEW_FEATURE,
         AGENT_EXTENSIONS_FEATURE.takeIf { enableAgentExtensions },
         "state.compact-bootstrap.v1",
+        "session.history.interest.v1",
         "claude.send-now.v1",
         RUNTIME_CLOSE_FEATURE,
         RUNTIME_VIEW_CLOSE_FEATURE,

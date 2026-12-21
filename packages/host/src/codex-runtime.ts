@@ -1765,7 +1765,7 @@ export class CodexRuntime implements AgentBackend {
             hostname: localHostname(),
             ...(name === undefined ? {} : { name }),
             ...(typeof thread.preview === "string" && thread.preview.length > 0
-              ? { firstMessage: thread.preview.slice(0, 4_000) }
+              ? { firstMessage: clipTranscriptText(thread.preview, 200) }
               : {}),
             createdAt,
             modifiedAt,

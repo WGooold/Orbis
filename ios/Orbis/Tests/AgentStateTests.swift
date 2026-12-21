@@ -47,22 +47,21 @@ struct AgentStateTests {
          "options": [["value": "yes", "label": "Yes"]]]
     }
 
-    // Foremen retain controls without a mounted page; complete null is a reset,
-    // not a transient unknown carrying forward the old engine's selections.
-    @Test func botControlsSurviveChatReleaseAndClearOnEngineReset() {
+    @Test func botControlsFollowChatLeaseAndClearOnEngineReset() {
         let h = Harness()
         for id in ["orbis-bot", "orbis-bot:reviewer"] {
             h.runtime = RuntimeSummary(runtimeId: id, name: "Bot", cwd: "/bot", status: "idle", sessionId: id, agentKind: "pi")
             let lease = h.state.retainInterest(runtime: h.runtime, domains: AgentState.chatDomains)!
-            h.state.releaseInterest(lease, currentRuntime: h.runtime)
             #expect(h.request["runtimeId"] as? String == id && h.request["sessionId"] as? String == id)
-            #expect(Set(h.request["domains"] as? [String] ?? []) == AgentState.homeDomains.union(["model", "permissions"]))
+            #expect(Set(h.request["domains"] as? [String] ?? []) == AgentState.homeDomains.union(AgentState.chatDomains))
             h.receive([domain("model", ["provider": "agy", "id": "neon", "thinkingLevel": "high"]),
                        domain("permissions", ["management": ["summary": "Ask", "details": "Detail", "tone": "restricted", "settings": []] as [String: Any]])])
             #expect(h.runtime.permissionManagement?.summary == "Ask")
             #expect(h.runtime.thinkingLevel == "high")
             h.receive([domain("model", NSNull(), revision: 2), domain("permissions", NSNull(), revision: 2)])
             #expect(h.runtime.permissionManagement == nil && h.runtime.model == nil && h.runtime.thinkingLevel == nil)
+            h.state.releaseInterest(lease, currentRuntime: h.runtime)
+            #expect(Set(h.request["domains"] as? [String] ?? []) == AgentState.homeDomains)
         }
     }
 

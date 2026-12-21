@@ -1581,6 +1581,133 @@ struct StoreTests {
         #expect((transport.sent.last?["command"] as? [String: Any])?["result"] as? String == "rejected")
     }
 
+    @Test func selectedCodexRuntimeProtectsItsResolvedDirectoryIdentity() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let worker = SessionHistoryWorker(root: root.appendingPathComponent("SessionHistory"), maxBytes: 1)
+        let transport = TestTransport()
+        let store = OrbisStore(secure: MemorySecureStore(), transport: transport, preferences: nil, transferRoot: root, historyWorker: worker)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        var codex = runtime("a")
+        codex["agentKind"] = "codex"
+        await transport.ready([codex])
+        let owner = store.activeConnection, host = try #require(owner.selectedHost)
+        owner.selectRuntime("a")
+        let catalog = "codex-history:" + String(repeating: "a", count: 64)
+        codex["codexCatalogId"] = catalog
+        await transport.emit(["type": "runtime.online", "runtime": codex])
+        #expect(owner.selectedRuntime?.directorySessionId == catalog)
+        let generation = UUID()
+        worker.setGeneration(generation, host: host)
+        let event = try JSONSerialization.data(withJSONObject: checkpoint(try #require(transport.syncCommands.last), ids: [1]))
+        for id in [catalog, "other"] {
+            _ = try await worker.ingest(host: host, sessionId: "session-a", cacheId: id, event: event, activate: true, generation: generation)
+        }
+        #expect(try await worker.hasHistory(host: host, sessionId: catalog))
+        owner.clearRuntimeSelection()
+        _ = try await worker.ingest(host: host, sessionId: "session-a", cacheId: "other", event: event, activate: true, generation: generation)
+        #expect(try await !worker.hasHistory(host: host, sessionId: catalog))
+    }
+
+    @Test func sharedHistoryEvictionDropsOnlyTheOtherHostsBaselineAndReopensCold() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let secure = MemorySecureStore(), first = TestTransport(), second = TestTransport()
+        secure.hosts.append(HostPairing(hostId: "host-2", hostName: "Second", hostPub: "second-public",
+            pskRoot: Base64URL.encode(Data(repeating: 2, count: 32)),
+            relay: RelayCredential(relayUrl: "wss://relay.example", deviceId: "device-2", credential: "test-only"), lan: []))
+        let worker = SessionHistoryWorker(root: root.appendingPathComponent("SessionHistory"), maxBytes: 1)
+        let store = OrbisStore(secure: secure, autoConnect: false, preferences: nil, transferRoot: root,
+            transportFactory: { $0.hostId == "host-1" ? first : second }, historyWorker: worker)
+        first.drain = { [weak store] in await store?.waitForPendingEvents() }; second.drain = first.drain
+        store.connect(hostId: "host-2")
+        await second.ready([runtime("a")])
+        let peer = try #require(store.connection(for: "host-2"))
+        if peer.selectedRuntimeId == nil { peer.selectRuntime("a") }
+        await second.event(checkpoint(try #require(second.syncCommands.last), ids: [1]))
+        #expect(peer.cachedSessionIds.contains("session-a"))
+        #expect(peer.hasConfirmedBaseline("a"))
+        peer.clearRuntimeSelection()
+        store.connect(hostId: "host-1")
+        await first.ready([runtime("a")])
+        let writer = try #require(store.connection(for: "host-1"))
+        if writer.selectedRuntimeId == nil { writer.selectRuntime("a") }
+        await first.event(checkpoint(try #require(first.syncCommands.last), ids: [1]))
+        #expect(writer.cachedSessionIds.contains("session-a"))
+        #expect(!peer.cachedSessionIds.contains("session-a"))
+        #expect(try await !worker.hasHistory(host: secure.hosts[1], sessionId: "session-a"))
+        #expect(!peer.hasConfirmedBaseline("a"))
+        let requests = second.syncCommands.count
+        peer.selectRuntime("a")
+        #expect(second.syncCommands.count == requests + 1)
+        #expect(second.syncCommands.last?["knownState"] == nil)
+    }
+
+    @Test(arguments: [true, false])
+    func confirmedArchiveRemovesHistoryButRestoreDoesNot(kindFromCatalog: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = TestTransport()
+        let store = OrbisStore(secure: MemorySecureStore(), transport: transport, preferences: nil, transferRoot: root)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        var live = runtime("a")
+        if !kindFromCatalog { live["agentKind"] = "pi" }
+        await transport.ready([live])
+        if kindFromCatalog {
+            let request = try #require(transport.sent.last { $0["type"] as? String == "session.list" }?["requestId"])
+            await transport.emit(["type": "session.list.result", "requestId": request, "sessions": [
+                ["sessionId": "session-a", "cwd": "/repo", "createdAt": 0, "modifiedAt": 0, "messageCount": 1, "agentKind": "pi"]
+            ]])
+        }
+        await transport.event(checkpoint(try #require(transport.syncCommands.last), ids: [1], seq: 1))
+        let owner = store.activeConnection, host = try #require(owner.selectedHost)
+        #expect(try await owner.historyWorker.hasHistory(host: host, sessionId: "session-a"))
+        for kind in [nil, "", "codex"] as [String?] {
+            var change: [String: Any] = ["type": "session.archive.changed", "sessionId": "session-a", "archived": true]
+            change["agentKind"] = kind
+            await transport.emit(change)
+            #expect(owner.cachedSessionIds.contains("session-a"))
+            #expect(try await owner.historyWorker.hasHistory(host: host, sessionId: "session-a"))
+        }
+        for archived in [false, true] {
+            await transport.emit(["type": "session.archive.changed", "agentKind": "pi", "sessionId": "session-a", "archived": archived])
+            let present = try await owner.historyWorker.hasHistory(host: host, sessionId: "session-a")
+            #expect(present == !archived)
+        }
+        #expect(!owner.cachedSessionIds.contains("session-a"))
+        store.selectRuntime("a")
+        #expect(transport.syncCommands.last?["knownState"] == nil)
+    }
+
+    @Test func unifiedCodexArchiveClearsTheDesktopCatalogHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = TestTransport()
+        let store = OrbisStore(secure: MemorySecureStore(), transport: transport, preferences: nil, transferRoot: root)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        let catalog = "codex-history:" + String(repeating: "a", count: 64)
+        var desktop = runtime("a", session: "native")
+        desktop["agentKind"] = "codexDesktop"; desktop["codexCatalogId"] = catalog
+        await transport.emit(["type": "device.ready", "runtimes": [desktop], "hostFeatures": [codexUnifiedHistoryFeature],
+                              "deviceFeatures": [codexUnifiedHistoryFeature]])
+        await transport.event(checkpoint(try #require(transport.syncCommands.last), ids: [1]))
+        let owner = store.activeConnection, pairing = try #require(owner.selectedHost)
+        try #require(owner.cachedSessionIds.contains(catalog))
+        await transport.emit(["type": "session.archive.changed", "agentKind": "codexDesktop", "sessionId": catalog, "archived": true])
+        #expect(owner.cachedSessionIds.contains(catalog))
+        await transport.emit(["type": "session.archive.changed", "agentKind": "codex", "sessionId": catalog, "archived": true])
+        #expect(!owner.cachedSessionIds.contains(catalog))
+        #expect(try await !owner.historyWorker.hasHistory(host: pairing, sessionId: catalog))
+        let sent = transport.syncCommands.count
+        store.selectRuntime("a")
+        #expect(transport.syncCommands.count == sent + 1)
+        let sync = try #require(transport.syncCommands.last)
+        #expect(sync["knownState"] == nil)
+        await transport.event(checkpoint(sync, ids: [1]), sequence: 2)
+        #expect(owner.cachedSessionIds.contains(catalog))
+        #expect(try await owner.historyWorker.hasHistory(host: pairing, sessionId: catalog))
+    }
+
     @Test func canonicalHistorySurvivesRelaunchAndUsesCachedAncestorPages() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

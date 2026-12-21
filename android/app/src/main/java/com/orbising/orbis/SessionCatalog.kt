@@ -160,7 +160,8 @@ class SessionCatalogStore internal constructor(
                         relayUrl = device.relayUrl,
                         deviceId = device.deviceId,
                         hostId = hostId,
-                        sessions = sessions.sortedByDescending(SessionCatalogEntry::modifiedAt),
+                        sessions = sessions.sortedByDescending(SessionCatalogEntry::modifiedAt).take(1000)
+                            .map { it.copy(firstMessage = it.firstMessage?.take(200)?.dropLastWhile { char -> char.isHighSurrogate() }) },
                         updatedAt = System.currentTimeMillis(),
                     ),
                 ),

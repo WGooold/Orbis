@@ -8,6 +8,23 @@ const scope: StateScope = { kind: "agent", key: { hostId: "h", agentKind: "pi", 
 const fact = (value: unknown, revision = 1) => ({ source: { producer: "adapter" as const, sourceId: "s", sourceEpoch: "e", sourceRevision: revision }, availability: "ready" as const, completeness: "complete" as const, value });
 
 describe("model subscriptions", () => {
+  it("uses only the current host catalog subscription for active-only pages", () => {
+    const subscriptions = new AgentStateSubscriptions(new AgentStateRegistry(), () => {});
+    const host = { kind: "host" } as const;
+    const request = { type: "agent.state.request", requestId: "home", subscribe: true, domains: ["catalog"], includeArchived: false } as const;
+    subscriptions.register("phone", host, { ...request, domains: ["catalog"] });
+    subscriptions.register("legacy", host, { type: "agent.state.request", requestId: "all", subscribe: true });
+    expect(subscriptions.isActiveCatalogOnly("phone")).toBe(true);
+    expect(subscriptions.isActiveCatalogOnly("legacy")).toBe(false);
+    subscriptions.register("phone", host, { type: "agent.state.request", requestId: "once", domains: ["catalog"] });
+    expect(subscriptions.isActiveCatalogOnly("phone")).toBe(true);
+    subscriptions.register("phone", host, { ...request, domains: ["workspaces"] });
+    expect(subscriptions.isActiveCatalogOnly("phone")).toBe(false);
+    subscriptions.register("phone", host, { ...request, domains: ["catalog"] });
+    subscriptions.clearDevice("phone");
+    expect(subscriptions.isActiveCatalogOnly("phone")).toBe(false);
+    subscriptions.close();
+  });
   // FT-G06: negotiated peers receive exact collection edits; legacy peers and
   // new source generations always receive self-contained recovery values.
   it("FT-G06 sends versioned collection changes and preserves terminal records", async () => {

@@ -35,6 +35,7 @@ struct SessionHistoryPage {
 }
 
 struct SessionHistoryCommit {
+    var evictedSessions: [String: [String]] = [:]
     var graph: CachedSessionGraph
     var page: SessionHistoryPage
     let committedEntries: [CachedSessionGraph.Entry]
@@ -139,6 +140,20 @@ private final class SessionHistoryWriteFence: @unchecked Sendable {
     func check(_ key: String, generation: UUID) throws { try perform(key, generation: generation) {} }
 }
 
+// Never take the transaction fence (which covers COMMIT) on selection changes.
+private final class OpenedHistory: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessions: [String: String] = [:]
+    func set(_ session: String?, for key: String) -> Bool {
+        lock.withLock {
+            guard sessions[key] != session else { return false }
+            sessions[key] = session
+            return true
+        }
+    }
+    func contains(_ key: String, _ session: String) -> Bool { lock.withLock { sessions[key] == session } }
+}
+
 /// SQLite is confined to this actor. Incoming pages update only their rows; reads materialize a
 /// bounded parent range and its display/timing rows from one transaction. No full graph is read
 /// or rewritten during normal ingestion. The old JSON cache is imported once, off the UI actor.
@@ -147,9 +162,28 @@ actor SessionHistoryWorker {
     private var database: SessionHistoryDatabase?
     private nonisolated let fence = SessionHistoryWriteFence()
     private let beforeCommit: (@Sendable () -> Void)?
-    init(root: URL, beforeCommit: (@Sendable () -> Void)? = nil) { self.root = root; self.beforeCommit = beforeCommit }
+    private let maxBytes: Int64
+    private nonisolated let opened = OpenedHistory()
+    init(root: URL, maxBytes: Int64 = 256 * 1024 * 1024, beforeCommit: (@Sendable () -> Void)? = nil) {
+        self.root = root; self.maxBytes = maxBytes; self.beforeCommit = beforeCommit
+    }
+    nonisolated func setOpened(host: HostPairing, sessionId: String?) {
+        let key = hostKeyPrefix(host)
+        guard opened.set(sessionId, for: key), let sessionId else { return }
+        Task { await touchOpened(key, sessionId) }
+    }
+    private func touchOpened(_ key: String, _ session: String) {
+        if opened.contains(key, session) { try? db().touch(key: key, session: session) }
+    }
+    func remove(host: HostPairing, sessionId: String) throws {
+        let database = try db()
+        try database.writeTransaction { try database.removeSession(key: hostKeyPrefix(host), session: sessionId) }
+    }
     nonisolated func setGeneration(_ generation: UUID, host: HostPairing) { fence.set(generation, key: hostKeyPrefix(host)) }
-    nonisolated func invalidate(host: HostPairing) { fence.invalidate(hostKeyPrefix(host)) }
+    nonisolated func invalidate(host: HostPairing) {
+        setOpened(host: host, sessionId: nil)
+        fence.invalidate(hostKeyPrefix(host))
+    }
     private func db() throws -> SessionHistoryDatabase {
         if let database { return database }
         let opened = try SessionHistoryDatabase(root: root)
@@ -172,6 +206,8 @@ actor SessionHistoryWorker {
                     else { try database.commit() }
                 }
             })
+        // Maintenance cannot invalidate the acknowledgement of an already committed page.
+        result.evictedSessions = (try? database.trim(maxBytes: maxBytes, opened: opened, written: (key, storage))) ?? [:]
         result.graph.sessionId = sessionId
         result.page.graph.sessionId = sessionId
         return result
@@ -182,6 +218,7 @@ actor SessionHistoryWorker {
         if cacheId == nil { try database.migrateLegacy(host: host, sessionId: sessionId) }
         var page = try database.readTransaction { try database.page(key: hostKeyPrefix(host), sessionId: cacheId ?? sessionId,
             leafId: leafId, before: beforeEntryId, after: afterEntryId, limit: limit) }
+        if !page.entries.isEmpty { try database.touch(key: hostKeyPrefix(host), session: cacheId ?? sessionId) }
         page.graph.sessionId = sessionId
         return page
     }
@@ -213,7 +250,7 @@ actor SessionHistoryWorker {
         return try database.branches(key: hostKeyPrefix(host), sessionId: cacheId ?? sessionId, limit: limit)
     }
     func remove(host: HostPairing) throws {
-        fence.invalidate(hostKeyPrefix(host))
+        invalidate(host: host)
         let database = try db(); try database.remove(key: hostKeyPrefix(host))
         try? FileManager.default.removeItem(at: root.appendingPathComponent(historyStorageHash(hostKeyPrefix(host))))
     }
@@ -267,6 +304,7 @@ private final class SessionHistoryDatabase {
         try execute("CREATE INDEX IF NOT EXISTS display_entries ON display(host,session,entry_id)")
         try execute("CREATE TABLE IF NOT EXISTS timings(host TEXT NOT NULL,session TEXT NOT NULL,id TEXT NOT NULL,message_id TEXT,body BLOB NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(host,session,id))")
         try execute("CREATE INDEX IF NOT EXISTS timing_messages ON timings(host,session,message_id)")
+        try execute("CREATE TABLE IF NOT EXISTS history_access(host TEXT NOT NULL,session TEXT NOT NULL,PRIMARY KEY(host,session))")
         try execute("CREATE TABLE IF NOT EXISTS retired_epochs(host TEXT NOT NULL,session TEXT NOT NULL,epoch TEXT NOT NULL,PRIMARY KEY(host,session,epoch))")
         try execute("PRAGMA user_version=1")
     }
@@ -314,7 +352,13 @@ private final class SessionHistoryDatabase {
         }
     }
     func readTransaction<T>(_ body: () throws -> T) throws -> T {
-        try execute("BEGIN DEFERRED")
+        try transaction("BEGIN DEFERRED", body)
+    }
+    func writeTransaction<T>(_ body: () throws -> T) throws -> T {
+        try transaction("BEGIN IMMEDIATE", body)
+    }
+    private func transaction<T>(_ begin: String, _ body: () throws -> T) throws -> T {
+        try execute(begin)
         do { let value = try body(); try commit(); return value }
         catch { try? execute("ROLLBACK"); throw error }
     }
@@ -327,6 +371,7 @@ private final class SessionHistoryDatabase {
         }.first
     }
     private func saveMetadata(_ value: SessionHistoryMetadata, key: String, sessionId: String) throws {
+        try execute("INSERT OR IGNORE INTO history_access VALUES(?,?)", [.text(key), .text(sessionId)])
         try execute("INSERT OR REPLACE INTO sessions VALUES(?,?,?,?,?,?,?,?)", [.text(key), .text(sessionId), value.epoch.map(HistorySQLValue.text) ?? .null,
             value.leaf.map(HistorySQLValue.text) ?? .null, value.window.map(HistorySQLValue.text) ?? .null,
             value.displayVersion.map { .integer(Int64($0)) } ?? .null, .integer(value.sourceSeq), .integer(value.modifiedAt)])
@@ -641,13 +686,43 @@ private final class SessionHistoryDatabase {
             return try leaves.map { id, entry in SessionHistoryBranch(leafId: id, message: try display(key: key, sessionId: sessionId, id: id)?.0.message, timestamp: entry.value["timestamp"].string) }
         }
     }
+    // REPLACE assigns a new rowid, so two visits in the same millisecond stay ordered.
+    func touch(key: String, session: String) throws {
+        try execute("INSERT OR REPLACE INTO history_access SELECT host,session FROM sessions WHERE host=? AND session=?", [.text(key), .text(session)])
+    }
+    private static let tables = ["entries", "display", "timings", "sessions", "retired_epochs", "history_access"]
+    func removeSession(key: String, session: String) throws {
+        invalidateReadCaches()
+        for table in Self.tables {
+            try execute("DELETE FROM \(table) WHERE host=? AND session=?", [.text(key), .text(session)])
+        }
+    }
+    func trim(maxBytes: Int64, opened: OpenedHistory, written: (String, String)) throws -> [String: [String]] {
+        // Free SQLite pages are reusable. Avoid scanning payloads (or VACUUM) on every patch.
+        func overBudget() throws -> Bool {
+            try query("SELECT (page_count-freelist_count)*page_size FROM pragma_page_count,pragma_freelist_count,pragma_page_size", []) {
+                sqlite3_column_int64($0, 0) > maxBytes
+            }.first == true
+        }
+        guard try overBudget() else { return [:] }
+        return try writeTransaction {
+            let oldest = try query("SELECT s.host,s.session FROM sessions s LEFT JOIN history_access a USING(host,session) ORDER BY a.rowid,s.modified_at", []) {
+                (text($0, 0)!, text($0, 1)!)
+            }
+            var evicted: [String: [String]] = [:]
+            for (host, session) in oldest where written != (host, session) && !opened.contains(host, session) {
+                try removeSession(key: host, session: session)
+                evicted[host, default: []].append(session)
+                if try !overBudget() { break }
+            }
+            return evicted
+        }
+    }
     func remove(key: String) throws {
         invalidateReadCaches()
-        try execute("BEGIN IMMEDIATE")
-        do {
-            for table in ["entries", "display", "timings", "sessions", "retired_epochs"] { try execute("DELETE FROM \(table) WHERE host=?", [.text(key)]) }
-            try commit()
-        } catch { try? execute("ROLLBACK"); throw error }
+        try writeTransaction {
+            for table in Self.tables { try execute("DELETE FROM \(table) WHERE host=?", [.text(key)]) }
+        }
     }
     func migrateLegacyDirectory(host: HostPairing) throws {
         let folder = root.appendingPathComponent(historyStorageHash(hostKeyPrefix(host)))

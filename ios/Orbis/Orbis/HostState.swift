@@ -331,6 +331,7 @@ final class HostState: ObservableObject {
     @Published private(set) var catalogRange: HostCatalogRange?
     private var catalogRequest: HostCatalogRequest?
     private var catalogTimeout: Task<Void, Never>?
+    var supportsCatalogScope = false
     private var catalogVisible = false
     private var catalogPageWanted = false
     private var catalogRecovered = false
@@ -462,6 +463,7 @@ final class HostState: ObservableObject {
         subscriptionFormat = format
         var request: [String: Any] = ["type": "agent.state.request", "protocolVersion": orbisProtocolVersion, "requestId": id,
                      "scope": "host", "subscribe": true, "domains": subscribedDomains.sorted(), "known": known]
+        if supportsCatalogScope && subscribedDomains.contains("catalog") { request["includeArchived"] = false }
         if let format { request["stateFormat"] = format }
         guard send?(request) == true else {
             subscriptionId = nil; pendingDomains = []; modelError = L10n.tr("状态读取未发送，请重新连接"); return

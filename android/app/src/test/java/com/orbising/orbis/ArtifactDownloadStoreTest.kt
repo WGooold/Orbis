@@ -10,6 +10,50 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class ArtifactDownloadStoreTest {
+    @Test fun `oversized completion keeps the new file and an open preview but evicts older files`() {
+        val root = Files.createTempDirectory("artifact-download-cache-").toFile()
+        val context = TestContext(root)
+        val store = ArtifactDownloadStore(context, maxBytes = 2)
+        val dir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+            ?: File(context.filesDir, android.os.Environment.DIRECTORY_DOWNLOADS)
+        dir.mkdirs()
+        try {
+            for (id in listOf("old", "reading", "oversized")) {
+                val file = File(dir, id).apply { writeText(id) }
+                store.register(ArtifactDownload(id, "host", displayName = id, savedLocation = file.path, status = "completed"))
+            }
+            previewingDownloads.add("reading")
+            assertEquals(setOf("old"), store.trimCache(protectedTaskId = "oversized"))
+            assertEquals("oversized", File(dir, "oversized").readText())
+            assertEquals("reading", File(dir, "reading").readText())
+            previewingDownloads.remove("reading")
+            assertEquals(setOf("reading"), store.trimCache(protectedTaskId = "oversized"))
+        } finally {
+            previewingDownloads.remove("reading")
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun `cache evicts the oldest private file but not a live task or public export`() {
+        val root = Files.createTempDirectory("artifact-download-cache-").toFile()
+        try {
+            val context = TestContext(root)
+            val store = ArtifactDownloadStore(context, maxBytes = 2)
+            val dir = context.getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS)
+                ?: File(context.filesDir, android.os.Environment.DIRECTORY_DOWNLOADS)
+            dir.mkdirs()
+            for (id in listOf("recent", "old", "active")) {
+                val file = File(dir, id).apply { writeText("ok"); setLastModified(if (id == "recent") 3000 else 1000) }
+                store.register(ArtifactDownload(id, "host", displayName = id, savedLocation = file.path,
+                    status = if (id == "active") "downloading" else "completed"))
+            }
+            store.register(ArtifactDownload("export", "host", displayName = "export", savedLocation = "content://downloads/1", status = "completed"))
+            assertEquals(setOf("old"), store.trimCache())
+            assertEquals(setOf("recent", "active", "export"), store.load().map { it.taskId }.toSet())
+            assertEquals(false, File(dir, "old").exists())
+        } finally { root.deleteRecursively() }
+    }
+
     @Test
     fun `file task identity depends only on host and path`() {
         val first = fileDownloadTaskId("host-a", "C:\\work\\report.zip")

@@ -503,6 +503,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         "agent.enablement.v1",
         agentDialReviewFeature,
         "state.compact-bootstrap.v1",
+        "session.history.interest.v1",
         "claude.send-now.v1",
         runtimeCloseFeature,
         runtimeViewCloseFeature,

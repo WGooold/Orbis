@@ -28,6 +28,11 @@ export type HostStateFactsOptions = {
   readonly now?: () => number;
 };
 
+function catalogViewKey(hidden: readonly AgentKind[], unified: boolean, activeOnly: boolean): string | undefined {
+  const view = unified ? `codex-unified:${hiddenKey(hidden) ?? ""}` : hiddenKey(hidden);
+  return activeOnly ? `active:${view ?? ""}` : view;
+}
+
 const PUBLIC_VALUE_BYTES = 192 * 1024;
 /** A committed catalog response is the first page, not an inline directory dump. */
 const CATALOG_PAGE_VALUE_BYTES = 28 * 1024;
@@ -226,11 +231,11 @@ export class HostStateFacts {
 
   /** Pages only expose the immutable inventory attached to the currently committed catalog version. */
   // ADR-0032 §7：分页不跨 snapshotId 拼接；别为省一次重读而混版本。
-  catalogRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> & { query?: CatalogQuery } = {}, hide?: HiddenKinds, unified = false): HostCatalogRange {
+  catalogRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> & { query?: CatalogQuery } = {}, hide?: HiddenKinds, unified = false, activeOnly = false): HostCatalogRange {
     const state = this.#registry.read<HostCatalogState>(this.#scope(), "catalog");
     const full = this.#catalogInventory;
     const hidden = hiddenList(hide);
-    const inventory = full && (hidden.length || unified) ? this.#hiddenInventory(full, hidden, unified) : full;
+    const inventory = full && (hidden.length || unified || activeOnly) ? this.#hiddenInventory(full, hidden, unified, activeOnly) : full;
     const empty = (error: NonNullable<HostCatalogRange["error"]>): HostCatalogRange => ({
       modelEpoch: this.#registry.currentModelEpoch(), revision: state?.revision ?? 0, snapshotId: state?.value?.snapshotId ?? null,
       offset: 0, totalSessions: inventory?.state.totalSessions ?? 0, sessions: [], nextCursor: null, complete: false, truncated: true, error,
@@ -242,7 +247,7 @@ export class HostStateFacts {
     // The cursor is still bound to the exact request the client sent, while matching
     // uses the canonical Codex family in the negotiated one-directory projection.
     const hash = query && queryKey(query);
-    const view = unified ? `codex-unified:${hiddenKey(hidden) ?? ""}` : hiddenKey(hidden);
+    const view = catalogViewKey(hidden, unified, activeOnly);
     let offset = 0;
     if (request.cursor) {
       let cursor: unknown;
@@ -275,15 +280,16 @@ export class HostStateFacts {
   #hiddenSource?: CatalogInventory;
   readonly #hidden = new Map<string, CatalogInventory>();
   /** Each projection retains the source order and owns its own total and offsets. */
-  #hiddenInventory(inventory: CatalogInventory, hide: readonly AgentKind[], unified = false): CatalogInventory {
-    if (!hide.length && !unified) return inventory;
+  #hiddenInventory(inventory: CatalogInventory, hide: readonly AgentKind[], unified = false, activeOnly = false): CatalogInventory {
+    if (!hide.length && !unified && !activeOnly) return inventory;
     if (this.#hiddenSource !== inventory) { this.#hiddenSource = inventory; this.#hidden.clear(); }
-    const key = unified ? `codex-unified:${hiddenKey(hide) ?? ""}` : hiddenKey(hide)!;
+    const key = catalogViewKey(hide, unified, activeOnly)!;
     const cached = this.#hidden.get(key);
     if (cached) return cached;
     const visible = inventory.sessions.filter(session => !hide.includes(session.agentKind) && (!unified || !isCodexKind(session.agentKind)));
     const codex = unified ? this.#unifiedCodex : undefined;
-    const ordered = codex ? [...visible, ...codex.sessions].sort((a, b) => b.modifiedAt - a.modifiedAt || a.sessionId.localeCompare(b.sessionId)) : visible;
+    const all = codex ? [...visible, ...codex.sessions].sort((a, b) => b.modifiedAt - a.modifiedAt || a.sessionId.localeCompare(b.sessionId)) : visible;
+    const ordered = activeOnly ? all.filter(row => !row.archived) : all;
     const sessions = unified ? boundedArray(ordered.slice(0, CATALOG_INVENTORY_ENTRIES), CATALOG_INVENTORY_BYTES, rows => ({ sessions: rows })) : ordered;
     const removed = hide.reduce((n, kind) => n + Math.max(inventory.sessions.filter(row => row.agentKind === kind).length,
       inventory.state.backends.find(row => row.kind === kind)?.sessions ?? 0), 0);
@@ -297,10 +303,15 @@ export class HostStateFacts {
       providers = providers.filter(row => !isCodexKind(row.agentKind));
       if (codexProviders.size === 1) providers.push({ agentKind: "codex", provider: [...codexProviders][0]! });
     }
+    if (activeOnly) {
+      const counts = new Map<string, number>();
+      for (const row of sessions) counts.set(row.agentKind, (counts.get(row.agentKind) ?? 0) + 1);
+      for (const [i, backend] of backends.entries()) backends[i] = { ...backend, sessions: counts.get(backend.kind) ?? 0 };
+    }
     const state: CatalogInput = { ...inventory.state, backends, sessions,
       ...(providers === undefined ? {} : { currentProviders: providers }),
       truncated: inventory.state.truncated || sessions.length < ordered.length,
-      totalSessions: unified ? ordered.length : inventory.state.truncated ? Math.max(sessions.length, inventory.state.totalSessions - removed) : sessions.length };
+      totalSessions: unified || activeOnly ? ordered.length : inventory.state.truncated ? Math.max(sessions.length, inventory.state.totalSessions - removed) : sessions.length };
     const view = { ...inventory, state, sessions };
     this.#hidden.set(key, view);
     return view;
@@ -310,13 +321,14 @@ export class HostStateFacts {
    * The committed catalog value as a device without `hide` sees it: same snapshot and revision,
    * sessions/rows of that kind removed, totals and next cursor from the filtered inventory.
    */
-  hiddenCatalog(value: Record<string, unknown>, hide: HiddenKinds, unified = false): Record<string, unknown> {
+  hiddenCatalog(value: Record<string, unknown>, hide: HiddenKinds, unified = false, activeOnly = false): Record<string, unknown> {
     const inventory = this.#catalogInventory;
     const hidden = hiddenList(hide);
-    if (!hidden.length && !unified) return value;
+    if (!hidden.length && !unified && !activeOnly) return value;
     const keep = (row: unknown): boolean => {
       if (row === null || typeof row !== "object") return true;
-      const entry = row as { agentKind?: AgentKind; kind?: AgentKind };
+      const entry = row as { agentKind?: AgentKind; kind?: AgentKind; archived?: boolean };
+      if (activeOnly && entry.archived) return false;
       return !(unified && (isCodexKind(entry.agentKind) || isCodexKind(entry.kind))) && !hidden.some(kind => kind === entry.kind || kind === entry.agentKind);
     };
     const next: Record<string, unknown> = { ...value };
@@ -328,14 +340,14 @@ export class HostStateFacts {
       const sessions = Array.isArray(next.sessions) ? next.sessions.length : 0;
       return { ...next, nextCursor: null, totalSessions: sessions, truncated: value.nextCursor !== null && value.nextCursor !== undefined || value.truncated === true };
     }
-    const view = this.#hiddenInventory(inventory, hidden, unified);
-    if (unified) {
+    const view = this.#hiddenInventory(inventory, hidden, unified, activeOnly);
+    if (unified || activeOnly) {
       // Every use below replaces `sessions` with the bounded page.
       const { state } = view;
       const sessions = boundedArray(view.sessions.slice(0, 2_000), CATALOG_PAGE_VALUE_BYTES,
         rows => ({ ...state, sessions: rows, snapshotId: inventory.snapshotId }));
       return { ...value, ...state, sessions, nextCursor: sessions.length < view.sessions.length
-        ? catalogCursor(inventory.snapshotId, sessions.length, `codex-unified:${hiddenKey(hidden) ?? ""}`) : null };
+        ? catalogCursor(inventory.snapshotId, sessions.length, catalogViewKey(hidden, unified, activeOnly)) : null };
     }
     const count = Array.isArray(next.sessions) ? next.sessions.length : 0;
     return { ...next, totalSessions: view.state.totalSessions,

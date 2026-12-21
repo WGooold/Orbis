@@ -32,10 +32,10 @@ struct ArchiveLedgerTests {
         func emit(_ object: [String: Any]) async { receive?(object, "ctl"); await drain?() }
         func ready() async { await emit(["type": "device.ready", "modelEpoch": "epoch", "runtimes": []]) }
         /// 回复最近一次 `session.list`：完整目录。
-        func catalog(_ archived: [String: Bool]) async throws {
+        func catalog(_ archived: [String: Bool], kind: String = "codex") async throws {
             let request = try #require(sent.last { $0["type"] as? String == "session.list" })
             await emit(["type": "session.list.result", "requestId": request["requestId"]!, "sessions": archived.keys.sorted().map { id in
-                ["sessionId": id, "cwd": "/repo", "createdAt": 1, "modifiedAt": 1, "messageCount": 0, "agentKind": "codex", "archived": archived[id]!] as [String: Any]
+                ["sessionId": id, "cwd": "/repo", "createdAt": 1, "modifiedAt": 1, "messageCount": 0, "agentKind": kind, "archived": archived[id]!] as [String: Any]
             }])
         }
         var archiveIds: [String] { sent.filter { $0["type"] as? String == "session.archive" }.compactMap { $0["requestId"] as? String } }
@@ -57,8 +57,8 @@ struct ArchiveLedgerTests {
         let transport = Transport()
         let store: OrbisStore
         var host: HostConnection { store.activeConnection }
-        init() {
-            store = OrbisStore(secure: Storage(), transport: transport, preferences: nil)
+        init(root: URL? = nil) {
+            store = OrbisStore(secure: Storage(), transport: transport, preferences: nil, transferRoot: root)
             transport.drain = { [weak store] in await store?.waitForPendingEvents() }
         }
     }
@@ -143,6 +143,62 @@ struct ArchiveLedgerTests {
         try await transport.catalog(["s1": true, "s2": false])
         #expect(host.ledger.operations.isEmpty)
         #expect(host.errorMessage == nil)
+    }
+
+    @Test(arguments: ["receipt", "catalog", "failure", "unconfirmed", "restore", "wrongKind", "wrongCatalog"])
+    func reconnectReconcilesOnlyConfirmedArchiveHistory(outcome: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = Fixture(root: root), host = fixture.host, transport = fixture.transport
+        defer { withExtendedLifetime(fixture) {} }
+        let pairing = try #require(host.selectedHost)
+        let other = HostPairing(hostId: "host-2", hostName: "Other", hostPub: "other-key", pskRoot: pairing.pskRoot, relay: pairing.relay, lan: [])
+        let sessions = ["s1", "s2"]
+        await transport.emit(["type": "device.ready", "modelEpoch": "epoch", "runtimes": sessions.map {
+            ["runtimeId": "codex:" + $0, "name": "Test", "sessionId": $0, "agentKind": "codex", "cwd": "/repo", "status": "idle"]
+        }])
+        let restore = outcome == "restore"
+        try await transport.catalog(["s1": restore, "s2": false])
+        for id in sessions {
+            host.selectRuntime("codex:" + id)
+            let sync = try #require(transport.sent.compactMap { $0["command"] as? [String: Any] }.last { $0["type"] as? String == "session.sync" })
+            let snapshot: [String: Any] = ["type": "session.snapshot", "sessionId": id, "syncId": sync["syncId"]!,
+                "range": "preview", "mode": "replace", "selection": "snapshot", "complete": true,
+                "source": ["epoch": "source", "seq": 1, "ready": true], "cursor": ["leafId": "e1"],
+                "checkpoint": ["checkpointId": "source:1", "head": ["leafId": "e1"], "headCompleteness": "complete", "inventoryComplete": true],
+                "entries": [["entryId": "e1", "parentId": NSNull(), "type": "message", "timestamp": "2026-10-29T00:00:00Z", "data": [:]]],
+                "display": ["projectionVersion": 3, "entries": []], "live": ["complete": true, "messages": []], "rangeStatus": "complete"]
+            await transport.emit(["type": "runtime.event", "runtimeId": "codex:" + id, "sequence": 1, "event": snapshot])
+            try #require(host.cachedSessionIds.contains(id))
+            try #require(try await host.historyWorker.hasHistory(host: pairing, sessionId: id))
+            if id == "s1" {
+                let generation = UUID()
+                host.historyWorker.setGeneration(generation, host: other)
+                _ = try await host.historyWorker.ingest(host: other, sessionId: id, event: JSONSerialization.data(withJSONObject: snapshot),
+                                                        activate: true, generation: generation)
+            }
+        }
+        host.archive(try session(host, "s1"), archived: !restore)
+        let id = try #require(transport.archiveIds.last)
+        await reconnect(host, transport) // session.archive.changed was lost.
+        #expect(host.cachedSessionIds.contains("s1"))
+        if outcome == "wrongKind" { try await transport.catalog(["s1": false], kind: "pi") }
+        if outcome != "catalog" && outcome != "wrongCatalog" {
+            try await transport.answerRead(outcome == "unconfirmed" ? [:] : [id: outcome == "failure" ? "failure" : "success"])
+            // The active-only catalog need not contain the archived item. A private success suffices.
+            #expect(host.cachedSessionIds.contains("s1") == (outcome != "receipt"))
+            #expect(try await host.historyWorker.hasHistory(host: pairing, sessionId: "s1") == (outcome != "receipt"))
+        }
+        let confirmed = outcome == "receipt" || outcome == "catalog"
+        if outcome != "wrongKind" {
+            try await transport.catalog(["s1": confirmed || outcome == "wrongCatalog", "s2": true], kind: outcome == "wrongCatalog" ? "pi" : "codex")
+        }
+        #expect(host.cachedSessionIds.contains("s1") == !confirmed)
+        let persisted = try await host.historyWorker.hasHistory(host: pairing, sessionId: "s1")
+        #expect(persisted == !confirmed)
+        #expect(host.cachedSessionIds.contains("s2"))
+        #expect(try await host.historyWorker.hasHistory(host: pairing, sessionId: "s2"))
+        #expect(try await host.historyWorker.hasHistory(host: other, sessionId: "s1"))
     }
 
     @Test func batchRejectionsAfterReconnectRemainOnEachSession() async throws {

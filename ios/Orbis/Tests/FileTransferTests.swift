@@ -11,6 +11,67 @@ struct FileTransferTests {
     private func hash(_ data: Data) -> String { SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined() }
     private func root() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("orbis-transfer-test-" + UUID().uuidString) }
 
+    @Test func downloadBudgetEvictsLeastRecentlyOpenedCompletedFileOnly() async throws {
+        let path = root(); defer { try? FileManager.default.removeItem(at: path) }
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        let files = try ["recent", "old", "paused"].map { id in
+            let file = path.appendingPathComponent(id)
+            try Data([1,2]).write(to: file)
+            return FileTransfer(id: id, hostKey: FileTransfers.pairingKey(host()), hostId: "host", runtimeId: "host",
+                sessionId: nil, direction: "download", name: id, size: 2, localPath: file.path,
+                status: id == "paused" ? "paused" : "completed", lastOpened: id == "recent" ? Date() : nil)
+        }
+        try JSONEncoder().encode(files).write(to: path.appendingPathComponent("transfers.json"))
+        let store = FileTransfers(root: path, downloadBudget: 2)
+        await store.waitForPendingIO()
+        #expect(store.tasks.map(\.id) == ["recent", "paused"])
+        #expect(!FileManager.default.fileExists(atPath: path.appendingPathComponent("old").path))
+        #expect(FileManager.default.fileExists(atPath: path.appendingPathComponent("paused").path))
+    }
+
+    @Test func oversizedCompletionKeepsItselfAndTheOpenPreview() async throws {
+        let path = root(); defer { try? FileManager.default.removeItem(at: path) }
+        let store = FileTransfers(root: path, downloadBudget: 2)
+        store.send = { _ in true }
+        store.setConnection(host(), connected: true)
+        await store.waitForPendingIO()
+        func download(_ name: String, _ body: Data) async throws -> FileTransfer {
+            store.download(path: "/repo/" + name)
+            await store.waitForPendingIO()
+            let task = try #require(store.tasks.first)
+            store.consume(["type": "artifact.started", "commandId": try #require(task.commandId), "transferId": name,
+                           "artifact": ["size": body.count, "sha256": hash(body)]])
+            await store.waitForPendingIO()
+            store.consume(["type": "_artifact.chunk", "data": try ArtifactChunk(runtimeId: "host", transferId: name, offset: 0, bytes: body).encoded()])
+            await store.waitForPendingIO()
+            return try #require(store.completedLocalDownload(task.id))
+        }
+        let old = try await download("old.txt", Data([1]))
+        let preview = try await download("reading.txt", Data([2]))
+        store.openedDownload(preview.id)
+        let large = try await download("large.txt", Data([3,4,5]))
+        #expect(Set(store.tasks.map(\.id)) == [preview.id, large.id])
+        #expect(!FileManager.default.fileExists(atPath: try #require(old.localPath)))
+        #expect(try Data(contentsOf: URL(fileURLWithPath: #require(large.localPath))) == Data([3,4,5]))
+    }
+
+    @Test func downloadBudgetIncludesOnlyDiscardablePartialBytes() async throws {
+        let path = root(); defer { try? FileManager.default.removeItem(at: path) }
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        let tasks = try ["paused", "failed", "cancelled"].map { status in
+            try Data([1,2]).write(to: path.appendingPathComponent(status + ".part"))
+            return FileTransfer(id: status, hostKey: FileTransfers.pairingKey(host()), hostId: "host", runtimeId: "host",
+                sessionId: nil, direction: "download", name: status, size: 100, received: 2, status: status)
+        }
+        try JSONEncoder().encode(tasks).write(to: path.appendingPathComponent("transfers.json"))
+        let store = FileTransfers(root: path, downloadBudget: 1)
+        await store.waitForPendingIO()
+        #expect(store.tasks.map(\.id) == ["paused"])
+        for task in tasks {
+            #expect(FileManager.default.fileExists(atPath: path.appendingPathComponent(task.id + ".part").path) == (task.id == "paused"))
+        }
+    }
+
     @Test func binaryHeaderMatchesNodeAndRejectsMalformedFrames() throws {
         let frame = ArtifactChunk(runtimeId: "h", transferId: "t", offset: 258, bytes: Data([9, 8]))
         let data = try frame.encoded()

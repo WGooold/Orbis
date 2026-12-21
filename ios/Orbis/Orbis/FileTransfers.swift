@@ -134,8 +134,16 @@ struct FileTransfer: Codable, Identifiable, Equatable {
     var transferId: String?
     var commandId: String?
     var requestId: String?
+    var lastOpened: Date?
     var attached = true
     var importTarget: ExternalImportTarget?
+}
+
+private extension TransferMetadataWorker {
+    func saveTransfers(_ tasks: [FileTransfer], excluding shares: Set<String>, revision: UInt64) throws {
+        let records = tasks.filter { $0.importTarget == nil && !shares.contains($0.id) }
+        try save(JSONEncoder().encode(records), revision: revision)
+    }
 }
 
 @MainActor
@@ -218,7 +226,9 @@ final class FileTransfers: ObservableObject {
     }
 
 
-    init(root: URL, pairing: HostPairing? = nil) {
+    private let downloadBudget: Int64
+    init(root: URL, pairing: HostPairing? = nil, downloadBudget: Int64 = 512 * 1024 * 1024) {
+        self.downloadBudget = downloadBudget
         self.root = root
         manifest = root.appendingPathComponent(pairing.map { "transfers-" + Self.pairingKey($0) + ".json" } ?? "transfers.json")
         metadataWorker = TransferMetadataWorker(file: manifest)
@@ -237,6 +247,7 @@ final class FileTransfers: ObservableObject {
                     return item
                 }
                 if !discarded.isEmpty { self.save() }
+                self.trimDownloads()
             } catch { self?.error = L10n.tr("无法读取传输记录：{0}", error.localizedDescription) }
         }
     }
@@ -284,6 +295,34 @@ final class FileTransfers: ObservableObject {
         guard let task = currentTasks.first(where: { $0.id == id && $0.direction == "download" && $0.status == "completed" }),
               let path = task.localPath, URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL else { return nil }
         return task
+    }
+    private var previewedDownload: String?
+    func openedDownload(_ id: String?) {
+        previewedDownload = id
+        guard let id, let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        tasks[index].lastOpened = Date()
+        save(taskId: id)
+    }
+    private func trimDownloads(protecting completed: String? = nil) {
+        let files = tasks.filter {
+            $0.direction == "download" && shareDestinations[$0.id] == nil &&
+                ($0.status == "completed" || $0.status == "failed" || $0.status == "cancelled")
+        }
+        func bytes(_ task: FileTransfer) -> Int64 { task.status == "completed" ? task.size : task.received }
+        var total = files.reduce(Int64(0)) { $0 + bytes($1) }
+        guard total > downloadBudget else { return }
+        var expired: [FileTransfer] = []
+        for task in files.reversed().sorted(by: { ($0.lastOpened ?? .distantPast) < ($1.lastOpened ?? .distantPast) }) {
+            if total <= downloadBudget { break }
+            if task.id == completed || task.id == previewedDownload || bytes(task) == 0 { continue }
+            expired.append(task)
+            total -= bytes(task)
+        }
+        guard !expired.isEmpty else { return }
+        let ids = Set(expired.map(\.id))
+        tasks.removeAll { ids.contains($0.id) }
+        for task in expired { removeFiles(task) }
+        save()
     }
     /// Only the transfer worker's staged copy can be previewed, never a picker
     /// URL, import source, remote path, or an upload from a different session.
@@ -722,6 +761,8 @@ final class FileTransfers: ObservableObject {
                     let cleanup = TransferDiskWorker(file: destination), token = UUID(); cleanup.setGeneration(token); try? await cleanup.remove(generation: token); return
                 }
                 self.tasks[index].localPath = snapshot.path; self.tasks[index].status = "completed"
+                self.tasks[index].lastOpened = Date()
+                if self.shareDestinations[id] == nil { self.trimDownloads(protecting: id) }
                 if task.hostKey == self.hostKey, let transfer = task.transferId { _ = self.send(["type": "artifact.done", "protocolVersion": orbisProtocolVersion, "transferId": transfer]) }
                 self.save(taskId: id)
             } catch { if let self, self.current(id, generation: generation) != nil { self.fail(id, error.localizedDescription) } }
@@ -748,7 +789,7 @@ final class FileTransfers: ObservableObject {
         let revision = metadataRevision, metadata = metadataWorker
         enqueueIO { [self] in
             await self.bootstrap?.value
-            do { _ = try await metadata.save(JSONEncoder().encode(self.tasks.filter { $0.importTarget == nil && self.shareDestinations[$0.id] == nil }), revision: revision) }
+            do { try await metadata.saveTransfers(self.tasks, excluding: Set(self.shareDestinations.keys), revision: revision) }
             catch { self.error = L10n.tr("无法保存传输进度：{0}", error.localizedDescription) }
         }
     }

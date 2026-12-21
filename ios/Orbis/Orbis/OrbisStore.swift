@@ -394,7 +394,13 @@ final class HostConnection: ObservableObject {
     }
 
     @Published private(set) var selectedHostId: String?
-    @Published private(set) var runtimes: [RuntimeSummary] = [] { didSet { runtimeIndex = Dictionary(runtimes.map { ($0.runtimeId, $0) }, uniquingKeysWith: { _, last in last }); markHomeMetadataChanged(); directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 } }
+    @Published private(set) var runtimes: [RuntimeSummary] = [] {
+        didSet {
+            runtimeIndex = Dictionary(runtimes.map { ($0.runtimeId, $0) }, uniquingKeysWith: { _, last in last })
+            refreshOpenedHistory()
+            markHomeMetadataChanged(); directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1
+        }
+    }
     @Published private(set) var sessions: [SessionSummary] = [] {
         didSet { markHomeMetadataChanged(); directoryInputRevision &+= 1; directoryMetadataRevision &+= 1; directoryViewRevision &+= 1 }
     }
@@ -405,7 +411,15 @@ final class HostConnection: ObservableObject {
     private var sessionCatalogTaskID = UUID()
     private var runtimeIndex: [String: RuntimeSummary] = [:]
     @Published private(set) var messages: [ChatMessage] = [] { didSet { scheduleTranscript() } }
-    @Published private(set) var selectedRuntimeId: String? { didSet { directoryViewRevision &+= 1; notificationCleanupChanged.send() } }
+    @Published private(set) var selectedRuntimeId: String? {
+        didSet {
+            directoryViewRevision &+= 1; notificationCleanupChanged.send()
+            refreshOpenedHistory()
+        }
+    }
+    private func refreshOpenedHistory() {
+        if let host = selectedHost { historyWorker.setOpened(host: host, sessionId: selectedRuntime?.directorySessionId) }
+    }
     var didChangeRuntimeSelection: (() -> Void)?
     @Published private(set) var connection: ConnectionState = .offline { didSet { markHomeMetadataChanged(); directoryViewRevision &+= 1; notificationCleanupChanged.send() } }
     @Published private(set) var activePath: String? { didSet { homeViewRevision &+= 1 } }
@@ -780,7 +794,7 @@ final class HostConnection: ObservableObject {
         var spawnModeOverride: String? = nil
         var codexLaunchMode: CodexLaunchMode? = nil
     }
-    @Published private(set) var launching: LaunchState?
+    @Published private(set) var launching: LaunchState? { didSet { refreshOpenedHistory() } }
     @Published private var backgroundLaunches: [String: LaunchState] = [:]
     /// Cold recovery can restore a launch page only until the user chooses where to go.
     private var allowAutomaticLaunchSelection = true
@@ -1008,7 +1022,6 @@ final class HostConnection: ObservableObject {
     }
     @Published private(set) var selectedBotId: String = "default"
     private var botSnapshotsById: [String: HostBotSnapshotUi] = [:]
-    private var prefetchedBotSnapshotIds: Set<String> = []
     func hasConfirmedBaseline(_ runtimeId: String) -> Bool { appliedBaselines[runtimeId] != nil }
     // This HostConnection belongs to one pairing. Never use this hint to authorize operations.
     private(set) var lastConfirmedBotAvailability: Bool?
@@ -1501,7 +1514,7 @@ final class HostConnection: ObservableObject {
     private let downloadBrowserPaths: DownloadBrowserPathStore
     let historyWorker: SessionHistoryWorker
     @Published private(set) var cachedSessionIds: Set<String> = []
-    @Published private(set) var selectedOfflineSession: SessionSummary? { didSet { notificationCleanupChanged.send() } }
+    @Published private(set) var selectedOfflineSession: SessionSummary? { didSet { refreshOpenedHistory(); notificationCleanupChanged.send() } }
     @Published private(set) var cachedHistoryOptions: [RuntimeOption] = []
     @Published private(set) var turnTimings: [String: SessionTurnTiming] = [:] { didSet { scheduleTranscript() } }
     @Published private(set) var chatTranscript = ChatTranscript.empty
@@ -2129,7 +2142,6 @@ final class HostConnection: ObservableObject {
                 self.runtimeEventSequences = [:]
                 self.sourcePositions = [:]
                 self.appliedBaselines = [:]
-                self.prefetchedBotSnapshotIds = []
                 self.clearSyncs()
             }
             // Transient reconnect errors stay in the connection indicator.
@@ -2144,7 +2156,7 @@ final class HostConnection: ObservableObject {
         guard runtimes.contains(where: { $0.runtimeId == runtimeId }) else { return }
         stopFollowingLaunch()
         if selectedRuntimeId != runtimeId { transfers.browserPreview.close(); toolContent.close(); turnFileChanges.closeViewer() }
-        selectedRuntimeId = runtimeId; selectedOfflineSession = nil; cachedHistoryOptions = []
+        selectedOfflineSession = nil; selectedRuntimeId = runtimeId; cachedHistoryOptions = []
         cancelForegroundReads(except: runtimeId)
         if let runtime = selectedRuntime { seedCachedHistory(runtime) }
         publishMessages()
@@ -2866,7 +2878,7 @@ final class HostConnection: ObservableObject {
         cancelPendingWork()
         if !connected { clearSyncs(); sourcePositions = [:]; appliedBaselines = [:] }
         if let host = selectedHost {
-            if connected { historyWorker.setGeneration(historyGeneration, host: host); loadCachedIndex(host) }
+            if connected { historyWorker.setGeneration(historyGeneration, host: host); refreshOpenedHistory(); loadCachedIndex(host) }
             else { historyWorker.invalidate(host: host) }
         }
     }
@@ -3710,7 +3722,14 @@ final class HostConnection: ObservableObject {
             let domain = (message["domains"] as? [[String: Any]])?.first { $0["domain"] as? String == "operations" }
             receipts = OperationKinds.deviceReceipts(domain?["value"])
         }
+        let pending = ledger.operations
         handleLedger(ledger.deviceReceipts(receipts, connection: ledger.connection, now: Date()))
+        // A private success confirms the native archive even if the active catalog omits it.
+        for op in pending where !op.succeeded {
+            if case .archive(let id, let kind, true) = op.payload, ledger.operation(op.opId)?.succeeded == true {
+                clearArchivedHistory(id, agentKind: kind)
+            }
+        }
         let domains = Set(ledger.operations.flatMap(\.basis.keys)).intersection(ledgerFresh)
         for domain in domains.sorted() {
             ledgerAuthority(domain, read: read, complete: ledgerDomainComplete(domain))
@@ -3763,7 +3782,12 @@ final class HostConnection: ObservableObject {
                     else if case .respond(let runtimeId, let requestId, _) = op.payload { setInteractionResponseError(text, runtimeId: runtimeId, requestId: requestId) } }
                 if OperationKinds.removesOnRejection(op) { ledger.remove(op.opId) }
             case .verify: verify = true
-            case .landed(let op): showInteractionOutcome(op); configSettled(op)
+            case .landed(let op):
+                // Catalog-first confirmation. A prior success already cleared the cache.
+                if !op.succeeded, case .archive(let id, let kind, true) = op.payload {
+                    clearArchivedHistory(id, agentKind: kind)
+                }
+                showInteractionOutcome(op); configSettled(op)
             case .ready: readySends = true
             case .unconfirmed(let op):
                 if case .launch(let id, _) = op.payload, var current = launch(id) {
@@ -4330,7 +4354,7 @@ final class HostConnection: ObservableObject {
 
     private func refreshSessions() {
         hostState.refresh(["catalog", "providers", "backends"])
-        guard !modelCatalogReceived else { return }
+        guard !modelCatalogReceived, !hostState.supportsCatalogScope else { return }
         let id = UUID().uuidString
         sessionListRequest = id
         if !transport.send(["type": "session.list", "protocolVersion": orbisProtocolVersion, "requestId": id]) { sessionListRequest = nil }
@@ -4580,6 +4604,7 @@ final class HostConnection: ObservableObject {
             // OpenClaw's echo is independent of Gateway readiness. The old Host
             // continues to signal Desktop acceptance with the presence of its status key.
             let features = Set(message["hostFeatures"] as? [String] ?? [])
+            hostState.supportsCatalogScope = features.contains("session.catalog.scope.v1")
             if channel == "ctl", let host = selectedHost, message["deviceId"] as? String == host.relay.deviceId {
                 transfers.browserPreview.authenticated(host: host.hostId, supportsWeb: features.contains(ChatFilePreview.webFeature),
                     supportsNative: features.contains(ChatFilePreview.nativeFeature))
@@ -4881,6 +4906,9 @@ final class HostConnection: ObservableObject {
                 }
             }
         case "session.archive.changed":
+            if message["archived"] as? Bool == true, let id = message["sessionId"] as? String, let kind = message["agentKind"] as? String {
+                clearArchivedHistory(id, agentKind: kind)
+            }
             // 同一 requestId 的变更通知即这次归档的成功回执（ADR-0049 §7.5）。
             if let requestId = message["requestId"] as? String, ledger.operation(requestId) != nil {
                 handleLedger(ledger.receipt(requestId, connection: ledger.connection, .succeeded, now: Date()))
@@ -4934,7 +4962,6 @@ final class HostConnection: ObservableObject {
                 } else {
                     botSnapshotsById[parsed.botId] = parsed
                 }
-                prefetchedBotSnapshotIds.insert(parsed.botId)
                 let fleetKnowsSelection = parsed.bots.contains(where: { $0.id == selectedBotId }) ||
                     (botSnapshot?.bots.contains(where: { $0.id == selectedBotId }) == true)
                 if var cur = botSnapshot, parsed.botId != selectedBotId, fleetKnowsSelection {
@@ -4953,7 +4980,6 @@ final class HostConnection: ObservableObject {
                     cur.managedSessionIds = cur.managedSessionIds.union(parsed.managedSessionIds)
                     botSnapshotsById[cur.botId] = cur
                     botSnapshot = cur
-                    prefetchFleetBotsIfNeeded()
                     return
                 }
                 let prev = botSnapshot
@@ -4990,7 +5016,6 @@ final class HostConnection: ObservableObject {
                     // The first definitive negative snapshot releases the deferred Classic restore.
                     selectRuntime(id)
                 }
-                prefetchFleetBotsIfNeeded()
             }
         case "host.bot.result":
             guard channel != nil else { return }
@@ -5025,9 +5050,7 @@ final class HostConnection: ObservableObject {
             let mergedSnapshot = snapDict.flatMap { parseHostBotSnapshotPreservingEngines($0, fallback: previousBot) }
             if !isOpen, let merged = mergedSnapshot, merged.botId != selectedBotId, !matchesPendingRequest {
                 botSnapshotsById[merged.botId] = merged
-                prefetchedBotSnapshotIds.insert(merged.botId)
                 mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
-                prefetchFleetBotsIfNeeded()
                 return
             }
             if reqId == botPendingRequestId || botPendingRequestId == nil {
@@ -5052,7 +5075,6 @@ final class HostConnection: ObservableObject {
             botResultSequence &+= 1
             if let merged = mergedSnapshot {
                 botSnapshotsById[merged.botId] = merged
-                prefetchedBotSnapshotIds.insert(merged.botId)
                 if status == "error" && merged.botId != selectedBotId {
                     mergeFleetBotFields(from: merged, hasExplicitEngines: hasExplicitEngines)
                 } else {
@@ -5096,7 +5118,6 @@ final class HostConnection: ObservableObject {
             if let actRid = act?.runtimeId, !actRid.isEmpty, selectedRuntimeId != actRid {
                 selectRuntime(actRid)
             }
-            prefetchFleetBotsIfNeeded()
         case "host.resources.snapshot":
             guard channel != nil else { return }
             resourcesLoading = false
@@ -5834,6 +5855,34 @@ final class HostConnection: ObservableObject {
         } else { historyErrors[runtimeId] = FeedbackText.reason(message) }
     }
 
+    var didEvictHistory: (([String: [String]]) -> Void)?
+    func forgetEvictedHistory(_ evicted: [String: [String]]) {
+        guard let host = selectedHost, let ids = evicted[hostKeyPrefix(host)] else { return }
+        for id in ids { forgetCachedHistory(id) }
+    }
+
+    private func clearArchivedHistory(_ id: String, agentKind: String) {
+        guard let host = selectedHost, !agentKind.isEmpty else { return }
+        if let kind = sessionIndex[id]?.agentKind, kind != agentKind { return }
+        for runtime in runtimes where runtime.directorySessionId == id {
+            // Unified desktop runtimes use the Codex catalog identity, not their launch mode.
+            guard let kind = runtime.agentKind else { continue }
+            let catalogKind = runtime.codexCatalogId != nil && kind == "codexDesktop" ? "codex" : kind
+            if catalogKind != agentKind { return }
+        }
+        forgetCachedHistory(id)
+        runAsyncTransaction { [historyWorker] in try? await historyWorker.remove(host: host, sessionId: id) }
+    }
+
+    private func forgetCachedHistory(_ storageId: String) {
+        cachedSessionIds.remove(storageId)
+        graphs[storageId] = nil
+        timingsBySession[storageId] = nil
+        for runtime in runtimes where runtime.directorySessionId == storageId {
+            appliedBaselines[runtime.runtimeId] = nil
+        }
+    }
+
     private func commitHistory(_ event: [String: Any], runtime: RuntimeSummary, activate: Bool, rawEnvelope: Data?) async -> SessionHistoryCommit? {
         guard let host = selectedHost, let sessionId = runtime.sessionId,
               let data = rawEnvelope ?? (try? JSONSerialization.data(withJSONObject: event)) else { return nil }
@@ -5844,6 +5893,10 @@ final class HostConnection: ObservableObject {
         do {
             let committed = try await historyWorker.ingest(host: host, sessionId: sessionId, cacheId: runtime.codexCatalogId, event: data, wrapped: rawEnvelope != nil,
                 activate: activate, generation: generation, lease: lease, expectedEpoch: activate ? nil : sourcePositions[runtime.runtimeId]?.epoch, limit: 256)
+            if !committed.evictedSessions.isEmpty {
+                if let didEvictHistory { didEvictHistory(committed.evictedSessions) }
+                else { forgetEvictedHistory(committed.evictedSessions) }
+            }
             let incomingIds = ((event["display"] as? [String: Any])?["entries"] as? [[String: Any]] ?? []).compactMap { $0["entryId"] as? String }
             let displayedIds = Array(displayMessageIds[runtime.runtimeId]?.keys ?? Dictionary<String, String>().keys)
             let excluded = try await historyWorker.excludedDisplayEntries(host: host, sessionId: runtime.codexCatalogId ?? sessionId, entryIds: displayedIds + incomingIds)
@@ -6853,39 +6906,6 @@ final class HostConnection: ObservableObject {
         }
         if !transport.send(buildHostBotReadMessage(protocolVersion: orbisProtocolVersion, requestId: id, botId: target)) {
             failInitialBotRead(id, detail: L10n.tr("唤醒 Bot 请求未发送，请重试"))
-        }
-    }
-
-    private func prefetchBackgroundBotPreview(_ runtime: RuntimeSummary) {
-        guard connection == .secured,
-              runtime.runtimeId != selectedRuntimeId,
-              let sessionId = runtime.sessionId, !sessionId.isEmpty,
-              appliedBaselines[runtime.runtimeId] == nil,
-              !pendingSyncs.values.contains(where: { $0.runtimeId == runtime.runtimeId && !$0.exhausted }),
-              let owner = readOwner(runtime),
-              let operation = sessionReads.begin(kind: .prefetch, owner: owner, targetLeafId: nil).operationId else { return }
-        seedCachedHistory(runtime)
-        let syncId = UUID().uuidString
-        let commandId = "session-sync:" + UUID().uuidString
-        let command: [String: Any] = [
-            "type": "session.sync",
-            "sessionId": sessionId,
-            "syncId": syncId,
-            "range": "preview",
-            "maxEntries": 30,
-        ]
-        startSync(syncId, runtime: runtime, commandId: commandId, range: "preview", boundary: nil, leaf: nil, command: command, known: nil, readId: operation)
-    }
-
-    private func prefetchFleetBotsIfNeeded() {
-        guard connection == .secured, supportsHostBot, let snap = botSnapshot else { return }
-        prefetchedBotSnapshotIds.insert(snap.botId)
-        for bot in snap.bots where !bot.id.isEmpty && !prefetchedBotSnapshotIds.contains(bot.id) {
-            prefetchedBotSnapshotIds.insert(bot.id)
-            refreshHostBot(botId: bot.id)
-        }
-        for rt in runtimes where isAnyBotMainRuntime(rt, snapshot: snap) {
-            prefetchBackgroundBotPreview(rt)
         }
     }
 
