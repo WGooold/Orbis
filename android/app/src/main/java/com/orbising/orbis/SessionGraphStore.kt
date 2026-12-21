@@ -16,6 +16,18 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
+/** Candidates are in SQLite access order. A just-committed batch must remain
+ * readable until its consumer has materialized the bounded page. */
+internal fun evictOldestHistory(oldest: List<String>, opened: String?, written: String, removeAndCheckBudget: (String) -> Boolean): List<String> {
+    val evicted = mutableListOf<String>()
+    for (id in oldest) {
+        if (id == written || id == opened) continue
+        evicted += id
+        if (removeAndCheckBudget(id)) break
+    }
+    return evicted
+}
+
 class SessionGraphStoreException(message: String) : IllegalStateException(message)
 
 /**
@@ -45,12 +57,34 @@ class SessionGraphStore(
     context: Context,
     private val json: Json = Json { ignoreUnknownKeys = true },
     directoryName: String = "session-tree-store",
+    private val maxBytes: Long = 256L * 1024 * 1024,
 ) {
     private val appContext = context.applicationContext
     private val directory = File(appContext.filesDir, directoryName).also {
         require(directoryName.isNotBlank() && '/' !in directoryName && '\\' !in directoryName)
     }
     private val databases = mutableMapOf<String, GraphDatabase>()
+    private val evictions = mutableMapOf<String, MutableSet<String>>()
+
+    private val opened = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    @Synchronized
+    fun takeEvictions(device: DeviceCredential): Set<String> = evictions.remove(cacheIdentity(device)).orEmpty()
+
+    // Selection must never wait for the synchronized SQLite writer.
+    fun setOpened(device: DeviceCredential, sessionId: String?): Boolean {
+        val identity = cacheIdentity(device)
+        val previous = if (sessionId == null) opened.remove(identity) else opened.put(identity, sessionId)
+        return previous != sessionId
+    }
+
+    @Synchronized
+    fun touch(device: DeviceCredential, sessionId: String) {
+        // A page can be reopened from RAM; refresh the LRU even when no branch read is needed.
+        database(device).writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO session_access SELECT session_id FROM session_access WHERE session_id = ?", arrayOf(sessionId),
+        )
+    }
 
     // ADR-0025 §2：同版本可覆盖（revert/原生更正靠它修复）；只拦更旧版本，别改成「同版本即冲突」。
     @Synchronized
@@ -188,8 +222,11 @@ class SessionGraphStore(
                 "SELECT entry_id FROM session_entries WHERE session_id = ? AND parent_id IS NULL", arrayOf(sessionId),
             ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } } else received.keys
             promoteCoverage(database, sessionId, coverageIds, leafId)
+            database.execSQL("INSERT OR IGNORE INTO session_access VALUES(?)", arrayOf(sessionId))
+            val evicted = trim(database, device, sessionId)
             if (writeGuard?.invoke() == false) throw SessionGraphStoreException(STALE_SESSION_GRAPH_WRITE)
             database.setTransactionSuccessful()
+            if (evicted.isNotEmpty()) evictions.getOrPut(cacheIdentity(device)) { mutableSetOf() }.addAll(evicted)
         } catch (error: IllegalArgumentException) {
             throw SessionGraphStoreException(error.message ?: "invalid_session_entries")
         } finally {
@@ -212,6 +249,7 @@ class SessionGraphStore(
     ): SessionGraphRange {
         val range = readBranchEntries(device, sessionId, leafId, startEntryId, maxEntries, beforeEntryId)
         if (range.entries.isEmpty()) return range
+        touch(device, sessionId)
         // 本地读取把这段范围的显示结果一并带出来：范围与解释同源，调用方不必再问一次盘。
         val display = readCommittedDisplay(device, sessionId, range.entries.map(SessionGraphEntry::entryId))
         return range.copy(
@@ -389,6 +427,27 @@ class SessionGraphStore(
         }
     }
 
+    private fun deleteSession(database: SQLiteDatabase, sessionId: String) {
+        for (table in listOf("session_entries", "session_cursors", "session_turn_timings", "session_sync_progress",
+            "session_legacy_entries", "session_display_entries", "session_display_windows", "codex_canonical_rebuilds",
+            "session_cache_epochs", "session_access")) {
+            database.delete(table, "session_id = ?", arrayOf(sessionId))
+        }
+    }
+
+    private fun trim(db: SQLiteDatabase, device: DeviceCredential, written: String): List<String> {
+        fun pages(pragma: String) = android.database.DatabaseUtils.longForQuery(db, "PRAGMA $pragma", null)
+        fun overBudget() = (pages("page_count") - pages("freelist_count")) * db.pageSize > maxBytes
+        if (!overBudget()) return emptyList()
+        val oldest = db.rawQuery("SELECT session_id FROM session_access ORDER BY rowid", null).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+        }
+        return evictOldestHistory(oldest, opened[cacheIdentity(device)], written) { id ->
+            deleteSession(db, id)
+            !overBudget()
+        }
+    }
+
     /** Explicit local cache removal only; a failed synchronization must never call this. */
     @Synchronized
     fun clearSession(device: DeviceCredential, sessionId: String) {
@@ -396,15 +455,7 @@ class SessionGraphStore(
         val database = database(device).writableDatabase
         database.beginTransaction()
         try {
-            database.delete("session_entries", "session_id = ?", arrayOf(sessionId))
-            database.delete("session_cursors", "session_id = ?", arrayOf(sessionId))
-            database.delete("session_turn_timings", "session_id = ?", arrayOf(sessionId))
-            database.delete("session_sync_progress", "session_id = ?", arrayOf(sessionId))
-            database.delete("session_legacy_entries", "session_id = ?", arrayOf(sessionId))
-            database.delete("session_display_entries", "session_id = ?", arrayOf(sessionId))
-            database.delete("session_display_windows", "session_id = ?", arrayOf(sessionId))
-            database.delete("codex_canonical_rebuilds", "session_id = ?", arrayOf(sessionId))
-            database.delete("session_cache_epochs", "session_id = ?", arrayOf(sessionId))
+            deleteSession(database, sessionId)
             database.setTransactionSuccessful()
         } finally {
             database.endTransaction()
@@ -791,6 +842,8 @@ class SessionGraphStore(
 
     @Synchronized
     fun clear() {
+        opened.clear()
+        evictions.clear()
         close()
         directory.listFiles()?.forEach(File::delete)
     }
@@ -799,6 +852,8 @@ class SessionGraphStore(
     @Synchronized
     fun clearDevice(device: DeviceCredential) {
         val identity = cacheIdentity(device)
+        opened.remove(identity)
+        evictions.remove(identity)
         databases.remove(identity)?.close()
         File(directory, "$identity.db").delete()
         File(directory, "$identity.db-wal").delete()
@@ -892,6 +947,7 @@ class SessionGraphStore(
         name: String,
     ) : SQLiteOpenHelper(context, name, null, DATABASE_VERSION) {
         override fun onCreate(database: SQLiteDatabase) {
+            database.execSQL("CREATE TABLE session_access(session_id TEXT PRIMARY KEY)")
             database.execSQL(
                 """
                 CREATE TABLE session_entries(
@@ -1009,6 +1065,16 @@ class SessionGraphStore(
                 // v8 之前没有显示投影：旧库直接留空，下一次同步会带上显示结果。
                 createDisplayTables(database)
             }
+            if (oldVersion < 9) {
+                database.execSQL("CREATE TABLE session_access(session_id TEXT PRIMARY KEY)")
+                // Seed the old database once, oldest known cursor first. No payload scan on live patches.
+                database.execSQL("""INSERT INTO session_access
+                    SELECT s.session_id FROM (SELECT session_id FROM session_entries UNION SELECT session_id FROM session_cursors
+                    UNION SELECT session_id FROM session_cache_epochs UNION SELECT session_id FROM session_display_windows
+                    UNION SELECT session_id FROM session_turn_timings UNION SELECT session_id FROM codex_canonical_rebuilds
+                    UNION SELECT session_id FROM session_legacy_entries) s
+                    LEFT JOIN session_cursors c USING(session_id) ORDER BY c.updated_at""")
+            }
         }
 
         private fun createCacheEpochTable(database: SQLiteDatabase) {
@@ -1051,7 +1117,7 @@ class SessionGraphStore(
     }
 
     private companion object {
-        const val DATABASE_VERSION = 8
+        const val DATABASE_VERSION = 9
         const val DEFAULT_MAX_ENTRIES = 2_000
         const val MAX_TRAVERSAL_ENTRIES = 100_000
         const val MAX_TITLE_SCAN_ENTRIES = 2_000

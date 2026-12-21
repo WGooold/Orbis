@@ -54,6 +54,22 @@ struct HostStateTests {
         #expect(state.domains["identity"]?.value["name"].string == "Old Host")
     }
 
+    @Test func activeCatalogScopeRequiresNegotiationAndOnlyRecentSummariesPersist() async throws {
+        let (state, sent) = setup()
+        #expect(sent.last["includeArchived"] == nil)
+        state.supportsCatalogScope = true
+        state.refresh(force: true)
+        #expect(sent.last["includeArchived"] as? Bool == false)
+        let name = UUID().uuidString, preferences = try #require(UserDefaults(suiteName: name))
+        defer { preferences.removePersistentDomain(forName: name) }
+        let worker = HostLocalIO()
+        let rows = (0...1000).map { SessionSummary(sessionId: "s\($0)", cwd: "/repo", firstMessage: String(repeating: "x", count: 4000),
+            createdAt: 0, modifiedAt: Int64($0), messageCount: 1) }
+        await worker.saveCatalog(rows, key: "test", preferences: preferences)
+        let cached = await worker.loadCatalog(key: "test", preferences: preferences)
+        #expect(cached.count == 1000 && cached.first?.sessionId == "s1000" && cached.first?.firstMessage?.count == 200)
+    }
+
     @Test func homeInterestDoesNotRetainClosedManagementViews() async {
         let state = HostState(), sent = Sent()
         state.send = { sent.values.append($0); return true }

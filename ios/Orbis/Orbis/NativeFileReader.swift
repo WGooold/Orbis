@@ -703,6 +703,9 @@ struct DownloadedFilePage: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .onAppear { transfers?.openedDownload(current?.id) }
+        .onChange(of: current?.id) { _, id in transfers?.openedDownload(id) }
+        .onDisappear { transfers?.openedDownload(nil) }
         .orbisBackPriority("downloaded-file-history", active: !historyStack.isEmpty) {
             handleBack()
         }

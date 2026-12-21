@@ -10,6 +10,15 @@ import kotlinx.serialization.json.jsonObject
 /** FT-G03: prevent sticky broad subscriptions after a view closes, including a
  * close within the ordinary refresh throttle; independent owners remain active. */
 class ModelInterestsTest {
+    @Test fun `settled home subscriptions survive foreground ticks but incomplete reads retry`() {
+        val home = AgentStateRead("key", "agent", HOME_AGENT_MODEL_DOMAINS.toSet(), sentAt = 0)
+        val settled = home.copy(pendingDomains = emptySet())
+        assertTrue(settled.matchesInterest(HOME_AGENT_MODEL_DOMAINS, 60_000))
+        assertFalse(home.matchesInterest(HOME_AGENT_MODEL_DOMAINS, 15_000))
+        assertFalse(settled.matchesInterest(HOME_AGENT_MODEL_DOMAINS + CHAT_AGENT_MODEL_DOMAINS, 1))
+        assertTrue(home.domains.containsAll(listOf("identity", "execution", "interactions", "capabilities")))
+    }
+
     // SC-06: periodic demand must not replace the original catalog read during its
     // one-retry window; settled reads return to the ordinary refresh throttle.
     @Test fun `pending catalog version reads merge through the original deadline`() {

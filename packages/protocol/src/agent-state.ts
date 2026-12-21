@@ -286,6 +286,7 @@ export const AgentCatalogSessionSchema = z.strictObject({
   // An empty name is an explicit clear marker only for Agent sources whose
   // native catalog can distinguish clear from omission; omission is unknown.
   sessionId: identity, name: z.string().max(256).optional(), cwd: z.string().max(4096),
+  // Accept previously released Hosts; new writers use a 200-character directory hint.
   firstMessage: z.string().max(4_000).optional(), createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   modifiedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER), messageCount: z.number().int().nonnegative().max(100_000),
   agentKind: AgentKindSchema, hostname: z.string().min(1).max(256), archived: z.boolean().optional(),
@@ -539,6 +540,8 @@ export const AgentStateRequestSchema = z.strictObject({
   /** 只读这些领域；缺省表示该作用域里当前存在的全部。 */
   domains: z.array(z.string().min(1).max(64)).max(32).optional(),
   subscribe: z.boolean().optional(),
+  /** Only sent for host/catalog after session.catalog.scope.v1; omission preserves the legacy inventory. */
+  includeArchived: z.boolean().optional(),
   known: z.array(z.strictObject({ domain: z.string().min(1).max(64), modelEpoch: identity, revision: DomainRevisionSchema })).max(32).optional(),
 });
 export type AgentStateRequest = z.infer<typeof AgentStateRequestSchema>;

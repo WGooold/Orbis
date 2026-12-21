@@ -49,3 +49,10 @@ internal fun RemoteState.afterSessionCacheRebuild(sessionId: String, storageId: 
         sessions = sessions[storageId]?.let { sessions + (storageId to it.copy(hasHistoryCache = false)) } ?: sessions,
     )
 }
+
+/** Forget only the durable baseline. Live state and pending interactions still belong to the runtime. */
+internal fun RemoteState.withoutCachedHistory(ids: Set<String>): RemoteState {
+    if (ids.isEmpty()) return this
+    val updates = ids.mapNotNull { id -> sessions[id]?.let { id to it.copy(hasHistoryCache = false) } }
+    return copy(sessionGraphs = sessionGraphs - ids, sessions = sessions + updates)
+}

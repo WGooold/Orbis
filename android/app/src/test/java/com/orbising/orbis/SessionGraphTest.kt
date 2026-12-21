@@ -10,6 +10,32 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SessionGraphTest {
+    @Test fun `archive eviction requires the matching agent or a missing catalog entry`() {
+        val message = kotlinx.serialization.json.Json.parseToJsonElement(
+            """{"type":"session.archive.changed","agentKind":"pi","sessionId":"same","archived":true}""",
+        ) as kotlinx.serialization.json.JsonObject
+        val other = RemoteState(sessions = mapOf("same" to SessionCatalogEntry("same", agentKind = "codex", hasHistoryCache = true)))
+        assertEquals(null, other.archiveSessionId(message))
+        assertEquals(other, RelayReducer().reduce(other, message.toString(), channel = "ctl"))
+        assertEquals("same", RemoteState().archiveSessionId(message))
+        val matching = other.copy(sessions = mapOf("same" to SessionCatalogEntry("same", agentKind = "pi")))
+        assertEquals("same", matching.archiveSessionId(message))
+    }
+
+    @Test fun `LRU releases the oldest closed history until under budget and archive drops only its cache`() {
+        val removed = evictOldestHistory(listOf("open", "old", "written", "recent", "new"), "open", "written") { it == "recent" }
+        assertEquals(listOf("old", "recent"), removed)
+        val state = RemoteState(sessions = listOf("old", "new").associateWith { SessionCatalogEntry(it, hasHistoryCache = true) },
+            sessionGraphs = listOf("old", "new").associateWith { SessionGraph(it) })
+        val reducer = RelayReducer()
+        val restored = reducer.reduce(state, """{"type":"session.archive.changed","agentKind":"pi","sessionId":"old","archived":false}""", channel = "ctl")
+        assertEquals(state.sessionGraphs, restored.sessionGraphs)
+        val after = reducer.reduce(restored, """{"type":"session.archive.changed","agentKind":"pi","sessionId":"old","archived":true}""", channel = "ctl")
+        assertEquals(setOf("new"), after.sessionGraphs.keys)
+        assertEquals(false, after.sessions["old"]?.hasHistoryCache)
+        assertEquals(true, after.sessions["new"]?.hasHistoryCache)
+    }
+
     private fun entry(id: String, parentId: String?, role: String = "user", text: String = id) = SessionGraphEntry(
         entryId = id,
         parentId = parentId,

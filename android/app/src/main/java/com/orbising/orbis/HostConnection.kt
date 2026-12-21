@@ -797,6 +797,7 @@ internal class HostConnection(
             // Hydrate before connecting so a late disk result cannot overwrite a live catalog.
             // Cancellation/shutdown must also prevent a slow read from opening a new socket.
             val restored = loadHostCache {
+                artifactDownloadStore.trimCache()
                 val cached = RemoteState(hostId = pairing.hostId,
                     sessions = sessionCatalogStore.load(device, pairing.hostId).associateBy(SessionCatalogEntry::sessionId),
                     lastDownloadBrowserPath = stores.downloadBrowserPaths.load(hostId),
@@ -883,6 +884,7 @@ internal class HostConnection(
     // 这些消息是设备级 E2E 载荷，与 runtime.command 共用同一条密文 data 通道。
 
     /** 拉取电脑上的全部会话索引，合并进侧栏目录（连接建立后自动调一次）。 */
+    @Volatile private var supportsCatalogScope = false
     private var catalogFallbackJob: Job? = null
 
     fun refreshSessions() {
@@ -1006,6 +1008,7 @@ internal class HostConnection(
             put("requestId", requestId)
             put("scope", modelScope)
             put("subscribe", true)
+            if (modelScope == "host" && supportsCatalogScope && "catalog" in subscribedDomains) put("includeArchived", false)
             stateFormat?.let { put("stateFormat", it) }
             runtimeId?.let { put("runtimeId", it) }
             sessionId?.let { put("sessionId", it) }
@@ -1738,7 +1741,6 @@ internal class HostConnection(
     }
 
     @Volatile private var selectedBotId: String = "default"
-    private val prefetchedBotSnapshotIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     fun clearHostResourceError() { updateState { it.copy(hostResourceError = null) } }
     fun refreshHostBot(botId: String? = null) {
         val c = mutableState.value
@@ -1764,19 +1766,6 @@ internal class HostConnection(
             delay(20_000)
             updateState { botRequests.failInitialRead(it, id, L10n.tr("唤醒 Bot 超时，请重试")) }
         }
-    }
-    private fun prefetchFleetBotsIfNeeded() {
-        val cur = mutableState.value
-        if (!cur.e2eReady || !cur.supportsHostBot) return
-        val snap = cur.botSnapshot ?: return
-        prefetchedBotSnapshotIds.add(snap.botId)
-        for (bot in snap.bots) {
-            if (bot.id.isNotBlank() && prefetchedBotSnapshotIds.add(bot.id)) {
-                refreshHostBot(bot.id)
-            }
-        }
-        // Session graph sync is strictly owned by selectedRuntimeId (SessionReadOperations / loadSessionGraphsFor);
-        // scheduling unselected bot runtimes here only spins no-op IO coroutines on every incoming frame.
     }
     fun selectHostBot(botId: String) {
         val target = botId.trim().ifEmpty { "default" }
@@ -3132,8 +3121,8 @@ internal class HostConnection(
     }
 
     private fun sendHistoryInterest() {
-        if (!historyWindowSupported || !mutableState.value.e2eReady) return
         val state = mutableState.value
+        if (!historyWindowSupported || !state.e2eReady) return
         val runtime = visibleHistoryRuntimeId?.takeIf { it == state.selectedRuntimeId }?.let { state.runtimes[it] }
             ?.takeIf { it.sessionId != null }
         val target = runtime?.let { "${it.runtimeId}\u0000${it.sessionId}" } ?: "closed"
@@ -4699,6 +4688,7 @@ internal class HostConnection(
                         }
                     }
                     filteredReady.set(null)
+                    supportsCatalogScope = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.catalog.scope.v1")) == true
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
@@ -4713,7 +4703,6 @@ internal class HostConnection(
                     }
                     if (supportsDesktop && mutableState.value.e2eReady) remoteDesktop.onConnectionReady()
                     else if (!supportsDesktop) remoteDesktop.onConnectionReset()
-                    prefetchedBotSnapshotIds.clear()
                     if (supportsBot) refreshHostBot()
                     val management = readyAdmitsAgentEnablement(incomingMessage)
                     if (management) {
@@ -4778,7 +4767,6 @@ internal class HostConnection(
                             browserPreview.close()
                             selectRuntime(null)
                         }
-                        if (msgType != "protocol.error") prefetchFleetBotsIfNeeded()
                         continue
                     }
                 }
@@ -5053,7 +5041,6 @@ internal class HostConnection(
                                     val graphRuntimes = next.sessionSyncRequests.mapNotNull(next.runtimes::get)
                                     scheduleSessionGraphLoad(pairedDevice, graphRuntimes)
                                 }
-                                prefetchFleetBotsIfNeeded()
                                 if (messageType == "device.ready" && interactiveChannel != null) {
                                     deviceReadyArrived = true
                                     if (previous.openClawNegotiated != next.openClawNegotiated) catalogReads.resetProjection()
@@ -5113,7 +5100,13 @@ internal class HostConnection(
                         mutableState.value.runtimes.keys.forEach { refreshAgentModel(it) }
                         autoResumeDownloads()
                     }
+                    if (sessionEvent?.get("type")?.jsonPrimitive?.contentOrNull == "session.patch") forgetEvictedHistory()
                     if (archiveChanged && currentGeneration == generation && interactiveChannel != null) {
+                        if (incomingMessage?.get("archived")?.jsonPrimitive?.booleanOrNull == true) {
+                            mutableState.value.archiveSessionId(incomingMessage)?.let { id ->
+                                withContext(Dispatchers.IO) { sessionGraphStore.clearSession(device, id) }
+                            }
+                        }
                         refreshSessions()
                     }
                     if (interactiveChannel != null && currentGeneration == generation) {
@@ -5606,6 +5599,11 @@ internal class HostConnection(
         val stale: Boolean = false,
     )
 
+    private fun forgetEvictedHistory() {
+        val evicted = sessionGraphStore.takeEvictions(device)
+        if (evicted.isNotEmpty()) updateState { it.withoutCachedHistory(evicted) }
+    }
+
     private fun persistSessionSnapshot(
         pairedDevice: DeviceCredential,
         connectionGeneration: Int,
@@ -5621,6 +5619,7 @@ internal class HostConnection(
             connectionCurrent = { connectionGeneration == generation && device == pairedDevice && shouldConnect &&
                 mutableState.value.sessionSyncCommands[commandId]?.connectionGeneration == connectionGeneration },
         )
+        forgetEvictedHistory()
         return PersistedSessionSnapshotResult(
             committed?.entries.orEmpty(), committed?.display, stale = committed == null,
         )
@@ -5773,6 +5772,14 @@ internal class HostConnection(
                 ledgerRead = requestId
             }
             next = next.withTransferFailureFeedback(current, transferFeedbackScope)
+            if (next.selectedRuntimeId != current.selectedRuntimeId || next.selectedOfflineSessionId != current.selectedOfflineSessionId ||
+                next.runtimes !== current.runtimes) {
+                val selected = next.selectedRuntimeId?.let { next.runtimes[it] }
+                val opened = next.selectedOfflineSessionId ?: selected?.directorySessionId
+                if (sessionGraphStore.setOpened(device, opened) && opened != null) {
+                    scope.launch(Dispatchers.IO) { sessionGraphStore.touch(device, opened) }
+                }
+            }
             if (next !== current) mutableState.value = next
         }
         ledgerRead?.let(::sendLedgerVerify)
@@ -6268,6 +6275,10 @@ internal class HostConnection(
             )
         }
         if (result.getOrNull() != null) relay.doneArtifact(transferId)
+        scope.launch(Dispatchers.IO) {
+            val removed = artifactDownloadStore.trimCache(protectedTaskId = task.taskId.takeIf { result.getOrNull() != null })
+            if (removed.isNotEmpty()) updateState { it.copy(downloads = it.downloads - removed) }
+        }
     }
 
     private fun sessionHistoryKey(runtimeId: String): String = runtimeId

@@ -42,16 +42,14 @@ class AgentModelStateTest {
         )) assertFalse(stale.canApplyBotPermissions(target))
     }
 
-    // A secondary Bot may have only a provisional runtime when the tab mounts.
-    // A late release must not downgrade its controls to an ordinary home read.
-    @Test fun `foreman controls follow engine and bot without a new runtime or chat page`() {
+    @Test fun `foreman controls follow the embedded chat interest and engine`() {
         val main = RuntimeSummary("orbis-bot", "Main", "/main", "idle", sessionId = "orbis-bot")
         val id = canonicalBotRuntimeId("reviewer")
         val bot = RuntimeSummary(id, "Reviewer", "/review", "idle", sessionId = id, botRole = "foreman")
-        val interests = ModelInterests().replacing(id, "chat", CHAT_AGENT_MODEL_DOMAINS.toSet()).replacing(id, "chat", emptySet())
-        for (runtime in listOf(main, bot)) {
-            assertTrue(interests.agentDomains(runtime).containsAll(listOf("permissions", "model", "capabilities")))
-        }
+        val interests = ModelInterests().replacing(id, "chat", CHAT_AGENT_MODEL_DOMAINS.toSet())
+        assertEquals(HOME_AGENT_MODEL_DOMAINS, interests.agentDomains(main))
+        assertTrue(interests.agentDomains(bot).containsAll(listOf("permissions", "model", "capabilities")))
+        assertEquals(HOME_AGENT_MODEL_DOMAINS, interests.replacing(id, "chat", emptySet()).agentDomains(bot))
         assertEquals(HOME_AGENT_MODEL_DOMAINS, interests.agentDomains(bot.copy(runtimeId = "worker", botRole = "worker")))
         val baseline = RemoteState(hostId = "host", supportsHostBot = true, selectedRuntimeId = id,
             runtimes = mapOf(id to bot, main.runtimeId to main), botSnapshot = HostBotSnapshotUi(botId = "reviewer"))

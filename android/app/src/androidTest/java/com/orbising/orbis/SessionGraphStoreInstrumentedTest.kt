@@ -54,6 +54,41 @@ class SessionGraphStoreInstrumentedTest {
         store.clear()
     }
 
+    @Test fun evictionAndSelectionAreScopedToPairingAndClearedWithItsDatabase() {
+        val second = device.copy(relayUrl = "wss://other.example.com")
+        val tiny = SessionGraphStore(context, directoryName = directoryName, maxBytes = 1)
+        tiny.setOpened(device, "same")
+        for (owner in listOf(device, second)) {
+            for (id in listOf("same", "new")) tiny.upsert(owner, id, listOf(entry(id, null)), id)
+        }
+        assertTrue(tiny.contains(device, "same", "same"))
+        assertFalse(tiny.contains(second, "same", "same"))
+        assertTrue(tiny.takeEvictions(device).isEmpty())
+        assertEquals(setOf("same"), tiny.takeEvictions(second))
+        tiny.upsert(device, "next", listOf(entry("next", null)), "next")
+        tiny.clearDevice(device)
+        assertTrue(tiny.takeEvictions(device).isEmpty())
+        assertTrue(tiny.setOpened(device, "same"))
+        tiny.upsert(second, "next", listOf(entry("next", null)), "next")
+        tiny.clear()
+        assertTrue(tiny.takeEvictions(second).isEmpty())
+        assertTrue(tiny.setOpened(device, "same"))
+    }
+
+    @Test fun quotaProtectsOpenHistoryAndArchiveClearsCursorAndRows() {
+        val tiny = SessionGraphStore(context, directoryName = directoryName, maxBytes = 1)
+        tiny.setOpened(device, "open")
+        for (id in listOf("open", "old", "new")) tiny.upsert(device, id, listOf(entry(id, null)), id)
+        assertTrue(tiny.contains(device, "open", "open"))
+        assertFalse(tiny.contains(device, "old", "old"))
+        assertEquals(null, tiny.latestLeaf(device, "old"))
+        tiny.clearSession(device, "open")
+        assertFalse(tiny.contains(device, "open", "open"))
+        assertEquals(null, tiny.latestLeaf(device, "open"))
+        assertTrue(tiny.contains(device, "new", "new"))
+        tiny.close()
+    }
+
     @Test
     fun persistsAndReadsEntryWithAndroidKeystoreGcm() {
         val entry = SessionGraphEntry(

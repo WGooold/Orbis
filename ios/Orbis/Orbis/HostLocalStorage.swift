@@ -33,7 +33,13 @@ actor HostLocalIO {
         beforeIO?()
         guard let preferences else { return }
         if let sessions {
-            if let data = try? JSONEncoder().encode(sessions) { preferences.set(data, forKey: key) }
+            // Cold-launch hints only. Full discovery and archive searches use the Host catalog.
+            let recent = sessions.sorted { $0.modifiedAt > $1.modifiedAt }.prefix(1000).map { item in
+                var row = item
+                row.firstMessage = row.firstMessage.map { String($0.prefix(200)) }
+                return row
+            }
+            if let data = try? JSONEncoder().encode(recent) { preferences.set(data, forKey: key) }
         } else { preferences.removeObject(forKey: key) }
     }
 }

@@ -293,10 +293,7 @@ final class AgentState: ObservableObject {
         let pageDomains = pageInterests.reduce(into: Set<String>()) { result, entry in
             if entry.key.runtimeId == runtime.runtimeId && entry.key.sessionId == session { result.formUnion(entry.value) }
         }
-        // An embedded foreman can outlive its page lease, including during Bot
-        // selection. Keep its controls on the same baseline as Android.
-        let base = isAnyBotMainRuntime(runtime, snapshot: nil) ? Self.homeDomains.union(["model", "permissions"]) : Self.homeDomains
-        let wanted = base.union(interests[runtime.runtimeId]?.domains ?? []).union(pageDomains)
+        let wanted = Self.homeDomains.union(interests[runtime.runtimeId]?.domains ?? []).union(pageDomains)
         // A request without agentKind is already bound by runtime/session. Learning the kind
         // from identity must not replace that live subscription and restart its pending reads.
         if !force && !recheck, reads.values.contains(where: { $0.runtimeId == runtime.runtimeId && $0.sessionId == session &&

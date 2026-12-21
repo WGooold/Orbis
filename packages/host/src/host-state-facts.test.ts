@@ -18,6 +18,21 @@ const backend = (over: Partial<HostCatalogBackend> = {}): HostCatalogBackend =>
 const state = (registry: AgentStateRegistry) => registry.read<HostCatalogState>({ kind: "host" }, "catalog");
 
 describe("HostStateFacts 目录完整性", () => {
+  it("paginates active-only and legacy views independently on a shared archive refresh", () => {
+    const { registry, facts } = setup();
+    const sessions = Array.from({ length: 250 }, (_, i) => ({ sessionId: String(i), archived: i % 2 === 0,
+      cwd: "/repo", firstMessage: "a".repeat(200), createdAt: 1, modifiedAt: i, messageCount: 1,
+      agentKind: "pi" as const, hostname: "host" }));
+    facts.catalog({ totalSessions: 250, truncated: false, backends: [backend({ sessions: 250 })], sessions });
+    const active = facts.hiddenCatalog(state(registry)!.value!, [], false, true);
+    expect(active.totalSessions).toBe(125);
+    expect(active.nextCursor).toBeTypeOf("string");
+    const next = facts.catalogRange({ cursor: active.nextCursor as string }, undefined, false, true);
+    expect(next.sessions.every(row => !row.archived)).toBe(true);
+    expect(next.offset).toBe((active.sessions as unknown[]).length);
+    expect(facts.catalogRange({ cursor: active.nextCursor as string }).error).toBe("invalid_cursor");
+    expect(facts.catalogRange().totalSessions).toBe(250);
+  });
   it("保留缺省标题，只接受原生目录的显式空标题作为清除", () => {
     const { registry, facts } = setup();
     const row = { sessionId: "session", cwd: "/repo", firstMessage: "首条请求", createdAt: 1, modifiedAt: 2,

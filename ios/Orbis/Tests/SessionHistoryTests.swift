@@ -104,6 +104,56 @@ struct SessionHistoryTests {
         #expect(sessionInteger(42) == 42)
     }
 
+    @Test func historyLRUEvictsUnvisitedBeforeRecentlyViewed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pairing = host(), generation = UUID(), seed = SessionHistoryWorker(root: root)
+        seed.setGeneration(generation, host: pairing)
+        for id in ["viewed", "old"] {
+            _ = try await seed.ingest(host: pairing, sessionId: id, event: packet([1]), activate: true, generation: generation)
+        }
+        _ = try await seed.page(host: pairing, sessionId: "viewed")
+        let worker = SessionHistoryWorker(root: root, maxBytes: 1)
+        worker.setGeneration(generation, host: pairing)
+        let result = try await worker.ingest(host: pairing, sessionId: "new", event: packet([1]), activate: true, generation: generation)
+        #expect(result.evictedSessions[hostKeyPrefix(pairing)] == ["old", "viewed"])
+    }
+
+    @Test func sharedHistoryReportsTheEvictedOwnerAndUsesTheLatestSelectionSynchronously() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let worker = SessionHistoryWorker(root: root, maxBytes: 1), a = host("a"), b = host("b"), generation = UUID()
+        for pairing in [a, b] { worker.setGeneration(generation, host: pairing) }
+        _ = try await worker.ingest(host: b, sessionId: "same", event: packet([1]), activate: true, generation: generation)
+        worker.setOpened(host: b, sessionId: "other")
+        worker.setOpened(host: b, sessionId: "same")
+        let protected = try await worker.ingest(host: a, sessionId: "same", event: packet([1]), activate: true, generation: generation)
+        #expect(protected.evictedSessions.isEmpty)
+        worker.setOpened(host: b, sessionId: nil)
+        let result = try await worker.ingest(host: a, sessionId: "same", event: packet([2]), activate: true, generation: generation)
+        #expect(result.evictedSessions == [hostKeyPrefix(b): ["same"]])
+        #expect(try await !worker.hasHistory(host: b, sessionId: "same"))
+        #expect(try await worker.hasHistory(host: a, sessionId: "same"))
+    }
+
+    @Test func historyLRUProtectsOpenPagesAndArchiveClearsTheSelectedHistory() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let worker = SessionHistoryWorker(root: root, maxBytes: 1), pairing = host(), generation = UUID()
+        worker.setGeneration(generation, host: pairing)
+        worker.setOpened(host: pairing, sessionId: "open")
+        for id in ["open", "old", "new"] {
+            _ = try await worker.ingest(host: pairing, sessionId: id, event: packet([1]), activate: true, generation: generation)
+        }
+        #expect(try await worker.hasHistory(host: pairing, sessionId: "open"))
+        #expect(try await !worker.hasHistory(host: pairing, sessionId: "old"))
+        try await worker.remove(host: pairing, sessionId: "open")
+        #expect(try await worker.page(host: pairing, sessionId: "open").entries.isEmpty)
+        #expect(try await worker.hasHistory(host: pairing, sessionId: "new"))
+        _ = try await worker.ingest(host: pairing, sessionId: "open", event: packet([2]), activate: true, generation: generation)
+        #expect(try await worker.page(host: pairing, sessionId: "open").entries.map(\.entryId) == ["e2"])
+    }
+
     @Test func codexCatalogCacheIdsIsolateEqualNativeThreadIdsAcrossHomes() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

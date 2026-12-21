@@ -164,6 +164,7 @@ import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry, type StateScope } from "./agent-state-registry.js";
 import { buildAgentStateSnapshot, buildAgentStateSnapshotParts } from "./agent-state-snapshot.js";
 import { AgentStateSubscriptions } from "./agent-state-subscriptions.js";
+import { clipTranscriptText } from "./bot-transcript.js";
 import { AgentConversationState } from "./agent-conversation-state.js";
 import { DeviceMessageRendering } from "./device-message-rendering.js";
 import { MessageFileReferences } from "./message-file-references.js";
@@ -938,9 +939,9 @@ export class HostService {
   }
 
   /** The first range read reconciles the source; cursor continuations read one committed immutable inventory. */
-  async readHostRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> = {}, hide?: readonly AgentKind[], unifiedCodex = false): Promise<HostCatalogRange> {
-    if (!request.cursor && !this.#serviceClosed) await this.#catalogWithCache();
-    return this.#hostStateFacts.catalogRange(request, hide, unifiedCodex);
+  async readHostRange(request: Pick<AgentStateRangeRequest, "cursor" | "limit"> = {}, hide?: readonly AgentKind[], unifiedCodex = false, activeOnly = false): Promise<HostCatalogRange> {
+    if (!request.cursor && !this.#serviceClosed) await this.#catalogWithCache(!activeOnly);
+    return this.#hostStateFacts.catalogRange(request, hide, unifiedCodex, activeOnly);
   }
 
   #beginSharedOperation(kind: HostSharedOperation["kind"], agentKind: AgentKind | null = null, sessionId: string | null = null): string | undefined {
@@ -992,17 +993,20 @@ export class HostService {
     onUnconfirmed: (record, event) => this.#publishRuntimeEvent(record.runtimeId, event),
   });
   readonly #interactionIds = new Map<string, Set<string>>();
-  readonly #bootstrapReplayTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // After the first withheld chat, later msg events in that runtime must not
+  // overtake it. Keep references until device.features or the legacy deadline.
+  readonly #bootstrapChats = new Map<string, Map<string, ((legacy: boolean) => void)[]>>();
+  readonly #bootstrapReplays = new Map<string, { timer: ReturnType<typeof setTimeout>; menu: boolean }>();
   readonly #notificationChecks = new Map<string, number>();
   #persistChain: Promise<void> = Promise.resolve();
   /**
    * 会话目录的短 TTL 缓存与「正在扫」占位（见 `#catalogWithCache`）。
    * 目录变化很慢、拉取很贵，而手机端会反复请求——不收敛就会互相堆叠。
    */
-  #catalogCache: { at: number; sessions: AgentSessionSummary[] } | undefined;
+  #catalogCache: { at: number; includeArchived: boolean; sessions: AgentSessionSummary[] } | undefined;
   #catalogRefreshTimer: ReturnType<typeof setTimeout> | undefined;
   #catalogRefreshFirstAt = 0;
-  #catalogInFlight: { epoch: number; promise: Promise<AgentSessionSummary[]> } | undefined;
+  #catalogInFlight: { epoch: number; includeArchived: boolean; promise: Promise<AgentSessionSummary[]> } | undefined;
   #catalogEpoch = 0;
   /** LAUNCH-QUEUE-01: launches serialize per launch identity, activations and archives per session. */
   readonly #sessionLanes = new KeyedLanes();
@@ -1189,6 +1193,12 @@ export class HostService {
     void this.#downloads.load().then(() => this.refreshHostFacts());
     this.#sessionSync = new SessionSyncTasks({
       link: (deviceId) => this.#links.get(deviceId),
+      deferSnapshot: (deviceId, runtimeId, range, deliver) => {
+        const stream = this.#bootstrapChats.get(deviceId)?.get(runtimeId);
+        if (!stream || this.#links.get(deviceId)?.sessionSnapshotChannel(range) !== "msg") return false;
+        stream.push(deliver);
+        return true;
+      },
       dispatch: (runtimeId, commandId, command) => {
         const scope = this.#agentFacts.scopeOf(runtimeId);
         const forwarded = { ...command };
@@ -1419,7 +1429,9 @@ export class HostService {
       directory: join(stateDir, "turn-file-changes"), scope: changeScope,
       send: (deviceId, runtimeId, event) => {
         const link = this.#links.get(deviceId); if (!link || !allowsRuntime(this.#agentView(deviceId), runtimeId)) return false;
-        const message = this.#runtimeEventMessage(runtimeId, event), payload = this.#encodeMeasured(message);
+        const message = this.#runtimeEventMessage(runtimeId, event);
+        if (this.#holdBootstrapMessage(deviceId, message)) return true;
+        const payload = this.#encodeMeasured(message);
         return event.type === "session.change.detail.page"
           ? link.sendToolContent(payload, outboundQueueSource(message, payload.byteLength))
           : link.send(payload, channelForDeviceMessage(message), outboundQueueSource(message, payload.byteLength));
@@ -1440,7 +1452,7 @@ export class HostService {
     this.#fileChangeTurns = new TurnChangeCoordinator(this.#fileChanges, changeScope,
       runtimeId => this.#runtimesSnapshot().find(runtime => runtime.runtimeId === runtimeId));
     this.#toolIngestion = new ToolInventoryIngestion(this.#toolInventory);
-    const project = (deviceId: string, scope: StateScope, domain: string, value: unknown) => this.#projectHostDomain(deviceId, scope, domain, value);
+    const project = (deviceId: string, scope: StateScope, domain: string, value: unknown, activeOnly: boolean) => this.#projectHostDomain(deviceId, scope, domain, value, activeOnly);
     const isDeviceMsgCongested = (deviceId: string): boolean => this.#links.get(deviceId)?.isMsgCongested() === true;
     this.#agentStateSubscriptions = new AgentStateSubscriptions(agentStateRegistry, (deviceId, message) => this.#sendToDevice(deviceId, message), project, isDeviceMsgCongested);
     this.#compactState = new CompactStateModel(agentStateRegistry, value => new Map(policyAgentViews(this.#disabledSources).filter(view => view !== 0).map(view =>
@@ -2264,9 +2276,9 @@ export class HostService {
    */
   async #handleAgentStateRequest(deviceId: string, request: Extract<DeviceE2ePayload, { type: "agent.state.request" }>): Promise<void> {
     const compact = request.stateFormat === "compact-v1" || request.stateFormat === "compact-v2";
-    // Cancel the fallback replay timer synchronously before any async work so slow
-    // cold connections never emit redundant legacy bootstrap events mid-handshake.
-    if (compact) this.#cancelBootstrapReplay(deviceId);
+    // Compact reads supersede the menu, not the chat negotiation deadline.
+    const replay = this.#bootstrapReplays.get(deviceId);
+    if (compact && replay) replay.menu = false;
     const authenticatedLink = this.#links.get(deviceId);
     const view = this.#agentView(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
     this.refreshHostFacts();
@@ -2288,7 +2300,9 @@ export class HostService {
       }
     }
     const scope = this.#resolveAgentStateScope(deviceId, request);
-    if (scope?.kind === "host" && (request.domains === undefined || request.domains.includes("catalog"))) await this.readHostRange();
+    if (scope?.kind === "host" && (request.domains === undefined || request.domains.includes("catalog"))) {
+      await this.#catalogWithCache(request.includeArchived);
+    }
     if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId) || view !== this.#agentView(deviceId)) return;
     const isBotForemanScope = (request.runtimeId !== undefined && (isBotRuntimeId(request.runtimeId) || this.#isBotEngineRuntime(request.runtimeId, request.sessionId)))
       || (scope?.kind === "agent" && (isBotRuntimeId(scope.key.sessionId) || this.#botEngineSessions.has(scope.key.sessionId)));
@@ -2345,8 +2359,8 @@ export class HostService {
       scope,
       identity,
       stateFormat: request.stateFormat,
-      ...(compact && !this.#unifiedCodex(deviceId) ? { catalogBaseline: (epoch: string, revision: number) => this.#compactState.catalogBaseline(epoch, revision, view) } : {}),
-      projectValue: (domain, value) => this.#projectHostDomain(deviceId, scope, domain, value),
+      ...(compact && !this.#unifiedCodex(deviceId) && request.includeArchived !== false ? { catalogBaseline: (epoch: string, revision: number) => this.#compactState.catalogBaseline(epoch, revision, view) } : {}),
+      projectValue: (domain, value) => this.#projectHostDomain(deviceId, scope, domain, value, request.includeArchived === false),
       ...(request.domains === undefined ? {} : { domains: request.domains }),
       ...(known === undefined ? {} : { known }),
     })) {
@@ -2616,11 +2630,15 @@ export class HostService {
     }
   }
 
-  #projectCatalog(view: AgentView, value: unknown, unified = false): unknown {
-    return value && typeof value === "object" ? this.#hostStateFacts.hiddenCatalog(value as Record<string, unknown>, hiddenKinds(view), unified) : value;
+  #projectCatalog(view: AgentView, value: unknown, unified = false, activeOnly = false): unknown {
+    return value && typeof value === "object" ? this.#hostStateFacts.hiddenCatalog(value as Record<string, unknown>, hiddenKinds(view), unified, activeOnly) : value;
   }
 
-  #projectHostDomain(deviceId: string, scope: StateScope, domain: string, value: unknown): unknown {
+  #isActiveCatalogOnly(deviceId: string): boolean {
+    return this.#compactStateSubscriptions.isActiveCatalogOnly(deviceId) || this.#agentStateSubscriptions.isActiveCatalogOnly(deviceId);
+  }
+
+  #projectHostDomain(deviceId: string, scope: StateScope, domain: string, value: unknown, activeOnly: boolean): unknown {
     if (scope.kind === "agent" && domain === "capabilities" && value && typeof value === "object") {
       const entries = Object.entries(value);
       const visible = entries.filter(([name]) => this.#allowsCloseCapability(deviceId, name));
@@ -2631,7 +2649,7 @@ export class HostService {
       return this.#unifiedCodex(deviceId) ? this.#codexRuntimeIdentity(identity) : identity;
     }
     const view = this.#agentView(deviceId);
-    if (scope.kind === "host" && domain === "catalog") return this.#projectCatalog(view, value, this.#unifiedCodex(deviceId));
+    if (scope.kind === "host" && domain === "catalog") return this.#projectCatalog(view, value, this.#unifiedCodex(deviceId), activeOnly);
     if (!view) return value;
     if (scope.kind === "host") {
       if (domain === "workspaces") return this.#workspaceViews.get(view) ?? { workspaces: [], truncated: true };
@@ -2991,6 +3009,8 @@ export class HostService {
         ...(this.#options.createAgyRuntime ? [DEVICE_FEATURE_AGY] : []),
         ...(this.#agyDesktopConfigured() ? [DEVICE_FEATURE_AGY_DESKTOP] : []),
         DEVICE_FEATURE_COMPACT_BOOTSTRAP,
+        "session.catalog.scope.v1",
+        "session.history.interest.v1",
         DEVICE_FEATURE_CLAUDE_SEND_NOW,
         RUNTIME_CLOSE_FEATURE,
         RUNTIME_VIEW_CLOSE_FEATURE,
@@ -3002,11 +3022,29 @@ export class HostService {
     };
   }
 
+  #holdBootstrapMessage(deviceId: string, message: RelayToDeviceMessage, legacyOnly = false): boolean {
+    const streams = this.#bootstrapChats.get(deviceId);
+    if (!streams || message.type !== "runtime.event" || channelForDeviceMessage(message) !== "msg") return false;
+    if (legacyOnly && !streams.has(message.runtimeId)) streams.set(message.runtimeId, []);
+    const queue = streams.get(message.runtimeId);
+    if (!queue) return false;
+    queue.push(legacy => { if (legacy || !legacyOnly) this.#sendToDevice(deviceId, message); });
+    return true;
+  }
+
+  #settleBootstrapChats(deviceId: string, scoped = false): void {
+    const pending = this.#bootstrapChats.get(deviceId);
+    if (!pending) return;
+    this.#bootstrapChats.delete(deviceId);
+    const legacy = !scoped && this.#historyInterests.get(deviceId) === undefined;
+    for (const queue of pending.values()) for (const deliver of queue) deliver(legacy);
+  }
+
   #cancelBootstrapReplay(deviceId: string): void {
-    const old = this.#bootstrapReplayTimers.get(deviceId);
+    const old = this.#bootstrapReplays.get(deviceId);
     if (old === undefined) return;
-    clearTimeout(old);
-    this.#bootstrapReplayTimers.delete(deviceId);
+    clearTimeout(old.timer);
+    this.#bootstrapReplays.delete(deviceId);
   }
 
   /** Give compact clients time to request their scoped model after device.ready;
@@ -3014,13 +3052,20 @@ export class HostService {
   #scheduleBootstrapReplay(deviceId: string, kind: PathKind): void {
     this.#cancelBootstrapReplay(deviceId);
     if (this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) return;
+    this.#bootstrapChats.set(deviceId, new Map());
+    // Threads created during negotiation already publish their menu on activation.
+    // Re-announcing them would also re-read their native source mid-turn.
+    const codexThreads = this.#backends.flatMap(backend => backend instanceof CodexRuntime && backend.isReady()
+      ? backend.activeThreadIds().map(id => ({ backend, id })) : []);
     const timer = setTimeout(() => {
-      if (this.#bootstrapReplayTimers.get(deviceId) !== timer) return;
-      this.#bootstrapReplayTimers.delete(deviceId);
+      const replay = this.#bootstrapReplays.get(deviceId);
+      if (replay?.timer !== timer) return;
+      this.#bootstrapReplays.delete(deviceId);
+      this.#settleBootstrapChats(deviceId);
+      if (!replay.menu) return;
       const link = this.#links.get(deviceId);
       if (!link?.active || link.protocolVersion(kind) === undefined) return;
-      for (const backend of this.#backends) if (backend instanceof CodexRuntime && backend.isReady())
-        for (const threadId of backend.activeThreadIds()) backend.announce(threadId);
+      for (const { backend, id } of codexThreads) backend.announce(id);
       for (const kind of DSH_KINDS) this.#dsh[kind].runtime?.announce();
       this.#claudeBackend.announce();
       this.#openClaw?.announce();
@@ -3035,7 +3080,7 @@ export class HostService {
           sequence: this.#nextEventSequence(runtimeId, channelForDeviceMessage({ type: "runtime.event", event })), event });
       }
     }, Math.max(0, Math.min(1_000, this.#options.bootstrapReplayDelayMs ?? 1_000)));
-    this.#bootstrapReplayTimers.set(deviceId, timer);
+    this.#bootstrapReplays.set(deviceId, { timer, menu: true });
   }
 
   /** 接入分档变了（探测结果、握手成功、接入失败）：让已配对的手机马上看到。 */
@@ -4793,11 +4838,7 @@ export class HostService {
         return agents;
       },
       listReadRuntimes: async () => readRuntimes(),
-      listSessions: async () => readRuntimes().filter(r => !isBotRuntimeId(r.runtimeId) && !r.foreman).map((r) => {
-        const row = { ...r };
-        Reflect.deleteProperty(row, "foreman");
-        return row as Omit<typeof r, "foreman">;
-      }),
+      listSessions: async () => readRuntimes().flatMap(({ foreman, ...row }) => foreman || isBotRuntimeId(row.runtimeId) ? [] : [row]),
       hostIdle: () => this.#runtimesSnapshot().every(r => r.status === "idle"),
       setSessionArchived: (target, archived, inScope, expected) => this.#archiveBotSession(target, archived, inScope, expected),
       readExchange: async ({ agentKind, sessionId, cwd, modifiedAt }) => {
@@ -5626,8 +5667,9 @@ export class HostService {
       for (const kind of DSH_KINDS) { clearTimeout(this.#dsh[kind].recoveryTimer); this.#dsh[kind].recoveryTimer = undefined; }
       this.#workerControls.close();
       this.#commandOwners.close();
-      for (const timer of this.#bootstrapReplayTimers.values()) clearTimeout(timer);
-      this.#bootstrapReplayTimers.clear();
+      for (const { timer } of this.#bootstrapReplays.values()) clearTimeout(timer);
+      this.#bootstrapReplays.clear();
+      this.#bootstrapChats.clear();
       this.refreshHostFacts();
       clearInterval(this.#toolDiagnosticTimer); this.#toolDiagnosticTimer = undefined; this.#flushToolDiagnostics();
       // HOST-PREP-05: a DeepSeek start still in flight (a Web service lock may take a minute) does not hold
@@ -5768,6 +5810,7 @@ export class HostService {
     this.#links.delete(deviceId);
     this.#dropPendingLivePatches(deviceId);
     this.#deviceFeatures.delete(deviceId); this.#deviceViewEpochs.delete(deviceId);
+    this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
     this.#catalogQueryDevices.delete(deviceId);
     this.#fieldTraffic.release(deviceId);
@@ -5885,6 +5928,10 @@ export class HostService {
       return;
     }
     if (message.type === "device.features") {
+      // The relay probe itself can synchronously trigger device.ready. Only the
+      // feature declaration (or the legacy deadline) resolves this window.
+      const scoped = message.features.includes("session.history.interest.v1");
+      this.#settleBootstrapChats(deviceId, scoped);
       const before = this.#agentView(deviceId);
       const previous = this.#deviceFeatures.get(deviceId);
       const hadRender = previous?.has(DEVICE_FEATURE_MESSAGE_RENDER) ?? false;
@@ -5917,6 +5964,11 @@ export class HostService {
         (feature !== DEVICE_FEATURE_KIMI_CODE_DESKTOP || this.#kimi[KIMI_DESKTOP_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined && this.#options.kimiCodeDesktopSupported === true))));
       const hadClaudeSendNow = previous?.has(DEVICE_FEATURE_CLAUDE_SEND_NOW) ?? false;
       if (message.features.includes(DEVICE_FEATURE_COMPACT_BOOTSTRAP)) this.#cancelBootstrapReplay(deviceId);
+      // An explicit promise to publish interest closes the stream immediately. Legacy
+      // devices probing capabilities without this promise still retain their fallback.
+      if (scoped && this.#historyInterests.get(deviceId) === undefined) {
+        this.#historyInterests.set(deviceId, null);
+      }
       const after = this.#agentView(deviceId);
       if (before === after && !managementChanged && !extensionsChanged && !botChanged && !remoteDesktopChanged && !sessionP2pChanged && !codexViewChanged && !closeChanged && hadRender === message.features.includes(DEVICE_FEATURE_MESSAGE_RENDER) && hadClaudeSendNow === message.features.includes(DEVICE_FEATURE_CLAUDE_SEND_NOW)) return;
       if (codexViewChanged) this.#invalidateCatalog();
@@ -6003,7 +6055,7 @@ export class HostService {
       const link = this.#links.get(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
       void (message.cursor ? Promise.resolve() : (async () => {
         if (message.query.agentKind === "hermes") await this.#hermes?.attachExisting().catch(() => undefined);
-        await this.#catalogWithCache();
+        await this.#catalogWithCache(message.query.archived || !this.#isActiveCatalogOnly(deviceId));
       })()).then(() => {
         if (this.#serviceClosed || this.#links.get(deviceId) !== link || !link?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         const response = { ...this.#hostStateFacts.catalogQuery(message, hiddenKinds(this.#agentView(deviceId)), this.#unifiedCodex(deviceId)), protocolVersion: PROTOCOL_VERSION };
@@ -6181,7 +6233,7 @@ export class HostService {
     if (message.type === "agent.state.range.request") {
       const authenticatedLink = this.#links.get(deviceId);
       const epoch = this.#deviceViewEpochs.get(deviceId);
-      void this.readHostRange(message, hiddenKinds(this.#agentView(deviceId)), this.#unifiedCodex(deviceId)).then(page => {
+      void this.readHostRange(message, hiddenKinds(this.#agentView(deviceId)), this.#unifiedCodex(deviceId), this.#isActiveCatalogOnly(deviceId)).then(page => {
         if (this.#serviceClosed || authenticatedLink !== this.#links.get(deviceId) || !authenticatedLink?.active || epoch !== this.#deviceViewEpochs.get(deviceId)) return;
         this.#sendToDevice(deviceId, { type: "agent.state.range.page", protocolVersion: PROTOCOL_VERSION,
           requestId: message.requestId, scope: "host", domain: "catalog", page });
@@ -6807,32 +6859,34 @@ export class HostService {
    * 激活会话（`session.activate`）会显式 `#invalidateCatalog()`——新建/恢复会话
    * 后必须让手机立刻看到新条目，缓存不能挡住这条路径。
    */
-  async #catalogWithCache(): Promise<{ sessions: AgentSessionSummary[]; cached: boolean }> {
+  async #catalogWithCache(includeArchived = true): Promise<{ sessions: AgentSessionSummary[]; cached: boolean }> {
     const now = Date.now();
-    if (this.#catalogCache !== undefined && now - this.#catalogCache.at < CATALOG_TTL_MS) {
+    // There is one committed inventory. Never replace a legacy subscriber's
+    // complete source with a narrower scan. The reverse can reuse a superset.
+    includeArchived ||= this.#compactStateSubscriptions.interestedInCatalog(true) || this.#agentStateSubscriptions.interestedInCatalog(true);
+    if (this.#catalogCache !== undefined && (!includeArchived || this.#catalogCache.includeArchived) && now - this.#catalogCache.at < CATALOG_TTL_MS) {
       return { sessions: this.#catalogCache.sessions, cached: true };
     }
     const epoch = this.#catalogEpoch;
     if (this.#catalogInFlight !== undefined) {
       const flight = this.#catalogInFlight;
       const sessions = await flight.promise;
-      if (flight.epoch !== this.#catalogEpoch) {
+      if (flight.epoch !== this.#catalogEpoch || (includeArchived && !flight.includeArchived)) {
         if (this.#catalogInFlight === flight) this.#catalogInFlight = undefined;
-        return this.#catalogWithCache();
+        return this.#catalogWithCache(includeArchived);
       }
       return { sessions, cached: true };
     }
-    const task = this.#collectCatalogs(epoch);
-    const flight = { epoch, promise: task };
+    const task = this.#collectCatalogs(epoch, includeArchived);
+    const flight = { epoch, includeArchived, promise: task };
     this.#catalogInFlight = flight;
     try {
       const sessions = await task;
       if (epoch !== this.#catalogEpoch) {
         if (this.#catalogInFlight === flight) this.#catalogInFlight = undefined;
-        return this.#catalogWithCache();
+        return this.#catalogWithCache(includeArchived);
       }
-      this.#catalogCache = { at: Date.now(), sessions };
-      this.refreshHostFacts();
+      this.#catalogCache = { at: Date.now(), includeArchived, sessions };
       this.refreshHostFacts();
       return { sessions, cached: false };
     } finally {
@@ -6841,7 +6895,7 @@ export class HostService {
   }
 
   /** 实际扫一遍所有后端（`#catalogWithCache` 的唯一慢路径）。 */
-  async #collectCatalogs(epoch: number): Promise<AgentSessionSummary[]> {
+  async #collectCatalogs(epoch: number, includeArchived: boolean): Promise<AgentSessionSummary[]> {
     // Query ready backends concurrently so one slow backend does not stall the whole catalog.
     // 逐后端记结果：拉取失败或后端没就绪，在模型里都不能退化成「它没有会话」（ADR-0032 模块 03）。
     const unified = [...this.#deviceFeatures.values()].some(features => features.has(CODEX_UNIFIED_HISTORY));
@@ -6859,7 +6913,8 @@ export class HostService {
         if (backend instanceof CodexRuntime) {
           const { kind, historyStore } = backend;
           const [active, archived] = await Promise.all([
-            backend.catalogViews(false, unified, codexBatch), backend.catalogViews(true, unified, codexBatch),
+            backend.catalogViews(false, unified, codexBatch),
+            includeArchived ? backend.catalogViews(true, unified, codexBatch) : { legacy: [], unified: { sessions: [], complete: true } },
           ]);
           const sessions = [...new Map([...active.legacy, ...archived.legacy].map(row => [row.sessionId, row])).values()];
           return { sessions, summary: { kind, ready: true, sessions: sessions.length, complete: true, elapsedMs: Date.now() - started },
@@ -6869,13 +6924,13 @@ export class HostService {
           ?? (archived ? backend.catalog(true) : backend.catalog()).then(sessions => ({ sessions, complete: true }));
         const [active, archived] = await Promise.all([
           load(false),
-          backend.archivedCatalogSupported === false ? Promise.resolve({ sessions: [], complete: true }) : load(true),
+          !includeArchived || backend.archivedCatalogSupported === false ? Promise.resolve({ sessions: [], complete: true }) : load(true),
         ]);
         const catalog = [...new Map([...active.sessions, ...archived.sessions].map((entry) => [entry.sessionId, entry])).values()];
         this.#options.log?.(`[debug] session.list：${backend.kind} 返回 ${catalog.length} 条（${Date.now() - started}ms）`);
         const complete = typeof backend.catalogComplete === "function" ? backend.catalogComplete() : backend.catalogComplete !== false;
         const reasons = [
-          ...(backend.archivedCatalogSupported === false ? ["archived_catalog_unsupported"] : []),
+          ...(includeArchived && backend.archivedCatalogSupported === false ? ["archived_catalog_unsupported"] : []),
           ...(!complete ? ["catalog_limit_reached"] : []),
         ];
         return {
@@ -6899,7 +6954,8 @@ export class HostService {
         };
       }
     }));
-    const sessions = results.flatMap(result => result.sessions);
+    const sessions = results.flatMap(result => result.sessions).map(entry => entry.firstMessage
+      ? { ...entry, firstMessage: clipTranscriptText(entry.firstMessage, 200) } : entry);
     const backends = results.map(result => result.summary);
     const desktopIds = this.#desktopOwnedIds;
     const botOwned = await this.#seedBotOwnedTargets();
@@ -6971,7 +7027,7 @@ export class HostService {
       this.#catalogRefreshTimer = undefined;
       if (this.#serviceClosed || this.#providerFactsClosing ||
           !(this.#compactStateSubscriptions.interestedInCatalog() || this.#agentStateSubscriptions.interestedInCatalog())) return;
-      void this.#catalogWithCache().catch(error => this.#options.log?.(`目录聚合失败：${describeError(error)}`));
+      void this.#catalogWithCache(false).catch(error => this.#options.log?.(`目录聚合失败：${describeError(error)}`));
     }, Math.max(0, Math.min(250, this.#catalogRefreshFirstAt + 1_000 - now)));
     this.#catalogRefreshTimer.unref();
   }
@@ -7756,6 +7812,7 @@ export class HostService {
     this.#compactStateSubscriptions.clearDevice(deviceId);
     this.#sessionSync.clearDevice(deviceId);
     this.#dropPendingLivePatches(deviceId);
+    this.#bootstrapChats.delete(deviceId);
     this.#historyInterests.delete(deviceId);
     this.#catalogQueryDevices.delete(deviceId);
     this.#syncDeviceTransfers(deviceId);
@@ -7881,7 +7938,7 @@ export class HostService {
   }
 
   #sendToDevice(deviceId: string, message: RelayToDeviceMessage): void {
-    this.#sendJsonToDevice(deviceId, message, channelForDeviceMessage(message));
+    if (!this.#holdBootstrapMessage(deviceId, message)) this.#sendJsonToDevice(deviceId, message, channelForDeviceMessage(message));
   }
 
   #sendJsonToDevice(deviceId: string, original: object, channel: EnvelopeChannel): void {
@@ -8277,7 +8334,7 @@ export class HostService {
         if (interest !== undefined &&
             (!interest || interest.runtimeId !== message.runtimeId ||
               (interest.sessionId !== undefined && interest.sessionId !== sessionId))) continue;
-        if (!visible(deviceId)) continue;
+        if (!visible(deviceId) || this.#holdBootstrapMessage(deviceId, message, interest === undefined)) continue;
         const existing = this.#pendingLivePatches.get(deviceId)?.get(message.runtimeId);
         if (pureLivePatch !== undefined && (existing !== undefined || link.isMsgCongested())) {
           if (existing !== undefined) {
@@ -8323,7 +8380,7 @@ export class HostService {
     }
     const payload = encodeDeviceMessage(message);
     this.#broadcastPayload(payload, channelForDeviceMessage(message), outboundQueueSource(message, payload.byteLength),
-      visible);
+      id => visible(id) && !this.#holdBootstrapMessage(id, message));
   }
 
   /** 广播给所有握好手的设备。单台设备封帧失败不影响其他设备。 */

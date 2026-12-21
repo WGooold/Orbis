@@ -4331,7 +4331,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     relay = await startRelayLocal(stateDir);
     const historyHome = join(stateDir, "codex");
     const id = "before-pairing";
-    const thread = { id, cwd: stateDir, name: "Before pairing", createdAt: 1_780_000_000, updatedAt: 1_780_000_001,
+    const thread = { id, cwd: stateDir, name: "Before pairing", preview: "x".repeat(4000), createdAt: 1_780_000_000, updatedAt: 1_780_000_001,
       modelProvider: "fixture", status: { type: "notLoaded" } };
     let archived = false, loaded = false;
     const rpc = vi.fn(async (method: string, params?: { threadId?: string; archived?: boolean }) => {
@@ -4366,9 +4366,18 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect(await reply("legacy")).toMatchObject({ sessions: [] });
     send({ type: "device.features", features: [CODEX_UNIFIED_HISTORY] });
     expect(await next(row => row.type === "device.ready")).toMatchObject({ deviceFeatures: [CODEX_UNIFIED_HISTORY], runtimes: [] });
+    expect(connected.ready.hostFeatures).toContain("session.catalog.scope.v1");
+    expect(rpc.mock.calls.some(([method, params]) => method === "thread/list" && params?.archived)).toBe(true);
+    rpc.mockClear();
+    send({ type: "agent.state.request", requestId: "active-home", scope: "host", domains: ["catalog"], subscribe: true, includeArchived: false });
+    await reply("active-home");
+    expect(rpc.mock.calls.some(([method]) => method === "thread/list")).toBe(true);
+    expect(rpc.mock.calls.some(([method, params]) => method === "thread/list" && params?.archived)).toBe(false);
     send({ type: "session.catalog.capabilities.request", requestId: "capabilities" }); await reply("capabilities");
     send({ type: "agent.state.range.request", requestId: "range", scope: "host", domain: "catalog", limit: 1 });
-    expect(await reply("range")).toMatchObject({ page: { sessions: [{ sessionId: idOnWire, agentKind: "codex", codexLaunchModes: ["desktop"] }] } });
+    const activeRange = await reply("range");
+    expect(activeRange).toMatchObject({ page: { sessions: [{ sessionId: idOnWire, agentKind: "codex", codexLaunchModes: ["desktop"] }] } });
+    expect((activeRange.page as { sessions: { firstMessage: string }[] }).sessions[0]!.firstMessage.length).toBeLessThanOrEqual(200);
     query("query", false);
     expect(await reply("query")).toMatchObject({ page: { totalSessions: 1, sessions: [{ sessionId: idOnWire }] } });
     expect(rpc.mock.calls.some(([method]) => method === "thread/resume" || method === "thread/start")).toBe(false);
@@ -4378,6 +4387,9 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect(await reply("archive")).toMatchObject({ type: "session.archive.changed", sessionId: idOnWire, archived: true });
     query("archived", true);
     expect(await reply("archived")).toMatchObject({ page: { sessions: [{ sessionId: idOnWire, archived: true }] } });
+    expect(rpc.mock.calls.some(([method, params]) => method === "thread/list" && params?.archived)).toBe(true);
+    send({ type: "agent.state.range.request", requestId: "active-after-archive", scope: "host", domain: "catalog" });
+    expect(await reply("active-after-archive")).toMatchObject({ page: { sessions: [], totalSessions: 0 } });
     send({ type: "session.archive", requestId: "unarchive", agentKind: "codex", sessionId: idOnWire, archived: false });
     await reply("unarchive");
     const resume = (requestId: string, codexLaunchMode?: string) => send({ type: "session.activate", requestId,
@@ -5184,6 +5196,8 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       "agent.hermes",
       "agent.opencode",
       "state.compact-bootstrap.v1",
+      "session.catalog.scope.v1",
+      "session.history.interest.v1",
       "claude.send-now.v1",
       RUNTIME_CLOSE_FEATURE,
       RUNTIME_VIEW_CLOSE_FEATURE,
@@ -7228,10 +7242,157 @@ describe("APNS-L18/L19 per-phone push routing", () => {
   };
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     runtime?.close(); phones.splice(0).forEach(phone => phone.close());
     await host?.stop(); await relay?.close();
     if (directory) await rm(directory, { recursive: true, force: true });
     runtime = undefined!; logs.length = 0;
+  });
+
+  it.each(["legacy", "timeout", "scoped", "reconnect", "negotiated"])("preserves relay msg sequence across bootstrap (%s)", async mode => {
+    await setup();
+    const paired = await pair(); await open(paired);
+    const phone = paired.device;
+    await backend();
+    await until(phone, message => message.type === "runtime.online");
+    const features = () => phone.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION,
+      features: mode === "scoped" ? [DEVICE_FEATURE_COMPACT_BOOTSTRAP, "session.history.interest.v1"] : [DEVICE_FEATURE_COMPACT_BOOTSTRAP] }));
+    const events: string[] = [], sequences: number[] = [];
+    const collect = (message: any) => {
+      if (message.runtimeId !== "runtime" || !["message.delta", "message.queued", "session.entry.result"].includes(message.event?.type)) return;
+      expect(channelForDeviceMessage(message)).toBe("msg");
+      events.push(message.event.delta ?? message.event.queueId ?? message.event.requestId);
+      sequences.push(message.sequence);
+    };
+    const pairOfEvents = (seq: number) => {
+      runtime.publish(seq, { type: "message.delta", messageId: "m", delta: `delta-${seq}` });
+      runtime.publish(seq + 1, { type: "message.queued", queueId: `queue-${seq}`, text: "next", delivery: "steer", state: "accepted" });
+    };
+    // A ctl reply from the same loopback socket proves the preceding msg frames reached the Host.
+    const publishBeforeFeatures = async (seq: number) => {
+      const commandId = `order-barrier-${seq}`;
+      phone.sendCommand("runtime", commandId, { type: "stop" });
+      expect(await runtime.next()).toMatchObject({ commandId });
+      pairOfEvents(seq); pairOfEvents(seq + 2);
+      runtime.publish(seq + 4, { type: "command.result", commandId, ok: true });
+      await until(phone, message => { collect(message); return message.event?.commandId === commandId; });
+      // A targeted reply uses the same sequence as the broadcasts.
+      phone.sendCommand("runtime", "detail", { type: "session.entry.request", sessionId: "other", requestId: "detail", entryId: "long" });
+    };
+    if (mode === "negotiated") features();
+    await publishBeforeFeatures(1);
+    if (mode === "reconnect") {
+      await phone.replaceRelay(paired.pskRoot, paired.payload.hostId);
+      await until(phone, message => message.type === "device.path");
+      expect(await runtime.next()).toMatchObject({ type: "runtime.resync" });
+      await publishBeforeFeatures(6);
+    }
+    if (mode === "timeout") {
+      await until(phone, message => { collect(message); return events.length === 5; });
+    } else {
+      if (mode !== "negotiated") features();
+      phone.sendData(JSON.stringify({ type: "session.history.capabilities.request", protocolVersion: PROTOCOL_VERSION, requestId: "after-order" }));
+      await until(phone, message => { collect(message); return message.requestId === "after-order"; });
+    }
+    if (mode === "scoped") {
+      phone.sendData(JSON.stringify({ type: "session.history.interest", protocolVersion: PROTOCOL_VERSION, requestId: "select",
+        runtimeId: "runtime", sessionId: "session" }));
+      expect(await until(phone, message => message.requestId === "select")).toMatchObject({ accepted: true });
+      pairOfEvents(6);
+      await until(phone, message => { collect(message); return message.event?.queueId === "queue-6"; });
+    }
+    expect(events).toEqual(mode === "scoped" ? ["queue-1", "queue-3", "detail", "delta-6", "queue-6"] :
+      mode === "reconnect" ? ["delta-6", "queue-6", "delta-8", "queue-8", "detail"] : ["delta-1", "queue-1", "delta-3", "queue-3", "detail"]);
+    // Released phones discard sequence <= lastSequence for this runtime and channel.
+    expect(sequences.every((seq, i) => i === 0 || seq > sequences[i - 1]!)).toBe(true);
+  });
+
+  it.each([
+    ["preview", "msg", false], ["history", "msg", false], ["catchup", "bulk", false],
+    ["history", "history", true], ["catchup", "catchup", true],
+  ] as const)("keeps a requested %s in its relay %s sequence across bootstrap (streams=%s)", async (range, lane, streams) => {
+    vi.stubEnv("ORBIS_TEST_HISTORY_STREAMS", streams ? "1" : "0");
+    await setup();
+    const paired = await pair(); await open(paired);
+    const phone = paired.device;
+    await backend();
+    await until(phone, message => message.type === "runtime.online");
+    phone.sendCommand("runtime", "read", { type: "session.sync", sessionId: "session", syncId: range, range });
+    let seq = 0;
+    const reply = (syncId: string, page: typeof range) => runtime.publish(++seq, {
+      type: "session.snapshot", sessionId: "session", syncId, range: page, cursor: { leafId: null },
+      mode: page === "preview" ? "replace" : "prepend", entries: [], complete: true, source: { epoch: "source", seq: 0, ready: true },
+      ...(page !== "preview" ? {} : {
+        checkpoint: { checkpointId: "c", head: { leafId: null }, headCompleteness: "complete", inventoryComplete: true },
+        live: { complete: true, turn: null, messages: [], tools: [] },
+      }),
+    });
+    // Non-preview reads first establish a private Host baseline.
+    if (range !== "preview") reply(((await runtime.next()).command as { syncId: string }).syncId, "preview");
+    const sync = (await runtime.next()).command as { syncId: string; range: string };
+    expect(sync.range).toBe(range);
+    phone.sendCommand("runtime", "barrier", { type: "stop" });
+    expect(await runtime.next()).toMatchObject({ commandId: "barrier" });
+    runtime.publish(++seq, { type: "message.delta", messageId: "m", delta: "first" });
+    reply(sync.syncId, range);
+    runtime.publish(++seq, { type: "message.queued", queueId: "q", text: "next", delivery: "steer", state: "accepted" });
+    runtime.publish(++seq, { type: "command.result", commandId: "barrier", ok: true });
+    const seen: string[] = [];
+    let barrier = false;
+    const read = async () => {
+      const incoming = await phone.nextIncoming();
+      if (!("payload" in incoming)) throw new Error("unexpected handshake");
+      const { event } = JSON.parse(incoming.payload.toString()) as { event?: RuntimeEvent };
+      if (event?.type === "command.result" && event.commandId === "barrier") barrier = true;
+      if (event && ["message.delta", "session.snapshot", "message.queued"].includes(event.type)) {
+        expect(incoming.channel).toBe(event.type === "session.snapshot" ? lane : "msg");
+        seen.push(event.type);
+      }
+    };
+    // ctl can overtake an independent page. It must still arrive before we release msg.
+    while (!barrier || (lane !== "msg" && !seen.length)) await read();
+    expect(seen).toEqual(lane === "msg" ? [] : ["session.snapshot"]);
+    phone.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION, features: [DEVICE_FEATURE_COMPACT_BOOTSTRAP] }));
+    while (seen.length < 3) await read();
+    expect(seen).toEqual(lane === "msg" ? ["message.delta", "session.snapshot", "message.queued"] : ["session.snapshot", "message.delta", "message.queued"]);
+  });
+
+  it.each(["scoped", "legacy", "timeout"])("keeps relay chats pending between device.ready and features (%s)", async mode => {
+    await setup();
+    const paired = await pair(); await open(paired);
+    const phone = paired.device;
+    await backend();
+    await until(phone, message => message.type === "runtime.online");
+    phone.sendData(JSON.stringify({ type: "device.version.report", protocolVersion: PROTOCOL_VERSION, version: "0.1.49", versionCode: 50 }));
+    phone.sendData(JSON.stringify({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "early-model",
+      scope: "agent", runtimeId: "runtime", stateFormat: "compact-v2", domains: ["identity"] }));
+    await until(phone, message => message.requestId === "early-model");
+    phone.sendCommand("runtime", "relay-barrier", { type: "stop" });
+    expect(await runtime.next()).toMatchObject({ commandId: "relay-barrier" });
+    for (let seq = 1; seq <= 3; seq++) {
+      runtime.publish(seq * 2 - 1, { type: "message.delta", messageId: "background", delta: `token-${seq}` });
+      runtime.publish(seq * 2, { type: "session.patch", sessionId: "session", source: { epoch: "ep", seq, ready: true },
+        baseSeq: seq - 1, seq, checkpointId: `ep:${seq}`, head: { leafId: "e-1" }, headCompleteness: "complete",
+        ...(seq === 1 ? { entries: [{ entryId: "e-1", parentId: null, type: "message", timestamp: "2026-12-11T00:00:00Z",
+          data: { message: { messageId: "u-1", role: "user", timestamp: 999, content: [{ type: "text", text: "hi" }] } } }] } : {}),
+        live: { complete: true, turn: { turnId: "t-1", startedAt: 1000 }, messages: [], tools: [] } });
+    }
+    runtime.publish(7, { type: "command.result", commandId: "relay-barrier", ok: true });
+    const chats: string[] = [];
+    const collect = (message: any) => {
+      if (["message.delta", "session.patch"].includes(message.event?.type)) chats.push(message.event.type);
+    };
+    await until(phone, message => { collect(message); return message.event?.commandId === "relay-barrier"; });
+    expect(chats).toEqual([]);
+    if (mode !== "timeout") {
+      phone.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION,
+        features: mode === "scoped" ? ["session.history.interest.v1"] : [] }));
+      phone.sendData(JSON.stringify({ type: "session.history.capabilities.request", protocolVersion: PROTOCOL_VERSION, requestId: "after-features" }));
+      await until(phone, message => { collect(message); return message.requestId === "after-features"; });
+    } else {
+      await until(phone, message => { collect(message); return chats.length === 6; });
+    }
+    expect(chats).toEqual(mode === "scoped" ? [] : Array(3).fill(["message.delta", "session.patch"]).flat());
   });
 
   it("does not send OpenCode APNs wake requests to devices without its handshake feature", async () => {
@@ -7381,18 +7542,34 @@ describe("APNS-L18/L19 per-phone push routing", () => {
       }
       await until(paired.device, message => message.type === "runtime.online" && message.runtime?.runtimeId === "pi-10");
 
+      // A mobile client opts in before discovering the history frame format.
+      paired.device.sendData(JSON.stringify({ type: "device.features", protocolVersion: PROTOCOL_VERSION,
+        features: [DEVICE_FEATURE_COMPACT_BOOTSTRAP, "session.history.interest.v1"] }));
       // 1. 协商历史按需订阅能力后，即使目标会话因切换竞态返回 accepted: false，
       //    也只允许所请求的 pi-1 保留恢复流，其余 pi-2..pi-10 的后台正文绝不能灌入 relay/msg。
       paired.device.sendData(JSON.stringify({ type: "session.history.capabilities.request", protocolVersion: PROTOCOL_VERSION, requestId: "cap-10" }));
       await until(paired.device, message => message.requestId === "cap-10");
+      extraRuntimes[1]!.publish(1, { type: "message.delta", messageId: "negotiating", delta: "before-interest" });
+      paired.device.sendCommand("pi-2", "negotiating-barrier", { type: "stop" });
+      expect(await extraRuntimes[1]!.next()).toMatchObject({ commandId: "negotiating-barrier" });
+      extraRuntimes[1]!.publish(2, { type: "command.result", commandId: "negotiating-barrier", ok: true });
+      const negotiating: string[] = [];
+      await until(paired.device, message => {
+        if (message.event?.type === "message.delta") negotiating.push(message.event.delta);
+        return message.event?.commandId === "negotiating-barrier";
+      });
       paired.device.sendData(JSON.stringify({
         type: "session.history.interest", protocolVersion: PROTOCOL_VERSION,
         requestId: "interest-stale-session", runtimeId: "pi-1", sessionId: "rotating-session",
       }));
-      expect(await until(paired.device, message => message.requestId === "interest-stale-session")).toMatchObject({ accepted: false });
+      expect(await until(paired.device, message => {
+        if (message.event?.type === "message.delta") negotiating.push(message.event.delta);
+        return message.requestId === "interest-stale-session";
+      })).toMatchObject({ accepted: false });
+      expect(negotiating).toEqual([]);
 
       for (let i = 2; i <= 10; i++) {
-        extraRuntimes[i - 1]!.publish(1, { type: "message.delta", messageId: `bg-${i}`, delta: `background-flood-${i}` });
+        extraRuntimes[i - 1]!.publish(i === 2 ? 3 : 1, { type: "message.delta", messageId: `bg-${i}`, delta: `background-flood-${i}` });
       }
       extraRuntimes[0]!.publish(1, { type: "message.delta", messageId: "fg-1", delta: "foreground-recovery-1" });
       const receivedDeltas: string[] = [];
@@ -7414,7 +7591,7 @@ describe("APNS-L18/L19 per-phone push routing", () => {
       }));
       await until(paired.device, message => message.type === "device.ready");
       for (let i = 1; i <= 10; i++) {
-        extraRuntimes[i - 1]!.publish(2, { type: "message.delta", messageId: `after-reset-${i}`, delta: `hidden-${i}` });
+        extraRuntimes[i - 1]!.publish(i === 2 ? 4 : 2, { type: "message.delta", messageId: `after-reset-${i}`, delta: `hidden-${i}` });
       }
       paired.device.sendCommand("pi-1", "reset-barrier", { type: "stop" });
       expect(await extraRuntimes[0]!.next()).toMatchObject({ commandId: "reset-barrier" });

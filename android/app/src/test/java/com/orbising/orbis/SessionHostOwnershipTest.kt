@@ -13,6 +13,33 @@ class SessionHostOwnershipTest {
     private val device = DeviceCredential("wss://relay.example", "device", "test")
     private val paired = RemoteState(hostId = "host-1", hostName = "Desktop")
 
+    @Test fun `history selection is isolated by relay and reset by clear`() {
+        val root = temporary.newFolder()
+        val context = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getFilesDir() = root
+        }
+        val history = SessionGraphStore(context)
+        val other = device.copy(relayUrl = "wss://another.example")
+        assertTrue(history.setOpened(device, "open"))
+        assertTrue(history.setOpened(other, "open"))
+        history.clearDevice(device)
+        assertTrue(history.setOpened(device, "open"))
+        assertFalse(history.setOpened(other, "open"))
+        history.clear()
+        assertTrue(history.setOpened(other, "open"))
+    }
+
+    @Test fun `cold launch catalog bounds old Host previews and keeps the most recent sessions`() {
+        val store = SessionCatalogStore(temporary.newFile())
+        store.save(device, "host-1", (0..1000).map { SessionCatalogEntry("s$it", modifiedAt = it.toLong(), firstMessage = if (it == 999) "x".repeat(199) + "😀" else "x".repeat(4000)) })
+        val rows = store.load(device, "host-1")
+        assertEquals(1000, rows.size)
+        assertEquals("s1000", rows.first().sessionId)
+        assertEquals(200, rows.first().firstMessage?.length)
+        assertEquals("x".repeat(199), rows.single { it.sessionId == "s999" }.firstMessage)
+    }
+
     private fun assertOwner(state: RemoteState, vararg sessions: String) {
         val host = cachedHistoryTree(state).single()
         assertEquals("host-1", host.hostId)

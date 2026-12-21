@@ -13,8 +13,10 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+internal val previewingDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
 /** Persists download metadata and a local partial file for resumable chunked transfers. */
-class ArtifactDownloadStore(context: Context) {
+class ArtifactDownloadStore(context: Context, private val maxBytes: Long = 512L * 1024 * 1024) {
     private val appContext = context.applicationContext
     private val temporaryDirectory = File(appContext.filesDir, "artifact-downloads")
     private val metadataFile = File(appContext.filesDir, "download-tasks.json")
@@ -373,6 +375,33 @@ class ArtifactDownloadStore(context: Context) {
         return ActiveDownload(task.taskId, runtimeId, transferId, artifact, temporaryFile, receivedBytes).also {
             active[artifactTransferKey(runtimeId, transferId)] = it
         }
+    }
+
+    // MediaStore exports belong to the user. Only app-private completed files and
+    // abandoned partials are cache; live/resumable transfers keep their offsets.
+    @Synchronized
+    fun trimCache(protectedTaskId: String? = null): Set<String> {
+        val directory = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: File(appContext.filesDir, Environment.DIRECTORY_DOWNLOADS)
+        val candidates = tasks.values.mapNotNull { task ->
+            if (task.isWorkspaceShare || active.values.any { it.taskId == task.taskId }) return@mapNotNull null
+            val file = when (task.status) {
+                "completed" -> task.savedLocation?.let(::File)?.takeIf { it.parentFile == directory }
+                "cancelled", "failed" -> partFile(task.taskId)
+                else -> null
+            } ?: return@mapNotNull null
+            if (file.isFile) task.taskId to file else null
+        }
+        var bytes = candidates.sumOf { it.second.length() }
+        val removed = mutableSetOf<String>()
+        for ((id, file) in candidates.sortedBy { it.second.lastModified() }) {
+            if (bytes <= maxBytes) break
+            if (id == protectedTaskId || id in previewingDownloads) continue
+            val size = file.length()
+            if (file.delete()) { removed += id; bytes -= size }
+        }
+        delete(removed)
+        return removed
     }
 
     private fun publish(download: ActiveDownload): String {

@@ -22,6 +22,7 @@ import {
   type OutboundQueueDiagnostic,
   type OutboundQueueSource,
   type PathKind,
+  type SessionSyncRange,
 } from "@orbis/protocol";
 
 import { HostDeviceSession } from "./device-session.js";
@@ -640,10 +641,18 @@ export class DeviceLink {
     return false;
   }
 
+  /** Both bootstrap ordering and sealing use the negotiated wire channel. */
+  sessionSnapshotChannel(range?: SessionSyncRange): EnvelopeChannel {
+    if (this.active !== "relay" || relayHistoryMode(this.#options.relayHistoryMode) !== "background") return "msg";
+    const streams = this.#sessions.get("relay")?.historyStreams;
+    if (range === "catchup") return streams ? "catchup" : "bulk";
+    return range === "history" && streams ? "history" : "msg";
+  }
+
   /** Admission happens before seal consumes a nonce. A delivery owns all of its slices until
    * the last socket write, or until its entire path session is invalidated. */
   sendSessionSnapshot(payload: Uint8Array, done: (written: boolean) => void, onProgress?: () => void, source?: OutboundQueueSource,
-    range?: "preview" | "history" | "catchup"): boolean {
+    range?: SessionSyncRange): boolean {
     this.#syncRejection = undefined;
     const kind = this.#selector.active;
     const bytes = sessionSyncWireBytes(payload.byteLength);
@@ -652,9 +661,7 @@ export class DeviceLink {
     const session = this.#sessions.get(kind);
     const mux = this.#muxes.get(kind);
     if (session?.state !== "ready" || mux === undefined) return this.#rejectSync("session_not_ready", kind, bytes);
-    const background = kind === "relay" && relayHistoryMode(this.#options.relayHistoryMode) === "background";
-    const lane = background && session.historyStreams && range === "history" ? "history" :
-      background && range === "catchup" ? (session.historyStreams ? "catchup" : "bulk") : "msg";
+    const lane = this.sessionSnapshotChannel(range);
     if ([...this.#syncDeliveries].filter(delivery => !delivery.detail).length >= 32) return this.#rejectSync("delivery_limit", kind, bytes);
     if (this.#syncBytes + bytes > SESSION_SYNC_WIRE_LIMIT_BYTES) return this.#rejectSync("sync_byte_limit", kind, bytes);
     // ADR-0013 §6：bulk 有独立预算，不能以下载积压拒绝优先级更高的同步。

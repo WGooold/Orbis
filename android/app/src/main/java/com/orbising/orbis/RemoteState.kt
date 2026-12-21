@@ -1020,15 +1020,21 @@ private fun reduceSessionListResult(state: RemoteState, message: JsonObject): Re
         sessionListRequestEpochs = state.sessionListRequestEpochs - requestId)
 }
 
+internal fun RemoteState.archiveSessionId(message: JsonObject): String? {
+    val id = message["sessionId"]?.jsonPrimitive?.contentOrNull ?: return null
+    val kind = message["agentKind"]?.jsonPrimitive?.contentOrNull ?: return null
+    val existing = sessions[id]?.agentKind
+    return id.takeIf { existing == null || existing == kind }
+}
+
 private fun reduceSessionArchiveChanged(state: RemoteState, message: JsonObject): RemoteState {
-    val sessionId = message["sessionId"]?.jsonPrimitive?.contentOrNull ?: return state
-    val agentKind = message["agentKind"]?.jsonPrimitive?.contentOrNull ?: return state
+    val sessionId = state.archiveSessionId(message) ?: return state
     val archived = message["archived"]?.jsonPrimitive?.booleanOrNull ?: return state
     val requestId = message["requestId"]?.jsonPrimitive?.contentOrNull
     val entry = state.sessions[sessionId]
-    if (entry?.agentKind != null && entry.agentKind != agentKind) return state
     val changed = entry?.archived != archived
-    val next = state.copy(sessionListEpoch = if (changed) state.sessionListEpoch + 1 else state.sessionListEpoch)
+    val current = if (archived) state.withoutCachedHistory(setOf(sessionId)) else state
+    val next = current.copy(sessionListEpoch = if (changed) state.sessionListEpoch + 1 else state.sessionListEpoch)
     // 同一 requestId 的变更通知即这次归档的成功回执（ADR-0049 §7.5）。
     return if (requestId != null && state.ledger.operation(requestId) != null)
         next.ledgerReceipt(requestId, LedgerReceipt.Succeeded, System.currentTimeMillis()) else next

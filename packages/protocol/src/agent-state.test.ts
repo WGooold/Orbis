@@ -112,6 +112,9 @@ describe("领域 envelope", () => {
     const wireRequest = AgentStateRequestSchema.safeExtend({ protocolVersion: wire });
     const request = wireRequest.parse({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "r", sessionId: "s", agentKind: "codex", domains: ["execution"] });
     expect(request.domains).toEqual(["execution"]);
+    expect(request.includeArchived).toBeUndefined();
+    expect(wireRequest.parse({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "active",
+      scope: "host", domains: ["catalog"], includeArchived: false }).includeArchived).toBe(false);
     expect(() => wireRequest.parse({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "r", extra: 1 })).toThrow();
     expect(() => AgentStateRequestSchema.parse({ type: "agent.state.request", protocolVersion: PROTOCOL_VERSION, requestId: "r" })).toThrow();
 
