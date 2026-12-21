@@ -2629,8 +2629,8 @@ export class HostService {
       && !this.#disabledSources.has(backend.kind) && (store === undefined || backend.historyStore === store));
   }
 
-  #canEnsureCodexForStore(kind: CodexRuntimeKind, store: string): boolean {
-    if (this.#disabledSources.has(kind)) return false;
+  #canEnsureCodexForStore(deviceId: string, kind: CodexRuntimeKind, store: string): boolean {
+    if (this.#disabledSources.has(kind) || !allowsAgent(this.#agentView(deviceId), kind)) return false;
     if (this.#managedCodexLaunchable.has(kind)) return true;
     if (kind === "codexDesktop" && !this.#managedPolicy && this.#options.codexDesktopLaunchable === true) return true;
     return this.#backends.some(
@@ -2638,7 +2638,7 @@ export class HostService {
     );
   }
 
-  async #reviveCodexForStore(store: string, mode?: CodexLaunchMode): Promise<void> {
+  async #reviveCodexForStore(deviceId: string, store: string, mode?: CodexLaunchMode): Promise<void> {
     const ensureKind = async (kind: CodexRuntimeKind): Promise<void> => {
       if (kind === "codex") {
         await this.#ensureManagedCodex("codex");
@@ -2653,15 +2653,23 @@ export class HostService {
     };
     if (mode !== undefined) {
       const targetKind: CodexRuntimeKind = mode === "terminal" ? "codex" : "codexDesktop";
-      if (!this.#codexRuntimes(store).some(runtime => runtime.kind === targetKind) && this.#canEnsureCodexForStore(targetKind, store)) {
+      if (!this.#codexRuntimes(store).some(runtime => runtime.kind === targetKind) && this.#canEnsureCodexForStore(deviceId, targetKind, store)) {
         await ensureKind(targetKind);
       }
       return;
     }
     if (this.#codexRuntimes(store).length === 0) {
-      const eligible = (["codex", "codexDesktop"] as const).filter(kind => this.#canEnsureCodexForStore(kind, store));
-      if (eligible.length === 1) {
-        await ensureKind(eligible[0]!);
+      // Never pop open Codex Desktop GUI implicitly when mode is omitted; prefer headless terminal Codex,
+      // and only reconnect Codex Desktop implicitly if it was already an attached backend for this store.
+      if (this.#canEnsureCodexForStore(deviceId, "codex", store)) {
+        await ensureKind("codex");
+      } else if (
+        this.#backends.some(
+          backend => backend instanceof CodexRuntime && backend.kind === "codexDesktop" && !backend.isReady() && backend.historyStore === store,
+        ) &&
+        this.#canEnsureCodexForStore(deviceId, "codexDesktop", store)
+      ) {
+        await ensureKind("codexDesktop");
       }
     }
   }
@@ -7556,7 +7564,7 @@ export class HostService {
     context: AgentActivateContext, requireLaunch: (kind: AgentKind) => () => void): Promise<void> {
     const route = await this.#codexHistoryRoute(id);
     if (route.archived) throw new ActivationError("session_not_found", "请先恢复这个已归档会话");
-    await this.#reviveCodexForStore(route.store, mode);
+    await this.#reviveCodexForStore(deviceId, route.store, mode);
     const candidates = this.#codexRuntimes(route.store);
     const live = candidates.filter(runtime => runtime.servingActivation(route.threadId));
     if (live.length > 1) throw new SessionArchiveError("session_busy", "无法确认 Codex 当前运行连接");
@@ -7748,7 +7756,7 @@ export class HostService {
       if (message.type === "session.archive" && isCodexHistoryId(message.sessionId)) {
         const link = this.#links.get(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
         const route = await this.#codexHistoryRoute(message.sessionId);
-        await this.#reviveCodexForStore(route.store);
+        await this.#reviveCodexForStore(deviceId, route.store);
         const candidates = this.#codexRuntimes(route.store);
         const live = candidates.filter(runtime => runtime.servingActivation(route.threadId));
         const selected = live[0] ?? candidates[0];

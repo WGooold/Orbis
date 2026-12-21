@@ -28,7 +28,7 @@ import { endpointRecordLive, publishEndpoint, readEndpointRecord, sameBridge, wi
 import { clearDesktopRecovery } from "./codex-desktop-recovery.js";
 import { CodexDesktopRefreshBridge } from "./codex-desktop-refresh-bridge.js";
 import { startDesktopCli } from "./codex-desktop-startup.js";
-import { isLoopbackEndpointUrl, resolveCodexProcessEnvironment } from "./codex-terminal-environment.js";
+import { isLoopbackEndpointUrl } from "./codex-terminal-environment.js";
 
 /** The backend was stopped before this was thrown, and no GUI input was read. */
 export class DesktopBridgeSetupError extends Error {
@@ -172,11 +172,7 @@ export async function runBridge(options: BridgeOptions): Promise<number> {
   if (processEvents) for (const signal of setupSignals) process.on(signal, onSetupSignal);
   const endSetup = (): void => { if (processEvents) for (const signal of setupSignals) process.off(signal, onSetupSignal); };
   // Both markers let a later reaper prove this backend belongs to this Host's Desktop wrapper.
-  const baseEnv = await resolveCodexProcessEnvironment(options.env ?? process.env, {
-    stripOriginatorOverride: false,
-    log,
-  });
-  const env = { ...baseEnv, [DESKTOP_ENDPOINT_MARKER]: endpointFile, [DESKTOP_BACKEND_MARKER]: instanceId };
+  const env = { ...(options.env ?? process.env), [DESKTOP_ENDPOINT_MARKER]: endpointFile, [DESKTOP_BACKEND_MARKER]: instanceId };
   let started: Awaited<ReturnType<typeof startDesktopCli>>;
   try { started = await startDesktopCli(options.codex, [...options.args, "--listen", url], { env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true }); }
   catch (error) { endSetup(); throw error; }

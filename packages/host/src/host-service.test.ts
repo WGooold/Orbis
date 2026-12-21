@@ -4463,6 +4463,9 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       onEvent: () => {},
     });
     const ensureCodexRuntime = vi.fn(async () => revivedRuntime);
+    const ensureCodexDesktop = vi.fn(async () => {
+      throw new Error("should not implicitly open Codex Desktop GUI when mode is omitted");
+    });
     host = await HostService.create({
       relayUrl: relay.url,
       ...relayBusinessHostOptions(relay.url),
@@ -4474,6 +4477,8 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       lan: false,
       codexRuntime: firstRuntime,
       ensureCodexRuntime,
+      codexDesktopLaunchable: true,
+      ensureCodexDesktop,
     });
     await host.start();
     const connected = await readyDeviceCapturing({ host, relay });
@@ -4521,6 +4526,7 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
       codexCatalogId: idOnWire,
     });
     expect(ensureCodexRuntime).toHaveBeenCalledOnce();
+    expect(ensureCodexDesktop).not.toHaveBeenCalled();
     expect(revivedRpc.mock.calls.some(([method]) => method === "thread/resume")).toBe(true);
   });
 

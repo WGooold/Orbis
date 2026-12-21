@@ -290,6 +290,8 @@ export class DesktopRuntime {
   #batchCancelled = false;
   #codexReloadPending = false;
   #codexRecoveryTimer: NodeJS.Timeout | undefined;
+  #codexHealthyTimer: NodeJS.Timeout | undefined;
+  #codexCrashCount = 0;
   #dshReloadPending = false;
   #reloadingAgent = false;
   #selectionError = false;
@@ -1850,6 +1852,10 @@ export class DesktopRuntime {
       clearTimeout(this.#codexRecoveryTimer);
       this.#codexRecoveryTimer = undefined;
     }
+    if (this.#codexHealthyTimer !== undefined) {
+      clearTimeout(this.#codexHealthyTimer);
+      this.#codexHealthyTimer = undefined;
+    }
     const controller = new AbortController();
     this.#codexPrepare = controller;
     this.#emit({ event: "preparation", kind: "codex", state: "preparing" });
@@ -1862,32 +1868,66 @@ export class DesktopRuntime {
         await this.#releaseCodex();
         if (this.#desired !== settings || controller.signal.aborted || !current()) return;
       }
-      const server = await CodexAppServer.create({
-        log: line => this.log(line),
-        onExit: () => {
-          if (this.#codex !== server) return;
-          if (this.#desired === settings && settings.codexEnabled && !controller.signal.aborted && current()) {
-            this.log("Codex 终端后端已意外断开，将在 1.5s 后自动重连");
+      let runtimeRef: CodexRuntime | undefined;
+      const handleUnexpectedExit = () => {
+        if (!runtimeRef || this.#codexRuntime !== runtimeRef) return;
+        if (this.#codexHealthyTimer !== undefined) {
+          clearTimeout(this.#codexHealthyTimer);
+          this.#codexHealthyTimer = undefined;
+        }
+        const deadRuntime = runtimeRef;
+        this.#codex = undefined;
+        this.#codexRuntime = undefined;
+        this.#service?.detachCodexRuntime(deadRuntime);
+        if (this.#desired === settings && settings.codexEnabled && !controller.signal.aborted && current()) {
+          this.#codexCrashCount += 1;
+          const backoffs = [1_500, 5_000, 15_000] as const;
+          const delayMs = backoffs[this.#codexCrashCount - 1];
+          if (delayMs !== undefined) {
+            this.log(`Codex 终端后端已意外断开，将在 ${(delayMs / 1000).toFixed(1)}s 后自动重连（第 ${this.#codexCrashCount}/3 次）`);
             if (this.#codexRecoveryTimer !== undefined) clearTimeout(this.#codexRecoveryTimer);
             this.#codexRecoveryTimer = setTimeout(() => {
               this.#codexRecoveryTimer = undefined;
               if (this.#desired === settings && current()) void this.#ensureCodex(settings);
-            }, 1_500);
+            }, delayMs);
             this.#codexRecoveryTimer.unref?.();
           } else {
-            this.log("Codex 终端后端已断开，下次访问会话时将按需自动重连");
+            const msg = "Codex 终端后端连续异常退出，已暂停自动重启（下次打开会话时将按需重试）";
+            this.log(msg);
+            this.#emit({ event: "preparation", kind: "codex", state: "error", message: msg });
           }
-        },
+        } else {
+          this.log("Codex 终端后端已断开，下次访问会话时将按需自动重连");
+          this.#emit({ event: "preparation", kind: "codex", state: "idle" });
+        }
+      };
+      const server = await CodexAppServer.create({
+        log: line => this.log(line),
+        onExit: handleUnexpectedExit,
       });
       // 这次接入可能已经因为暂停或改设置而作废：不留没人要的后台进程。
       if (this.#desired !== settings || controller.signal.aborted || !current()) { await server.stop().catch(() => undefined); return; }
-      const runtime = new CodexRuntime({ server, sourceCoalesceMs: CODEX_SOURCE_COALESCE_MS, log: line => this.log(line), onEvent: () => {} });
+      const runtime = new CodexRuntime({
+        server,
+        sourceCoalesceMs: CODEX_SOURCE_COALESCE_MS,
+        log: line => this.log(line),
+        onUnexpectedServerExit: handleUnexpectedExit,
+        onEvent: () => {},
+      });
+      runtimeRef = runtime;
       this.#codex = server;
       this.#codexRuntime = runtime;
       // 服务可能已经停掉（暂停正在收尾），那就只收自己的进程。
       const service = this.#service;
       if (service === undefined) { await this.#stopCodex(); return; }
       service.attachCodexRuntime(runtime);
+      this.#codexHealthyTimer = setTimeout(() => {
+        this.#codexHealthyTimer = undefined;
+        if (this.#codexRuntime === runtime && runtime.isReady()) {
+          this.#codexCrashCount = 0;
+        }
+      }, 15_000);
+      this.#codexHealthyTimer.unref?.();
       this.#emit({ event: "preparation", kind: "codex", state: "ready" });
       return runtime;
     } catch (error) {
@@ -1922,9 +1962,14 @@ export class DesktopRuntime {
   /** 停止终端 Codex 后端（app-server 子进程与它的 runtime）。 */
   async #stopCodex(): Promise<void> {
     this.#codexReloadPending = false;
+    this.#codexCrashCount = 0;
     if (this.#codexRecoveryTimer !== undefined) {
       clearTimeout(this.#codexRecoveryTimer);
       this.#codexRecoveryTimer = undefined;
+    }
+    if (this.#codexHealthyTimer !== undefined) {
+      clearTimeout(this.#codexHealthyTimer);
+      this.#codexHealthyTimer = undefined;
     }
     this.#codexPrepare?.abort(); this.#codexPending = undefined;
     await this.#releaseCodex().catch(error => this.log(String(error)));
@@ -2118,11 +2163,12 @@ export class DesktopRuntime {
 
   async #sharedResourceServices(): Promise<readonly ResourceSharedServiceSource[]> {
     const services: ResourceSharedServiceSource[] = [];
-    if (this.#codex) {
-      const owned = this.#codex.mode === "owned";
-      const codexEndpoint = this.#codex.endpoint;
+    const activeCodex = this.#codexRuntime?.appServer ?? this.#codex;
+    if (activeCodex) {
+      const owned = activeCodex.mode === "owned";
+      const codexEndpoint = activeCodex.endpoint;
       const codexRemote = Boolean(codexEndpoint && !isLoopbackEndpoint(codexEndpoint));
-      const codexPid = this.#codex.pid
+      const codexPid = activeCodex.pid
         ?? (!codexRemote && codexEndpoint ? await this.#loopbackPids.resolveUrl(codexEndpoint) : null);
       services.push({
         id: "service:codex",
@@ -3138,6 +3184,15 @@ export class DesktopRuntime {
     // HOST-DESKTOP-CANCEL-01: revoke every lifecycle before the first await. A
     // slow service drain cannot leave a Desktop launch or native probe authorized.
     this.#codexReloadPending = false;
+    this.#codexCrashCount = 0;
+    if (this.#codexRecoveryTimer !== undefined) {
+      clearTimeout(this.#codexRecoveryTimer);
+      this.#codexRecoveryTimer = undefined;
+    }
+    if (this.#codexHealthyTimer !== undefined) {
+      clearTimeout(this.#codexHealthyTimer);
+      this.#codexHealthyTimer = undefined;
+    }
     this.#codexPending = undefined;
     const prepare = this.#codexPrepare; this.#codexPrepare = undefined; prepare?.abort();
     const service = this.#service; this.#service = undefined;

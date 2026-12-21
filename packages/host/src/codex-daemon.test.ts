@@ -548,12 +548,13 @@ describe("CodexAppServer owned 模式启动", () => {
     let child: ChildProcess | undefined;
     try {
       const server = await CodexAppServer.create({
-        requestTimeoutMs: 6_000,
+        requestTimeoutMs: 8_000,
         onExit: optionExit,
         resolveCli: async () => ({ command: process.execPath, prefixArgs: [] }),
         spawnImpl: (command, args, options) => {
-          expect(options?.env?.NO_PROXY).toContain("127.0.0.1");
-          expect(options?.env?.no_proxy).toContain("127.0.0.1");
+          // Child environment inherits user proxy vars verbatim without Orbis tampering
+          expect(options?.env?.HTTP_PROXY).toBe(`http://127.0.0.1:${proxyPort}`);
+          expect(options?.env?.NO_PROXY).toBe("");
           const port = Number(new URL(args[args.indexOf("--listen") + 1]!).port);
           appHttp.listen(port, "127.0.0.1");
           child = spawn(command, ["-e", "setInterval(() => {}, 1000)"], options!);

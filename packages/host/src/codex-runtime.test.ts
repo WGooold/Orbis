@@ -2049,7 +2049,7 @@ describe("CodexRuntime", () => {
   it("catalog：归档参数透传到 thread/list，并保留 archived 标记", async () => {
     const h = makeHarness();
     const pending = h.runtime.catalog(true);
-    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [], archived: true }, 8_000, { maxResponseBytes: 4 * 1024 * 1024 });
+    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [], archived: true }, 8_000);
     h.resolveNext({
       data: [{ id: "archived-1", cwd: "D:/repo", createdAt: 100, updatedAt: 200, turns: [] }],
     });
@@ -2061,7 +2061,7 @@ describe("CodexRuntime", () => {
   it("catalog：thread/list 的结果映射成 agentKind=codex 的目录条目（Unix 秒 → 毫秒）", async () => {
     const h = makeHarness();
     const pending = h.runtime.catalog();
-    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [] }, 8_000, { maxResponseBytes: 4 * 1024 * 1024 });
+    expect(h.requests).toHaveBeenCalledWith("thread/list", { limit: 200, modelProviders: [] }, 8_000);
     h.resolveNext({
       data: [
         {

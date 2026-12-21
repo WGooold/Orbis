@@ -22,8 +22,9 @@ import {
 
 export const DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS = 6_000;
 export const DEFAULT_SESSION_P2P_ACTIVE_STALL_MS = 2_400;
+export const DEFAULT_SESSION_P2P_STALL_WINDOW_MS = 60_000;
 export const DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS = 120_000;
-export const SESSION_P2P_SUSTAINED_ACK_BYTES = 16 * 1024;
+export const SESSION_P2P_SUSTAINED_ACK_BYTES = 4 * 1024;
 
 const P2pWireFrameSchema = V2FrameSchema.extend({
   protocolVersion: RelayWireProtocolVersionSchema,
@@ -90,6 +91,7 @@ interface ActiveSessionP2pEntry {
 
 interface DeviceP2pStallState {
   consecutiveStalls: number;
+  lastStallAt: number;
   cooldownUntil: number;
 }
 
@@ -470,14 +472,18 @@ export class SessionP2pManager {
     if (recordActiveStall && current.outboundAckedBytes < SESSION_P2P_SUSTAINED_ACK_BYTES) {
       const now = this.#now();
       const prev = this.#stallState.get(deviceId);
-      const consecutiveStalls = (prev?.consecutiveStalls ?? 0) + 1;
+      const recent = prev !== undefined && now - prev.lastStallAt <= DEFAULT_SESSION_P2P_STALL_WINDOW_MS;
+      const consecutiveStalls = (recent ? prev.consecutiveStalls : 0) + 1;
       const cooldownUntil = consecutiveStalls >= 2 ? now + DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS : 0;
-      this.#stallState.set(deviceId, { consecutiveStalls, cooldownUntil });
+      this.#stallState.set(deviceId, { consecutiveStalls, lastStallAt: now, cooldownUntil });
       this.#options.log?.(
         `SessionP2P active outbound stall #${consecutiveStalls} on ${deviceId} (acked=${current.outboundAckedBytes}B)${
           cooldownUntil > 0 ? `; entering ${DEFAULT_SESSION_P2P_STALL_COOLDOWN_MS}ms Relay cooldown` : ""
         }`,
       );
+    }
+    if (notifyOffline) {
+      this.#options.onDeviceOffline(deviceId);
     }
     if (!this.#closed && remoteCloseReason !== undefined && this.#options.resolveDevice(deviceId)) {
       this.#options.sendSignaling(deviceId, {
@@ -486,9 +492,6 @@ export class SessionP2pManager {
         sessionId: current.sessionId,
         reason: remoteCloseReason,
       });
-    }
-    if (notifyOffline) {
-      this.#options.onDeviceOffline(deviceId);
     }
   }
 }

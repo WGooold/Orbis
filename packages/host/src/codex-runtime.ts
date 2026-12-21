@@ -174,6 +174,8 @@ export type CodexRuntimeOptions = {
   sourceCoalesceMs?: number;
   runtimeId?: string;
   log?: (line: string) => void;
+  /** Invoked when a live `codex app-server` exits unexpectedly (including across provider reloads). */
+  onUnexpectedServerExit?: () => void;
   /**
    * 事件出口：Host 包一层 per-thread runtimeId（`codex:<threadId>`）后广播给设备
    * （同 loopback 的 onRuntimeEvent）。threadId 未知的罕见事件落到裸 runtimeId 上。
@@ -790,6 +792,10 @@ export class CodexRuntime implements AgentBackend {
     return this.#started;
   }
 
+  get appServer(): CodexAppServer {
+    return this.#server;
+  }
+
   assertProviderSwitchReady(): void {
     if (isDesktopAppServer(this.#server)) {
       throw new Error("Codex Desktop 正在使用共享后端；请先结束 Desktop 连接，再切换供应商，避免更改运行中的配置");
@@ -810,7 +816,10 @@ export class CodexRuntime implements AgentBackend {
     await old.stop();
     old.onExit?.(0);
     if (!current() || this.#stopping || old !== this.#server) return;
-    const server = await CodexAppServer.create({ ...(this.#options.log ? { log: this.#options.log } : {}) });
+    const server = await CodexAppServer.create({
+      ...(this.#options.log ? { log: this.#options.log } : {}),
+      ...(this.#options.onUnexpectedServerExit ? { onExit: () => this.#options.onUnexpectedServerExit?.() } : {}),
+    });
     if (!current() || this.#stopping || old !== this.#server) { await server.stop(); return; }
     this.#server = server;
     this.#catalogConnection = randomUUID();
@@ -1765,7 +1774,8 @@ export class CodexRuntime implements AgentBackend {
     try {
       for (let page = 0; page < maxPages; page++) {
         const params = { limit, modelProviders: [], ...(archived ? { archived: true } : {}), ...(cursor === undefined ? {} : { cursor }) };
-        const result = object(await server.request("thread/list", params, page === 0 ? 8_000 : 5_000, { maxResponseBytes: 4 * 1024 * 1024 }));
+        const result = object(await (page === 0 ? server.request("thread/list", params, 8_000)
+          : server.request("thread/list", params, 5_000, { maxResponseBytes: 4 * 1024 * 1024 })));
         if (!Array.isArray(result.data)) throw new Error("thread/list 响应缺少 data");
         pages.push(result.data.flatMap((raw): AgentSessionSummary[] => {
           const thread = object(raw);

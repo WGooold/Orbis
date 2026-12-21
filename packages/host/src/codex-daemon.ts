@@ -31,9 +31,9 @@ import WebSocket from "ws";
 import { agentInvocation, findExternalAgentEntries, stopAgentProcess } from "./agent-command.js";
 import { readCodexSelection } from "./codex-selection.js";
 import {
+  codexTerminalEnvironment,
   isLoopbackEndpointUrl,
   loopbackHttpRequest,
-  resolveCodexProcessEnvironment,
 } from "./codex-terminal-environment.js";
 
 export const CODEX_RUNTIME_ID = "codex";
@@ -294,10 +294,7 @@ export class CodexAppServer {
         // CODEX-SHARED-HISTORY-01: native source categories do not isolate Desktop
         // history. Reuse the selected CLI instead of downloading a second runtime.
         // Unload only after the final subscriber leaves AND the turn is idle.
-        const env = await resolveCodexProcessEnvironment(options.env ?? process.env, {
-          stripOriginatorOverride: true,
-          ...(options.log ? { log: options.log } : {}),
-        });
+        const env = options.env ?? codexTerminalEnvironment();
         const invocation = agentInvocation({ command, prefixArgs }, ["app-server", "-c", "thread_unload_delay_secs=0", "--listen", server.#endpoint, ...(options.extraArgs ?? [])], env);
         const child = spawnFn(invocation.command, invocation.args, {
           ...(options.cwd ? { cwd: options.cwd } : {}),
@@ -665,7 +662,7 @@ async function waitHealthz(port: number, timeoutMs: number, signal: AbortSignal)
   while (!signal.aborted && Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    const attemptTimeoutMs = Math.min(1_500, Math.max(200, remaining));
+    const attemptTimeoutMs = Math.min(3_000, Math.max(250, remaining));
     try {
       const response = await loopbackHttpRequest(`http://127.0.0.1:${port}/healthz`, {
         timeoutMs: attemptTimeoutMs,
@@ -686,10 +683,11 @@ async function waitHealthz(port: number, timeoutMs: number, signal: AbortSignal)
 function wsTransport(url: string, timeoutMs: number): Promise<CodexTransport> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const socket = new WebSocket(
-      url,
-      isLoopbackEndpointUrl(url) ? { agent: false, handshakeTimeout: timeoutMs } : { handshakeTimeout: timeoutMs },
-    );
+    const wsOptions = {
+      ...(isLoopbackEndpointUrl(url) ? { agent: false as const } : {}),
+      ...(timeoutMs > 0 ? { handshakeTimeout: timeoutMs } : {}),
+    };
+    const socket = new WebSocket(url, wsOptions);
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -730,10 +728,7 @@ async function spawnedStdioTransport(
   logTag: string,
   onStderr?: (chunk: Buffer, logTag: string) => void,
 ): Promise<CodexTransport> {
-  const env = await resolveCodexProcessEnvironment(options.env ?? process.env, {
-    stripOriginatorOverride: options.mode !== "desktop",
-    ...(options.log ? { log: options.log } : {}),
-  });
+  const env = options.env ?? (options.mode === "stdio" ? codexTerminalEnvironment() : undefined);
   const invocation = agentInvocation(cli, subArgs, env);
   const child = (options.spawnImpl ?? spawn)(invocation.command, invocation.args, {
     ...(options.cwd ? { cwd: options.cwd } : {}),

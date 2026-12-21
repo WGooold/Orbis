@@ -165,7 +165,7 @@ describe("Codex sidebar catalog batch", () => {
     b.runtime.seedDesktopThreads(["disk", "draft", "later"]);
     b.request.mockResolvedValueOnce({ data: [row("other")], nextCursor: null });
     const second = await b.runtime.catalogViews(false, true, batch);
-    expect(b.request.mock.calls).toEqual([["thread/list", { limit: 200, modelProviders: [] }, 8_000, { maxResponseBytes: 4 * 1024 * 1024 }]]);
+    expect(b.request.mock.calls).toEqual([["thread/list", { limit: 200, modelProviders: [] }, 8_000]]);
     expect(second.unified).toMatchObject({ complete: true, sessions: [{ sessionId: "other" }] });
     expect(second.legacy.map(item => item.sessionId)).toEqual(["codex-desktop:disk"]);
     expect((await b.runtime.catalog()).map(item => item.sessionId).sort()).toEqual(["codex-desktop:disk", "codex-desktop:later"]);
