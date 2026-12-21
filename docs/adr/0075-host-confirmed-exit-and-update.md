@@ -23,7 +23,7 @@ Status: accepted（已实现；macOS 自动验证完成；Windows 验证、发�
 | HOST-EXIT-07 | Host 退出和更新保留由 Host 打开的 DeepSeek Desktop 及其后代。独立启动记录在创建进程前发布，初始快照、后续扫描与逐次终止均核对同一归属边界；Desktop 后端尚未就绪不改变归属。 |
 | HOST-UPDATE-01 | 应用内 Host 更新先确认中断影响，再下载和校验；成功收尾后才打开安装包。重复点击只执行一次；下载、校验、收尾或启动安装包失败均保持可见失败状态。下载期间仍可请求退出。 |
 | HOST-UPDATE-02 | 旧版 Windows 安装器通过 `--prepare-update` 请求已有 Host 展示确认的兼容入口继续保留。应用内已收尾的更新传递专用参数与当前主进程 `/ORBISWAITPID`，避免二次确认与退出释放竞态，并在安装完成后重新打开 Host。 |
-| HOST-UPDATE-03 | Windows 安装器用包内的只读检查确认目标目录相关进程和 Orbis 管理的本地 DeepSeek Web 是否仍在运行；传入 `/ORBISWAITPID` 时先等待正在退出的主进程完成释放。确认无占用就直接覆盖，不启动旧 Host，也不依赖旧版运行文件。仍有后台运行时，交互安装先确认中断影响，再向支持此入口的旧安装请求 `--prepare-update-confirmed`。若旧版收尾失败且仅剩目标目录的 `OrbisHost.exe` 外壳存活（无 `node.exe` 与 DeepSeek Web 后台），交互安装向用户二次确认后结束该外壳并复查；否则列出进程名和 PID，要求手动关闭后重试。检查失败、取消或静默安装仍有进程时不覆盖。 |
+| HOST-UPDATE-03 | Windows 安装器用包内的只读检查确认目标目录相关进程和 Orbis 管理的本地 DeepSeek Web 是否仍在运行；传入 `/ORBISWAITPID` 时先等待正在退出的主进程完成释放。确认进程已退出后，在覆盖前仅检查本次安装要替换的 EXE、DLL 和 .node 文件；无法替换时报告文件路径并停止安装。不启动旧 Host，也不依赖旧版运行文件。仍有后台运行时，交互安装先确认中断影响，再向支持此入口的旧安装请求 `--prepare-update-confirmed`。若旧版收尾失败且仅剩目标目录的 `OrbisHost.exe` 外壳存活（无 `node.exe` 与 DeepSeek Web 后台），交互安装向用户二次确认后结束该外壳并复查；否则列出进程名和 PID，要求手动关闭后重试。检查失败、取消或静默安装仍有进程时不覆盖。 |
 | HOST-UPDATE-04 | QUIC 打包将 Go 缓存复制出的 LICENSE 设为可写，保留许可内容。Windows 安装器可覆盖旧包中的只读文件，卸载也可移除这些文件。 |
 | HOST-UPDATE-05 | 本地运行时损坏（`desktop-shutdown.js` 缺失、Node 无法启动或收尾脚本在发射 `ready` 前报 `ERR_MODULE_NOT_FOUND` / `MODULE_NOT_FOUND`）时，运行中的桌面 Host 记录 `stderr` 诊断日志并降级放行交互退出、应用内更新及安装器已确认收尾 IPC（核心仍在运行则直接通知关闭或终止后排空），不因旧版脚本残缺锁死退出与自愈升级；非缺模块的收尾运行期错误继续失败保留。 |
 | HOST-LIVE-01 | 运行中的 Host 不再要求先手动暂停：常规设置中的启动参数（电脑名称、中继、预启动开关、DSH 启动链接）、Agent 安装 / 批量更新和 DSH Server 重启由 Host 自行暂停、执行并恢复连接；终端接入开关与登录启动仍即时生效。操作按钮写明“并重新连接”，有在线会话时确认页显示会暂时断开的会话数。 |
@@ -39,7 +39,7 @@ Host 更新的哈希与文件提交移到后台线程，使用独立临时目录
 
 回归见 [HostExitTest](../../packages/windows-host/src/tests/HostExitTest.cpp)、[HostLiveChangeTest](../../packages/windows-host/src/tests/HostLiveChangeTest.cpp)、[agent-download-plan.test.ts](../../packages/host/src/agent-download-plan.test.ts) 与 [本机验证记录](../../.artifacts/host-download-progress-20261124/)。未安装或发布。
 
-本次不改变 Relay / App 线协议或自动更新 Agent 的语义。Agent 安装的暂停由 HOST-LIVE-01 自动处理，安装确认继续适用。系统强制结束、应用崩溃、独立终端生命周期和完整安装事务回滚不属于本次已验证保证；Windows 安装器不通过 Restart Manager 自动关闭应用；未被进程检查识别的文件占用仍由安装器按文件复制错误处理。
+本次不改变 Relay / App 线协议或自动更新 Agent 的语义。Agent 安装的暂停由 HOST-LIVE-01 自动处理，安装确认继续适用。系统强制结束、应用崩溃、独立终端生命周期和完整安装事务回滚不属于本次已验证保证；Windows 安装器不通过 Restart Manager 自动关闭应用；其他文件占用或检查后新产生的占用仍按文件复制错误处理。
 
 ## 实现
 
@@ -85,7 +85,7 @@ Host 更新的哈希与文件提交移到后台线程，使用独立临时目录
 
 原设计假设 Codex 桌面桥接停止后需要用户重新打开桌面端，重新拉起只作为偶发情况按失败处理。现场 Codex 桌面端在桥接退出后约 1 秒内重新拉起新的桥接并写入端点记录，收尾核对报“后台已重新启动”，Host 恢复运行并重启核心；只要 Codex 桌面端开着，退出基本必然失败，而停止桥接本身只会中断桌面端任务。现场进程时间线：桥接 10:49:57 由 ChatGPT 重新拉起，Host 核心 10:49:58 由收尾失败路径重启。
 
-桥接在 Windows 上使用暂存到 `%LOCALAPPDATA%\Orbis\wrapper` 的 launcher 与 node，实现脚本从安装目录只读一次，运行时不含原生模块，因此不占用 Host 安装目录；macOS 不受文件占用影响。更新收尾因此同样不处理桥接，Windows 安装器不通过 Restart Manager 自动关闭应用；未被进程检查识别的文件占用仍由安装器按文件复制错误处理。旧版 Host 不支持收尾入口且仍有后台运行时，安装器列出检测到的进程，要求手动关闭后重试。
+桥接在 Windows 上使用暂存到 `%LOCALAPPDATA%\Orbis\wrapper` 的 launcher 与 node，实现脚本从安装目录只读一次，运行时不含原生模块，因此不占用 Host 安装目录；macOS 不受文件占用影响。更新收尾因此同样不处理桥接，Windows 安装器不通过 Restart Manager 自动关闭应用；其他文件占用或检查后新产生的占用仍按文件复制错误处理。旧版 Host 不支持收尾入口且仍有后台运行时，安装器列出检测到的进程，要求手动关闭后重试。
 
 实现：[desktop-shutdown.ts](../../packages/host/src/desktop-shutdown.ts) 不再采集 Codex 端点记录；[main.cpp](../../packages/windows-host/src/main.cpp) 收尾失败时显示窗口；[Main.qml](../../packages/windows-host/src/qml/Main.qml) 三处确认文案去掉 Codex 桌面桥接。另修正 [codex-desktop-wrapper.ts](../../packages/host/src/codex-desktop-wrapper.ts) 定期重发比较时漏掉末尾换行、导致每 5 秒重写端点文件的问题。
 
