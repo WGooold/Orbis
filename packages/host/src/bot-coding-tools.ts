@@ -16,6 +16,10 @@ export interface BotCodingToolsOptions {
   getExtraAllowedRoots?: () => readonly string[];
   /** Optional fallback directory when no projectDirs are bound (defaults to os.homedir()). */
   getDefaultCwd?: () => string | null | undefined;
+  /** Optional Host-protected files/directories that must never be accessed by Bot tools. */
+  getForbiddenPaths?: () => readonly string[];
+  /** Optional predicate returning true during non-Owner collaborator or external event turns. */
+  isRestrictedNonOwnerTurn?: () => boolean;
 }
 
 const DEFAULT_READ_MAX_LINES = 2000;
@@ -181,18 +185,65 @@ function resolveUserPath(rawPath: unknown, cwd: string): string {
   return path.resolve(cwd, cleaned);
 }
 
+const PROTECTED_HOST_BASENAMES = new Set([
+  "connector-secrets.json",
+  "connectors.json",
+  "orbis-bot.json",
+  "bots-registry.json",
+  "internal-state.json",
+]);
+
 function assertPathInScope(
   rawPath: unknown,
   cwd: string,
   options: BotCodingToolsOptions,
+  accessMode: "read" | "write" | "exec" = "read",
 ): string {
   const target = resolveUserPath(rawPath, cwd);
-  const boundDirs = options.getProjectDirs().map((d) => d.trim()).filter(Boolean);
-  if (boundDirs.length === 0) return target;
+  const canonicalTarget = canonicalizePath(target);
+  const targetBase = path.basename(canonicalTarget);
 
+  const forbiddenPaths = (options.getForbiddenPaths?.() ?? []).map((p) => p.trim()).filter(Boolean);
+  for (const forbidden of forbiddenPaths) {
+    if (isWithinDir(canonicalTarget, forbidden)) {
+      throw new Error(`权限拒绝：路径 "${target}" 属于 Host 受保护凭据或内部状态区域。`);
+    }
+  }
+  if (PROTECTED_HOST_BASENAMES.has(targetBase) && isWithinDir(canonicalTarget, path.dirname(options.botHomeDir))) {
+    throw new Error(`权限拒绝：禁止通过文件工具直接读写受保护配置 "${targetBase}"。`);
+  }
+
+  const restrictedNonOwner = options.isRestrictedNonOwnerTurn?.() === true;
+  const uploadsDir = path.join(options.botHomeDir, "uploads");
+  if (
+    restrictedNonOwner &&
+    accessMode === "write" &&
+    isWithinDir(canonicalTarget, options.botHomeDir) &&
+    !isWithinDir(canonicalTarget, uploadsDir)
+  ) {
+    throw new Error(
+      `权限拒绝：协作者或外部事件轮次禁止修改 Bot 长期记忆与主目录配置（SOUL.md / MEMORY.md / skills）。`,
+    );
+  }
+
+  const boundDirs = options.getProjectDirs().map((d) => d.trim()).filter(Boolean);
   const extraRoots = (options.getExtraAllowedRoots?.() ?? []).map((d) => d.trim()).filter(Boolean);
+
+  if (boundDirs.length === 0) {
+    if (restrictedNonOwner) {
+      const nonOwnerAllowed = [...extraRoots, options.botHomeDir];
+      if (nonOwnerAllowed.some((root) => isWithinDir(canonicalTarget, root))) {
+        return target;
+      }
+      throw new Error(
+        `权限拒绝：当前 Bot 未绑定 projectDirs，协作者或外部事件轮次禁止访问受管工作树以外的主机目录。`,
+      );
+    }
+    return target;
+  }
+
   const allowedRoots = [...boundDirs, ...extraRoots, options.botHomeDir];
-  if (allowedRoots.some((root) => isWithinDir(target, root))) return target;
+  if (allowedRoots.some((root) => isWithinDir(canonicalTarget, root))) return target;
 
   throw new Error(
     `路径 "${target}" 超出当前项目 Bot 的管辖目录边界（已绑定：${boundDirs.join("、")}）。`,
@@ -587,7 +638,7 @@ function createWriteBotTool(options: BotCodingToolsOptions): AgentTool {
       const content = typeof params.content === "string" ? params.content : "";
 
       const cwd = resolveEffectiveCwd(options);
-      const target = assertPathInScope(params.path, cwd, options);
+      const target = assertPathInScope(params.path, cwd, options, "write");
 
       return withFileMutationQueue(target, async () => {
         if (signal?.aborted) throw new Error("aborted");
@@ -651,7 +702,7 @@ function createEditBotTool(options: BotCodingToolsOptions): AgentTool {
 
       const displayPath = params.path;
       const cwd = resolveEffectiveCwd(options);
-      const target = assertPathInScope(displayPath, cwd, options);
+      const target = assertPathInScope(displayPath, cwd, options, "write");
 
       return withFileMutationQueue(target, async () => {
         if (signal?.aborted) throw new Error("aborted");
@@ -1034,7 +1085,9 @@ function createBashBotTool(options: BotCodingToolsOptions): AgentTool {
       if (!params.command || !params.command.trim()) throw new Error("缺少 command 参数。");
 
       const defaultCwd = resolveEffectiveCwd(options);
-      const cwd = params.cwd?.trim() ? assertPathInScope(params.cwd, defaultCwd, options) : defaultCwd;
+      const cwd = params.cwd?.trim()
+        ? assertPathInScope(params.cwd, defaultCwd, options, "exec")
+        : assertPathInScope(defaultCwd, defaultCwd, options, "exec");
       if (params.cwd?.trim() && (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory())) {
         throw new Error(`工作目录不存在: ${cwd}`);
       }

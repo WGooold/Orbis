@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { AgentKindSchema } from "./agent-kind.js";
 import { SessionConfigurationCatalogSchema, SessionConfigurationValuesSchema } from "./session-configuration.js";
+import { BotConnectorSummarySchema, BotConnectorTestResultSchema } from "./bot-connectors.js";
+export * from "./bot-connectors.js";
 
 /** ADR-0107: Pi Core in-process multi-bot fleet, Live Workbench, deterministic controls, source-stamped botRole & desk digest. */
 export const HOST_FEATURE_BOT = "host.bot.v2" as const;
@@ -370,6 +372,7 @@ export const BotSummarySchema = z.strictObject({
   runningCount: z.number().int().nonnegative().max(1024),
   needsYouCount: z.number().int().nonnegative().max(1024),
   asyncDecisionCount: z.number().int().nonnegative().max(64).optional(),
+  connectorCount: z.number().int().nonnegative().max(32).optional(),
   updatedAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   isDefault: z.boolean().optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
@@ -482,6 +485,7 @@ export const HostBotSnapshotSchema = z.strictObject({
   settledRecords: z.array(BotSettledRecordSchema).max(64).optional(),
   collabGroups: z.array(BotCollabGroupSchema).max(16).optional(),
   asyncDecisions: z.array(BotAsyncDecisionSchema).max(16).optional(),
+  connectors: z.array(BotConnectorSummarySchema).max(32).optional(),
   bots: z.array(BotSummarySchema).max(32).optional(),
   templates: z.array(BotTemplateSchema).max(16).optional(),
   projectDirs: z.array(z.string().min(1).max(4096)).max(16).optional(),
@@ -687,6 +691,8 @@ export const HostBotResultMessageSchema = z.strictObject({
   status: HostBotResultStatusSchema,
   message: z.string().max(512).optional(),
   activated: HostBotActivatedTargetSchema.optional(),
+  connectorTest: BotConnectorTestResultSchema.optional(),
+  generatedSigningSecret: z.string().min(1).max(256).optional(),
   snapshot: HostBotSnapshotSchema,
 });
 export type HostBotResultMessage = z.infer<typeof HostBotResultMessageSchema>;

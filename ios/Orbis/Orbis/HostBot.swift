@@ -3,6 +3,7 @@ import Observation
 
 let hostBotFeature = "host.bot.v2"
 let hostBotDispatchPoolFeature = "host.bot.dispatch-pool.v1"
+let hostBotConnectorsFeature = "host.bot.connectors.v1"
 
 enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
     case bot
@@ -113,6 +114,47 @@ func readyAdmitsHostBot(_ ready: [String: Any]) -> Bool {
 func readyAdmitsHostBotDispatchPool(_ ready: [String: Any]) -> Bool {
     (ready["hostFeatures"] as? [String] ?? []).contains(hostBotDispatchPoolFeature) &&
         (ready["deviceFeatures"] as? [String] ?? []).contains(hostBotDispatchPoolFeature)
+}
+
+func readyAdmitsHostBotConnectors(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(hostBotConnectorsFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(hostBotConnectorsFeature)
+}
+
+struct BotConnectorSummaryUi: Equatable, Identifiable {
+    let id: String
+    let kind: String
+    let label: String
+    let enabled: Bool
+    let status: String
+    let lastError: String?
+    let updatedAt: Int64
+    let whoCanAsk: String
+    let ownerIds: [String]
+    let allowedChatIds: [String]
+    let nonOwnerDecisionMode: String
+    let howToAsk: String?
+    let emailPreset: String?
+    let emailAddress: String?
+    let allowDirectSend: Bool
+    let imapHost: String?
+    let imapPort: Int?
+    let smtpHost: String?
+    let smtpPort: Int?
+    let appId: String?
+    let corpId: String?
+    let agentId: String?
+    let botIdField: String?
+    let webhookUrl: String?
+    let inboundPath: String?
+    let hasSecret: Bool
+    let hasWebhookSecret: Bool
+}
+
+struct BotConnectorTestResultUi: Equatable {
+    let ok: Bool
+    let detail: String
+    let latencyMs: Int?
 }
 
 struct BotPendingActionOptionUi: Equatable, Identifiable {
@@ -472,6 +514,7 @@ struct BotSummaryUi: Equatable, Identifiable {
     var projectDirs: [String] = []
     var engineKind: String = "orbis"
     var modelLabel: String? = nil
+    var connectorCount: Int = 0
 }
 
 // createdAt is the dispatch (or watch) timestamp, not the start of worker execution.
@@ -730,6 +773,7 @@ struct HostBotSnapshotUi: Equatable {
     var codexWorkerPermissionSettings: [PermissionManagement.Setting] = []
     var dispatchPool: BotDispatchPoolSnapshotUi? = nil
     var engineKind: String = "orbis"
+    var connectors: [BotConnectorSummaryUi] = []
     var availableEngines: [BotEngineOptionUi] = defaultBotEngineOptions
     var codexWorkerPermissions: [String: String] {
         codexWorkerPermissionSettings.reduce(into: [:]) { $0[$1.id] = $1.currentValue ?? "" }
@@ -957,6 +1001,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         } ?? [],
         dispatchPool: parseBotDispatchPoolSnapshot(raw["dispatchPool"] as? [String: Any]),
         engineKind: parseBotEngineKind(raw["engineKind"]),
+        connectors: parseBotConnectors(raw["connectors"] as? [[String: Any]]),
         availableEngines: parseBotEngineOptions(raw["availableEngines"] as? [[String: Any]])
     )
 }
@@ -1104,9 +1149,63 @@ func parseBotSummaries(_ raw: [[String: Any]]?) -> [BotSummaryUi] {
             decisionMode: parseDecisionMode(row["decisionMode"]),
             projectDirs: (row["projectDirs"] as? [String])?.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty } ?? [],
             engineKind: parseBotEngineKind(row["engineKind"]),
-            modelLabel: (row["modelLabel"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+            modelLabel: (row["modelLabel"] as? String).flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
+            connectorCount: (row["connectorCount"] as? NSNumber)?.intValue ?? 0
         )
     }
+}
+
+func parseBotConnectors(_ raw: [[String: Any]]?) -> [BotConnectorSummaryUi] {
+    guard let raw else { return [] }
+    return raw.compactMap { row in
+        guard let id = row["id"] as? String, !id.isEmpty,
+              let kind = row["kind"] as? String, !kind.isEmpty else { return nil }
+        let publicCfg = row["publicConfig"] as? [String: Any] ?? [:]
+        let access = row["access"] as? [String: Any] ?? [:]
+        let secrets = row["secretStatus"] as? [String: Any] ?? [:]
+        func nonEmpty(_ v: Any?) -> String? {
+            guard let s = v as? String else { return nil }
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return BotConnectorSummaryUi(
+            id: id,
+            kind: kind,
+            label: nonEmpty(row["label"]) ?? kind,
+            enabled: row["enabled"] as? Bool ?? true,
+            status: nonEmpty(row["status"]) ?? "disabled",
+            lastError: nonEmpty(row["lastError"]),
+            updatedAt: asInt64Bot(row["updatedAt"]) ?? 0,
+            whoCanAsk: nonEmpty(access["whoCanAsk"]) ?? "owner_only",
+            ownerIds: (access["ownerIds"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            allowedChatIds: (access["allowedChatIds"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty },
+            nonOwnerDecisionMode: nonEmpty(access["nonOwnerDecisionMode"]) ?? "manual",
+            howToAsk: nonEmpty(row["howToAsk"]),
+            emailPreset: nonEmpty(publicCfg["preset"]),
+            emailAddress: nonEmpty(publicCfg["email"]),
+            allowDirectSend: publicCfg["allowDirectSend"] as? Bool ?? false,
+            imapHost: nonEmpty(publicCfg["imapHost"]),
+            imapPort: asInt64Bot(publicCfg["imapPort"]).map(Int.init),
+            smtpHost: nonEmpty(publicCfg["smtpHost"]),
+            smtpPort: asInt64Bot(publicCfg["smtpPort"]).map(Int.init),
+            appId: nonEmpty(publicCfg["appId"]),
+            corpId: nonEmpty(publicCfg["corpId"]),
+            agentId: nonEmpty(publicCfg["agentId"]),
+            botIdField: nonEmpty(publicCfg["botId"]),
+            webhookUrl: nonEmpty(publicCfg["outboundUrl"]) ?? nonEmpty(publicCfg["webhookUrl"]),
+            inboundPath: nonEmpty(publicCfg["inboundPath"]),
+            hasSecret: secrets.values.contains { ($0 as? Bool) == true },
+            hasWebhookSecret: (secrets["signingSecret"] as? Bool) == true
+        )
+    }
+}
+
+func parseBotConnectorTestResult(_ raw: [String: Any]?) -> BotConnectorTestResultUi? {
+    guard let raw else { return nil }
+    let ok = raw["ok"] as? Bool ?? false
+    let detail = (raw["detail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let latency = asInt64Bot(raw["latencyMs"]).map(Int.init)
+    return BotConnectorTestResultUi(ok: ok, detail: detail, latencyMs: latency)
 }
 
 func isBotHomePath(_ path: String?, homeDir: String?) -> Bool {
@@ -1436,6 +1535,56 @@ func buildHostBotControlMessage(
     if let agentKind, !agentKind.isEmpty { m["agentKind"] = agentKind }
     if let memoryEntry, !memoryEntry.isEmpty { m["memoryEntry"] = memoryEntry }
     if let force { m["force"] = force }
+    return m
+}
+
+func buildHostBotConnectorUpsertMessage(
+    protocolVersion: Int,
+    requestId: String,
+    botId: String? = nil,
+    connector: [String: Any]
+) -> [String: Any] {
+    var m: [String: Any] = [
+        "type": "host.bot.connector.upsert",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+        "connector": connector,
+    ]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    return m
+}
+
+func buildHostBotConnectorRemoveMessage(
+    protocolVersion: Int,
+    requestId: String,
+    connectorId: String,
+    botId: String? = nil
+) -> [String: Any] {
+    var m: [String: Any] = [
+        "type": "host.bot.connector.remove",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+        "connectorId": connectorId,
+    ]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    return m
+}
+
+func buildHostBotConnectorTestMessage(
+    protocolVersion: Int,
+    requestId: String,
+    botId: String? = nil,
+    connectorId: String? = nil,
+    connector: [String: Any]? = nil
+) -> [String: Any] {
+    var m: [String: Any] = [
+        "type": "host.bot.connector.test",
+        "protocolVersion": protocolVersion,
+        "requestId": requestId,
+    ]
+    if let botId, !botId.isEmpty { m["botId"] = botId }
+    if let connectorId, !connectorId.isEmpty { m["connectorId"] = connectorId }
+    if let connector { m["connector"] = connector }
     return m
 }
 

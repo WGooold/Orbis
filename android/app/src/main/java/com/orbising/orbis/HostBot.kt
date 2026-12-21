@@ -354,6 +354,36 @@ data class BotSummaryUi(
     val decisionMode: String? = null,
     val projectDirs: List<String> = emptyList(),
     val engineKind: String = "orbis",
+    val connectorCount: Int = 0,
+)
+
+data class BotConnectorAccessPolicyUi(
+    val ownerIds: List<String> = emptyList(),
+    val whoCanAsk: List<String> = emptyList(),
+    val allowedChatIds: List<String> = emptyList(),
+    val nonOwnerDecisionMode: String = "manual",
+)
+
+data class BotConnectorSummaryUi(
+    val id: String,
+    val kind: String,
+    val label: String,
+    val enabled: Boolean = true,
+    val status: String = "idle",
+    val statusMessage: String? = null,
+    val howToAsk: String? = null,
+    val hasSecrets: Boolean = false,
+    val configuredSecretKeys: List<String> = emptyList(),
+    val config: JsonObject = JsonObject(emptyMap()),
+    val access: BotConnectorAccessPolicyUi = BotConnectorAccessPolicyUi(),
+)
+
+data class BotConnectorTestResultUi(
+    val connectorId: String? = null,
+    val kind: String,
+    val ok: Boolean,
+    val latencyMs: Int = 0,
+    val detail: String = "",
 )
 
 data class HostBotMemoryTopicUi(
@@ -412,6 +442,7 @@ data class HostBotSnapshotUi(
     val dispatchPool: BotDispatchPoolSnapshotUi? = null,
     val engineKind: String = "orbis",
     val availableEngines: List<BotEngineOptionUi> = emptyList(),
+    val connectors: List<BotConnectorSummaryUi> = emptyList(),
 ) {
     val codexWorkerPermissions: Map<String, String> get() = codexWorkerPermissionSettings
         .associate { it.id to it.currentValue.orEmpty() }
@@ -648,6 +679,7 @@ internal fun parseHostBotSnapshot(obj: JsonObject): HostBotSnapshotUi? {
         settledRecords = settled,
         collabGroups = parseBotCollabGroups(obj["collabGroups"] as? JsonArray),
         asyncDecisions = parseBotAsyncDecisions(obj["asyncDecisions"] as? JsonArray),
+        connectors = parseBotConnectors(obj["connectors"] as? JsonArray),
         botId = explicitBotId ?: "default",
         specialty = obj["specialty"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
         avatarColor = obj["avatarColor"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
@@ -840,8 +872,54 @@ internal fun parseBotSummaries(arr: JsonArray?): List<BotSummaryUi> {
             decisionMode = decisionModeOf(o),
             projectDirs = (o["projectDirs"] as? JsonArray).orEmpty().mapNotNull { it.jsonPrimitive.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) },
             engineKind = normalizeBotEngineKind((o["engineKind"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull),
+            connectorCount = o["connectorCount"]?.jsonPrimitive?.intOrNull ?: 0,
         )
     }
+}
+
+internal fun parseBotConnectors(arr: JsonArray?): List<BotConnectorSummaryUi> {
+    if (arr == null) return emptyList()
+    return arr.mapNotNull { el ->
+        val o = el as? JsonObject ?: return@mapNotNull null
+        val id = o["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val kind = o["kind"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val accObj = o["access"] as? JsonObject
+        fun strList(parent: JsonObject?, key: String): List<String> =
+            (parent?.get(key) as? JsonArray).orEmpty().mapNotNull {
+                (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+            }
+        BotConnectorSummaryUi(
+            id = id,
+            kind = kind,
+            label = o["label"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: kind,
+            enabled = o["enabled"]?.jsonPrimitive?.booleanOrNull ?: true,
+            status = o["status"]?.jsonPrimitive?.contentOrNull ?: "idle",
+            statusMessage = o["statusMessage"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            howToAsk = o["howToAsk"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+            hasSecrets = o["hasSecrets"]?.jsonPrimitive?.booleanOrNull ?: false,
+            configuredSecretKeys = strList(o, "configuredSecretKeys"),
+            config = (o["config"] as? JsonObject) ?: JsonObject(emptyMap()),
+            access = BotConnectorAccessPolicyUi(
+                ownerIds = strList(accObj, "ownerIds"),
+                whoCanAsk = strList(accObj, "whoCanAsk"),
+                allowedChatIds = strList(accObj, "allowedChatIds"),
+                nonOwnerDecisionMode = accObj?.get("nonOwnerDecisionMode")?.jsonPrimitive?.contentOrNull ?: "manual",
+            ),
+        )
+    }
+}
+
+internal fun parseBotConnectorTestResult(obj: JsonObject?): BotConnectorTestResultUi? {
+    if (obj == null) return null
+    val kind = obj["kind"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+    val ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: return null
+    return BotConnectorTestResultUi(
+        connectorId = obj["connectorId"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull,
+        kind = kind,
+        ok = ok,
+        latencyMs = obj["latencyMs"]?.jsonPrimitive?.intOrNull ?: 0,
+        detail = obj["detail"]?.jsonPrimitive?.takeIf { it.isString }?.contentOrNull.orEmpty(),
+    )
 }
 
 internal fun isBotHomePath(path: String?, homeDir: String?): Boolean {
@@ -1296,6 +1374,88 @@ internal fun buildHostBotControlPayload(
     }
 }
 
+internal const val BOT_CONNECTOR_TEST_PREFIX = "host-bot-conn-test:"
+
+internal fun buildHostBotConnectorUpsertPayload(
+    v: Int,
+    reqId: String,
+    expectedRevision: Int,
+    config: JsonObject,
+    connectorId: String? = null,
+    label: String? = null,
+    enabled: Boolean? = null,
+    access: BotConnectorAccessPolicyUi? = null,
+    secrets: Map<String, String?>? = null,
+    rotateSigningSecret: Boolean = false,
+    botId: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.connector.upsert")
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    put("expectedRevision", expectedRevision)
+    if (!connectorId.isNullOrBlank()) put("connectorId", connectorId)
+    if (!label.isNullOrBlank()) put("label", label.trim())
+    if (enabled != null) put("enabled", enabled)
+    put("config", config)
+    if (access != null) {
+        putJsonObject("access") {
+            if (access.ownerIds.isNotEmpty()) put("ownerIds", JsonArray(access.ownerIds.map(::JsonPrimitive)))
+            if (access.whoCanAsk.isNotEmpty()) put("whoCanAsk", JsonArray(access.whoCanAsk.map(::JsonPrimitive)))
+            if (access.allowedChatIds.isNotEmpty()) put("allowedChatIds", JsonArray(access.allowedChatIds.map(::JsonPrimitive)))
+            put("nonOwnerDecisionMode", access.nonOwnerDecisionMode)
+        }
+    }
+    val nonEmptySecrets = secrets?.filterValues { it == null || it.isNotBlank() }.orEmpty()
+    if (nonEmptySecrets.isNotEmpty()) {
+        putJsonObject("secrets") {
+            for ((k, value) in nonEmptySecrets) {
+                if (value == null) put(k, JsonNull) else put(k, value)
+            }
+        }
+    }
+    if (rotateSigningSecret) put("rotateSigningSecret", true)
+}
+
+internal fun buildHostBotConnectorRemovePayload(
+    v: Int,
+    reqId: String,
+    expectedRevision: Int,
+    connectorId: String,
+    botId: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.connector.remove")
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    put("expectedRevision", expectedRevision)
+    put("connectorId", connectorId)
+}
+
+internal fun buildHostBotConnectorTestPayload(
+    v: Int,
+    reqId: String,
+    connectorId: String? = null,
+    config: JsonObject? = null,
+    secrets: Map<String, String?>? = null,
+    botId: String? = null,
+): JsonObject = buildJsonObject {
+    put("type", "host.bot.connector.test")
+    put("protocolVersion", v)
+    put("requestId", reqId)
+    if (!botId.isNullOrBlank()) put("botId", botId)
+    if (!connectorId.isNullOrBlank()) put("connectorId", connectorId)
+    if (config != null) put("config", config)
+    val nonEmptySecrets = secrets?.filterValues { it == null || it.isNotBlank() }.orEmpty()
+    if (nonEmptySecrets.isNotEmpty()) {
+        putJsonObject("secrets") {
+            for ((k, value) in nonEmptySecrets) {
+                if (value == null) put(k, JsonNull) else put(k, value)
+            }
+        }
+    }
+}
+
 internal data class BotTabSelectionAction(
     val selectRuntimeId: String?,
     val applyRuntimeSelection: Boolean,
@@ -1659,6 +1819,29 @@ internal fun reduceHostBotWireMessage(
                     nextSelectedBotId = selectedBotId,
                 )
             }
+            if (reqId.startsWith(BOT_CONNECTOR_TEST_PREFIX)) {
+                val parsedTest = parseBotConnectorTestResult(incomingMessage["connectorTest"] as? JsonObject)
+                    ?: BotConnectorTestResultUi(
+                        kind = "unknown",
+                        ok = status == "applied",
+                        latencyMs = 0,
+                        detail = errMessage.orEmpty(),
+                    )
+                val updatedCache = if (b != null) current.botSnapshotsById + (b.botId to b) else current.botSnapshotsById
+                val nextSnap = if (b != null && b.botId == selectedBotId) b else current.botSnapshot
+                return HostBotWireReduction(
+                    nextState = current.copy(
+                        connectorTestBusy = false,
+                        connectorTestResult = parsedTest,
+                        botSnapshot = nextSnap,
+                        botSnapshotsById = updatedCache,
+                    ),
+                    nextPendingReqId = pendingReqId,
+                    selectRuntimeId = null,
+                    deselectOldBot = false,
+                    nextSelectedBotId = selectedBotId,
+                )
+            }
             // A separate watch/dismiss cannot settle the foreground request. Discard expired
             // opens even when the user has already switched back to the same Bot.
             if (reqId != pendingReqId && (pendingReqId != null || reqId.isTrackedBotRequest())) return ignore()
@@ -1705,6 +1888,8 @@ internal fun reduceHostBotWireMessage(
             val resolvedSelectRt = rt ?: (if (newActiveRt != null && wasViewingAnyBot && current.selectedRuntimeId != newActiveRt) newActiveRt else null)
             val shouldDeselectOldBot = resolvedSelectRt == null && newActiveRt == null && effectiveSnap?.enabled != true && current.selectedRuntimeId != null && wasViewingAnyBot
             val resolvedBotId = if (status != "error" && b != null) b.botId else selectedBotId
+            val generatedSecret = (incomingMessage["generatedSigningSecret"] as? JsonPrimitive)
+                ?.takeIf { it.isString }?.contentOrNull?.takeIf { it.isNotBlank() }
             HostBotWireReduction(
                 nextState = current.copy(
                     botBusy = false,
@@ -1715,6 +1900,7 @@ internal fun reduceHostBotWireMessage(
                     lastConfirmedBotAvailability = effectiveSnap?.enabled ?: current.lastConfirmedBotAvailability,
                     botSnapshotsById = updatedCache,
                     runtimes = nextRuntimes,
+                    generatedWebhookSecret = generatedSecret ?: current.generatedWebhookSecret,
                 ),
                 nextPendingReqId = null,
                 selectRuntimeId = resolvedSelectRt,

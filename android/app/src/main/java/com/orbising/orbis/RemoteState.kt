@@ -733,6 +733,10 @@ data class RemoteState(
      */
     val e2eReady: Boolean = false,
     val supportsHostBot: Boolean = false,
+    val supportsHostBotConnectors: Boolean = false,
+    val connectorTestBusy: Boolean = false,
+    val connectorTestResult: BotConnectorTestResultUi? = null,
+    val generatedWebhookSecret: String? = null,
     // Per pairing, for navigation only. Never grant capabilities from this hint.
     val lastConfirmedBotAvailability: Boolean? = null,
     val botSnapshot: HostBotSnapshotUi? = null,

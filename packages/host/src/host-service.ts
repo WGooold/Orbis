@@ -120,6 +120,7 @@ import {
   AGENT_EXTENSIONS_FEATURE,
   HOST_FEATURE_BOT,
   HOST_FEATURE_BOT_DISPATCH_POOL,
+  HOST_FEATURE_BOT_CONNECTORS,
   PROTOCOL_VERSION,
   type HostResourceAction,
   type HostResourceSnapshot,
@@ -2374,6 +2375,10 @@ export class HostService {
     return this.#options.botManager !== undefined && this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_BOT) === true;
   }
 
+  #deviceHasBotConnectors(deviceId: string): boolean {
+    return this.#deviceHasBot(deviceId) && this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_BOT_CONNECTORS) === true;
+  }
+
   #isBotEngineRuntime(runtimeId: string, sessionId?: string): boolean {
     if (this.#botEngineRuntimes.has(runtimeId)) return true;
     if (sessionId && this.#botEngineSessions.has(sessionId)) return true;
@@ -2686,6 +2691,29 @@ export class HostService {
     const sharedCodexProvider = category.type?.startsWith("provider.") && category.kind === "codex" && allowsAgent(view, "codexDesktop");
     let visible = sharedCodexProvider || canonicalArchive || unifiedList ? message : projectAgentMessage(view, message);
     if (visible === undefined) return undefined;
+    if (
+      (envelope.type === "host.bot.snapshot" || envelope.type === "host.bot.result") &&
+      !this.#deviceHasBotConnectors(deviceId)
+    ) {
+      const botMsg = visible as Record<string, unknown>;
+      const rawSnap = botMsg.snapshot;
+      if (rawSnap && typeof rawSnap === "object" && !Array.isArray(rawSnap)) {
+        const snapCopy: Record<string, unknown> = { ...(rawSnap as Record<string, unknown>) };
+        delete snapCopy.connectors;
+        if (Array.isArray(snapCopy.bots)) {
+          snapCopy.bots = snapCopy.bots.map((entry) => {
+            if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+            const summaryCopy: Record<string, unknown> = { ...(entry as Record<string, unknown>) };
+            delete summaryCopy.connectorCount;
+            return summaryCopy;
+          });
+        }
+        const msgCopy: Record<string, unknown> = { ...botMsg, snapshot: snapCopy };
+        delete msgCopy.connectorTest;
+        delete msgCopy.generatedSigningSecret;
+        visible = msgCopy;
+      }
+    }
     let visObj = visible as Record<string, unknown>;
     if (
       (visObj.type === "host.bot.snapshot" || visObj.type === "host.bot.result") &&
@@ -2991,7 +3019,7 @@ export class HostService {
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
         ...(this.#managedPolicy ? [AGENT_ENABLEMENT_FEATURE, AGENT_ENABLEMENT_REVIEW_FEATURE] : []),
         ...(this.#options.extensionManager ? [AGENT_EXTENSIONS_FEATURE] : []),
-        ...(this.#options.botManager ? [HOST_FEATURE_BOT, HOST_FEATURE_BOT_DISPATCH_POOL] : []),
+        ...(this.#options.botManager ? [HOST_FEATURE_BOT, HOST_FEATURE_BOT_DISPATCH_POOL, HOST_FEATURE_BOT_CONNECTORS] : []),
         HOST_FEATURE_IMPORT_TARGET,
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
@@ -3224,6 +3252,26 @@ export class HostService {
                   return { status: 404, body: { error: "unknown_bot" } };
                 }
                 return mgr.handleMcpRequest({ mcpToken: input.mcpToken, body: input.body }, signal);
+              },
+              onBotWebhook: async (input: {
+                botId: string;
+                connectorId: string;
+                headers: Record<string, string | string[] | undefined>;
+                rawBody: Buffer;
+              }) => {
+                const mgr = this.#options.botManager;
+                if (!mgr) return { status: 503, body: { ok: false, error: "bot_webhook_unavailable" } };
+                if (mgr instanceof BotFleetManager) {
+                  return mgr.dispatchWebhook(input);
+                }
+                if (input.botId !== mgr.botId) {
+                  return { status: 404, body: { ok: false, error: "unknown_bot" } };
+                }
+                return mgr.dispatchWebhook({
+                  connectorId: input.connectorId,
+                  headers: input.headers,
+                  rawBody: input.rawBody,
+                });
               },
             }
           : {}),
@@ -5253,6 +5301,13 @@ export class HostService {
       ensureForemanOnline: async (botId) => this.#botBackend?.ensureBotOnline(botId) ?? null,
       submitForemanPrompt: async (botId, promptText, opts) =>
         (await this.#botBackend?.submitPrompt(botId, promptText, opts)) ?? false,
+      submitForemanPromptAndWait: async (botId, promptText, opts) =>
+        (await this.#botBackend?.submitPromptAndWait(botId, promptText, opts)) ?? {
+          ok: false,
+          outcome: "error",
+          text: "",
+          errorMessage: "bot_offline",
+        },
       stopForemanRun: async (botId) => {
         await this.#botBackend?.stopActiveRun(botId);
       },
@@ -5385,7 +5440,21 @@ export class HostService {
   async #handleHostBot(
     deviceId: string,
     message: Extract<DeviceE2ePayload, {
-      type: "host.bot.read" | "host.bot.create" | "host.bot.delete" | "host.bot.open" | "host.bot.configure" | "host.bot.item.dismiss" | "host.bot.reset" | "host.bot.watch" | "host.bot.respond" | "host.bot.decision.respond" | "host.bot.control";
+      type:
+        | "host.bot.read"
+        | "host.bot.create"
+        | "host.bot.delete"
+        | "host.bot.open"
+        | "host.bot.configure"
+        | "host.bot.item.dismiss"
+        | "host.bot.reset"
+        | "host.bot.watch"
+        | "host.bot.respond"
+        | "host.bot.decision.respond"
+        | "host.bot.control"
+        | "host.bot.connector.upsert"
+        | "host.bot.connector.remove"
+        | "host.bot.connector.test";
     }>,
   ): Promise<void> {
     const manager = this.#options.botManager;
@@ -5394,11 +5463,28 @@ export class HostService {
     const active = (): boolean => !this.#providerFactsClosing && !this.#serviceClosed
       && !!link?.active && link === this.#links.get(deviceId) && features === this.#deviceFeatures.get(deviceId);
     const { requestId } = message;
-    if (!manager || !this.#deviceHasBot(deviceId) || !active() || !this.#allowsDeviceRequest(deviceId, message)) {
+    const isConnectorOp =
+      message.type === "host.bot.connector.upsert" ||
+      message.type === "host.bot.connector.remove" ||
+      message.type === "host.bot.connector.test";
+    if (
+      !manager ||
+      !this.#deviceHasBot(deviceId) ||
+      (isConnectorOp && !this.#deviceHasBotConnectors(deviceId)) ||
+      !active() ||
+      !this.#allowsDeviceRequest(deviceId, message)
+    ) {
       this.#rejectAgentFeature(deviceId, { requestId });
       return;
     }
-    const sendResult = (res: { status: import("@orbis/protocol").HostBotResultStatus; message?: string; activated?: import("@orbis/protocol").HostBotActivatedTarget; snapshot: HostBotSnapshot }): void => {
+    const sendResult = (res: {
+      status: import("@orbis/protocol").HostBotResultStatus;
+      message?: string;
+      activated?: import("@orbis/protocol").HostBotActivatedTarget;
+      connectorTest?: import("@orbis/protocol").BotConnectorTestResult;
+      generatedSigningSecret?: string;
+      snapshot: HostBotSnapshot;
+    }): void => {
       this.#syncBotOwnedFromSnapshot(res.snapshot);
       if (!active()) return;
       this.#sendToDevice(deviceId, {
@@ -5407,6 +5493,8 @@ export class HostService {
         status: res.status,
         ...(res.message ? { message: res.message } : {}),
         ...(res.activated ? { activated: res.activated } : {}),
+        ...(res.connectorTest ? { connectorTest: res.connectorTest } : {}),
+        ...(res.generatedSigningSecret ? { generatedSigningSecret: res.generatedSigningSecret } : {}),
         snapshot: res.snapshot,
       });
     };
@@ -5517,6 +5605,61 @@ export class HostService {
           ...(message.memoryEntry !== undefined ? { memoryEntry: message.memoryEntry } : {}),
           ...(message.force !== undefined ? { force: message.force } : {}),
         }));
+        return;
+      }
+      if (message.type === "host.bot.connector.upsert") {
+        if (!(manager instanceof BotFleetManager) && targetBotId && targetBotId !== manager.botId) {
+          throw new BotError(`未找到 Bot: ${targetBotId}`);
+        }
+        const upsertArg = {
+          ...(targetBotId ? { botId: targetBotId } : {}),
+          expectedRevision: message.expectedRevision,
+          ...(message.connectorId !== undefined ? { connectorId: message.connectorId } : {}),
+          ...(message.label !== undefined ? { label: message.label } : {}),
+          ...(message.enabled !== undefined ? { enabled: message.enabled } : {}),
+          config: message.config,
+          ...(message.access !== undefined ? { access: message.access } : {}),
+          ...(message.secrets !== undefined ? { secrets: message.secrets } : {}),
+          ...(message.rotateSigningSecret !== undefined ? { rotateSigningSecret: message.rotateSigningSecret } : {}),
+        };
+        sendResult(
+          manager instanceof BotFleetManager
+            ? await manager.upsertConnector(upsertArg)
+            : await manager.upsertConnector(upsertArg),
+        );
+        return;
+      }
+      if (message.type === "host.bot.connector.remove") {
+        if (!(manager instanceof BotFleetManager) && targetBotId && targetBotId !== manager.botId) {
+          throw new BotError(`未找到 Bot: ${targetBotId}`);
+        }
+        const removeArg = {
+          ...(targetBotId ? { botId: targetBotId } : {}),
+          expectedRevision: message.expectedRevision,
+          connectorId: message.connectorId,
+        };
+        sendResult(
+          manager instanceof BotFleetManager
+            ? await manager.removeConnector(removeArg)
+            : await manager.removeConnector(removeArg),
+        );
+        return;
+      }
+      if (message.type === "host.bot.connector.test") {
+        if (!(manager instanceof BotFleetManager) && targetBotId && targetBotId !== manager.botId) {
+          throw new BotError(`未找到 Bot: ${targetBotId}`);
+        }
+        const testArg = {
+          ...(targetBotId ? { botId: targetBotId } : {}),
+          ...(message.connectorId !== undefined ? { connectorId: message.connectorId } : {}),
+          ...(message.config !== undefined ? { config: message.config } : {}),
+          ...(message.secrets !== undefined ? { secrets: message.secrets } : {}),
+        };
+        sendResult(
+          manager instanceof BotFleetManager
+            ? await manager.testConnector(testArg)
+            : await manager.testConnector(testArg),
+        );
         return;
       }
       const res = message.type === "host.bot.reset"
@@ -5941,7 +6084,8 @@ export class HostService {
       const extensionsChanged = !!this.#options.extensionManager && !!previous?.has(AGENT_EXTENSIONS_FEATURE) !== message.features.includes(AGENT_EXTENSIONS_FEATURE);
       const botChanged = !!this.#options.botManager && (
         !!previous?.has(HOST_FEATURE_BOT) !== message.features.includes(HOST_FEATURE_BOT) ||
-        !!previous?.has(HOST_FEATURE_BOT_DISPATCH_POOL) !== message.features.includes(HOST_FEATURE_BOT_DISPATCH_POOL)
+        !!previous?.has(HOST_FEATURE_BOT_DISPATCH_POOL) !== message.features.includes(HOST_FEATURE_BOT_DISPATCH_POOL) ||
+        !!previous?.has(HOST_FEATURE_BOT_CONNECTORS) !== message.features.includes(HOST_FEATURE_BOT_CONNECTORS)
       );
       const remoteDesktopChanged = !!previous?.has(HOST_FEATURE_REMOTE_DESKTOP) !== message.features.includes(HOST_FEATURE_REMOTE_DESKTOP);
       if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
@@ -6015,7 +6159,10 @@ export class HostService {
       message.type === "host.bot.watch" ||
       message.type === "host.bot.respond" ||
       message.type === "host.bot.decision.respond" ||
-      message.type === "host.bot.control"
+      message.type === "host.bot.control" ||
+      message.type === "host.bot.connector.upsert" ||
+      message.type === "host.bot.connector.remove" ||
+      message.type === "host.bot.connector.test"
     ) {
       void this.#handleHostBot(deviceId, message);
       return;

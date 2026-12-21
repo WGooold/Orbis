@@ -5337,6 +5337,10 @@ internal fun OrbisBotSettingsSheet(
                 )
             }
 
+            if (snap != null) {
+                BotConnectorsSection(state = state, model = model, snap = snap)
+            }
+
             if (snap != null && !snap.isDefault) {
                 NeumorphTextButton(
                     L10n.tr("删除 Bot"),

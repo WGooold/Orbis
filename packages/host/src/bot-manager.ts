@@ -25,6 +25,11 @@ import {
   botSkillTargetId,
   isBotRuntimeId,
   type AgentKind,
+  type BotConnectorAccessPolicy,
+  type BotConnectorId,
+  type BotConnectorPublicConfig,
+  type BotConnectorSecretPatch,
+  type BotConnectorTestResult,
   type BotDecisionMode,
   BotDecisionModeSchema,
   type BotDispatchItem,
@@ -55,6 +60,11 @@ import { BotManagedCodexSession } from "./bot-managed-codex.js";
 import { BotManagedOrbisSession } from "./bot-managed-orbis.js";
 import { BotManagedPiSession } from "./bot-managed-pi.js";
 import { handleBotMcpJsonRpc } from "./bot-mcp-server.js";
+import {
+  BotConnectorRuntime,
+  type ActiveTurnConnectorContext,
+  type BotConnectorAdapterFactory,
+} from "./bot-connectors/connector-runtime.js";
 import { sharedViewBackend } from "./shared-session-view.js";
 import { isCodexKind } from "./codex-history-catalog.js";
 import { codexWorkerPermissionSettings, DEFAULT_CODEX_WORKER_PERMISSIONS, SAVED_CODEX_PERMISSION, validCodexWorkerPermissions } from "./codex-permissions.js";
@@ -505,8 +515,24 @@ export type BotHostCallbacks = {
   submitForemanPrompt?: (
     botId: string,
     promptText: string,
-    options?: { displayText?: string; directOwner?: boolean; silentTrigger?: boolean },
+    options?: {
+      displayText?: string;
+      directOwner?: boolean;
+      silentTrigger?: boolean;
+      attachments?: readonly string[];
+    },
   ) => Promise<boolean>;
+  submitForemanPromptAndWait?: (
+    botId: string,
+    promptText: string,
+    options?: {
+      displayText?: string;
+      directOwner?: boolean;
+      silentTrigger?: boolean;
+      attachments?: readonly string[];
+      connectorTurn?: ActiveTurnConnectorContext;
+    },
+  ) => Promise<{ ok: boolean; text: string; outcome: "completed" | "aborted" | "error"; errorMessage?: string | undefined }>;
   stopForemanRun?: (botId: string) => Promise<void>;
   resetForemanSession?: (botId: string) => Promise<void>;
   refreshForemanMetadata?: (botId: string) => Promise<void>;
@@ -570,6 +596,7 @@ export type BotManagerOptions = {
   extensionManager?: ExtensionManager;
   quotaCacheOptions?: BotQuotaCacheOptions;
   desktopControl?: DesktopMcpController;
+  connectorAdapterFactory?: BotConnectorAdapterFactory;
 };
 
 export class BotManager {
@@ -594,6 +621,7 @@ export class BotManager {
   readonly #scheduler: BotBackgroundScheduler;
   readonly #modelResolver: BotModelResolver;
   readonly #quotaCache: BotQuotaAwarenessCache;
+  readonly #connectors: BotConnectorRuntime;
   readonly #mcpToken = randomBytes(32).toString("base64url");
   readonly #foremanTools: AgentTool[];
   readonly #coreEngine: BotCoreEngine;
@@ -630,6 +658,7 @@ export class BotManager {
   #conversation = 0;
   readonly #ownerTurn = new AsyncLocalStorage<OwnerTurnContext>();
   #activeOwnerTurn: OwnerTurnContext | undefined;
+  #activeConnectorTurn: ActiveTurnConnectorContext | undefined;
   #activeTurnKind: "owner" | "background" | null = null;
   #promptMutex: Promise<void> = Promise.resolve();
   readonly #autoReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -679,6 +708,107 @@ export class BotManager {
     this.#extensionManager = options?.extensionManager;
     this.#quotaCache = new BotQuotaAwarenessCache(options?.quotaCacheOptions);
     this.#desktopControl = options?.desktopControl;
+    const connectorVaultDir = join(this.#stateDir, "connector-vault", this.#botId);
+    this.#connectors = new BotConnectorRuntime(
+      this.#homeDir,
+      {
+        botId: this.#botId,
+        getBotName: async () => (await this.#loadLedger()).name || this.#defaultName,
+        isBotEnabled: async () => (await this.#loadLedger()).enabled,
+        power: this.#power,
+        isDirectOwnerTurn: () =>
+          Boolean(this.#ownerTurn.getStore() ?? (this.#activeTurnKind === "owner" ? this.#activeOwnerTurn : undefined)) &&
+          !this.#isRestrictedNonOwnerTurn(),
+        isAllowedOutboundFilePath: async (realAbsPath) => {
+          const ledger = await this.#loadLedger();
+          const canonicalCandidate = this.#canonicalPrimaryPath(realAbsPath);
+          const within = (p: string, root: string) =>
+            p === root || p.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+
+          const uploadsRoot = this.#canonicalPrimaryPath(join(this.#homeDir, "uploads"));
+          if (within(canonicalCandidate, uploadsRoot)) {
+            return true;
+          }
+
+          // Never allow attaching internal Host / Bot state, secrets, SOUL.md, MEMORY.md, or vaults
+          const canonicalStateDir = this.#canonicalPrimaryPath(this.#stateDir);
+          const canonicalHomeDir = this.#canonicalPrimaryPath(this.#homeDir);
+          if (within(canonicalCandidate, canonicalStateDir) || within(canonicalCandidate, canonicalHomeDir)) {
+            return false;
+          }
+
+          const extraRoots = this.#authorizedWorktreeDirs().map((r) => this.#canonicalPrimaryPath(r));
+          if (extraRoots.some((root) => within(canonicalCandidate, root))) {
+            return true;
+          }
+
+          const boundDirs = ledger.projectDirs ?? [];
+          if (boundDirs.length === 0) {
+            // Unbound default bot: allow non-state files only during direct Owner turns
+            return !this.#isRestrictedNonOwnerTurn() && Boolean(this.#ownerTurn.getStore() ?? this.#activeOwnerTurn);
+          }
+
+          return this.#isPathWithinProjectScope(canonicalCandidate, ledger);
+        },
+        executeInboundTurn: async (input) => {
+          if (this.#callbacks?.submitForemanPromptAndWait) {
+            const out = await this.#callbacks.submitForemanPromptAndWait(this.#botId, input.promptText, {
+              displayText: input.displayText,
+              directOwner: input.isOwner,
+              silentTrigger: input.silentTrigger,
+              ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+              ...(input.connectorTurn !== undefined ? { connectorTurn: input.connectorTurn } : {}),
+            });
+            return {
+              ok: out.ok,
+              text: out.text,
+              ...(out.errorMessage !== undefined ? { errorMessage: out.errorMessage } : {}),
+            };
+          }
+          if (input.isOwner && !input.silentTrigger) {
+            const out = await this.promptFromOwner(input.displayText, input.promptText);
+            return {
+              ok: out.ok,
+              text: out.text,
+              ...(out.errorMessage !== undefined ? { errorMessage: out.errorMessage } : {}),
+            };
+          }
+          const out = await this.promptFromBackground(input.promptText);
+          return {
+            ok: out.ok,
+            text: out.text,
+            ...(out.errorMessage !== undefined ? { errorMessage: out.errorMessage } : {}),
+          };
+        },
+        resolveCardApproval: async (input) => {
+          const res = await this.respondPendingAction(input);
+          return {
+            ok: res.status === "applied",
+            ...(res.message !== undefined ? { message: res.message } : {}),
+          };
+        },
+        resolveCardDecision: async ({ decisionId, optionId }) => {
+          const res = await this.respondAsyncDecision({
+            decisionId,
+            action: "select",
+            optionIds: [optionId],
+          });
+          return {
+            ok: res.status === "applied",
+            ...(res.message !== undefined ? { message: res.message } : {}),
+          };
+        },
+        onStateChanged: () => {
+          void this.read()
+            .then((snap) => this.#notify(snap))
+            .catch(() => undefined);
+        },
+      },
+      {
+        vaultDir: connectorVaultDir,
+        ...(options?.connectorAdapterFactory ? { adapterFactory: options.connectorAdapterFactory } : {}),
+      },
+    );
 
     this.#modelResolver =
       options?.modelResolver ??
@@ -717,6 +847,13 @@ export class BotManager {
       botHomeDir: this.#homeDir,
       getProjectDirs: () => this.#ledgerCache?.projectDirs ?? [],
       getExtraAllowedRoots: () => this.#authorizedWorktreeDirs(),
+      getForbiddenPaths: () => [
+        join(this.#stateDir, "connector-vault"),
+        this.#ledgerPath,
+        this.#internalStatePath,
+        join(this.#stateDir, "bot", "auth.json"),
+      ],
+      isRestrictedNonOwnerTurn: () => this.#isRestrictedNonOwnerTurn(),
     });
     this.#foremanTools = createBotForemanTools(this.#createForemanToolCallbacks());
 
@@ -989,7 +1126,14 @@ export class BotManager {
         signal,
       );
     const ownerTurn = this.#activeTurnKind === "owner" ? this.#activeOwnerTurn : undefined;
-    return ownerTurn !== undefined ? this.#ownerTurn.run(ownerTurn, run) : run();
+    const connectorTurn = this.#activeConnectorTurn;
+    const runWithConnector = () =>
+      connectorTurn !== undefined
+        ? this.#connectors.runWithTurnContext(connectorTurn, run)
+        : run();
+    return ownerTurn !== undefined
+      ? this.#ownerTurn.run(ownerTurn, runWithConnector)
+      : runWithConnector();
   }
 
   async recordExternalEngineSession(engineSessionId: string, adapter = this.#activeAdapter): Promise<void> {
@@ -1543,6 +1687,7 @@ export class BotManager {
     outcome: "completed" | "aborted" | "error";
     errorMessage?: string;
   }> {
+    const callerConnectorTurn = this.#connectors.getActiveTurnContext();
     return this.#runSerializedPrompt(async () => {
       if (this.#disposed) {
         return { ok: false, outcome: "aborted" as const, text: "" };
@@ -1558,7 +1703,8 @@ export class BotManager {
       const effectivePrompt = delta ? `${delta}\n\n${rawPrompt}` : rawPrompt;
       this.#activeTurnKind = "background";
       this.#activeOwnerTurn = undefined;
-      try {
+      this.#activeConnectorTurn = callerConnectorTurn;
+      const execTurn = async () => {
         if (adapter.kind === "orbis") {
           return await this.#ownerTurn.exit(() => this.#coreEngine.prompt(effectivePrompt, images));
         }
@@ -1574,7 +1720,15 @@ export class BotManager {
             return this.#mapExternalPromptError(error);
           }
         });
+      };
+      try {
+        return callerConnectorTurn
+          ? await this.#connectors.runWithTurnContext(callerConnectorTurn, execTurn)
+          : await execTurn();
       } finally {
+        if (this.#activeConnectorTurn === callerConnectorTurn) {
+          this.#activeConnectorTurn = undefined;
+        }
         if (this.#activeTurnKind === "background") {
           this.#activeTurnKind = null;
         }
@@ -1604,6 +1758,7 @@ export class BotManager {
   }> {
     const conversation = ++this.#conversation;
     const at = Date.now();
+    const callerConnectorTurn = this.#connectors.getActiveTurnContext();
     return this.#runSerializedPrompt(async () => {
       if (conversation !== this.#conversation || this.#disposed) {
         return { ok: false, outcome: "aborted" as const, text: "" };
@@ -1625,7 +1780,8 @@ export class BotManager {
       };
       this.#activeTurnKind = "owner";
       this.#activeOwnerTurn = ownerTurn;
-      try {
+      this.#activeConnectorTurn = callerConnectorTurn;
+      const execTurn = async () => {
         if (adapter.kind === "orbis") {
           return await this.#ownerTurn.run(ownerTurn, () => this.#coreEngine.prompt(effectivePrompt, images));
         }
@@ -1641,7 +1797,15 @@ export class BotManager {
             return this.#mapExternalPromptError(error);
           }
         });
+      };
+      try {
+        return callerConnectorTurn
+          ? await this.#connectors.runWithTurnContext(callerConnectorTurn, execTurn)
+          : await execTurn();
       } finally {
+        if (this.#activeConnectorTurn === callerConnectorTurn) {
+          this.#activeConnectorTurn = undefined;
+        }
         if (this.#activeOwnerTurn === ownerTurn) {
           this.#activeOwnerTurn = undefined;
         }
@@ -1662,6 +1826,7 @@ export class BotManager {
     readonly isBackground: boolean;
     readonly displayText: string;
     readonly rawPrompt: string;
+    readonly connectorTurn?: ActiveTurnConnectorContext | undefined;
   }): Promise<{
     readonly ok: boolean;
     readonly effectivePrompt: string;
@@ -1709,10 +1874,12 @@ export class BotManager {
           turn: randomUUID(),
           ...(proposal ? { proposal } : {}),
         };
+    const connectorTurn = input.connectorTurn;
     const runInScope = async <T>(fn: () => Promise<T>, onTurnStart: () => void): Promise<T> => {
       let activated = false;
       const activate = () => {
         activated = true;
+        this.#activeConnectorTurn = connectorTurn;
         if (ownerTurn) {
           this.#activeTurnKind = "owner";
           this.#activeOwnerTurn = ownerTurn;
@@ -1722,18 +1889,21 @@ export class BotManager {
         }
         onTurnStart();
       };
+      const executeBody = () => {
+        activate();
+        return connectorTurn
+          ? this.#connectors.runWithTurnContext(connectorTurn, fn)
+          : fn();
+      };
       try {
         return ownerTurn
-          ? await this.#ownerTurn.run(ownerTurn, () => {
-              activate();
-              return fn();
-            })
-          : await this.#ownerTurn.exit(() => {
-              activate();
-              return fn();
-            });
+          ? await this.#ownerTurn.run(ownerTurn, executeBody)
+          : await this.#ownerTurn.exit(executeBody);
       } finally {
         if (activated) {
+          if (this.#activeConnectorTurn === connectorTurn) {
+            this.#activeConnectorTurn = undefined;
+          }
           if (ownerTurn) {
             if (this.#activeOwnerTurn === ownerTurn) this.#activeOwnerTurn = undefined;
             if (this.#activeTurnKind === "owner" && !this.#activeOwnerTurn) this.#activeTurnKind = null;
@@ -1969,6 +2139,7 @@ export class BotManager {
       this.#decisionExpiryTimer = null;
     }
     this.#inTurnConsumedDecisionIds.clear();
+    await this.#connectors.dispose().catch(() => undefined);
     if (this.#ensuringAdapter) {
       await this.#ensuringAdapter.catch(() => undefined);
     }
@@ -1993,6 +2164,7 @@ export class BotManager {
     if (ledger.enabled) await this.ensureHome();
     await this.#pruneTurnSummaries(ledger, internal);
     this.#restoreTimers(ledger, internal);
+    await this.#connectors.sync(ledger.enabled).catch(() => undefined);
     if (ledger.enabled && this.#callbacks) {
       await this.#recoverEvents();
       await this.#reconcileQueuedDependents();
@@ -3033,7 +3205,10 @@ export class BotManager {
       cb ? cb.listSessions().catch(() => [] as readonly BotSessionSummary[]) : Promise.resolve([] as readonly BotSessionSummary[]),
       this.#getDispatchableQuotaMap(initialDispatchable),
     ]);
-    const projectGuides = await loadProjectGuidesForDirs(ledger.projectDirs ?? []).catch(() => []);
+    const [projectGuides, connectorLines] = await Promise.all([
+      loadProjectGuidesForDirs(ledger.projectDirs ?? []).catch(() => []),
+      this.#connectors.formatActivePromptLines(ledger.enabled).catch(() => [] as string[]),
+    ]);
     const now = Date.now();
     const decisions = ledger.asyncDecisions ?? [];
     let decisionsDirty = expireOpenAsyncDecisions(decisions, now);
@@ -3149,6 +3324,7 @@ export class BotManager {
       waits: internal.waits.map((w) => ({ id: w.id, label: w.name || w.prompt })),
       waitsCount: internal.waits.length,
       asyncDecisionLines,
+      ...(connectorLines.length > 0 ? { connectorLines } : {}),
       peerBots: peers,
     }) + (proposal ? suggestionContext(proposal) : "");
   }
@@ -3481,6 +3657,8 @@ export class BotManager {
         if (!item || !this.#canManageItem(ledger, item)) {
           return { ok: false, error: `未找到可管理的工作台任务: ${itemId}` };
         }
+        const denied = this.#denyIfRestrictedNonOwnerTurn("resolve_approval");
+        if (denied) return denied;
         const pending = item.pendingAction;
         const isPermissionApproval = pending?.kind === "approval" || (item.origin === "watched" && !pending);
         if (isPermissionApproval && !ledger.allowApprovalDelegation) {
@@ -3540,6 +3718,8 @@ export class BotManager {
       },
 
       memoryUpdate: async ({ target, topic, entry, kind, scope, replaceRef }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("memory_update");
+        if (denied) return denied;
         await this.ensureHome();
         const trimmed = entry.trim();
         if (!trimmed) return { ok: false, error: "entry 不能为空" };
@@ -3581,6 +3761,8 @@ export class BotManager {
       },
 
       memoryForget: async ({ entry, ref }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("memory_forget");
+        if (denied) return denied;
         const spec = (ref ?? entry ?? "").trim();
         if (!spec) return { ok: false, error: "缺少待撤回的 ref（L<n>#<hash>）或 entry" };
         const res = await this.handleControl({ action: "revoke_memory", memoryEntry: spec });
@@ -3588,6 +3770,8 @@ export class BotManager {
       },
 
       memoryDemote: async ({ entry, refs, range, topic }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("memory_demote");
+        if (denied) return denied;
         await this.ensureHome();
         const slug = sanitizeTopicSlug(topic);
         const cur = await readFile(this.#memoryPath, "utf8").catch(() => "");
@@ -3616,6 +3800,8 @@ export class BotManager {
       },
 
       memoryRetire: async ({ entries, refs, reason }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("memory_retire");
+        if (denied) return denied;
         await this.ensureHome();
         const cur = await readFile(this.#memoryPath, "utf8").catch(() => "");
         const nonEmptyBefore = memorySnapshot(cur).length;
@@ -3639,7 +3825,11 @@ export class BotManager {
         return { ok: true, count: retiredRaw.length };
       },
 
-      memoryUndo: async ({ rowId }) => this.undoMemoryChange(rowId),
+      memoryUndo: async ({ rowId }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("memory_undo");
+        if (denied) return denied;
+        return this.undoMemoryChange(rowId);
+      },
       querySubscriptionQuota: async ({ agentKind, includeStandby }) => {
         const cb = this.#callbacks;
         if (!cb?.querySubscriptionQuota) {
@@ -3654,6 +3844,8 @@ export class BotManager {
         );
       },
       switchSubscriptionAccount: async ({ agentKind, accountId, defaultModel }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("switch_subscription_account");
+        if (denied) return denied;
         const cb = this.#callbacks;
         if (!cb?.switchSubscriptionAccount) {
           return { ok: false, error: "当前 Host 未启用订阅账号切换能力" };
@@ -3704,63 +3896,104 @@ export class BotManager {
       askBot: async ({ targetBot, prompt }) => this.#peerCallbacks ? this.#peerCallbacks.askBot(targetBot, prompt) : { ok: false, error: "当前 Host 未启用多 Bot 互调" },
       readSkill: async ({ skill, file }) => this.readSkill(skill, file),
       listSkillCatalog: async ({ query }) => this.listSkillCatalog(query),
-      installSkill: async (args) => this.installSkill(args),
-      toggleSkill: async (args) => this.toggleSkill(args),
+      installSkill: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("install_skill");
+        if (denied) return denied;
+        return this.installSkill(args);
+      },
+      toggleSkill: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("toggle_skill");
+        if (denied) return denied;
+        return this.toggleSkill(args);
+      },
       desktopListDisplays: async () => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_list_displays");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
         return desktop.mcpListDisplays();
       },
       desktopScreenshot: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_screenshot");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
         return desktop.mcpScreenshot(args);
       },
       desktopMouse: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_mouse");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
         return desktop.mcpMouse(args);
       },
       desktopKeyboard: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_keyboard");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
         return desktop.mcpKeyboard(args);
       },
       desktopClipboard: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_clipboard");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop) throw new BotError("当前 Host 未挂载桌面操控服务");
         return desktop.mcpClipboard(args);
       },
       desktopWindows: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_windows");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop?.mcpWindows) throw new BotError("当前 Host 未挂载桌面窗口管理服务");
         return desktop.mcpWindows(args);
       },
       desktopInspect: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_inspect");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop?.mcpInspect) throw new BotError("当前 Host 未挂载桌面无障碍检查服务");
         return desktop.mcpInspect(args);
       },
       desktopAnnotate: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_annotate");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop?.mcpAnnotate) throw new BotError("当前 Host 未挂载桌面视觉标注服务");
         return desktop.mcpAnnotate(args);
       },
       desktopWait: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_wait");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop?.mcpWait) throw new BotError("当前 Host 未挂载桌面状态等待服务");
         return desktop.mcpWait(args);
       },
       desktopBatch: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_batch");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop?.mcpBatch) throw new BotError("当前 Host 未挂载桌面批量连招服务");
         return desktop.mcpBatch(args);
       },
       desktopStop: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("desktop_stop");
+        if (denied) return denied;
         const desktop = this.#desktopControl ?? this.#callbacks?.desktopControl;
         if (!desktop?.mcpStop) throw new BotError("当前 Host 未挂载桌面急停服务");
         return desktop.mcpStop(args);
       },
+      listConnectors: async () => {
+        const ledger = await this.#loadLedger();
+        const connectors = await this.#connectors.listSummaries(ledger.enabled);
+        return { connectors };
+      },
+      connectorSendMessage: async (args) => this.#connectors.sendFromTool(args),
+      emailListMessages: async (args) => this.#connectors.listEmailsFromTool(args),
+      emailReadMessage: async (args) => this.#connectors.readEmailFromTool(args),
+      emailCreateDraft: async (args) => this.#connectors.createEmailDraftFromTool(args),
+      emailSendMessage: async (args) => this.#connectors.sendEmailFromTool(args),
+      feishuReadDocument: async (args) => this.#connectors.readFeishuDocFromTool(args),
     };
   }
 
@@ -5996,9 +6229,140 @@ export class BotManager {
       settledRecords: visibleSettledRecords.slice(-64),
       collabGroups: buildBotTopologyGroups(visibleItems, internal.itemMeta, 16),
       asyncDecisions: ledger.enabled ? toWireAsyncDecisions(ledger.asyncDecisions ?? [], now) : [],
+      connectors: await this.#connectors.listSummaries(ledger.enabled),
       projectDirs: [...boundDirs],
       knownDirectories,
     };
+  }
+
+  #isRestrictedNonOwnerTurn(): boolean {
+    const ct = this.#connectors.getActiveTurnContext() ?? this.#activeConnectorTurn;
+    return ct !== undefined && !ct.isOwner;
+  }
+
+  #denyIfRestrictedNonOwnerTurn(toolName: string): { ok: false; error: string } | null {
+    if (!this.#isRestrictedNonOwnerTurn()) return null;
+    return {
+      ok: false,
+      error: `权限拒绝：协作者或外部触发轮次禁止执行 ${toolName}，该操作仅限设备 Owner 本人触发。`,
+    };
+  }
+
+  get connectorRuntime(): BotConnectorRuntime {
+    return this.#connectors;
+  }
+
+  async upsertConnector(input: {
+    expectedRevision?: number;
+    connectorId?: BotConnectorId;
+    label?: string;
+    enabled?: boolean;
+    config: BotConnectorPublicConfig;
+    access?: BotConnectorAccessPolicy;
+    secrets?: BotConnectorSecretPatch;
+    rotateSigningSecret?: boolean;
+  }): Promise<{
+    status: HostBotResultStatus;
+    message?: string;
+    generatedSigningSecret?: string;
+    snapshot: HostBotSnapshot;
+  }> {
+    const mutation = await this.#queueLedgerWrite<
+      | { ok: true; message: string; generatedSigningSecret?: string }
+      | { ok: false; status: HostBotResultStatus; message: string }
+    >(async () => {
+      const ledger = await this.#loadLedger();
+      if (input.expectedRevision !== undefined && input.expectedRevision !== ledger.revision) {
+        return { ok: false, status: "conflict", message: "Bot 配置已在其他端更新" };
+      }
+      await this.ensureHome();
+      const { record, generatedWebhookSecret } = await this.#connectors.upsertConnector({
+        ...(input.connectorId !== undefined ? { connectorId: input.connectorId } : {}),
+        ...(input.label !== undefined ? { label: input.label } : {}),
+        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        config: input.config,
+        ...(input.access !== undefined ? { access: input.access } : {}),
+        ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+        ...(input.rotateSigningSecret !== undefined ? { rotateSigningSecret: input.rotateSigningSecret } : {}),
+      });
+      await this.#commitLedger(ledger, {});
+      const secretNote = generatedWebhookSecret ? "（已生成新的 Webhook 签名密钥）" : "";
+      return {
+        ok: true,
+        message: `已保存连接器「${record.label}」(${record.id})${secretNote}`,
+        ...(generatedWebhookSecret !== undefined ? { generatedSigningSecret: generatedWebhookSecret } : {}),
+      };
+    });
+    const snapshot = await this.read();
+    if (!mutation.ok) {
+      return { status: mutation.status, message: mutation.message, snapshot };
+    }
+    this.#notify(snapshot);
+    return {
+      status: "applied",
+      message: mutation.message,
+      ...(mutation.generatedSigningSecret !== undefined
+        ? { generatedSigningSecret: mutation.generatedSigningSecret }
+        : {}),
+      snapshot,
+    };
+  }
+
+  async removeConnector(input: {
+    expectedRevision?: number;
+    connectorId: BotConnectorId;
+  }): Promise<{ status: HostBotResultStatus; message?: string; snapshot: HostBotSnapshot }> {
+    const mutation = await this.#queueLedgerWrite<
+      { ok: true; removed: boolean } | { ok: false; status: HostBotResultStatus; message: string }
+    >(async () => {
+      const ledger = await this.#loadLedger();
+      if (input.expectedRevision !== undefined && input.expectedRevision !== ledger.revision) {
+        return { ok: false, status: "conflict", message: "Bot 配置已在其他端更新" };
+      }
+      const removed = await this.#connectors.removeConnector(input.connectorId);
+      if (removed) {
+        await this.#commitLedger(ledger, {});
+      }
+      return { ok: true, removed };
+    });
+    const snapshot = await this.read();
+    if (!mutation.ok) {
+      return { status: mutation.status, message: mutation.message, snapshot };
+    }
+    if (!mutation.removed) {
+      return { status: "unchanged", message: `未找到连接器: ${input.connectorId}`, snapshot };
+    }
+    this.#notify(snapshot);
+    return { status: "applied", message: `已移除连接器 ${input.connectorId}`, snapshot };
+  }
+
+  async testConnector(input: {
+    connectorId?: BotConnectorId;
+    config?: BotConnectorPublicConfig;
+    secrets?: BotConnectorSecretPatch;
+  }): Promise<{
+    status: HostBotResultStatus;
+    message: string;
+    connectorTest: BotConnectorTestResult;
+    snapshot: HostBotSnapshot;
+  }> {
+    const connectorTest = await this.#connectors.testConnector(input);
+    const snapshot = await this.read();
+    return {
+      status: connectorTest.ok ? "applied" : "error",
+      message: connectorTest.detail,
+      connectorTest,
+      snapshot,
+    };
+  }
+
+  async dispatchWebhook(input: {
+    connectorId: BotConnectorId;
+    headers: Record<string, string | string[] | undefined>;
+    rawBody: Buffer;
+    receivedAt?: number;
+  }): Promise<{ status: number; body: Record<string, unknown> }> {
+    return this.#connectors.dispatchWebhook(input);
   }
 
   async configure(
@@ -6047,6 +6411,10 @@ export class BotManager {
     }
     const result = await this.#queueLedgerWrite(() => this.#applyConfiguration(patch, options));
     if (result.status === "applied") {
+      if (patch.enabled !== undefined) {
+        const latestLedger = await this.#loadLedger();
+        await this.#connectors.sync(latestLedger.enabled).catch(() => undefined);
+      }
       if (result.engineKindChanged) {
         if (this.#callbacks?.resetForemanSession) {
           await this.#callbacks.resetForemanSession(this.#botId).catch(() => undefined);

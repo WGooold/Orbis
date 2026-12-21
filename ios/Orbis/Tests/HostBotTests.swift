@@ -2356,4 +2356,100 @@ extension HostBotTests {
         #expect(dismissMsg["action"] as? String == "dismiss")
         #expect(dismissMsg["optionIds"] == nil)
     }
+
+    @Test("Negotiates host.bot.connectors.v1, parses connector snapshots/results, and builds upsert/remove/test payloads (ADR-0117)")
+    func botConnectorsProtocolAndParsing() throws {
+        let readyWith: [String: Any] = [
+            "hostFeatures": ["device.features", hostBotFeature, hostBotConnectorsFeature],
+            "deviceFeatures": [hostBotFeature, hostBotConnectorsFeature],
+        ]
+        #expect(readyAdmitsHostBotConnectors(readyWith))
+        #expect(deviceAgentFeatures(readyWith).contains(hostBotConnectorsFeature))
+
+        let readyLegacy: [String: Any] = [
+            "hostFeatures": ["device.features", hostBotFeature],
+            "deviceFeatures": [hostBotFeature],
+        ]
+        #expect(!readyAdmitsHostBotConnectors(readyLegacy))
+
+        let snap = try #require(parseHostBotSnapshot([
+            "revision": 15,
+            "enabled": true,
+            "botId": "default",
+            "name": "Orbis Bot",
+            "homeDir": "/tmp/bot",
+            "status": "idle",
+            "items": [],
+            "connectors": [
+                [
+                    "id": "conn-email-1",
+                    "kind": "email",
+                    "label": "QQ 邮箱",
+                    "enabled": true,
+                    "status": "connected",
+                    "howToAsk": "直接向 me@qq.com 发邮件或在草稿箱查看回复",
+                    "publicConfig": [
+                        "preset": "qq",
+                        "email": "me@qq.com",
+                        "allowDirectSend": false,
+                    ],
+                    "access": [
+                        "whoCanAsk": "owner_only",
+                        "ownerIds": ["me@qq.com"],
+                        "nonOwnerDecisionMode": "manual",
+                    ],
+                    "secretStatus": ["authCode": true],
+                ],
+            ],
+            "bots": [
+                ["id": "default", "name": "Orbis Bot", "enabled": true, "status": "idle", "runtimeId": "orbis-bot", "connectorCount": 1],
+            ],
+        ]))
+
+        #expect(snap.connectors.count == 1)
+        let c = try #require(snap.connectors.first)
+        #expect(c.id == "conn-email-1")
+        #expect(c.kind == "email")
+        #expect(c.emailPreset == "qq")
+        #expect(c.emailAddress == "me@qq.com")
+        #expect(c.allowDirectSend == false)
+        #expect(c.hasSecret == true)
+        #expect(snap.bots.first?.connectorCount == 1)
+
+        let testRes = try #require(parseBotConnectorTestResult([
+            "ok": true,
+            "detail": "IMAP & SMTP 认证通过",
+            "latencyMs": 142,
+        ]))
+        #expect(testRes.ok == true)
+        #expect(testRes.detail == "IMAP & SMTP 认证通过")
+        #expect(testRes.latencyMs == 142)
+
+        let upsertMsg = buildHostBotConnectorUpsertMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "req-up",
+            botId: "default",
+            connector: ["kind": "feishu", "label": "飞书"]
+        )
+        #expect(upsertMsg["type"] as? String == "host.bot.connector.upsert")
+        #expect(upsertMsg["botId"] as? String == "default")
+
+        let removeMsg = buildHostBotConnectorRemoveMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "req-rm",
+            connectorId: "conn-email-1",
+            botId: "default"
+        )
+        #expect(removeMsg["type"] as? String == "host.bot.connector.remove")
+        #expect(removeMsg["connectorId"] as? String == "conn-email-1")
+
+        let testMsg = buildHostBotConnectorTestMessage(
+            protocolVersion: orbisProtocolVersion,
+            requestId: "req-test",
+            botId: "default",
+            connectorId: "conn-email-1"
+        )
+        #expect(testMsg["type"] as? String == "host.bot.connector.test")
+        #expect(testMsg["connectorId"] as? String == "conn-email-1")
+    }
 }

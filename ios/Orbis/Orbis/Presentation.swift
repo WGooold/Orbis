@@ -515,6 +515,7 @@ func deviceAgentFeatures(_ ready: [String: Any], includeExtensions: Bool = mobil
         hostSharedWorkspaceFeature,
         hostBotFeature,
         hostBotDispatchPoolFeature,
+        hostBotConnectorsFeature,
     ]
     if includeExtensions { supported.append(agentExtensionsFeature) }
     return ["agent.dshDesktop"] + supported.filter { advertised.contains($0) }

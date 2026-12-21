@@ -1550,6 +1550,17 @@ Item {
                 }
             }
 
+            // 2.5. Work Channels & Email Connectors (ADR-0117) — directly on Bot home
+            BotConnectorsSection {
+                objectName: "botHomeConnectorsSection"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                controller: root.controller
+                snapshot: root.snapshot
+                busyWrite: root.busyWrite
+                loadedRevision: root.loadedRevision
+            }
+
             // 3. Focused Live Workbench (Adaptive Single or Dual Desktop Lane)
             Pane {
                 id: botDispatchCard

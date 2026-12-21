@@ -40,6 +40,7 @@ internal fun deviceAgentFeatures(
         HOST_FEATURE_SESSION_P2P,
         HOST_FEATURE_BOT,
         HOST_FEATURE_BOT_DISPATCH_POOL,
+        HOST_FEATURE_BOT_CONNECTORS,
     ).filter { it in advertised }
 }
 

@@ -479,6 +479,10 @@ final class OrbisStore: ObservableObject {
     var supportsRemoteDesktop: Bool { activeConnection.supportsRemoteDesktop }
     var remoteDesktop: RemoteDesktopController { activeConnection.remoteDesktop }
     var supportsHostBot: Bool { activeConnection.supportsHostBot }
+    var supportsHostBotConnectors: Bool { activeConnection.supportsHostBotConnectors }
+    var connectorTestBusy: Bool { activeConnection.connectorTestBusy }
+    var connectorTestResult: BotConnectorTestResultUi? { activeConnection.connectorTestResult }
+    var generatedWebhookSecret: String? { activeConnection.generatedWebhookSecret }
     var botSnapshot: HostBotSnapshotUi? { activeConnection.botSnapshot }
     var botBusy: Bool { activeConnection.botBusy }
     var botError: String? { activeConnection.botError }
@@ -496,6 +500,11 @@ final class OrbisStore: ObservableObject {
         activeConnection.configureHostBot(expectedRevision: expectedRevision, soul: soul, memory: memory, memoryTopics: memoryTopics, decisionMode: decisionMode, allowApprovalDelegation: allowApprovalDelegation, autoTidyUp: autoTidyUp, lookAroundEnabled: lookAroundEnabled, lookAroundIntervalMinutes: lookAroundIntervalMinutes, modelId: modelId, thinkingLevel: thinkingLevel, avatarId: avatarId, projectDirs: projectDirs, codexWorkerPermissions: codexWorkerPermissions, engineKind: engineKind, dispatchPool: dispatchPool)
     }
     func resetHostBotSession() { activeConnection.resetHostBotSession() }
+    func upsertBotConnector(_ connector: [String: Any]) { activeConnection.upsertBotConnector(connector) }
+    func removeBotConnector(_ connectorId: String) { activeConnection.removeBotConnector(connectorId) }
+    func testBotConnector(connectorId: String? = nil, connector: [String: Any]? = nil) { activeConnection.testBotConnector(connectorId: connectorId, connector: connector) }
+    func clearConnectorTestResult() { activeConnection.clearConnectorTestResult() }
+    func dismissGeneratedWebhookSecret() { activeConnection.dismissGeneratedWebhookSecret() }
     var closingWorkbenchCards: Set<WorkbenchCloseTarget> { activeConnection.closingWorkbenchCards }
     @discardableResult
     func closeWorkbenchCards(_ plan: WorkbenchClosePlan, confirmed: Bool = false) -> Bool {

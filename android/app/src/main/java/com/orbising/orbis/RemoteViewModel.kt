@@ -401,6 +401,24 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         force: Boolean? = null,
         agentKind: String? = null,
     ) = active()?.controlHostBot(action, itemId, groupId, nodeId, memoryEntry, force, agentKind)
+    fun upsertBotConnector(
+        expectedRevision: Int,
+        config: kotlinx.serialization.json.JsonObject,
+        connectorId: String? = null,
+        label: String? = null,
+        enabled: Boolean? = null,
+        access: BotConnectorAccessPolicyUi? = null,
+        secrets: Map<String, String?>? = null,
+        rotateSigningSecret: Boolean = false,
+    ) = active()?.upsertBotConnector(expectedRevision, config, connectorId, label, enabled, access, secrets, rotateSigningSecret)
+    fun removeBotConnector(expectedRevision: Int, connectorId: String) = active()?.removeBotConnector(expectedRevision, connectorId)
+    fun testBotConnector(
+        connectorId: String? = null,
+        config: kotlinx.serialization.json.JsonObject? = null,
+        secrets: Map<String, String?>? = null,
+    ) = active()?.testBotConnector(connectorId, config, secrets)
+    fun clearConnectorTestResult() = active()?.clearConnectorTestResult()
+    fun dismissGeneratedWebhookSecret() = active()?.dismissGeneratedWebhookSecret()
     fun runHostResourceAction(action: kotlinx.serialization.json.JsonObject) = active()?.runHostResourceAction(action)
     fun clearHostResourceError() = active()?.clearHostResourceError()
     internal var sharedWorkspaceTestHarness: SharedWorkspaceTestHarness? = null

@@ -637,7 +637,7 @@ static bool isProviderBackgroundRequest(const QString &method) {
  * not grey out unrelated controls; their own controls read activityKinds instead.
  */
 static bool isBackgroundRequest(const QString &method) {
-    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read" || method.startsWith("desktopControl.");
+    return isProviderBackgroundRequest(method) || method == "bot.read" || method == "bot.item.preview" || method == "bot.connector.test" || method == "extensions.read" || method == "extensions.mcp.get" || method == "detect" || method == "updateAgent" || method == "installAll" || method == "activateInstallation" || method == "selectAgentEntry" || method == "selectCodexEntry" || method == "resources.read" || method == "resources.action" || method == "usage.read" || method == "usage.sync" || method.startsWith("agent.enablement.") || method.startsWith("agy.setup.") || method.startsWith("agy.accounts.") || method.startsWith("github.star.") || method == "openclaw.config.read" || method.startsWith("desktopControl.");
 }
 /**
  * 每个桥命令在界面上叫什么。返回空 = 不值得单独提示（Agent 安装/更新有自己一套进度 UI）。
@@ -684,6 +684,9 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
         if (method == "bot.read") return { "botRead", "正在读取 Bot 状态" };
         if (method == "bot.item.preview") return { "botPreview", "正在读取原会话" };
         if (method == "bot.reset") return { "bot", "正在开启新 Bot 对话" };
+        if (method == "bot.connector.upsert") return { "bot", "正在保存渠道配置" };
+        if (method == "bot.connector.remove") return { "bot", "正在删除渠道" };
+        if (method == "bot.connector.test") return { "botConnectorTest", "正在测试渠道连接" };
         return { "bot", "正在保存 Bot 设置" };
     }
     return {};
@@ -740,7 +743,7 @@ int HostController::command(const QString &method, const QJsonObject &params, Ca
     if (m_bridge.state() != QProcess::Running) { setMessage("Host 核心尚未就绪"); return -1; }
     int id = m_nextId++;
     m_pending.insert(id, std::move(done)); m_methods.insert(id, method);
-    if (method != "openclaw.save" && method != "hermes.remote.save" && !method.startsWith("agy.setup.") && !method.startsWith("agy.accounts.")) m_requestParams.insert(id, params);
+    if (method != "openclaw.save" && method != "hermes.remote.save" && !method.startsWith("agy.setup.") && !method.startsWith("agy.accounts.") && !method.startsWith("bot.connector.")) m_requestParams.insert(id, params);
     if (!isBackgroundRequest(method)) ++m_busy;
     const auto activity = activityFor(method, params);
     if (!activity.first.isEmpty() || !activity.second.isEmpty()) { m_activity.insert(id, activity); m_activityOrder.append(id); }
@@ -833,6 +836,14 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
             else if (method == "selectAgentEntry") emit agentEntryFinished(params.value("kind").toString(), line.value("error").toString());
             else if (method == "provider.accounts.state" || method == "agy.accounts.list") {
                 // Background account catalog reads fail quietly against older bridges or fixtures.
+            } else if (method == "bot.connector.test") {
+                m_botConnectorTestBusy = false;
+                m_botConnectorTestResult = {
+                    {"ok", false},
+                    {"latencyMs", 0},
+                    {"detail", line.value("error").toString("测试连接失败")}
+                };
+                emit botConnectorTestChanged();
             } else if (method == "provider.accounts.select" || method == "agy.accounts.select") {
                 m_accountSwitching = false;
                 emit accountsChanged();
@@ -2782,6 +2793,77 @@ void HostController::saveBot(const QVariantMap &draft) {
         else if (status == "unchanged") setMessage(msg.isEmpty() ? "未检测到变更" : msg);
         else setMessage(msg.isEmpty() ? "Bot 设置已保存" : msg);
     });
+}
+void HostController::upsertBotConnector(const QVariantMap &payload) {
+    if (!m_bridgeReady) return;
+    QJsonObject params = QJsonObject::fromVariantMap(payload);
+    if (!params.contains("botId")) params.insert("botId", m_selectedBotId);
+    if (!params.contains("expectedRevision") && m_hostBot.contains("revision"))
+        params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
+    command("bot.connector.upsert", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        if (res.contains("snapshot")) applyHostBot(res.value("snapshot").toObject());
+        const auto generated = res.value("generatedSigningSecret").toString();
+        if (!generated.isEmpty()) {
+            m_lastGeneratedWebhookSecret = generated;
+            emit botConnectorSecretGenerated();
+        }
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        if (status == "conflict") setMessage(msg.isEmpty() ? "Bot 配置已在其他端更新，请刷新后重试" : msg);
+        else if (status == "error") setMessage(msg.isEmpty() ? "保存渠道配置失败" : msg);
+        else setMessage(msg.isEmpty() ? "渠道配置已保存" : msg);
+    });
+}
+void HostController::removeBotConnector(const QString &connectorId) {
+    if (!m_bridgeReady || connectorId.trimmed().isEmpty()) return;
+    QJsonObject params{{"botId", m_selectedBotId}, {"connectorId", connectorId.trimmed()}};
+    if (m_hostBot.contains("revision"))
+        params.insert("expectedRevision", m_hostBot.value("revision").toDouble());
+    command("bot.connector.remove", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        if (res.contains("snapshot")) applyHostBot(res.value("snapshot").toObject());
+        const auto status = res.value("status").toString();
+        const auto msg = res.value("message").toString();
+        if (status == "conflict") setMessage(msg.isEmpty() ? "Bot 配置已在其他端更新，请刷新后重试" : msg);
+        else if (status == "error") setMessage(msg.isEmpty() ? "删除渠道失败" : msg);
+        else setMessage(msg.isEmpty() ? "已删除渠道" : msg);
+    });
+}
+void HostController::testBotConnector(const QVariantMap &payload) {
+    if (!m_bridgeReady) return;
+    m_botConnectorTestBusy = true;
+    m_botConnectorTestResult.clear();
+    emit botConnectorTestChanged();
+    QJsonObject params = QJsonObject::fromVariantMap(payload);
+    if (!params.contains("botId")) params.insert("botId", m_selectedBotId);
+    command("bot.connector.test", params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        if (res.contains("snapshot")) applyHostBot(res.value("snapshot").toObject());
+        m_botConnectorTestBusy = false;
+        const auto testObj = res.value("connectorTest").toObject();
+        if (!testObj.isEmpty()) {
+            m_botConnectorTestResult = testObj.toVariantMap();
+        } else {
+            m_botConnectorTestResult = {
+                {"ok", false},
+                {"latencyMs", 0},
+                {"detail", res.value("message").toString("测试连接失败")}
+            };
+        }
+        emit botConnectorTestChanged();
+    });
+}
+void HostController::clearGeneratedWebhookSecret() {
+    if (m_lastGeneratedWebhookSecret.isEmpty()) return;
+    m_lastGeneratedWebhookSecret.clear();
+    emit botConnectorSecretGenerated();
+}
+void HostController::clearBotConnectorTestResult() {
+    if (!m_botConnectorTestBusy && m_botConnectorTestResult.isEmpty()) return;
+    m_botConnectorTestBusy = false;
+    m_botConnectorTestResult.clear();
+    emit botConnectorTestChanged();
 }
 void HostController::resetBotSession() {
     if (!m_bridgeReady) return;

@@ -181,6 +181,7 @@ export function buildBotForemanSystemPrompt(input: {
   waits?: readonly { id: string; label: string }[];
   waitsCount?: number;
   asyncDecisionLines?: readonly string[];
+  connectorLines?: readonly string[];
   peerBots?: readonly { id: string; name: string; specialty?: string | null; enabled: boolean }[];
 }): string {
   const agentsLine = input.availableAgents.length ? input.availableAgents.join("、") : "暂无";
@@ -312,6 +313,9 @@ export function buildBotForemanSystemPrompt(input: {
   }
   if (input.asyncDecisionLines && input.asyncDecisionLines.length > 0) {
     workbenchLines.push(...input.asyncDecisionLines);
+  }
+  if (input.connectorLines && input.connectorLines.length > 0) {
+    workbenchLines.push(...input.connectorLines);
   }
 
   const peers = (input.peerBots ?? []).filter((b) => b.id !== input.botId && b.enabled);

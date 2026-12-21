@@ -488,6 +488,13 @@ describe("bot-mcp-server", () => {
       desktopWait: noop,
       desktopBatch: noop,
       desktopStop: noop,
+      listConnectors: noop,
+      connectorSendMessage: noop,
+      emailListMessages: noop,
+      emailReadMessage: noop,
+      emailCreateDraft: noop,
+      emailSendMessage: noop,
+      feishuReadDocument: noop,
     };
     const generatedTools = createBotForemanTools(fullCallbacks);
     const generatedNames = generatedTools.map((t) => t.name);

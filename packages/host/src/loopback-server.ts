@@ -57,6 +57,12 @@ export type HostLoopbackServerOptions = {
   onFileChangeBoundary?: (input: unknown, signal?: AbortSignal) => Promise<boolean>;
   onBotRpc?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
   onBotMcp?: (input: { botId: string; mcpToken: string; body: unknown }, signal: AbortSignal) => Promise<{ status: number; body?: unknown }>;
+  onBotWebhook?: (input: {
+    botId: string;
+    connectorId: string;
+    headers: Record<string, string | string[] | undefined>;
+    rawBody: Buffer;
+  }) => Promise<{ status: number; body: Record<string, unknown> }>;
 
   /** 本机 runtime 推上来的二进制帧（artifact 分片）。 */
   onRuntimeFrame?: (runtimeId: string, frame: Buffer) => void;
@@ -252,6 +258,61 @@ export class HostLoopbackServer {
 
   async #handleHttp(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    const webhookMatch =
+      /^\/v1\/bot\/webhook\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})\/([A-Za-z0-9][A-Za-z0-9_-]{0,63})(?:\/([A-Za-z0-9][A-Za-z0-9_-]{0,127}))?$/.exec(
+        path,
+      );
+    if (webhookMatch) {
+      if (request.method !== "POST") {
+        response.writeHead(405, { allow: "POST" }).end();
+        return;
+      }
+      const secFetchSite =
+        typeof request.headers["sec-fetch-site"] === "string"
+          ? request.headers["sec-fetch-site"].toLowerCase()
+          : "";
+      if (
+        request.headers.origin !== undefined ||
+        secFetchSite === "cross-site" ||
+        secFetchSite === "same-site"
+      ) {
+        this.#writeJson(response, 403, { ok: false, error: "browser_csrf_rejected" });
+        return;
+      }
+      if (!this.#options.onBotWebhook) {
+        this.#writeJson(response, 503, { ok: false, error: "bot_webhook_unavailable" });
+        return;
+      }
+      try {
+        const rawBody = await readRequestBuffer(request, 256 * 1024);
+        const pathToken = webhookMatch[3];
+        const headers: Record<string, string | string[] | undefined> =
+          pathToken && request.headers["x-orbis-webhook-token"] === undefined
+            ? { ...request.headers, "x-orbis-webhook-token": pathToken }
+            : request.headers;
+        const result = await this.#options.onBotWebhook({
+          botId: webhookMatch[1]!,
+          connectorId: webhookMatch[2]!,
+          headers,
+          rawBody,
+        });
+        this.#writeJson(response, result.status, result.body);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const tooLarge = msg === "request too large";
+        if (tooLarge) {
+          response.once("finish", () => {
+            request.destroy();
+          });
+        }
+        this.#writeJson(
+          response,
+          tooLarge ? 413 : 400,
+          { ok: false, error: tooLarge ? "request_too_large" : "invalid_webhook_request" },
+        );
+      }
+      return;
+    }
     const claudeModsPath = path === "/v1/claude/mods/hello" || path === "/v1/claude/mods/poll" || path === "/v1/claude/mods/event";
     if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary" && path !== "/v1/bot/rpc" && path !== "/v1/bot/mcp") {
       response.writeHead(404).end();
@@ -584,21 +645,56 @@ function reportedProtocolVersion(value: unknown): number | undefined {
   return typeof version === "number" && Number.isInteger(version) ? version : undefined;
 }
 
-async function readRequestBody(request: IncomingMessage, maximumBytes: number): Promise<string> {
-  return await new Promise<string>((resolve, reject) => {
-    let body = "";
-    let rejected = false;
-    request.setEncoding("utf8");
-    request.on("data", chunk => {
-      body += chunk;
-      if (Buffer.byteLength(body) > maximumBytes && !rejected) {
-        rejected = true;
-        reject(new Error("request too large"));
+async function readRequestBuffer(request: IncomingMessage, maximumBytes: number): Promise<Buffer> {
+  return await new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      request.off("data", onData);
+      request.off("end", onEnd);
+      request.off("error", onError);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      totalBytes += buf.byteLength;
+      if (totalBytes > maximumBytes) {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          request.pause();
+          reject(new Error("request too large"));
+        }
+        return;
       }
-    });
-    request.on("end", () => { if (!rejected) resolve(body); });
-    request.on("error", error => { if (!rejected) reject(error); });
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks));
+    };
+
+    const onError = (error: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    request.on("data", onData);
+    request.on("end", onEnd);
+    request.on("error", onError);
   });
+}
+
+async function readRequestBody(request: IncomingMessage, maximumBytes: number): Promise<string> {
+  const buf = await readRequestBuffer(request, maximumBytes);
+  return buf.toString("utf8");
 }
 
 async function readJsonRequest(request: IncomingMessage, maximumBytes: number): Promise<unknown> {
