@@ -5371,7 +5371,7 @@ private fun RemoteDesktopControlDock(
                                     },
                                 )
                                 ModeHeaderTabPill(
-                                    label = L10n.tr("快发"),
+                                    label = L10n.tr("草稿框"),
                                     selected = quickTextMode,
                                     darkGlass = true,
                                     compact = true,
@@ -5395,14 +5395,6 @@ private fun RemoteDesktopControlDock(
                                 }
                                 KeyStripDivider(darkGlass = true)
                             } else if (inputPanel == RemoteDesktopInputPanel.None) {
-                                DockKeyCap(
-                                    label = L10n.tr("快发"),
-                                    active = quickTextMode,
-                                    darkGlass = darkGlass,
-                                    compact = singleRowSystemIme,
-                                    tag = "remote-desktop-quick-text-toggle",
-                                    onClick = onToggleQuickTextMode,
-                                )
                                 DockKeyCap(
                                     label = L10n.tr("传图/文件"),
                                     active = ui.fileInputBusy,
@@ -5767,7 +5759,7 @@ private fun RemoteDesktopInputModeHeader(
                     }
 
                     ModeHeaderTabPill(
-                        label = L10n.tr("快发"),
+                        label = L10n.tr("草稿框"),
                         selected = activePanel == RemoteDesktopInputPanel.SystemIme && quickTextMode,
                         darkGlass = darkGlass,
                         compact = compactTabs,
@@ -8062,7 +8054,7 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                         onClick = { onHandsFreeCommit(RemoteDesktopVoiceCommitIntent.Cancel) },
                     )
                     VoiceCapsuleActionChip(
-                        label = L10n.tr("转快发"),
+                        label = L10n.tr("先编辑"),
                         tag = "remote-desktop-voice-edit",
                         onClick = { onHandsFreeCommit(RemoteDesktopVoiceCommitIntent.StageInQuickText) },
                     )

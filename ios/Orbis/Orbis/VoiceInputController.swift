@@ -191,7 +191,7 @@ func shouldPromoteRemoteDesktopVoiceTapToHandsFree(
 /// Simplified zero-mis-tap Hold gesture resolution:
 /// - Releasing near the mic button (< 64pt) ALWAYS safely injects text without pressing Enter.
 /// - Dragging far away (>= 64pt in any direction) cancels capture cleanly.
-/// Explicit actions ([取消], [转快发], [上屏], [↵], [⌫]) live as clear tappable buttons on the Hands-Free / receipt capsule.
+/// Explicit actions ([取消], [先编辑], [上屏], [↵], [⌫]) live as clear tappable buttons on the Hands-Free / receipt capsule.
 func resolveRemoteDesktopVoiceHoldIntent(
     dx: Double,
     dy: Double,

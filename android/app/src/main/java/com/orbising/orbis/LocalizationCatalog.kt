@@ -620,6 +620,7 @@ internal object LocalizationCatalog {
         "允许读取文件；写入需要额外授权。" to "Allows reading files. Writes require additional authorization.",
         "先存入 Orbis" to "Save to Orbis for later",
         "先生成分模块草案确认后再开跑" to "Draft modular topology for review before running",
+        "先编辑" to "Edit",
         "光标右移" to "Move cursor right",
         "光标左移" to "Move cursor left",
         "全员可问" to "Anyone",
@@ -631,9 +632,9 @@ internal object LocalizationCatalog {
         "全部" to "All",
         "全部 provider" to "All providers",
         "全部 {0} 个" to "All {0}",
-        "全部人工审批（推荐）" to "Always require approval (recommended)",
     )
     private fun part4(): Map<String, String> = mapOf(
+        "全部人工审批（推荐）" to "Always require approval (recommended)",
         "全部工作区" to "All workspaces",
         "全部模型" to "All models",
         "全部模型 ({0})" to "All models ({0})",
@@ -783,9 +784,9 @@ internal object LocalizationCatalog {
         "前置检查（可选）" to "Precheck (optional)",
         "前置跳过" to "Precheck skipped",
         "剩余 " to "Remaining ",
-        "剩余 {0}" to "remaining {0}",
     )
     private fun part5(): Map<String, String> = mapOf(
+        "剩余 {0}" to "remaining {0}",
         "剩余 {0} 秒" to "{0} seconds remaining",
         "剩余 {0}{1}" to "{0}{1} remaining",
         "剪切" to "Cut",
@@ -935,9 +936,9 @@ internal object LocalizationCatalog {
         "取消盯守" to "Stop watching",
         "取消草案" to "Cancel draft",
         "取消请求" to "Cancel request",
-        "取消跟踪" to "Stop tracking",
     )
     private fun part6(): Map<String, String> = mapOf(
+        "取消跟踪" to "Stop tracking",
         "取消配对" to "Unpair",
         "取消配对 {0}" to "Unpair {0}",
         "取消配对 {0}？" to "Unpair {0}?",
@@ -1087,9 +1088,9 @@ internal object LocalizationCatalog {
         "地址栏" to "Address bar",
         "均衡" to "Medium",
         "基于官方企微智能机器人长连接，支持通过官方微信插件在个人微信互通。" to "Powered by official WeCom Smart Bot long connection, supporting personal WeChat interop via the official WeChat plugin.",
-        "基于这张图的效果生成对应的深色模式版本" to "Create a dark-mode counterpart based on this image",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "基于这张图的效果生成对应的深色模式版本" to "Create a dark-mode counterpart based on this image",
         "填写其他答案" to "Enter another answer",
         "填写回答" to "Enter your answer",
         "处理中" to "Working",
@@ -1239,9 +1240,9 @@ internal object LocalizationCatalog {
         "工作区内可修改；越界操作仍需单次批准。" to "Allows edits within the workspace. Operations outside it still require individual approval.",
         "工作区写入" to "Workspace write",
         "工作区可写" to "Workspace write",
-        "工作台" to "Workbench",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "工作台" to "Workbench",
         "工作台 {0} 项待确认" to "Workbench · {0} awaiting confirmation",
         "工作台 任务 {0} 项" to "Workbench · {0} tasks",
         "工作台 任务 {0} 项 跟踪 {1} 项" to "Workbench · {0} tasks · {1} tracked",
@@ -1391,9 +1392,9 @@ internal object LocalizationCatalog {
         "已过期" to "Expired",
         "已连接" to "Connected",
         "已送入上下文" to "Added to context",
-        "已送达" to "Delivered",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "已送达" to "Delivered",
         "已选" to "Selected",
         "已选 {0} 个" to "{0} selected",
         "已选 {0} 项" to "{0} selected",
@@ -1543,9 +1544,9 @@ internal object LocalizationCatalog {
         "思考" to "Reasoning",
         "思考中…" to "Thinking…",
         "思考深度" to "Reasoning depth",
-        "思考级别" to "Reasoning level",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "思考级别" to "Reasoning level",
         "思考过程" to "Reasoning",
         "急停" to "Stop",
         "急停协作组" to "Stop Group",
@@ -1695,9 +1696,9 @@ internal object LocalizationCatalog {
         "播放" to "Play",
         "操作交由我批" to "Manual approval",
         "操作尚未确认，请刷新查看电脑端状态。" to "Operation is unconfirmed. Refresh to check the computer's state.",
-        "操作未完成" to "Action incomplete",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "操作未完成" to "Action incomplete",
         "操作未完成，请稍后重试" to "Operation did not complete. Try again shortly.",
         "操作未完成，请重试" to "The action did not complete. Try again.",
         "操作未送达，请连接后重试。" to "Operation was not delivered. Connect and try again.",
@@ -1847,9 +1848,9 @@ internal object LocalizationCatalog {
         "显示名称" to "Display name",
         "显示名称（可选）" to "Display name (optional)",
         "显示工具与细节" to "Show tools and details",
-        "显示工具栏" to "Show toolbar",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "显示工具栏" to "Show toolbar",
         "显示工具调用输出" to "Show tool call output",
         "显示投影版本不匹配（Host：{0}），请更新 App" to "Presentation version mismatch (Host: {0}). Update the app.",
         "显示更多工具（剩余 {0} 项）" to "Show more tools ({0} remaining)",
@@ -1999,9 +2000,9 @@ internal object LocalizationCatalog {
         "本轮没有文件变化" to "No file changes in this turn",
         "本轮耗时" to "Turn duration",
         "本轮耗时 %.1f 秒" to "Turn duration %.1f s",
-        "权限" to "Permissions",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "权限" to "Permissions",
         "权限与自动化" to "Permissions & automation",
         "权限模式" to "Permission mode",
         "权限设置尚未确认，请稍后重试" to "Permissions are unconfirmed. Try again shortly.",
@@ -2151,9 +2152,9 @@ internal object LocalizationCatalog {
         "正在查询" to "Querying",
         "正在查询官方额度" to "Checking official quota",
         "正在查询配额" to "Checking quota",
-        "正在校验" to "Verifying",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "正在校验" to "Verifying",
         "正在校验安装包…" to "Verifying installer…",
         "正在核对子任务状态，以下为最后已知信息" to "Checking subtask status. Showing the last known information.",
         "正在检查…" to "Checking…",
@@ -2303,9 +2304,9 @@ internal object LocalizationCatalog {
         "清单不完整，显示已知任务" to "Incomplete list. Showing known tasks.",
         "清单未读到" to "List not loaded",
         "清单被截断" to "List truncated",
-        "清单里没有这个领域" to "This domain is absent from the list",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "清单里没有这个领域" to "This domain is absent from the list",
         "清晰" to "Sharp",
         "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
         "清理孤儿" to "Clean Orphans",
@@ -2455,9 +2456,9 @@ internal object LocalizationCatalog {
         "目录缺少字段" to "Catalog is missing fields",
         "目录缺少总数" to "Catalog is missing total count",
         "目录缺少条数" to "Catalog is missing entry count",
-        "目录读取请求未送达。" to "Folder request was not delivered.",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "目录读取请求未送达。" to "Folder request was not delivered.",
         "目录读取超时，请重试" to "Folder read timed out. Try again.",
         "目录读取超时，请重试。" to "Folder read timed out. Try again.",
         "目标 Agent 配置目录尚未初始化" to "The target Agent configuration directory is not initialized yet.",
@@ -2607,9 +2608,9 @@ internal object LocalizationCatalog {
         "编辑这条消息并重新开始" to "Edit this message and restart",
         "缺少 OpenClaw Gateway 令牌。此连接由环境变量管理，请在电脑为 Orbis Host 设置 ORBIS_OPENCLAW_TOKEN，再重启 Host。" to "OpenClaw Gateway token missing. This connection is managed by environment variables. Set ORBIS_OPENCLAW_TOKEN for Orbis Host and restart Host.",
         "缺少 OpenClaw Gateway 令牌。请在电脑的 Orbis Host → OpenClaw 填入 Gateway 令牌并应用。" to "OpenClaw Gateway token missing. On your computer, open Orbis Host → OpenClaw, enter the Gateway token, and apply the change.",
-        "缺席原因：" to "Reason for absence: ",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "缺席原因：" to "Reason for absence: ",
         "缺席没有给原因，不能当成 0 条" to "No reason for absence; cannot assume zero records",
         "缺席没有给原因，不能当成完整目录" to "No reason for absence; cannot assume a complete catalog",
         "缺席没有给原因，不能当成没有切换" to "No reason for absence; cannot assume no pending switch",
@@ -2665,6 +2666,7 @@ internal object LocalizationCatalog {
         "草案待确认，零 Token 预览" to "Draft ready · 0-token preview",
         "草稿已保留" to "Draft saved",
         "草稿已保留，下次新建时还在" to "Draft saved for the next time you create a session",
+        "草稿框" to "Draft box",
         "落盘失败 " to "Save failed ",
         "行为准则 (SOUL.md)" to "Behavior rules (SOUL.md)",
         "行事准则" to "Soul rules",
@@ -2758,10 +2760,10 @@ internal object LocalizationCatalog {
         "请在系统设置中开启允许来自此来源的应用后自动继续安装。" to "Allow installs from this source in Settings to continue automatically.",
         "请将电脑上的 Orbis 更新到支持资源管理的版本。" to "Update Orbis on your computer to view and manage resources.",
         "请更新电脑上的 Orbis 以管理 Skill 与 MCP" to "Update Orbis on your computer to manage Skills & MCP",
-        "请更新电脑端 Orbis Host" to "Update Orbis Host on your computer",
-        "请查看附件。" to "Please see the attachments.",
     )
     private fun part18(): Map<String, String> = mapOf(
+        "请更新电脑端 Orbis Host" to "Update Orbis Host on your computer",
+        "请查看附件。" to "Please see the attachments.",
         "请求响应较慢，点击重试" to "Response is taking longer than expected. Tap to retry",
         "请求已取消" to "Request cancelled",
         "请求范围不可读取" to "Requested range is unreadable",
@@ -2910,10 +2912,10 @@ internal object LocalizationCatalog {
         "这是一条还没有对话内容的记录。" to "This record has no conversation content yet.",
         "这是旧版二维码（无端到端加密材料）：请在电脑上重新执行 orbis pair" to "Old QR code without encryption material. Run orbis pair again on the computer.",
         "这条内容已选定其他会话" to "This item is already assigned to another session",
-        "这条记录只能预览" to "This record is preview only",
-        "这里修改的是当前会话的持久权限设置，不会改变其他会话或新会话默认值。允许一次（once）只批准当前操作，不会修改会话权限。" to "These changes apply to the current session's persistent permissions. They do not change other sessions or defaults for new sessions. Allow once approves only the current operation and does not change session permissions.",
     )
     private fun part19(): Map<String, String> = mapOf(
+        "这条记录只能预览" to "This record is preview only",
+        "这里修改的是当前会话的持久权限设置，不会改变其他会话或新会话默认值。允许一次（once）只批准当前操作，不会修改会话权限。" to "These changes apply to the current session's persistent permissions. They do not change other sessions or defaults for new sessions. Allow once approves only the current operation and does not change session permissions.",
         "进入" to "Open",
         "进入对话" to "Open chat",
         "进入总管对话" to "Open bot chat",
@@ -3062,10 +3064,10 @@ internal object LocalizationCatalog {
         "重新同步" to "Resync",
         "重新扫描" to "Scan again",
         "重新核对" to "Check again",
-        "重新检查" to "Check again",
-        "重新读取" to "Reload",
     )
     private fun part20(): Map<String, String> = mapOf(
+        "重新检查" to "Check again",
+        "重新读取" to "Reload",
         "重新读取文件清单" to "Reload file list",
         "重新连接" to "Reconnect",
         "重新配对" to "Pair again",

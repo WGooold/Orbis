@@ -2733,7 +2733,7 @@ private struct RemoteDesktopSessionContent: View {
                         let quickSelected = activePanel == .systemIme && quickTextMode
                         if darkGlass {
                             Button(action: toggleQuickTextMode) {
-                                Text(L10n.tr("快发"))
+                                Text(L10n.tr("草稿框"))
                                     .font(.orbisCaption(.semibold))
                                     .foregroundStyle(quickSelected ? darkHud.onAccent : darkHud.secondary)
                                     .padding(.horizontal, 9)
@@ -2760,7 +2760,7 @@ private struct RemoteDesktopSessionContent: View {
                             .accessibilityIdentifier("remote-desktop-header-attach")
                         } else {
                             Button(action: toggleQuickTextMode) {
-                                Text(L10n.tr("快发"))
+                                Text(L10n.tr("草稿框"))
                                     .font(.orbisCaption(.semibold))
                                     .foregroundStyle(quickSelected ? palette.accent : palette.secondary)
                                     .padding(.horizontal, 10)
@@ -3101,7 +3101,7 @@ private struct RemoteDesktopSessionContent: View {
                         }
 
                         Button(action: toggleQuickTextMode) {
-                            Text(L10n.tr("快发"))
+                            Text(L10n.tr("草稿框"))
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(quickTextMode ? darkHud.onAccent : darkHud.secondary)
                                 .padding(.horizontal, 9)
@@ -3133,18 +3133,6 @@ private struct RemoteDesktopSessionContent: View {
 
                         keyStripDivider(palette: palette, darkGlass: true)
                     } else if inputPanel == .none {
-                        tactileKeyButton(
-                            label: L10n.tr("快发"),
-                            selected: quickTextMode,
-                            accent: quickTextMode,
-                            palette: palette,
-                            darkGlass: darkGlass,
-                            compact: singleRowIme,
-                            id: "remote-desktop-quick-text-toggle"
-                        ) {
-                            toggleQuickTextMode()
-                        }
-
                         OrbisMenuButton(
                             accessibilityLabel: L10n.tr("输入图片或文件"),
                             items: { fileInputMenuItems() }
@@ -5719,7 +5707,7 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                         capsuleChip(label: L10n.tr("取消"), danger: true, id: "remote-desktop-voice-cancel") {
                             onHandsFreeCommit(.cancel)
                         }
-                        capsuleChip(label: L10n.tr("转快发"), id: "remote-desktop-voice-edit") {
+                        capsuleChip(label: L10n.tr("先编辑"), id: "remote-desktop-voice-edit") {
                             onHandsFreeCommit(.stageInQuickText)
                         }
                         capsuleChip(label: L10n.tr("上屏"), highlighted: true, id: "remote-desktop-voice-inject") {
