@@ -13,6 +13,7 @@ internal const val HOST_FEATURE_SESSION_P2P = "host.p2p.v1"
 internal const val HOST_FEATURE_BOT = "host.bot.v2"
 internal const val HOST_FEATURE_BOT_DISPATCH_POOL = "host.bot.dispatch-pool.v1"
 internal const val HOST_FEATURE_BOT_CONNECTORS = "host.bot.connectors.v1"
+internal const val HOST_FEATURE_BOT_SCHEDULES = "host.bot.schedules.v1"
 internal const val AGENT_EXTENSIONS_FEATURE = "agent.extensions.v1"
 /** ADR-0101: 移动端保留扩展管理代码但不挂载生产入口，默认不参与特性协商。 */
 internal val mobileAgentExtensionsEnabled: Boolean = false
@@ -46,6 +47,8 @@ internal fun readyAdmitsHostBotDispatchPool(ready: JsonObject): Boolean =
         HOST_FEATURE_BOT_DISPATCH_POOL in ready.features("deviceFeatures")
 internal fun readyAdmitsHostBotConnectors(ready: JsonObject): Boolean =
     HOST_FEATURE_BOT_CONNECTORS in ready.features("hostFeatures") && HOST_FEATURE_BOT_CONNECTORS in ready.features("deviceFeatures")
+internal fun readyAdmitsHostBotSchedules(ready: JsonObject): Boolean =
+    HOST_FEATURE_BOT_SCHEDULES in ready.features("hostFeatures") && HOST_FEATURE_BOT_SCHEDULES in ready.features("deviceFeatures")
 internal fun readyAdmitsRuntimeClose(ready: JsonObject): Boolean =
     RUNTIME_CLOSE_FEATURE in ready.features("hostFeatures") && RUNTIME_CLOSE_FEATURE in ready.features("deviceFeatures")
 
@@ -86,6 +89,7 @@ internal fun requestedAgentFeatures(
         (HOST_FEATURE_SESSION_P2P !in features || readyAdmitsSessionP2p(ready)) &&
         (HOST_FEATURE_BOT !in features || readyAdmitsHostBot(ready)) &&
         (HOST_FEATURE_BOT_DISPATCH_POOL !in features || readyAdmitsHostBotDispatchPool(ready)) &&
-        (HOST_FEATURE_BOT_CONNECTORS !in features || readyAdmitsHostBotConnectors(ready))) return emptyList()
+        (HOST_FEATURE_BOT_CONNECTORS !in features || readyAdmitsHostBotConnectors(ready)) &&
+        (HOST_FEATURE_BOT_SCHEDULES !in features || readyAdmitsHostBotSchedules(ready))) return emptyList()
     return deviceAgentFeatures(ready, enableAgentExtensions)
 }

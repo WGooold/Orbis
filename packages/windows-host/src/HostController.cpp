@@ -1,5 +1,6 @@
 #include "HostController.h"
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <utility>
 #include "CredentialStore.h"
@@ -9,6 +10,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDateTime>
+#include <QTimeZone>
 #include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
@@ -687,6 +689,13 @@ static QPair<QString, QString> activityFor(const QString &method, const QJsonObj
         if (method == "bot.connector.upsert") return { "bot", "正在保存渠道配置" };
         if (method == "bot.connector.remove") return { "bot", "正在删除渠道" };
         if (method == "bot.connector.test") return { "botConnectorTest", "正在测试渠道连接" };
+        if (method == "bot.control") {
+            const QString act = params.value("action").toString();
+            if (act == "run_schedule_now") return { "bot", "正在触发定时任务" };
+            if (act == "upsert_schedule") return { "bot", "正在保存定时任务" };
+            if (act == "delete_schedule") return { "bot", "正在删除定时任务" };
+            if (act == "toggle_schedule") return { "bot", "正在更新定时任务" };
+        }
         return { "bot", "正在保存 Bot 设置" };
     }
     return {};
@@ -852,10 +861,18 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 m_claudeLogin.insert("inProgress", false);
                 m_claudeLogin.insert("error", line.value("error").toString());
                 emit claudeLoginChanged();
-            } else setMessage(line.value("error").toString());
+            } else {
+                if (m_optimisticBotScheduleToggles.contains(id)) {
+                    restoreOptimisticBotScheduleToggle(m_optimisticBotScheduleToggles.take(id));
+                }
+                setMessage(line.value("error").toString());
+            }
             if (method == "start" && line.value("error").toString().startsWith("Relay 认证失败：unauthorized ")) invalidateActivation();
         }
-        else if (callback) callback(line.value("result"));
+        else {
+            m_optimisticBotScheduleToggles.remove(id);
+            if (callback) callback(line.value("result"));
+        }
         runSettled();
         if (!m_agentChoices.isEmpty() && !m_agentInFlight && !m_agentReview && agentChoicesAvailable()) pumpAgentChoices();
     } else {
@@ -2704,6 +2721,8 @@ void HostController::selectBot(const QString &botId) {
             optimistic.remove(QStringLiteral("soul"));
             optimistic.remove(QStringLiteral("memory"));
             optimistic.remove(QStringLiteral("memoryTopics"));
+            optimistic.remove(QStringLiteral("schedules"));
+            optimistic.remove(QStringLiteral("asyncDecisions"));
         }
         if (!optimistic.isEmpty()) {
             optimistic.insert(QStringLiteral("botId"), target);
@@ -2954,6 +2973,229 @@ void HostController::controlBot(const QString &action, const QString &itemId, co
         const auto msg = res.value("message").toString();
         if (!msg.isEmpty()) setMessage(msg);
     });
+}
+static QJsonObject serializeBotScheduleUpsertInput(const QVariantMap &schedule) {
+    static const QSet<QString> kIntFields{
+        QStringLiteral("onceAt"),
+        QStringLiteral("hour"),
+        QStringLiteral("minute"),
+        QStringLiteral("dayOfWeek"),
+        QStringLiteral("timeoutSeconds"),
+        QStringLiteral("precheckTimeoutSeconds"),
+        QStringLiteral("missedRunGraceMinutes"),
+    };
+    static const QSet<QString> kNullableFields{
+        QStringLiteral("expression"),
+        QStringLiteral("onceAt"),
+        QStringLiteral("prompt"),
+        QStringLiteral("command"),
+        QStringLiteral("cwd"),
+        QStringLiteral("agentKind"),
+        QStringLiteral("model"),
+        QStringLiteral("thinking"),
+        QStringLiteral("precheckCommand"),
+        QStringLiteral("precheckCwd"),
+    };
+    QJsonObject out;
+    for (auto it = schedule.cbegin(); it != schedule.cend(); ++it) {
+        const QString &key = it.key();
+        const QVariant &val = it.value();
+        if (!val.isValid()) continue;
+        if (val.isNull()) {
+            if (kNullableFields.contains(key)) out.insert(key, QJsonValue::Null);
+            continue;
+        }
+        if (kIntFields.contains(key)) {
+            bool ok = false;
+            const double d = val.toDouble(&ok);
+            if (ok && std::isfinite(d)) {
+                out.insert(key, static_cast<qint64>(std::llround(d)));
+            }
+            continue;
+        }
+        out.insert(key, QJsonValue::fromVariant(val));
+    }
+    return out;
+}
+static bool replaceScheduleInSnapshotMap(QVariantMap &snap, const QString &scheduleId, const QVariantMap &replacement) {
+    if (!snap.contains(QStringLiteral("schedules"))) return false;
+    QVariantList list = snap.value(QStringLiteral("schedules")).toList();
+    for (int i = 0; i < list.size(); ++i) {
+        const QVariantMap item = list.at(i).toMap();
+        if (item.value(QStringLiteral("id")).toString().trimmed() == scheduleId) {
+            if (item == replacement) return false;
+            list[i] = replacement;
+            snap.insert(QStringLiteral("schedules"), list);
+            return true;
+        }
+    }
+    return false;
+}
+void HostController::restoreOptimisticBotScheduleToggle(const OptimisticBotScheduleToggle &entry) {
+    if (entry.botId.isEmpty() || entry.scheduleId.isEmpty() || entry.previousSchedule.isEmpty()) return;
+    if (m_botSnapshots.contains(entry.botId)) {
+        QVariantMap cached = m_botSnapshots.value(entry.botId);
+        const double cachedRev = cached.value(QStringLiteral("revision"), -1.0).toDouble();
+        if (cachedRev <= entry.baseRevision && replaceScheduleInSnapshotMap(cached, entry.scheduleId, entry.previousSchedule)) {
+            m_botSnapshots.insert(entry.botId, cached);
+        }
+    }
+    const QString activeRaw = m_hostBot.value(QStringLiteral("botId")).toString().trimmed();
+    const QString activeId = activeRaw.isEmpty() ? m_selectedBotId : activeRaw;
+    if (!m_hostBot.isEmpty() && activeId == entry.botId) {
+        const double activeRev = m_hostBot.value(QStringLiteral("revision"), -1.0).toDouble();
+        if (activeRev <= entry.baseRevision && replaceScheduleInSnapshotMap(m_hostBot, entry.scheduleId, entry.previousSchedule)) {
+            emit hostBotChanged();
+        }
+    }
+}
+void HostController::upsertBotSchedule(const QString &botId, const QVariantMap &schedule) {
+    if (!m_bridgeReady || schedule.isEmpty()) return;
+    const QString target = botId.trimmed().isEmpty()
+        ? (m_selectedBotId.trimmed().isEmpty() ? QStringLiteral("default") : m_selectedBotId.trimmed())
+        : botId.trimmed();
+    const QJsonObject scheduleObj = serializeBotScheduleUpsertInput(schedule);
+    if (scheduleObj.value(QStringLiteral("name")).toString().trimmed().isEmpty()) return;
+    QJsonObject params{
+        {QStringLiteral("botId"), target},
+        {QStringLiteral("action"), QStringLiteral("upsert_schedule")},
+        {QStringLiteral("schedule"), scheduleObj},
+    };
+    command(QStringLiteral("bot.control"), params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains(QStringLiteral("snapshot")) ? res.value(QStringLiteral("snapshot")).toObject() : res);
+        const auto status = res.value(QStringLiteral("status")).toString();
+        const auto msg = res.value(QStringLiteral("message")).toString();
+        if (status == QStringLiteral("error") || status == QStringLiteral("conflict")) {
+            setMessage(msg.isEmpty() ? QStringLiteral("保存定时任务失败") : msg);
+        } else {
+            setMessage(msg.isEmpty() ? QStringLiteral("定时任务已保存") : msg);
+        }
+    });
+}
+void HostController::toggleBotSchedule(const QString &botId, const QString &scheduleId, bool enabled) {
+    const QString cleanScheduleId = scheduleId.trimmed();
+    if (!m_bridgeReady || cleanScheduleId.isEmpty()) return;
+    const QString target = botId.trimmed().isEmpty()
+        ? (m_selectedBotId.trimmed().isEmpty() ? QStringLiteral("default") : m_selectedBotId.trimmed())
+        : botId.trimmed();
+
+    OptimisticBotScheduleToggle optimisticEntry;
+    optimisticEntry.botId = target;
+    optimisticEntry.scheduleId = cleanScheduleId;
+
+    const auto captureAndPatch = [&](QVariantMap &snap) -> bool {
+        if (!snap.contains(QStringLiteral("schedules"))) return false;
+        QVariantList list = snap.value(QStringLiteral("schedules")).toList();
+        for (int i = 0; i < list.size(); ++i) {
+            QVariantMap item = list.at(i).toMap();
+            if (item.value(QStringLiteral("id")).toString().trimmed() == cleanScheduleId) {
+                if (optimisticEntry.previousSchedule.isEmpty()) {
+                    optimisticEntry.previousSchedule = item;
+                    optimisticEntry.baseRevision = snap.value(QStringLiteral("revision"), -1.0).toDouble();
+                }
+                if (item.value(QStringLiteral("enabled")).toBool() == enabled) return false;
+                item.insert(QStringLiteral("enabled"), enabled);
+                if (enabled && item.contains(QStringLiteral("autoDisabledReason"))) {
+                    item.insert(QStringLiteral("autoDisabledReason"), QVariant());
+                }
+                list[i] = item;
+                snap.insert(QStringLiteral("schedules"), list);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (m_botSnapshots.contains(target)) {
+        QVariantMap cached = m_botSnapshots.value(target);
+        if (captureAndPatch(cached)) m_botSnapshots.insert(target, cached);
+    }
+    const QString activeRaw = m_hostBot.value(QStringLiteral("botId")).toString().trimmed();
+    const QString activeId = activeRaw.isEmpty() ? m_selectedBotId : activeRaw;
+    if (!m_hostBot.isEmpty() && activeId == target && captureAndPatch(m_hostBot)) {
+        emit hostBotChanged();
+    }
+
+    QJsonObject params{
+        {QStringLiteral("botId"), target},
+        {QStringLiteral("action"), QStringLiteral("toggle_schedule")},
+        {QStringLiteral("scheduleId"), cleanScheduleId},
+        {QStringLiteral("enabled"), enabled},
+    };
+    const int reqId = command(QStringLiteral("bot.control"), params, [this, optimisticEntry](const QJsonValue &value) {
+        const auto res = value.toObject();
+        const auto status = res.value(QStringLiteral("status")).toString();
+        const QJsonObject snap = res.contains(QStringLiteral("snapshot"))
+            ? res.value(QStringLiteral("snapshot")).toObject()
+            : (res.contains(QStringLiteral("revision")) ? res : QJsonObject{});
+        if (!snap.isEmpty()) {
+            applyHostBot(snap);
+        } else if (status == QStringLiteral("error") || status == QStringLiteral("conflict")) {
+            restoreOptimisticBotScheduleToggle(optimisticEntry);
+        }
+        const auto msg = res.value(QStringLiteral("message")).toString();
+        if (!msg.isEmpty()) {
+            setMessage(msg);
+        } else if (status == QStringLiteral("error") || status == QStringLiteral("conflict")) {
+            setMessage(QStringLiteral("更新定时任务状态失败"));
+        }
+    });
+    if (reqId < 0) {
+        restoreOptimisticBotScheduleToggle(optimisticEntry);
+    } else if (!optimisticEntry.previousSchedule.isEmpty()) {
+        m_optimisticBotScheduleToggles.insert(reqId, optimisticEntry);
+    }
+}
+void HostController::deleteBotSchedule(const QString &botId, const QString &scheduleId) {
+    const QString cleanScheduleId = scheduleId.trimmed();
+    if (!m_bridgeReady || cleanScheduleId.isEmpty()) return;
+    const QString target = botId.trimmed().isEmpty()
+        ? (m_selectedBotId.trimmed().isEmpty() ? QStringLiteral("default") : m_selectedBotId.trimmed())
+        : botId.trimmed();
+    QJsonObject params{
+        {QStringLiteral("botId"), target},
+        {QStringLiteral("action"), QStringLiteral("delete_schedule")},
+        {QStringLiteral("scheduleId"), cleanScheduleId},
+    };
+    command(QStringLiteral("bot.control"), params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains(QStringLiteral("snapshot")) ? res.value(QStringLiteral("snapshot")).toObject() : res);
+        const auto status = res.value(QStringLiteral("status")).toString();
+        const auto msg = res.value(QStringLiteral("message")).toString();
+        if (status == QStringLiteral("error") || status == QStringLiteral("conflict")) {
+            setMessage(msg.isEmpty() ? QStringLiteral("删除定时任务失败") : msg);
+        } else {
+            setMessage(msg.isEmpty() ? QStringLiteral("已删除定时任务") : msg);
+        }
+    });
+}
+void HostController::runBotScheduleNow(const QString &botId, const QString &scheduleId) {
+    const QString cleanScheduleId = scheduleId.trimmed();
+    if (!m_bridgeReady || cleanScheduleId.isEmpty()) return;
+    const QString target = botId.trimmed().isEmpty()
+        ? (m_selectedBotId.trimmed().isEmpty() ? QStringLiteral("default") : m_selectedBotId.trimmed())
+        : botId.trimmed();
+    QJsonObject params{
+        {QStringLiteral("botId"), target},
+        {QStringLiteral("action"), QStringLiteral("run_schedule_now")},
+        {QStringLiteral("scheduleId"), cleanScheduleId},
+    };
+    command(QStringLiteral("bot.control"), params, [this](const QJsonValue &value) {
+        const auto res = value.toObject();
+        applyHostBot(res.contains(QStringLiteral("snapshot")) ? res.value(QStringLiteral("snapshot")).toObject() : res);
+        const auto status = res.value(QStringLiteral("status")).toString();
+        const auto msg = res.value(QStringLiteral("message")).toString();
+        if (status == QStringLiteral("error") || status == QStringLiteral("conflict")) {
+            setMessage(msg.isEmpty() ? QStringLiteral("运行定时任务失败") : msg);
+        } else {
+            setMessage(msg.isEmpty() ? QStringLiteral("已触发定时任务运行") : msg);
+        }
+    });
+}
+QString HostController::systemTimeZoneId() const {
+    const QString tz = QString::fromUtf8(QTimeZone::systemTimeZoneId()).trimmed();
+    return tz.isEmpty() ? QStringLiteral("UTC") : tz;
 }
 void HostController::readBotItemPreview(const QString &itemId, int generation) {
     const auto botId = m_selectedBotId;

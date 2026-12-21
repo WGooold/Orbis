@@ -24,6 +24,7 @@ import {
   DEVICE_FEATURE_OPENCODE,
   EnvelopeReassembler,
   HOST_FEATURE_BOT,
+  HOST_FEATURE_BOT_SCHEDULES,
   HOST_FEATURE_SHARED_WORKSPACE,
   LOOPBACK_PATH,
   PROTOCOL_VERSION,
@@ -2798,5 +2799,241 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     } finally {
       await bot.dispose();
     }
+  });
+
+  it("supports conversational schedule_create/schedule_list, negotiated host.bot.control schedule lifecycle, and strips snapshot.schedules for v0.1.34 legacy clients (ADR-0118)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-bot-schedules-e2e-"));
+    tempDirs.push(root);
+    const stateDir = join(root, "host-state");
+    const projectDir = join(root, "project-repo");
+    await mkdir(stateDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+
+    const { faux, resolver } = makeFauxResolver();
+    const bot = new BotManager(stateDir, { modelResolver: resolver });
+    await bot.configure({ projectDirs: [projectDir] });
+
+    const identity = await loadOrCreateHostIdentity({ dir: stateDir });
+    const pskLegacy = randomBytes(32);
+    const pskModern = randomBytes(32);
+    await saveDeviceStore(stateDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "dev-v0134",
+          devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+          pskRoot: toBase64Url(pskLegacy),
+          label: "v0.1.34 Legacy",
+          createdAt: 1,
+          revoked: false,
+        },
+        {
+          deviceId: "dev-modern",
+          devicePub: toBase64Url(generateX25519KeyPair().publicRaw),
+          pskRoot: toBase64Url(pskModern),
+          label: "Modern",
+          createdAt: 2,
+          revoked: false,
+        },
+      ],
+    });
+
+    activeHost = await HostService.create({
+      relayUrl: "ws://127.0.0.1:9",
+      credential: "c",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      loopback: false,
+      lan: false,
+      reconnect: false,
+      botManager: bot,
+    });
+    await activeHost.start();
+
+    // 1. Legacy v0.1.34 device negotiates ONLY HOST_FEATURE_BOT (without HOST_FEATURE_BOT_SCHEDULES)
+    const legacyPhone = new MemoryPhone("dev-v0134", identity.hostId, pskLegacy);
+    await legacyPhone.openHandshake();
+    const initialReady = await legacyPhone.waitFor((m) => m.type === "device.ready");
+    expect(initialReady["hostFeatures"]).toContain(HOST_FEATURE_BOT);
+    expect(initialReady["hostFeatures"]).toContain(HOST_FEATURE_BOT_SCHEDULES);
+
+    legacyPhone.send({ type: "device.features", features: [HOST_FEATURE_BOT] });
+    await legacyPhone.waitFor(
+      (m) =>
+        m.type === "device.ready" &&
+        Array.isArray(m["deviceFeatures"]) &&
+        (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT),
+    );
+
+    // 2. Modern device negotiates BOTH HOST_FEATURE_BOT and HOST_FEATURE_BOT_SCHEDULES
+    const modernPhone = new MemoryPhone("dev-modern", identity.hostId, pskModern);
+    await modernPhone.openHandshake();
+    await modernPhone.waitFor((m) => m.type === "device.ready");
+    modernPhone.send({
+      type: "device.features",
+      features: [HOST_FEATURE_BOT, HOST_FEATURE_BOT_SCHEDULES],
+    });
+    const modernReady = await modernPhone.waitFor(
+      (m) =>
+        m.type === "device.ready" &&
+        Array.isArray(m["deviceFeatures"]) &&
+        (m["deviceFeatures"] as string[]).includes(HOST_FEATURE_BOT_SCHEDULES),
+    );
+    expect(modernReady["deviceFeatures"]).toEqual(
+      expect.arrayContaining([HOST_FEATURE_BOT, HOST_FEATURE_BOT_SCHEDULES]),
+    );
+
+    // 3. Conversational schedule_create + schedule_list via fauxToolCall
+    let listToolPayload = "";
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("schedule_create", {
+          name: "工作日晨间巡检",
+          triggerKind: "recurring",
+          preset: "weekdays",
+          hour: 9,
+          minute: 30,
+          timezone: "Asia/Shanghai",
+          actionKind: "foreman",
+          prompt: "检查项目未提交改动与测试状态",
+          precheckCommand: "test -d .",
+        }),
+      ]),
+      fauxAssistantMessage([fauxToolCall("schedule_list", {})]),
+      (context) => {
+        listToolPayload = JSON.stringify(context.messages.at(-1));
+        return fauxAssistantMessage([fauxText("已创建工作日 09:30 晨间巡检任务。")]);
+      },
+    ]);
+
+    await bot.open({ prompt: "帮我建一个工作日 9:30 的晨间巡检定时任务" });
+    await vi.waitFor(() => expect(listToolPayload).toContain("工作日晨间巡检"), { timeout: 5_000 });
+    expect(listToolPayload).toContain("30 9 * * 1-5");
+
+    // 4. Verify modern device receives schedules, while legacy v0.1.34 device receives ZERO schedules key!
+    modernPhone.send({ type: "host.bot.read", requestId: "mod-read-1" });
+    const modSnap1 = RelayToDeviceMessageSchema.parse(
+      await modernPhone.waitFor((m) => m["requestId"] === "mod-read-1"),
+    );
+    if (modSnap1.type !== "host.bot.snapshot") throw new Error("expected snapshot");
+    expect(modSnap1.snapshot.schedules).toHaveLength(1);
+    expect(modSnap1.snapshot.schedules?.[0]).toMatchObject({
+      name: "工作日晨间巡检",
+      preset: "weekdays",
+      expression: "30 9 * * 1-5",
+      timezone: "Asia/Shanghai",
+      cwd: null,
+      precheckCwd: projectDir,
+    });
+
+    legacyPhone.send({ type: "host.bot.read", requestId: "leg-read-1" });
+    const legRaw1 = await legacyPhone.waitFor((m) => m["requestId"] === "leg-read-1");
+    expect(legRaw1.type).toBe("host.bot.snapshot");
+    expect("schedules" in (legRaw1["snapshot"] as Record<string, unknown>)).toBe(false);
+
+    // Unnegotiated legacy phone attempting schedule control gets rejected cleanly
+    legacyPhone.send({
+      type: "host.bot.control",
+      requestId: "leg-ctrl-reject",
+      action: "delete_schedule",
+      scheduleId: modSnap1.snapshot.schedules![0]!.id,
+    });
+    expect(await legacyPhone.waitFor((m) => m["requestId"] === "leg-ctrl-reject")).toMatchObject({
+      type: "protocol.error",
+      code: "agent_feature_required",
+    });
+
+    // 5. Wire host.bot.control lifecycle from modern device: upsert_schedule -> toggle_schedule -> run_schedule_now -> delete_schedule
+    const markerFile = join(projectDir, "ran-from-wire.txt");
+    modernPhone.send({
+      type: "host.bot.control",
+      requestId: "ctrl-upsert",
+      action: "upsert_schedule",
+      schedule: {
+        name: "零 Token 脚本落盘",
+        triggerKind: "recurring",
+        preset: "hourly",
+        minute: 15,
+        timezone: "UTC",
+        actionKind: "command",
+        command: `printf "scheduled-ok" > "${markerFile}"`,
+        precheckCommand: "exit 1", // Scheduled runs would skip, but manual run_schedule_now MUST bypass precheck!
+      },
+    });
+    const upsertedRes = RelayToDeviceMessageSchema.parse(
+      await modernPhone.waitFor((m) => m["requestId"] === "ctrl-upsert"),
+    );
+    if (upsertedRes.type !== "host.bot.result") throw new Error("expected result");
+    expect(upsertedRes.status).toBe("applied");
+    const cmdSched = upsertedRes.snapshot.schedules?.find((s) => s.name === "零 Token 脚本落盘");
+    expect(cmdSched).toBeDefined();
+    expect(cmdSched?.cwd).toBe(projectDir);
+
+    // Broadcast pushed to legacyPhone on upsert must ALSO have schedules stripped
+    for (const msg of legacyPhone.drain()) {
+      if (msg.type === "host.bot.snapshot" || msg.type === "host.bot.result") {
+        expect("schedules" in (msg["snapshot"] as Record<string, unknown>)).toBe(false);
+      }
+    }
+
+    // toggle_schedule -> false
+    modernPhone.send({
+      type: "host.bot.control",
+      requestId: "ctrl-toggle",
+      action: "toggle_schedule",
+      scheduleId: cmdSched!.id,
+      enabled: false,
+    });
+    const toggledRes = RelayToDeviceMessageSchema.parse(
+      await modernPhone.waitFor((m) => m["requestId"] === "ctrl-toggle"),
+    );
+    if (toggledRes.type !== "host.bot.result") throw new Error("expected result");
+    expect(toggledRes.status).toBe("applied");
+    const afterToggle = toggledRes.snapshot.schedules?.find((s) => s.id === cmdSched!.id);
+    expect(afterToggle?.enabled).toBe(false);
+    expect(afterToggle?.nextRunAt).toBeNull();
+
+    // run_schedule_now -> bypasses failing precheckCommand and writes markerFile
+    modernPhone.send({
+      type: "host.bot.control",
+      requestId: "ctrl-run-now",
+      action: "run_schedule_now",
+      scheduleId: cmdSched!.id,
+    });
+    const runNowRes = RelayToDeviceMessageSchema.parse(
+      await modernPhone.waitFor((m) => m["requestId"] === "ctrl-run-now"),
+    );
+    expect(runNowRes).toMatchObject({ type: "host.bot.result", status: "applied" });
+
+    await vi.waitFor(
+      async () => {
+        const content = await readFile(markerFile, "utf8");
+        expect(content).toBe("scheduled-ok");
+        const snap = await bot.read();
+        const latest = snap.schedules?.find((s) => s.id === cmdSched!.id);
+        expect(latest?.lastRunStatus).toBe("succeeded");
+        expect(latest?.recentRuns?.[0]).toMatchObject({
+          trigger: "manual",
+          status: "succeeded",
+          exitCode: 0,
+        });
+      },
+      { timeout: 5_000 },
+    );
+
+    // delete_schedule -> removes cmdSched
+    modernPhone.send({
+      type: "host.bot.control",
+      requestId: "ctrl-delete",
+      action: "delete_schedule",
+      scheduleId: cmdSched!.id,
+    });
+    const deletedRes = RelayToDeviceMessageSchema.parse(
+      await modernPhone.waitFor((m) => m["requestId"] === "ctrl-delete"),
+    );
+    if (deletedRes.type !== "host.bot.result") throw new Error("expected result");
+    expect(deletedRes.status).toBe("applied");
+    expect(deletedRes.snapshot.schedules?.some((s) => s.id === cmdSched!.id)).toBe(false);
+    expect(deletedRes.snapshot.schedules).toHaveLength(1);
   });
 });

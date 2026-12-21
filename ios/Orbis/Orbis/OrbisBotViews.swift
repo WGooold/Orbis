@@ -4190,6 +4190,10 @@ struct OrbisBotSettingsSheet: View {
                     .padding(16)
                     .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
 
+                    if store.supportsHostBotSchedules {
+                        OrbisBotSchedulesSection(store: store, snap: snap)
+                    }
+
                     // Section 3: Rules & Memory (SOUL.md / MEMORY.md / memory/*.md)
                     rulesAndMemorySection(palette: palette, snap: snap)
 
@@ -5732,5 +5736,1271 @@ private struct BotConnectorEditorSheet: View {
                 .foregroundStyle(palette.secondary)
             content()
         }
+    }
+}
+
+// MARK: - Scheduled Tasks (ADR-0118)
+
+private enum BotScheduleEditorTarget: Identifiable, Equatable {
+    case create
+    case edit(BotScheduleUi)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let schedule): return "edit:\(schedule.id)"
+        }
+    }
+
+    var existing: BotScheduleUi? {
+        switch self {
+        case .create: return nil
+        case .edit(let schedule): return schedule
+        }
+    }
+}
+
+struct OrbisBotSchedulesSection: View {
+    @ObservedObject var store: OrbisStore
+    let snap: HostBotSnapshotUi?
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    @Environment(\.orbisReduceMotion) private var reduceMotion
+    @State private var expandedIds: Set<String> = []
+    @State private var filterMode: String = "all"
+    @State private var editorTarget: BotScheduleEditorTarget?
+    @State private var confirmDeleteTarget: BotScheduleUi?
+
+    private func statusTint(_ status: String?, palette: OrbisPalette) -> Color {
+        switch status {
+        case "running": return palette.accent
+        case "succeeded": return palette.success
+        case "failed": return palette.error
+        case "missed": return palette.warning
+        default: return palette.secondary
+        }
+    }
+
+    private func rowBadge(_ schedule: BotScheduleUi, palette: OrbisPalette) -> (title: String, tint: Color)? {
+        if schedule.isAutoDisabled {
+            return (L10n.tr("连续失败已自动暂停"), palette.warning)
+        }
+        guard let title = botScheduleStatusTitle(schedule.lastRunStatus) else { return nil }
+        return (title, statusTint(schedule.lastRunStatus, palette: palette))
+    }
+
+    private func clockHeadline(_ schedule: BotScheduleUi) -> String {
+        if schedule.triggerKind == "once" || schedule.preset == "once" {
+            if let ms = schedule.onceAt, ms > 0 {
+                let fmt = DateFormatter()
+                fmt.dateFormat = "HH:mm"
+                if let tz = TimeZone(identifier: schedule.timezone) { fmt.timeZone = tz }
+                return fmt.string(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+            }
+            return L10n.tr("单次")
+        }
+        if schedule.preset == "hourly" {
+            return String(format: ":%02d", schedule.minute ?? 0)
+        }
+        if let h = schedule.hour, let m = schedule.minute {
+            return String(format: "%02d:%02d", h, m)
+        }
+        return "CRON"
+    }
+
+    private func cadenceShort(_ schedule: BotScheduleUi) -> String {
+        if schedule.triggerKind == "once" || schedule.preset == "once" { return L10n.tr("单次") }
+        switch schedule.preset {
+        case "hourly": return L10n.tr("每小时")
+        case "daily": return L10n.tr("每天")
+        case "weekdays": return L10n.tr("工作日")
+        case "weekly":
+            let days = [L10n.tr("周日"), L10n.tr("周一"), L10n.tr("周二"), L10n.tr("周三"), L10n.tr("周四"), L10n.tr("周五"), L10n.tr("周六")]
+            let idx = max(0, min(6, schedule.dayOfWeek ?? 1))
+            return days[idx]
+        default: return "Cron"
+        }
+    }
+
+    private func isDayActive(_ schedule: BotScheduleUi, day: Int) -> Bool {
+        switch schedule.preset {
+        case "daily", "hourly": return true
+        case "weekdays": return (1...5).contains(day)
+        case "weekly": return (schedule.dayOfWeek ?? 1) == day
+        default: return false
+        }
+    }
+
+    private func modeLabel(_ schedule: BotScheduleUi) -> String {
+        switch schedule.actionKind {
+        case "worker": return L10n.tr("直派工人")
+        case "command": return L10n.tr("脚本命令")
+        default: return L10n.tr("唤醒总管")
+        }
+    }
+
+    var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let schedules = snap?.schedules ?? []
+        let activeCount = schedules.filter(\.enabled).count
+        let secured = store.connection == .secured && store.supportsHostBotSchedules
+        let canAdd = secured && !store.botBusy && snap != nil && schedules.count < 32
+        let nextUpcoming = schedules
+            .filter { $0.enabled && ($0.nextRunAt ?? 0) > 0 }
+            .min { ($0.nextRunAt ?? Int64.max) < ($1.nextRunAt ?? Int64.max) }
+        let visibleSchedules = schedules.filter { s in
+            switch filterMode {
+            case "active": return s.enabled
+            case "paused": return !s.enabled
+            default: return true
+            }
+        }
+        let innerRadius = orbisConcentricRadius(outer: OrbisRadius.card, inset: 16)
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(L10n.tr("定时任务"))
+                    .font(.orbisLabel(.semibold))
+                    .foregroundStyle(palette.text)
+                if !schedules.isEmpty {
+                    let badgeTint = activeCount > 0 ? palette.accent : palette.secondary
+                    BotStatusCapsuleBadge(
+                        text: L10n.tr("{0} 项启用", activeCount),
+                        tint: badgeTint,
+                        background: badgeTint.opacity(0.14),
+                        height: 20
+                    )
+                }
+                Spacer(minLength: 4)
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    editorTarget = .create
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(L10n.tr("新建定时任务"))
+                            .font(.orbisCaption(.semibold))
+                    }
+                    .foregroundStyle(canAdd ? palette.accent : palette.secondary)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 48)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canAdd)
+                .accessibilityIdentifier("bot.schedule.add")
+            }
+
+            // Next-Up Spotlight Banner
+            if let upcoming = nextUpcoming, let nextMs = upcoming.nextRunAt {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(width: 7, height: 7)
+                    Text(L10n.tr("即将运行"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.accent)
+                    Text(upcoming.name)
+                        .font(.orbisCaption(.medium))
+                        .foregroundStyle(palette.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(botScheduleTimestampTitle(nextMs, timezoneId: upcoming.timezone))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.secondary)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .neuSurface(inset: true, radius: innerRadius, intensity: 0.32)
+            }
+
+            // Segmented Porcelain Filter Track (M25 depth transfer)
+            if schedules.count >= 2 {
+                HStack(spacing: 4) {
+                    ForEach([("all", L10n.tr("全部")), ("active", L10n.tr("已启用")), ("paused", L10n.tr("已暂停"))], id: \.0) { item in
+                        let selected = filterMode == item.0
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            withAnimation(reduceMotion ? nil : .orbisCollapse) {
+                                filterMode = item.0
+                            }
+                        } label: {
+                            Text(item.1)
+                                .font(.orbisCaption(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? palette.accent : palette.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(
+                                    Group {
+                                        if selected {
+                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                .fill(palette.base)
+                                                .neuSurface(inset: false, radius: 12, intensity: 0.4)
+                                        }
+                                    }
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .neuSurface(inset: true, radius: 15, intensity: 0.3)
+            }
+
+            if schedules.isEmpty {
+                Text(L10n.tr("暂无定时任务"))
+                    .font(.orbisCaption())
+                    .foregroundStyle(palette.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            } else {
+                VStack(spacing: 10) {
+                    ForEach(visibleSchedules) { schedule in
+                        scheduleRow(schedule, secured: secured, palette: palette)
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
+        .sheet(item: $editorTarget) { target in
+            BotScheduleEditorSheet(store: store, existing: target.existing, snap: snap)
+        }
+        .confirmationDialog(
+            L10n.tr("确认删除定时任务"),
+            isPresented: Binding(
+                get: { confirmDeleteTarget != nil },
+                set: { if !$0 { confirmDeleteTarget = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button(L10n.tr("删除定时任务"), role: .destructive) {
+                if let target = confirmDeleteTarget {
+                    confirmDeleteTarget = nil
+                    expandedIds.remove(target.id)
+                    store.deleteBotSchedule(scheduleId: target.id, botId: snap?.botId)
+                }
+            }
+            Button(L10n.tr("取消"), role: .cancel) {
+                confirmDeleteTarget = nil
+            }
+        } message: {
+            if let target = confirmDeleteTarget {
+                Text(target.name)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func scheduleRow(_ schedule: BotScheduleUi, secured: Bool, palette: OrbisPalette) -> some View {
+        let expanded = expandedIds.contains(schedule.id)
+        let toggleLabel = schedule.enabled ? L10n.tr("暂停定时任务") : L10n.tr("启用定时任务")
+        let innerRadius = orbisConcentricRadius(outer: OrbisRadius.card, inset: 16)
+        let showWeekDots = ["daily", "weekdays", "weekly"].contains(schedule.preset)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    OrbisHaptics.selectionChanged()
+                    withAnimation(reduceMotion ? nil : .orbisCollapse) {
+                        if expanded {
+                            expandedIds.remove(schedule.id)
+                        } else {
+                            expandedIds.insert(schedule.id)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        // Left: Recessed Porcelain Chronometer Clock Well
+                        ZStack(alignment: .topTrailing) {
+                            VStack(spacing: 1) {
+                                Text(clockHeadline(schedule))
+                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                    .monospacedDigit()
+                                    .foregroundStyle(schedule.enabled ? palette.text : palette.secondary)
+                                    .lineLimit(1)
+                                Text(cadenceShort(schedule))
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(schedule.enabled ? palette.accent : palette.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 60, height: 50)
+                            .neuSurface(inset: true, radius: 11, intensity: 0.34)
+
+                            Circle()
+                                .fill(schedule.enabled ? palette.accent : Color.clear)
+                                .overlay(
+                                    Circle().stroke(schedule.enabled ? Color.clear : palette.secondary.opacity(0.6), lineWidth: 1.5)
+                                )
+                                .frame(width: 6, height: 6)
+                                .padding(6)
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            HStack(spacing: 6) {
+                                Text(schedule.name)
+                                    .font(.orbisBody(.semibold))
+                                    .foregroundStyle(schedule.enabled ? palette.text : palette.secondary)
+                                    .lineLimit(1)
+                                if let badge = rowBadge(schedule, palette: palette) {
+                                    BotStatusCapsuleBadge(
+                                        text: badge.title,
+                                        tint: badge.tint,
+                                        background: badge.tint.opacity(0.14),
+                                        height: 20
+                                    )
+                                }
+                            }
+
+                            if showWeekDots {
+                                HStack(spacing: 3) {
+                                    ForEach([(1, L10n.tr("一")), (2, L10n.tr("二")), (3, L10n.tr("三")), (4, L10n.tr("四")), (5, L10n.tr("五")), (6, L10n.tr("六")), (0, L10n.tr("日"))], id: \.0) { day in
+                                        let active = isDayActive(schedule, day: day.0)
+                                        Text(day.1)
+                                            .font(.system(size: 9, weight: active ? .semibold : .regular))
+                                            .foregroundStyle(active ? (schedule.enabled ? palette.accent : palette.secondary) : palette.secondary.opacity(0.45))
+                                            .frame(width: 18, height: 18)
+                                            .background(
+                                                Circle().fill(
+                                                    active
+                                                        ? palette.accent.opacity(schedule.enabled ? 0.14 : 0.06)
+                                                        : palette.secondary.opacity(0.07)
+                                                )
+                                            )
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            } else {
+                                Text(formatBotScheduleSummary(schedule))
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(palette.secondary)
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Toggle(isOn: Binding(
+                    get: { schedule.enabled },
+                    set: { next in
+                        guard secured else { return }
+                        OrbisHaptics.selectionChanged()
+                        store.toggleBotSchedule(scheduleId: schedule.id, enabled: next, botId: snap?.botId)
+                    }
+                )) {
+                    EmptyView()
+                }
+                .toggleStyle(NeuCompactToggleStyle(label: toggleLabel))
+                .disabled(!secured)
+                .accessibilityIdentifier("bot.schedule.toggle.\(schedule.id)")
+            }
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Recessed Payload Preview Well
+                    let payloadText = schedule.actionKind == "command" ? (schedule.command ?? "") : (schedule.prompt ?? "")
+                    if !payloadText.isEmpty || !(schedule.precheckCommand ?? "").isEmpty {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(modeLabel(schedule))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                if let nextMs = schedule.nextRunAt, schedule.enabled {
+                                    Text(botScheduleTimestampTitle(nextMs, timezoneId: schedule.timezone))
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(palette.secondary)
+                                        .monospacedDigit()
+                                }
+                            }
+                            if !payloadText.isEmpty {
+                                Text(verbatim: payloadText)
+                                    .font(.orbisCaption(mono: schedule.actionKind == "command"))
+                                    .foregroundStyle(palette.text)
+                                    .lineLimit(2)
+                            }
+                            if let pre = schedule.precheckCommand, !pre.isEmpty {
+                                Text("\(L10n.tr("前置检查"))  \(pre)")
+                                    .font(.orbisCaption(mono: true))
+                                    .foregroundStyle(palette.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .neuSurface(inset: true, radius: 10, intensity: 0.28)
+                    }
+
+                    scheduleInlineActions(schedule, secured: secured, palette: palette)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.tr("运行记录"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+
+                        if schedule.recentRuns.isEmpty {
+                            Text(L10n.tr("暂无运行记录"))
+                                .font(.orbisCaption())
+                                .foregroundStyle(palette.secondary)
+                                .padding(.vertical, 2)
+                        } else {
+                            VStack(spacing: 6) {
+                                ForEach(schedule.recentRuns) { run in
+                                    scheduleRunRow(run, schedule: schedule, palette: palette)
+                                }
+                            }
+                        }
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .padding(12)
+        .neuSurface(inset: false, radius: innerRadius, intensity: expanded ? 0.45 : 0.34)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bot.schedule.row.\(schedule.id)")
+    }
+
+    @ViewBuilder
+    private func scheduleInlineActions(_ schedule: BotScheduleUi, secured: Bool, palette: OrbisPalette) -> some View {
+        let runBtn = scheduleActionButton(
+            title: L10n.tr("立即运行"),
+            symbol: "play.fill",
+            tint: palette.accent,
+            disabled: !secured || schedule.lastRunStatus == "running",
+            identifier: "bot.schedule.run.\(schedule.id)"
+        ) {
+            OrbisHaptics.commit()
+            store.runBotScheduleNow(scheduleId: schedule.id, botId: snap?.botId)
+        }
+        let editBtn = scheduleActionButton(
+            title: L10n.tr("编辑"),
+            symbol: "pencil",
+            tint: palette.text,
+            disabled: !secured,
+            identifier: "bot.schedule.edit.\(schedule.id)"
+        ) {
+            OrbisHaptics.selectionChanged()
+            editorTarget = .edit(schedule)
+        }
+        let deleteBtn = scheduleActionButton(
+            title: L10n.tr("删除"),
+            symbol: "trash",
+            tint: palette.error,
+            disabled: !secured,
+            identifier: "bot.schedule.delete.\(schedule.id)"
+        ) {
+            OrbisHaptics.selectionChanged()
+            confirmDeleteTarget = schedule
+        }
+
+        HStack(spacing: 8) {
+            runBtn
+            editBtn
+            deleteBtn
+        }
+    }
+
+    @ViewBuilder
+    private func scheduleActionButton(
+        title: String,
+        symbol: String,
+        tint: Color,
+        disabled: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                Text(title)
+                    .font(.orbisCaption(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(disabled ? tint.opacity(0.45) : tint)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .neuSurface(inset: false, radius: OrbisRadius.control, intensity: 0.36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder
+    private func scheduleRunRow(_ run: BotScheduleRunUi, schedule: BotScheduleUi, palette: OrbisPalette) -> some View {
+        let tint = statusTint(run.status, palette: palette)
+        let statusTitle = botScheduleStatusTitle(run.status) ?? run.status
+        let stamp = botScheduleTimestampTitle(
+            run.startedAt > 0 ? run.startedAt : run.scheduledFor,
+            timezoneId: schedule.timezone
+        )
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                BotStatusCapsuleBadge(
+                    text: statusTitle,
+                    tint: tint,
+                    background: tint.opacity(0.14),
+                    height: 20
+                )
+                Text("\(botScheduleRunTriggerTitle(run.trigger))  \(stamp)")
+                    .font(.orbisCaption())
+                    .foregroundStyle(palette.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            if let summary = run.summary, !summary.isEmpty {
+                Text(verbatim: summary)
+                    .font(.orbisCaption(mono: schedule.actionKind == "command"))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .neuSurface(inset: true, radius: 10, intensity: 0.28)
+    }
+}
+
+struct BotScheduleEditorSheet: View {
+    @ObservedObject var store: OrbisStore
+    let existing: BotScheduleUi?
+    let snap: HostBotSnapshotUi?
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+
+    @State private var name: String
+    @State private var preset: String
+    @State private var selectedHour: Int
+    @State private var selectedMinute: Int
+    @State private var selectedWeekday: Int
+    @State private var onceDate: Date
+    @State private var customExpression: String
+    @State private var timezone: String
+    @State private var actionKind: String
+    @State private var prompt: String
+    @State private var command: String
+    @State private var selectedAgentKind: String
+    @State private var worktreeMode: String
+    @State private var selectedCwd: String
+    @State private var precheckExpanded: Bool
+    @State private var precheckCommand: String
+    @State private var pendingSaveSeq: Int?
+    @State private var showSaveError = false
+
+    init(store: OrbisStore, existing: BotScheduleUi?, snap: HostBotSnapshotUi?) {
+        self.store = store
+        self.existing = existing
+        self.snap = snap
+        let defaultOnce = Date().addingTimeInterval(3600)
+        _name = State(initialValue: existing?.name ?? "")
+        let initialPreset: String = {
+            if let existing {
+                if existing.triggerKind == "once" { return "once" }
+                if ["hourly", "daily", "weekdays", "weekly", "once", "custom"].contains(existing.preset) {
+                    return existing.preset
+                }
+                return "custom"
+            }
+            return "daily"
+        }()
+        _preset = State(initialValue: initialPreset)
+        _selectedHour = State(initialValue: existing?.hour ?? 9)
+        _selectedMinute = State(initialValue: existing?.minute ?? 0)
+        _selectedWeekday = State(initialValue: existing?.dayOfWeek ?? 1)
+        _onceDate = State(initialValue: existing?.onceAt.map { Date(timeIntervalSince1970: Double($0) / 1000.0) } ?? defaultOnce)
+        _customExpression = State(initialValue: existing?.expression ?? "0 9 * * 1-5")
+        _timezone = State(initialValue: existing?.timezone ?? TimeZone.current.identifier)
+        _actionKind = State(initialValue: existing?.actionKind ?? "foreman")
+        _prompt = State(initialValue: existing?.prompt ?? "")
+        _command = State(initialValue: existing?.command ?? "")
+        _selectedAgentKind = State(initialValue: existing?.agentKind ?? "")
+        _worktreeMode = State(initialValue: existing?.worktreeMode ?? "isolated")
+        let defaultCwd: String = {
+            if let cwd = existing?.cwd, !cwd.isEmpty { return cwd }
+            if let dirs = snap?.projectDirs, dirs.count == 1 { return dirs[0] }
+            return ""
+        }()
+        _selectedCwd = State(initialValue: defaultCwd)
+        let existingPrecheck = existing?.precheckCommand ?? ""
+        _precheckExpanded = State(initialValue: !existingPrecheck.isEmpty)
+        _precheckCommand = State(initialValue: existingPrecheck)
+    }
+
+    private var presetOptions: [(id: String, title: String)] {
+        [
+            ("hourly", L10n.tr("每小时")),
+            ("daily", L10n.tr("每天")),
+            ("weekdays", L10n.tr("工作日")),
+            ("weekly", L10n.tr("每周")),
+            ("once", L10n.tr("单次")),
+            ("custom", L10n.tr("自定义 Cron")),
+        ]
+    }
+
+    private var actionOptions: [(id: String, title: String)] {
+        [
+            ("foreman", L10n.tr("唤醒总管")),
+            ("worker", L10n.tr("直派工人")),
+            ("command", L10n.tr("脚本命令")),
+        ]
+    }
+
+    private func weekdayShortTitle(_ day: Int) -> String {
+        switch day {
+        case 0: return L10n.tr("周日")
+        case 1: return L10n.tr("周一")
+        case 2: return L10n.tr("周二")
+        case 3: return L10n.tr("周三")
+        case 4: return L10n.tr("周四")
+        case 5: return L10n.tr("周五")
+        case 6: return L10n.tr("周六")
+        default: return L10n.tr("周一")
+        }
+    }
+
+    private var timeOfDayBinding: Binding<Date> {
+        Binding(
+            get: {
+                var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+                comps.hour = selectedHour
+                comps.minute = selectedMinute
+                comps.second = 0
+                return Calendar.current.date(from: comps) ?? Date()
+            },
+            set: { nextDate in
+                let comps = Calendar.current.dateComponents([.hour, .minute], from: nextDate)
+                selectedHour = comps.hour ?? 9
+                selectedMinute = comps.minute ?? 0
+            }
+        )
+    }
+
+    private var workerAgentOptions: [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for kind in (snap?.availableAgents ?? []) {
+            let trimmed = kind.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            out.append(trimmed)
+        }
+        if !selectedAgentKind.isEmpty, seen.insert(selectedAgentKind).inserted {
+            out.append(selectedAgentKind)
+        }
+        return out
+    }
+
+    private var candidateDirectories: [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        let scopedDirs = snap?.projectDirs ?? []
+        let rawSources: [String] = scopedDirs.isEmpty
+            ? ((snap?.knownDirectories ?? []) + (snap?.deskDigest?.recentWorkspaces.map(\.repoPath) ?? []))
+            : scopedDirs
+        for dir in rawSources {
+            let trimmed = dir.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            out.append(trimmed)
+        }
+        if !selectedCwd.isEmpty, seen.insert(selectedCwd).inserted {
+            out.append(selectedCwd)
+        }
+        return out
+    }
+
+    private var canSave: Bool {
+        guard store.connection == .secured, store.supportsHostBotSchedules, pendingSaveSeq == nil else {
+            return false
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return false }
+        if preset == "custom" {
+            let expr = customExpression.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tz = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !expr.isEmpty, !tz.isEmpty else { return false }
+        }
+        if actionKind == "command" {
+            guard !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        } else {
+            guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        }
+        return true
+    }
+
+    private func buildDraft() -> BotScheduleUpsertDraft {
+        let isOnce = preset == "once"
+        let triggerKind = isOnce ? "once" : "recurring"
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExpr = customExpression.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTz = timezone.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveTz = trimmedTz.isEmpty ? TimeZone.current.identifier : trimmedTz
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrecheck = precheckCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCwd = selectedCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let hourVal: Int? = ["daily", "weekdays", "weekly"].contains(preset) ? selectedHour : nil
+        let minuteVal: Int? = ["hourly", "daily", "weekdays", "weekly"].contains(preset) ? selectedMinute : nil
+        let dayVal: Int? = preset == "weekly" ? selectedWeekday : nil
+        let onceVal: Int64? = isOnce ? max(0, Int64(onceDate.timeIntervalSince1970 * 1000.0)) : nil
+        let exprVal: String? = preset == "custom" ? trimmedExpr : nil
+
+        let isCommandAction = actionKind == "command"
+        let isWorkerAction = actionKind == "worker"
+
+        return BotScheduleUpsertDraft(
+            id: existing?.id,
+            name: trimmedName,
+            enabled: existing?.enabled ?? true,
+            triggerKind: triggerKind,
+            expression: exprVal,
+            clearExpression: isOnce && existing?.expression != nil,
+            onceAt: onceVal,
+            clearOnceAt: !isOnce && existing?.onceAt != nil,
+            timezone: effectiveTz,
+            preset: preset,
+            hour: hourVal,
+            minute: minuteVal,
+            dayOfWeek: dayVal,
+            deleteAfterRun: existing?.deleteAfterRun,
+            actionKind: actionKind,
+            prompt: isCommandAction ? nil : trimmedPrompt,
+            clearPrompt: isCommandAction && existing?.prompt != nil,
+            command: isCommandAction ? trimmedCommand : nil,
+            clearCommand: !isCommandAction && existing?.command != nil,
+            cwd: trimmedCwd.isEmpty ? nil : trimmedCwd,
+            clearCwd: trimmedCwd.isEmpty && existing?.cwd != nil,
+            agentKind: isWorkerAction && !selectedAgentKind.isEmpty ? selectedAgentKind : nil,
+            clearAgentKind: (!isWorkerAction || selectedAgentKind.isEmpty) && existing?.agentKind != nil,
+            model: existing?.model,
+            thinking: existing?.thinking,
+            worktreeMode: isWorkerAction ? worktreeMode : nil,
+            readOnly: existing?.readOnly,
+            timeoutSeconds: existing?.timeoutSeconds,
+            notifyOnFailure: existing?.notifyOnFailure,
+            precheckCommand: trimmedPrecheck.isEmpty ? nil : trimmedPrecheck,
+            clearPrecheckCommand: trimmedPrecheck.isEmpty && existing?.precheckCommand != nil,
+            precheckCwd: existing?.precheckCwd,
+            precheckTimeoutSeconds: existing?.precheckTimeoutSeconds,
+            missedRunGraceMinutes: existing?.missedRunGraceMinutes
+        )
+    }
+
+    var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let sheetTitle = existing == nil ? L10n.tr("新建定时任务") : L10n.tr("编辑定时任务")
+
+        VStack(spacing: 16) {
+            HStack {
+                Text(sheetTitle)
+                    .font(.orbisTitle())
+                    .foregroundStyle(palette.text)
+                    .lineLimit(1)
+                Spacer()
+                OrbisIconButton(symbol: "xmark", label: L10n.tr("关闭"), compact: true) {
+                    dismiss()
+                }
+            }
+
+            // Live Chronometer Preview Banner (M21 numeric transition)
+            HStack(spacing: 12) {
+                Text(
+                    preset == "once" ? L10n.tr("单次")
+                        : (preset == "custom" ? "CRON"
+                            : (preset == "hourly" ? String(format: ":%02d", selectedMinute)
+                                : String(format: "%02d:%02d", selectedHour, selectedMinute)))
+                )
+                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(palette.accent)
+                .contentTransition(.numericText())
+
+                Rectangle()
+                    .fill(palette.secondary.opacity(0.22))
+                    .frame(width: 1, height: 22)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(
+                        preset == "weekly" ? weekdayShortTitle(selectedWeekday)
+                            : (presetOptions.first(where: { $0.id == preset })?.title ?? preset)
+                    )
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(palette.text)
+                    Text(actionOptions.first(where: { $0.id == actionKind })?.title ?? actionKind)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.secondary)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.34)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // 1. Task Name
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.tr("任务名称"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+                        TextField(L10n.tr("任务名称"), text: $name)
+                            .font(.orbisBody())
+                            .foregroundStyle(palette.text)
+                            .padding(12)
+                            .frame(minHeight: 48)
+                            .neuSurface(inset: true, radius: OrbisRadius.control, padding: 0)
+                            .accessibilityIdentifier("bot.schedule.name")
+                    }
+                    .padding(16)
+                    .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
+
+                    // 2. Frequency & Time
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(L10n.tr("触发频率"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3), spacing: 8) {
+                            ForEach(presetOptions, id: \.id) { option in
+                                let selected = preset == option.id
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    preset = option.id
+                                } label: {
+                                    Text(option.title)
+                                        .font(.orbisCaption(selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? palette.accent : palette.text)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .frame(maxWidth: .infinity, minHeight: 48)
+                                        .neuSurface(inset: selected, radius: OrbisRadius.control, intensity: selected ? 0.5 : 0.32)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("bot.schedule.preset.\(option.id)")
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+
+                        scheduleTimingControls(palette: palette)
+                    }
+                    .padding(16)
+                    .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
+
+                    // 3. Execution Mode & Payload
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(L10n.tr("执行方式"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+
+                        HStack(spacing: 8) {
+                            ForEach(actionOptions, id: \.id) { option in
+                                let selected = actionKind == option.id
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    actionKind = option.id
+                                } label: {
+                                    Text(option.title)
+                                        .font(.orbisCaption(selected ? .semibold : .medium))
+                                        .foregroundStyle(selected ? palette.accent : palette.text)
+                                        .lineLimit(1)
+                                        .padding(.horizontal, 8)
+                                        .frame(maxWidth: .infinity, minHeight: 48)
+                                        .neuSurface(inset: selected, radius: OrbisRadius.control, intensity: selected ? 0.5 : 0.32)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("bot.schedule.action.\(option.id)")
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+
+                        scheduleActionPayloadControls(palette: palette)
+                    }
+                    .padding(16)
+                    .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
+
+                    // 4. Optional Precheck
+                    VStack(alignment: .leading, spacing: 10) {
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            precheckExpanded.toggle()
+                        } label: {
+                            HStack {
+                                Text(L10n.tr("前置检查（可选）"))
+                                    .font(.orbisLabel(.semibold))
+                                    .foregroundStyle(palette.text)
+                                Spacer()
+                                Image(systemName: precheckExpanded ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(palette.secondary)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("bot.schedule.precheck.toggle")
+
+                        if precheckExpanded {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(L10n.tr("前置检查命令"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(palette.secondary)
+                                TextField("git status --porcelain | grep -q .", text: $precheckCommand, axis: .vertical)
+                                    .font(.orbisBody(mono: true))
+                                    .foregroundStyle(palette.text)
+                                    .lineLimit(1...4)
+                                    .autocorrectionDisabled()
+                                    .textInputAutocapitalization(.never)
+                                    .padding(12)
+                                    .frame(minHeight: 48)
+                                    .neuSurface(inset: true, radius: OrbisRadius.control, padding: 0)
+                                    .accessibilityIdentifier("bot.schedule.precheck.command")
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .neuSurface(inset: false, radius: OrbisRadius.card, intensity: 0.4)
+                }
+                .padding(.vertical, 2)
+            }
+            .scrollDismissesKeyboard(.interactively)
+
+            if showSaveError, let err = store.botError, !err.isEmpty {
+                Text(err)
+                    .font(.orbisCaption(.medium))
+                    .foregroundStyle(palette.error)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4)
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    dismiss()
+                } label: {
+                    Text(L10n.tr("取消"))
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(palette.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .neuSurface(inset: false, radius: OrbisRadius.control)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("bot.schedule.cancel")
+
+                Button {
+                    guard canSave else { return }
+                    showSaveError = false
+                    pendingSaveSeq = store.botResultSequence
+                    OrbisHaptics.commit()
+                    store.upsertBotSchedule(buildDraft(), botId: snap?.botId)
+                } label: {
+                    Text(L10n.tr("保存"))
+                        .font(.orbisLabel(.semibold))
+                        .foregroundStyle(canSave ? palette.accent : palette.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                        .neuSurface(inset: false, radius: OrbisRadius.control)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSave)
+                .accessibilityIdentifier("bot.schedule.save")
+            }
+        }
+        .padding(16)
+        .background(palette.base.ignoresSafeArea())
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bot.schedule.editor")
+        .onChange(of: store.botResultSequence) { _, nextSeq in
+            guard let waitingSeq = pendingSaveSeq, nextSeq > waitingSeq else { return }
+            pendingSaveSeq = nil
+            let status = store.botLastResultStatus
+            if status == "applied" || status == "unchanged" {
+                dismiss()
+            } else {
+                showSaveError = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func scheduleTimingControls(palette: OrbisPalette) -> some View {
+        switch preset {
+        case "hourly":
+            HStack {
+                Text(L10n.tr("分钟"))
+                    .font(.orbisLabel(.medium))
+                    .foregroundStyle(palette.text)
+                Spacer()
+                Picker(L10n.tr("分钟"), selection: $selectedMinute) {
+                    ForEach(0..<60, id: \.self) { m in
+                        Text(String(format: ":%02d", m)).tag(m)
+                    }
+                }
+                .pickerStyle(.menu)
+                .tint(palette.accent)
+                .frame(minHeight: 48)
+                .accessibilityIdentifier("bot.schedule.minute")
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.3)
+
+        case "daily", "weekdays", "weekly":
+            if preset == "weekly" {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(0..<7, id: \.self) { day in
+                            let chosen = selectedWeekday == day
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                selectedWeekday = day
+                            } label: {
+                                Text(weekdayShortTitle(day))
+                                    .font(.orbisCaption(chosen ? .semibold : .medium))
+                                    .foregroundStyle(chosen ? palette.accent : palette.text)
+                                    .padding(.horizontal, 10)
+                                    .frame(minWidth: 44, minHeight: 48)
+                                    .neuSurface(inset: chosen, radius: OrbisRadius.control, intensity: chosen ? 0.5 : 0.32)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("bot.schedule.weekday.\(day)")
+                            .accessibilityAddTraits(chosen ? .isSelected : [])
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            DatePicker(
+                L10n.tr("触发时间"),
+                selection: timeOfDayBinding,
+                displayedComponents: .hourAndMinute
+            )
+            .font(.orbisLabel(.medium))
+            .foregroundStyle(palette.text)
+            .tint(palette.accent)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.3)
+            .accessibilityIdentifier("bot.schedule.time")
+
+        case "once":
+            let minOnceDate = min(onceDate, Date())
+            DatePicker(
+                L10n.tr("触发时间"),
+                selection: $onceDate,
+                in: minOnceDate...,
+                displayedComponents: [.date, .hourAndMinute]
+            )
+            .font(.orbisLabel(.medium))
+            .foregroundStyle(palette.text)
+            .tint(palette.accent)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .neuSurface(inset: true, radius: OrbisRadius.control, intensity: 0.3)
+            .accessibilityIdentifier("bot.schedule.onceDate")
+
+        default:
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.tr("Cron 表达式"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.secondary)
+                    TextField("0 9 * * 1-5", text: $customExpression)
+                        .font(.orbisBody(mono: true))
+                        .foregroundStyle(palette.text)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .padding(12)
+                        .frame(minHeight: 48)
+                        .neuSurface(inset: true, radius: OrbisRadius.control, padding: 0)
+                        .accessibilityIdentifier("bot.schedule.expression")
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.tr("时区"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(palette.secondary)
+                    TextField(TimeZone.current.identifier, text: $timezone)
+                        .font(.orbisBody(mono: true))
+                        .foregroundStyle(palette.text)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .padding(12)
+                        .frame(minHeight: 48)
+                        .neuSurface(inset: true, radius: OrbisRadius.control, padding: 0)
+                        .accessibilityIdentifier("bot.schedule.timezone")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func scheduleActionPayloadControls(palette: OrbisPalette) -> some View {
+        if actionKind == "command" {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.tr("执行命令"))
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(palette.secondary)
+                TextField("npm test", text: $command, axis: .vertical)
+                    .font(.orbisBody(mono: true))
+                    .foregroundStyle(palette.text)
+                    .lineLimit(2...5)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(12)
+                    .frame(minHeight: 52)
+                    .neuSurface(inset: true, radius: OrbisRadius.control, padding: 0)
+                    .accessibilityIdentifier("bot.schedule.command")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.tr("任务指令"))
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(palette.secondary)
+                TextEditor(text: $prompt)
+                    .font(.orbisBody())
+                    .foregroundStyle(palette.text)
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 96)
+                    .neuSurface(inset: true, radius: OrbisRadius.control, padding: 10)
+                    .accessibilityIdentifier("bot.schedule.prompt")
+            }
+
+            if actionKind == "worker" {
+                let agents = workerAgentOptions
+                if !agents.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.tr("驱动引擎"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(palette.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                workerAgentChip(kind: "", title: L10n.tr("自动"), palette: palette)
+                                ForEach(agents, id: \.self) { kind in
+                                    workerAgentChip(
+                                        kind: kind,
+                                        title: AgentCatalog.botDisplayName(for: kind),
+                                        palette: palette
+                                    )
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    ForEach([
+                        ("isolated", L10n.tr("隔离工作树")),
+                        ("existing", L10n.tr("复用当前目录")),
+                    ], id: \.0) { mode, label in
+                        let chosen = worktreeMode == mode
+                        Button {
+                            OrbisHaptics.selectionChanged()
+                            worktreeMode = mode
+                        } label: {
+                            Text(label)
+                                .font(.orbisCaption(chosen ? .semibold : .medium))
+                                .foregroundStyle(chosen ? palette.accent : palette.text)
+                                .lineLimit(1)
+                                .padding(.horizontal, 10)
+                                .frame(maxWidth: .infinity, minHeight: 48)
+                                .neuSurface(inset: chosen, radius: OrbisRadius.control, intensity: chosen ? 0.5 : 0.32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("bot.schedule.worktree.\(mode)")
+                        .accessibilityAddTraits(chosen ? .isSelected : [])
+                    }
+                }
+            }
+        }
+
+        let dirs = candidateDirectories
+        if !dirs.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.tr("工作目录"))
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(palette.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        directoryChip(path: "", label: L10n.tr("默认"), palette: palette)
+                        ForEach(dirs, id: \.self) { dir in
+                            directoryChip(path: dir, label: botPathBasename(dir), palette: palette)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func workerAgentChip(kind: String, title: String, palette: OrbisPalette) -> some View {
+        let selected = selectedAgentKind == kind
+        Button {
+            OrbisHaptics.selectionChanged()
+            selectedAgentKind = kind
+        } label: {
+            HStack(spacing: 6) {
+                if !kind.isEmpty {
+                    AgentEmblem(kind: kind, size: 15, recessed: false)
+                }
+                Text(title)
+                    .font(.orbisCaption(selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? palette.accent : palette.text)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .neuSurface(inset: selected, radius: OrbisRadius.control, intensity: selected ? 0.5 : 0.32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("bot.schedule.agent.\(kind.isEmpty ? "auto" : kind)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private func directoryChip(path: String, label: String, palette: OrbisPalette) -> some View {
+        let selected = selectedCwd == path
+        Button {
+            OrbisHaptics.selectionChanged()
+            selectedCwd = path
+        } label: {
+            HStack(spacing: 5) {
+                if !path.isEmpty {
+                    Image(systemName: "folder")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                Text(label)
+                    .font(.orbisCaption(selected ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(selected ? palette.accent : palette.text)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 48)
+            .neuSurface(inset: selected, radius: OrbisRadius.control, intensity: selected ? 0.5 : 0.32)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("bot.schedule.cwd.\(path.isEmpty ? "default" : botPathBasename(path))")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

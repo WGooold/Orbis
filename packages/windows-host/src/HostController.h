@@ -417,6 +417,11 @@ public:
     Q_INVOKABLE void respondBotAction(const QString &itemId, const QString &actionRequestId, const QString &decision, const QString &optionId = {}, const QString &note = {});
     Q_INVOKABLE void respondBotDecision(const QString &decisionId, const QString &action, const QVariantList &optionIds = {}, const QString &note = {});
     Q_INVOKABLE void controlBot(const QString &action, const QString &itemId = {}, const QString &memoryEntry = {}, bool force = false, const QString &groupId = {}, const QString &nodeId = {});
+    Q_INVOKABLE void upsertBotSchedule(const QString &botId, const QVariantMap &schedule);
+    Q_INVOKABLE void toggleBotSchedule(const QString &botId, const QString &scheduleId, bool enabled);
+    Q_INVOKABLE void deleteBotSchedule(const QString &botId, const QString &scheduleId);
+    Q_INVOKABLE void runBotScheduleNow(const QString &botId, const QString &scheduleId);
+    Q_INVOKABLE QString systemTimeZoneId() const;
     Q_INVOKABLE void readBotItemPreview(const QString &itemId, int generation);
     Q_INVOKABLE void openBotPath(const QString &path);
     Q_INVOKABLE QString pickBotWorktreeRoot(const QString &currentPath = {});
@@ -711,6 +716,14 @@ private:
     bool m_botConnectorTestBusy = false;
     QVariantMap m_botConnectorTestResult;
     QString m_lastGeneratedWebhookSecret;
+    struct OptimisticBotScheduleToggle {
+        QString botId;
+        QString scheduleId;
+        QVariantMap previousSchedule;
+        double baseRevision = -1.0;
+    };
+    QHash<int, OptimisticBotScheduleToggle> m_optimisticBotScheduleToggles;
+    void restoreOptimisticBotScheduleToggle(const OptimisticBotScheduleToggle &entry);
     int m_nextId = 1, m_busy = 0, m_cooldown = 0, m_runtimeCount = 0, m_crashes = 0;
     qint64 m_downloadReceived = -1, m_downloadTotal = 0;
     qint64 m_hostUpdateReceived = -1, m_hostUpdateTotal = 0;

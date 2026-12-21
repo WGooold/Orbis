@@ -483,6 +483,7 @@ final class OrbisStore: ObservableObject {
     var connectorTestBusy: Bool { activeConnection.connectorTestBusy }
     var connectorTestResult: BotConnectorTestResultUi? { activeConnection.connectorTestResult }
     var generatedWebhookSecret: String? { activeConnection.generatedWebhookSecret }
+    var supportsHostBotSchedules: Bool { activeConnection.supportsHostBotSchedules }
     var botSnapshot: HostBotSnapshotUi? { activeConnection.botSnapshot }
     var botBusy: Bool { activeConnection.botBusy }
     var botError: String? { activeConnection.botError }
@@ -520,6 +521,18 @@ final class OrbisStore: ObservableObject {
     }
     func controlHostBot(action: String, itemId: String? = nil, groupId: String? = nil, nodeId: String? = nil, memoryEntry: String? = nil, force: Bool? = nil, agentKind: String? = nil) {
         activeConnection.controlHostBot(action: action, itemId: itemId, groupId: groupId, nodeId: nodeId, memoryEntry: memoryEntry, force: force, agentKind: agentKind)
+    }
+    func upsertBotSchedule(_ draft: BotScheduleUpsertDraft, botId: String? = nil) {
+        activeConnection.upsertBotSchedule(draft, botId: botId)
+    }
+    func toggleBotSchedule(scheduleId: String, enabled: Bool, botId: String? = nil) {
+        activeConnection.toggleBotSchedule(scheduleId: scheduleId, enabled: enabled, botId: botId)
+    }
+    func deleteBotSchedule(scheduleId: String, botId: String? = nil) {
+        activeConnection.deleteBotSchedule(scheduleId: scheduleId, botId: botId)
+    }
+    func runBotScheduleNow(scheduleId: String, botId: String? = nil) {
+        activeConnection.runBotScheduleNow(scheduleId: scheduleId, botId: botId)
     }
     func advanceSessionSyncs(now: Date = Date()) { activeConnection.advanceSessionSyncs(now: now) }
     func waitForPendingEvents() async {

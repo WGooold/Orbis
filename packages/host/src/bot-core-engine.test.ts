@@ -50,6 +50,11 @@ function createStubToolCallbacks(overrides: Partial<BotForemanToolCallbacks> = {
     memoryForget: vi.fn(async (a) => ok(a)),
     memoryDemote: vi.fn(async (a) => ok(a)),
     memoryRetire: vi.fn(async (a) => ok(a)),
+    scheduleList: vi.fn(async () => ({ ok: true, count: 0, schedules: [] })),
+    scheduleCreate: vi.fn(async (a) => ok({ schedule: { id: "sched-1", ...a } })),
+    scheduleUpdate: vi.fn(async (a) => ok(a)),
+    scheduleDelete: vi.fn(async (a) => ok(a)),
+    scheduleRunNow: vi.fn(async (a) => ok(a)),
     ...overrides,
   };
 }

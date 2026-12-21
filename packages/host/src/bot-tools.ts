@@ -3,10 +3,17 @@ import type { SubscriptionQuotaAgentKind } from "./bot-quota-awareness.js";
 import type { PermissionChoice, WorkerSettings } from "./bot-worker-controls.js";
 import type { WorkerSelection } from "./bot-worker-selection.js";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { AgentKind } from "@orbis/protocol";
+import type {
+  AgentKind,
+  BotScheduleActionKind,
+  BotSchedulePreset,
+  BotScheduleTriggerKind,
+  BotScheduleWorktreeMode,
+} from "@orbis/protocol";
 import Type from "typebox";
 import type { ProposeAsyncDecisionInput } from "./bot-async-decisions.js";
 import type { BotHistorySearchQuery, BotSessionTarget } from "./bot-history.js";
+import type { BotSchedulePatchInput } from "./bot-schedules.js";
 import type {
   DesktopMcpAnnotateArgs,
   DesktopMcpBatchArgs,
@@ -204,6 +211,40 @@ export interface BotForemanToolCallbacks {
     connectorId?: string;
     documentId: string;
   }): Promise<unknown>;
+
+  // 9. Scheduled tasks (ADR-0118)
+  scheduleList?(args: { includeDisabled?: boolean }): Promise<unknown>;
+  scheduleCreate?(args: {
+    name: string;
+    enabled?: boolean;
+    triggerKind: BotScheduleTriggerKind;
+    preset?: BotSchedulePreset;
+    expression?: string | null;
+    onceAt?: number | null;
+    timezone?: string;
+    hour?: number;
+    minute?: number;
+    dayOfWeek?: number;
+    deleteAfterRun?: boolean;
+    actionKind?: BotScheduleActionKind;
+    prompt?: string | null;
+    command?: string | null;
+    cwd?: string | null;
+    agentKind?: AgentKind | null;
+    model?: string | null;
+    thinking?: string | null;
+    worktreeMode?: BotScheduleWorktreeMode;
+    readOnly?: boolean;
+    timeoutSeconds?: number;
+    notifyOnFailure?: boolean;
+    precheckCommand?: string | null;
+    precheckCwd?: string | null;
+    precheckTimeoutSeconds?: number;
+    missedRunGraceMinutes?: number;
+  }): Promise<unknown>;
+  scheduleUpdate?(args: BotSchedulePatchInput & { scheduleId: string }): Promise<unknown>;
+  scheduleDelete?(args: { scheduleId: string }): Promise<unknown>;
+  scheduleRunNow?(args: { scheduleId: string }): Promise<unknown>;
 }
 
 function toToolResult(payload: unknown): { content: [{ type: "text"; text: string }]; details: unknown } {
@@ -1410,6 +1451,195 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
             (args: Parameters<NonNullable<BotForemanToolCallbacks["feishuReadDocument"]>>[0]) =>
               cb.feishuReadDocument!(args),
             "safe",
+          ),
+        ]
+      : []),
+    ...(cb.scheduleList
+      ? [
+          makeTool(
+            "schedule_list",
+            "查看定时任务列表",
+            "列出当前 Bot 管理的全部周期或单次定时任务、下次运行时间与近期执行历史摘要。",
+            Type.Object({
+              includeDisabled: Type.Optional(
+                Type.Boolean({ description: "是否包含已停用的定时任务，默认 true" }),
+              ),
+            }),
+            (args: { includeDisabled?: boolean }) => cb.scheduleList!(args),
+            "safe",
+          ),
+        ]
+      : []),
+    ...(cb.scheduleCreate
+      ? [
+          makeTool(
+            "schedule_create",
+            "创建定时任务",
+            "为当前 Bot 创建跨天周期（5 段 Cron 或 RRULE + IANA 时区）或未来绝对时间单次定时任务。支持可选 precheckCommand 零 Token 前置守卫（定时触发仅退出码为 0 才执行动作）及三类动作：foreman（唤醒总管，默认）、worker（直派编码工人）、command（零 Token 脚本命令）。后台定时唤醒轮次中禁止新建周期任务；24 小时内跟进当前任务请用 wait_condition。",
+            Type.Object({
+              name: Type.String({ minLength: 1, maxLength: 128, description: "定时任务名称" }),
+              enabled: Type.Optional(Type.Boolean({ description: "是否立即启用，默认 true" })),
+              triggerKind: Type.Union(
+                [Type.Literal("recurring"), Type.Literal("once")],
+                { description: "触发类型：recurring（周期）或 once（单次绝对时间）" },
+              ),
+              preset: Type.Optional(
+                Type.Union(
+                  [
+                    Type.Literal("hourly"),
+                    Type.Literal("daily"),
+                    Type.Literal("weekdays"),
+                    Type.Literal("weekly"),
+                    Type.Literal("once"),
+                    Type.Literal("custom"),
+                  ],
+                  { description: "预设频率；传 hourly/daily/weekdays/weekly 时可结合 hour/minute/dayOfWeek 自动生成 Cron" },
+                ),
+              ),
+              expression: Type.Optional(
+                Type.Union([Type.String({ maxLength: 512 }), Type.Null()], {
+                  description: "5 段 POSIX Cron（如 '0 9 * * 1-5'）或 RFC 5545 RRULE（如 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0'）",
+                }),
+              ),
+              onceAt: Type.Optional(
+                Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
+                  description: "triggerKind=once 时的目标纪元毫秒时间戳（Epoch ms）",
+                }),
+              ),
+              timezone: Type.Optional(
+                Type.String({
+                  minLength: 1,
+                  maxLength: 64,
+                  description: "IANA 时区（如 Asia/Shanghai、America/Los_Angeles），默认取电脑本机时区",
+                }),
+              ),
+              hour: Type.Optional(Type.Integer({ minimum: 0, maximum: 23, description: "预设小时 (0-23)" })),
+              minute: Type.Optional(Type.Integer({ minimum: 0, maximum: 59, description: "预设分钟 (0-59)" })),
+              dayOfWeek: Type.Optional(
+                Type.Integer({ minimum: 0, maximum: 6, description: "weekly 预设星期 (0=周日, 1=周一, ..., 6=周六)" }),
+              ),
+              deleteAfterRun: Type.Optional(
+                Type.Boolean({ description: "单次任务执行完成后是否自动删除，默认 false（保留历史并置为已停用）" }),
+              ),
+              actionKind: Type.Optional(
+                Type.Union(
+                  [Type.Literal("foreman"), Type.Literal("worker"), Type.Literal("command")],
+                  { description: "执行方式：foreman（唤醒总管，默认）、worker（直派编码工人）或 command（零 Token 脚本命令）" },
+                ),
+              ),
+              prompt: Type.Optional(
+                Type.Union([Type.String({ maxLength: 8192 }), Type.Null()], {
+                  description: "actionKind 为 foreman 或 worker 时的任务指令",
+                }),
+              ),
+              command: Type.Optional(
+                Type.Union([Type.String({ maxLength: 4096 }), Type.Null()], {
+                  description: "actionKind=command 时在沙箱目录内执行的脚本命令",
+                }),
+              ),
+              cwd: Type.Optional(
+                Type.Union([Type.String({ maxLength: 4096 }), Type.Null()], {
+                  description: "工作目录（须在当前 Bot 管辖目录内；单项目 Bot 省略时默认取首个绑定项目目录）",
+                }),
+              ),
+              agentKind: Type.Optional(Type.Union([AgentKindUnion, Type.Null()])),
+              model: Type.Optional(Type.Union([Type.String({ maxLength: 160 }), Type.Null()])),
+              thinking: Type.Optional(Type.Union([Type.String({ maxLength: 32 }), Type.Null()])),
+              worktreeMode: Type.Optional(
+                Type.Union([Type.Literal("isolated"), Type.Literal("existing")], {
+                  description: "worker 工作树模式：isolated（每次新建隔离 Git Worktree，默认）或 existing（复用目标目录）",
+                }),
+              ),
+              readOnly: Type.Optional(Type.Boolean()),
+              timeoutSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 3600 })),
+              notifyOnFailure: Type.Optional(Type.Boolean()),
+              precheckCommand: Type.Optional(
+                Type.Union([Type.String({ maxLength: 2048 }), Type.Null()], {
+                  description: "可选零 Token 前置守卫命令：定时触发时仅退出码为 0 才继续执行后续动作",
+                }),
+              ),
+              precheckCwd: Type.Optional(Type.Union([Type.String({ maxLength: 4096 }), Type.Null()])),
+              precheckTimeoutSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 300 })),
+              missedRunGraceMinutes: Type.Optional(Type.Integer({ minimum: 5, maximum: 1440 })),
+            }),
+            (args: Parameters<NonNullable<BotForemanToolCallbacks["scheduleCreate"]>>[0]) =>
+              cb.scheduleCreate!(args),
+          ),
+        ]
+      : []),
+    ...(cb.scheduleUpdate
+      ? [
+          makeTool(
+            "schedule_update",
+            "更新或启停定时任务",
+            "按 scheduleId 修改已有定时任务的频率、时间、提示词、命令、前置检查或 enabled 启停状态，保留原有执行历史并重置连续失败计数。",
+            Type.Object({
+              scheduleId: Type.String({ minLength: 1, maxLength: 128, description: "目标定时任务 ID" }),
+              name: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+              enabled: Type.Optional(Type.Boolean()),
+              triggerKind: Type.Optional(Type.Union([Type.Literal("recurring"), Type.Literal("once")])),
+              preset: Type.Optional(
+                Type.Union([
+                  Type.Literal("hourly"),
+                  Type.Literal("daily"),
+                  Type.Literal("weekdays"),
+                  Type.Literal("weekly"),
+                  Type.Literal("once"),
+                  Type.Literal("custom"),
+                ]),
+              ),
+              expression: Type.Optional(Type.Union([Type.String({ maxLength: 512 }), Type.Null()])),
+              onceAt: Type.Optional(Type.Union([Type.Integer({ minimum: 0 }), Type.Null()])),
+              timezone: Type.Optional(Type.String({ minLength: 1, maxLength: 64 })),
+              hour: Type.Optional(Type.Integer({ minimum: 0, maximum: 23 })),
+              minute: Type.Optional(Type.Integer({ minimum: 0, maximum: 59 })),
+              dayOfWeek: Type.Optional(Type.Integer({ minimum: 0, maximum: 6 })),
+              deleteAfterRun: Type.Optional(Type.Boolean()),
+              actionKind: Type.Optional(
+                Type.Union([Type.Literal("foreman"), Type.Literal("worker"), Type.Literal("command")]),
+              ),
+              prompt: Type.Optional(Type.Union([Type.String({ maxLength: 8192 }), Type.Null()])),
+              command: Type.Optional(Type.Union([Type.String({ maxLength: 4096 }), Type.Null()])),
+              cwd: Type.Optional(Type.Union([Type.String({ maxLength: 4096 }), Type.Null()])),
+              agentKind: Type.Optional(Type.Union([AgentKindUnion, Type.Null()])),
+              model: Type.Optional(Type.Union([Type.String({ maxLength: 160 }), Type.Null()])),
+              thinking: Type.Optional(Type.Union([Type.String({ maxLength: 32 }), Type.Null()])),
+              worktreeMode: Type.Optional(Type.Union([Type.Literal("isolated"), Type.Literal("existing")])),
+              readOnly: Type.Optional(Type.Boolean()),
+              timeoutSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 3600 })),
+              notifyOnFailure: Type.Optional(Type.Boolean()),
+              precheckCommand: Type.Optional(Type.Union([Type.String({ maxLength: 2048 }), Type.Null()])),
+              precheckCwd: Type.Optional(Type.Union([Type.String({ maxLength: 4096 }), Type.Null()])),
+              precheckTimeoutSeconds: Type.Optional(Type.Integer({ minimum: 5, maximum: 300 })),
+              missedRunGraceMinutes: Type.Optional(Type.Integer({ minimum: 5, maximum: 1440 })),
+            }),
+            (args: BotSchedulePatchInput & { scheduleId: string }) => cb.scheduleUpdate!(args),
+          ),
+        ]
+      : []),
+    ...(cb.scheduleDelete
+      ? [
+          makeTool(
+            "schedule_delete",
+            "删除定时任务",
+            "按 scheduleId 删除当前 Bot 的指定定时任务。",
+            Type.Object({
+              scheduleId: Type.String({ minLength: 1, maxLength: 128, description: "要删除的定时任务 ID" }),
+            }),
+            (args: { scheduleId: string }) => cb.scheduleDelete!(args),
+          ),
+        ]
+      : []),
+    ...(cb.scheduleRunNow
+      ? [
+          makeTool(
+            "schedule_run_now",
+            "立即手动运行定时任务",
+            "立即手动触发一次指定定时任务（跳过 precheckCommand 前置守卫，直接执行目标动作并记入运行历史）。",
+            Type.Object({
+              scheduleId: Type.String({ minLength: 1, maxLength: 128, description: "要立即运行的定时任务 ID" }),
+            }),
+            (args: { scheduleId: string }) => cb.scheduleRunNow!(args),
           ),
         ]
       : []),

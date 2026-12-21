@@ -63,6 +63,7 @@ export function allowsAgentRequest(view: AgentView, message: object): boolean {
     case "session.activate": return safeIdentity(view, row.target);
     case "session.catalog.query": return safeIdentity(view, row.query);
     case "runtime.command": return safeIdentity(view, row.command) && safeIdentity(view, object(row.command)?.agent);
+    case "host.bot.control": return safeIdentity(view, object(row.schedule));
     default: return true;
   }
 }
@@ -217,11 +218,25 @@ function projectBotSnapshot(view: AgentView, snap: Obj): Obj {
       : [];
     dispatchPool = { ...rawPool, config: nextConfig, agents };
   }
+  const schedules = Array.isArray(snap.schedules)
+    ? snap.schedules.flatMap((entry) => {
+        const row = object(entry);
+        if (!row) return [];
+        if (row.agentKind !== undefined && row.agentKind !== null && !allowsAgent(view, row.agentKind)) {
+          if (row.actionKind === "worker") return [];
+          const sanitized: Obj = { ...row };
+          delete sanitized.agentKind;
+          return [sanitized];
+        }
+        return [entry];
+      })
+    : undefined;
   return {
     ...snap,
     availableAgents,
     ...(snap.availableEngines !== undefined ? { availableEngines } : {}),
     ...(dispatchPool !== undefined ? { dispatchPool } : {}),
+    ...(schedules !== undefined ? { schedules } : {}),
     items,
     runningCount,
     needsYouCount,

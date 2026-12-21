@@ -610,6 +610,8 @@ internal fun RemoteApp(
     val homeState = (homeUi?.state ?: state).copy(
         supportsRemoteDesktop = state.supportsRemoteDesktop,
         supportsHostBot = state.supportsHostBot,
+        supportsHostBotConnectors = state.supportsHostBotConnectors,
+        supportsHostBotSchedules = state.supportsHostBotSchedules,
         botSnapshot = state.botSnapshot,
         botBusy = state.botBusy,
         botError = state.botError,

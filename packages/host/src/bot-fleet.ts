@@ -595,6 +595,7 @@ export class BotFleetManager {
     const manager = await this.getManager(input.botId);
     const res = await manager.handleControl(input);
     const enriched = await this.enrichSnapshot(res.snapshot);
+    if (res.status === "applied" && !this.#callbacks) this.#emit(enriched);
     return { ...res, snapshot: enriched };
   }
 

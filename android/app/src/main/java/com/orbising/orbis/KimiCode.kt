@@ -41,6 +41,7 @@ internal fun deviceAgentFeatures(
         HOST_FEATURE_BOT,
         HOST_FEATURE_BOT_DISPATCH_POOL,
         HOST_FEATURE_BOT_CONNECTORS,
+        HOST_FEATURE_BOT_SCHEDULES,
     ).filter { it in advertised }
 }
 

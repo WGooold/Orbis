@@ -5,12 +5,14 @@ import {
   BotEngineOptionSchema,
   DeviceE2ePayloadSchema,
   HOST_FEATURE_BOT,
+  HOST_FEATURE_BOT_SCHEDULES,
   ORBIS_BOT_RUNTIME_ID,
   PROTOCOL_VERSION,
   RelayToDeviceMessageSchema,
   RuntimeMetadataSchema,
   type BotEngineKind,
   type BotEngineOption,
+  type BotSchedule,
   type HostBotSnapshot,
 } from "./index.js";
 
@@ -799,6 +801,132 @@ describe("host-bot protocol (ADR-0107 v2)", () => {
         protocolVersion: PROTOCOL_VERSION,
         requestId: "req-bad",
         decisionId: "dec-1",
+        ...invalid,
+      }).success).toBe(false);
+    }
+  });
+
+  it("validates Bot schedules on snapshot and host.bot.control schedule actions (ADR-0118 BOT-SCHED-06)", () => {
+    expect(HOST_FEATURE_BOT_SCHEDULES).toBe("host.bot.schedules.v1");
+
+    const schedule: BotSchedule = {
+      id: "sched-morning",
+      name: "晨间单测巡检",
+      enabled: true,
+      triggerKind: "recurring",
+      expression: "0 9 * * 1-5",
+      onceAt: null,
+      timezone: "America/Los_Angeles",
+      preset: "weekdays",
+      hour: 9,
+      minute: 0,
+      actionKind: "foreman",
+      prompt: "检查 main 分支单测与脏工作树",
+      precheckCommand: "git status --porcelain | grep -q .",
+      precheckTimeoutSeconds: 60,
+      missedRunGraceMinutes: 120,
+      nextRunAt: 1800000000000,
+      lastRunAt: 1799913600000,
+      lastRunStatus: "skipped_precheck",
+      consecutiveFailures: 0,
+      recentRuns: [
+        {
+          runId: "run-1",
+          trigger: "scheduled",
+          status: "skipped_precheck",
+          scheduledFor: 1799913600000,
+          startedAt: 1799913601000,
+          finishedAt: 1799913601200,
+          exitCode: 1,
+        },
+      ],
+      createdAt: 1799000000000,
+      updatedAt: 1799913601200,
+    };
+
+    const snap: HostBotSnapshot = {
+      revision: 12,
+      enabled: true,
+      name: "Orbis Bot",
+      availableAgents: ["codex"],
+      homeDir: "/Users/test/.orbis/bot/home",
+      worktreeRoot: null,
+      sessionId: "orbis-bot",
+      runtimeId: ORBIS_BOT_RUNTIME_ID,
+      status: "idle",
+      soul: "Rule",
+      memory: "",
+      runningCount: 0,
+      needsYouCount: 0,
+      items: [],
+      schedules: [schedule],
+    };
+
+    expect(RelayToDeviceMessageSchema.safeParse({
+      type: "host.bot.snapshot",
+      requestId: "req-sched-snap",
+      snapshot: snap,
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.control",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-s-upsert",
+      botId: "default",
+      action: "upsert_schedule",
+      schedule: {
+        name: "晨间单测巡检",
+        triggerKind: "recurring",
+        preset: "weekdays",
+        hour: 9,
+        minute: 0,
+        timezone: "America/Los_Angeles",
+        actionKind: "foreman",
+        prompt: "检查 main 分支单测",
+      },
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.control",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-s-toggle",
+      botId: "default",
+      action: "toggle_schedule",
+      scheduleId: "sched-morning",
+      enabled: false,
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.control",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-s-run",
+      action: "run_schedule_now",
+      scheduleId: "sched-morning",
+    }).success).toBe(true);
+
+    expect(DeviceE2ePayloadSchema.safeParse({
+      type: "host.bot.control",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-s-del",
+      action: "delete_schedule",
+      scheduleId: "sched-morning",
+    }).success).toBe(true);
+
+    // Reject missing or leaked schedule parameters across actions
+    for (const invalid of [
+      { action: "upsert_schedule" },
+      { action: "upsert_schedule", scheduleId: "sched-morning", schedule: { name: "A", triggerKind: "once", actionKind: "foreman" } },
+      { action: "toggle_schedule", scheduleId: "sched-morning" },
+      { action: "toggle_schedule", enabled: true },
+      { action: "delete_schedule" },
+      { action: "delete_schedule", scheduleId: "sched-morning", enabled: false },
+      { action: "run_schedule_now" },
+      { action: "stop_worker", scheduleId: "sched-morning" },
+    ]) {
+      expect(DeviceE2ePayloadSchema.safeParse({
+        type: "host.bot.control",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-s-bad",
         ...invalid,
       }).success).toBe(false);
     }

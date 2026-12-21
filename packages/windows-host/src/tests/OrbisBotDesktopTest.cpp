@@ -43,7 +43,8 @@ private slots:
         const QString nodeBin = QStandardPaths::findExecutable("node");
         QVERIFY2(!nodeBin.isEmpty(), "node executable must be on PATH");
 
-        QString runtimeRoot = qEnvironmentVariable("ORBIS_WORKTREE_ROOT");
+        QString runtimeRoot = qEnvironmentVariable("ORBIS_RUNTIME_ROOT_OVERRIDE");
+        if (runtimeRoot.isEmpty()) runtimeRoot = qEnvironmentVariable("ORBIS_WORKTREE_ROOT");
 #ifdef ORBIS_DEFAULT_WORKTREE_ROOT
         if (runtimeRoot.isEmpty()) runtimeRoot = QStringLiteral(ORBIS_DEFAULT_WORKTREE_ROOT);
 #endif
@@ -1625,6 +1626,602 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 
         QVERIFY2(!controller.hostBot().contains("spawnMode") && !controller.hostBot().contains("agentKind"),
                  "v1 spawnMode and agentKind must remain absent after engine switching");
+        QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
+        controller.shutdown();
+    }
+
+    void scheduledTasksRenderToggleUpsertAndRunNow() {
+        const QString nodeBin = QStandardPaths::findExecutable("node");
+        QVERIFY2(!nodeBin.isEmpty(), "node executable must be on PATH");
+
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString runtimeRoot = temp.path();
+        const QString dataDir = temp.filePath("desktop");
+        const QString stateDir = temp.filePath("host-state");
+        const QString projRepoDir = temp.filePath("proj-orbis");
+        QDir().mkpath(runtimeRoot + "/packages/host/dist");
+        QDir().mkpath(dataDir);
+        QDir().mkpath(stateDir);
+        QDir().mkpath(projRepoDir);
+
+        {
+            QSettings appearance(dataDir + "/appearance.ini", QSettings::IniFormat);
+            appearance.beginGroup("Appearance");
+            appearance.setValue("material", "mist");
+            appearance.setValue("mode", "light");
+            appearance.endGroup();
+        }
+
+        // Deterministic fixture bridge capturing all bot.control requests and simulating schedule state updates.
+        {
+            QFile bridgeFile(runtimeRoot + "/packages/host/dist/desktop-bridge.js");
+            QVERIFY(bridgeFile.open(QIODevice::WriteOnly));
+            bridgeFile.write(R"JS(
+const fs = require("node:fs"), path = require("node:path");
+const out = value => process.stdout.write(JSON.stringify(value) + "\n");
+const callsPath = path.join(__dirname, "schedule-calls.jsonl");
+let revision = 1;
+let schedules = [];
+let nextSeq = 1;
+const snapshot = () => ({
+  botId: "default",
+  isDefault: true,
+  revision,
+  enabled: true,
+  name: "Orbis Bot",
+  avatarId: "mochi",
+  availableAgents: ["codex", "claude"],
+  homeDir: path.join(__dirname, "home-default"),
+  worktreeRoot: null,
+  sessionId: "s-default",
+  runtimeId: "orbis-bot",
+  status: "idle",
+  soul: "",
+  memory: "",
+  runningCount: 0,
+  needsYouCount: 0,
+  items: [],
+  collabGroups: [],
+  settledRecords: [],
+  modelId: null,
+  modelLabel: "Claude Sonnet 4.5",
+  modelReady: true,
+  engineKind: "orbis",
+  availableEngines: [{ kind: "orbis", label: "Orbis Bot", ready: true }],
+  availableModels: [],
+  supportedThinkingLevels: ["low", "medium", "high"],
+  thinkingLevel: "medium",
+  projectDirs: [],
+  knownDirectories: [process.env.ORBIS_TEST_KNOWN_DIR || ""],
+  schedules,
+  bots: [{
+    id: "default", name: "Orbis Bot", avatarId: "mochi", enabled: true, status: "idle",
+    runtimeId: "orbis-bot", sessionId: "s-default", homeDir: path.join(__dirname, "home-default"),
+    engineKind: "orbis", modelReady: true, modelLabel: "Claude Sonnet 4.5",
+    thinkingLevel: "medium", runningCount: 0, needsYouCount: 0,
+    updatedAt: 1764547200000, isDefault: true, projectDirs: []
+  }]
+});
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === "bot.control") {
+    fs.appendFileSync(callsPath, JSON.stringify({ method, params }) + "\n");
+  }
+  if (method === "initialize") {
+    return out({
+      id,
+      result: {
+        hostId: "fixture-host", hostName: "fixture-host", nodeVersion: process.version,
+        devices: [], agentVersionRequirements: {}, agentEnablement: { revision: 1, agents: [] },
+        hostBot: snapshot()
+      }
+    });
+  }
+  if (method === "detect") return out({ id, result: [] });
+  if (method === "bot.read") return out({ id, result: { snapshot: snapshot() } });
+  if (method === "bot.setFixtureSchedules") {
+    schedules = Array.isArray(params.schedules) ? params.schedules : [];
+    revision = typeof params.revision === "number" ? params.revision : (revision + 1);
+    return out({ id, result: { snapshot: snapshot() } });
+  }
+  if (method === "bot.control") {
+    if (params.action === "toggle_schedule") {
+      if (params.scheduleId === "sched-fail-toggle") {
+        setTimeout(() => out({ id, error: "模拟写入定时任务失败" }), 60);
+        return;
+      }
+      schedules = schedules.map(s => s.id === params.scheduleId
+        ? Object.assign({}, s, { enabled: Boolean(params.enabled), autoDisabledReason: params.enabled ? null : s.autoDisabledReason })
+        : s);
+      revision += 1;
+      setTimeout(() => out({ id, result: { status: "applied", snapshot: snapshot() } }), 40);
+      return;
+    }
+    if (params.action === "run_schedule_now") {
+      schedules = schedules.map(s => {
+        if (s.id !== params.scheduleId) return s;
+        const now = Date.now();
+        const run = {
+          runId: "run-manual-" + (nextSeq++),
+          trigger: "manual",
+          status: "succeeded",
+          scheduledFor: now,
+          startedAt: now,
+          finishedAt: now + 20,
+          summary: "手动巡检通过",
+          exitCode: 0
+        };
+        return Object.assign({}, s, {
+          lastRunAt: now,
+          lastRunStatus: "succeeded",
+          recentRuns: [run].concat(Array.isArray(s.recentRuns) ? s.recentRuns : []).slice(0, 10)
+        });
+      });
+      revision += 1;
+      return out({ id, result: { status: "applied", snapshot: snapshot() } });
+    }
+    if (params.action === "upsert_schedule") {
+      const inp = params.schedule || {};
+      const now = Date.now();
+      const targetId = inp.id || ("sched-new-" + (nextSeq++));
+      const existing = schedules.find(s => s.id === targetId);
+      const merged = Object.assign({
+        id: targetId,
+        enabled: inp.enabled !== false,
+        timezone: inp.timezone || "UTC",
+        preset: inp.preset || (inp.triggerKind === "once" ? "once" : "custom"),
+        expression: inp.expression ?? null,
+        onceAt: inp.onceAt ?? null,
+        nextRunAt: inp.triggerKind === "once" ? (inp.onceAt || now + 3600000) : (now + 3600000),
+        lastRunAt: null,
+        lastRunStatus: null,
+        consecutiveFailures: 0,
+        autoDisabledReason: null,
+        recentRuns: [],
+        createdAt: now,
+        updatedAt: now
+      }, existing || {}, inp, { id: targetId, updatedAt: now });
+      if (existing) {
+        schedules = schedules.map(s => s.id === targetId ? merged : s);
+      } else {
+        schedules = schedules.concat([merged]);
+      }
+      revision += 1;
+      return out({ id, result: { status: "applied", snapshot: snapshot() } });
+    }
+    if (params.action === "delete_schedule") {
+      schedules = schedules.filter(s => s.id !== params.scheduleId);
+      revision += 1;
+      return out({ id, result: { status: "applied", snapshot: snapshot() } });
+    }
+  }
+  if (method === "shutdown") { out({ id, result: {} }); return process.exit(0); }
+  out({ id, result: {} });
+});
+)JS");
+        }
+
+        qputenv("ORBIS_TEST_KNOWN_DIR", projRepoDir.toUtf8());
+
+        const auto readScheduleCalls = [&]() {
+            QList<QJsonObject> calls;
+            QFile f(runtimeRoot + "/packages/host/dist/schedule-calls.jsonl");
+            if (f.open(QIODevice::ReadOnly)) {
+                for (const auto &line : f.readAll().split('\n')) {
+                    const auto trimmed = line.trimmed();
+                    if (!trimmed.isEmpty()) calls.append(QJsonDocument::fromJson(trimmed).object());
+                }
+            }
+            return calls;
+        };
+
+        HostController controller(runtimeRoot, dataDir, stateDir, dataDir, false);
+        controller.m_settings.setValue("relayUrl", "ws://127.0.0.1:1");
+        controller.m_settings.setValue("runHost", false);
+        controller.m_tick.stop();
+        controller.m_credential = "orbis_host_qa_bot";
+
+        QQmlApplicationEngine engine;
+        QList<QQmlError> qmlWarnings;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, &engine, [&qmlWarnings](const QList<QQmlError> &w) {
+            qmlWarnings.append(w);
+        });
+        engine.rootContext()->setContextProperty("host", &controller);
+        engine.rootContext()->setContextProperty("orbisAppearanceSettings", QUrl::fromLocalFile(dataDir + "/appearance.ini"));
+        engine.rootContext()->setContextProperty("orbisMotionEnabled", false);
+        engine.rootContext()->setContextProperty("trayAvailable", false);
+        engine.loadFromModule("Orbis.Host", "Main");
+        QVERIFY(!engine.rootObjects().isEmpty());
+
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->resize(1180, 860);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        QTRY_VERIFY_WITH_TIMEOUT(controller.bridgeReady() && !controller.busy(), 15000);
+
+        // Navigate to OrbisBotPane (page 7)
+        auto *botNavBtn = findVisualItem(window->contentItem(), "page-button-7");
+        QVERIFY(botNavBtn && botNavBtn->isVisible());
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          botNavBtn->mapToScene(botNavBtn->boundingRect().center()).toPoint());
+        QTRY_COMPARE(window->property("page").toInt(), 7);
+
+        auto *botPane = findVisualItem(window->contentItem(), "orbisBotPane");
+        QTRY_VERIFY_WITH_TIMEOUT(botPane && botPane->isVisible() && botPane->property("loadedRevision").toInt() >= 0, 5000);
+
+        // Empty state before injecting schedules: quick-entry header pill hidden, Bot Settings shows "暂无定时任务"
+        auto *schedulesPillBtn = findVisualItem(botPane, "openBotSchedulesPillBtn");
+        QVERIFY(schedulesPillBtn && !schedulesPillBtn->isVisible());
+
+        auto *openSettingsBtn = findVisualItem(botPane, "openBotSettingsBtn");
+        QVERIFY(openSettingsBtn && openSettingsBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(openSettingsBtn, "clicked"));
+        auto *botSettingsPopup = botPane->findChild<QObject *>("botSettingsPopup");
+        QVERIFY(botSettingsPopup);
+        QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
+        auto *settingsContent = botSettingsPopup->property("contentItem").value<QQuickItem *>();
+        QVERIFY(settingsContent);
+
+        auto *emptyLabel = findVisualItem(settingsContent, "botSchedulesEmptyLabel");
+        QVERIFY(emptyLabel && emptyLabel->isVisible());
+        QCOMPARE(emptyLabel->property("text").toString(), QStringLiteral("暂无定时任务"));
+
+        // 1. Inject botSnapshot containing schedules + recentRuns into HostController (and sync fixture bridge)
+        const QDate tomorrowDate = QDate::currentDate().addDays(1);
+        const qint64 tomorrow9amMs = QDateTime(tomorrowDate, QTime(9, 0, 0)).toMSecsSinceEpoch();
+        const qint64 earlierTodayMs = QDateTime(QDate::currentDate(), QTime(8, 30, 0)).toMSecsSinceEpoch();
+
+        const QJsonArray initialSchedules{
+            QJsonObject{
+                {"id", "sched-morning"},
+                {"name", "晨间单测巡检"},
+                {"enabled", true},
+                {"triggerKind", "recurring"},
+                {"expression", "0 9 * * 1-5"},
+                {"onceAt", QJsonValue::Null},
+                {"timezone", controller.systemTimeZoneId()},
+                {"preset", "weekdays"},
+                {"hour", 9},
+                {"minute", 0},
+                {"actionKind", "foreman"},
+                {"prompt", "检查 main 分支单测与脏工作树"},
+                {"precheckCommand", "git status --porcelain | grep -q ."},
+                {"nextRunAt", tomorrow9amMs},
+                {"lastRunAt", earlierTodayMs},
+                {"lastRunStatus", "succeeded"},
+                {"consecutiveFailures", 0},
+                {"recentRuns", QJsonArray{
+                    QJsonObject{
+                        {"runId", "run-1"},
+                        {"trigger", "scheduled"},
+                        {"status", "succeeded"},
+                        {"scheduledFor", earlierTodayMs},
+                        {"startedAt", earlierTodayMs + 500},
+                        {"finishedAt", earlierTodayMs + 4200},
+                        {"summary", "全部 42 项测试通过"},
+                        {"exitCode", 0}
+                    },
+                    QJsonObject{
+                        {"runId", "run-0"},
+                        {"trigger", "scheduled"},
+                        {"status", "skipped_precheck"},
+                        {"scheduledFor", earlierTodayMs - 86400000LL},
+                        {"startedAt", earlierTodayMs - 86400000LL + 200},
+                        {"finishedAt", earlierTodayMs - 86400000LL + 400},
+                        {"exitCode", 1}
+                    }
+                }},
+                {"createdAt", earlierTodayMs - 172800000LL},
+                {"updatedAt", earlierTodayMs}
+            },
+            QJsonObject{
+                {"id", "sched-fail-toggle"},
+                {"name", "夜间 Lint 守护"},
+                {"enabled", false},
+                {"triggerKind", "recurring"},
+                {"expression", "30 22 * * *"},
+                {"onceAt", QJsonValue::Null},
+                {"timezone", controller.systemTimeZoneId()},
+                {"preset", "daily"},
+                {"hour", 22},
+                {"minute", 30},
+                {"actionKind", "command"},
+                {"command", "pnpm lint"},
+                {"cwd", projRepoDir},
+                {"nextRunAt", QJsonValue::Null},
+                {"lastRunAt", earlierTodayMs - 3600000LL},
+                {"lastRunStatus", "failed"},
+                {"consecutiveFailures", 5},
+                {"autoDisabledReason", "连续失败 5 次已自动暂停"},
+                {"recentRuns", QJsonArray{
+                    QJsonObject{
+                        {"runId", "run-fail-1"},
+                        {"trigger", "scheduled"},
+                        {"status", "failed"},
+                        {"scheduledFor", earlierTodayMs - 3600000LL},
+                        {"startedAt", earlierTodayMs - 3600000LL},
+                        {"finishedAt", earlierTodayMs - 3595000LL},
+                        {"summary", "ESLint 检测到未使用的导入"},
+                        {"exitCode", 2}
+                    }
+                }},
+                {"createdAt", earlierTodayMs - 172800000LL},
+                {"updatedAt", earlierTodayMs - 3595000LL}
+            }
+        };
+
+        QJsonObject seededSnap = QJsonObject::fromVariantMap(controller.hostBot());
+        seededSnap.insert("revision", 5);
+        seededSnap.insert("knownDirectories", QJsonArray{projRepoDir});
+        seededSnap.insert("schedules", initialSchedules);
+        controller.applyHostBot(seededSnap);
+        controller.command("bot.setFixtureSchedules", QJsonObject{{"revision", 5}, {"schedules", initialSchedules}});
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+
+        // Verify m_botSnapshots and hostBot preserve nested schedules and recentRuns without dropping fields
+        {
+            const QVariantList cachedSchedules = controller.m_botSnapshots.value("default").value("schedules").toList();
+            QCOMPARE(cachedSchedules.size(), 2);
+            const QVariantMap firstSched = cachedSchedules.first().toMap();
+            QCOMPARE(firstSched.value("id").toString(), QStringLiteral("sched-morning"));
+            const QVariantList nestedRuns = firstSched.value("recentRuns").toList();
+            QCOMPARE(nestedRuns.size(), 2);
+            QCOMPARE(nestedRuns.first().toMap().value("summary").toString(), QStringLiteral("全部 42 项测试通过"));
+            QCOMPARE(nestedRuns.at(1).toMap().value("status").toString(), QStringLiteral("skipped_precheck"));
+            QCOMPARE(nestedRuns.at(1).toMap().value("exitCode").toInt(), 1);
+        }
+
+        // Verify header quick-entry pill, active badge, row summaries (no middle-dot '·'), and status pills
+        QTRY_VERIFY(schedulesPillBtn->isVisible());
+        const QString schedShotDir = qEnvironmentVariable("ORBIS_BOT_SCREENSHOT_DIR");
+        auto saveSchedShot = [&](const QString &fileName) {
+            if (schedShotDir.isEmpty()) return;
+            QDir().mkpath(schedShotDir);
+            QTest::qWait(180);
+            QVERIFY2(window->grabWindow().save(schedShotDir + "/" + fileName),
+                     qPrintable("Failed to save schedule screenshot: " + fileName));
+        };
+        auto *activeBadge = findVisualItem(settingsContent, "botSchedulesActiveBadge");
+        QVERIFY(activeBadge && activeBadge->isVisible());
+        QVERIFY(!emptyLabel->isVisible());
+
+        auto *rowMorning = findVisualItem(settingsContent, "botScheduleRow_sched-morning");
+        auto *rowPaused = findVisualItem(settingsContent, "botScheduleRow_sched-fail-toggle");
+        QTRY_VERIFY(rowMorning && rowMorning->isVisible() && rowPaused && rowPaused->isVisible());
+
+        auto *summaryMorning = findVisualItem(settingsContent, "botScheduleSummary_sched-morning");
+        auto *pillMorning = findVisualItem(settingsContent, "botScheduleStatusPill_sched-morning");
+        auto *summaryPaused = findVisualItem(settingsContent, "botScheduleSummary_sched-fail-toggle");
+        auto *pillPaused = findVisualItem(settingsContent, "botScheduleStatusPill_sched-fail-toggle");
+        QVERIFY(summaryMorning && pillMorning && summaryPaused && pillPaused);
+        QCOMPARE(summaryMorning->property("text").toString(), QStringLiteral("工作日 09:00  下次运行 明天 09:00"));
+        QVERIFY(!summaryMorning->property("text").toString().contains(QChar(0x00B7)));
+        QCOMPARE(summaryPaused->property("text").toString(), QStringLiteral("每天 22:30  已暂停"));
+
+        // 2. Expand row inline details: verify recentRuns history, precheck summary, and click "立即运行"
+        auto *expandMorningBtn = findVisualItem(settingsContent, "botScheduleExpandBtn_sched-morning");
+        QVERIFY(expandMorningBtn);
+        QVERIFY(QMetaObject::invokeMethod(expandMorningBtn, "clicked"));
+
+        auto *runNowBtn = findVisualItem(settingsContent, "botScheduleRunNow_sched-morning");
+        auto *editMorningBtn = findVisualItem(settingsContent, "botScheduleEdit_sched-morning");
+        auto *deleteMorningBtn = findVisualItem(settingsContent, "botScheduleDelete_sched-morning");
+        auto *precheckSummary = findVisualItem(settingsContent, "botSchedulePrecheckSummary_sched-morning");
+        auto *runRow1 = findVisualItem(settingsContent, "botScheduleRunRow_sched-morning_run-1");
+        auto *runRow0 = findVisualItem(settingsContent, "botScheduleRunRow_sched-morning_run-0");
+        QTRY_VERIFY(runNowBtn && runNowBtn->isVisible() && editMorningBtn && editMorningBtn->isVisible() && deleteMorningBtn && deleteMorningBtn->isVisible());
+        QVERIFY(precheckSummary && precheckSummary->isVisible());
+        QVERIFY(precheckSummary->property("text").toString().contains("git status --porcelain"));
+        QVERIFY(runRow1 && runRow1->isVisible() && runRow0 && runRow0->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(botSettingsPopup, "scrollToSchedules"));
+        saveSchedShot(QStringLiteral("desktop-schedules-02-settings-list-and-history.png"));
+
+        QVERIFY(QMetaObject::invokeMethod(runNowBtn, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+        {
+            const auto calls = readScheduleCalls();
+            QVERIFY(!calls.isEmpty());
+            const auto last = calls.last();
+            QCOMPARE(last.value("method").toString(), QStringLiteral("bot.control"));
+            const auto p = last.value("params").toObject();
+            QCOMPARE(p.value("botId").toString(), QStringLiteral("default"));
+            QCOMPARE(p.value("action").toString(), QStringLiteral("run_schedule_now"));
+            QCOMPARE(p.value("scheduleId").toString(), QStringLiteral("sched-morning"));
+            QVERIFY(!p.contains("schedule") && !p.contains("enabled"));
+        }
+        QCOMPARE(controller.hostBot().value("schedules").toList().first().toMap().value("recentRuns").toList().size(), 3);
+
+        // 3. Toggle AgentLatch: verify optimistic cache update + RPC payload + optimistic rollback on error
+        auto *latchMorning = findVisualItem(settingsContent, "botScheduleToggle_sched-morning");
+        QVERIFY(latchMorning && latchMorning->property("powered").toBool());
+        QVERIFY(QMetaObject::invokeMethod(latchMorning, "clicked"));
+        latchMorning = findVisualItem(settingsContent, "botScheduleToggle_sched-morning");
+        QVERIFY(latchMorning);
+        QCOMPARE(latchMorning->property("powered").toBool(), false);
+        QCOMPARE(controller.m_botSnapshots.value("default").value("schedules").toList().first().toMap().value("enabled").toBool(), false);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+        {
+            const auto calls = readScheduleCalls();
+            const auto p = calls.last().value("params").toObject();
+            QCOMPARE(p.value("botId").toString(), QStringLiteral("default"));
+            QCOMPARE(p.value("action").toString(), QStringLiteral("toggle_schedule"));
+            QCOMPARE(p.value("scheduleId").toString(), QStringLiteral("sched-morning"));
+            QCOMPARE(p.value("enabled").toBool(), false);
+        }
+        latchMorning = findVisualItem(settingsContent, "botScheduleToggle_sched-morning");
+        QVERIFY(latchMorning);
+        QCOMPARE(latchMorning->property("powered").toBool(), false);
+
+        // Optimistic rollback when bridge rejects toggle on sched-fail-toggle
+        auto *latchFail = findVisualItem(settingsContent, "botScheduleToggle_sched-fail-toggle");
+        QVERIFY(latchFail && !latchFail->property("powered").toBool());
+        QVERIFY(QMetaObject::invokeMethod(latchFail, "clicked"));
+        latchFail = findVisualItem(settingsContent, "botScheduleToggle_sched-fail-toggle");
+        QVERIFY(latchFail);
+        QCOMPARE(latchFail->property("powered").toBool(), true);
+        QCOMPARE(controller.m_botSnapshots.value("default").value("schedules").toList().at(1).toMap().value("enabled").toBool(), true);
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy()
+                                 && (latchFail = findVisualItem(settingsContent, "botScheduleToggle_sched-fail-toggle")) != nullptr
+                                 && !latchFail->property("powered").toBool(), 5000);
+        QCOMPARE(controller.m_botSnapshots.value("default").value("schedules").toList().at(1).toMap().value("enabled").toBool(), false);
+        QCOMPARE(controller.m_botSnapshots.value("default").value("schedules").toList().at(1).toMap().value("autoDisabledReason").toString(),
+                 QStringLiteral("连续失败 5 次已自动暂停"));
+
+        // 4. Open botNewScheduleButton -> botScheduleEditorModal, verify validation, fill fields, and save (upsert_schedule)
+        auto *newSchedBtn = findVisualItem(settingsContent, "botNewScheduleButton");
+        QVERIFY(newSchedBtn && newSchedBtn->isVisible() && newSchedBtn->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(newSchedBtn, "clicked"));
+
+        auto *editorModal = botPane->findChild<QObject *>("botScheduleEditorModal");
+        QVERIFY(editorModal);
+        QTRY_VERIFY(editorModal->property("visible").toBool());
+        auto *editorContent = editorModal->property("contentItem").value<QQuickItem *>();
+        QVERIFY(editorContent);
+
+        auto *nameField = findVisualItem(editorContent, "botScheduleNameField");
+        auto *saveSchedBtn = findVisualItem(editorContent, "botScheduleSaveButton");
+        auto *presetWeeklyBtn = findVisualItem(editorContent, "botSchedulePreset_weekly");
+        auto *weekdayFriBtn = findVisualItem(editorContent, "botScheduleWeekday_5");
+        auto *hourField = findVisualItem(editorContent, "botScheduleHourField");
+        auto *minuteField = findVisualItem(editorContent, "botScheduleMinuteField");
+        auto *actionWorkerBtn = findVisualItem(editorContent, "botScheduleAction_worker");
+        auto *workerCodexBtn = findVisualItem(editorContent, "botScheduleWorkerAgent_codex");
+        auto *worktreeIsolatedBtn = findVisualItem(editorContent, "botScheduleWorktree_isolated");
+        auto *promptField = findVisualItem(editorContent, "botSchedulePromptField");
+        auto *precheckToggleBtn = findVisualItem(editorContent, "botSchedulePrecheckToggle");
+        auto *precheckField = findVisualItem(editorContent, "botSchedulePrecheckField");
+        QVERIFY(nameField && saveSchedBtn && presetWeeklyBtn && weekdayFriBtn && hourField && minuteField
+                && actionWorkerBtn && workerCodexBtn && worktreeIsolatedBtn && promptField && precheckToggleBtn && precheckField);
+
+        // Save button must be disabled when name or prompt is blank
+        QVERIFY(!saveSchedBtn->isEnabled());
+        nameField->setProperty("text", QStringLiteral("周五隔离回归"));
+        QVERIFY(!saveSchedBtn->isEnabled());
+
+        QVERIFY(QMetaObject::invokeMethod(presetWeeklyBtn, "clicked"));
+        QVERIFY(QMetaObject::invokeMethod(weekdayFriBtn, "clicked"));
+        editorModal->setProperty("draftHour", 18);
+        editorModal->setProperty("draftMinute", 45);
+
+        QVERIFY(QMetaObject::invokeMethod(actionWorkerBtn, "clicked"));
+        QVERIFY(QMetaObject::invokeMethod(workerCodexBtn, "clicked"));
+        QVERIFY(QMetaObject::invokeMethod(worktreeIsolatedBtn, "clicked"));
+        promptField->setProperty("text", QStringLiteral("在隔离工作树运行全量单测并汇报失败用例"));
+        QTRY_VERIFY(saveSchedBtn->isEnabled());
+
+        QVERIFY(!precheckField->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(precheckToggleBtn, "clicked"));
+        QTRY_VERIFY(precheckField->isVisible());
+        precheckField->setProperty("text", QStringLiteral("git rev-parse --verify HEAD"));
+        saveSchedShot(QStringLiteral("desktop-schedules-03-editor-modal.png"));
+
+        QVERIFY(QMetaObject::invokeMethod(saveSchedBtn, "clicked"));
+        QTRY_VERIFY(!editorModal->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+
+        {
+            const auto calls = readScheduleCalls();
+            const auto p = calls.last().value("params").toObject();
+            QCOMPARE(p.value("botId").toString(), QStringLiteral("default"));
+            QCOMPARE(p.value("action").toString(), QStringLiteral("upsert_schedule"));
+            QVERIFY(!p.contains("scheduleId") && !p.contains("enabled"));
+            const auto s = p.value("schedule").toObject();
+            QVERIFY(!s.contains("id"));
+            QCOMPARE(s.value("name").toString(), QStringLiteral("周五隔离回归"));
+            QCOMPARE(s.value("triggerKind").toString(), QStringLiteral("recurring"));
+            QCOMPARE(s.value("preset").toString(), QStringLiteral("weekly"));
+            QCOMPARE(s.value("dayOfWeek").toInt(), 5);
+            QCOMPARE(s.value("hour").toInt(), 18);
+            QCOMPARE(s.value("minute").toInt(), 45);
+            QCOMPARE(s.value("expression").toString(), QStringLiteral("45 18 * * 5"));
+            QCOMPARE(s.value("actionKind").toString(), QStringLiteral("worker"));
+            QCOMPARE(s.value("agentKind").toString(), QStringLiteral("codex"));
+            QCOMPARE(s.value("worktreeMode").toString(), QStringLiteral("isolated"));
+            QCOMPARE(s.value("prompt").toString(), QStringLiteral("在隔离工作树运行全量单测并汇报失败用例"));
+            QCOMPARE(s.value("precheckCommand").toString(), QStringLiteral("git rev-parse --verify HEAD"));
+        }
+        QCOMPARE(controller.hostBot().value("schedules").toList().size(), 3);
+
+        // 5. Verify "once" local YYYY-MM-DD HH:mm -> epoch ms parsing + "command" action mode + folder chip
+        QVERIFY(QMetaObject::invokeMethod(newSchedBtn, "clicked"));
+        QTRY_VERIFY(editorModal->property("visible").toBool());
+        auto *presetOnceBtn = findVisualItem(editorContent, "botSchedulePreset_once");
+        auto *onceField = findVisualItem(editorContent, "botScheduleOnceField");
+        auto *actionCommandBtn = findVisualItem(editorContent, "botScheduleAction_command");
+        auto *commandField = findVisualItem(editorContent, "botScheduleCommandField");
+        auto *dirChip0 = findVisualItem(editorContent, "botScheduleDirChip_0");
+        QVERIFY(presetOnceBtn && onceField && actionCommandBtn && commandField && dirChip0);
+
+        nameField->setProperty("text", QStringLiteral("圣诞版本打包检查"));
+        QVERIFY(QMetaObject::invokeMethod(presetOnceBtn, "clicked"));
+        onceField->setProperty("text", QStringLiteral("invalid-date"));
+        QVERIFY(QMetaObject::invokeMethod(actionCommandBtn, "clicked"));
+        commandField->setProperty("text", QStringLiteral("pnpm --filter @orbis/protocol test"));
+        QVERIFY(!saveSchedBtn->isEnabled());
+
+        onceField->setProperty("text", QStringLiteral("2026-12-25 14:30"));
+        QVERIFY(QMetaObject::invokeMethod(dirChip0, "clicked"));
+        QTRY_VERIFY(saveSchedBtn->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(saveSchedBtn, "clicked"));
+        QTRY_VERIFY(!editorModal->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+
+        {
+            const qint64 expectedOnceMs = QDateTime(QDate(2026, 12, 25), QTime(14, 30, 0)).toMSecsSinceEpoch();
+            const auto calls = readScheduleCalls();
+            const auto s = calls.last().value("params").toObject().value("schedule").toObject();
+            QCOMPARE(s.value("name").toString(), QStringLiteral("圣诞版本打包检查"));
+            QCOMPARE(s.value("triggerKind").toString(), QStringLiteral("once"));
+            QCOMPARE(s.value("preset").toString(), QStringLiteral("once"));
+            QCOMPARE(static_cast<qint64>(s.value("onceAt").toDouble()), expectedOnceMs);
+            QCOMPARE(s.value("actionKind").toString(), QStringLiteral("command"));
+            QCOMPARE(s.value("command").toString(), QStringLiteral("pnpm --filter @orbis/protocol test"));
+            QCOMPARE(s.value("cwd").toString(), QDir::cleanPath(projRepoDir));
+        }
+        QCOMPARE(controller.hostBot().value("schedules").toList().size(), 4);
+
+        // 6. Edit existing schedule (preserves id) and then delete schedule
+        editMorningBtn = findVisualItem(settingsContent, "botScheduleEdit_sched-morning");
+        QVERIFY(editMorningBtn && editMorningBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(editMorningBtn, "clicked"));
+        QTRY_VERIFY(editorModal->property("visible").toBool());
+        QCOMPARE(nameField->property("text").toString(), QStringLiteral("晨间单测巡检"));
+        nameField->setProperty("text", QStringLiteral("晨间单测与依赖巡检"));
+        QVERIFY(QMetaObject::invokeMethod(saveSchedBtn, "clicked"));
+        QTRY_VERIFY(!editorModal->property("visible").toBool());
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+        {
+            const auto calls = readScheduleCalls();
+            const auto s = calls.last().value("params").toObject().value("schedule").toObject();
+            QCOMPARE(s.value("id").toString(), QStringLiteral("sched-morning"));
+            QCOMPARE(s.value("name").toString(), QStringLiteral("晨间单测与依赖巡检"));
+        }
+
+        deleteMorningBtn = findVisualItem(settingsContent, "botScheduleDelete_sched-morning");
+        QVERIFY(deleteMorningBtn && deleteMorningBtn->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(deleteMorningBtn, "clicked"));
+        QTRY_VERIFY_WITH_TIMEOUT(!controller.busy(), 5000);
+        {
+            const auto calls = readScheduleCalls();
+            const auto p = calls.last().value("params").toObject();
+            QCOMPARE(p.value("action").toString(), QStringLiteral("delete_schedule"));
+            QCOMPARE(p.value("scheduleId").toString(), QStringLiteral("sched-morning"));
+        }
+        QCOMPARE(controller.hostBot().value("schedules").toList().size(), 3);
+
+        // Close Bot Settings to verify hero bar quick-entry pill ("定时任务 2") and click it to jump back to schedules
+        auto *closeBotSettingsBtn = findVisualItem(settingsContent, "closeBotSettingsBtn");
+        QVERIFY(closeBotSettingsBtn);
+        QVERIFY(QMetaObject::invokeMethod(closeBotSettingsBtn, "clicked"));
+        QTRY_VERIFY(!botSettingsPopup->property("visible").toBool());
+        QVERIFY(schedulesPillBtn->isVisible());
+        saveSchedShot(QStringLiteral("desktop-schedules-01-hero-pill.png"));
+        QVERIFY(QMetaObject::invokeMethod(schedulesPillBtn, "clicked"));
+        QTRY_VERIFY(botSettingsPopup->property("visible").toBool());
+
+        qunsetenv("ORBIS_TEST_KNOWN_DIR");
         QVERIFY2(qmlWarnings.isEmpty(), qPrintable(qmlWarnings.isEmpty() ? QString() : qmlWarnings.first().toString()));
         controller.shutdown();
     }

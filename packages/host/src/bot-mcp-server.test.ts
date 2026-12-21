@@ -495,6 +495,11 @@ describe("bot-mcp-server", () => {
       emailCreateDraft: noop,
       emailSendMessage: noop,
       feishuReadDocument: noop,
+      scheduleList: noop,
+      scheduleCreate: noop,
+      scheduleUpdate: noop,
+      scheduleDelete: noop,
+      scheduleRunNow: noop,
     };
     const generatedTools = createBotForemanTools(fullCallbacks);
     const generatedNames = generatedTools.map((t) => t.name);
@@ -537,6 +542,11 @@ describe("bot-mcp-server", () => {
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__propose_decision")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__withdraw_decision")).toBe(true);
     expect(isOrbisBotMcpToolName("mcp__orbis_bot__list_decisions")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__schedule_list")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__schedule_create")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__schedule_update")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__schedule_delete")).toBe(true);
+    expect(isOrbisBotMcpToolName("mcp__orbis_bot__schedule_run_now")).toBe(true);
 
     // AGY ACP assigns fingerprinted server names (`orbis-bot_<hex>`) and `mcp_<server>_<tool>` names
     expect(isOrbisBotMcpServerName("orbis-bot")).toBe(true);

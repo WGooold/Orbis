@@ -95,4 +95,46 @@ describe("KIMI-06 negotiated device projections", () => {
     expect(projectAgentMessage(1, { type: "session.archive.changed", agentKind: "kimiCode", sessionId: runtimeId })).toBeUndefined();
     expect(projectAgentMessage(1, { type: "notifications.snapshot", runtimeId })).toBeUndefined();
   });
+
+  it("filters disallowed worker schedules and gates schedule agentKind on host.bot.snapshot and host.bot.control", () => {
+    const noAgyView = deviceAgentView(new Set([]));
+    const withAgyView = deviceAgentView(new Set(["agent.agy"]));
+
+    expect(
+      allowsAgentRequest(noAgyView, {
+        type: "host.bot.control",
+        action: "upsert_schedule",
+        schedule: { name: "AGY worker", triggerKind: "recurring", actionKind: "worker", agentKind: "agy" },
+      }),
+    ).toBe(false);
+    expect(
+      allowsAgentRequest(withAgyView, {
+        type: "host.bot.control",
+        action: "upsert_schedule",
+        schedule: { name: "AGY worker", triggerKind: "recurring", actionKind: "worker", agentKind: "agy" },
+      }),
+    ).toBe(true);
+
+    const projected = projectAgentMessage(noAgyView, {
+      type: "host.bot.snapshot",
+      snapshot: {
+        availableAgents: ["codex", "agy"],
+        items: [],
+        runningCount: 0,
+        needsYouCount: 0,
+        schedules: [
+          { id: "s-codex", actionKind: "worker", agentKind: "codex" },
+          { id: "s-agy-worker", actionKind: "worker", agentKind: "agy" },
+          { id: "s-foreman-agy", actionKind: "foreman", agentKind: "agy" },
+          { id: "s-cmd", actionKind: "command", agentKind: null },
+        ],
+      },
+    }) as { snapshot: { schedules: Array<Record<string, unknown>> } };
+
+    expect(projected.snapshot.schedules).toEqual([
+      { id: "s-codex", actionKind: "worker", agentKind: "codex" },
+      { id: "s-foreman-agy", actionKind: "foreman" },
+      { id: "s-cmd", actionKind: "command", agentKind: null },
+    ]);
+  });
 });

@@ -4,6 +4,7 @@ import Observation
 let hostBotFeature = "host.bot.v2"
 let hostBotDispatchPoolFeature = "host.bot.dispatch-pool.v1"
 let hostBotConnectorsFeature = "host.bot.connectors.v1"
+let hostBotSchedulesFeature = "host.bot.schedules.v1"
 
 enum OrbisAppMode: String, CaseIterable, Equatable, Sendable {
     case bot
@@ -155,6 +156,11 @@ struct BotConnectorTestResultUi: Equatable {
     let ok: Bool
     let detail: String
     let latencyMs: Int?
+}
+
+func readyAdmitsHostBotSchedules(_ ready: [String: Any]) -> Bool {
+    (ready["hostFeatures"] as? [String] ?? []).contains(hostBotSchedulesFeature) &&
+        (ready["deviceFeatures"] as? [String] ?? []).contains(hostBotSchedulesFeature)
 }
 
 struct BotPendingActionOptionUi: Equatable, Identifiable {
@@ -728,6 +734,381 @@ struct HostBotMemoryTopicPatch: Equatable {
     let content: String?
 }
 
+struct BotScheduleRunUi: Equatable, Identifiable {
+    var id: String { runId }
+    let runId: String
+    let trigger: String
+    let status: String
+    let scheduledFor: Int64
+    let startedAt: Int64
+    let finishedAt: Int64?
+    var summary: String? = nil
+    var itemId: String? = nil
+    var sessionId: String? = nil
+    var exitCode: Int? = nil
+}
+
+struct BotScheduleUi: Equatable, Identifiable {
+    let id: String
+    let name: String
+    let enabled: Bool
+    let triggerKind: String
+    let expression: String?
+    let onceAt: Int64?
+    let timezone: String
+    let preset: String
+    var hour: Int? = nil
+    var minute: Int? = nil
+    var dayOfWeek: Int? = nil
+    var deleteAfterRun: Bool? = nil
+    let actionKind: String
+    var prompt: String? = nil
+    var command: String? = nil
+    var cwd: String? = nil
+    var agentKind: String? = nil
+    var model: String? = nil
+    var thinking: String? = nil
+    var worktreeMode: String? = nil
+    var readOnly: Bool? = nil
+    var timeoutSeconds: Int? = nil
+    var notifyOnFailure: Bool? = nil
+    var precheckCommand: String? = nil
+    var precheckCwd: String? = nil
+    var precheckTimeoutSeconds: Int? = nil
+    var missedRunGraceMinutes: Int? = nil
+    var nextRunAt: Int64? = nil
+    var lastRunAt: Int64? = nil
+    var lastRunStatus: String? = nil
+    var consecutiveFailures: Int = 0
+    var autoDisabledReason: String? = nil
+    var recentRuns: [BotScheduleRunUi] = []
+    var createdAt: Int64 = 0
+    var updatedAt: Int64 = 0
+
+    var isAutoDisabled: Bool {
+        !enabled && ((autoDisabledReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) || consecutiveFailures >= 5)
+    }
+}
+
+struct BotScheduleUpsertDraft: Equatable {
+    var id: String? = nil
+    var name: String
+    var enabled: Bool? = nil
+    var triggerKind: String
+    var expression: String? = nil
+    var clearExpression: Bool = false
+    var onceAt: Int64? = nil
+    var clearOnceAt: Bool = false
+    var timezone: String? = nil
+    var preset: String? = nil
+    var hour: Int? = nil
+    var minute: Int? = nil
+    var dayOfWeek: Int? = nil
+    var deleteAfterRun: Bool? = nil
+    var actionKind: String
+    var prompt: String? = nil
+    var clearPrompt: Bool = false
+    var command: String? = nil
+    var clearCommand: Bool = false
+    var cwd: String? = nil
+    var clearCwd: Bool = false
+    var agentKind: String? = nil
+    var clearAgentKind: Bool = false
+    var model: String? = nil
+    var clearModel: Bool = false
+    var thinking: String? = nil
+    var clearThinking: Bool = false
+    var worktreeMode: String? = nil
+    var readOnly: Bool? = nil
+    var timeoutSeconds: Int? = nil
+    var notifyOnFailure: Bool? = nil
+    var precheckCommand: String? = nil
+    var clearPrecheckCommand: Bool = false
+    var precheckCwd: String? = nil
+    var clearPrecheckCwd: Bool = false
+    var precheckTimeoutSeconds: Int? = nil
+    var missedRunGraceMinutes: Int? = nil
+
+    init(
+        id: String? = nil,
+        name: String,
+        enabled: Bool? = nil,
+        triggerKind: String,
+        expression: String? = nil,
+        clearExpression: Bool = false,
+        onceAt: Int64? = nil,
+        clearOnceAt: Bool = false,
+        timezone: String? = nil,
+        preset: String? = nil,
+        hour: Int? = nil,
+        minute: Int? = nil,
+        dayOfWeek: Int? = nil,
+        deleteAfterRun: Bool? = nil,
+        actionKind: String,
+        prompt: String? = nil,
+        clearPrompt: Bool = false,
+        command: String? = nil,
+        clearCommand: Bool = false,
+        cwd: String? = nil,
+        clearCwd: Bool = false,
+        agentKind: String? = nil,
+        clearAgentKind: Bool = false,
+        model: String? = nil,
+        clearModel: Bool = false,
+        thinking: String? = nil,
+        clearThinking: Bool = false,
+        worktreeMode: String? = nil,
+        readOnly: Bool? = nil,
+        timeoutSeconds: Int? = nil,
+        notifyOnFailure: Bool? = nil,
+        precheckCommand: String? = nil,
+        clearPrecheckCommand: Bool = false,
+        precheckCwd: String? = nil,
+        clearPrecheckCwd: Bool = false,
+        precheckTimeoutSeconds: Int? = nil,
+        missedRunGraceMinutes: Int? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.triggerKind = triggerKind
+        self.expression = expression
+        self.clearExpression = clearExpression
+        self.onceAt = onceAt
+        self.clearOnceAt = clearOnceAt
+        self.timezone = timezone
+        self.preset = preset
+        self.hour = hour
+        self.minute = minute
+        self.dayOfWeek = dayOfWeek
+        self.deleteAfterRun = deleteAfterRun
+        self.actionKind = actionKind
+        self.prompt = prompt
+        self.clearPrompt = clearPrompt
+        self.command = command
+        self.clearCommand = clearCommand
+        self.cwd = cwd
+        self.clearCwd = clearCwd
+        self.agentKind = agentKind
+        self.clearAgentKind = clearAgentKind
+        self.model = model
+        self.clearModel = clearModel
+        self.thinking = thinking
+        self.clearThinking = clearThinking
+        self.worktreeMode = worktreeMode
+        self.readOnly = readOnly
+        self.timeoutSeconds = timeoutSeconds
+        self.notifyOnFailure = notifyOnFailure
+        self.precheckCommand = precheckCommand
+        self.clearPrecheckCommand = clearPrecheckCommand
+        self.precheckCwd = precheckCwd
+        self.clearPrecheckCwd = clearPrecheckCwd
+        self.precheckTimeoutSeconds = precheckTimeoutSeconds
+        self.missedRunGraceMinutes = missedRunGraceMinutes
+    }
+
+    init(from schedule: BotScheduleUi) {
+        self.id = schedule.id
+        self.name = schedule.name
+        self.enabled = schedule.enabled
+        self.triggerKind = schedule.triggerKind
+        self.expression = schedule.expression
+        self.onceAt = schedule.onceAt
+        self.timezone = schedule.timezone
+        self.preset = schedule.preset
+        self.hour = schedule.hour
+        self.minute = schedule.minute
+        self.dayOfWeek = schedule.dayOfWeek
+        self.deleteAfterRun = schedule.deleteAfterRun
+        self.actionKind = schedule.actionKind
+        self.prompt = schedule.prompt
+        self.command = schedule.command
+        self.cwd = schedule.cwd
+        self.agentKind = schedule.agentKind
+        self.model = schedule.model
+        self.thinking = schedule.thinking
+        self.worktreeMode = schedule.worktreeMode
+        self.readOnly = schedule.readOnly
+        self.timeoutSeconds = schedule.timeoutSeconds
+        self.notifyOnFailure = schedule.notifyOnFailure
+        self.precheckCommand = schedule.precheckCommand
+        self.precheckCwd = schedule.precheckCwd
+        self.precheckTimeoutSeconds = schedule.precheckTimeoutSeconds
+        self.missedRunGraceMinutes = schedule.missedRunGraceMinutes
+    }
+
+    func toWireDictionary() -> [String: Any] {
+        func trimmedNonEmpty(_ value: String?, maxLen: Int) -> String? {
+            guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+            return raw.count > maxLen ? String(raw.prefix(maxLen)) : raw
+        }
+        var dict: [String: Any] = [
+            "name": trimmedNonEmpty(name, maxLen: 128) ?? "Task",
+            "triggerKind": triggerKind == "once" ? "once" : "recurring",
+            "actionKind": ["foreman", "worker", "command"].contains(actionKind) ? actionKind : "foreman",
+        ]
+        if let id = trimmedNonEmpty(id, maxLen: 128) { dict["id"] = id }
+        if let enabled { dict["enabled"] = enabled }
+        if let expr = trimmedNonEmpty(expression, maxLen: 512) {
+            dict["expression"] = expr
+        } else if clearExpression {
+            dict["expression"] = NSNull()
+        }
+        if let onceAt, onceAt >= 0 {
+            dict["onceAt"] = onceAt
+        } else if clearOnceAt {
+            dict["onceAt"] = NSNull()
+        }
+        if let tz = trimmedNonEmpty(timezone, maxLen: 64) { dict["timezone"] = tz }
+        if let preset = trimmedNonEmpty(preset, maxLen: 32),
+           ["hourly", "daily", "weekdays", "weekly", "once", "custom"].contains(preset) {
+            dict["preset"] = preset
+        }
+        if let hour { dict["hour"] = min(23, max(0, hour)) }
+        if let minute { dict["minute"] = min(59, max(0, minute)) }
+        if let dayOfWeek { dict["dayOfWeek"] = min(6, max(0, dayOfWeek)) }
+        if let deleteAfterRun { dict["deleteAfterRun"] = deleteAfterRun }
+        if let promptVal = trimmedNonEmpty(prompt, maxLen: 8192) {
+            dict["prompt"] = promptVal
+        } else if clearPrompt {
+            dict["prompt"] = NSNull()
+        }
+        if let cmdVal = trimmedNonEmpty(command, maxLen: 4096) {
+            dict["command"] = cmdVal
+        } else if clearCommand {
+            dict["command"] = NSNull()
+        }
+        if let cwdVal = trimmedNonEmpty(cwd, maxLen: 4096) {
+            dict["cwd"] = cwdVal
+        } else if clearCwd {
+            dict["cwd"] = NSNull()
+        }
+        if let akVal = trimmedNonEmpty(agentKind, maxLen: 64) {
+            dict["agentKind"] = akVal
+        } else if clearAgentKind {
+            dict["agentKind"] = NSNull()
+        }
+        if let modelVal = trimmedNonEmpty(model, maxLen: 160) {
+            dict["model"] = modelVal
+        } else if clearModel {
+            dict["model"] = NSNull()
+        }
+        if let thinkingVal = trimmedNonEmpty(thinking, maxLen: 32) {
+            dict["thinking"] = thinkingVal
+        } else if clearThinking {
+            dict["thinking"] = NSNull()
+        }
+        if let wm = trimmedNonEmpty(worktreeMode, maxLen: 32), ["isolated", "existing"].contains(wm) {
+            dict["worktreeMode"] = wm
+        }
+        if let readOnly { dict["readOnly"] = readOnly }
+        if let timeoutSeconds { dict["timeoutSeconds"] = min(3600, max(5, timeoutSeconds)) }
+        if let notifyOnFailure { dict["notifyOnFailure"] = notifyOnFailure }
+        if let precheckVal = trimmedNonEmpty(precheckCommand, maxLen: 2048) {
+            dict["precheckCommand"] = precheckVal
+        } else if clearPrecheckCommand {
+            dict["precheckCommand"] = NSNull()
+        }
+        if let precheckCwdVal = trimmedNonEmpty(precheckCwd, maxLen: 4096) {
+            dict["precheckCwd"] = precheckCwdVal
+        } else if clearPrecheckCwd {
+            dict["precheckCwd"] = NSNull()
+        }
+        if let precheckTimeoutSeconds { dict["precheckTimeoutSeconds"] = min(300, max(5, precheckTimeoutSeconds)) }
+        if let missedRunGraceMinutes { dict["missedRunGraceMinutes"] = min(1440, max(5, missedRunGraceMinutes)) }
+        return dict
+    }
+}
+
+func botScheduleTimestampTitle(_ milliseconds: Int64, timezoneId: String? = nil, now: Date = Date()) -> String {
+    let date = Date(timeIntervalSince1970: Double(milliseconds) / 1000.0)
+    var calendar = Calendar(identifier: .gregorian)
+    let tz = timezoneId.flatMap { TimeZone(identifier: $0) } ?? Calendar.current.timeZone
+    calendar.timeZone = tz
+    let formatter = DateFormatter()
+    formatter.locale = L10n.locale
+    formatter.calendar = calendar
+    formatter.timeZone = tz
+    if calendar.isDate(date, inSameDayAs: now) {
+        formatter.dateFormat = L10n.tr("今天 HH:mm")
+    } else if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+              calendar.isDate(date, inSameDayAs: yesterday) {
+        formatter.dateFormat = L10n.tr("昨天 HH:mm")
+    } else if calendar.isDate(date, equalTo: now, toGranularity: .year) {
+        formatter.dateFormat = L10n.tr("M月d日") + " HH:mm"
+    } else {
+        formatter.dateFormat = L10n.tr("yyyy年M月d日") + " HH:mm"
+    }
+    return formatter.string(from: date).replacingOccurrences(of: "·", with: " ")
+}
+
+func formatBotScheduleCadence(_ schedule: BotScheduleUi, now: Date = Date()) -> String {
+    let hm = String(format: "%02d:%02d", min(23, max(0, schedule.hour ?? 9)), min(59, max(0, schedule.minute ?? 0)))
+    let mm = String(format: "%02d", min(59, max(0, schedule.minute ?? 0)))
+    if schedule.triggerKind == "once" || schedule.preset == "once" {
+        if let onceAt = schedule.onceAt, onceAt > 0 {
+            return L10n.tr("单次 {0}", botScheduleTimestampTitle(onceAt, timezoneId: schedule.timezone, now: now))
+        }
+        return L10n.tr("单次")
+    }
+    switch schedule.preset {
+    case "hourly":
+        return L10n.tr("每小时 :{0}", mm)
+    case "daily":
+        return L10n.tr("每天 {0}", hm)
+    case "weekdays":
+        return L10n.tr("工作日 {0}", hm)
+    case "weekly":
+        switch schedule.dayOfWeek ?? 1 {
+        case 0: return L10n.tr("每周日 {0}", hm)
+        case 1: return L10n.tr("每周一 {0}", hm)
+        case 2: return L10n.tr("每周二 {0}", hm)
+        case 3: return L10n.tr("每周三 {0}", hm)
+        case 4: return L10n.tr("每周四 {0}", hm)
+        case 5: return L10n.tr("每周五 {0}", hm)
+        case 6: return L10n.tr("每周六 {0}", hm)
+        default: return L10n.tr("每周一 {0}", hm)
+        }
+    default:
+        if let expr = schedule.expression?.trimmingCharacters(in: .whitespacesAndNewlines), !expr.isEmpty {
+            return expr.replacingOccurrences(of: "·", with: " ")
+        }
+        return L10n.tr("自定义 Cron")
+    }
+}
+
+func formatBotScheduleSummary(_ schedule: BotScheduleUi, now: Date = Date()) -> String {
+    var parts: [String] = [formatBotScheduleCadence(schedule, now: now)]
+    if !schedule.enabled {
+        parts.append(L10n.tr("已暂停"))
+        if let lastRunAt = schedule.lastRunAt, lastRunAt > 0 {
+            parts.append(L10n.tr("上次运行 {0}", botScheduleTimestampTitle(lastRunAt, timezoneId: schedule.timezone, now: now)))
+        }
+    } else if let nextRunAt = schedule.nextRunAt, nextRunAt > 0 {
+        if schedule.triggerKind != "once" || schedule.onceAt != nextRunAt {
+            parts.append(L10n.tr("下次运行 {0}", botScheduleTimestampTitle(nextRunAt, timezoneId: schedule.timezone, now: now)))
+        }
+    } else if let lastRunAt = schedule.lastRunAt, lastRunAt > 0 {
+        parts.append(L10n.tr("上次运行 {0}", botScheduleTimestampTitle(lastRunAt, timezoneId: schedule.timezone, now: now)))
+    }
+    return parts.joined(separator: "  ")
+}
+
+func botScheduleStatusTitle(_ status: String?) -> String? {
+    switch status {
+    case "running": return L10n.tr("运行中")
+    case "succeeded": return L10n.tr("执行成功")
+    case "failed": return L10n.tr("执行失败")
+    case "skipped_precheck": return L10n.tr("前置跳过")
+    case "missed": return L10n.tr("休眠错过")
+    default: return nil
+    }
+}
+
+func botScheduleRunTriggerTitle(_ trigger: String) -> String {
+    trigger == "manual" ? L10n.tr("手动触发") : L10n.tr("定时触发")
+}
+
 struct HostBotSnapshotUi: Equatable {
     let revision: Int
     let enabled: Bool
@@ -757,6 +1138,7 @@ struct HostBotSnapshotUi: Equatable {
     var settledRecords: [BotSettledRecordUi] = []
     var collabGroups: [BotCollabGroupUi] = []
     var asyncDecisions: [BotAsyncDecisionUi] = []
+    var schedules: [BotScheduleUi] = []
     var botId: String = "default"
     var specialty: String? = nil
     var avatarColor: String? = nil
@@ -982,6 +1364,7 @@ func parseHostBotSnapshot(_ raw: [String: Any]) -> HostBotSnapshotUi? {
         settledRecords: settled,
         collabGroups: parseBotCollabGroups(raw["collabGroups"] as? [[String: Any]]),
         asyncDecisions: parseBotAsyncDecisions(raw["asyncDecisions"] as? [[String: Any]]),
+        schedules: parseBotSchedules(raw["schedules"] as? [[String: Any]]),
         botId: explicitBotId ?? "default",
         specialty: raw["specialty"] as? String,
         avatarColor: raw["avatarColor"] as? String,
@@ -1054,6 +1437,90 @@ private func parseBotDispatchPoolSnapshot(_ raw: [String: Any]?) -> BotDispatchP
         config: BotDispatchPoolConfigUi(enabledAgents: enabledAgents, allowedModels: allowedModels, defaultWorker: defaultWorker),
         agents: agents
     )
+}
+
+private func parseBotScheduleRuns(_ raw: [[String: Any]]?) -> [BotScheduleRunUi] {
+    guard let raw else { return [] }
+    return raw.compactMap { row in
+        guard let runId = (row["runId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !runId.isEmpty,
+              let status = (row["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !status.isEmpty else {
+            return nil
+        }
+        let trigger = (row["trigger"] as? String) == "manual" ? "manual" : "scheduled"
+        let summary = (row["summary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BotScheduleRunUi(
+            runId: runId,
+            trigger: trigger,
+            status: status,
+            scheduledFor: asInt64Bot(row["scheduledFor"]) ?? 0,
+            startedAt: asInt64Bot(row["startedAt"]) ?? 0,
+            finishedAt: asInt64Bot(row["finishedAt"]),
+            summary: summary?.isEmpty == false ? summary : nil,
+            itemId: (row["itemId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            sessionId: (row["sessionId"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            exitCode: asInt64Bot(row["exitCode"]).map(Int.init)
+        )
+    }
+}
+
+private func parseBotSchedules(_ raw: [[String: Any]]?) -> [BotScheduleUi] {
+    guard let raw else { return [] }
+    return raw.compactMap { row in
+        guard let id = (row["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
+              let name = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
+            return nil
+        }
+        let triggerKind = (row["triggerKind"] as? String) == "once" ? "once" : "recurring"
+        let rawPreset = (row["preset"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preset = (rawPreset?.isEmpty == false ? rawPreset! : nil) ?? (triggerKind == "once" ? "once" : "custom")
+        let rawTz = (row["timezone"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let timezone = (rawTz?.isEmpty == false ? rawTz! : nil) ?? TimeZone.current.identifier
+        let rawAction = (row["actionKind"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "foreman"
+        let actionKind = ["foreman", "worker", "command"].contains(rawAction) ? rawAction : "foreman"
+        func nonEmpty(_ key: String, trim: Bool = true) -> String? {
+            guard let s = row[key] as? String else { return nil }
+            let val = trim ? s.trimmingCharacters(in: .whitespacesAndNewlines) : s
+            return val.isEmpty ? nil : val
+        }
+        let worktreeMode = nonEmpty("worktreeMode").flatMap { ["isolated", "existing"].contains($0) ? $0 : nil }
+        return BotScheduleUi(
+            id: id,
+            name: name,
+            enabled: row["enabled"] as? Bool ?? true,
+            triggerKind: triggerKind,
+            expression: nonEmpty("expression"),
+            onceAt: asInt64Bot(row["onceAt"]),
+            timezone: timezone,
+            preset: preset,
+            hour: asInt64Bot(row["hour"]).map(Int.init),
+            minute: asInt64Bot(row["minute"]).map(Int.init),
+            dayOfWeek: asInt64Bot(row["dayOfWeek"]).map(Int.init),
+            deleteAfterRun: row["deleteAfterRun"] as? Bool,
+            actionKind: actionKind,
+            prompt: nonEmpty("prompt"),
+            command: nonEmpty("command"),
+            cwd: nonEmpty("cwd"),
+            agentKind: nonEmpty("agentKind"),
+            model: nonEmpty("model"),
+            thinking: nonEmpty("thinking"),
+            worktreeMode: worktreeMode,
+            readOnly: row["readOnly"] as? Bool,
+            timeoutSeconds: asInt64Bot(row["timeoutSeconds"]).map(Int.init),
+            notifyOnFailure: row["notifyOnFailure"] as? Bool,
+            precheckCommand: nonEmpty("precheckCommand"),
+            precheckCwd: nonEmpty("precheckCwd"),
+            precheckTimeoutSeconds: asInt64Bot(row["precheckTimeoutSeconds"]).map(Int.init),
+            missedRunGraceMinutes: asInt64Bot(row["missedRunGraceMinutes"]).map(Int.init),
+            nextRunAt: asInt64Bot(row["nextRunAt"]),
+            lastRunAt: asInt64Bot(row["lastRunAt"]),
+            lastRunStatus: nonEmpty("lastRunStatus"),
+            consecutiveFailures: asInt64Bot(row["consecutiveFailures"]).map(Int.init) ?? 0,
+            autoDisabledReason: nonEmpty("autoDisabledReason"),
+            recentRuns: parseBotScheduleRuns(row["recentRuns"] as? [[String: Any]]),
+            createdAt: asInt64Bot(row["createdAt"]) ?? 0,
+            updatedAt: asInt64Bot(row["updatedAt"]) ?? 0
+        )
+    }
 }
 
 private func parseBotAsyncDecisions(_ raw: [[String: Any]]?) -> [BotAsyncDecisionUi] {
@@ -1520,7 +1987,10 @@ func buildHostBotControlMessage(
     memoryEntry: String? = nil,
     force: Bool? = nil,
     botId: String? = nil,
-    agentKind: String? = nil
+    agentKind: String? = nil,
+    scheduleId: String? = nil,
+    enabled: Bool? = nil,
+    schedule: [String: Any]? = nil
 ) -> [String: Any] {
     var m: [String: Any] = [
         "type": "host.bot.control",
@@ -1535,6 +2005,12 @@ func buildHostBotControlMessage(
     if let agentKind, !agentKind.isEmpty { m["agentKind"] = agentKind }
     if let memoryEntry, !memoryEntry.isEmpty { m["memoryEntry"] = memoryEntry }
     if let force { m["force"] = force }
+    if let scheduleId {
+        let trimmed = scheduleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { m["scheduleId"] = trimmed }
+    }
+    if let enabled { m["enabled"] = enabled }
+    if let schedule { m["schedule"] = schedule }
     return m
 }
 
@@ -1776,6 +2252,7 @@ func projectOptimisticBotSnapshot(
         settledRecords: cached?.settledRecords ?? [],
         collabGroups: cached?.collabGroups ?? [],
         asyncDecisions: cached?.asyncDecisions ?? [],
+        schedules: cached?.schedules ?? [],
         botId: target,
         specialty: summary?.specialty ?? cached?.specialty,
         avatarColor: summary?.avatarColor ?? cached?.avatarColor,
@@ -1791,6 +2268,7 @@ func projectOptimisticBotSnapshot(
         codexWorkerPermissionSettings: cached?.codexWorkerPermissionSettings ?? [],
         dispatchPool: cached?.dispatchPool,
         engineKind: cached?.engineKind ?? summary?.engineKind ?? "orbis",
+        connectors: cached?.connectors ?? [],
         availableEngines: curSnap.availableEngines.isEmpty ? (cached?.availableEngines ?? defaultBotEngineOptions) : curSnap.availableEngines
     )
 }

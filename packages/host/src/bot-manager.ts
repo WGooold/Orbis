@@ -38,6 +38,7 @@ import {
   type BotEngineKind,
   type BotEngineOption,
   type BotMemoryTopicPatch,
+  type BotSchedule,
   type RuntimeEvent,
   type BotSettledRecord,
   type BotStatus,
@@ -50,6 +51,7 @@ import {
   type HostBotSnapshot,
   type SessionConfigurationCatalog,
   type SessionConfigurationValues,
+  type SubscriptionQuota,
 } from "@orbis/protocol";
 import { AGY_APPROVAL_SETTING, isAgyApprovalMode } from "./agy-permissions.js";
 import type { AgyRuntime } from "./agy-runtime.js";
@@ -95,6 +97,14 @@ import {
   type Suggestion, type SuggestionState,
 } from "./bot-suggestions.js";
 import { BotBackgroundScheduler } from "./bot-background-scheduler.js";
+import { BotError } from "./bot-error.js";
+import {
+  BotSchedulesManager,
+  type BotScheduleFailureNotice,
+  type BotScheduleForemanOutcome,
+  type BotScheduleWorkerOutcome,
+} from "./bot-schedules.js";
+import { normalizeBackgroundAssistantText } from "./session-profile.js";
 import {
   BOT_BUILTIN_SKILLS,
   ensureBotBuiltinSkills,
@@ -240,7 +250,7 @@ const PREFERRED_WORKER_AGENTS: readonly AgentKind[] = [
   "hermes",
 ];
 
-export class BotError extends Error {}
+export { BotError };
 
 /** Native creation succeeded, but startup failed and closing the new attachment could not be confirmed. */
 export class BotWorkerStartupError extends BotError {
@@ -533,6 +543,11 @@ export type BotHostCallbacks = {
       connectorTurn?: ActiveTurnConnectorContext;
     },
   ) => Promise<{ ok: boolean; text: string; outcome: "completed" | "aborted" | "error"; errorMessage?: string | undefined }>;
+  runForemanBackgroundTurn?: (
+    botId: string,
+    promptText: string,
+    options?: { displayText?: string; silentTrigger?: boolean },
+  ) => Promise<{ ok: boolean; text: string; errorMessage?: string }>;
   stopForemanRun?: (botId: string) => Promise<void>;
   resetForemanSession?: (botId: string) => Promise<void>;
   refreshForemanMetadata?: (botId: string) => Promise<void>;
@@ -619,6 +634,7 @@ export class BotManager {
   readonly #autoReleaseMs: number;
   readonly #power: BackgroundRunPower;
   readonly #scheduler: BotBackgroundScheduler;
+  readonly #schedules: BotSchedulesManager;
   readonly #modelResolver: BotModelResolver;
   readonly #quotaCache: BotQuotaAwarenessCache;
   readonly #connectors: BotConnectorRuntime;
@@ -890,9 +906,30 @@ export class BotManager {
       recordTidyUpOutcome: (outcome) => this.#recordBackgroundOutcome("tidy_up", outcome),
       recordLookAroundOutcome: (outcome) => this.#recordBackgroundOutcome("look_around", outcome),
     });
+
+    this.#schedules = new BotSchedulesManager({
+      botHomeDir: this.#homeDir,
+      power: this.#power,
+      isBotEnabled: async () => !this.#disposed && (await this.#loadLedger()).enabled,
+      getProjectDirs: async () => (await this.#loadLedger()).projectDirs ?? [],
+      isPathWithinProjectScope: async (candidatePath) =>
+        this.#isPathWithinProjectScope(candidatePath, await this.#loadLedger()),
+      runForemanAction: (schedule) => this.#runScheduledForemanAction(schedule),
+      runWorkerAction: (schedule) => this.#runScheduledWorkerAction(schedule),
+      notifyFailure: (notice) => this.#notifyScheduleFailure(notice),
+      onChanged: () => {
+        if (this.#disposed) return;
+        void this.read()
+          .then((snap) => {
+            if (!this.#disposed) this.#notify(snap);
+          })
+          .catch(() => undefined);
+      },
+    });
   }
 
   get botId(): string { return this.#botId; }
+  get schedules(): BotSchedulesManager { return this.#schedules; }
   get isDefault(): boolean { return this.#isDefault; }
   get runtimeId(): string { return botRuntimeId(this.#botId); }
   get homeDir(): string { return this.#homeDir; }
@@ -2118,6 +2155,7 @@ export class BotManager {
         void oldAdapter.close().catch(() => undefined);
       }
       this.#scheduler.start();
+      this.#schedules.start();
     }
   }
 
@@ -2126,6 +2164,7 @@ export class BotManager {
     this.#authorizationEpoch++;
     this.#quotaCache.clear();
     this.#scheduler.stop();
+    await this.#schedules.dispose();
     this.#clearEdges();
     this.#background.cancelAll();
     for (const timer of this.#autoReleaseTimers.values()) clearTimeout(timer);
@@ -2160,12 +2199,17 @@ export class BotManager {
   }
 
   async warmup(): Promise<void> {
-    const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
+    const [ledger, internal] = await Promise.all([
+      this.#loadLedgerWithWatches(),
+      this.#loadInternalState(),
+      this.#schedules.ensureLoaded(),
+    ]);
     if (ledger.enabled) await this.ensureHome();
     await this.#pruneTurnSummaries(ledger, internal);
     this.#restoreTimers(ledger, internal);
     await this.#connectors.sync(ledger.enabled).catch(() => undefined);
     if (ledger.enabled && this.#callbacks) {
+      this.#schedules.start();
       await this.#recoverEvents();
       await this.#reconcileQueuedDependents();
     }
@@ -3195,7 +3239,7 @@ export class BotManager {
   async #buildForemanSystemPrompt(context?: { inTurnContinuation?: boolean }): Promise<string> {
     const cb = this.#callbacks;
     const initialDispatchable = this.#hostDispatchableAgents();
-    const [ledger, internal, files, topics, installedSkills, peers, liveSessions, quotaMap] = await Promise.all([
+    const [ledger, internal, files, topics, installedSkills, peers, liveSessions, quotaMap, configuredSchedules] = await Promise.all([
       this.#loadLedger(),
       this.#loadInternalState(),
       this.#readHomeFiles(),
@@ -3204,6 +3248,7 @@ export class BotManager {
       this.#peerCallbacks ? this.#peerCallbacks.listBots().catch(() => []) : Promise.resolve([]),
       cb ? cb.listSessions().catch(() => [] as readonly BotSessionSummary[]) : Promise.resolve([] as readonly BotSessionSummary[]),
       this.#getDispatchableQuotaMap(initialDispatchable),
+      this.#schedules.list().catch(() => [] as BotSchedule[]),
     ]);
     const [projectGuides, connectorLines] = await Promise.all([
       loadProjectGuidesForDirs(ledger.projectDirs ?? []).catch(() => []),
@@ -3295,6 +3340,7 @@ export class BotManager {
       homeDir: this.#homeDir,
       worktreeRoot: ledger.worktreeRoot,
       engineKind: ledger.engineKind ?? "orbis",
+      isBackgroundWakeup: this.#activeTurnKind === "background",
       projectDirs: ledger.projectDirs ?? [],
       allowApprovalDelegation: ledger.allowApprovalDelegation,
       decisionMode: ledger.decisionMode,
@@ -3323,6 +3369,7 @@ export class BotManager {
       unwatchedExternalSessions,
       waits: internal.waits.map((w) => ({ id: w.id, label: w.name || w.prompt })),
       waitsCount: internal.waits.length,
+      schedules: configuredSchedules,
       asyncDecisionLines,
       ...(connectorLines.length > 0 ? { connectorLines } : {}),
       peerBots: peers,
@@ -3994,6 +4041,69 @@ export class BotManager {
       emailCreateDraft: async (args) => this.#connectors.createEmailDraftFromTool(args),
       emailSendMessage: async (args) => this.#connectors.sendEmailFromTool(args),
       feishuReadDocument: async (args) => this.#connectors.readFeishuDocFromTool(args),
+      scheduleList: async ({ includeDisabled }) => {
+        const all = await this.#schedules.list();
+        const filtered = includeDisabled === false ? all.filter((s) => s.enabled) : all;
+        return { ok: true, count: filtered.length, schedules: filtered };
+      },
+      scheduleCreate: async (args) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("schedule_create");
+        if (denied) return denied;
+        const created = await this.#schedules.upsert(
+          {
+            name: args.name,
+            ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+            triggerKind: args.triggerKind,
+            ...(args.preset !== undefined ? { preset: args.preset } : {}),
+            ...(args.expression !== undefined ? { expression: args.expression } : {}),
+            ...(args.onceAt !== undefined ? { onceAt: args.onceAt } : {}),
+            ...(args.timezone !== undefined ? { timezone: args.timezone } : {}),
+            ...(args.hour !== undefined ? { hour: args.hour } : {}),
+            ...(args.minute !== undefined ? { minute: args.minute } : {}),
+            ...(args.dayOfWeek !== undefined ? { dayOfWeek: args.dayOfWeek } : {}),
+            ...(args.deleteAfterRun !== undefined ? { deleteAfterRun: args.deleteAfterRun } : {}),
+            actionKind: args.actionKind ?? "foreman",
+            ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+            ...(args.command !== undefined ? { command: args.command } : {}),
+            ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+            ...(args.agentKind !== undefined ? { agentKind: args.agentKind } : {}),
+            ...(args.model !== undefined ? { model: args.model } : {}),
+            ...(args.thinking !== undefined ? { thinking: args.thinking } : {}),
+            ...(args.worktreeMode !== undefined ? { worktreeMode: args.worktreeMode } : {}),
+            ...(args.readOnly !== undefined ? { readOnly: args.readOnly } : {}),
+            ...(args.timeoutSeconds !== undefined ? { timeoutSeconds: args.timeoutSeconds } : {}),
+            ...(args.notifyOnFailure !== undefined ? { notifyOnFailure: args.notifyOnFailure } : {}),
+            ...(args.precheckCommand !== undefined ? { precheckCommand: args.precheckCommand } : {}),
+            ...(args.precheckCwd !== undefined ? { precheckCwd: args.precheckCwd } : {}),
+            ...(args.precheckTimeoutSeconds !== undefined
+              ? { precheckTimeoutSeconds: args.precheckTimeoutSeconds }
+              : {}),
+            ...(args.missedRunGraceMinutes !== undefined
+              ? { missedRunGraceMinutes: args.missedRunGraceMinutes }
+              : {}),
+          },
+          { fromTool: true },
+        );
+        return { ok: true, schedule: created };
+      },
+      scheduleUpdate: async ({ scheduleId, ...patch }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("schedule_update");
+        if (denied) return denied;
+        const updated = await this.#schedules.update(scheduleId, patch);
+        return { ok: true, schedule: updated };
+      },
+      scheduleDelete: async ({ scheduleId }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("schedule_delete");
+        if (denied) return denied;
+        await this.#schedules.delete(scheduleId);
+        return { ok: true, deletedId: scheduleId };
+      },
+      scheduleRunNow: async ({ scheduleId }) => {
+        const denied = this.#denyIfRestrictedNonOwnerTurn("schedule_run_now");
+        if (denied) return denied;
+        const { run } = await this.#schedules.startRunNow(scheduleId);
+        return { ok: true, scheduleId, run };
+      },
     };
   }
 
@@ -6046,9 +6156,10 @@ export class BotManager {
     const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
     const engineKind: BotEngineKind = ledger.engineKind ?? "orbis";
     const adapter = await this.ensureEngineAdapter();
-    const [{ soul, memory }, memoryTopics] = await Promise.all([
+    const [{ soul, memory }, memoryTopics, schedules] = await Promise.all([
       this.#readHomeFiles(),
       readBotMemoryTopics(this.#homeDir),
+      this.#schedules.list(),
     ]);
     const cb = this.#callbacks;
     const hostAgents = this.#hostDispatchableAgents();
@@ -6230,6 +6341,7 @@ export class BotManager {
       collabGroups: buildBotTopologyGroups(visibleItems, internal.itemMeta, 16),
       asyncDecisions: ledger.enabled ? toWireAsyncDecisions(ledger.asyncDecisions ?? [], now) : [],
       connectors: await this.#connectors.listSummaries(ledger.enabled),
+      schedules,
       projectDirs: [...boundDirs],
       knownDirectories,
     };
@@ -8858,6 +8970,54 @@ export class BotManager {
       return { status: "applied", snapshot: snap };
     }
 
+    if (
+      input.action === "upsert_schedule" ||
+      input.action === "toggle_schedule" ||
+      input.action === "delete_schedule" ||
+      input.action === "run_schedule_now"
+    ) {
+      try {
+        if (input.action === "upsert_schedule") {
+          if (!input.schedule) {
+            return { status: "error", message: "缺少定时任务参数", snapshot: await this.read() };
+          }
+          const saved = await this.#schedules.upsert(input.schedule);
+          const snap = await this.read();
+          this.#notify(snap);
+          return { status: "applied", message: `已保存定时任务「${saved.name}」`, snapshot: snap };
+        }
+        if (!input.scheduleId) {
+          return { status: "error", message: "缺少定时任务编号", snapshot: await this.read() };
+        }
+        if (input.action === "toggle_schedule") {
+          if (typeof input.enabled !== "boolean") {
+            return { status: "error", message: "缺少启停状态参数", snapshot: await this.read() };
+          }
+          const updated = await this.#schedules.toggle(input.scheduleId, input.enabled);
+          const snap = await this.read();
+          this.#notify(snap);
+          return {
+            status: "applied",
+            message: updated.enabled ? `已启用「${updated.name}」` : `已暂停「${updated.name}」`,
+            snapshot: snap,
+          };
+        }
+        if (input.action === "delete_schedule") {
+          await this.#schedules.delete(input.scheduleId);
+          const snap = await this.read();
+          this.#notify(snap);
+          return { status: "applied", message: "已删除定时任务", snapshot: snap };
+        }
+        await this.#schedules.startRunNow(input.scheduleId);
+        const snap = await this.read();
+        this.#notify(snap);
+        return { status: "applied", message: "已触发定时任务立即运行", snapshot: snap };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        return { status: "error", message, snapshot: await this.read() };
+      }
+    }
+
     if (input.action === "revoke_memory") {
       const entry = (input.memoryEntry ?? "").trim();
       if (!entry) return { status: "error", message: "缺少需要撤回的记忆条目", snapshot: await this.read() };
@@ -8983,6 +9143,208 @@ export class BotManager {
     }
 
     return { status: "unchanged", snapshot: await this.read() };
+  }
+
+  static #isQuotaExhausted(quota: SubscriptionQuota | undefined, requestedModel?: string | null): boolean {
+    if (!quota) return false;
+    const windowExhausted = (windows: SubscriptionQuota["windows"]) =>
+      windows.some((w) => typeof w.remainingPercent === "number" && w.remainingPercent <= 0);
+    if (quota.pools && quota.pools.length > 0) {
+      if (requestedModel?.trim()) {
+        const needle = requestedModel.trim().toLowerCase();
+        const matched = quota.pools.find(
+          (p) => p.id.toLowerCase() === needle || p.label.toLowerCase().includes(needle),
+        );
+        if (matched) return windowExhausted(matched.windows);
+      }
+      return windowExhausted(quota.windows) && quota.pools.every((p) => windowExhausted(p.windows));
+    }
+    return windowExhausted(quota.windows);
+  }
+
+  async #queryQuotaStatusMap(
+    targetKind?: "codex" | "claude" | "agy",
+    requestedModel?: string | null,
+  ): Promise<Map<AgentKind, "available" | "exhausted">> {
+    const map = new Map<AgentKind, "available" | "exhausted">();
+    const cb = this.#callbacks;
+    if (!cb?.querySubscriptionQuota) return map;
+    const raw = await this.#bounded(
+      () => cb.querySubscriptionQuota!(targetKind ? { agentKind: targetKind } : {}),
+      5_000,
+    );
+    if (!raw || typeof raw !== "object") return map;
+    const results = (raw as { results?: unknown }).results;
+    if (!Array.isArray(results)) return map;
+    for (const entry of results) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as {
+        agentKind?: AgentKind;
+        status?: string;
+        quota?: SubscriptionQuota;
+      };
+      if (rec.status !== "ok" || !rec.agentKind || !rec.quota) continue;
+      const exhausted = BotManager.#isQuotaExhausted(rec.quota, requestedModel);
+      map.set(rec.agentKind, exhausted ? "exhausted" : "available");
+      if (rec.agentKind === "codex") {
+        map.set("codexDesktop", exhausted ? "exhausted" : "available");
+      }
+    }
+    return map;
+  }
+
+  async #runScheduledForemanAction(schedule: BotSchedule): Promise<BotScheduleForemanOutcome> {
+    if (this.#disposed) return { ok: false, error: "Bot 已关闭" };
+    const ledger = await this.#loadLedger();
+    if (!ledger.enabled) return { ok: false, error: "Bot 当前已停用" };
+    await this.ensureHome();
+
+    const triggerHeader = `[定时任务触发] 任务：${schedule.name}\n${schedule.prompt ?? ""}`;
+    const fullPrompt = [triggerHeader, BOT_BACKGROUND_REPLY_RULE, BOT_DECISION_RULE].join("\n\n");
+    const cb = this.#callbacks;
+    const engineKind: BotEngineKind = ledger.engineKind ?? "orbis";
+
+    if (engineKind === "orbis") {
+      const model = await this.#coreEngine.resolveModel(ledger.modelId).catch(() => null);
+      if (!model?.ready) {
+        return { ok: false, error: "当前未配置可用的模型供应商凭据" };
+      }
+    }
+
+    if (cb?.runForemanBackgroundTurn) {
+      const res = await cb.runForemanBackgroundTurn(this.#botId, fullPrompt, {
+        displayText: triggerHeader,
+        silentTrigger: true,
+      });
+      if (!res.ok) {
+        return { ok: false, error: res.errorMessage ?? "唤醒总管执行失败" };
+      }
+      const normalized = normalizeBackgroundAssistantText(res.text);
+      return {
+        ok: true,
+        summary: normalized ? normalized.slice(0, 512) : "静默完成（无新异常）",
+      };
+    }
+
+    const res = await this.promptFromBackground(fullPrompt);
+    if (!res.ok) {
+      return { ok: false, error: res.errorMessage ?? "唤醒总管执行失败" };
+    }
+    const normalized = normalizeBackgroundAssistantText(res.text);
+    return {
+      ok: true,
+      summary: normalized ? normalized.slice(0, 512) : "静默完成（无新异常）",
+    };
+  }
+
+  async #runScheduledWorkerAction(schedule: BotSchedule): Promise<BotScheduleWorkerOutcome> {
+    const cb = this.#callbacks;
+    if (!cb) return { ok: false, error: "电脑端服务未就绪" };
+    const ledger = await this.#loadLedger();
+    if (!ledger.enabled || this.#disposed) return { ok: false, error: "Bot 当前已停用" };
+
+    const dispatchable = cb.dispatchableAgents ? cb.dispatchableAgents() : cb.availableAgents();
+    if (dispatchable.length === 0) {
+      return { ok: false, error: "电脑端当前没有可用的编码 Agent" };
+    }
+
+    let chosenAgent: AgentKind | undefined = schedule.agentKind ?? undefined;
+    if (chosenAgent) {
+      const quotaQueryKind =
+        chosenAgent === "codex" || chosenAgent === "codexDesktop"
+          ? "codex"
+          : chosenAgent === "claude"
+            ? "claude"
+            : chosenAgent === "agy"
+              ? "agy"
+              : undefined;
+      if (quotaQueryKind) {
+        const quotaMap = await this.#queryQuotaStatusMap(quotaQueryKind, schedule.model);
+        if (quotaMap.get(chosenAgent) === "exhausted") {
+          return { ok: false, error: `${chosenAgent} 官方订阅配额已耗尽，已取消本次定时派工` };
+        }
+      }
+    } else {
+      const quotaMap = await this.#queryQuotaStatusMap(undefined, schedule.model);
+      const nonExhausted = dispatchable.filter((k) => quotaMap.get(k) !== "exhausted");
+      if (nonExhausted.length === 0) {
+        return { ok: false, error: "当前可用编码 Agent 的官方订阅配额均已耗尽" };
+      }
+      const selected = this.#selectWorkerAgent(undefined, nonExhausted);
+      if (selected) chosenAgent = selected;
+    }
+
+    const worktreeMode = schedule.worktreeMode ?? "isolated";
+    const targetDir = schedule.cwd?.trim() || undefined;
+    const branchSlug = `sched-${schedule.id.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 24)}-${Date.now().toString(36)}`;
+
+    const rawRes = (await this.#ownerTurn.exit(() =>
+      this.#dispatchWorkerFromTool({
+        title: `[定时] ${schedule.name}`.slice(0, 256),
+        prompt: schedule.prompt ?? "",
+        ...(worktreeMode === "existing"
+          ? { ...(targetDir ? { cwd: targetDir } : {}), worktree: false }
+          : {
+              ...(targetDir ? { repoPath: targetDir } : {}),
+              worktree: true,
+              branch: branchSlug,
+            }),
+        ...(chosenAgent ? { agentKind: chosenAgent } : {}),
+        ...(schedule.model ? { model: schedule.model } : {}),
+        ...(schedule.thinking ? { thinking: schedule.thinking } : {}),
+        ...(schedule.readOnly !== undefined ? { readOnly: schedule.readOnly } : {}),
+      }),
+    )) as {
+      ok?: boolean;
+      error?: string;
+      itemId?: string;
+      sessionId?: string | null;
+      agentKind?: string;
+    };
+
+    if (!rawRes?.ok) {
+      return {
+        ok: false,
+        itemId: rawRes?.itemId ?? null,
+        sessionId: rawRes?.sessionId ?? null,
+        error: rawRes?.error ?? "派发编码工人失败",
+      };
+    }
+
+    return {
+      ok: true,
+      itemId: rawRes.itemId ?? null,
+      sessionId: rawRes.sessionId ?? null,
+      summary: `已派发工人 ${rawRes.agentKind ?? chosenAgent ?? ""} (${rawRes.itemId ?? ""})`.trim(),
+    };
+  }
+
+  async #notifyScheduleFailure(notice: BotScheduleFailureNotice): Promise<void> {
+    if (this.#disposed) return;
+    const ledger = await this.#loadLedger();
+    if (!ledger.enabled) return;
+
+    if (notice.kind === "circuit_breaker") {
+      await this.#publish(
+        ledger,
+        "blocked",
+        "schedule",
+        `${notice.schedule.id}:circuit:${notice.schedule.updatedAt}`,
+        `定时任务「${notice.schedule.name}」连续失败已自动暂停：${notice.summary}`,
+      );
+      return;
+    }
+
+    const displayText = `定时脚本「${notice.schedule.name}」执行失败（退出码 ${notice.exitCode ?? -1}）：${notice.summary}`;
+    const wakeupPrompt = `[后台事件：定时脚本失败] 任务「${notice.schedule.name}」(id=${notice.schedule.id}) 执行失败，退出码 ${notice.exitCode ?? -1}。\n输出摘要：${notice.summary}`;
+    await this.#wakeOrPublish(
+      ledger,
+      "blocked",
+      "schedule",
+      `${notice.schedule.id}:cmd:${Date.now()}`,
+      displayText,
+      wakeupPrompt,
+    );
   }
 }
 

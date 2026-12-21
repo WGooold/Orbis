@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { DEVICE_STORE_FILE, HOST_IDENTITY_FILE, X25519_KEY_BYTES, deriveSharedSecret, fromBase64UrlFixed, loadDeviceStore, loadOrCreateHostIdentity, encodePairingQrText, privateKeyFromRaw, resolveStateDir, revokeDeviceRecord, saveDeviceStore, toBase64Url } from "@orbis/e2e";
 import QRCode from "qrcode";
+import * as orbisProtocol from "@orbis/protocol";
 import {
   AgentEnablementChoiceSchema,
   BotCodexPermissionsSchema,
@@ -23,6 +24,7 @@ import {
   ManagedExtensionTargetSchema,
   ManagedSkillTargetSchema,
   SkillDeployModeSchema,
+  type BotScheduleUpsertInput,
   type HostBotSnapshot,
   hostRecoveryProof,
   orbisEnvironment,
@@ -3471,15 +3473,50 @@ export class DesktopRuntime {
 
   controlBot(input: Record<string, unknown>) {
     const action = typeof input.action === "string" ? input.action : "refresh_desk";
+    let parsedSchedule: import("@orbis/protocol").BotScheduleUpsertInput | undefined;
+    if (input.schedule !== undefined) {
+      if (!input.schedule || typeof input.schedule !== "object" || Array.isArray(input.schedule)) {
+        throw new BotError("定时任务配置格式无效");
+      }
+      const raw = { ...(input.schedule as Record<string, unknown>) };
+      if (raw.id === "" || raw.id === null) delete raw.id;
+      if (raw.timezone === "" || raw.timezone === null) delete raw.timezone;
+      if (raw.preset === "" || raw.preset === null) delete raw.preset;
+      if (raw.worktreeMode === "" || raw.worktreeMode === null) delete raw.worktreeMode;
+      if (raw.agentKind === "") raw.agentKind = null;
+      if (raw.agentKind !== undefined && raw.agentKind !== null) {
+        const agentChecked = AgentKindSchema.safeParse(raw.agentKind);
+        if (!agentChecked.success) {
+          throw new BotError(agentChecked.error.issues[0]?.message || "编码工人类型无效");
+        }
+      }
+      const upsertSchema = (
+        orbisProtocol as {
+          BotScheduleUpsertInputSchema?: typeof import("@orbis/protocol").BotScheduleUpsertInputSchema;
+        }
+      ).BotScheduleUpsertInputSchema;
+      if (upsertSchema) {
+        const checked = upsertSchema.safeParse(raw);
+        if (!checked.success) {
+          throw new BotError(checked.error.issues[0]?.message || "定时任务参数校验未通过");
+        }
+        parsedSchedule = checked.data;
+      } else {
+        parsedSchedule = raw as BotScheduleUpsertInput;
+      }
+    }
     return this.#bot.handleControl({
       ...(typeof input.botId === "string" && input.botId.trim() ? { botId: input.botId.trim() } : {}),
       action: action as import("@orbis/protocol").HostBotControlAction,
-      ...(typeof input.itemId === "string" ? { itemId: input.itemId } : {}),
+      ...(typeof input.itemId === "string" && input.itemId.trim() ? { itemId: input.itemId.trim() } : {}),
       ...(typeof input.groupId === "string" && input.groupId.trim() ? { groupId: input.groupId.trim() } : {}),
       ...(typeof input.nodeId === "string" && input.nodeId.trim() ? { nodeId: input.nodeId.trim() } : {}),
       ...(typeof input.agentKind === "string" && input.agentKind.trim() ? { agentKind: input.agentKind.trim() as AgentKind } : {}),
       ...(typeof input.memoryEntry === "string" ? { memoryEntry: input.memoryEntry } : {}),
       ...(typeof input.force === "boolean" ? { force: input.force } : {}),
+      ...(typeof input.scheduleId === "string" && input.scheduleId.trim() ? { scheduleId: input.scheduleId.trim() } : {}),
+      ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+      ...(parsedSchedule !== undefined ? { schedule: parsedSchedule } : {}),
     });
   }
 

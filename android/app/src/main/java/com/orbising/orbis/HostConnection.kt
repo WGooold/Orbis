@@ -2073,6 +2073,67 @@ internal class HostConnection(
         updateState { it.copy(generatedWebhookSecret = null) }
     }
 
+    fun upsertBotSchedule(draft: BotScheduleUpsertDraft, botId: String? = null) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBot || !c.supportsHostBotSchedules || draft.name.isBlank()) return
+        val target = botId?.trim()?.takeIf { it.isNotEmpty() } ?: selectedBotId
+        relay.sendDeviceMessage(
+            buildBotScheduleControlPayload(
+                v = PROTOCOL_VERSION,
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
+                action = "upsert_schedule",
+                botId = target,
+                schedule = draft,
+            ),
+        )
+    }
+
+    fun toggleBotSchedule(scheduleId: String, enabled: Boolean, botId: String? = null) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBot || !c.supportsHostBotSchedules || scheduleId.isBlank()) return
+        val target = botId?.trim()?.takeIf { it.isNotEmpty() } ?: selectedBotId
+        relay.sendDeviceMessage(
+            buildBotScheduleControlPayload(
+                v = PROTOCOL_VERSION,
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
+                action = "toggle_schedule",
+                botId = target,
+                scheduleId = scheduleId.trim(),
+                enabled = enabled,
+            ),
+        )
+    }
+
+    fun deleteBotSchedule(scheduleId: String, botId: String? = null) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBot || !c.supportsHostBotSchedules || scheduleId.isBlank()) return
+        val target = botId?.trim()?.takeIf { it.isNotEmpty() } ?: selectedBotId
+        relay.sendDeviceMessage(
+            buildBotScheduleControlPayload(
+                v = PROTOCOL_VERSION,
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
+                action = "delete_schedule",
+                botId = target,
+                scheduleId = scheduleId.trim(),
+            ),
+        )
+    }
+
+    fun runBotScheduleNow(scheduleId: String, botId: String? = null) {
+        val c = mutableState.value
+        if (!c.e2eReady || !c.supportsHostBot || !c.supportsHostBotSchedules || scheduleId.isBlank()) return
+        val target = botId?.trim()?.takeIf { it.isNotEmpty() } ?: selectedBotId
+        relay.sendDeviceMessage(
+            buildBotScheduleControlPayload(
+                v = PROTOCOL_VERSION,
+                reqId = "$BOT_SCHEDULE_REQUEST_PREFIX${connectionRequestId()}",
+                action = "run_schedule_now",
+                botId = target,
+                scheduleId = scheduleId.trim(),
+            ),
+        )
+    }
+
     fun refreshDiagnostics(cursor: String? = null) {
         val current = mutableState.value
         if (current.connection != RelayConnection.ONLINE || current.hostId.isNullOrBlank()) return
@@ -4763,6 +4824,7 @@ internal class HostConnection(
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
                     val supportsBot = readyAdmitsHostBot(incomingMessage)
                     val supportsBotConnectors = supportsBot && readyAdmitsHostBotConnectors(incomingMessage)
+                    val supportsBotSchedules = supportsBot && readyAdmitsHostBotSchedules(incomingMessage)
                     updateState {
                         it.copy(
                             supportsHostResources = supportsResources,
@@ -4770,6 +4832,7 @@ internal class HostConnection(
                             supportsRemoteDesktop = supportsDesktop,
                             supportsHostBot = supportsBot,
                             supportsHostBotConnectors = supportsBotConnectors,
+                            supportsHostBotSchedules = supportsBotSchedules,
                         )
                     }
                     if (supportsDesktop && mutableState.value.e2eReady) remoteDesktop.onConnectionReady()
@@ -5242,6 +5305,7 @@ internal class HostConnection(
                             supportsHostResources = if (ready) current.supportsHostResources else false,
                             supportsRemoteDesktop = if (ready) current.supportsRemoteDesktop else false,
                             supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
+                            supportsHostBotSchedules = if (ready) current.supportsHostBotSchedules else false,
                             sharedWorkspaceLoading = if (ready) current.sharedWorkspaceLoading else false,
                             sharedWorkspacePreviewLoading = if (ready) current.sharedWorkspacePreviewLoading else false,
                             sharedWorkspaceMutating = if (ready) current.sharedWorkspaceMutating else false,

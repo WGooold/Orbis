@@ -121,6 +121,7 @@ import {
   HOST_FEATURE_BOT,
   HOST_FEATURE_BOT_DISPATCH_POOL,
   HOST_FEATURE_BOT_CONNECTORS,
+  type HOST_FEATURE_BOT_SCHEDULES as HostFeatureBotSchedules,
   PROTOCOL_VERSION,
   type HostResourceAction,
   type HostResourceSnapshot,
@@ -160,6 +161,8 @@ import {
   assertToolWireBudget,
   agentKeyId,
 } from "@orbis/protocol";
+
+const HOST_FEATURE_BOT_SCHEDULES: typeof HostFeatureBotSchedules = "host.bot.schedules.v1";
 
 import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry, type StateScope } from "./agent-state-registry.js";
@@ -2728,6 +2731,19 @@ export class HostService {
       visObj = { ...visObj, snapshot: legacySnapshot };
       visible = visObj;
     }
+    if (
+      (visObj.type === "host.bot.snapshot" || visObj.type === "host.bot.result") &&
+      !this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_BOT_SCHEDULES) &&
+      visObj.snapshot &&
+      typeof visObj.snapshot === "object" &&
+      !Array.isArray(visObj.snapshot) &&
+      "schedules" in (visObj.snapshot as Record<string, unknown>)
+    ) {
+      const legacySnapshot: Record<string, unknown> = { ...(visObj.snapshot as Record<string, unknown>) };
+      delete legacySnapshot.schedules;
+      visObj = { ...visObj, snapshot: legacySnapshot };
+      visible = visObj;
+    }
     if (visObj.type === "device.ready" && Array.isArray(visObj.runtimes)) {
       const filteredRuntimes = visObj.runtimes.filter((row): row is { runtimeId: string } & Record<string, unknown> =>
         Boolean(row && typeof row === "object" && typeof (row as { runtimeId?: unknown }).runtimeId === "string" &&
@@ -3019,7 +3035,7 @@ export class HostService {
         ...(this.#managedPolicy || this.#codexRuntimes().length || this.#options.ensureCodexRuntime || this.#options.ensureCodexDesktop ? [CODEX_UNIFIED_HISTORY] : []),
         ...(this.#managedPolicy ? [AGENT_ENABLEMENT_FEATURE, AGENT_ENABLEMENT_REVIEW_FEATURE] : []),
         ...(this.#options.extensionManager ? [AGENT_EXTENSIONS_FEATURE] : []),
-        ...(this.#options.botManager ? [HOST_FEATURE_BOT, HOST_FEATURE_BOT_DISPATCH_POOL, HOST_FEATURE_BOT_CONNECTORS] : []),
+        ...(this.#options.botManager ? [HOST_FEATURE_BOT, HOST_FEATURE_BOT_DISPATCH_POOL, HOST_FEATURE_BOT_CONNECTORS, HOST_FEATURE_BOT_SCHEDULES] : []),
         HOST_FEATURE_IMPORT_TARGET,
         HOST_FEATURE_WEB_PREVIEW,
         HOST_FEATURE_NATIVE_FILE_PREVIEW,
@@ -3046,7 +3062,7 @@ export class HostService {
         ...(this.#kimi[KIMI_DESKTOP_KIND] || this.#options.createKimiCodeRuntime && this.#options.kimiCodeDesktopSupported === true ? [DEVICE_FEATURE_KIMI_CODE_DESKTOP] : []),
       ],
       sessionConfiguration: 1,
-      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL)))) ? { deviceFeatures: [...features] } : {}),
+      ...(features && (features.has(DEVICE_FEATURE_AGY) || features.has(DEVICE_FEATURE_AGY_DESKTOP) || features.has(DEVICE_FEATURE_OPENCLAW) || features.has(DEVICE_FEATURE_KIMI_CODE) || features.has(DEVICE_FEATURE_KIMI_CODE_DESKTOP) || features.has(RUNTIME_CLOSE_FEATURE) || features.has(HOST_FEATURE_RESOURCES) || features.has(HOST_FEATURE_SHARED_WORKSPACE) || features.has(HOST_FEATURE_REMOTE_DESKTOP) || features.has(HOST_FEATURE_SESSION_P2P) || this.#unifiedCodex(deviceId) || this.#managedPolicy && features.has(AGENT_ENABLEMENT_FEATURE) || this.#options.extensionManager && features.has(AGENT_EXTENSIONS_FEATURE) || (this.#options.botManager && (features.has(HOST_FEATURE_BOT) || features.has(HOST_FEATURE_BOT_DISPATCH_POOL) || features.has(HOST_FEATURE_BOT_CONNECTORS) || features.has(HOST_FEATURE_BOT_SCHEDULES)))) ? { deviceFeatures: [...features] } : {}),
     };
   }
 
@@ -5308,6 +5324,12 @@ export class HostService {
           text: "",
           errorMessage: "bot_offline",
         },
+      runForemanBackgroundTurn: async (botId, promptText, opts) =>
+        (await this.#botBackend?.runBackgroundPrompt(botId, promptText, opts)) ?? {
+          ok: false,
+          text: "",
+          errorMessage: "Bot 后台会话未就绪",
+        },
       stopForemanRun: async (botId) => {
         await this.#botBackend?.stopActiveRun(botId);
       },
@@ -5594,6 +5616,16 @@ export class HostService {
         return;
       }
       if (message.type === "host.bot.control") {
+        if (
+          (message.action === "upsert_schedule" ||
+            message.action === "toggle_schedule" ||
+            message.action === "delete_schedule" ||
+            message.action === "run_schedule_now") &&
+          !features?.has(HOST_FEATURE_BOT_SCHEDULES)
+        ) {
+          this.#rejectAgentFeature(deviceId, { requestId });
+          return;
+        }
         sendResult(await manager.handleControl({
           ...(targetBotId ? { botId: targetBotId } : {}),
           action: message.action,
@@ -5604,6 +5636,9 @@ export class HostService {
           ...(message.agentKind !== undefined ? { agentKind: message.agentKind } : {}),
           ...(message.memoryEntry !== undefined ? { memoryEntry: message.memoryEntry } : {}),
           ...(message.force !== undefined ? { force: message.force } : {}),
+          ...(message.scheduleId !== undefined ? { scheduleId: message.scheduleId } : {}),
+          ...(message.enabled !== undefined ? { enabled: message.enabled } : {}),
+          ...(message.schedule !== undefined ? { schedule: message.schedule } : {}),
         }));
         return;
       }
@@ -6085,7 +6120,8 @@ export class HostService {
       const botChanged = !!this.#options.botManager && (
         !!previous?.has(HOST_FEATURE_BOT) !== message.features.includes(HOST_FEATURE_BOT) ||
         !!previous?.has(HOST_FEATURE_BOT_DISPATCH_POOL) !== message.features.includes(HOST_FEATURE_BOT_DISPATCH_POOL) ||
-        !!previous?.has(HOST_FEATURE_BOT_CONNECTORS) !== message.features.includes(HOST_FEATURE_BOT_CONNECTORS)
+        !!previous?.has(HOST_FEATURE_BOT_CONNECTORS) !== message.features.includes(HOST_FEATURE_BOT_CONNECTORS) ||
+        !!previous?.has(HOST_FEATURE_BOT_SCHEDULES) !== message.features.includes(HOST_FEATURE_BOT_SCHEDULES)
       );
       const remoteDesktopChanged = !!previous?.has(HOST_FEATURE_REMOTE_DESKTOP) !== message.features.includes(HOST_FEATURE_REMOTE_DESKTOP);
       if (previous?.has(HOST_FEATURE_REMOTE_DESKTOP) && !message.features.includes(HOST_FEATURE_REMOTE_DESKTOP)) {
@@ -6102,6 +6138,7 @@ export class HostService {
         !!previous?.has(DEVICE_FEATURE_AGY) !== message.features.includes(DEVICE_FEATURE_AGY) ||
         !!previous?.has(DEVICE_FEATURE_AGY_DESKTOP) !== message.features.includes(DEVICE_FEATURE_AGY_DESKTOP));
       this.#deviceFeatures.set(deviceId, new Set(message.features.filter(feature =>
+        (feature !== HOST_FEATURE_BOT_SCHEDULES || this.#options.botManager !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY || this.#options.createAgyRuntime !== undefined) &&
         (feature !== DEVICE_FEATURE_AGY_DESKTOP || this.#agyDesktopConfigured()) &&
         (feature !== DEVICE_FEATURE_KIMI_CODE || this.#kimi[KIMI_KIND] !== undefined || this.#options.createKimiCodeRuntime !== undefined) &&

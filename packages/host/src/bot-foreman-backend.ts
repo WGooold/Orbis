@@ -894,6 +894,40 @@ export class BotForemanBackend {
       : session.manager.promptFromBackground(promptText);
   }
 
+  async runBackgroundPrompt(
+    botId: string,
+    promptText: string,
+    options?: { displayText?: string; silentTrigger?: boolean },
+  ): Promise<{ ok: boolean; text: string; errorMessage?: string }> {
+    const online = await this.ensureBotOnline(botId);
+    if (!online) return { ok: false, text: "", errorMessage: "Bot 后台会话未就绪" };
+    const session = this.#active.get(online.runtimeId);
+    if (!session) return { ok: false, text: "", errorMessage: "Bot 后台会话离线" };
+    const visibleText = (options?.displayText ?? promptText).trim();
+    if (!visibleText) return { ok: false, text: "", errorMessage: "定时唤醒内容为空" };
+    if (session.managed) {
+      const outcome = await this.#runManagedPromptWithOutcome(session, {
+        messageId: `bot-sched:${randomUUID()}`,
+        displayText: visibleText,
+        rawPrompt: promptText,
+        delivery: session.managed.isRunning() ? "followUp" : undefined,
+        isBackground: true,
+        silentUserBubble: options?.silentTrigger !== false,
+      });
+      return {
+        ok: outcome.ok,
+        text: outcome.text,
+        ...(outcome.errorMessage ? { errorMessage: outcome.errorMessage } : {}),
+      };
+    }
+    const res = await session.manager.promptFromBackground(promptText);
+    return {
+      ok: res.ok,
+      text: res.text,
+      ...(res.errorMessage ? { errorMessage: res.errorMessage } : {}),
+    };
+  }
+
   async stop(): Promise<void> {
     this.#stopped = true;
     for (const runtimeId of this.#ensuring.keys()) this.#invalidateActivation(runtimeId);

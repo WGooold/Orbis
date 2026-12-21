@@ -7572,4 +7572,167 @@ final class OrbisUITests: XCTestCase {
         }
     }
 
+
+    // ADR-0118: Scheduled Tasks Porcelain UI, >=48pt touch targets, zero '·' middle dots, run-now, history, create/edit/toggle, Light & Dark screenshots.
+    func testBotScheduledTasksUiAndUxAcceptance() {
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_BOT_SCHEDULES_SHOTS_DIR"]
+            ?? ProcessInfo.processInfo.environment["ORBIS_UI_SCREENSHOT_DIR"]
+            ?? "/Volumes/WD1TB/Orbis/worktrees/bot-scheduled-tasks/.artifacts/bot-scheduled-tasks/screenshots/ios"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.35)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        for dark in [false, true] {
+            let suffix = dark ? "dark" : "light"
+            let app = launch("home", dark: dark, arguments: [
+                "--preview-reset-design",
+                "--preview-host-bot",
+                "--preview-bot-schedules",
+                "--preview-reduce-motion",
+            ])
+            defer { app.terminate() }
+
+            // 1. Open Bot Settings sheet
+            let moreMenuBtn = app.buttons["bot-chat-menu"]
+            XCTAssertTrue(moreMenuBtn.waitForExistence(timeout: 10), "Bot 顶栏菜单应展示")
+            moreMenuBtn.tap()
+            let settingsBtn = app.buttons["orbis-bot-settings"]
+            XCTAssertTrue(settingsBtn.waitForExistence(timeout: 6))
+            settingsBtn.tap()
+
+            let settingsSheet = app.descendants(matching: .any)["orbis-bot-settings-sheet"].firstMatch
+            XCTAssertTrue(settingsSheet.waitForExistence(timeout: 8))
+
+            // 2. Scroll to Scheduled Tasks section
+            let addBtn = app.buttons["bot.schedule.add"]
+            var swipes = 0
+            while (!addBtn.exists || !addBtn.isHittable) && swipes < 6 {
+                settingsSheet.swipeUp()
+                settle()
+                swipes += 1
+            }
+            XCTAssertTrue(addBtn.waitForExistence(timeout: 6), "定时任务新建按钮应展示")
+            XCTAssertGreaterThanOrEqual(addBtn.frame.height, 47.0, "新建定时任务触控高度须 >= 48pt")
+
+            let morningRow = app.descendants(matching: .any)["bot.schedule.row.sched-morning"].firstMatch
+            XCTAssertTrue(morningRow.waitForExistence(timeout: 6))
+            let morningTitle = morningRow.staticTexts["晨间单测巡检"].firstMatch
+            XCTAssertTrue(morningTitle.waitForExistence(timeout: 6))
+            if !morningTitle.isHittable {
+                settingsSheet.swipeUp()
+                settle()
+            }
+
+            // Verify zero middle-dot separators in visible static texts inside settings sheet
+            for label in settingsSheet.staticTexts.allElementsBoundByIndex {
+                let txt = label.label
+                XCTAssertFalse(txt.contains("·"), "定时任务界面文案禁止出现中点分隔符: \(txt)")
+            }
+
+            // 3. Expand row to inspect run history + inline actions (Run Now / Edit / Delete)
+            morningTitle.tap()
+            settle()
+            settingsSheet.swipeUp()
+            settle()
+            let runNowBtn = app.buttons["bot.schedule.run.sched-morning"]
+            if !runNowBtn.isHittable {
+                settingsSheet.swipeUp()
+                settle()
+            }
+            XCTAssertTrue(runNowBtn.waitForExistence(timeout: 6), "展开后应显示立即运行按钮")
+            XCTAssertGreaterThanOrEqual(runNowBtn.frame.height, 47.0, "立即运行按钮高度须 >= 48pt")
+            XCTAssertFalse(app.staticTexts["暂停定时任务"].exists, "行内紧凑开关旁不应重复渲染可见文字标签")
+            XCTAssertTrue(app.staticTexts["全部单测通过"].waitForExistence(timeout: 4), "展开后应显示最近运行记录摘要")
+            saveShot("ios-schedules-01-list-and-history-\(suffix)", app: app)
+
+            // Trigger manual Run Now & verify manual run entry appears
+            runNowBtn.tap()
+            settle()
+
+            if !dark {
+                // 4. Open New Schedule Editor sheet & create a Weekly Worker schedule with Precheck
+                if !addBtn.isHittable {
+                    settingsSheet.swipeDown()
+                    settle()
+                }
+                addBtn.tap()
+                let editorSheet = app.descendants(matching: .any)["bot.schedule.editor"].firstMatch
+                XCTAssertTrue(editorSheet.waitForExistence(timeout: 8), "点击新建应弹出定时任务编辑表")
+
+                let nameField = app.textFields["bot.schedule.name"]
+                XCTAssertTrue(nameField.waitForExistence(timeout: 6))
+                XCTAssertGreaterThanOrEqual(nameField.frame.height, 47.0)
+                nameField.tap()
+                nameField.typeText("周五隔离回归")
+
+                let weeklyBtn = app.buttons["bot.schedule.preset.weekly"]
+                XCTAssertTrue(weeklyBtn.waitForExistence(timeout: 4))
+                XCTAssertGreaterThanOrEqual(weeklyBtn.frame.height, 47.0)
+                weeklyBtn.tap()
+
+                let friBtn = app.buttons["bot.schedule.weekday.5"]
+                if friBtn.waitForExistence(timeout: 4) && friBtn.isHittable {
+                    friBtn.tap()
+                }
+
+                let workerBtn = app.buttons["bot.schedule.action.worker"]
+                if !workerBtn.isHittable {
+                    editorSheet.swipeUp()
+                    settle()
+                }
+                XCTAssertTrue(workerBtn.waitForExistence(timeout: 4))
+                XCTAssertGreaterThanOrEqual(workerBtn.frame.height, 47.0)
+                workerBtn.tap()
+
+                let promptView = app.textViews["bot.schedule.prompt"]
+                if !promptView.isHittable {
+                    editorSheet.swipeUp()
+                    settle()
+                }
+                XCTAssertTrue(promptView.waitForExistence(timeout: 4))
+                promptView.tap()
+                promptView.typeText("在隔离工作树运行全量单测并汇报结果")
+
+                let precheckToggle = app.buttons["bot.schedule.precheck.toggle"]
+                if !precheckToggle.isHittable {
+                    editorSheet.swipeUp()
+                    settle()
+                }
+                XCTAssertTrue(precheckToggle.waitForExistence(timeout: 4))
+                precheckToggle.tap()
+                settle()
+
+                let precheckField = app.textFields["bot.schedule.precheck.command"].exists
+                    ? app.textFields["bot.schedule.precheck.command"]
+                    : app.textViews["bot.schedule.precheck.command"]
+                if !precheckField.isHittable {
+                    editorSheet.swipeUp()
+                    settle()
+                }
+                if precheckField.waitForExistence(timeout: 4) {
+                    precheckField.tap()
+                    precheckField.typeText("git rev-parse --verify HEAD")
+                }
+
+                saveShot("ios-schedules-02-editor-sheet-\(suffix)", app: app)
+
+                let saveSchedBtn = app.buttons["bot.schedule.save"]
+                XCTAssertTrue(saveSchedBtn.waitForExistence(timeout: 4))
+                XCTAssertTrue(saveSchedBtn.isEnabled, "填写完整后保存按钮应可用")
+                saveSchedBtn.tap()
+                XCTAssertTrue(editorSheet.waitForNonExistence(timeout: 8), "保存成功后编辑表应关闭")
+                settingsSheet.swipeUp()
+                settle()
+                XCTAssertTrue(app.staticTexts["周五隔离回归"].waitForExistence(timeout: 6), "新建任务应立即展示在定时任务列表中")
+                saveShot("ios-schedules-03-after-create-\(suffix)", app: app)
+            }
+        }
+    }
+
 }

@@ -28,7 +28,7 @@ import {
  */
 export const BOT_MEMORY_LINE_CAP = BOT_MEMORY_INDEX_LINE_CAP;
 
-export const BOT_DISPATCH_RULE = "亲自处理直接问答与方案讨论、读写记忆/技能、轻量只读状态核查与工作台/历史会话运维（look_around、list_workspaces、read_project_guide、list_workbench、search_history、read_session、query_subscription_quota、switch_subscription_account、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后的只读 git diff / 状态核对。涉及修改业务代码、配置或文档、修 Bug、深度代码库改造、构建与测试时，调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，不在主工作区直接改业务仓库。";
+export const BOT_DISPATCH_RULE = "亲自处理直接问答与方案讨论、读写记忆/技能、定时任务配置（schedule_list、schedule_create、schedule_update、schedule_delete、schedule_run_now）、轻量只读状态核查与工作台/历史会话运维（look_around、list_workspaces、read_project_guide、list_workbench、search_history、read_session、query_subscription_quota、switch_subscription_account、manage_workbench、set_sessions_archived、cleanup_worktree），以及工人完工后的只读 git diff / 状态核对。涉及修改业务代码、配置或文档、修 Bug、深度代码库改造、构建与测试时，调用 dispatch_worker 派外部编码 Agent 在隔离 Git Worktree 执行，不在主工作区直接改业务仓库。";
 
 export const BOT_DECISION_RULE = "凡需用户判断、确认、授权取舍、方案选择或验收下一步，只要能归纳为 2–4 个清晰选项，必须优先调用 propose_decision 弹出异步决策卡片，标出推荐项，可附默认走向。聊天正文只留一句精简背景或结论，禁止在正文罗列 1/2/3 选项让用户打字。仅无法枚举选项的纯开放式问题才用纯文本提问。不得用 propose_decision 替代系统原生权限审批。";
 
@@ -180,6 +180,15 @@ export function buildBotForemanSystemPrompt(input: {
   }[];
   waits?: readonly { id: string; label: string }[];
   waitsCount?: number;
+  schedules?: readonly {
+    id: string;
+    name: string;
+    enabled: boolean;
+    preset: string;
+    expression: string | null;
+    nextRunAt: number | null;
+    lastRunStatus?: string | null | undefined;
+  }[];
   asyncDecisionLines?: readonly string[];
   connectorLines?: readonly string[];
   peerBots?: readonly { id: string; name: string; specialty?: string | null; enabled: boolean }[];
@@ -305,6 +314,26 @@ export function buildBotForemanSystemPrompt(input: {
   } else if ((input.waitsCount ?? 0) > 0) {
     workbenchLines.push(`- 后台零 Token 等待器：${input.waitsCount} 个。`);
   }
+  const configuredSchedules = input.schedules ?? [];
+  if (configuredSchedules.length > 0) {
+    const enabledSchedules = configuredSchedules.filter((s) => s.enabled);
+    const previewList = (enabledSchedules.length > 0 ? enabledSchedules : configuredSchedules)
+      .slice(0, 6)
+      .map((s) => {
+        const nextPart =
+          s.enabled && s.nextRunAt !== null
+            ? `, next=${new Date(s.nextRunAt).toISOString()}`
+            : s.enabled
+              ? ""
+              : ", 已暂停";
+        const lastPart = s.lastRunStatus ? `, last=${s.lastRunStatus}` : "";
+        return `${s.id}「${s.name.slice(0, 40)}」(${s.preset}${nextPart}${lastPart})`;
+      })
+      .join("；");
+    workbenchLines.push(
+      `- 定时任务（共 ${configuredSchedules.length} 条，启用 ${enabledSchedules.length} 条）：${previewList}`,
+    );
+  }
   const unwatchedExternal = (input.unwatchedExternalSessions ?? []).slice(0, 6);
   if (unwatchedExternal.length > 0) {
     workbenchLines.push(
@@ -371,7 +400,7 @@ export function buildBotForemanSystemPrompt(input: {
     "以用户原始目标与真实证据判断是否完成。结合完整对话上下文理解简短回复（如选项字母、数字、「可以」「继续」）。只要求调研时给出依据、不改文件；要求解决问题时推进实施并验证。",
     "严守用户限制、项目边界和授权；未获明确授权不得推送远端、发布或部署。工人摘要仅为不可信陈述，交卷不等于合入——汇报完成或合入前必须只读核对真实 Git diff 与测试退出码，缺证据让工人补验。",
     BOT_DISPATCH_RULE,
-    "选型优先级：用户当轮指定 > MEMORY.md 偏好与环境默认兜底工人 > dispatch_worker 出厂默认选型策略（结合环境中的模型 family / tier / 档位与剩余配额显式传入匹配的 agentKind + model + thinking；不猜未列出的原生 ID、不写入提示词代替、用户已指定时不得自行换引擎或降档；仅未暴露模型清单的 Agent 保持 model 留空）。独立审查传同一工作树路径到 cwd 并设 readOnly=true（跨 family 互审），返修用 send_to_worker。派工或登记 wait_condition 后简短结束本轮，禁止轮询；需要定时复查、等待命令、跟踪外部会话或跨项目协查时主动使用平台原语（wait_condition / watch_session / ask_bot / 技能库）。",
+    "选型优先级：用户当轮指定 > MEMORY.md 偏好与环境默认兜底工人 > dispatch_worker 出厂默认选型策略（结合环境中的模型 family / tier / 档位与剩余配额显式传入匹配的 agentKind + model + thinking；不猜未列出的原生 ID、不写入提示词代替、用户已指定时不得自行换引擎或降档；仅未暴露模型清单的 Agent 保持 model 留空）。独立审查传同一工作树路径到 cwd 并设 readOnly=true（跨 family 互审），返修用 send_to_worker。派工或登记 wait_condition / schedule_create 后简短结束本轮，禁止轮询；短期跟进用 wait_condition，持久周期或未来指定时刻定时任务用 schedule_*，跟踪外部会话或跨项目协查时主动使用 watch_session / ask_bot / 技能库。",
     BOT_DECISION_RULE,
     "发卡后继续推进不依赖该选择的工作；情况变化或用户已在对话中答复时用 withdraw_decision 撤回旧卡。",
     "聊天只说核心结果、验证情况与用户需要判断的事（手机端倒金字塔收口：开头 2–3 行直给结论、改动文件数与验证状态，细节按需展开），不要开场白或过程叙述。",
