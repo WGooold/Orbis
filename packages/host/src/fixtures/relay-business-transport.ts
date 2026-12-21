@@ -12,7 +12,10 @@ export async function createBusinessRelayServer(options: RelayServerOptions = {}
   return createRelayServer(options);
 }
 
-export function relayBusinessHostOptions(url?: string): Pick<HostServiceOptions, "relayHistoryMode"> {
+export function relayBusinessHostOptions(url?: string): Pick<HostServiceOptions, "relayHistoryMode" | "opencodeConnection"> {
   void url;
-  return { relayHistoryMode: relayHistoryMode(process.env.ORBIS_TEST_RELAY_HISTORY_MODE) };
+  return {
+    relayHistoryMode: relayHistoryMode(process.env.ORBIS_TEST_RELAY_HISTORY_MODE),
+    opencodeConnection: false,
+  };
 }

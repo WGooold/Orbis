@@ -121,13 +121,14 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
 
   async probe(): Promise<DesktopHelperProbeResult> {
     this.isRunning = true;
+    const front = this.mockWindows.find((w) => w.isFocused) ?? this.mockWindows[0];
     return {
       displays: structuredClone(this.displays),
       permissions: { ...this.permissions },
       supportedCodecs: ["h264", "jpeg"],
       sessionLocked: this.sessionLocked,
       lastPhysicalInputAgeMs: this.lastPhysicalInputAgeMs,
-      frontmostWindow: this.mockWindows.find((w) => w.isFocused) ?? this.mockWindows[0],
+      ...(front ? { frontmostWindow: front } : {}),
       capabilities: ["ocr", "windows", "inspect", "annotate", "release_inputs", "uipi_probe", "secure_field_guard"],
     };
   }
@@ -210,10 +211,10 @@ class MockMcpDesktopDriver implements DesktopHelperDriver {
       return { ok: true, action: "list", windows: structuredClone(this.mockWindows) };
     }
     if (params.action === "open_url") {
-      return { ok: true, action: "open_url", url: params.url };
+      return { ok: true, action: "open_url", ...(params.url !== undefined ? { url: params.url } : {}) };
     }
     if (params.action === "launch_app") {
-      return { ok: true, action: "launch_app", app: params.app };
+      return { ok: true, action: "launch_app", ...(params.app !== undefined ? { app: params.app } : {}) };
     }
     const target = this.mockWindows.find(
       (w) =>

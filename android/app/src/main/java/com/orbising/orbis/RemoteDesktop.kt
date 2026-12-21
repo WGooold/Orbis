@@ -2738,7 +2738,7 @@ internal class RemoteDesktopDecoder(
     private val onJpegFrame: (ImageBitmap?) -> Unit,
     private val onSurfaceBroken: () -> Unit = {},
 ) {
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
+    private val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "orbis-remote-desktop-decoder").apply { isDaemon = true }
     }
     private val closed = AtomicBoolean(false)
@@ -2765,20 +2765,26 @@ internal class RemoteDesktopDecoder(
             awaitingKeyframeFlag.set(value)
         }
     private var consecutiveUnrenderedKeyframes = 0
+    private var consecutiveUnrenderedFrames = 0
     private var lastProcessedSeq = -1L
     private var lastDecodedH264Seq = -1L
     private var hadJpegBitmap = false
     private val bufferInfo = MediaCodec.BufferInfo()
 
-    fun resetForSession(sessionId: String?) {
+    fun resetForSession(sessionId: String?, clearSurface: Boolean = false) {
         if (closed.get()) return
         executor.execute {
             releaseCodecInternal()
+            if (clearSurface) {
+                surface = null
+            }
             activeSessionId = sessionId
             cachedSps = null
             cachedPps = null
             pendingSurfaceKeyframe = null
             waitingForKeyframe = true
+            consecutiveUnrenderedKeyframes = 0
+            consecutiveUnrenderedFrames = 0
             lastProcessedSeq = -1L
             lastDecodedH264Seq = -1L
             if (hadJpegBitmap) {
@@ -2977,30 +2983,38 @@ internal class RemoteDesktopDecoder(
                 queueAccessUnit(codec, inIndex, frame)
             }
 
-            val rendered = drainOutputBuffers(codec)
-            if (!rendered && frame.keyframe) {
-                consecutiveUnrenderedKeyframes += 1
-                if (consecutiveUnrenderedKeyframes >= 2) {
-                    // Hardware VPU accepted 2 consecutive IDR keyframes with 0 output buffers: force clean codec rebuild!
+            val rendered = drainOutputBuffers(codec, firstTimeoutUs = if (frame.keyframe) 20_000L else 8_000L)
+            if (!rendered) {
+                consecutiveUnrenderedFrames += 1
+                if (frame.keyframe) {
+                    consecutiveUnrenderedKeyframes += 1
+                }
+                if ((frame.keyframe && consecutiveUnrenderedKeyframes >= 2) || consecutiveUnrenderedFrames >= 6) {
+                    // Hardware VPU accepted 2 consecutive IDRs or 6 consecutive frames with 0 output buffers: force clean codec rebuild!
                     consecutiveUnrenderedKeyframes = 0
+                    consecutiveUnrenderedFrames = 0
                     releaseCodecInternal()
                     waitingForKeyframe = true
                     lastDecodedH264Seq = -1L
                     onFrameAck(sessionId, frame.seq, 0.0, true, false)
                     return
                 }
-            } else if (rendered) {
+                scheduleDeferredOutputDrain(sessionId, codec, frame.width, frame.height)
+            } else {
                 consecutiveUnrenderedKeyframes = 0
+                consecutiveUnrenderedFrames = 0
             }
             waitingForKeyframe = false
             lastDecodedH264Seq = frame.seq
-            if (rendered && hadJpegBitmap) {
-                hadJpegBitmap = false
-                onJpegFrame(null)
+            if (rendered) {
+                if (hadJpegBitmap) {
+                    hadJpegBitmap = false
+                    onJpegFrame(null)
+                }
+                onVideoGeometry(frame.width, frame.height, "h264")
             }
-            onVideoGeometry(frame.width, frame.height, "h264")
             val decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-            onFrameAck(sessionId, frame.seq, decodeMs, false, true)
+            onFrameAck(sessionId, frame.seq, decodeMs, false, rendered)
         } catch (_: Throwable) {
             val hadCodecAlready = mediaCodec != null
             releaseCodecInternal()
@@ -3027,10 +3041,41 @@ internal class RemoteDesktopDecoder(
         codec.queueInputBuffer(inputIndex, 0, frame.data.size, frame.timestampMs * 1_000L, flags)
     }
 
-    private fun drainOutputBuffers(codec: MediaCodec): Boolean {
+    private fun scheduleDeferredOutputDrain(
+        sessionId: String,
+        expectedCodec: MediaCodec,
+        width: Int,
+        height: Int,
+        attempt: Int = 1,
+    ) {
+        if (closed.get() || attempt > 3) return
+        runCatching {
+            executor.schedule(
+                {
+                    if (closed.get() || activeSessionId != sessionId || mediaCodec !== expectedCodec) return@schedule
+                    val drained = runCatching { drainOutputBuffers(expectedCodec, firstTimeoutUs = 8_000L) }.getOrDefault(false)
+                    if (drained) {
+                        consecutiveUnrenderedKeyframes = 0
+                        consecutiveUnrenderedFrames = 0
+                        if (hadJpegBitmap) {
+                            hadJpegBitmap = false
+                            onJpegFrame(null)
+                        }
+                        onVideoGeometry(width, height, "h264")
+                    } else if (attempt < 3) {
+                        scheduleDeferredOutputDrain(sessionId, expectedCodec, width, height, attempt + 1)
+                    }
+                },
+                15L,
+                java.util.concurrent.TimeUnit.MILLISECONDS,
+            )
+        }
+    }
+
+    private fun drainOutputBuffers(codec: MediaCodec, firstTimeoutUs: Long = 8_000L): Boolean {
         var renderedAny = false
         while (true) {
-            val timeoutUs = if (renderedAny) 0L else 8_000L
+            val timeoutUs = if (renderedAny) 0L else firstTimeoutUs
             val outIndex = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
             when {
                 outIndex >= 0 -> {
@@ -3100,6 +3145,8 @@ internal class RemoteDesktopDecoder(
         configuredHeight = 0
         configuredSps = null
         configuredPps = null
+        consecutiveUnrenderedKeyframes = 0
+        consecutiveUnrenderedFrames = 0
         if (current != null) {
             runCatching { current.stop() }
             runCatching { current.release() }
@@ -4113,6 +4160,7 @@ internal class RemoteDesktopController(
     @Volatile private var userRequestedViewOnly = false
     @Volatile private var clientDisplayMaxFps: Int = 60
     @Volatile private var startDispatchedSessionId: String? = null
+    @Volatile private var locallyStoppedSessionId: String? = null
     @Volatile private var healedControlSessionId: String? = null
 
     fun updateClientDisplayRefreshHz(rawHz: Float) {
@@ -4235,7 +4283,7 @@ internal class RemoteDesktopController(
     fun onScreenStopped() {
         screenOpen = false
         needsFreshSurfaceOnNextStart = true
-        stopSession(sendStop = true, preservePreferences = true)
+        stopSession(sendStop = true, preservePreferences = true, clearDecoderSurface = true)
     }
 
     fun onScreenExited() {
@@ -4250,7 +4298,8 @@ internal class RemoteDesktopController(
     }
 
     fun onConnectionReset() {
-        stopSession(sendStop = false, preservePreferences = true)
+        needsFreshSurfaceOnNextStart = true
+        stopSession(sendStop = false, preservePreferences = true, clearDecoderSurface = true)
     }
 
     fun requestStateRead() {
@@ -4265,7 +4314,8 @@ internal class RemoteDesktopController(
         if (resetControlToViewOnly) {
             userRequestedViewOnly = true
         }
-        if (needsFreshSurfaceOnNextStart) {
+        val forceFreshSurface = needsFreshSurfaceOnNextStart
+        if (forceFreshSurface) {
             needsFreshSurfaceOnNextStart = false
             surfaceEpochCounter += 1
         }
@@ -4276,6 +4326,7 @@ internal class RemoteDesktopController(
         val audio = current.audioEnabled
 
         startDispatchedSessionId = null
+        locallyStoppedSessionId = null
         healedControlSessionId = null
         closeUdpInternal()
         audioPlayer.setEnabled(audio)
@@ -4286,7 +4337,7 @@ internal class RemoteDesktopController(
         lastUdpRttAtMs = Long.MIN_VALUE / 2
         ackCoalescer.reset()
         resetPendingMoveInternal(resetActivity = true)
-        decoder.resetForSession(sessionId)
+        decoder.resetForSession(sessionId, clearSurface = forceFreshSurface)
         mutableCursor.value = null
         mutableJpegFrame.value = null
 
@@ -4499,9 +4550,16 @@ internal class RemoteDesktopController(
         }
     }
 
-    fun stopSession(sendStop: Boolean = true, preservePreferences: Boolean = false) {
+    fun stopSession(
+        sendStop: Boolean = true,
+        preservePreferences: Boolean = false,
+        clearDecoderSurface: Boolean = false,
+    ) {
         if (mutableUi.value.dragLocked) {
             setDragLocked(false)
+        }
+        if (sendStop && preservePreferences) {
+            needsFreshSurfaceOnNextStart = true
         }
         startDispatchedSessionId = null
         healedControlSessionId = null
@@ -4511,6 +4569,9 @@ internal class RemoteDesktopController(
                 userRequestedViewOnly = false
             }
             prevSessionId = mutableUi.value.sessionId
+            if (prevSessionId != null) {
+                locallyStoppedSessionId = prevSessionId
+            }
             mutableUi.update { current ->
                 RemoteDesktopUiState(
                     hostState = current.hostState,
@@ -4536,7 +4597,7 @@ internal class RemoteDesktopController(
         lastUdpRttAtMs = Long.MIN_VALUE / 2
         ackCoalescer.reset()
         resetPendingMoveInternal(resetActivity = true)
-        decoder.resetForSession(null)
+        decoder.resetForSession(null, clearSurface = clearDecoderSurface || (sendStop && preservePreferences))
         mutableCursor.value = null
         mutableJpegFrame.value = null
         pendingClipboardReads.clear()
@@ -5597,6 +5658,9 @@ internal class RemoteDesktopController(
             "host.desktop.ended" -> {
                 val ended = parseHostDesktopEndedMessage(message) ?: return true
                 val currentSid = mutableUi.value.sessionId
+                if (ended.sessionId == locallyStoppedSessionId || (currentSid == null && ended.reason == "stopped")) {
+                    return true
+                }
                 if (currentSid == null || ended.sessionId == currentSid) {
                     audioPlayer.stop()
                     closeUdpInternal()

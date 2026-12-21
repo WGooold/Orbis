@@ -1895,8 +1895,9 @@ export class HostService {
   }
 
   #startOpenCode(start: boolean, current = (): boolean => true): void {
-    if (this.#options.opencodeConnection === false || !current()) return;
-    const connection = this.#options.createOpenCodeConnection?.() ?? this.#options.opencodeConnection ?? new OpenCodeServiceConnection();
+    const configured = this.#options.opencodeConnection;
+    if ((configured === false && !this.#options.createOpenCodeConnection) || !current()) return;
+    const connection = this.#options.createOpenCodeConnection?.() ?? (configured || undefined) ?? new OpenCodeServiceConnection();
     this.#opencodeConnection = connection;
     const admitted = () => current() && this.#opencodeConnection === connection && !this.#providerFactsClosing;
     let launchable = connection.launchable;

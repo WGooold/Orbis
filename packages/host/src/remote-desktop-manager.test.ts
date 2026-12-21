@@ -2095,6 +2095,7 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         requestId: "req-start-2560",
         sessionId,
         quality: "auto",
+        controlEnabled: false,
       });
 
       const stateMsg = [...sentMessages]

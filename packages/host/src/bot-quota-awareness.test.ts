@@ -282,13 +282,13 @@ describe("bot-quota-awareness unit helpers & cache", () => {
     });
 
     let codexPercent = 75;
-    const queryFn = vi.fn(async (args?: { agentKind?: "codex" | "claude" | "agy" }) => {
+    const queryFn = vi.fn(async (args?: { agentKind?: string; includeStandby?: boolean }) => {
       if (args?.agentKind === "claude") {
         // Simulate a hung network request exceeding 60ms timeout
         await new Promise((resolve) => setTimeout(resolve, 250));
         return { checkedAt: clock, results: [] };
       }
-      const kinds = args?.agentKind ? [args.agentKind] : (["codex", "agy"] as const);
+      const kinds = (args?.agentKind ? [args.agentKind] : ["codex", "agy"]) as Array<"codex" | "claude" | "agy">;
       return {
         checkedAt: clock,
         results: kinds.map((k) => ({
@@ -387,8 +387,8 @@ describe("BotManager pre-dispatch quota awareness end-to-end", () => {
 
     let agyGeminiPercent = 12;
     const resetAt = Date.parse("2026-12-21T12:10:09Z");
-    const queryQuota = vi.fn(async (args?: { agentKind?: "codex" | "claude" | "agy" }) => {
-      const kinds = args?.agentKind ? [args.agentKind] : (["codex", "claude", "agy"] as const);
+    const queryQuota = vi.fn(async (args?: { agentKind?: string; includeStandby?: boolean }) => {
+      const kinds = (args?.agentKind ? [args.agentKind] : ["codex", "claude", "agy"]) as Array<"codex" | "claude" | "agy">;
       return {
         checkedAt: now,
         results: kinds.map((kind) => {

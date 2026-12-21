@@ -59,6 +59,10 @@ class StubStdioDesktopDriver implements DesktopHelperDriver {
     void cb;
   }
 
+  async stop(): Promise<void> {
+    this.isRunning = false;
+  }
+
   async probe(): Promise<DesktopHelperProbeResult> {
     this.isRunning = true;
     return {

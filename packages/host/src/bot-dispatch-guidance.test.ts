@@ -123,7 +123,7 @@ describe("ADR-0119 pure guidance & dispatch pool engine", () => {
     ]);
 
     const pool = {
-      enabledAgents: ["codex", "claude"] as const,
+      enabledAgents: ["codex", "claude"] as ("codex" | "claude")[],
       allowedModels: { claude: ["claude-opus-4-7"] },
       defaultWorker: { agentKind: "claude" as const, model: "claude-opus-4-7", thinking: "high" },
     };
@@ -316,7 +316,7 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
     const callTool = async (name: string, args: Record<string, unknown>) => {
       let raw = "";
       faux.setResponses([
-        fauxAssistantMessage([fauxToolCall(name, args)]),
+        fauxAssistantMessage([fauxToolCall(name, args as Parameters<typeof fauxToolCall>[1])]),
         (ctx) => {
           const last = ctx.messages.at(-1);
           if (last?.role === "toolResult" && last.content[0]?.type === "text") raw = last.content[0].text;
@@ -432,7 +432,7 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
     const callTool = async (name: string, args: Record<string, unknown>) => {
       let raw = "";
       faux.setResponses([
-        fauxAssistantMessage([fauxToolCall(name, args)]),
+        fauxAssistantMessage([fauxToolCall(name, args as Parameters<typeof fauxToolCall>[1])]),
         (ctx) => {
           const last = ctx.messages.at(-1);
           if (last?.role === "toolResult" && last.content[0]?.type === "text") raw = last.content[0].text;
@@ -585,7 +585,7 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
     const callTool = async (name: string, args: Record<string, unknown>) => {
       let raw = "";
       faux.setResponses([
-        fauxAssistantMessage([fauxToolCall(name, args)]),
+        fauxAssistantMessage([fauxToolCall(name, args as Parameters<typeof fauxToolCall>[1])]),
         (ctx) => {
           const last = ctx.messages.at(-1);
           if (last?.role === "toolResult" && last.content[0]?.type === "text") raw = last.content[0].text;
@@ -765,7 +765,10 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
       listSessions: async () => [],
       runtimeStatus: (runtimeId) => (runtimeId && onlineRuntimes.has(runtimeId) ? "running" : "offline"),
       closeRuntime: async (params) => {
-        closedRuntimes.push({ runtimeId: params.runtimeId, freshWorkerOnly: params.freshWorkerOnly });
+        closedRuntimes.push({
+          runtimeId: params.runtimeId,
+          ...(params.freshWorkerOnly !== undefined ? { freshWorkerOnly: params.freshWorkerOnly } : {}),
+        });
         onlineRuntimes.delete(params.runtimeId);
         return true;
       },
@@ -807,7 +810,7 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
       let raw = "";
       let isError = false;
       faux.setResponses([
-        fauxAssistantMessage([fauxToolCall(name, args)]),
+        fauxAssistantMessage([fauxToolCall(name, args as Parameters<typeof fauxToolCall>[1])]),
         (ctx) => {
           const last = ctx.messages.at(-1);
           if (last?.role === "toolResult") {
@@ -1096,7 +1099,7 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
           sessionId: `s-ro-${roSeq}`,
           agentKind: launch.target.agentKind,
           cwd: repoDir,
-          binding: { confirmed: launch.configuration ?? {} },
+          binding: { requested: launch.configuration ?? {}, confirmed: launch.configuration ?? {} },
         }),
         sendPrompt: async () => true,
         workerLaunchOptions: async () => ({
@@ -1121,7 +1124,7 @@ describe("ADR-0119 BotManager end-to-end multi-worker guidance, dispatchPool & U
           let out = "";
           let err = false;
           faux.setResponses([
-            fauxAssistantMessage([fauxToolCall("dispatch_worker", args)]),
+            fauxAssistantMessage([fauxToolCall("dispatch_worker", args as Parameters<typeof fauxToolCall>[1])]),
             (ctx) => {
               const last = ctx.messages.at(-1);
               if (last?.role === "toolResult") {

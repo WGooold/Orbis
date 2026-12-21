@@ -3754,6 +3754,9 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private let cursorView = RemoteDesktopCursorOverlayUIView()
 
     private weak var controller: RemoteDesktopController?
+    private var frameObserverToken: UUID?
+    private var renderedSessionId: String?
+    private var foregroundObserver: NSObjectProtocol?
     private var onZoomChanged: ((CGFloat) -> Void)?
 
     private var controlEnabled = false
@@ -3815,30 +3818,70 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         cursorView.isUserInteractionEnabled = false
         contentContainer.addSubview(cursorView)
 
+        foregroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recoverDisplayLayerIfNeeded()
+        }
+
         installGestures()
+    }
+
+    deinit {
+        if let foregroundObserver {
+            NotificationCenter.default.removeObserver(foregroundObserver)
+        }
+        if let token = frameObserverToken, let ctrl = controller {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    ctrl.removeFrameRenderObserver(token)
+                }
+            } else {
+                Task { @MainActor [weak ctrl] in
+                    ctrl?.removeFrameRenderObserver(token)
+                }
+            }
+        }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func recoverDisplayLayerIfNeeded() {
+        if videoLayer.status == .failed || videoLayer.requiresFlushToResumeDecoding {
+            videoLayer.flush()
+        }
+    }
+
     func bind(controller: RemoteDesktopController, onZoomChanged: @escaping (CGFloat) -> Void) {
+        if let prevToken = frameObserverToken {
+            self.controller?.removeFrameRenderObserver(prevToken)
+            frameObserverToken = nil
+        }
         self.controller = controller
         self.onZoomChanged = onZoomChanged
 
-        if let existingImage = controller.latestFrameImage {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            imageLayer.contents = existingImage
-            CATransaction.commit()
-        }
         if controller.frameSize.width > 0 && controller.frameSize.height > 0 {
             videoSize = controller.frameSize
         }
 
-        controller.onFrameRendered = { [weak self] decoded in
+        frameObserverToken = controller.addFrameRenderObserver { [weak self] decoded in
             guard let self else { return }
             self.renderDecodedFrame(decoded)
+        }
+
+        if let activeSid = controller.activeSessionId,
+           let latest = controller.latestDecodedFrame,
+           latest.sessionId == activeSid {
+            renderDecodedFrame(latest)
+        } else if let existingImage = controller.latestFrameImage {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.contents = existingImage
+            CATransaction.commit()
         }
     }
 
@@ -3846,10 +3889,16 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         scrollFlingTask?.cancel()
         scrollFlingTask = nil
         stopDirectEdgeAutoPan()
-        controller?.onFrameRendered = nil
+        if let token = frameObserverToken {
+            controller?.removeFrameRenderObserver(token)
+            frameObserverToken = nil
+        }
+        renderedSessionId = nil
         controller = nil
         onZoomChanged = nil
+        imageLayer.contents = nil
         videoLayer.flushAndRemoveImage()
+        videoLayer.isHidden = true
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -3872,8 +3921,23 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         videoSize: CGSize,
         resetZoomToken: Int
     ) {
-        if self.controller !== controller {
+        if self.controller !== controller
+            || frameObserverToken == nil
+            || !(controller.hasFrameRenderObserver(frameObserverToken!)) {
             bind(controller: controller, onZoomChanged: onZoomChanged ?? { _ in })
+        }
+        if controller.activeSessionId == nil && renderedSessionId != nil {
+            renderedSessionId = nil
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageLayer.contents = nil
+            if !videoLayer.isHidden {
+                videoLayer.flushAndRemoveImage()
+                videoLayer.isHidden = true
+            } else {
+                videoLayer.flush()
+            }
+            CATransaction.commit()
         }
         self.controlEnabled = controlEnabled
         self.isMacHost = isMacHost
@@ -3907,11 +3971,17 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             layoutIfNeeded()
         }
 
+        let sessionChanged = renderedSessionId != decoded.sessionId
+        renderedSessionId = decoded.sessionId
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if decoded.codec == .h264, let sampleBuffer = decoded.displaySampleBuffer {
             imageLayer.contents = nil
-            if videoLayer.status == .failed {
+            if sessionChanged
+                || videoLayer.status == .failed
+                || videoLayer.requiresFlushToResumeDecoding
+                || !videoLayer.isReadyForMoreMediaData {
                 videoLayer.flush()
             }
             if videoLayer.isReadyForMoreMediaData {

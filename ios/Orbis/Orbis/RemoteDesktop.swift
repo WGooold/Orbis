@@ -4592,10 +4592,29 @@ final class RemoteDesktopController: ObservableObject {
     /// Non-published latest decoded frame so 24fps frames bypass SwiftUI view-tree diffing.
     private(set) var latestFrameImage: CGImage?
     private(set) var latestDisplaySampleBuffer: CMSampleBuffer?
+    private(set) var latestDecodedFrame: RemoteDesktopVideoDecoder.DecodedDesktopFrame?
     private(set) var decodedFrameCount: Int = 0
     private(set) var decodedAudioPacketCount: Int = 0
     var onFrameRendered: ((RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void)?
+    private var frameRenderObservers: [UUID: (RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void] = [:]
     var onAudioPacketReceived: ((RemoteDesktopAudioPacket) -> Void)?
+
+    @discardableResult
+    func addFrameRenderObserver(
+        _ observer: @escaping (RemoteDesktopVideoDecoder.DecodedDesktopFrame) -> Void
+    ) -> UUID {
+        let token = UUID()
+        frameRenderObservers[token] = observer
+        return token
+    }
+
+    func removeFrameRenderObserver(_ token: UUID) {
+        frameRenderObservers.removeValue(forKey: token)
+    }
+
+    func hasFrameRenderObserver(_ token: UUID) -> Bool {
+        frameRenderObservers[token] != nil
+    }
 
     var send: (([String: Any]) -> Bool)?
     var sendBinary: ((Data) -> Bool)?
@@ -4616,6 +4635,7 @@ final class RemoteDesktopController: ObservableObject {
     private var telemetryTask: Task<Void, Never>?
     private var idrWatchdogTask: Task<Void, Never>?
     private var startDispatchedSessionId: String?
+    private var locallyStoppedSessionId: String?
     private var healedControlSessionId: String?
 
     private final class ActiveDesktopFileUpload {
@@ -4728,6 +4748,7 @@ final class RemoteDesktopController: ObservableObject {
                     self.latestFrameImage = nil
                 }
                 self.latestDisplaySampleBuffer = decoded.displaySampleBuffer
+                self.latestDecodedFrame = decoded
                 self.decodedFrameCount += 1
                 if !self.isStreaming {
                     self.isStreaming = true
@@ -4744,6 +4765,9 @@ final class RemoteDesktopController: ObservableObject {
                     self.frameSize = nextSize
                 }
                 self.onFrameRendered?(decoded)
+                for observer in self.frameRenderObservers.values {
+                    observer(decoded)
+                }
             }
         }
 
@@ -4866,6 +4890,7 @@ final class RemoteDesktopController: ObservableObject {
         let effectiveControl = desiredControlEnabled
         activeSessionId = sessionId
         startDispatchedSessionId = nil
+        locallyStoppedSessionId = nil
         healedControlSessionId = nil
         selectedDisplayId = chosenDisplay
         controlEnabled = effectiveControl
@@ -4932,6 +4957,7 @@ final class RemoteDesktopController: ObservableObject {
         }
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
+        latestDecodedFrame = nil
         decodedAudioPacketCount = 0
         audioPlayer.setEnabled(audioEnabled)
         ackCoalescer.reset()
@@ -5009,7 +5035,12 @@ final class RemoteDesktopController: ObservableObject {
         controlEnabled = desiredControlEnabled
         isStarting = false
         isStreaming = false
+        hasReceivedFrame = false
+        latestFrameImage = nil
+        latestDisplaySampleBuffer = nil
+        latestDecodedFrame = nil
         if let sessionId = activeSessionId {
+            locallyStoppedSessionId = sessionId
             activeSessionId = nil
             decoder.reset(sessionId: nil)
             if sendStop {
@@ -5035,6 +5066,7 @@ final class RemoteDesktopController: ObservableObject {
         hasReceivedFrame = false
         latestFrameImage = nil
         latestDisplaySampleBuffer = nil
+        latestDecodedFrame = nil
         statusError = nil
         endedReason = nil
     }
@@ -5896,6 +5928,12 @@ final class RemoteDesktopController: ObservableObject {
 
     func consumeEnded(_ raw: [String: Any]) {
         guard let ended = parseHostDesktopEndedMessage(raw) else { return }
+        if ended.sessionId == locallyStoppedSessionId {
+            return
+        }
+        if activeSessionId == nil && ended.reason == "stopped" {
+            return
+        }
         guard activeSessionId == nil || ended.sessionId == activeSessionId else { return }
         idrWatchdogTask?.cancel()
         idrWatchdogTask = nil
@@ -5909,6 +5947,10 @@ final class RemoteDesktopController: ObservableObject {
         activeSessionId = nil
         isStarting = false
         isStreaming = false
+        hasReceivedFrame = false
+        latestFrameImage = nil
+        latestDisplaySampleBuffer = nil
+        latestDecodedFrame = nil
         controlEnabled = desiredControlEnabled
         dragLocked = false
         stickyModifiers.clear()

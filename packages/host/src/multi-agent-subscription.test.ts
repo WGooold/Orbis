@@ -886,8 +886,8 @@ describe("Multi-account standby quota & atomic switching across Pi, OpenCode, He
           }),
         ]),
         (ctx) => {
-          const msg = ctx.messages.findLast((m) => m.role === "toolResult")!;
-          dispatchBlockedResult = JSON.parse(msg.content.map((c: any) => c.text).join(""));
+          const msg = [...ctx.messages].reverse().find((m) => m.role === "toolResult")!;
+          dispatchBlockedResult = JSON.parse((msg as { content: Array<{ text?: string }> }).content.map((c) => c.text ?? "").join(""));
           // Simulate user-approved switch of AGY to Account B and Codex to Bob
           return fauxAssistantMessage([
             fauxToolCall("switch_subscription_account", {
@@ -1000,7 +1000,7 @@ describe("Multi-account standby quota & atomic switching across Pi, OpenCode, He
         memoryRetire: noop,
       });
       const toolsListRes = await handleBotMcpJsonRpc(
-        { getTools: () => mcpTools, buildSystemPrompt: () => bot.buildSystemPrompt() },
+        { botId: "default", token: "test-token", getTools: () => mcpTools, buildSystemPrompt: () => bot.buildSystemPrompt() },
         { jsonrpc: "2.0", id: 10, method: "tools/list" },
       );
       expect(toolsListRes.status).toBe(200);
@@ -1010,7 +1010,7 @@ describe("Multi-account standby quota & atomic switching across Pi, OpenCode, He
       expect(mcpSwitchTool!.inputSchema.required).toEqual(["agentKind", "accountId"]);
 
       const callRes = await handleBotMcpJsonRpc(
-        { getTools: () => mcpTools, buildSystemPrompt: () => bot.buildSystemPrompt() },
+        { botId: "default", token: "test-token", getTools: () => mcpTools, buildSystemPrompt: () => bot.buildSystemPrompt() },
         {
           jsonrpc: "2.0",
           id: 11,
@@ -1049,8 +1049,8 @@ describe("Multi-account standby quota & atomic switching across Pi, OpenCode, He
           }),
         ]),
         (ctx) => {
-          const msg = ctx.messages.findLast((m) => m.role === "toolResult")!;
-          busySwitchRes = JSON.parse(msg.content.map((c: any) => c.text).join(""));
+          const msg = [...ctx.messages].reverse().find((m) => m.role === "toolResult")!;
+          busySwitchRes = JSON.parse((msg as { content: Array<{ text?: string }> }).content.map((c) => c.text ?? "").join(""));
           return fauxAssistantMessage([fauxText("当前有运行中任务，已拒绝切号")]);
         },
       ]);

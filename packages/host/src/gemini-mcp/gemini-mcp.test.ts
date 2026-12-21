@@ -311,9 +311,9 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
     cleanups.push(() => worker.stop());
     expect(await readdir(root)).toEqual([]);
     const [info, read] = await Promise.all([worker.execute("system_info", {}), worker.execute("list_directory", { path: root })]);
-    expect(JSON.parse(info.content[0]!.text).elevated).toBe(true);
+    expect(JSON.parse((info.content[0] as { text: string }).text).elevated).toBe(true);
     expect(JSON.stringify([info, read])).not.toContain(ticket);
-    expect(JSON.parse(read.content[0]!.text).entries).toEqual([]);
+    expect(JSON.parse((read.content[0] as { text: string }).text).entries).toEqual([]);
     await worker.stop();
     await workerDone;
     await expect(worker.execute("system_info", {})).rejects.toThrow(/断开/);
@@ -331,7 +331,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       command: `${JSON.stringify(process.execPath)} -e "console.log(process.pid);setTimeout(()=>{},30000)"`,
       cwd: root, yield_ms: 500,
     });
-    const { jobId, running, stdout } = JSON.parse(job.content[0]!.text);
+    const { jobId, running, stdout } = JSON.parse((job.content[0] as { text: string }).text);
     expect(running).toBe(true);
     expect(stdout.trim()).toMatch(/^\d+$/);
     await expect(worker.execute("command_job", { job_id: jobId, action: "wait", wait_ms: 4_000 })).rejects.toThrow(/断开/);
@@ -364,12 +364,12 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       cleanups.push(() => service.stop());
       await service.setEnabled(true);
       const standard = service["toolSession"]();
-      const info = JSON.parse((await standard.execute("system_info", {})).content[0]!.text);
+      const info = JSON.parse(((await standard.execute("system_info", {})).content[0] as { text: string }).text);
       expect((await service.setAdminEnabled(true)).elevated).toBe(true);
       const { execute } = service["toolSession"]();
       if (reason === "host stop") {
         // Both the worker's home and working directory differ from the Host's.
-        expect(JSON.parse((await execute("system_info", { paths: { homeDir: root, cwd: root } })).content[0]!.text))
+        expect(JSON.parse(((await execute("system_info", { paths: { homeDir: root, cwd: root } })).content[0] as { text: string }).text))
           .toMatchObject({ homedir: info.homedir, cwd: info.cwd, elevated: true });
         const target = join(root, "relative.txt");
         const fromHome = `~/${relative(info.homedir, target)}`;
@@ -377,13 +377,13 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
         expect((await execute("write_file", { path: fromCwd, content: "before", expected_sha256: "new" })).isError).toBeFalsy();
         expect((await execute("edit_file", { path: fromHome, edits: [{ old_text: "before", new_text: "after" }] })).isError).toBeFalsy();
         expect(await readFile(target, "utf8")).toBe("after");
-        expect((await execute("read_file", { path: fromCwd })).content[0]!.text).toContain("after");
+        expect(((await execute("read_file", { path: fromCwd })).content[0] as { text: string }).text).toContain("after");
         for (const name of ["list_directory", "search_files"]) {
           const found = await execute(name, { path: `~/${relative(info.homedir, root)}`, query: "relative.txt" });
-          expect(found.content[0]!.text).toContain("relative.txt");
+          expect((found.content[0] as { text: string }).text).toContain("relative.txt");
         }
         const pwd = await execute("run_command", { command: `${JSON.stringify(process.execPath)} -p "process.cwd()"` });
-        expect(JSON.parse(pwd.content[0]!.text).stdout.trim()).toBe(info.homedir);
+        expect(JSON.parse((pwd.content[0] as { text: string }).text).stdout.trim()).toBe(info.homedir);
       }
       const fixture = join(root, "nested.cjs");
       await writeFile(fixture, `require('node:child_process').spawn(process.execPath, ['-e',
@@ -395,13 +395,13 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       });
       const transport = send.mock.contexts[0] as WebSocket;
       send.mockRestore();
-      const snapshot = JSON.parse(job.content[0]!.text);
+      const snapshot = JSON.parse((job.content[0] as { text: string }).text);
       expect(snapshot.running).toBe(true);
       const pids: number[] = JSON.parse(snapshot.stdout);
       expect(new Set([workerPid, ...pids]).size).toBe(3);
       for (const pid of pids) expect(process.kill(pid, 0)).toBe(true);
       const poll = await execute("command_job", { job_id: snapshot.jobId, action: "poll" });
-      expect(JSON.parse(poll.content[0]!.text).running).toBe(true);
+      expect(JSON.parse((poll.content[0] as { text: string }).text).running).toBe(true);
       if (reason === "host stop") {
         await service.stop();
         expect(service.getStatus().adminState).toBe("off");
@@ -1688,8 +1688,8 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       end_line: 800,
     });
     expect(sliced.isError).toBeUndefined();
-    expect(sliced.content[0]!.text).not.toContain("\ufffd");
-    expect(sliced.content[0]!.text).toBe(fullContent);
+    expect((sliced.content[0] as { text: string }).text).not.toContain("\ufffd");
+    expect((sliced.content[0] as { text: string }).text).toBe(fullContent);
 
     // Verify command_job incremental polling never drops short stderr output after long stdout output
     const started = await executeLocalMcpTool("run_command", {
@@ -1697,7 +1697,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       cwd: tempDir,
       yield_ms: 50,
     });
-    const firstSnap = JSON.parse(started.content[0]!.text) as {
+    const firstSnap = JSON.parse((started.content[0] as { text: string }).text) as {
       jobId: string;
       nextStdoutOffset: number;
       nextStderrOffset: number;
@@ -1709,7 +1709,7 @@ describe("Gemini Web MCP Layer-4 TLS SNI E2E Relay", () => {
       stdout_offset: firstSnap.nextStdoutOffset,
       stderr_offset: firstSnap.nextStderrOffset,
     });
-    const finalSnap = JSON.parse(finished.content[0]!.text) as {
+    const finalSnap = JSON.parse((finished.content[0] as { text: string }).text) as {
       running: boolean;
       stderr: string;
     };

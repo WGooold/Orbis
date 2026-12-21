@@ -5262,7 +5262,6 @@ final class HostConnection: ObservableObject {
             if reqId.hasPrefix("host-bot-pool:") {
                 if let merged = mergedSnapshot {
                     botSnapshotsById[merged.botId] = merged
-                    prefetchedBotSnapshotIds.insert(merged.botId)
                     if merged.botId == selectedBotId {
                         if merged.revision >= (botSnapshot?.revision ?? 0) {
                             lastConfirmedBotAvailability = merged.enabled

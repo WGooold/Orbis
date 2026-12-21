@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   DEVICE_FEATURE_AGY_DESKTOP,
   RUNTIME_VIEW_CLOSE_CAPABILITY,
+  type ChatMessage,
   type InteractionRequest,
   type RuntimeEvent,
 } from "@orbis/protocol";
@@ -27,6 +28,8 @@ import { allowsAgent, deviceAgentView } from "./device-agent-visibility.js";
 
 const execFileAsync = promisify(execFile);
 
+async function waitFor<T, U extends T>(fn: () => T | Promise<T>, predicate: (val: T) => val is U, timeoutMs?: number): Promise<U>;
+async function waitFor<T>(fn: () => T | Promise<T>, predicate: (val: T) => boolean, timeoutMs?: number): Promise<T>;
 async function waitFor<T>(fn: () => T | Promise<T>, predicate: (val: T) => boolean, timeoutMs = 8_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   let last!: T;
@@ -266,9 +269,9 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
       toolContentReadable: true,
       explicitTranscriptPath: transcriptFile,
     });
-    const messages = projected.entries
-      .filter((e): e is Extract<typeof e, { type: "message" }> => e.type === "message")
-      .map(e => e.data.message);
+    const messages = projected.entries.flatMap(e =>
+      e.type === "message" && e.data?.message ? [e.data.message as ChatMessage] : [],
+    );
     expect(messages[0]?.role).toBe("user");
     expect(messages[0]?.content).toEqual([{ type: "text", text: "实现桌面远控桥接" }]);
 
@@ -283,8 +286,7 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
 
     const [toolCallId, record] = [...projected.tools.entries()][0]!;
     const outPart = agyDesktopToolPartContent(record, {
-      hostId: "host-1",
-      sessionId: `agy-desktop:${convId}`,
+      projectionVersion: 1,
       tool: record.summary.tool,
       part: "output",
     });
@@ -361,7 +363,7 @@ if (args[0] === "new-conversation") {
         { type: "new", cwd: workspaceDir },
         { configuration: { permissions: { [AGY_APPROVAL_SETTING]: "ask" } } },
       );
-      const runtimeId = activated.sessionId;
+      const runtimeId = activated.sessionId!;
       expect(
         runtime.dispatchCommand(runtimeId, "cmd-1", {
           type: "user_message",
@@ -582,6 +584,7 @@ if (args[0] === "new-conversation") {
         runtime.dispatchCommand(runtimeId, "cmd-exit-view", {
           type: "session.close",
           sessionId: runtimeId,
+          confirmed: true,
           closeGeneration: viewCloseCmd!.closeGeneration!,
         }),
       ).toBe("handled");
