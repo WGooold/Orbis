@@ -30,7 +30,11 @@ import WebSocket from "ws";
 
 import { agentInvocation, findExternalAgentEntries, stopAgentProcess } from "./agent-command.js";
 import { readCodexSelection } from "./codex-selection.js";
-import { codexTerminalEnvironment } from "./codex-terminal-environment.js";
+import {
+  isLoopbackEndpointUrl,
+  loopbackHttpRequest,
+  resolveCodexProcessEnvironment,
+} from "./codex-terminal-environment.js";
 
 export const CODEX_RUNTIME_ID = "codex";
 export const CODEX_DESKTOP_RUNTIME_ID = "codex-desktop";
@@ -290,7 +294,10 @@ export class CodexAppServer {
         // CODEX-SHARED-HISTORY-01: native source categories do not isolate Desktop
         // history. Reuse the selected CLI instead of downloading a second runtime.
         // Unload only after the final subscriber leaves AND the turn is idle.
-        const env = options.env ?? codexTerminalEnvironment();
+        const env = await resolveCodexProcessEnvironment(options.env ?? process.env, {
+          stripOriginatorOverride: true,
+          ...(options.log ? { log: options.log } : {}),
+        });
         const invocation = agentInvocation({ command, prefixArgs }, ["app-server", "-c", "thread_unload_delay_secs=0", "--listen", server.#endpoint, ...(options.extraArgs ?? [])], env);
         const child = spawnFn(invocation.command, invocation.args, {
           ...(options.cwd ? { cwd: options.cwd } : {}),
@@ -478,7 +485,10 @@ export class CodexAppServer {
     const detail = code !== 0 ? this.#stderrSummary() : undefined;
     this.#rejectAll(new Error(`codex app-server 已退出（code=${code ?? "signal"}）${detail ? `：${detail}` : ""}`));
     void this.stop().catch(error => this.#options.log?.(`codex app-server 收尾失败：${String(error)}`));
-    (this.onExit ?? this.#options.onExit)?.(code);
+    this.onExit?.(code);
+    if (this.#options.onExit && this.#options.onExit !== this.onExit) {
+      this.#options.onExit(code);
+    }
   }
 
   #dispatch(message: Record<string, unknown>, wireText: string): void {
@@ -648,13 +658,19 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-/** app-server 就绪后提供 /healthz；轮询到 200 为止，启动结束时可取消。 */
+/** app-server 就绪后提供 /healthz；直连回环端口（绕过代理）并限制单次探测超时，启动结束时可取消。 */
 async function waitHealthz(port: number, timeoutMs: number, signal: AbortSignal): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   let lastError = "";
   while (!signal.aborted && Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const attemptTimeoutMs = Math.min(1_500, Math.max(200, remaining));
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/healthz`, { signal });
+      const response = await loopbackHttpRequest(`http://127.0.0.1:${port}/healthz`, {
+        timeoutMs: attemptTimeoutMs,
+        signal,
+      });
       if (response.ok) return;
       lastError = `HTTP ${response.status}`;
     } catch (error) {
@@ -670,7 +686,10 @@ async function waitHealthz(port: number, timeoutMs: number, signal: AbortSignal)
 function wsTransport(url: string, timeoutMs: number): Promise<CodexTransport> {
   return new Promise((resolve, reject) => {
     let settled = false;
-    const socket = new WebSocket(url);
+    const socket = new WebSocket(
+      url,
+      isLoopbackEndpointUrl(url) ? { agent: false, handshakeTimeout: timeoutMs } : { handshakeTimeout: timeoutMs },
+    );
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -711,7 +730,10 @@ async function spawnedStdioTransport(
   logTag: string,
   onStderr?: (chunk: Buffer, logTag: string) => void,
 ): Promise<CodexTransport> {
-  const env = options.env ?? (options.mode === "stdio" ? codexTerminalEnvironment() : undefined);
+  const env = await resolveCodexProcessEnvironment(options.env ?? process.env, {
+    stripOriginatorOverride: options.mode !== "desktop",
+    ...(options.log ? { log: options.log } : {}),
+  });
   const invocation = agentInvocation(cli, subArgs, env);
   const child = (options.spawnImpl ?? spawn)(invocation.command, invocation.args, {
     ...(options.cwd ? { cwd: options.cwd } : {}),

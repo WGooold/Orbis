@@ -3,6 +3,7 @@ import type { CodexAppServer } from "./codex-daemon.js";
 import type { CodexRefreshAction, CodexRefreshDriver, CodexRefreshObservation, CodexRefreshOperation, CodexRefreshRequest } from "./codex-client-refresh.js";
 import type { DesktopRefreshEndpoint, DesktopRefreshEvidence } from "./codex-desktop-refresh-bridge.js";
 import { openCodexDesktopThread } from "./codex-desktop-app.js";
+import { loopbackHttpRequest } from "./codex-terminal-environment.js";
 
 export type CodexDesktopRefreshOptions = {
   journalDirectory: string;
@@ -110,13 +111,20 @@ export class CodexDesktopRefreshDriver implements CodexRefreshDriver {
   }
 
   async #control(bridge: DesktopRefreshEndpoint, request: CodexRefreshRequest, action: string): Promise<DesktopRefreshEvidence> {
-    const response = await fetch(bridge.url, {
-      method: "POST", headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
+    const response = await loopbackHttpRequest(bridge.url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bridge.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ operationId: request.operationId, threadId: request.threadId, historyRevision: request.historyRevision, action }),
-      signal: AbortSignal.timeout(10_000),
+      timeoutMs: 10_000,
     });
     if (!response.ok) throw new Error("desktop_refresh_bridge_request_failed");
-    const result = object(await response.json());
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(response.text);
+    } catch {
+      throw new Error("desktop_refresh_invalid_evidence");
+    }
+    const result = object(parsedJson);
     if (result.instanceId !== bridge.instanceId || typeof result.clientVersion !== "string" || typeof result.conflict !== "boolean"
       || typeof result.guiAttached !== "boolean" || typeof result.guiReloaded !== "boolean"
       || !["not_started", "pending", "applied", "unknown"].includes(String(result.archive))

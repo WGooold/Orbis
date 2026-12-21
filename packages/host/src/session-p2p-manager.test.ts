@@ -505,4 +505,306 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
 
     await vi.waitFor(() => expect(host!.activePathOf("phone-1")).toBe("lan"));
   });
+
+  it("Detects VPN/TUN UDP large-packet blackholes, signals host.p2p.close(reason=timeout), and enters anti-flapping Relay cooldown", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "orbis-host-p2p-mtu-blackhole-"));
+    const identity = await loadOrCreateHostIdentity({ dir: tempDir });
+    const psk = randomBytes(32);
+    await saveDeviceStore(tempDir, {
+      version: 1,
+      devices: [
+        {
+          deviceId: "phone-1",
+          label: "TUN Phone",
+          devicePub: randomBytes(32).toString("base64url"),
+          pskRoot: psk.toString("base64url"),
+          createdAt: 1,
+          revoked: false,
+        },
+      ],
+    });
+
+    relay = await createRelayServer({
+      port: 0,
+      runtimeCredentials: ["host-cred"],
+      deviceCredentials: [
+        { deviceId: "phone-1", hostId: identity.hostId, name: "TUN Phone", credential: "phone-1" },
+      ],
+    });
+
+    host = await HostService.create({
+      relayUrl: relay.url,
+      credential: "host-cred",
+      stateDir: tempDir,
+      openClaw: false,
+      opencodeConnection: false,
+      lan: false,
+      reconnect: false,
+      probeIntervalMs: 0,
+      sessionP2pUdpOptions: {
+        bindAddress: "127.0.0.1",
+        bindAddress6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+    });
+    await host.start();
+
+    const relayWs = new WebSocket(`${relay.url}/v1/device`);
+    wsSockets.push(relayWs);
+    await once(relayWs, "open");
+    const authReply = once(relayWs, "message");
+    relayWs.send(
+      JSON.stringify({ type: "device.authenticate", protocolVersion: PROTOCOL_VERSION, credential: "phone-1" }),
+    );
+    await authReply;
+
+    const relayHs = new DeviceHandshake(psk);
+    const relayInbox: Record<string, unknown>[] = [];
+    const relayReassembler = new EnvelopeReassembler();
+    let relayChannel: E2eChannel | undefined;
+
+    relayWs.on("message", raw => {
+      const msg = JSON.parse(raw.toString()) as { type?: string; envelope?: EnvelopeV2 };
+      if (msg.type !== "v2.frame" || !msg.envelope) return;
+      const full = relayReassembler.accept(msg.envelope);
+      if (!full) return;
+      if (full.hdr.k === "hs") {
+        const hs2 = readHandshakeEnvelope(full);
+        if (hs2.type === "hs2") {
+          const hs3 = relayHs.accept(hs2);
+          relayChannel = new E2eChannel({ keys: relayHs.keys, role: "device" });
+          relayWs.send(
+            JSON.stringify({
+              type: "v2.frame",
+              protocolVersion: PROTOCOL_VERSION,
+              envelope: buildHandshakeEnvelope({
+                room: identity.hostId,
+                from: "phone-1",
+                to: identity.hostId,
+                body: hs3,
+              }),
+            }),
+          );
+        }
+        return;
+      }
+      if (!relayChannel) return;
+      const opened = relayChannel.open(full);
+      if (!opened) return;
+      if (full.hdr.k === "data") {
+        relayInbox.push(JSON.parse(Buffer.from(opened).toString("utf8")) as Record<string, unknown>);
+      }
+    });
+
+    relayWs.send(
+      JSON.stringify({
+        type: "v2.frame",
+        protocolVersion: PROTOCOL_VERSION,
+        envelope: buildHandshakeEnvelope({
+          room: identity.hostId,
+          from: "phone-1",
+          to: identity.hostId,
+          body: relayHs.start(),
+        }),
+      }),
+    );
+
+    await vi.waitFor(() => expect(relayChannel).toBeDefined());
+    const sendRelayE2e = (payload: Record<string, unknown>) => {
+      const env = relayChannel!.seal(
+        {
+          k: "data",
+          room: identity.hostId,
+          from: "phone-1",
+          to: identity.hostId,
+          ch: "ctl",
+          n: relayChannel!.nextSequence("ctl"),
+        },
+        Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, ...payload }), "utf8"),
+      );
+      relayWs.send(JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: env }));
+    };
+
+    sendRelayE2e({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P] });
+    await vi.waitFor(() =>
+      expect(
+        relayInbox.some(
+          m =>
+            m.type === "device.ready" &&
+            Array.isArray(m.deviceFeatures) &&
+            m.deviceFeatures.includes(HOST_FEATURE_SESSION_P2P),
+        ),
+      ).toBe(true),
+    );
+
+    // Simulate a VPN/TUN UDP path that passes tiny packets (<450B: PING/PONG + HS1..HS3)
+    // but drops burst/large KCP packets (>=450B: session.snapshot) twice in a row.
+    const runBlackholeAttempt = async (idx: number) => {
+      const clientUdp = createSocket("udp4");
+      udpSockets.push(clientUdp);
+      await new Promise<void>((res, rej) => {
+        clientUdp.once("error", rej);
+        clientUdp.bind(0, "127.0.0.1", () => res());
+      });
+      const clientPort = (clientUdp.address() as { port: number }).port;
+      const sessionId = `orbis-p2p:tun-blackhole-0${idx}`;
+      const requestId = `open-tun-${idx}`;
+
+      sendRelayE2e({
+        type: "host.p2p.open",
+        requestId,
+        sessionId,
+        candidates: [{ address: "127.0.0.1", port: clientPort, family: "ipv4" }],
+      });
+
+      const offer = await vi.waitFor(() => {
+        const found = relayInbox.find(m => m.type === "host.p2p.offer" && m.requestId === requestId);
+        expect(found).toBeDefined();
+        return found as {
+          conv: number;
+          sessionKey: string;
+          token: string;
+          candidates: Array<{ address: string; port: number; family: string }>;
+        };
+      });
+      const hostCandidate = offer.candidates.find(c => c.address === "127.0.0.1")!;
+      const p2pHs = new DeviceHandshake(psk);
+      const p2pReassembler = new EnvelopeReassembler();
+      const p2pDecoder = new LengthPrefixedFrameDecoder();
+      let hsStarted = false;
+
+      const clientKcp = new KcpSession({
+        conv: offer.conv,
+        onOutput: compound => {
+          const datagram = encodeUdpKcpDatagram(offer.sessionKey, compound);
+          clientUdp.send(datagram, hostCandidate.port, hostCandidate.address);
+        },
+      });
+      const sendP2pFrame = (envelope: EnvelopeV2) => {
+        for (const piece of fragmentEnvelope(envelope)) {
+          const text = JSON.stringify({ type: "v2.frame", protocolVersion: PROTOCOL_VERSION, envelope: piece });
+          clientKcp.send(encodeLengthPrefixedFrame(text), Date.now());
+        }
+      };
+
+      clientUdp.on("message", msg => {
+        // VPN/TUN MTU blackhole: drop all inbound UDP datagrams >= 500 bytes!
+        if (msg.length >= 500) return;
+        if (msg.length >= 8 && msg[4] === 2) {
+          const pong = decodeUdpHandshakePong(msg, offer.sessionKey, offer.token);
+          if (pong.clientSeq >= 1 && !hsStarted) {
+            hsStarted = true;
+            sendP2pFrame(
+              buildHandshakeEnvelope({
+                room: identity.hostId,
+                from: "phone-1",
+                to: identity.hostId,
+                body: p2pHs.start(),
+              }),
+            );
+          }
+          return;
+        }
+        if (msg.length >= 8 && msg[4] === 8) {
+          const kcpBytes = decodeUdpKcpDatagram(msg, offer.sessionKey);
+          const now = Date.now();
+          clientKcp.input(kcpBytes, now);
+          const ordered = clientKcp.recv();
+          clientKcp.flush(now);
+          if (!ordered) return;
+          for (const frameText of p2pDecoder.push(ordered)) {
+            const parsed = JSON.parse(frameText) as { envelope: EnvelopeV2 };
+            const full = p2pReassembler.accept(parsed.envelope);
+            if (full?.hdr.k === "hs") {
+              const hs2 = readHandshakeEnvelope(full);
+              if (hs2.type === "hs2") {
+                const hs3 = p2pHs.accept(hs2);
+                sendP2pFrame(
+                  buildHandshakeEnvelope({
+                    room: identity.hostId,
+                    from: "phone-1",
+                    to: identity.hostId,
+                    body: hs3,
+                  }),
+                );
+              }
+            }
+          }
+        }
+      });
+
+      const tick = setInterval(() => {
+        if (clientKcp.hasPendingWork()) clientKcp.flush(Date.now());
+      }, 10);
+      timers.push(tick);
+
+      clientUdp.send(
+        encodeUdpHandshakePing(offer.sessionKey, offer.token, 1),
+        hostCandidate.port,
+        hostCandidate.address,
+      );
+      await vi.waitFor(() => expect(host!.activePathOf("phone-1")).toBe("p2p"));
+
+      // Send a multi-KB conversation snapshot payload (> 500B UDP datagrams -> dropped by TUN blackhole)
+      host!.sendData(
+        "phone-1",
+        Buffer.from(JSON.stringify({ type: "codex.snapshot", text: "X".repeat(8_000) }), "utf8"),
+        "msg",
+      );
+
+      // Host must tear down P2P after active stall (~2.4s), notify mobile via host.p2p.close(reason="timeout"), and fall back to Relay!
+      await vi.waitFor(
+        () => {
+          expect(host!.activePathOf("phone-1")).toBe("relay");
+          expect(
+            relayInbox.some(
+              m => m.type === "host.p2p.close" && m.sessionId === sessionId && m.reason === "timeout",
+            ),
+          ).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      clearInterval(tick);
+      clientUdp.close();
+    };
+
+    await runBlackholeAttempt(1);
+    await runBlackholeAttempt(2);
+
+    // 3rd attempt within cooldown window must be immediately declined with host.p2p.close(reason="timeout") (no offer, no flapping!)
+    relayInbox.length = 0;
+    sendRelayE2e({
+      type: "host.p2p.open",
+      requestId: "open-tun-3",
+      sessionId: "orbis-p2p:tun-blackhole-03",
+      candidates: [{ address: "127.0.0.1", port: 54321, family: "ipv4" }],
+    });
+
+    await vi.waitFor(() =>
+      expect(
+        relayInbox.some(
+          m =>
+            m.type === "host.p2p.close" &&
+            m.sessionId === "orbis-p2p:tun-blackhole-03" &&
+            m.reason === "timeout",
+        ),
+      ).toBe(true),
+    );
+    expect(relayInbox.some(m => m.type === "host.p2p.offer")).toBe(false);
+    expect(host.activePathOf("phone-1")).toBe("relay");
+
+    // Conversation snapshots now deliver reliably over Relay without P2P flapping!
+    const relayDelivered = Buffer.from(
+      JSON.stringify({ type: "codex.relay.stable", text: "conversation-loaded-cleanly" }),
+      "utf8",
+    );
+    host.sendData("phone-1", relayDelivered, "ctl");
+    await vi.waitFor(() =>
+      expect(relayInbox.some(m => m.type === "codex.relay.stable" && m.text === "conversation-loaded-cleanly")).toBe(
+        true,
+      ),
+    );
+  }, 20_000);
 });

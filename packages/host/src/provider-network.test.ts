@@ -1,7 +1,17 @@
 import { createServer } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import { checkProviderEndpoint, fetchProviderModels, parseScutilProxy, parseWindowsProxy, requestViaProxy, shouldBypassProxy } from "./provider-network.js";
+import {
+  checkProviderEndpoint,
+  fetchProviderModels,
+  parseScutilProxy,
+  parseWindowsProxy,
+  probeLoopbackProxyReachable,
+  requestViaProxy,
+  resolveSystemProxyEnvironment,
+  shouldBypassProxy,
+  systemProxyExceptionsToNoProxy,
+} from "./provider-network.js";
 // Exercise the production worker boundary; npm run build/typecheck generates these files.
 import { queryProviderUsage } from "../dist/provider-usage.js";
 
@@ -126,5 +136,58 @@ describe("provider network operations", () => {
     if (!socksAddr || typeof socksAddr === "string") throw new Error("No socks port");
     const socksRes = await requestViaProxy("http://chatgpt.com/backend-api/wham/usage", { headers: { Authorization: "Bearer secret" } }, `socks5h://127.0.0.1:${socksAddr.port}`);
     expect(await socksRes.json()).toEqual({ ok: "socks5" });
+  });
+
+  it("extracts system proxy environments for macOS/Windows and probes loopback proxy reachability", async () => {
+    expect(systemProxyExceptionsToNoProxy(["*.local", "<local>", "192.168.*", "internal.example"])).toEqual([
+      ".local",
+      "internal.example",
+    ]);
+    const macEnv = await resolveSystemProxyEnvironment({
+      platform: "darwin",
+      exec: async () => `
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : corp.internal
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}`,
+    });
+    expect(macEnv).toEqual({
+      httpProxy: "http://127.0.0.1:7890",
+      httpsProxy: "http://127.0.0.1:7890",
+      allProxy: "socks5://127.0.0.1:7891",
+      noProxy: ".local,corp.internal",
+    });
+
+    const winEnv = await resolveSystemProxyEnvironment({
+      platform: "win32",
+      exec: async () =>
+        "ProxyEnable    REG_DWORD    0x1\nProxyServer    REG_SZ    127.0.0.1:10809\nProxyOverride    REG_SZ    *.corp.local;<local>\n",
+    });
+    expect(winEnv).toEqual({
+      httpProxy: "http://127.0.0.1:10809",
+      httpsProxy: "http://127.0.0.1:10809",
+      noProxy: ".corp.local",
+    });
+
+    const liveUrl = await endpoint((_req, res) => res.end("ok"));
+    expect(await probeLoopbackProxyReachable(liveUrl)).toBe(true);
+    expect(await probeLoopbackProxyReachable("http://198.51.100.10:8080")).toBe(true);
+    const deadServer = createTcpServer();
+    await new Promise<void>(resolve => deadServer.listen(0, "127.0.0.1", resolve));
+    const deadAddr = deadServer.address();
+    if (!deadAddr || typeof deadAddr === "string") throw new Error("No dead port");
+    await new Promise<void>(resolve => deadServer.close(() => resolve()));
+    expect(await probeLoopbackProxyReachable(`http://127.0.0.1:${deadAddr.port}`)).toBe(false);
   });
 });
