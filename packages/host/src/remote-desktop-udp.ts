@@ -73,6 +73,7 @@ export interface DiscoverUdpCandidatesOptions {
 }
 
 const NON_FAKE_DNS_CACHE = new Map<string, { ip: string; expiresAt: number }>();
+const ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS = new Set<number>();
 
 async function resolveStunHostIpv4(host: string): Promise<string | undefined> {
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
@@ -594,12 +595,14 @@ export async function requestUpnpIgdUdpMapping(options: {
       const cliMatch = entry.text.match(/<NewInternalClient>\s*([^<\s]+)\s*<\/NewInternalClient>/i);
       const descMatch = entry.text.match(/<NewPortMappingDescription>\s*([^<]*)\s*<\/NewPortMappingDescription>/i);
       const protoMatch = entry.text.match(/<NewProtocol>\s*([^<\s]+)\s*<\/NewProtocol>/i);
+      const mappedInternalPort = Number(intMatch?.[1] ?? 0);
       if (
         extMatch?.[1] &&
         cliMatch?.[1] === localAddress &&
         (protoMatch?.[1] ?? "").toUpperCase() === "UDP" &&
         (descMatch?.[1] ?? "").trim().startsWith("OrbisRD") &&
-        Number(intMatch?.[1] ?? 0) !== internalPort
+        mappedInternalPort !== internalPort &&
+        !ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.has(mappedInternalPort)
       ) {
         stalePorts.push(extMatch[1]);
       }
@@ -2463,6 +2466,14 @@ export class RemoteDesktopUdpTransport {
       clearInterval(this.#watchdogTimer);
       this.#watchdogTimer = undefined;
     }
+    if (this.#boundPort > 0) {
+      ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.delete(this.#boundPort);
+    }
+    for (const extra of this.#extraSockets4) {
+      if (extra.port > 0) {
+        ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.delete(extra.port);
+      }
+    }
     const socket4 = this.#socket;
     const extras4 = this.#extraSockets4.splice(0).map((e) => e.socket);
     const socket6 = this.#socket6;
@@ -2691,6 +2702,9 @@ export class RemoteDesktopUdpTransport {
     const { socket, port } = boundPrimary;
     this.#primaryBindIpv4 = bindAddress;
     this.#boundPort = port;
+    if (port > 0) {
+      ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.add(port);
+    }
 
     socket.on("message", (msg, rinfo) => {
       this.#handleIncomingDatagram(msg, rinfo, socket);
@@ -2713,6 +2727,9 @@ export class RemoteDesktopUdpTransport {
           boundExtra.socket.on("error", (err) => {
             this.#options.log?.(`RemoteDesktop extra UDPv4 (${extra.address}) error: ${err.message}`);
           });
+          if (boundExtra.port > 0) {
+            ACTIVE_LOCAL_ORBIS_RD_UDP_PORTS.add(boundExtra.port);
+          }
           this.#extraSockets4.push({
             address: extra.address,
             port: boundExtra.port,

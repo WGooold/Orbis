@@ -2597,4 +2597,400 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       udp.close();
     }
   });
+
+  it("keeps both phones decoding smoothly when two phones control the same computer and one changes screen content (no seq-reset freeze, Math.min bottleneck pacing, and no ABR clobbering)", async () => {
+    const helper = new MockDesktopHelperDriver();
+    const sentMessages: Array<{ deviceId: string; message: RelayToDeviceMessage }> = [];
+    const sentBinaries: Array<{ deviceId: string; frame: Uint8Array }> = [];
+    let clockMs = 50_000;
+    const devicePaths = new Map<string, "lan" | "relay">([
+      ["phone-1", "relay"],
+      ["phone-2", "relay"],
+    ]);
+
+    const manager = new RemoteDesktopManager({
+      helper,
+      now: () => clockMs,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        enableIpv6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      sendMessage: (deviceId, message) => sentMessages.push({ deviceId, message }),
+      publishBinary: (deviceId, frame) => {
+        sentBinaries.push({ deviceId, frame });
+        return true;
+      },
+      canSendBulk: () => true,
+      getDevicePath: (deviceId) => devicePaths.get(deviceId) ?? "relay",
+      getDeviceLabel: (deviceId) => deviceId,
+    });
+
+    // Simulates released Android/iOS RemoteDesktopDecoder (`frame.seq <= lastProcessedSeq` duplicate filter + H.264 GOP gap gate)
+    class SimulatedMobileDecoder {
+      lastProcessedSeq = -1;
+      lastDecodedH264Seq = -1;
+      waitingForKeyframe = true;
+      decodedSeqs: number[] = [];
+
+      ingest(frame: RemoteDesktopMediaFrame): { decoded: boolean; requestKeyframe: boolean } {
+        if (frame.seq <= this.lastProcessedSeq) {
+          return { decoded: false, requestKeyframe: false };
+        }
+        const prevSeq = this.lastProcessedSeq;
+        this.lastProcessedSeq = frame.seq;
+        const hasGap =
+          (this.lastDecodedH264Seq >= 0 && frame.seq !== this.lastDecodedH264Seq + 1) ||
+          (prevSeq >= 0 && frame.seq !== prevSeq + 1 && !frame.keyframe);
+        if ((this.waitingForKeyframe || hasGap) && !frame.keyframe) {
+          this.waitingForKeyframe = true;
+          return { decoded: false, requestKeyframe: true };
+        }
+        this.waitingForKeyframe = false;
+        this.lastDecodedH264Seq = frame.seq;
+        this.decodedSeqs.push(frame.seq);
+        return { decoded: true, requestKeyframe: false };
+      }
+    }
+
+    const sock1 = createSocket("udp4");
+    const sock2 = createSocket("udp4");
+    const rx1: Buffer[] = [];
+    const rx2: Buffer[] = [];
+    sock1.on("message", (m) => rx1.push(Buffer.from(m)));
+    sock2.on("message", (m) => rx2.push(Buffer.from(m)));
+    await Promise.all([
+      new Promise<void>((r) => sock1.bind(0, "127.0.0.1", () => r())),
+      new Promise<void>((r) => sock2.bind(0, "127.0.0.1", () => r())),
+    ]);
+
+    try {
+      const dec1 = new SimulatedMobileDecoder();
+      const dec2 = new SimulatedMobileDecoder();
+      const reasm1 = new UdpMediaFrameReassembler();
+      const reasm2 = new UdpMediaFrameReassembler();
+
+      // 1. Phone 1 starts Remote Desktop and upgrades to UDP P2P (3840px @ 60fps / 32 Mbps)
+      const sid1 = "orbis-desktop:multi-phone-1";
+      await manager.handleDeviceMessage("phone-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "start-p1",
+        sessionId: sid1,
+        quality: "auto",
+        controlEnabled: true,
+      });
+      expect(helper.startedStreams).toHaveLength(1);
+
+      const offer1 = [...sentMessages]
+        .reverse()
+        .find((e) => e.deviceId === "phone-1" && e.message.type === "host.desktop.state" && e.message.udpOffer)?.message;
+      const udpOffer1 = offer1?.type === "host.desktop.state" ? offer1.udpOffer! : undefined!;
+      const cand1 = udpOffer1.candidates.find((c) => c.address === "127.0.0.1")!;
+      sock1.send(encodeUdpHandshakePing(udpOffer1.sessionKey, udpOffer1.token, 1), cand1.port, cand1.address);
+      await vi.waitFor(() =>
+        expect(manager.getStatus().activeDevices.find((d) => d.deviceId === "phone-1")?.transportMode).toBe("udp_p2p"),
+      );
+
+      // Stream 40 frames (seq = 0..39) to Phone 1 before Phone 2 joins
+      for (let seq = 0; seq < 40; seq += 1) {
+        clockMs += 16;
+        rx1.length = 0;
+        helper.emitFrame({
+          codec: "h264",
+          keyframe: seq === 0,
+          seq,
+          timestampMs: clockMs,
+          data: Uint8Array.from([0, 0, 0, 1, seq === 0 ? 0x65 : 0x41, seq & 0xff]),
+        });
+        await vi.waitFor(() => expect(rx1.filter((p) => p[4] === 3).length).toBeGreaterThan(0));
+        for (const pkt of rx1.filter((p) => p[4] === 3)) {
+          const full = reasm1.push(decodeUdpMediaChunk(pkt, udpOffer1.sessionKey));
+          if (full) {
+            const res = dec1.ingest(decodeRemoteDesktopMediaFrame(full));
+            expect(res.decoded).toBe(true);
+            await manager.handleDeviceMessage("phone-1", {
+              type: "host.desktop.frame.ack",
+              protocolVersion: PROTOCOL_VERSION,
+              sessionId: sid1,
+              lastSeq: seq,
+              decodeMs: 5,
+            });
+          }
+        }
+      }
+      expect(dec1.lastProcessedSeq).toBe(39);
+
+      // 2. Phone 2 connects to the SAME computer on the same display!
+      // Verify helper.startStream is NOT re-invoked (reuses active stream via configureStream + Math.min bottleneck pacing).
+      const sid2 = "orbis-desktop:multi-phone-2";
+      await manager.handleDeviceMessage("phone-2", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "start-p2",
+        sessionId: sid2,
+        quality: "auto",
+        controlEnabled: true,
+      });
+      expect(helper.startedStreams).toHaveLength(1);
+      // While Phone 2 is initially on Relay E2EE (before UDP hole-punch completes), shared encoder paces to Math.min (1600p/30fps/2500kbps)!
+      expect(helper.configuredStreams.at(-1)).toMatchObject({
+        maxDimension: 1600,
+        maxFps: 30,
+        bitrateKbps: 2_500,
+        requestKeyframe: true,
+      });
+
+      // Even if a native helper ever reset its internal seq back to 0, RemoteDesktopManager normalizes outbound seq monotonically (40, 41...)!
+      rx1.length = 0;
+      sentBinaries.length = 0;
+      clockMs += 16;
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 0,
+        timestampMs: clockMs,
+        data: Uint8Array.from([0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x01]),
+      });
+      await vi.waitFor(() => expect(rx1.filter((p) => p[4] === 3).length).toBeGreaterThan(0));
+      for (const pkt of rx1.filter((p) => p[4] === 3)) {
+        const full = reasm1.push(decodeUdpMediaChunk(pkt, udpOffer1.sessionKey));
+        if (full) {
+          const media1 = decodeRemoteDesktopMediaFrame(full);
+          expect(media1.seq).toBe(40);
+          expect(dec1.ingest(media1).decoded).toBe(true);
+        }
+      }
+      const p2InitialBin = sentBinaries.find((b) => b.deviceId === "phone-2");
+      expect(p2InitialBin).toBeDefined();
+      const media2Init = decodeRemoteDesktopMediaFrame(decodeArtifactChunkFrame(p2InitialBin!.frame).data);
+      expect(media2Init.seq).toBe(40);
+      expect(dec2.ingest(media2Init).decoded).toBe(true);
+
+      // 3. Phone 2 activates UDP P2P -> shared encoder upgrades to 3840px @ 60fps with dual-viewer 18 Mbps fan-out cap (<= 36 Mbps total Wi-Fi TX)
+      const offer2 = [...sentMessages]
+        .reverse()
+        .find((e) => e.deviceId === "phone-2" && e.message.type === "host.desktop.state" && e.message.udpOffer)?.message;
+      const udpOffer2 = offer2?.type === "host.desktop.state" ? offer2.udpOffer! : undefined!;
+      const cand2 = udpOffer2.candidates.find((c) => c.address === "127.0.0.1")!;
+      sock2.send(encodeUdpHandshakePing(udpOffer2.sessionKey, udpOffer2.token, 1), cand2.port, cand2.address);
+      await vi.waitFor(() =>
+        expect(manager.getStatus().activeDevices.find((d) => d.deviceId === "phone-2")?.transportMode).toBe("udp_p2p"),
+      );
+      expect(helper.configuredStreams.at(-1)).toMatchObject({
+        maxDimension: 3840,
+        maxFps: 60,
+        bitrateKbps: 18_000,
+        requestKeyframe: true,
+      });
+
+      // 4. Phone 2 injects input changing screen content -> large multi-chunk frames flow to BOTH phones and BOTH decode every frame without freezing!
+      await manager.handleDeviceMessage("phone-2", {
+        type: "host.desktop.input",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: sid2,
+        events: [{ kind: "mouse", action: "click", button: "left", normX: 420, normY: 360 }],
+      });
+      for (let rawSeq = 1; rawSeq <= 6; rawSeq += 1) {
+        clockMs += 16;
+        rx1.length = 0;
+        rx2.length = 0;
+        const payload = randomBytes(rawSeq === 1 ? 24 * 1160 : 6 * 1160);
+        helper.emitFrame({
+          codec: "h264",
+          keyframe: rawSeq === 1,
+          seq: rawSeq,
+          timestampMs: clockMs,
+          data: payload,
+        });
+        const expectedChunks = rawSeq === 1 ? 25 : 7;
+        await vi.waitFor(() => {
+          expect(rx1.filter((p) => p[4] === 3).length).toBe(expectedChunks);
+          expect(rx2.filter((p) => p[4] === 3).length).toBe(expectedChunks);
+        });
+        for (const pkt of rx1.filter((p) => p[4] === 3)) {
+          const full = reasm1.push(decodeUdpMediaChunk(pkt, udpOffer1.sessionKey));
+          if (full) {
+            const f1 = decodeRemoteDesktopMediaFrame(full);
+            expect(dec1.ingest(f1).decoded).toBe(true);
+            await manager.handleDeviceMessage("phone-1", {
+              type: "host.desktop.frame.ack",
+              protocolVersion: PROTOCOL_VERSION,
+              sessionId: sid1,
+              lastSeq: f1.seq,
+              decodeMs: 6,
+            });
+          }
+        }
+        for (const pkt of rx2.filter((p) => p[4] === 3)) {
+          const full = reasm2.push(decodeUdpMediaChunk(pkt, udpOffer2.sessionKey));
+          if (full) {
+            const f2 = decodeRemoteDesktopMediaFrame(full);
+            expect(dec2.ingest(f2).decoded).toBe(true);
+            await manager.handleDeviceMessage("phone-2", {
+              type: "host.desktop.frame.ack",
+              protocolVersion: PROTOCOL_VERSION,
+              sessionId: sid2,
+              lastSeq: f2.seq,
+              decodeMs: 7,
+            });
+          }
+        }
+      }
+      expect(dec1.lastDecodedH264Seq).toBe(46);
+      expect(dec2.lastDecodedH264Seq).toBe(46);
+
+      // 5. If Phone 1 experiences congestion (high decodeMs) and trims bitrate, Phone 2's fast ACKs MUST NOT clobber Phone 1's trimmed ceiling!
+      clockMs += 1_200;
+      await manager.handleDeviceMessage("phone-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: sid1,
+        lastSeq: 46,
+        decodeMs: 85,
+      });
+      const trimmedBitrate = helper.configuredStreams.at(-1)!.bitrateKbps!;
+      expect(trimmedBitrate).toBeLessThan(18_000);
+
+      clockMs += 500;
+      await manager.handleDeviceMessage("phone-2", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: sid2,
+        lastSeq: 46,
+        decodeMs: 5,
+      });
+      expect(helper.configuredStreams.at(-1)!.bitrateKbps).toBe(trimmedBitrate);
+
+      // 6. When Phone 1 disconnects, remaining Phone 2 automatically restores its full single-viewer 3840px @ 60fps / 32 Mbps ceiling!
+      manager.handleDeviceDisconnected("phone-1");
+      await vi.waitFor(() =>
+        expect(helper.configuredStreams.at(-1)).toMatchObject({
+          maxDimension: 3840,
+          maxFps: 60,
+          bitrateKbps: 32_000,
+          requestKeyframe: true,
+        }),
+      );
+    } finally {
+      await manager.close();
+      sock1.close();
+      sock2.close();
+    }
+  });
+
+  it("orders follow-up delta P-frames behind an in-flight E2EE rescue IDR so fast UDP P-frames never overtake the rescue IDR and trigger a duplicate-drop livelock", async () => {
+    const helper = new MockDesktopHelperDriver();
+    const sentMessages: RelayToDeviceMessage[] = [];
+    const sentBinaries: Uint8Array[] = [];
+    const manager = new RemoteDesktopManager({
+      helper,
+      udpOptions: {
+        bindAddress: "127.0.0.1",
+        enableIpv6: false,
+        includeLoopbackCandidates: true,
+        stunServers: false,
+        natPmpGateway: false,
+      },
+      sendMessage: (_did, msg) => sentMessages.push(msg),
+      publishBinary: (_did, frame) => {
+        sentBinaries.push(frame);
+        return true;
+      },
+      canSendBulk: () => true,
+    });
+
+    const mobileSock = createSocket("udp4");
+    const mobileUdpMediaPackets: Buffer[] = [];
+    mobileSock.on("message", (msg) => {
+      if (msg[4] === 3) mobileUdpMediaPackets.push(Buffer.from(msg));
+    });
+    await new Promise<void>((r) => mobileSock.bind(0, "127.0.0.1", () => r()));
+
+    try {
+      const sessionId = "orbis-desktop:rescue-ordering";
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-rescue-ord",
+        sessionId,
+        quality: "auto",
+        controlEnabled: false,
+      });
+      const offerMsg = [...sentMessages]
+        .reverse()
+        .find((m) => m.type === "host.desktop.state" && m.udpOffer !== undefined);
+      const offer = offerMsg?.type === "host.desktop.state" ? offerMsg.udpOffer! : undefined!;
+      const cand = offer.candidates.find((c) => c.address === "127.0.0.1")!;
+      mobileSock.send(encodeUdpHandshakePing(offer.sessionKey, offer.token, 1), cand.port, cand.address);
+      await vi.waitFor(() => expect(manager.getStatus().activeDevices[0]?.transportMode).toBe("udp_p2p"));
+
+      // Trigger 2 consecutive PLIs so the next IDR uses lossless E2EE rescue
+      for (const pliSeq of [10, 11]) {
+        await manager.handleDeviceMessage("dev-1", {
+          type: "host.desktop.frame.ack",
+          protocolVersion: PROTOCOL_VERSION,
+          sessionId,
+          lastSeq: pliSeq,
+          requestKeyframe: true,
+        });
+      }
+
+      sentBinaries.length = 0;
+      mobileUdpMediaPackets.length = 0;
+
+      // Emit IDR seq=12 AND immediate 60fps follow-up P-frames seq=13, 14 BEFORE client ACKs seq=12 over TCP!
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 12,
+        timestampMs: 1_000,
+        data: Uint8Array.from([0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3]),
+      });
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: false,
+        seq: 13,
+        timestampMs: 1_016,
+        data: Uint8Array.from([0, 0, 0, 1, 0x41, 4]),
+      });
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: false,
+        seq: 14,
+        timestampMs: 1_032,
+        data: Uint8Array.from([0, 0, 0, 1, 0x41, 5]),
+      });
+
+      // Zero UDP media packets raced ahead of seq=12; all 3 frames stay strictly ordered [12, 13, 14] on E2EE!
+      await new Promise((r) => setTimeout(r, 25));
+      expect(mobileUdpMediaPackets).toHaveLength(0);
+      expect(sentBinaries.map((b) => decodeRemoteDesktopMediaFrame(decodeArtifactChunkFrame(b).data).seq)).toEqual([
+        12, 13, 14,
+      ]);
+
+      // Once client decodes and ACKs seq=14, 60fps P-frames immediately resume on UDP P2P!
+      await manager.handleDeviceMessage("dev-1", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId,
+        lastSeq: 14,
+        decodeMs: 6,
+      });
+      helper.emitFrame({
+        codec: "h264",
+        keyframe: false,
+        seq: 15,
+        timestampMs: 1_048,
+        data: Uint8Array.from([0, 0, 0, 1, 0x41, 6]),
+      });
+      await vi.waitFor(() => expect(mobileUdpMediaPackets.length).toBe(1));
+      expect(decodeUdpMediaChunk(mobileUdpMediaPackets[0]!, offer.sessionKey).frameSeq).toBe(15);
+    } finally {
+      await manager.close();
+      mobileSock.close();
+    }
+  });
 });

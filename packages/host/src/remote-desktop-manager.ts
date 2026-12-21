@@ -311,6 +311,7 @@ interface ActiveDesktopSession {
   lastAckedSeq: number;
   lastKeyframeSentSeq?: number | undefined;
   lastKeyframeSentAtMs?: number | undefined;
+  pendingE2eeRescueKeyframeSeq?: number | undefined;
   needsKeyframe: boolean;
   consecutivePliCount: number;
   sentFrames: number;
@@ -632,7 +633,134 @@ export class RemoteDesktopManager implements DesktopMcpController {
   };
   #cachedSupportedCodecs: RemoteDesktopCodec[] = ["h264", "jpeg"];
   #helperStreamDisplayId: string | undefined;
+  #activeStreamCodec: RemoteDesktopCodec | undefined;
+  #appliedHelperConfig:
+    | {
+        displayId: string;
+        maxDimension: number;
+        maxFps: number;
+        bitrateKbps: number;
+        audio: boolean;
+      }
+    | undefined;
+  #streamLifecycleChain: Promise<void> = Promise.resolve();
+  #lastRawHelperSeq: number | undefined;
+  #lastEmittedSeq: number | undefined;
+  #seqOffset = 0;
   #pendingInitialFrame: { raw: Uint8Array; decoded: RemoteDesktopMediaFrame; atMs: number } | undefined;
+
+  #withStreamLifecycleLock<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.#streamLifecycleChain.then(task, task);
+    this.#streamLifecycleChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  #resetStreamTracking(): void {
+    this.#helperStreamDisplayId = undefined;
+    this.#activeStreamCodec = undefined;
+    this.#appliedHelperConfig = undefined;
+    this.#pendingInitialFrame = undefined;
+    this.#lastRawHelperSeq = undefined;
+    this.#lastEmittedSeq = undefined;
+    this.#seqOffset = 0;
+  }
+
+  #normalizeHelperFrame(
+    rawOrbdFrame: Uint8Array,
+    decoded: RemoteDesktopMediaFrame,
+  ): { raw: Uint8Array; decoded: RemoteDesktopMediaFrame } {
+    if (this.#lastRawHelperSeq !== undefined && decoded.seq <= this.#lastRawHelperSeq) {
+      this.#seqOffset = (((this.#lastEmittedSeq ?? 0) + 1 - decoded.seq) >>> 0);
+    }
+    this.#lastRawHelperSeq = decoded.seq;
+    const effectiveSeq = ((decoded.seq + this.#seqOffset) >>> 0);
+    this.#lastEmittedSeq = effectiveSeq;
+    if (effectiveSeq === decoded.seq) {
+      return { raw: rawOrbdFrame, decoded };
+    }
+    const patched = Uint8Array.from(rawOrbdFrame);
+    new DataView(patched.buffer, patched.byteOffset, patched.byteLength).setUint32(12, effectiveSeq, false);
+    return {
+      raw: patched,
+      decoded: {
+        ...decoded,
+        seq: effectiveSeq,
+      },
+    };
+  }
+
+  #computeAggregateStreamConfig(sessions: Iterable<ActiveDesktopSession> = this.#sessions.values()): {
+    displayId: string | undefined;
+    maxDimension: number;
+    maxFps: number;
+    bitrateKbps: number;
+    audio: boolean;
+  } {
+    const list = [...sessions];
+    if (list.length === 0) {
+      return {
+        displayId: this.#helperStreamDisplayId,
+        maxDimension: 1920,
+        maxFps: 30,
+        bitrateKbps: 2_500,
+        audio: false,
+      };
+    }
+    if (list.length === 1) {
+      const only = list[0]!;
+      return {
+        displayId: this.#helperStreamDisplayId ?? only.displayId,
+        maxDimension: only.currentMaxDimension,
+        maxFps: only.currentFps,
+        bitrateKbps: only.currentBitrateKbps,
+        audio: only.audioEnabled,
+      };
+    }
+    let maxDimension = Infinity;
+    let maxFps = Infinity;
+    let bitrateKbps = Infinity;
+    let anyAudio = false;
+    let udpActiveCount = 0;
+    for (const s of list) {
+      maxDimension = Math.min(maxDimension, s.currentMaxDimension);
+      maxFps = Math.min(maxFps, s.currentFps);
+      bitrateKbps = Math.min(bitrateKbps, s.currentBitrateKbps);
+      if (s.audioEnabled) anyAudio = true;
+      if (s.transportMode === "udp_p2p" && s.udp?.isActive) {
+        udpActiveCount += 1;
+      }
+    }
+    if (udpActiveCount >= 2) {
+      // Bound aggregate Host Wi-Fi unicast fan-out (`N * bitrateKbps <= ~36 Mbps`) across simultaneous UDP viewers
+      // so passive phones in Wi-Fi PSM never lose chunks under back-to-back multi-device 4K IDR bursts.
+      const perViewerUdpCapKbps = Math.max(6_000, Math.floor(36_000 / udpActiveCount));
+      bitrateKbps = Math.min(bitrateKbps, perViewerUdpCapKbps);
+    }
+    return {
+      displayId: this.#helperStreamDisplayId ?? list[0]!.displayId,
+      maxDimension,
+      maxFps,
+      bitrateKbps,
+      audio: anyAudio,
+    };
+  }
+
+  #effectiveEncoderBitrateKbpsFor(session: ActiveDesktopSession): number {
+    if (this.#sessions.size <= 1 || !this.#appliedHelperConfig) {
+      return session.currentBitrateKbps;
+    }
+    return Math.min(session.currentBitrateKbps, this.#appliedHelperConfig.bitrateKbps);
+  }
+
+  #effectiveEncoderFpsFor(session: ActiveDesktopSession): number {
+    if (this.#sessions.size <= 1 || !this.#appliedHelperConfig) {
+      return session.currentFps;
+    }
+    return Math.min(session.currentFps, this.#appliedHelperConfig.maxFps);
+  }
 
   #takePendingInitialFrame(): { raw: Uint8Array; decoded: RemoteDesktopMediaFrame; atMs: number } | undefined {
     const frame = this.#pendingInitialFrame;
@@ -841,8 +969,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
         transportMode: session.transportMode,
         codec: session.codec,
         quality: session.quality,
-        targetBitrateKbps: session.currentBitrateKbps,
-        targetFps: session.currentFps,
+        targetBitrateKbps: this.#effectiveEncoderBitrateKbpsFor(session),
+        targetFps: this.#effectiveEncoderFpsFor(session),
         sentFrames: session.sentFrames,
         droppedFrames: session.droppedFrames,
         startedAt: session.startedAt,
@@ -922,7 +1050,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#bumpGlobalGeneration();
     const entries = [...this.#sessions.values()];
     this.#sessions.clear();
-    this.#helperStreamDisplayId = undefined;
+    this.#resetStreamTracking();
 
     for (const session of entries) {
       this.#releaseHeldButtonsForSession(session);
@@ -959,8 +1087,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
     this.#releaseHeldButtonsForSession(session);
     session.udp?.close();
     if (this.#sessions.size === 0) {
-      this.#helperStreamDisplayId = undefined;
+      if (this.#startingStreamCount === 0) {
+        this.#resetStreamTracking();
+      } else {
+        this.#helperStreamDisplayId = undefined;
+        this.#activeStreamCodec = undefined;
+        this.#appliedHelperConfig = undefined;
+      }
       void this.#helper.stopStream().catch(() => {});
+    } else {
+      void this.#reconfigureHelperForActiveSessions(true);
     }
     this.#emitStatusChange();
   }
@@ -1257,6 +1393,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.lastCongestedAtMs = -Infinity;
             session.lastKeyframeSentSeq = undefined;
             session.lastKeyframeSentAtMs = undefined;
+            session.pendingE2eeRescueKeyframeSeq = undefined;
             session.needsKeyframe = true;
             session.consecutivePliCount = 0;
             if (this.#sessions.get(deviceId) === session) {
@@ -1334,6 +1471,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             session.lastCongestedAtMs = -Infinity;
             session.lastKeyframeSentSeq = undefined;
             session.lastKeyframeSentAtMs = undefined;
+            session.pendingE2eeRescueKeyframeSeq = undefined;
             session.needsKeyframe = true;
             session.consecutivePliCount = 0;
             void this.#reconfigureHelperForActiveSessions(true);
@@ -1361,35 +1499,83 @@ export class RemoteDesktopManager implements DesktopMcpController {
       });
     }
 
-    const hadOtherSessionsOnSameDisplay = [...this.#sessions.entries()].some(
-      ([id, existing]) => id !== deviceId && existing.displayId === session.displayId,
-    );
-    const wantsAudio = session.audioEnabled || [...this.#sessions.entries()].some(
-      ([id, existing]) => id !== deviceId && existing.displayId === session.displayId && existing.audioEnabled,
-    );
-
+    let reusedExistingStream = false;
     this.#startingStreamCount += 1;
-    this.#pendingInitialFrame = undefined;
     try {
-      const started = await this.#helper.startStream({
-        displayId: session.displayId,
-        maxDimension: session.currentMaxDimension,
-        maxFps: session.currentFps,
-        bitrateKbps: session.currentBitrateKbps,
-        preferredCodecs: effectivePreferredCodecs,
-        audio: wantsAudio,
-      });
-      if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
-        session.udp?.close();
-        if (this.#sessions.size === 0) {
-          this.#helperStreamDisplayId = undefined;
-          await this.#helper.stopStream().catch(() => {});
+      const startOutcome = await this.#withStreamLifecycleLock(async () => {
+        if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+          return "cancelled" as const;
         }
+        const otherSameDisplaySessions = [...this.#sessions.entries()]
+          .filter(([id, existing]) => id !== deviceId && existing.displayId === session.displayId)
+          .map(([, existing]) => existing);
+
+        const canReuseRunningStream =
+          otherSameDisplaySessions.length > 0 &&
+          this.#helper.isRunning &&
+          this.#helperStreamDisplayId === session.displayId &&
+          this.#activeStreamCodec !== undefined &&
+          effectivePreferredCodecs.includes(this.#activeStreamCodec);
+
+        const aggregateTarget = this.#computeAggregateStreamConfig([...otherSameDisplaySessions, session]);
+        if (canReuseRunningStream) {
+          try {
+            await this.#helper.configureStream({
+              displayId: session.displayId,
+              maxDimension: aggregateTarget.maxDimension,
+              maxFps: aggregateTarget.maxFps,
+              bitrateKbps: aggregateTarget.bitrateKbps,
+              audio: aggregateTarget.audio,
+              requestKeyframe: true,
+            });
+            session.codec = this.#activeStreamCodec!;
+            this.#appliedHelperConfig = {
+              displayId: session.displayId,
+              maxDimension: aggregateTarget.maxDimension,
+              maxFps: aggregateTarget.maxFps,
+              bitrateKbps: aggregateTarget.bitrateKbps,
+              audio: aggregateTarget.audio,
+            };
+            reusedExistingStream = true;
+            return undefined;
+          } catch {
+            // Helper stream died concurrently; fall through to startStream below.
+          }
+        }
+
+        this.#pendingInitialFrame = undefined;
+        const started = await this.#helper.startStream({
+          displayId: session.displayId,
+          maxDimension: aggregateTarget.maxDimension,
+          maxFps: aggregateTarget.maxFps,
+          bitrateKbps: aggregateTarget.bitrateKbps,
+          preferredCodecs: effectivePreferredCodecs,
+          audio: aggregateTarget.audio,
+        });
+        if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
+          if (this.#sessions.size === 0) {
+            this.#resetStreamTracking();
+            await this.#helper.stopStream().catch(() => {});
+          }
+          return "cancelled" as const;
+        }
+        session.displayId = started.displayId || session.displayId;
+        session.codec = started.codec;
+        this.#helperStreamDisplayId = session.displayId;
+        this.#activeStreamCodec = started.codec;
+        this.#appliedHelperConfig = {
+          displayId: session.displayId,
+          maxDimension: aggregateTarget.maxDimension,
+          maxFps: aggregateTarget.maxFps,
+          bitrateKbps: aggregateTarget.bitrateKbps,
+          audio: aggregateTarget.audio,
+        };
+        return undefined;
+      });
+      if (startOutcome === "cancelled") {
+        session.udp?.close();
         return;
       }
-      session.displayId = started.displayId || session.displayId;
-      session.codec = started.codec;
-      this.#helperStreamDisplayId = session.displayId;
     } catch (err) {
       session.udp?.close();
       if (!this.#isStartCurrent(deviceId, deviceGen, globalGen)) {
@@ -1439,13 +1625,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (session.udp?.isActive && session.transportMode !== "udp_p2p") {
       session.transportMode = "udp_p2p";
       void this.#reconfigureHelperForActiveSessions(true);
+    } else if (reusedExistingStream) {
+      // Re-sync in case early/late configures or concurrent session state shifted aggregate bounds.
+      void this.#reconfigureHelperForActiveSessions(false);
     }
     this.#sendStateToDevice(deviceId, session, request.requestId, undefined, true);
-    const earlyFrame = this.#takePendingInitialFrame();
+    const earlyFrame = !reusedExistingStream ? this.#takePendingInitialFrame() : undefined;
     if (earlyFrame && earlyFrame.decoded.keyframe && this.#now() - earlyFrame.atMs <= 1_000) {
       this.#deliverFrameToSession(session, earlyFrame.raw, earlyFrame.decoded, this.#now());
-    } else if (hadOtherSessionsOnSameDisplay) {
-      void this.#helper.configureStream({ requestKeyframe: true }).catch(() => {});
     }
     this.#emitStatusChange();
   }
@@ -1608,17 +1795,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     if (requiresHelperUpdate || forceKeyframe || audioChanged) {
-      const anyAudio = [...this.#sessions.values()].some((s) => s.audioEnabled);
-      await this.#helper.configureStream({
-        displayId: session.displayId,
-        maxDimension: session.currentMaxDimension,
-        maxFps: session.currentFps,
-        bitrateKbps: session.currentBitrateKbps,
-        audio: anyAudio,
-        ...(forceKeyframe ? { requestKeyframe: true } : {}),
-      }).catch((err) => {
-        this.#options.log?.(`Failed to configure desktop stream: ${err instanceof Error ? err.message : String(err)}`);
-      });
+      await this.#reconfigureHelperForActiveSessions(forceKeyframe);
     }
 
     this.#sendStateToDevice(deviceId, session, request.requestId, undefined, udpCandidatesUpdated);
@@ -1641,10 +1818,16 @@ export class RemoteDesktopManager implements DesktopMcpController {
       reason: "stopped",
     });
     if (this.#sessions.size === 0) {
-      this.#helperStreamDisplayId = undefined;
+      if (this.#startingStreamCount === 0) {
+        this.#resetStreamTracking();
+      } else {
+        this.#helperStreamDisplayId = undefined;
+        this.#activeStreamCodec = undefined;
+        this.#appliedHelperConfig = undefined;
+      }
       await this.#helper.stopStream().catch(() => {});
     } else {
-      await this.#reconfigureHelperForActiveSessions(false);
+      await this.#reconfigureHelperForActiveSessions(true);
     }
     this.#emitStatusChange();
   }
@@ -1663,7 +1846,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
       // Suppress duplicate back-to-back IDR stacking if a newer IDR (`seq > ack.lastSeq`) is already flying on the wire:
       // a PLI carrying `lastSeq < lastKeyframeSentSeq` within `idrDedupMs` was triggered before that IDR arrived!
-      const idrDedupMs = Math.min(260, Math.max(90, Math.round((session.baselineMinRttMs ?? 45) * 1.5)));
+      const baseDedupMs = Math.min(260, Math.max(90, Math.round((session.baselineMinRttMs ?? 45) * 1.5)));
+      const idrDedupMs = session.pendingE2eeRescueKeyframeSeq !== undefined ? Math.max(baseDedupMs, 550) : baseDedupMs;
       const newerKeyframeInFlight =
         session.lastKeyframeSentSeq !== undefined &&
         ack.lastSeq < session.lastKeyframeSentSeq &&
@@ -1688,19 +1872,26 @@ export class RemoteDesktopManager implements DesktopMcpController {
               ? (isUdp ? 1_200 : 600)
               : (isUdp ? 1_500 : 800);
         const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, rawFloor);
-        const trimmed = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.8));
+        const effectiveBase = this.#effectiveEncoderBitrateKbpsFor(session);
+        const trimmed = Math.max(bitrateFloor, Math.round(effectiveBase * 0.8));
         session.lastCongestedAtMs = now;
         if (trimmed < session.currentBitrateKbps) {
           session.currentBitrateKbps = trimmed;
           session.lastConfiguredBitrateKbps = trimmed;
           session.lastAdaptedAtMs = now;
-          void this.#helper.configureStream({ bitrateKbps: trimmed }).catch(() => {});
+          void this.#reconfigureHelperForActiveSessions(false);
         }
       }
       return;
     }
 
     session.consecutivePliCount = 0;
+    if (
+      session.pendingE2eeRescueKeyframeSeq !== undefined &&
+      ack.lastSeq >= session.pendingE2eeRescueKeyframeSeq
+    ) {
+      session.pendingE2eeRescueKeyframeSeq = undefined;
+    }
     session.udp?.noteFrameAck(ack.lastSeq);
 
     let measuredRttMs: number | undefined;
@@ -1781,8 +1972,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
     let nextFps = session.currentFps;
 
     if (congested && now - session.lastCongestedAtMs >= 1_000) {
-      nextBitrate = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.78));
-      nextFps = Math.max(fpsFloor, Math.round(session.currentFps * 0.8));
+      const effectiveBitrate = this.#effectiveEncoderBitrateKbpsFor(session);
+      const effectiveFps = this.#effectiveEncoderFpsFor(session);
+      nextBitrate = Math.max(bitrateFloor, Math.round(effectiveBitrate * 0.78));
+      nextFps = Math.max(fpsFloor, Math.round(effectiveFps * 0.8));
       session.lastCongestedAtMs = now;
     } else if (!congested && clear && !inIdleHold && now - session.lastAdaptedAtMs >= (isDirect ? 350 : 400)) {
       if (session.currentBitrateKbps < session.ceilingProfile.bitrateKbps) {
@@ -1812,10 +2005,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (hitBoundary || relBitrateDiff >= 0.12 || Math.abs(nextFps - session.lastConfiguredFps) >= 2) {
         session.lastConfiguredBitrateKbps = nextBitrate;
         session.lastConfiguredFps = nextFps;
-        void this.#helper.configureStream({
-          bitrateKbps: nextBitrate,
-          maxFps: nextFps,
-        }).catch(() => {});
+        void this.#reconfigureHelperForActiveSessions(false);
       }
       if (fpsChanged) {
         this.#sendStateToDevice(session.deviceId, session);
@@ -2051,16 +2241,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   #handleHelperFrame(rawOrbdFrame: Uint8Array, decoded: RemoteDesktopMediaFrame): void {
     if (this.#closed) return;
+    const normalized = this.#normalizeHelperFrame(rawOrbdFrame, decoded);
     const now = this.#now();
     if (this.#sessions.size === 0) {
-      if (this.#startingStreamCount > 0 && decoded.keyframe) {
-        this.#pendingInitialFrame = { raw: rawOrbdFrame, decoded, atMs: now };
+      if (this.#startingStreamCount > 0 && normalized.decoded.keyframe) {
+        this.#pendingInitialFrame = { raw: normalized.raw, decoded: normalized.decoded, atMs: now };
       }
       return;
     }
 
     for (const session of this.#sessions.values()) {
-      this.#deliverFrameToSession(session, rawOrbdFrame, decoded, now);
+      this.#deliverFrameToSession(session, normalized.raw, normalized.decoded, now);
     }
   }
 
@@ -2097,12 +2288,15 @@ export class RemoteDesktopManager implements DesktopMcpController {
     let creditAvailable = this.#hasFlightCredit(session, rawOrbdFrame.byteLength, now);
     const isH264Delta = decoded.codec === "h264" && !decoded.keyframe;
 
-    // Never block a needed recovery IDR keyframe behind stale un-ACKed frames whose ACKs were lost!
+    // Never block a needed recovery IDR keyframe behind pre-drop frames of a superseded broken GOP
+    // or behind stale un-ACKed frames whose ACKs were lost!
     if (!creditAvailable && decoded.keyframe && session.needsKeyframe && session.inFlightFrames.length > 0) {
       const newestSentAt = session.inFlightFrames[session.inFlightFrames.length - 1]!.sentAtMs;
       const recoveryGraceMs = Math.max(200, Math.round((session.baselineMinRttMs ?? 50) * 2.5));
       if (now - newestSentAt >= recoveryGraceMs) {
         session.inFlightFrames.length = 0;
+        creditAvailable = true;
+      } else if (session.inFlightFrames.length < this.#maxInFlightFor(session)) {
         creditAvailable = true;
       }
     }
@@ -2124,27 +2318,42 @@ export class RemoteDesktopManager implements DesktopMcpController {
       return;
     }
 
+    if (
+      session.pendingE2eeRescueKeyframeSeq !== undefined &&
+      now - (session.lastKeyframeSentAtMs ?? 0) > REMOTE_DESKTOP_IN_FLIGHT_STALE_MS
+    ) {
+      session.pendingE2eeRescueKeyframeSeq = undefined;
+    }
+
     // Path 1: Authenticated UDP P2P direct media transport.
     // Rescue rule: if the client has sent >= 2 consecutive PLIs without decoding a frame (e.g. a NAT router
     // keeps dropping chunks of a 200-chunk 2.5K UDP IDR micro-burst), deliver this recovery IDR keyframe over
-    // lossless E2EE ArtifactChunkFrame when bulk credit permits while keeping 60fps P-frames on UDP P2P!
+    // lossless E2EE ArtifactChunkFrame when bulk credit permits — AND keep follow-up delta P-frames ordered behind
+    // that E2EE rescue IDR until the client ACKs it so fast UDP P-frames never overtake the TCP IDR and cause the
+    // client decoder to discard the rescue IDR as `seq <= lastProcessedSeq`!
     const rescueKeyframeViaE2ee =
       decoded.keyframe &&
       session.transportMode === "udp_p2p" &&
       session.consecutivePliCount >= 2 &&
       Boolean(this.#transport?.canSendBulk(session.deviceId, rawOrbdFrame.byteLength + 96));
 
-    if (!rescueKeyframeViaE2ee && session.transportMode === "udp_p2p" && session.udp?.isActive) {
+    const awaitingE2eeRescueIdrAck =
+      session.transportMode === "udp_p2p" &&
+      session.pendingE2eeRescueKeyframeSeq !== undefined &&
+      !decoded.keyframe;
+
+    if (!rescueKeyframeViaE2ee && !awaitingE2eeRescueIdrAck && session.transportMode === "udp_p2p" && session.udp?.isActive) {
       if (
         session.udp.sendMediaFrame(decoded.seq, rawOrbdFrame, {
           keyframe: decoded.keyframe,
-          targetBitrateKbps: session.currentBitrateKbps,
+          targetBitrateKbps: this.#effectiveEncoderBitrateKbpsFor(session),
         })
       ) {
         session.needsKeyframe = false;
         if (decoded.keyframe) {
           session.lastKeyframeSentSeq = decoded.seq;
           session.lastKeyframeSentAtMs = now;
+          session.pendingE2eeRescueKeyframeSeq = undefined;
         }
         session.sentFrames += 1;
         this.#noteDeliveredFrameActivity(session, rawOrbdFrame.byteLength, decoded.keyframe, now);
@@ -2192,6 +2401,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
     if (decoded.keyframe) {
       session.lastKeyframeSentSeq = decoded.seq;
       session.lastKeyframeSentAtMs = now;
+      if (rescueKeyframeViaE2ee) {
+        session.pendingE2eeRescueKeyframeSeq = decoded.seq;
+      }
     }
     session.sentFrames += 1;
     this.#noteDeliveredFrameActivity(session, rawOrbdFrame.byteLength, decoded.keyframe, now);
@@ -2226,13 +2438,14 @@ export class RemoteDesktopManager implements DesktopMcpController {
     for (const entry of session.inFlightFrames) inFlightBytes += entry.bytes;
     if (inFlightBytes > this.#maxInFlightBytesFor(session) * fillRatio) {
       const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, isUdp ? 1_500 : 800);
-      const trimmed = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.82));
+      const effectiveBase = this.#effectiveEncoderBitrateKbpsFor(session);
+      const trimmed = Math.max(bitrateFloor, Math.round(effectiveBase * 0.82));
       if (trimmed < session.currentBitrateKbps) {
         session.currentBitrateKbps = trimmed;
         session.lastConfiguredBitrateKbps = trimmed;
         session.lastCongestedAtMs = now;
         session.lastAdaptedAtMs = now;
-        void this.#helper.configureStream({ bitrateKbps: trimmed }).catch(() => {});
+        void this.#reconfigureHelperForActiveSessions(false);
       }
     }
   }
@@ -2262,22 +2475,37 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
   async #reconfigureHelperForActiveSessions(requestKeyframe: boolean): Promise<void> {
     if (this.#sessions.size === 0) return;
-    let maxDimension = 0;
-    let maxFps = 0;
-    let bitrateKbps = 0;
-    let anyAudio = false;
-    for (const s of this.#sessions.values()) {
-      maxDimension = Math.max(maxDimension, s.currentMaxDimension);
-      maxFps = Math.max(maxFps, s.currentFps);
-      bitrateKbps = Math.max(bitrateKbps, s.currentBitrateKbps);
-      if (s.audioEnabled) anyAudio = true;
+    const agg = this.#computeAggregateStreamConfig();
+    const displayId = agg.displayId ?? this.#helperStreamDisplayId;
+    const prev = this.#appliedHelperConfig;
+    const configChanged =
+      !prev ||
+      (displayId !== undefined && prev.displayId !== displayId) ||
+      prev.maxDimension !== agg.maxDimension ||
+      prev.maxFps !== agg.maxFps ||
+      prev.bitrateKbps !== agg.bitrateKbps ||
+      prev.audio !== agg.audio;
+
+    if (!configChanged && !requestKeyframe) {
+      return;
     }
+
+    if (displayId !== undefined) {
+      this.#appliedHelperConfig = {
+        displayId,
+        maxDimension: agg.maxDimension,
+        maxFps: agg.maxFps,
+        bitrateKbps: agg.bitrateKbps,
+        audio: agg.audio,
+      };
+    }
+
     await this.#helper.configureStream({
-      ...(this.#helperStreamDisplayId ? { displayId: this.#helperStreamDisplayId } : {}),
-      maxDimension,
-      maxFps,
-      bitrateKbps,
-      audio: anyAudio,
+      ...(displayId ? { displayId } : {}),
+      maxDimension: agg.maxDimension,
+      maxFps: agg.maxFps,
+      bitrateKbps: agg.bitrateKbps,
+      audio: agg.audio,
       ...(requestKeyframe ? { requestKeyframe: true } : {}),
     }).catch(() => {});
   }
@@ -2316,7 +2544,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
     const active = [...this.#sessions.values()];
     this.#sessions.clear();
-    this.#helperStreamDisplayId = undefined;
+    this.#resetStreamTracking();
     const safeError = reason.slice(0, 512);
     for (const session of active) {
       session.udp?.close();
@@ -2379,8 +2607,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
         controlEnabled: session.controlEnabled,
         audioEnabled: session.audioEnabled,
         transportMode: session.transportMode,
-        targetBitrateKbps: session.currentBitrateKbps,
-        targetFps: session.currentFps,
+        targetBitrateKbps: this.#effectiveEncoderBitrateKbpsFor(session),
+        targetFps: this.#effectiveEncoderFpsFor(session),
       } : {}),
       ...(includeUdpOffer && session?.udp ? { udpOffer: session.udp.offer } : {}),
       ...(error ? { error: error.slice(0, 512) } : {}),

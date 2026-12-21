@@ -1065,6 +1065,13 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
     const deletedPorts: number[] = [];
     const addedMappings: Array<{ ext: number; int: number; client: string }> = [];
     const svc = ["urn", "schemas-upnp-org", "service", "WANIPConnection", "1"].join(":");
+    const activeSiblingTransport = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      enableIpv6: false,
+      stunServers: false,
+      natPmpGateway: false,
+    });
+    const siblingPort = activeSiblingTransport.boundPort;
 
     const httpSrv = createServer((req, res) => {
       if (req.method === "GET" && req.url === "/igd.xml") {
@@ -1081,6 +1088,8 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
         if (action.includes("GetGenericPortMappingEntry")) {
           if (body.includes("<NewPortMappingIndex>0</NewPortMappingIndex>")) {
             res.end(`<s:Envelope><s:Body><u:GetGenericPortMappingEntryResponse><NewExternalPort>51999</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>51999</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewPortMappingDescription>OrbisRD</NewPortMappingDescription></u:GetGenericPortMappingEntryResponse></s:Body></s:Envelope>`);
+          } else if (body.includes("<NewPortMappingIndex>1</NewPortMappingIndex>")) {
+            res.end(`<s:Envelope><s:Body><u:GetGenericPortMappingEntryResponse><NewExternalPort>${siblingPort}</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>${siblingPort}</NewInternalPort><NewInternalClient>127.0.0.1</NewInternalClient><NewPortMappingDescription>OrbisRD</NewPortMappingDescription></u:GetGenericPortMappingEntryResponse></s:Body></s:Envelope>`);
           } else {
             res.statusCode = 500;
             res.end("");
@@ -1133,11 +1142,13 @@ describe("China ISP & University Campus Network P2P NAT/Firewall Matrix Lab (8 R
       expect(mapped?.externalAddress).toBe("218.194.46.222");
       expect(mapped?.mappedPort).toBe(54001);
       expect(deletedPorts).toContain(51999); // stale OrbisRD reaped!
+      expect(deletedPorts).not.toContain(siblingPort); // active sibling phone session preserved!
       expect(addedMappings).toEqual([{ ext: 54001, int: 54001, client: "127.0.0.1" }]);
 
       await mapped?.cleanup();
       expect(deletedPorts).toContain(54001); // active mapping deleted cleanly on close!
     } finally {
+      activeSiblingTransport.close();
       ssdpSock.close();
       await new Promise<void>((r) => httpSrv.close(() => r()));
     }
