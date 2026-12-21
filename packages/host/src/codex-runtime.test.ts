@@ -716,6 +716,41 @@ describe("Codex recoverable source checkpoints", () => {
     expect(h.runtime.activeThreadIds()).toEqual([]);
   });
 
+  // read_session may span a published text patch. A commit in that same patch or a
+  // rollback must still invalidate the old RPC snapshot, even if a delta comes last.
+  it.each(["delta", "commit", "revert"])("guards Bot history during a live reply (%s)", async change => {
+    vi.useFakeTimers();
+    const h = makeHarness({ sourceCoalesceMs: 100 });
+    const threadId = "th-1", turnId = "t";
+    const target = { sessionId: threadId, cwd: "D:/repo" };
+    try {
+      await activate(h);
+      h.notify("turn/started", { threadId, turn: { id: turnId, startedAt: 1 } });
+      h.notify("item/started", { threadId, turnId, item: agent("answer", "") });
+      await vi.advanceTimersByTimeAsync(100);
+      h.events.length = 0;
+      const pending = h.runtime.readTranscript(target, 10);
+      h.resolveNext({ thread: { id: threadId, cwd: target.cwd } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.historyReads).toHaveBeenCalledTimes(1);
+      if (change === "commit") h.notify("item/completed", { threadId, turnId, item: agent("answer", "done") });
+      h.notify("item/agentMessage/delta", { threadId, turnId, itemId: change === "commit" ? "next" : "answer", delta: "x" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.events.filter(e => e.type === "session.patch")).toHaveLength(1);
+      if (change === "revert") h.notify("thread/reverted", { threadId });
+      h.resolveNext({ data: [
+        { id: turnId, status: "inProgress", items: [{ type: "userMessage", content: [{ type: "text", text: "current" }] }] },
+        { id: "prev", status: "completed", items: [agent("prev-answer", "previous")] },
+      ] });
+      expect(await pending).toMatchObject(change === "delta" ? {
+        availability: "verified", messages: [{ role: "assistant", text: "previous" }, { role: "user", text: "current" }],
+      } : { availability: "unavailable", messages: [] });
+    } finally {
+      h.server.onExit?.(0);
+      vi.useRealTimers();
+    }
+  });
+
   it("coalesces burst live updates and flushes the exact source version before sync", async () => {
     vi.useFakeTimers();
     const h = makeHarness({ sourceCoalesceMs: 100 });
