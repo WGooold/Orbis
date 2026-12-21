@@ -379,7 +379,7 @@ describe("Local Agent Desktop Control MCP (stdio + loopback HTTP + ExtensionMana
 
     const codexToml = await readFile(join(codexDir, "config.toml"), "utf8");
     expect(codexToml).toContain("[mcp_servers.orbis-desktop]");
-    expect(codexToml).toContain(res.shimPath);
+    expect(codexToml).toContain(res.shimPath.replace(/\\/gu, "\\\\"));
 
     const claudeJson = JSON.parse(await readFile(claudeMcpPath, "utf8"));
     expect(claudeJson.mcpServers[LOCAL_DESKTOP_MCP_SERVER_ID].command).toBe(res.shimPath);

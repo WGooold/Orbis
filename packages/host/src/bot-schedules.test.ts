@@ -445,7 +445,7 @@ describe("BotSchedulesManager (ADR-0118 BOT-SCHED-02 / 03 / 04)", () => {
       timezone: "UTC",
       actionKind: "foreman",
       prompt: "inspect dirty file",
-      precheckCommand: `test -f "${flagFile}"`,
+      precheckCommand: `"${process.execPath}" -e "process.exit(require('node:fs').existsSync('dirty.flag') ? 0 : 1)"`,
     });
 
     // 09:00Z: flagFile absent -> precheck exits 1 -> skipped_precheck, 0 foreman calls, consecutiveFailures stays 0
@@ -512,7 +512,7 @@ describe("BotSchedulesManager (ADR-0118 BOT-SCHED-02 / 03 / 04)", () => {
       preset: "hourly",
       minute: 0,
       actionKind: "command",
-      command: 'echo "script boom" >&2; exit 7',
+      command: `"${process.execPath}" -e "process.stderr.write('script boom\\n'); process.exit(7)"`,
       notifyOnFailure: true,
     });
     const cmdRun = await mgr.runNow(cmdSched.id);
@@ -672,7 +672,7 @@ describe("BotSchedulesManager (ADR-0118 BOT-SCHED-02 / 03 / 04)", () => {
       minute: 30,
       timezone: "UTC",
       actionKind: "command",
-      command: "sleep 30",
+      command: `"${process.execPath}" -e "setTimeout(()=>{},30000)"`,
       timeoutSeconds: 5,
       notifyOnFailure: false,
     });

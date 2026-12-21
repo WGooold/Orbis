@@ -849,6 +849,7 @@ describe("host end-to-end over relay", () => {
     expect(await submit("deny", ["accept"])).toMatchObject({ response: { kind: "cancel" } });
     expect(await submit("approve", ["reject", "other", "accept"])).toMatchObject({ response: { kind: "select", value: "accept" } });
     expect(await submit("approve", ["deny", "other"])).toMatchObject({ response: { kind: "select", value: "other" } });
+    await bot.dispose();
   });
 
   it("persists Android version reports received only through the encrypted device channel", async () => {
@@ -1065,7 +1066,7 @@ describe("host end-to-end over relay", () => {
     await host?.stop();
     await proxy?.close();
     await relay?.close();
-    if (stateDir !== undefined) await rm(stateDir, { recursive: true, force: true });
+    if (stateDir !== undefined) await rm(stateDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     relay = undefined;
     host = undefined;
     device = undefined;

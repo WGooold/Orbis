@@ -628,10 +628,12 @@ describe("bot-connectors security primitives (ADR-0116)", () => {
         }),
       ]);
 
-      const fileStat = await stat(vault.filePath);
-      expect(fileStat.mode & 0o777).toBe(0o600);
-      const dirStat = await stat(botHomeDir);
-      expect(dirStat.mode & 0o777).toBe(0o700);
+      if (process.platform !== "win32") {
+        const fileStat = await stat(vault.filePath);
+        expect(fileStat.mode & 0o777).toBe(0o600);
+        const dirStat = await stat(botHomeDir);
+        expect(dirStat.mode & 0o777).toBe(0o700);
+      }
 
       const feishuSecrets = await vault.get("feishu-main");
       expect(feishuSecrets).toEqual({ appSecret: "feishu_secret_abc123" });

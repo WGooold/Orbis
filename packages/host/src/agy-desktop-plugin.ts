@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve, win32 } from "node:path";
+import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
@@ -117,10 +117,10 @@ export function inferAppPathFromAgentApiWrapper(wrapperContent: string): string 
   // 3. Linux bundle wrapper: exec "/.../resources/bin/language_server" agentapi "$@"
   const linuxMatch = /["']?([^"'\r\n]+?)[\\/]resources[\\/]bin[\\/]language_server(?:\b|["'])/iu.exec(wrapperContent);
   if (linuxMatch?.[1]) {
-    const root = linuxMatch[1].trim();
-    if (existsSync(join(root, "antigravity"))) return join(root, "antigravity");
-    if (existsSync(join(root, "Antigravity"))) return join(root, "Antigravity");
-    return join(root, "antigravity");
+    const root = linuxMatch[1].trim().replace(/\\/gu, "/");
+    if (existsSync(posix.join(root, "antigravity"))) return posix.join(root, "antigravity");
+    if (existsSync(posix.join(root, "Antigravity"))) return posix.join(root, "Antigravity");
+    return posix.join(root, "antigravity");
   }
   return undefined;
 }

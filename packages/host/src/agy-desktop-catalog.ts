@@ -80,13 +80,21 @@ export function decodeAgyWorkspaceUri(uriOrPath: string): string | undefined {
   const trimmed = uriOrPath.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith("file://")) {
+    let normalizedUri = trimmed;
+    // Antigravity on Windows can percent-encode drive colons (e.g. file:///c%3A/Users/...).
+    normalizedUri = normalizedUri.replace(/^file:\/\/\/([a-zA-Z])%3[aA]\//u, "file:///$1:/");
     try {
-      let normalizedUri = trimmed;
-      // Antigravity on Windows can percent-encode drive colons (e.g. file:///c%3A/Users/...).
-      normalizedUri = normalizedUri.replace(/^file:\/\/\/([a-zA-Z])%3[aA]\//u, "file:///$1:/");
       const converted = fileURLToPath(normalizedUri);
       if (isAbsolute(converted)) return resolve(converted);
     } catch {
+      try {
+        const parsedUrl = new URL(normalizedUri);
+        if (parsedUrl.protocol === "file:" && parsedUrl.pathname.startsWith("/")) {
+          return decodeURIComponent(parsedUrl.pathname);
+        }
+      } catch {
+        return undefined;
+      }
       return undefined;
     }
   }

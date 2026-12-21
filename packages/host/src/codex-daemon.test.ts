@@ -479,7 +479,7 @@ describe("CodexAppServer owned 模式启动", () => {
       spawnImpl: (command, _args, options) =>
         spawn(command, ["-e", script], options ?? { stdio: ["pipe", "pipe", "pipe"] }),
     });
-    await expect(server.request("hang", {})).rejects.toThrow(/^codex app-server 已退出（code=signal）$/);
+    await expect(server.request("hang", {})).rejects.toThrow(/^codex app-server 已退出（code=(?:signal|1)）$/);
   });
 
   it("redacts JSON/TOML/URL/prefix credentials without mangling TOML unexpected-token syntax errors", () => {

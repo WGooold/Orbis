@@ -312,11 +312,10 @@ describe("Antigravity Desktop integration (ADR-0121)", () => {
     await mkdir(parentBrainDir, { recursive: true });
     await mkdir(childBrainDir, { recursive: true });
 
-    const fakeAgentApi = join(binDir, "agentapi");
+    const fakeAgentApiJs = join(binDir, "agentapi.cjs");
     await writeFile(
-      fakeAgentApi,
-      `#!/usr/bin/env node
-const fs = require("node:fs");
+      fakeAgentApiJs,
+      `const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + "\\n");
 if (args[0] === "new-conversation") {
@@ -327,7 +326,21 @@ if (args[0] === "new-conversation") {
 `,
       { mode: 0o755 },
     );
-    await chmod(fakeAgentApi, 0o755);
+    const fakeAgentApi = process.platform === "win32" ? join(binDir, "agentapi.cmd") : join(binDir, "agentapi");
+    if (process.platform === "win32") {
+      await writeFile(
+        fakeAgentApi,
+        `@echo off\r\n"${process.execPath}" "${fakeAgentApiJs}" %*\r\n`,
+        "utf8",
+      );
+    } else {
+      await writeFile(
+        fakeAgentApi,
+        `#!${process.execPath}\nrequire(${JSON.stringify(fakeAgentApiJs)});\n`,
+        { mode: 0o755 },
+      );
+      await chmod(fakeAgentApi, 0o755);
+    }
 
     const events: RuntimeEvent[] = [];
     let remoteConnected = true;
@@ -612,12 +625,29 @@ if (args[0] === "new-conversation") {
     const repeatInstall = await installOrUpdateAgyDesktopPlugin(paths);
     expect(repeatInstall.freshlyEnabled).toBe(false);
 
-    // Simulate macOS Finder/Dock launch where `node` is NOT in PATH (`/usr/bin:/bin` only).
-    const runHookSh = join(paths.pluginDir, "scripts", "run-hook.sh");
+    // Simulate GUI launch where `node` is NOT in PATH (relying on runtime/host-node-path.txt).
     const out = await new Promise<string>((resolveOut, rejectOut) => {
-      const child = spawn("/bin/sh", [runHookSh], {
-        env: { PATH: "/usr/bin:/bin", HOME: root, ORBIS_AGY_BRIDGE_ENDPOINT: paths.endpointFile },
+      const isWin = process.platform === "win32";
+      const runnerCmd = isWin ? (process.env.ComSpec || "cmd.exe") : "/bin/sh";
+      const runnerArgs = isWin
+        ? ["/d", "/s", "/c", join(paths.pluginDir, "scripts", "run-hook.cmd")]
+        : [join(paths.pluginDir, "scripts", "run-hook.sh")];
+      const minimalEnv: NodeJS.ProcessEnv = isWin
+        ? {
+            SystemRoot: process.env.SystemRoot || "C:\\Windows",
+            WINDIR: process.env.WINDIR || "C:\\Windows",
+            ComSpec: process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe",
+            PATHEXT: process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD",
+            PATH: `${process.env.SystemRoot || "C:\\Windows"}\\System32`,
+            USERPROFILE: root,
+            HOME: root,
+            ORBIS_AGY_BRIDGE_ENDPOINT: paths.endpointFile,
+          }
+        : { PATH: "/usr/bin:/bin", HOME: root, ORBIS_AGY_BRIDGE_ENDPOINT: paths.endpointFile };
+      const child = spawn(runnerCmd, runnerArgs, {
+        env: minimalEnv,
         stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
       });
       let stdout = "";
       let stderr = "";

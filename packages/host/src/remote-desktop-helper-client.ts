@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, posix, win32 } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
@@ -463,9 +463,14 @@ export function resolveDesktopHelperExecutable(options: ResolveDesktopHelperOpti
   const moduleDir = options.moduleDir ?? dirname(fileURLToPath(import.meta.url));
   const exists = options.exists ?? existsSync;
 
+  const pathImpl = osPlatform === "win32" && (/^[a-zA-Z]:[\\/]/u.test(execPath) || execPath.includes("\\"))
+    ? win32
+    : posix;
+
   const envOverride = env.ORBIS_DESKTOP_HELPER_PATH?.trim();
   if (envOverride) {
-    const resolvedOverride = resolve(envOverride);
+    const ovImpl = /^[a-zA-Z]:[\\/]/u.test(envOverride) || envOverride.includes("\\") ? win32 : pathImpl;
+    const resolvedOverride = ovImpl.resolve(envOverride);
     if (exists(resolvedOverride)) return resolvedOverride;
     return undefined;
   }
@@ -473,7 +478,7 @@ export function resolveDesktopHelperExecutable(options: ResolveDesktopHelperOpti
   const candidates: string[] = [];
   const addCandidate = (p: string | undefined) => {
     if (!p) return;
-    const resolved = resolve(p);
+    const resolved = pathImpl.resolve(p);
     if (!candidates.includes(resolved)) candidates.push(resolved);
   };
 
@@ -481,44 +486,46 @@ export function resolveDesktopHelperExecutable(options: ResolveDesktopHelperOpti
     for (const source of [execPath, moduleDir, process.argv[1] ?? ""]) {
       const appBundle = extractMacAppBundleRoot(source);
       if (appBundle) {
-        addCandidate(join(appBundle, "Contents", "MacOS", "orbis-desktop-helper"));
-        addCandidate(join(appBundle, "Contents", "Helpers", "orbis-desktop-helper"));
-        addCandidate(join(appBundle, "Contents", "Resources", "orbis-desktop-helper"));
+        addCandidate(posix.join(appBundle, "Contents", "MacOS", "orbis-desktop-helper"));
+        addCandidate(posix.join(appBundle, "Contents", "Helpers", "orbis-desktop-helper"));
+        addCandidate(posix.join(appBundle, "Contents", "Resources", "orbis-desktop-helper"));
       }
     }
     if (env.ORBIS_HOST_DIR?.trim()) {
-      addCandidate(join(env.ORBIS_HOST_DIR.trim(), "orbis-desktop-helper"));
+      addCandidate(posix.join(env.ORBIS_HOST_DIR.trim(), "orbis-desktop-helper"));
     }
-    addCandidate(join(dirname(execPath), "orbis-desktop-helper"));
-    addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "orbis-desktop-helper"));
-    addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "helper-bin", "orbis-desktop-helper"));
+    addCandidate(posix.join(posix.dirname(execPath), "orbis-desktop-helper"));
+    addCandidate(pathImpl.join(moduleDir, "..", "..", "windows-host", "build", "orbis-desktop-helper"));
+    addCandidate(pathImpl.join(moduleDir, "..", "..", "windows-host", "build", "helper-bin", "orbis-desktop-helper"));
     addCandidate(
-      join(moduleDir, "..", "..", "windows-host", "build", "OrbisHost.app", "Contents", "MacOS", "orbis-desktop-helper"),
+      pathImpl.join(moduleDir, "..", "..", "windows-host", "build", "OrbisHost.app", "Contents", "MacOS", "orbis-desktop-helper"),
     );
     addCandidate(
-      join(moduleDir, "..", "..", "windows-host", "build", "Orbis Host.app", "Contents", "MacOS", "orbis-desktop-helper"),
+      pathImpl.join(moduleDir, "..", "..", "windows-host", "build", "Orbis Host.app", "Contents", "MacOS", "orbis-desktop-helper"),
     );
-    addCandidate(join(moduleDir, "..", "..", "windows-host", "macos", "build", "orbis-desktop-helper"));
+    addCandidate(pathImpl.join(moduleDir, "..", "..", "windows-host", "macos", "build", "orbis-desktop-helper"));
   } else if (osPlatform === "win32") {
     if (env.ORBIS_HOST_DIR?.trim()) {
-      addCandidate(join(env.ORBIS_HOST_DIR.trim(), "orbis-desktop-helper.exe"));
+      addCandidate(pathImpl.join(env.ORBIS_HOST_DIR.trim(), "orbis-desktop-helper.exe"));
     }
-    addCandidate(join(dirname(execPath), "orbis-desktop-helper.exe"));
-    addCandidate(join(dirname(execPath), "..", "..", "orbis-desktop-helper.exe"));
+    addCandidate(pathImpl.join(pathImpl.dirname(execPath), "orbis-desktop-helper.exe"));
+    addCandidate(pathImpl.join(pathImpl.dirname(execPath), "..", "..", "orbis-desktop-helper.exe"));
     if (process.argv[1]) {
-      addCandidate(join(dirname(process.argv[1]), "orbis-desktop-helper.exe"));
-      addCandidate(join(dirname(process.argv[1]), "..", "orbis-desktop-helper.exe"));
+      const argImpl = /^[a-zA-Z]:[\\/]/u.test(process.argv[1]) || process.argv[1].includes("\\") ? win32 : pathImpl;
+      addCandidate(argImpl.join(argImpl.dirname(process.argv[1]), "orbis-desktop-helper.exe"));
+      addCandidate(argImpl.join(argImpl.dirname(process.argv[1]), "..", "orbis-desktop-helper.exe"));
     }
-    addCandidate(join(moduleDir, "..", "..", "orbis-desktop-helper.exe"));
-    addCandidate(join(moduleDir, "..", "..", "..", "orbis-desktop-helper.exe"));
-    addCandidate(join(moduleDir, "..", "..", "..", "..", "orbis-desktop-helper.exe"));
-    addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "Release", "orbis-desktop-helper.exe"));
-    addCandidate(join(moduleDir, "..", "..", "windows-host", "build", "orbis-desktop-helper.exe"));
+    const modImpl = /^[a-zA-Z]:[\\/]/u.test(moduleDir) || moduleDir.includes("\\") ? win32 : pathImpl;
+    addCandidate(modImpl.join(moduleDir, "..", "..", "orbis-desktop-helper.exe"));
+    addCandidate(modImpl.join(moduleDir, "..", "..", "..", "orbis-desktop-helper.exe"));
+    addCandidate(modImpl.join(moduleDir, "..", "..", "..", "..", "orbis-desktop-helper.exe"));
+    addCandidate(modImpl.join(moduleDir, "..", "..", "windows-host", "build", "Release", "orbis-desktop-helper.exe"));
+    addCandidate(modImpl.join(moduleDir, "..", "..", "windows-host", "build", "orbis-desktop-helper.exe"));
   } else {
     if (env.ORBIS_HOST_DIR?.trim()) {
-      addCandidate(join(env.ORBIS_HOST_DIR.trim(), "orbis-desktop-helper"));
+      addCandidate(posix.join(env.ORBIS_HOST_DIR.trim(), "orbis-desktop-helper"));
     }
-    addCandidate(join(dirname(execPath), "orbis-desktop-helper"));
+    addCandidate(posix.join(posix.dirname(execPath), "orbis-desktop-helper"));
     addCandidate("/usr/local/bin/orbis-desktop-helper");
     addCandidate("/usr/bin/orbis-desktop-helper");
   }

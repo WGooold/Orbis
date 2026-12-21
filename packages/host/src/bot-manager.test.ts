@@ -411,7 +411,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
     const live = [{ agentKind: "claude" as const, runtimeId: "external", sessionId: "ordinary", cwd, status: "running", title: "external" }];
     manager.attachHost({ availableAgents: () => ["claude", "codex"], listSessions: async () => live,
       workerLaunchOptions: async () => ({ binding: "provider", models: [], defaults: {}, permissions: [
-        { id: "mode", label: "mode", options: [{ value: "plan", label: "plan" }] }] }),
+        { id: "mode", label: "mode", options: [{ value: "plan", label: "plan" }, { value: "acceptEdits", label: "acceptEdits" }] }] }),
       activateSession: async launch => {
         launches.push(launch);
         const n = launches.length;
@@ -437,7 +437,7 @@ describe("BotManager v2 (ADR-0107 Pure Pi Core In-Process Foreman)", () => {
       const launch = { ...job, launchPermissions: [{ settingId: "mode", value: "plan" }] };
       expect(await call("options", "worker_launch_options", { agentKind: "claude", repoPath: cwd })).toContain("plan");
       expect(await call("options", "worker_launch_options", { agentKind: "claude", repoPath: cwd }, true)).toContain("plan");
-      await call("owner", "dispatch_worker", { ...launch, readOnly: true });
+      await call("owner", "dispatch_worker", { ...job, readOnly: true, launchPermissions: [{ settingId: "mode", value: "acceptEdits" }] });
       await call("owner", "dispatch_worker", { ...launch, launchPermissions: [{ settingId: "mode", value: "absent" }] });
       expect(launches).toHaveLength(0);
       await call("worker event", "dispatch_worker", launch, true);

@@ -2896,7 +2896,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
           timezone: "Asia/Shanghai",
           actionKind: "foreman",
           prompt: "检查项目未提交改动与测试状态",
-          precheckCommand: "test -d .",
+          precheckCommand: `"${process.execPath}" -e "process.exit(0)"`,
         }),
       ]),
       fauxAssistantMessage([fauxToolCall("schedule_list", {})]),
@@ -2956,8 +2956,8 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         minute: 15,
         timezone: "UTC",
         actionKind: "command",
-        command: `printf "scheduled-ok" > "${markerFile}"`,
-        precheckCommand: "exit 1", // Scheduled runs would skip, but manual run_schedule_now MUST bypass precheck!
+        command: `"${process.execPath}" -e "require('node:fs').writeFileSync('ran-from-wire.txt', 'scheduled-ok')"`,
+        precheckCommand: `"${process.execPath}" -e "process.exit(1)"`, // Scheduled runs would skip, but manual run_schedule_now MUST bypass precheck!
       },
     });
     const upsertedRes = RelayToDeviceMessageSchema.parse(

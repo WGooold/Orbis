@@ -1686,7 +1686,7 @@ struct SharedWorkspaceSheetView: View {
         return list
     }
 
-    var body: some View {
+    private var mainContentStack: some View {
         ZStack(alignment: .bottom) {
             palette.base.ignoresSafeArea()
             if !isDockedSplit {
@@ -1721,62 +1721,76 @@ struct SharedWorkspaceSheetView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
             }
         }
-        .onAppear {
-            lastObservedWorking = isAgentWorking
-            lastObservedMessageCount = connection.messages.count
-            SharedWorkspaceFavoritesStore.resetOnceForPreviewIfNeeded(hostId: hostIdentityKey)
-            favoritePaths = SharedWorkspaceFavoritesStore.load(hostId: hostIdentityKey)
-            if connection.sharedWorkspaceRoots.isEmpty {
-                connection.refreshSharedWorkspaceRoots()
-            }
-            if connection.sharedWorkspaceCurrentPath.isEmpty && !connection.sharedWorkspaceLoading && connection.sharedWorkspacePreviewFile == nil {
-                let target = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-                connection.listSharedWorkspace(path: target)
-            }
-            if let notice = connection.sharedWorkspaceNotice {
-                showTransientFeedback(notice)
-                connection.clearSharedWorkspaceNotice()
-            }
+    }
+
+    @ViewBuilder
+    private var dependencyBottomSheetContent: some View {
+        if let file = connection.sharedWorkspacePreviewFile {
+            let currentDeps = connection.sharedWorkspaceDependenciesPath == file.path ? connection.sharedWorkspaceDependencies : []
+            let totalBytes = connection.sharedWorkspaceDependenciesPath == file.path ? connection.sharedWorkspaceDependenciesTotalBytes : 0
+            let onStandaloneHTML: (() -> Void)? = file.previewKind == "html" ? {
+                exportWorkspaceBundle(file: file, deps: currentDeps, asStandaloneHTML: true)
+            } : nil
+            let onZip: (() -> Void)? = (file.previewKind == "html" || file.isMarkdown) ? {
+                exportWorkspaceBundle(file: file, deps: currentDeps, asStandaloneHTML: false)
+            } : nil
+            WorkspaceDependencySheetView(
+                file: file,
+                dependencies: currentDeps,
+                totalBytes: totalBytes,
+                loading: connection.sharedWorkspaceDependenciesLoading,
+                cachedPaths: connection.sharedWorkspaceCachedPaths,
+                exporting: exportingDepsBundle,
+                transfers: transfers,
+                accent: accent,
+                onLoadAll: {
+                    dependencySheetOpen = false
+                    loadAllDependencies(deps: currentDeps)
+                },
+                onDownloadFileAndDeps: {
+                    dependencySheetOpen = false
+                    downloadFileAndDependencies(file: file, deps: currentDeps)
+                },
+                onExportStandaloneHTML: onStandaloneHTML,
+                onExportZip: onZip,
+                onOpenDependency: { dep in
+                    dependencySheetOpen = false
+                    navigateFromPreview(fromPath: file.path, toPath: dep.path)
+                },
+                onClose: { dependencySheetOpen = false }
+            )
+            .orbisSheet([.medium, .large])
         }
+    }
+
+    private func handleWorkspaceAppear() {
+        lastObservedWorking = isAgentWorking
+        lastObservedMessageCount = connection.messages.count
+        SharedWorkspaceFavoritesStore.resetOnceForPreviewIfNeeded(hostId: hostIdentityKey)
+        favoritePaths = SharedWorkspaceFavoritesStore.load(hostId: hostIdentityKey)
+        if connection.sharedWorkspaceRoots.isEmpty {
+            connection.refreshSharedWorkspaceRoots()
+        }
+        if connection.sharedWorkspaceCurrentPath.isEmpty && !connection.sharedWorkspaceLoading && connection.sharedWorkspacePreviewFile == nil {
+            let target = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            connection.listSharedWorkspace(path: target)
+        }
+        if let notice = connection.sharedWorkspaceNotice {
+            showTransientFeedback(notice)
+            connection.clearSharedWorkspaceNotice()
+        }
+    }
+
+    var body: some View {
+        mainContentStack
+        .onAppear(perform: handleWorkspaceAppear)
         .onChange(of: connection.sharedWorkspaceNotice) { _, notice in
             guard let notice else { return }
             showTransientFeedback(notice)
             connection.clearSharedWorkspaceNotice()
         }
         .orbisBottomSheet(isPresented: $dependencySheetOpen) {
-            if let file = connection.sharedWorkspacePreviewFile {
-                let currentDeps = connection.sharedWorkspaceDependenciesPath == file.path ? connection.sharedWorkspaceDependencies : []
-                WorkspaceDependencySheetView(
-                    file: file,
-                    dependencies: currentDeps,
-                    totalBytes: connection.sharedWorkspaceDependenciesPath == file.path ? connection.sharedWorkspaceDependenciesTotalBytes : 0,
-                    loading: connection.sharedWorkspaceDependenciesLoading,
-                    cachedPaths: connection.sharedWorkspaceCachedPaths,
-                    exporting: exportingDepsBundle,
-                    transfers: transfers,
-                    accent: accent,
-                    onLoadAll: {
-                        dependencySheetOpen = false
-                        loadAllDependencies(deps: currentDeps)
-                    },
-                    onDownloadFileAndDeps: {
-                        dependencySheetOpen = false
-                        downloadFileAndDependencies(file: file, deps: currentDeps)
-                    },
-                    onExportStandaloneHTML: file.previewKind == "html" ? {
-                        exportWorkspaceBundle(file: file, deps: currentDeps, asStandaloneHTML: true)
-                    } : nil,
-                    onExportZip: (file.previewKind == "html" || file.isMarkdown) ? {
-                        exportWorkspaceBundle(file: file, deps: currentDeps, asStandaloneHTML: false)
-                    } : nil,
-                    onOpenDependency: { dep in
-                        dependencySheetOpen = false
-                        navigateFromPreview(fromPath: file.path, toPath: dep.path)
-                    },
-                    onClose: { dependencySheetOpen = false }
-                )
-                .orbisSheet([.medium, .large])
-            }
+            dependencyBottomSheetContent
         }
         .alert(item: $folderToAdd) { save in
             Alert(title: Text(L10n.tr("添加到此 Bot 的负责目录")), message: Text(verbatim: save.confirmation),
