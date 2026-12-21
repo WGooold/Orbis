@@ -7735,4 +7735,145 @@ final class OrbisUITests: XCTestCase {
         }
     }
 
+    func testRemoteDesktopMultiDeviceLiveRegression() throws {
+        guard let qrB64 = ProcessInfo.processInfo.environment["ORBIS_LIVE_PAIRING_QR_B64"],
+              !qrB64.isEmpty,
+              let coordBase = ProcessInfo.processInfo.environment["ORBIS_MULTI_RD_COORD_URL"],
+              !coordBase.isEmpty else {
+            throw XCTSkip("Requires ORBIS_LIVE_PAIRING_QR_B64 and ORBIS_MULTI_RD_COORD_URL live multi-device harness")
+        }
+        let shotsDir = ProcessInfo.processInfo.environment["ORBIS_MULTI_RD_SHOTS_DIR"] ?? "/tmp/orbis-multi-rd-shots"
+        try? FileManager.default.createDirectory(atPath: shotsDir, withIntermediateDirectories: true)
+
+        func saveShot(_ name: String, app: XCUIApplication) {
+            settle()
+            Thread.sleep(forTimeInterval: 0.35)
+            capture(name, app: app)
+            let data = XCUIScreen.main.screenshot().pngRepresentation
+            try? data.write(to: URL(fileURLWithPath: "\(shotsDir)/\(name).png"))
+        }
+
+        @discardableResult
+        func callCoord(_ path: String) throws -> [String: Any] {
+            guard let url = URL(string: "\(coordBase)\(path)") else {
+                XCTFail("Invalid coord URL: \(coordBase)\(path)")
+                return [:]
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 25
+            let sem = DispatchSemaphore(value: 0)
+            final class Box: @unchecked Sendable {
+                var data: Data?
+                var response: URLResponse?
+                var error: Error?
+            }
+            let box = Box()
+            URLSession.shared.dataTask(with: req) { d, r, e in
+                box.data = d
+                box.response = r
+                box.error = e
+                sem.signal()
+            }.resume()
+            _ = sem.wait(timeout: .now() + 26)
+            if let err = box.error {
+                XCTFail("Coordinator \(path) failed: \(err)")
+                return [:]
+            }
+            let http = box.response as? HTTPURLResponse
+            let bodyStr = box.data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            XCTAssertEqual(http?.statusCode, 200, "Coordinator \(path) returned status \(http?.statusCode ?? -1): \(bodyStr)")
+            let parsed = (box.data.flatMap { try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] ?? [:]
+            return parsed
+        }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--preview-reset-design", "--preview-reduce-motion"]
+        app.launchEnvironment["ORBIS_DEBUG_AUTOPAIR_QR_B64"] = qrB64
+        app.launch()
+        defer { app.terminate() }
+
+        // 1. Pair Phone 1 (iOS Simulator) and open Remote Desktop
+        let homeRd = app.buttons["home-remote-desktop"]
+        let botRd = app.buttons["orbis-bot-remote-desktop"]
+        let rdEntryDeadline = Date().addingTimeInterval(30)
+        var tappedRd = false
+        while Date() < rdEntryDeadline {
+            if homeRd.exists && homeRd.isHittable {
+                homeRd.tap()
+                tappedRd = true
+                break
+            }
+            if botRd.exists && botRd.isHittable {
+                botRd.tap()
+                tappedRd = true
+                break
+            }
+            let emptyRd = app.buttons["远程桌面"]
+            if emptyRd.exists && emptyRd.isHittable {
+                emptyRd.tap()
+                tappedRd = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
+        XCTAssertTrue(tappedRd, "配对后应展示远程桌面入口按钮")
+
+        let rdView = app.descendants(matching: .any)["remote-desktop-view"].firstMatch
+        XCTAssertTrue(rdView.waitForExistence(timeout: 15), "Phone 1 应进入远程桌面视图")
+
+        func ensureLandscapeHudVisible() {
+            for candidate in [app.buttons["remote-desktop-hud-reveal"], app.buttons["显示工具栏"]] {
+                if candidate.exists && candidate.isHittable {
+                    candidate.tap()
+                    Thread.sleep(forTimeInterval: 0.35)
+                    return
+                }
+            }
+        }
+
+        // Enable Control mode on Phone 1 (仅查看 -> 操控)
+        Thread.sleep(forTimeInterval: 1.5)
+        ensureLandscapeHudVisible()
+        let controlLatch = app.descendants(matching: .any)["remote-desktop-control-latch"].firstMatch
+        if controlLatch.waitForExistence(timeout: 4) {
+            if controlLatch.isHittable {
+                controlLatch.tap()
+            } else {
+                controlLatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            }
+            XCTAssertTrue(controlLatch.waitForNonExistence(timeout: 6), "Phone 1 点击仅查看后应进入操控模式")
+        }
+
+        // Stream live H.264 frames on Phone 1 for >2.5s so lastProcessedSeq advances well past 40+
+        Thread.sleep(forTimeInterval: 2.6)
+        saveShot("01-stage1-phone1-streaming-blue", app: app)
+
+        // 2. Phone 2 joins the same Host Remote Desktop & changes screen content to STAGE 2 (Emerald Green)
+        _ = try callCoord("/phase/phone2-join-and-change-1")
+        Thread.sleep(forTimeInterval: 1.2)
+        saveShot("02-stage2-after-phone2-change-green", app: app)
+        Thread.sleep(forTimeInterval: 0.65)
+        saveShot("02b-stage2-live-motion-green", app: app)
+
+        // 3. Phone 2 performs a second screen content mutation -> STAGE 3 (Amber Orange)
+        _ = try callCoord("/phase/phone2-change-2")
+        Thread.sleep(forTimeInterval: 1.2)
+        saveShot("03-stage3-after-phone2-second-change-orange", app: app)
+
+        // 4. Reverse direction: Phone 1 (iOS Simulator) taps live Remote Desktop canvas to change screen -> STAGE 4 (Deep Purple) while Phone 2 streams
+        _ = try callCoord("/phase/arm-phone1-input")
+        rdView.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.48)).tap()
+        Thread.sleep(forTimeInterval: 0.25)
+        rdView.coordinate(withNormalizedOffset: CGVector(dx: 0.52, dy: 0.48)).tap()
+        _ = try callCoord("/phase/verify-phone1-tap-and-phone2-stream")
+        Thread.sleep(forTimeInterval: 1.1)
+        saveShot("04-stage4-after-simulator-tap-purple", app: app)
+
+        // 5. Phone 2 disconnects while Phone 1 continues live streaming -> STAGE 5 (Crimson Red)
+        _ = try callCoord("/phase/phone2-disconnect-and-stage5")
+        Thread.sleep(forTimeInterval: 1.2)
+        saveShot("05-stage5-after-phone2-disconnect-crimson", app: app)
+    }
+
 }
