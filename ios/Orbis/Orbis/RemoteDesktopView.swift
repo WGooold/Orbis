@@ -110,6 +110,10 @@ private struct RemoteDesktopSessionContent: View {
     @State private var pickedPhotoItems: [PhotosPickerItem] = []
     @State private var fileImporterOpen = false
     @State private var pendingFilePasteMode = "auto"
+    @State private var voiceController = RemoteDesktopVoiceController()
+    @State private var voiceUndoReceipt: RemoteDesktopVoiceUndoReceipt? = nil
+    @State private var voiceReceiptTask: Task<Void, Never>? = nil
+    @State private var voiceTappedWhileHandsFree = false
 
     private var isPadDevice: Bool { UIDevice.current.userInterfaceIdiom == .pad }
     private var hasMiniWindow: Bool { miniWindowOpen != nil && miniWindowContent != nil }
@@ -392,6 +396,7 @@ private struct RemoteDesktopSessionContent: View {
             }
             guard !previewMode else { return }
             if nextPhase == .background {
+                cancelVoiceSessionAndReceipt()
                 inputPanel = .none
                 directKeyboardActive = false
                 quickTextFocused = false
@@ -402,6 +407,7 @@ private struct RemoteDesktopSessionContent: View {
         }
         .onChange(of: desktop.controlEnabled) { _, next in
             if !next {
+                cancelVoiceSessionAndReceipt()
                 inputPanel = .none
                 directKeyboardActive = false
                 quickTextFocused = false
@@ -409,8 +415,16 @@ private struct RemoteDesktopSessionContent: View {
                 wheelModeLocked = false
             }
         }
+        .onChange(of: voiceController.errorMessage) { _, err in
+            guard let err, !err.isEmpty else { return }
+            showTransientToast(L10n.tr(err))
+            voiceController.clearError()
+        }
         .onDisappear {
             hudAutoHideTask?.cancel()
+            voiceReceiptTask?.cancel()
+            voiceController.cancel()
+            desktop.setVoiceCaptureDucking(false)
             inputPanel = .none
             directKeyboardActive = false
             quickTextFocused = false
@@ -503,6 +517,7 @@ private struct RemoteDesktopSessionContent: View {
 
     private func leavePage() {
         hudAutoHideTask?.cancel()
+        cancelVoiceSessionAndReceipt()
         inputPanel = .none
         directKeyboardActive = false
         quickTextFocused = false
@@ -567,10 +582,186 @@ private struct RemoteDesktopSessionContent: View {
         guard !previewMode else { return }
         hudAutoHideTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(4.5))
-            guard !Task.isCancelled, inputPanel == .none, !directKeyboardActive, !settingsSheetOpen, !gestureGuideVisible else { return }
+            guard !Task.isCancelled, inputPanel == .none, !directKeyboardActive, !voiceController.isActive, !settingsSheetOpen, !gestureGuideVisible else { return }
             withAnimation(motionAnimation) {
                 hudVisible = false
             }
+        }
+    }
+
+    private func cancelVoiceSessionAndReceipt() {
+        voiceReceiptTask?.cancel()
+        voiceReceiptTask = nil
+        voiceUndoReceipt = nil
+        voiceTappedWhileHandsFree = false
+        voiceController.cancel()
+        desktop.setVoiceCaptureDucking(false)
+    }
+
+    private func armVoiceUndoReceipt(_ receipt: RemoteDesktopVoiceUndoReceipt?) {
+        voiceReceiptTask?.cancel()
+        withAnimation(motionAnimation) {
+            voiceUndoReceipt = receipt
+        }
+        guard receipt != nil else { return }
+        voiceReceiptTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(3600))
+            guard !Task.isCancelled else { return }
+            withAnimation(motionAnimation) {
+                voiceUndoReceipt = nil
+            }
+        }
+    }
+
+    private func openQuickTextWithDraft(_ incoming: String, replaceExisting: Bool) {
+        guard desktop.controlEnabled else { return }
+        if replaceExisting || quickTextDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            quickTextDraft = incoming
+        } else {
+            let sep = (quickTextDraft.hasSuffix("\n") || quickTextDraft.hasSuffix(" ")) ? "" : " "
+            quickTextDraft += sep + incoming
+        }
+        composingPreview = ""
+        directKeyboardActive = false
+        quickTextMode = true
+        inputPanel = .systemIme
+        quickTextFocused = true
+    }
+
+    private func handleVoiceCommit(text: String, intent: RemoteDesktopVoiceCommitIntent) {
+        guard desktop.controlEnabled, !text.isEmpty else { return }
+        switch intent {
+        case .inject:
+            OrbisHaptics.selectionChanged()
+            desktop.sendText(text)
+            armVoiceUndoReceipt(RemoteDesktopVoiceUndoReceipt.make(injectedText: text, enterAppended: false))
+        case .injectAndEnter:
+            OrbisHaptics.commit()
+            desktop.sendText(text)
+            desktop.sendKeyPress("Enter")
+            armVoiceUndoReceipt(RemoteDesktopVoiceUndoReceipt.make(injectedText: text, enterAppended: true))
+        case .stageInQuickText:
+            OrbisHaptics.selectionChanged()
+            armVoiceUndoReceipt(nil)
+            openQuickTextWithDraft(text, replaceExisting: false)
+        case .cancel:
+            break
+        }
+    }
+
+    private func handleVoicePressStart(anchor: RemoteDesktopVoiceAnchor) {
+        guard desktop.controlEnabled, connected, desktopSupported else { return }
+        if voiceController.isActive {
+            voiceTappedWhileHandsFree = (voiceController.captureMode == .handsFree && voiceController.isListening)
+            return
+        }
+        voiceTappedWhileHandsFree = false
+        armVoiceUndoReceipt(nil)
+        OrbisHaptics.selectionChanged()
+        let initialMode: RemoteDesktopVoiceCaptureMode = RemoteDesktopVoiceController.hasImmediatePermissions ? .hold : .handsFree
+        voiceController.start(
+            mode: initialMode,
+            onAudioDuckingChanged: { [weak desktop] active in
+                desktop?.setVoiceCaptureDucking(active)
+            },
+            onCommit: { text, intent in
+                handleVoiceCommit(text: text, intent: intent)
+            }
+        )
+    }
+
+    private func handleVoicePressDrag(dx: CGFloat, dy: CGFloat, anchor: RemoteDesktopVoiceAnchor) {
+        guard !voiceTappedWhileHandsFree else { return }
+        if voiceController.updateHoldDrag(dx: dx, dy: dy, anchor: anchor) {
+            OrbisHaptics.selectionChanged()
+        }
+    }
+
+    private func handleVoicePressRelease(elapsedMs: Int, maxDistPt: CGFloat, dx: CGFloat, dy: CGFloat, anchor: RemoteDesktopVoiceAnchor) {
+        if voiceTappedWhileHandsFree {
+            voiceTappedWhileHandsFree = false
+            if maxDistPt < 24 {
+                OrbisHaptics.selectionChanged()
+                voiceController.finish(intent: .inject)
+            }
+            return
+        }
+        guard voiceController.isActive, voiceController.captureMode == .hold else { return }
+        if elapsedMs <= 240 && maxDistPt < 18 {
+            voiceController.promoteToHandsFree()
+        } else {
+            let resolved = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: anchor)
+            voiceController.finish(intent: resolved)
+        }
+    }
+
+    private func handleVoicePressCancel() {
+        voiceTappedWhileHandsFree = false
+        if voiceController.isActive && voiceController.captureMode == .hold {
+            voiceController.cancel()
+        }
+    }
+
+    private func handleVoiceAccessibilityActivate() {
+        guard desktop.controlEnabled, connected, desktopSupported else { return }
+        OrbisHaptics.selectionChanged()
+        if voiceController.isListening {
+            voiceController.finish(intent: .inject)
+        } else if !voiceController.isActive {
+            armVoiceUndoReceipt(nil)
+            voiceController.start(
+                mode: .handsFree,
+                onAudioDuckingChanged: { [weak desktop] active in
+                    desktop?.setVoiceCaptureDucking(active)
+                },
+                onCommit: { text, intent in
+                    handleVoiceCommit(text: text, intent: intent)
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func voiceFloatingOverlay(palette: OrbisPalette) -> some View {
+        let darkHud = darkHudPalette(for: palette)
+        if desktop.controlEnabled && connected && desktopSupported && (voiceController.isActive || voiceUndoReceipt != nil) {
+            RemoteDesktopVoiceCapsuleView(
+                darkHud: darkHud,
+                isActive: voiceController.isActive,
+                isFinishing: voiceController.isFinishing,
+                captureMode: voiceController.captureMode,
+                holdIntent: voiceController.holdIntent,
+                liveText: voiceController.liveDisplayText,
+                receipt: voiceUndoReceipt,
+                onHandsFreeCommit: { intent in
+                    OrbisHaptics.selectionChanged()
+                    voiceController.finish(intent: intent)
+                },
+                onUndoReceipt: { receipt in
+                    OrbisHaptics.selectionChanged()
+                    armVoiceUndoReceipt(nil)
+                    if receipt.canBackspaceUndo {
+                        desktop.sendRepeatedKeyPress("Backspace", count: receipt.backspaceCount)
+                    }
+                    openQuickTextWithDraft(receipt.text, replaceExisting: true)
+                },
+                onAppendEnter: {
+                    OrbisHaptics.selectionChanged()
+                    armVoiceUndoReceipt(nil)
+                    desktop.sendKeyPress("Enter")
+                },
+                onCopyReceiptToHost: { receipt in
+                    OrbisHaptics.selectionChanged()
+                    armVoiceUndoReceipt(nil)
+                    if desktop.writeHostClipboard(receipt.text) {
+                        showTransientToast(L10n.tr("已发送到电脑剪贴板"))
+                    }
+                },
+                onDismissReceipt: {
+                    armVoiceUndoReceipt(nil)
+                }
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
         }
     }
 
@@ -594,9 +785,14 @@ private struct RemoteDesktopSessionContent: View {
                     .padding(.bottom, 8)
             }
 
-            canvasArea(palette: palette, isImmersive: false)
-                .padding(.horizontal, 12)
-                .padding(.bottom, desktop.controlEnabled ? 8 : 12)
+            ZStack(alignment: .bottom) {
+                canvasArea(palette: palette, isImmersive: false)
+                voiceFloatingOverlay(palette: palette)
+                    .padding(.horizontal, 8)
+                    .padding(.bottom, 8)
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, desktop.controlEnabled ? 8 : 12)
 
             if desktop.controlEnabled && connected && desktopSupported {
                 portraitControlDock(palette: palette)
@@ -734,29 +930,59 @@ private struct RemoteDesktopSessionContent: View {
                 Spacer(minLength: 0)
             }
 
-            // Persistent top-level floating Keyboard entry (independent of HUD auto-hide)
+            // Persistent top-level floating Voice + Keyboard entries (independent of HUD auto-hide)
             if desktop.controlEnabled && activePanel == .none && connected && desktopSupported {
                 VStack {
                     Spacer()
                     HStack {
                         Spacer()
-                        Button {
-                            selectInputPanel(.systemIme)
-                        } label: {
-                            Image(systemName: "keyboard")
-                                .font(.system(size: 18, weight: .semibold))
-                                .foregroundStyle(darkHud.text)
+                        VStack(spacing: 8) {
+                            ZStack {
+                                Image(systemName: voiceController.isActive ? "stop.fill" : "mic.fill")
+                                    .font(.system(size: 17, weight: .semibold))
+                                    .foregroundStyle(voiceController.isActive ? Color.white : darkHud.text)
+                                    .frame(width: 44, height: 44)
+                                    .background((voiceController.isActive ? darkHud.error : darkHud.base.opacity(0.84)), in: Circle())
+                                    .overlay(Circle().strokeBorder(darkHud.outline.opacity(0.75), lineWidth: 0.75))
+
+                                RemoteDesktopVoiceTouchOverlay(
+                                    accessibilityLabel: L10n.tr(voiceController.isActive ? "结束语音输入" : "开始语音输入"),
+                                    accessibilityIdentifier: "remote-desktop-fab-voice",
+                                    isSelected: voiceController.isActive,
+                                    onPressStart: { handleVoicePressStart(anchor: .rightEdge) },
+                                    onPressDrag: { dx, dy in handleVoicePressDrag(dx: dx, dy: dy, anchor: .rightEdge) },
+                                    onPressRelease: { ms, dist, dx, dy in handleVoicePressRelease(elapsedMs: ms, maxDistPt: dist, dx: dx, dy: dy, anchor: .rightEdge) },
+                                    onPressCancel: { handleVoicePressCancel() },
+                                    onAccessibilityActivate: { handleVoiceAccessibilityActivate() }
+                                )
                                 .frame(width: 44, height: 44)
-                                .background(darkHud.base.opacity(0.84), in: Circle())
-                                .overlay(Circle().strokeBorder(darkHud.outline.opacity(0.75), lineWidth: 0.75))
+                            }
+
+                            Button {
+                                selectInputPanel(.systemIme)
+                            } label: {
+                                Image(systemName: "keyboard")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(darkHud.text)
+                                    .frame(width: 44, height: 44)
+                                    .background(darkHud.base.opacity(0.84), in: Circle())
+                                    .overlay(Circle().strokeBorder(darkHud.outline.opacity(0.75), lineWidth: 0.75))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(L10n.tr("打开键盘"))
+                            .accessibilityIdentifier("remote-desktop-fab-keyboard")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(L10n.tr("打开键盘"))
-                        .accessibilityIdentifier("remote-desktop-fab-keyboard")
                     }
                     .padding(.trailing, 14)
                     .padding(.bottom, 10)
                 }
+            }
+
+            VStack {
+                Spacer(minLength: 0)
+                voiceFloatingOverlay(palette: palette)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, activePanel == .none ? 14 : 64)
             }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -890,7 +1116,7 @@ private struct RemoteDesktopSessionContent: View {
 
                     hudDivider(darkHud: darkHud)
 
-                    // Zone 2B: Keyboard, Shortcuts & Clipboard
+                    // Zone 2B: Keyboard, Voice, Shortcuts & Clipboard
                     let keyboardHudActive = inputPanel == .pcKeyboard || inputPanel == .systemIme || directKeyboardActive
                     hudIconButton(
                         symbol: keyboardHudActive ? "keyboard.chevron.compact.down" : "keyboard",
@@ -900,6 +1126,27 @@ private struct RemoteDesktopSessionContent: View {
                         id: "remote-desktop-hud-keyboard"
                     ) {
                         toggleKeyboardPanel()
+                    }
+
+                    ZStack {
+                        Image(systemName: voiceController.isActive ? "stop.fill" : "mic.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(voiceController.isActive ? Color.white : darkHud.text.opacity(0.90))
+                            .frame(width: 34, height: 34)
+                            .background(voiceController.isActive ? darkHud.error : Color.clear, in: Circle())
+                            .frame(minWidth: 40, minHeight: 44)
+
+                        RemoteDesktopVoiceTouchOverlay(
+                            accessibilityLabel: L10n.tr(voiceController.isActive ? "结束语音输入" : "开始语音输入"),
+                            accessibilityIdentifier: "remote-desktop-hud-voice",
+                            isSelected: voiceController.isActive,
+                            onPressStart: { handleVoicePressStart(anchor: .topHud) },
+                            onPressDrag: { dx, dy in handleVoicePressDrag(dx: dx, dy: dy, anchor: .topHud) },
+                            onPressRelease: { ms, dist, dx, dy in handleVoicePressRelease(elapsedMs: ms, maxDistPt: dist, dx: dx, dy: dy, anchor: .topHud) },
+                            onPressCancel: { handleVoicePressCancel() },
+                            onAccessibilityActivate: { handleVoiceAccessibilityActivate() }
+                        )
+                        .frame(width: 40, height: 44)
                     }
 
                     hudIconButton(
@@ -2094,6 +2341,30 @@ private struct RemoteDesktopSessionContent: View {
                     .buttonStyle(NeuButtonStyle(selected: keyboardActive, radius: 11))
                     .accessibilityAddTraits(keyboardActive ? .isSelected : [])
                     .accessibilityIdentifier("remote-desktop-keyboard-toggle")
+
+                    ZStack {
+                        HStack(spacing: 5) {
+                            Image(systemName: voiceController.isActive ? "stop.fill" : "mic.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(L10n.tr("语音"))
+                                .font(.orbisCaption(.semibold))
+                        }
+                        .foregroundStyle(voiceController.isActive ? palette.error : palette.text)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 42)
+                        .neuSurface(inset: voiceController.isActive, radius: 11, intensity: 0.45)
+
+                        RemoteDesktopVoiceTouchOverlay(
+                            accessibilityLabel: L10n.tr(voiceController.isActive ? "结束语音输入" : "开始语音输入"),
+                            accessibilityIdentifier: "remote-desktop-voice-button",
+                            isSelected: voiceController.isActive,
+                            onPressStart: { handleVoicePressStart(anchor: .bottomDock) },
+                            onPressDrag: { dx, dy in handleVoicePressDrag(dx: dx, dy: dy, anchor: .bottomDock) },
+                            onPressRelease: { ms, dist, dx, dy in handleVoicePressRelease(elapsedMs: ms, maxDistPt: dist, dx: dx, dy: dy, anchor: .bottomDock) },
+                            onPressCancel: { handleVoicePressCancel() },
+                            onAccessibilityActivate: { handleVoiceAccessibilityActivate() }
+                        )
+                    }
 
                     Button {
                         toggleShortcutsPanel()
@@ -4803,6 +5074,255 @@ private struct RemoteDesktopGlyph: View {
             }
         }
         .frame(width: size, height: size)
+    }
+}
+
+// MARK: - RD-VOICE-01: Immediate Touch Surface & Floating Voice Capsule
+
+private struct RemoteDesktopVoiceTouchOverlay: UIViewRepresentable {
+    let accessibilityLabel: String
+    let accessibilityIdentifier: String
+    let isSelected: Bool
+    let onPressStart: () -> Void
+    let onPressDrag: (CGFloat, CGFloat) -> Void
+    let onPressRelease: (Int, CGFloat, CGFloat, CGFloat) -> Void
+    let onPressCancel: () -> Void
+    let onAccessibilityActivate: () -> Void
+
+    final class TouchControlView: UIView {
+        var onActivateHandler: (() -> Void)?
+
+        override func accessibilityActivate() -> Bool {
+            onActivateHandler?()
+            return true
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: RemoteDesktopVoiceTouchOverlay
+        private var startPoint: CGPoint = .zero
+        private var startTime: CFTimeInterval = 0
+        private var maxDistance: CGFloat = 0
+
+        init(parent: RemoteDesktopVoiceTouchOverlay) {
+            self.parent = parent
+        }
+
+        @objc func handleGesture(_ gesture: UILongPressGestureRecognizer) {
+            let refView = gesture.view?.window ?? gesture.view
+            let loc = gesture.location(in: refView)
+            switch gesture.state {
+            case .began:
+                startPoint = loc
+                startTime = CACurrentMediaTime()
+                maxDistance = 0
+                parent.onPressStart()
+            case .changed:
+                let dx = loc.x - startPoint.x
+                let dy = loc.y - startPoint.y
+                let dist = hypot(dx, dy)
+                if dist > maxDistance { maxDistance = dist }
+                parent.onPressDrag(dx, dy)
+            case .ended:
+                let dx = loc.x - startPoint.x
+                let dy = loc.y - startPoint.y
+                let dist = hypot(dx, dy)
+                if dist > maxDistance { maxDistance = dist }
+                let elapsedMs = max(0, Int((CACurrentMediaTime() - startTime) * 1000.0))
+                parent.onPressRelease(elapsedMs, maxDistance, dx, dy)
+            case .cancelled, .failed:
+                parent.onPressCancel()
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer is UIPanGestureRecognizer
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> TouchControlView {
+        let view = TouchControlView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isAccessibilityElement = true
+        view.accessibilityTraits = .button
+        view.onActivateHandler = onAccessibilityActivate
+
+        let recognizer = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleGesture(_:))
+        )
+        recognizer.minimumPressDuration = 0
+        recognizer.allowableMovement = .greatestFiniteMagnitude
+        recognizer.cancelsTouchesInView = true
+        recognizer.delegate = context.coordinator
+        view.addGestureRecognizer(recognizer)
+        return view
+    }
+
+    func updateUIView(_ uiView: TouchControlView, context: Context) {
+        context.coordinator.parent = self
+        uiView.onActivateHandler = onAccessibilityActivate
+        uiView.accessibilityLabel = accessibilityLabel
+        uiView.accessibilityIdentifier = accessibilityIdentifier
+        uiView.accessibilityTraits = isSelected ? [.button, .selected] : [.button]
+    }
+}
+
+private struct RemoteDesktopVoiceCapsuleView: View {
+    let darkHud: OrbisPalette
+    let isActive: Bool
+    let isFinishing: Bool
+    let captureMode: RemoteDesktopVoiceCaptureMode
+    let holdIntent: RemoteDesktopVoiceCommitIntent
+    let liveText: String
+    let receipt: RemoteDesktopVoiceUndoReceipt?
+    let onHandsFreeCommit: (RemoteDesktopVoiceCommitIntent) -> Void
+    let onUndoReceipt: (RemoteDesktopVoiceUndoReceipt) -> Void
+    let onAppendEnter: () -> Void
+    let onCopyReceiptToHost: (RemoteDesktopVoiceUndoReceipt) -> Void
+    let onDismissReceipt: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isActive {
+                Circle()
+                    .fill(isFinishing ? darkHud.accent : (holdIntent == .cancel ? darkHud.error.opacity(0.65) : darkHud.error))
+                    .frame(width: 8, height: 8)
+
+                Text(liveText.isEmpty ? L10n.tr(isFinishing ? "正在整理语音" : "聆听中…") : liveText)
+                    .font(.orbisCaption(liveText.isEmpty ? .regular : .medium))
+                    .foregroundStyle(liveText.isEmpty ? darkHud.secondary : darkHud.text)
+                    .lineLimit(2)
+                    .frame(maxWidth: 240, alignment: .leading)
+
+                if captureMode == .hold {
+                    HStack(spacing: 4) {
+                        capsuleChip(label: L10n.tr("取消"), highlighted: holdIntent == .cancel, danger: true, action: nil)
+                        capsuleChip(label: L10n.tr("转快发"), highlighted: holdIntent == .stageInQuickText, action: nil)
+                        capsuleChip(label: L10n.tr("上屏"), highlighted: holdIntent == .inject, action: nil)
+                        capsuleChip(label: L10n.tr("上屏 + ↵"), highlighted: holdIntent == .injectAndEnter, accent: true, action: nil)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        capsuleChip(label: L10n.tr("取消"), danger: true, id: "remote-desktop-voice-cancel") {
+                            onHandsFreeCommit(.cancel)
+                        }
+                        capsuleChip(label: L10n.tr("转快发"), id: "remote-desktop-voice-edit") {
+                            onHandsFreeCommit(.stageInQuickText)
+                        }
+                        capsuleChip(label: L10n.tr("上屏"), highlighted: true, id: "remote-desktop-voice-inject") {
+                            onHandsFreeCommit(.inject)
+                        }
+                        capsuleChip(
+                            label: "↵",
+                            highlighted: true,
+                            accent: true,
+                            accessibilityLabel: L10n.tr("发送并回车"),
+                            id: "remote-desktop-voice-enter"
+                        ) {
+                            onHandsFreeCommit(.injectAndEnter)
+                        }
+                    }
+                }
+            } else if let receipt {
+                Text(receipt.text)
+                    .font(.orbisCaption())
+                    .foregroundStyle(darkHud.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 160, alignment: .leading)
+
+                HStack(spacing: 5) {
+                    if receipt.canBackspaceUndo {
+                        capsuleChip(label: L10n.tr("撤回"), id: "remote-desktop-voice-undo") {
+                            onUndoReceipt(receipt)
+                        }
+                    }
+                    if receipt.canAppendEnter {
+                        capsuleChip(label: L10n.tr("回车"), highlighted: true, accent: true, id: "remote-desktop-voice-append-enter") {
+                            onAppendEnter()
+                        }
+                    }
+                    capsuleChip(label: L10n.tr("写剪贴板"), id: "remote-desktop-voice-copy-pc") {
+                        onCopyReceiptToHost(receipt)
+                    }
+                    Button(action: onDismissReceipt) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(darkHud.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("关闭"))
+                }
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .background(darkHud.base.opacity(0.94), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.85)
+        )
+        .shadow(color: .black.opacity(0.38), radius: 12, y: 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(isActive ? "remote-desktop-voice-capsule" : "remote-desktop-voice-receipt")
+    }
+
+    @ViewBuilder
+    private func capsuleChip(
+        label: String,
+        highlighted: Bool = false,
+        accent: Bool = false,
+        danger: Bool = false,
+        accessibilityLabel: String? = nil,
+        id: String? = nil,
+        action: (() -> Void)?
+    ) -> some View {
+        let bg: Color = {
+            if highlighted && danger { return darkHud.error }
+            if highlighted && accent { return darkHud.accent }
+            if highlighted { return Color.white.opacity(0.24) }
+            return Color.white.opacity(0.11)
+        }()
+        let fg: Color = {
+            if highlighted && danger { return .white }
+            if highlighted && accent { return darkHud.onAccent }
+            if highlighted { return .white }
+            if danger { return darkHud.error }
+            return darkHud.secondary
+        }()
+
+        if let action {
+            Button(action: action) {
+                Text(label)
+                    .font(.system(size: 11.5, weight: highlighted ? .semibold : .medium))
+                    .foregroundStyle(fg)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 28)
+                    .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityLabel ?? label)
+            .accessibilityIdentifier(id ?? "")
+        } else {
+            Text(label)
+                .font(.system(size: 11, weight: highlighted ? .semibold : .medium))
+                .foregroundStyle(fg)
+                .padding(.horizontal, 7)
+                .frame(minHeight: 26)
+                .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
     }
 }
 #endif

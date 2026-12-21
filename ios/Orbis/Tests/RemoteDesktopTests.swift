@@ -1690,4 +1690,48 @@ struct RemoteDesktopTests {
         #expect(desktop.activeSessionId != nil)
         desktop.exitScreen()
     }
+
+    @Test("RD-VOICE-01: batch repeated Backspace undo chunks in 32-event frames and clears sticky modifiers")
+    @MainActor
+    func batchRepeatedBackspaceUndoChunksAndClearsStickyModifiers() {
+        let desktop = RemoteDesktopController()
+        var controlPayloads: [[String: Any]] = []
+        desktop.isReady = { true }
+        desktop.send = { msg in
+            controlPayloads.append(msg)
+            return true
+        }
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let sid = desktop.activeSessionId ?? ""
+        desktop.consumeState([
+            "type": "host.desktop.state",
+            "protocolVersion": orbisProtocolVersion,
+            "platform": "darwin",
+            "policy": ["enabled": true, "allowInput": true],
+            "permissions": ["screenRecording": "granted", "accessibility": "granted"],
+            "displays": [
+                ["id": "1", "name": "Main", "width": 1920, "height": 1080, "physicalWidth": 1920, "physicalHeight": 1080, "scaleFactor": 1.0, "originX": 0, "originY": 0, "isPrimary": true],
+            ],
+            "activeSessionId": sid,
+            "controlEnabled": true,
+        ])
+
+        desktop.toggleModifier(.ctrl)
+        #expect(desktop.stickyModifiers.isArmed(.ctrl))
+        controlPayloads.removeAll()
+
+        // Undo 40 characters -> 2 reliable `host.desktop.input` packets (32 + 8), zero Ctrl modifier attached
+        desktop.sendRepeatedKeyPress("Backspace", count: 40)
+        #expect(!desktop.stickyModifiers.isArmed(.ctrl))
+        let inputMsgs = controlPayloads.filter { ($0["type"] as? String) == "host.desktop.input" }
+        #expect(inputMsgs.count == 2)
+        let batch1 = (inputMsgs[0]["events"] as? [[String: Any]]) ?? []
+        let batch2 = (inputMsgs[1]["events"] as? [[String: Any]]) ?? []
+        #expect(batch1.count == 32)
+        #expect(batch2.count == 8)
+        #expect((batch1.first?["key"] as? String) == "Backspace")
+        #expect(batch1.first?["modifiers"] == nil)
+        desktop.exitScreen()
+    }
 }

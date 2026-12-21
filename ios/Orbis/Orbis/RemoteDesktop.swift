@@ -4278,6 +4278,7 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
     private let counterLock = NSLock()
     private var queuedBuffers = 0
     private var enabled = true
+    private var mutedForVoiceCapture = false
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var configuredRate: Int = 0
@@ -4288,6 +4289,18 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
             guard let self else { return }
             self.enabled = nextEnabled
             if !nextEnabled {
+                self.stopOnQueue()
+            }
+        }
+    }
+
+    func setMutedForVoiceCapture(_ muted: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.mutedForVoiceCapture = muted
+            if muted {
+                // Stop playback engine during local mic dictation so incoming PC packets
+                // neither bleed into the microphone nor reset AVAudioSession to `.playback`.
                 self.stopOnQueue()
             }
         }
@@ -4306,7 +4319,7 @@ final class RemoteDesktopAudioPlayer: @unchecked Sendable {
     }
 
     private func playOnQueue(_ packet: RemoteDesktopAudioPacket) {
-        guard enabled else { return }
+        guard enabled, !mutedForVoiceCapture else { return }
 
         counterLock.lock()
         let backlog = queuedBuffers
@@ -5297,6 +5310,25 @@ final class RemoteDesktopController: ObservableObject {
 
     func toggleAudio() {
         setAudioEnabled(!audioEnabled)
+    }
+
+    func setVoiceCaptureDucking(_ active: Bool) {
+        audioPlayer.setMutedForVoiceCapture(active)
+    }
+
+    func sendRepeatedKeyPress(_ key: String, count: Int) {
+        guard controlEnabled, let sessionId = activeSessionId, count > 0, !key.isEmpty else { return }
+        _ = stickyModifiers.consume()
+        var remaining = min(count, 4096)
+        while remaining > 0 {
+            let batchCount = min(32, remaining)
+            let events = Array(repeating: RemoteDesktopInputEvent.key(action: "press", key: key), count: batchCount)
+            dispatchRealtimeControl(
+                buildHostDesktopInputMessage(sessionId: sessionId, events: events),
+                reliable: true
+            )
+            remaining -= batchCount
+        }
     }
 
     func setAudioEnabled(_ enabled: Bool) {

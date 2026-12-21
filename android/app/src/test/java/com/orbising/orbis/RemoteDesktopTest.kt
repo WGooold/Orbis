@@ -1816,6 +1816,56 @@ class RemoteDesktopTest {
         assertEquals("Relay", resolveRemoteDesktopPathLabel(isUdpTransport = false, udpPeerIsLan = false, devicePath = null))
     }
 
+    @Test
+    fun sendRepeatedKeyPressChunksBackspacesWithoutLeakingStickyModifiers() {
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-voice-undo",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { true },
+            ioDispatcher = Dispatchers.Unconfined,
+            callbackDispatcher = Dispatchers.Unconfined,
+        )
+        try {
+            controller.onScreenStarted()
+            val sid = controller.uiState.value.sessionId!!
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.state")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("platform", "darwin")
+                    put("policy", buildJsonObject { put("enabled", true); put("allowInput", true) })
+                    put("permissions", buildJsonObject { put("screenRecording", "granted"); put("accessibility", "granted") })
+                    put("displays", buildJsonArray {})
+                    put("activeSessionId", sid)
+                    put("controlEnabled", true)
+                },
+            )
+            controller.toggleStickyModifier(RemoteDesktopModifier.Ctrl)
+            assertTrue(RemoteDesktopModifier.Ctrl in controller.uiState.value.stickyModifiers)
+            sent.clear()
+
+            controller.sendRepeatedKeyPress("Backspace", 40)
+            assertFalse(RemoteDesktopModifier.Ctrl in controller.uiState.value.stickyModifiers)
+            val inputFrames = sent.filter { it["type"]?.jsonPrimitive?.content == "host.desktop.input" }
+            assertEquals(2, inputFrames.size)
+            val firstBatch = inputFrames[0]["events"]!!.jsonArray
+            val secondBatch = inputFrames[1]["events"]!!.jsonArray
+            assertEquals(32, firstBatch.size)
+            assertEquals(8, secondBatch.size)
+            assertEquals("Backspace", firstBatch[0].jsonObject["key"]?.jsonPrimitive?.content)
+            assertNull(firstBatch[0].jsonObject["modifiers"])
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

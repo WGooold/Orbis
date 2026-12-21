@@ -2918,5 +2918,12 @@
   "工作日晨检": "Weekday morning check",
   "每日构建": "Daily build",
   "单次提醒": "One-time reminder",
-  "前置检查": "Precheck"
+  "前置检查": "Precheck",
+  "语音": "Voice",
+  "聆听中…": "Listening…",
+  "上屏": "Insert",
+  "上屏 + ↵": "Insert + ↵",
+  "转快发": "Edit",
+  "回车": "Enter",
+  "此设备没有可用的本机语音识别服务。继续后，Android 系统语音服务可能通过网络处理音频。请勿口述密码等敏感信息。": "On-device speech recognition is unavailable. If you continue, Android system speech services may process audio over the network. Do not dictate passwords or other sensitive information."
 }

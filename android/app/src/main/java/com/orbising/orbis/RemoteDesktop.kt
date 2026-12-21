@@ -3272,6 +3272,7 @@ internal class RemoteDesktopAudioPlayer {
     }
     private val closed = AtomicBoolean(false)
     private val enabled = AtomicBoolean(true)
+    private val mutedForVoiceCapture = AtomicBoolean(false)
     private val queuedPackets = AtomicInteger(0)
 
     private var audioTrack: AudioTrack? = null
@@ -3287,6 +3288,17 @@ internal class RemoteDesktopAudioPlayer {
         }
     }
 
+    fun setMutedForVoiceCapture(muted: Boolean) {
+        mutedForVoiceCapture.set(muted)
+        if (!closed.get()) {
+            runCatching {
+                executor.execute {
+                    audioTrack?.setVolume(if (muted) 0f else 1f)
+                }
+            }
+        }
+    }
+
     fun stop() {
         if (closed.get()) return
         runCatching {
@@ -3295,7 +3307,7 @@ internal class RemoteDesktopAudioPlayer {
     }
 
     fun submitPacket(packet: RemoteDesktopAudioPacket) {
-        if (closed.get() || !enabled.get()) return
+        if (closed.get() || !enabled.get() || mutedForVoiceCapture.get()) return
         val pending = queuedPackets.incrementAndGet()
         // Cap audio jitter backlog at 6 packets (~120ms) so audio never drifts behind live video.
         if (pending > 6) {
@@ -4988,6 +5000,17 @@ internal class RemoteDesktopController(
 
     fun toggleAudio() {
         setAudioEnabled(!mutableUi.value.audioEnabled)
+    }
+
+    fun setVoiceCaptureDucking(active: Boolean) {
+        audioPlayer.setMutedForVoiceCapture(active)
+    }
+
+    fun sendRepeatedKeyPress(key: String, count: Int) {
+        val capped = count.coerceIn(0, 4096)
+        if (capped <= 0 || key.isBlank()) return
+        val events = List(capped) { RemoteDesktopInputEvent.Key(action = "press", key = key) }
+        sendInputEvents(events, clearStickyAfter = true)
     }
 
     fun setPointerMode(mode: RemoteDesktopPointerMode) {
