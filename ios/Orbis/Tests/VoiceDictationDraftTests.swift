@@ -32,32 +32,50 @@ struct VoiceDictationDraftTests {
         #expect(draft.text == "第一句")
     }
 
-    // RD-VOICE-01: Hold-and-slide intent mapping stays bezel-safe across all 4 anchors.
-    @Test func remoteDesktopVoiceHoldIntentResolvesAcrossAllAnchors() {
-        // Near origin stays direct injection without accidental Enter
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 0, dy: 0, anchor: .rightEdge) == .inject)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -18, dy: -16, anchor: .rightEdge) == .inject)
+    // RD-VOICE-01: Simplified zero-mis-tap Hold gesture resolution across all 4 anchors.
+    @Test func remoteDesktopVoiceHoldIntentUsesSimplifiedSafeInjectOrEscapeCancelAcrossAllAnchors() {
+        for anchor in [RemoteDesktopVoiceAnchor.rightEdge, .leftEdge, .bottomDock, .topHud] {
+            // Normal grip jitter and moderate thumb drift (< 64pt) always safely inject without accidental Enter
+            #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 0, dy: 0, anchor: anchor) == .inject)
+            #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -38, dy: -42, anchor: anchor) == .inject)
+            #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 45, dy: 40, anchor: anchor) == .inject)
 
-        // Right edge (iOS FAB / Android right rail): Up -> Inject+Enter, Left/Inward -> QuickText, Down -> Cancel
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -8, dy: -44, anchor: .rightEdge) == .injectAndEnter)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -48, dy: -6, anchor: .rightEdge) == .stageInQuickText)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 4, dy: 46, anchor: .rightEdge) == .cancel)
+            // Deliberate escape slide (>= 64pt in any direction) cancels cleanly
+            #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 0, dy: 64, anchor: anchor) == .cancel)
+            #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -65, dy: 0, anchor: anchor) == .cancel)
+            #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 48, dy: -48, anchor: anchor) == .cancel)
+        }
 
-        // Left edge (Android left rail): Up -> Inject+Enter, Right/Inward -> QuickText, Down -> Cancel
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 6, dy: -44, anchor: .leftEdge) == .injectAndEnter)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 48, dy: 4, anchor: .leftEdge) == .stageInQuickText)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -4, dy: 46, anchor: .leftEdge) == .cancel)
+        // Single-handed edge taps up to 340ms promote reliably to Hands-Free
+        #expect(shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: 290, maxDistPt: 12) == true)
+        #expect(shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: 340, maxDistPt: 23.5) == true)
+        #expect(shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: 341, maxDistPt: 10) == false)
+        #expect(shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: 200, maxDistPt: 25) == false)
+    }
 
-        // Bottom portrait dock: Up -> Inject+Enter, Left -> QuickText, Down or far Right -> Cancel
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 0, dy: -42, anchor: .bottomDock) == .injectAndEnter)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -46, dy: 0, anchor: .bottomDock) == .stageInQuickText)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 0, dy: 42, anchor: .bottomDock) == .cancel)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 52, dy: 0, anchor: .bottomDock) == .cancel)
+    @Test func voiceLanguageDefaultsToChineseAndContextualHintsExtractWorkspaceIdentifiers() {
+        #expect(OrbisVoiceLanguage.fromStorageId(nil) == .chinese)
+        #expect(OrbisVoiceLanguage.fromStorageId("") == .chinese)
+        #expect(OrbisVoiceLanguage.chinese.resolvedLocaleTag(systemTag: "en_US") == "zh-CN")
+        #expect(OrbisVoiceLanguage.chinese.badge == "中")
 
-        // Top HUD (bezel above): Right -> Inject+Enter, Left -> QuickText, Down -> Cancel
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 45, dy: 4, anchor: .topHud) == .injectAndEnter)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: -45, dy: 4, anchor: .topHud) == .stageInQuickText)
-        #expect(resolveRemoteDesktopVoiceHoldIntent(dx: 4, dy: 48, anchor: .topHud) == .cancel)
+        let second = OrbisVoiceLanguage.chinese.next()
+        #expect(second == .english)
+        #expect(second.resolvedLocaleTag(systemTag: "zh_CN") == "en-US")
+
+        let third = second.next()
+        #expect(third == .system)
+        #expect(third.resolvedLocaleTag(systemTag: "ja_JP") == "ja-JP")
+        #expect(third.next() == .chinese)
+
+        let hints = buildOrbisVoiceContextualStrings(
+            extraHints: ["/Volumes/WD1TB/Orbis/orbis", "feat/remote-desktop-voice-input", "/compact"]
+        )
+        #expect(hints.contains("Orbis"))
+        #expect(hints.contains("orbis"))
+        #expect(hints.contains("remote-desktop-voice-input"))
+        #expect(hints.contains("compact"))
+        #expect(hints.contains("TypeScript"))
     }
 
     // RD-VOICE-01: Multi-segment speech accumulation across thinking pauses + filler cleanup + grapheme undo receipt.

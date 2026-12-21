@@ -14,20 +14,189 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.text.BreakIterator
 import java.util.Locale
-import kotlin.math.abs
 import kotlin.math.hypot
 
 internal enum class VoiceCapturePhase { Idle, Listening, Finishing }
 
-/** Owns one system speech-recognition session for the chat composer. */
+internal enum class OrbisVoiceLanguage(
+    val storageId: String,
+    val badge: String,
+    val accessibilityKey: String,
+) {
+    Chinese("zh-CN", "中", "识别语言：中文"),
+    English("en-US", "EN", "识别语言：英语"),
+    System("system", "Auto", "识别语言：跟随系统");
+
+    fun next(): OrbisVoiceLanguage = when (this) {
+        Chinese -> English
+        English -> System
+        System -> Chinese
+    }
+
+    fun resolvedLocaleTag(systemTag: String = Locale.getDefault().toLanguageTag()): String = when (this) {
+        Chinese -> "zh-CN"
+        English -> "en-US"
+        System -> systemTag.trim().ifEmpty { "zh-CN" }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "orbis_voice_prefs"
+        private const val KEY_LANGUAGE = "orbis.voice.language.v1"
+
+        fun fromStorageId(raw: String?): OrbisVoiceLanguage = when (raw?.trim()) {
+            English.storageId -> English
+            System.storageId -> System
+            else -> Chinese
+        }
+
+        fun load(context: Context): OrbisVoiceLanguage {
+            val raw = runCatching {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString(KEY_LANGUAGE, Chinese.storageId)
+            }.getOrNull()
+            return fromStorageId(raw)
+        }
+
+        fun save(context: Context, language: OrbisVoiceLanguage) {
+            runCatching {
+                context.applicationContext
+                    .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_LANGUAGE, language.storageId)
+                    .apply()
+            }
+        }
+    }
+}
+
+private val DEFAULT_DEVELOPER_VOICE_HINTS = listOf(
+    "Orbis",
+    "Codex",
+    "Claude",
+    "git",
+    "commit",
+    "branch",
+    "worktree",
+    "merge",
+    "rebase",
+    "pull request",
+    "TypeScript",
+    "JavaScript",
+    "Swift",
+    "Kotlin",
+    "Python",
+    "Rust",
+    "Docker",
+    "SSH",
+    "localhost",
+    "README.md",
+    "package.json",
+    "Cargo.toml",
+    "gradle",
+    "xcodebuild",
+    "npm",
+    "pnpm",
+)
+
+internal fun buildOrbisVoiceContextualStrings(
+    extraHints: List<String> = emptyList(),
+    maxCount: Int = 80,
+): List<String> {
+    if (maxCount <= 0) return emptyList()
+    val seen = LinkedHashSet<String>()
+    fun addToken(raw: String) {
+        if (seen.size >= maxCount) return
+        val cleaned = raw.trim().trimStart('/')
+        if (cleaned.length < 2 || cleaned.length > 48) return
+        seen.add(cleaned)
+    }
+
+    for (hint in extraHints) {
+        val trimmed = hint.trim()
+        if (trimmed.isEmpty()) continue
+        if (!trimmed.contains('/') && !trimmed.contains('\\')) {
+            addToken(trimmed)
+        } else {
+            val parts = trimmed.split('/', '\\').filter { it.isNotBlank() }
+            parts.takeLast(2).forEach(::addToken)
+        }
+    }
+    for (term in DEFAULT_DEVELOPER_VOICE_HINTS) {
+        addToken(term)
+    }
+    return seen.toList()
+}
+
+private fun isNetworkSpeechError(error: Int): Boolean =
+    error == SpeechRecognizer.ERROR_NETWORK ||
+        error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+        error == SpeechRecognizer.ERROR_SERVER
+
+private fun createBestSpeechRecognizer(
+    appContext: Context,
+    preferOfflineFallback: Boolean,
+): Pair<SpeechRecognizer, Boolean> {
+    val canOnDevice = VoiceInputController.hasOnDeviceRecognition(appContext)
+    val standardAvailable = SpeechRecognizer.isRecognitionAvailable(appContext)
+    val useOnDevice = canOnDevice && (preferOfflineFallback || !standardAvailable)
+    val instance = if (useOnDevice) {
+        SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
+    } else {
+        SpeechRecognizer.createSpeechRecognizer(appContext)
+    }
+    return instance to useOnDevice
+}
+
+private fun buildBestSpeechRecognizerIntent(
+    languageTag: String,
+    preferOfflineFallback: Boolean,
+): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+    putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+    putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
+    putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+    putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+    // Widen VAD silence thresholds so natural thinking pauses do not prematurely chop utterances.
+    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4500L)
+    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
+    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
+    }
+    if (preferOfflineFallback) {
+        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+    }
+}
+
+/**
+ * Continuous multi-segment system speech-recognition controller for the chat composer.
+ * Uses the system's full hybrid speech engine by default (falling back to on-device only when
+ * offline), defaults to Chinese (zh-CN) with one-tap language switching, and stays open across
+ * thinking pauses until the user taps Stop.
+ */
 internal class VoiceInputController(context: Context) : RecognitionListener {
     companion object {
         fun hasOnDeviceRecognition(context: Context): Boolean =
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
     }
+
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val accumulator = RemoteDesktopVoiceSegmentAccumulator()
+
     private var recognizer: SpeechRecognizer? = null
     private var onComplete: ((String) -> Unit)? = null
+    private var sessionEpoch: Int = 0
+    private var consecutiveEmptySegments: Int = 0
+    private var busyRetryPending: Boolean = false
+    private var offlineFallbackActive: Boolean = false
+
+    private val finishFallbackRunnable = Runnable {
+        if (phase == VoiceCapturePhase.Finishing) {
+            completeSession(error = null)
+        }
+    }
 
     var phase by mutableStateOf(VoiceCapturePhase.Idle)
         private set
@@ -37,107 +206,223 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         private set
     var isOnDevice by mutableStateOf(false)
         private set
+    var language by mutableStateOf(OrbisVoiceLanguage.load(appContext))
+        private set
+
+    fun cycleLanguage(): OrbisVoiceLanguage {
+        val next = language.next()
+        language = next
+        OrbisVoiceLanguage.save(appContext, next)
+        if (phase == VoiceCapturePhase.Listening) {
+            accumulator.commitSegment()
+            transcript = accumulator.combinedTranscript
+            offlineFallbackActive = false
+            destroyRecognizer()
+            scheduleNextSegment(20L)
+        }
+        return next
+    }
 
     fun start(onComplete: (String) -> Unit) {
         if (phase != VoiceCapturePhase.Idle) return
+        sessionEpoch++
+        accumulator.reset()
+        consecutiveEmptySegments = 0
+        busyRetryPending = false
+        offlineFallbackActive = false
         transcript = ""
         errorKey = null
+        language = OrbisVoiceLanguage.load(appContext)
         this.onComplete = onComplete
-
-        try {
-            isOnDevice = hasOnDeviceRecognition(appContext)
-            recognizer = if (isOnDevice) {
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(appContext)
-            }.also { it.setRecognitionListener(this) }
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                if (!isOnDevice) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            }
-            phase = VoiceCapturePhase.Listening
-            recognizer?.startListening(intent)
-        } catch (_: RuntimeException) {
-            finish(error = "语音识别暂不可用")
-        }
+        phase = VoiceCapturePhase.Listening
+        startRecognizerSegment(sessionEpoch)
     }
 
     fun stop() {
         if (phase != VoiceCapturePhase.Listening) return
         phase = VoiceCapturePhase.Finishing
+        mainHandler.removeCallbacks(finishFallbackRunnable)
+        mainHandler.postDelayed(finishFallbackRunnable, 750L)
         try {
-            recognizer?.stopListening()
+            if (recognizer != null) {
+                recognizer?.stopListening()
+            } else {
+                completeSession(error = null)
+            }
         } catch (_: RuntimeException) {
-            finish(error = "语音输入失败，请重试")
+            completeSession(error = "语音输入失败，请重试")
         }
     }
 
     fun destroy() {
-        try {
-            recognizer?.cancel()
-            recognizer?.destroy()
-        } catch (_: RuntimeException) {
-            // The recognition service may already have disconnected during Activity teardown.
-        }
-        recognizer = null
+        sessionEpoch++
+        mainHandler.removeCallbacksAndMessages(null)
+        destroyRecognizer()
+        accumulator.reset()
         onComplete = null
         phase = VoiceCapturePhase.Idle
         transcript = ""
     }
 
-    override fun onReadyForSpeech(params: Bundle?) { phase = VoiceCapturePhase.Listening }
-    override fun onBeginningOfSpeech() { phase = VoiceCapturePhase.Listening }
+    private fun destroyRecognizer() {
+        val current = recognizer ?: return
+        recognizer = null
+        try {
+            current.cancel()
+        } catch (_: RuntimeException) {
+        }
+        try {
+            current.destroy()
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun startRecognizerSegment(expectedEpoch: Int) {
+        if (sessionEpoch != expectedEpoch || phase != VoiceCapturePhase.Listening) return
+        destroyRecognizer()
+        try {
+            val (instance, onDevice) = createBestSpeechRecognizer(appContext, offlineFallbackActive)
+            isOnDevice = onDevice
+            recognizer = instance.also { it.setRecognitionListener(this) }
+            val intent = buildBestSpeechRecognizerIntent(
+                languageTag = language.resolvedLocaleTag(),
+                preferOfflineFallback = offlineFallbackActive && !onDevice,
+            )
+            recognizer?.startListening(intent)
+        } catch (_: RuntimeException) {
+            completeSession(error = "语音识别暂不可用")
+        }
+    }
+
+    private fun scheduleNextSegment(delayMs: Long = 35L) {
+        val epoch = sessionEpoch
+        mainHandler.postDelayed({
+            if (sessionEpoch == epoch && phase == VoiceCapturePhase.Listening) {
+                startRecognizerSegment(epoch)
+            }
+        }, delayMs)
+    }
+
+    override fun onReadyForSpeech(params: Bundle?) {
+        busyRetryPending = false
+    }
+
+    override fun onBeginningOfSpeech() {
+        busyRetryPending = false
+    }
+
     override fun onRmsChanged(rmsdB: Float) = Unit
     override fun onBufferReceived(buffer: ByteArray?) = Unit
-    override fun onEndOfSpeech() { phase = VoiceCapturePhase.Finishing }
+    override fun onEndOfSpeech() = Unit
     override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
     override fun onPartialResults(partialResults: Bundle?) {
-        transcript = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
+        val candidate = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
+        if (candidate.isNotBlank()) {
+            accumulator.updatePartial(candidate)
+            transcript = accumulator.combinedTranscript
+        }
     }
 
     override fun onResults(results: Bundle?) {
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
         val result = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            ?.firstOrNull()?.takeIf(String::isNotBlank) ?: transcript
-        finish(result = result)
+            ?.firstOrNull()?.takeIf(String::isNotBlank)
+        val added = accumulator.commitSegment(result)
+        transcript = accumulator.combinedTranscript
+
+        if (phase == VoiceCapturePhase.Finishing) {
+            completeSession(error = null)
+            return
+        }
+
+        if (added) {
+            consecutiveEmptySegments = 0
+        } else {
+            consecutiveEmptySegments++
+        }
+        if (consecutiveEmptySegments >= 10) {
+            completeSession(error = "未听清，请再试一次")
+            return
+        }
+        scheduleNextSegment(25L)
     }
 
     override fun onError(error: Int) {
-        val partial = transcript.trim()
-        if (partial.isNotEmpty()) {
-            finish(result = partial)
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
+        val added = accumulator.commitSegment()
+        transcript = accumulator.combinedTranscript
+
+        if (!offlineFallbackActive && isNetworkSpeechError(error) && hasOnDeviceRecognition(appContext)) {
+            offlineFallbackActive = true
+            if (phase == VoiceCapturePhase.Listening) {
+                scheduleNextSegment(35L)
+                return
+            }
+        }
+
+        if (phase == VoiceCapturePhase.Finishing) {
+            val message = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未听清，请再试一次"
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请在系统设置中允许麦克风权限"
+                else -> "语音输入失败，请重试"
+            }
+            completeSession(error = message)
             return
         }
-        val message = when (error) {
-            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未听清，请再试一次"
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请在系统设置中允许麦克风权限"
-            else -> "语音输入失败，请重试"
+
+        when (error) {
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
+                if (added) consecutiveEmptySegments = 0 else consecutiveEmptySegments++
+                if (consecutiveEmptySegments >= 10) {
+                    completeSession(error = "未听清，请再试一次")
+                } else {
+                    scheduleNextSegment(40L)
+                }
+            }
+            SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                if (!busyRetryPending) {
+                    busyRetryPending = true
+                    scheduleNextSegment(140L)
+                } else {
+                    completeSession(error = "语音输入失败，请重试")
+                }
+            }
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                completeSession(error = "请在系统设置中允许麦克风权限")
+            }
+            else -> {
+                completeSession(error = "语音输入失败，请重试")
+            }
         }
-        finish(error = message)
     }
 
-    private fun finish(result: String? = null, error: String? = null) {
-        val recognized = result?.trim().orEmpty()
+    private fun completeSession(error: String?) {
+        mainHandler.removeCallbacks(finishFallbackRunnable)
+        accumulator.commitSegment()
+        val recognized = accumulator.combinedTranscript.trim()
+        val callback = onComplete
+
+        sessionEpoch++
+        destroyRecognizer()
+        accumulator.reset()
         phase = VoiceCapturePhase.Idle
         transcript = recognized
         errorKey = error?.takeIf { recognized.isEmpty() }
-        if (recognized.isNotEmpty()) onComplete?.invoke(recognized)
         onComplete = null
-        try {
-            recognizer?.destroy()
-        } catch (_: RuntimeException) {
-            // Ignore service teardown races.
+        if (recognized.isNotEmpty()) {
+            callback?.invoke(recognized)
         }
-        recognizer = null
     }
 }
 
 // ── RD-VOICE-01: Remote Desktop 1st-Level Voice Input Model & Continuous Controller ──
+
+internal const val REMOTE_DESKTOP_VOICE_TAP_MAX_MS = 340L
+internal const val REMOTE_DESKTOP_VOICE_TAP_MAX_DIST_DP = 24f
+internal const val REMOTE_DESKTOP_VOICE_CANCEL_THRESHOLD_DP = 64f
 
 internal enum class RemoteDesktopVoiceAnchor {
     RightEdge,
@@ -158,43 +443,28 @@ internal enum class RemoteDesktopVoiceCaptureMode {
     HandsFree,
 }
 
+internal fun shouldPromoteRemoteDesktopVoiceTapToHandsFree(
+    elapsedMs: Long,
+    maxDistDp: Float,
+): Boolean = elapsedMs <= REMOTE_DESKTOP_VOICE_TAP_MAX_MS && maxDistDp < REMOTE_DESKTOP_VOICE_TAP_MAX_DIST_DP
+
+/**
+ * Simplified zero-mis-tap Hold gesture resolution:
+ * - Releasing near the mic button (< 64dp) ALWAYS safely injects text without pressing Enter.
+ * - Dragging far away (>= 64dp in any direction) cancels capture cleanly.
+ * Explicit actions ([取消], [转快发], [上屏], [↵], [⌫]) live as clear tappable buttons on the Hands-Free / receipt capsule.
+ */
 internal fun resolveRemoteDesktopVoiceHoldIntent(
     dx: Float,
     dy: Float,
-    anchor: RemoteDesktopVoiceAnchor,
-    threshold: Float = 36f,
+    @Suppress("UNUSED_PARAMETER") anchor: RemoteDesktopVoiceAnchor,
+    threshold: Float = REMOTE_DESKTOP_VOICE_CANCEL_THRESHOLD_DP,
 ): RemoteDesktopVoiceCommitIntent {
     val dist = hypot(dx, dy)
-    if (dist < threshold) return RemoteDesktopVoiceCommitIntent.Inject
-    val absX = abs(dx)
-    val absY = abs(dy)
-
-    return when (anchor) {
-        RemoteDesktopVoiceAnchor.RightEdge -> when {
-            dy <= -threshold && absY >= absX * 0.75f -> RemoteDesktopVoiceCommitIntent.InjectAndEnter
-            dx <= -threshold && absX > absY * 0.75f -> RemoteDesktopVoiceCommitIntent.StageInQuickText
-            dy >= threshold && absY >= absX * 0.75f -> RemoteDesktopVoiceCommitIntent.Cancel
-            else -> RemoteDesktopVoiceCommitIntent.Inject
-        }
-        RemoteDesktopVoiceAnchor.LeftEdge -> when {
-            dy <= -threshold && absY >= absX * 0.75f -> RemoteDesktopVoiceCommitIntent.InjectAndEnter
-            dx >= threshold && absX > absY * 0.75f -> RemoteDesktopVoiceCommitIntent.StageInQuickText
-            dy >= threshold && absY >= absX * 0.75f -> RemoteDesktopVoiceCommitIntent.Cancel
-            else -> RemoteDesktopVoiceCommitIntent.Inject
-        }
-        RemoteDesktopVoiceAnchor.BottomDock -> when {
-            dy <= -threshold && absY >= absX * 0.75f -> RemoteDesktopVoiceCommitIntent.InjectAndEnter
-            dx <= -threshold && absX > absY * 0.75f -> RemoteDesktopVoiceCommitIntent.StageInQuickText
-            (dy >= threshold && absY >= absX * 0.75f) || (dx >= threshold * 1.15f && absX > absY * 0.75f) ->
-                RemoteDesktopVoiceCommitIntent.Cancel
-            else -> RemoteDesktopVoiceCommitIntent.Inject
-        }
-        RemoteDesktopVoiceAnchor.TopHud -> when {
-            dx >= threshold && absX >= absY * 0.75f -> RemoteDesktopVoiceCommitIntent.InjectAndEnter
-            dx <= -threshold && absX >= absY * 0.75f -> RemoteDesktopVoiceCommitIntent.StageInQuickText
-            dy >= threshold && absY > absX * 0.75f -> RemoteDesktopVoiceCommitIntent.Cancel
-            else -> RemoteDesktopVoiceCommitIntent.Inject
-        }
+    return if (dist >= threshold) {
+        RemoteDesktopVoiceCommitIntent.Cancel
+    } else {
+        RemoteDesktopVoiceCommitIntent.Inject
     }
 }
 
@@ -365,8 +635,9 @@ internal data class RemoteDesktopVoiceUndoReceipt(
 
 /**
  * Continuous multi-segment SpeechRecognizer controller for Remote Desktop 1st-level voice input.
- * Keeps listening across natural thinking pauses while the user holds the mic button or locks
- * Hands-Free mode, mutes remote PC audio bleed during capture, and flushes cleanly on release.
+ * Uses the system's full hybrid speech engine by default (falling back to on-device only when
+ * offline), defaults to Chinese (zh-CN) with one-tap language switching, keeps listening across
+ * natural thinking pauses, mutes remote PC audio bleed during capture, and flushes cleanly on release.
  */
 internal class RemoteDesktopVoiceController(context: Context) : RecognitionListener {
     private val appContext = context.applicationContext
@@ -377,6 +648,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     private var sessionEpoch: Int = 0
     private var consecutiveEmptySegments: Int = 0
     private var busyRetryPending: Boolean = false
+    private var offlineFallbackActive: Boolean = false
     private var duckingArmed: Boolean = false
     private var pendingCommitIntent: RemoteDesktopVoiceCommitIntent = RemoteDesktopVoiceCommitIntent.Inject
     private var onCommit: ((String, RemoteDesktopVoiceCommitIntent) -> Unit)? = null
@@ -400,9 +672,25 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         private set
     var isOnDevice by mutableStateOf(false)
         private set
+    var language by mutableStateOf(OrbisVoiceLanguage.load(appContext))
+        private set
 
     val isActive: Boolean
         get() = phase != VoiceCapturePhase.Idle
+
+    fun cycleLanguage(): OrbisVoiceLanguage {
+        val next = language.next()
+        language = next
+        OrbisVoiceLanguage.save(appContext, next)
+        if (phase == VoiceCapturePhase.Listening) {
+            accumulator.commitSegment()
+            liveDisplayText = accumulator.cleanedTranscript
+            offlineFallbackActive = false
+            destroyRecognizer()
+            scheduleNextSegment(20L)
+        }
+        return next
+    }
 
     fun start(
         mode: RemoteDesktopVoiceCaptureMode,
@@ -414,11 +702,13 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         accumulator.reset()
         consecutiveEmptySegments = 0
         busyRetryPending = false
+        offlineFallbackActive = false
         captureMode = mode
         holdIntent = RemoteDesktopVoiceCommitIntent.Inject
         pendingCommitIntent = RemoteDesktopVoiceCommitIntent.Inject
         liveDisplayText = ""
         errorKey = null
+        language = OrbisVoiceLanguage.load(appContext)
         this.onAudioDuckingChanged = onAudioDuckingChanged
         this.onCommit = onCommit
         setDucking(true)
@@ -522,20 +812,13 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         if (sessionEpoch != expectedEpoch || phase != VoiceCapturePhase.Listening) return
         destroyRecognizer()
         try {
-            isOnDevice = VoiceInputController.hasOnDeviceRecognition(appContext)
-            recognizer = if (isOnDevice) {
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(appContext)
-            } else {
-                SpeechRecognizer.createSpeechRecognizer(appContext)
-            }.also { it.setRecognitionListener(this) }
-
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                if (!isOnDevice) putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            }
+            val (instance, onDevice) = createBestSpeechRecognizer(appContext, offlineFallbackActive)
+            isOnDevice = onDevice
+            recognizer = instance.also { it.setRecognitionListener(this) }
+            val intent = buildBestSpeechRecognizerIntent(
+                languageTag = language.resolvedLocaleTag(),
+                preferOfflineFallback = offlineFallbackActive && !onDevice,
+            )
             recognizer?.startListening(intent)
         } catch (_: RuntimeException) {
             completeSession(error = "语音识别暂不可用")
@@ -591,7 +874,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         } else {
             consecutiveEmptySegments++
         }
-        if (consecutiveEmptySegments >= 8) {
+        if (consecutiveEmptySegments >= 10) {
             completeSession(error = "未听清，请再试一次")
             return
         }
@@ -602,6 +885,14 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
         val added = accumulator.commitSegment()
         liveDisplayText = accumulator.cleanedTranscript
+
+        if (!offlineFallbackActive && isNetworkSpeechError(error) && VoiceInputController.hasOnDeviceRecognition(appContext)) {
+            offlineFallbackActive = true
+            if (phase == VoiceCapturePhase.Listening) {
+                scheduleNextSegment(35L)
+                return
+            }
+        }
 
         if (phase == VoiceCapturePhase.Finishing) {
             val message = when (error) {
@@ -616,7 +907,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         when (error) {
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                 if (added) consecutiveEmptySegments = 0 else consecutiveEmptySegments++
-                if (consecutiveEmptySegments >= 8) {
+                if (consecutiveEmptySegments >= 10) {
                     completeSession(error = "未听清，请再试一次")
                 } else {
                     scheduleNextSegment(40L)

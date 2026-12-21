@@ -2020,10 +2020,12 @@ internal object LocalizationCatalog {
         "来源暂时无法提供这部分内容。" to "Source cannot currently provide this content.",
         "来源未报告" to "Not reported by source",
         "来自：{0}" to "From: {0}",
+        "松手上屏" to "Release to insert",
         "松手以确认切换" to "Release to confirm the switch",
         "松手停用" to "Release to disable",
         "松手关闭" to "Release to close",
         "松手加载" to "Release to load",
+        "松手取消" to "Release to cancel",
         "松手后确认停用" to "Release to confirm disabling",
         "松手启用" to "Release to enable",
         "松手查看" to "Release for info",
@@ -2150,10 +2152,10 @@ internal object LocalizationCatalog {
         "正在查询官方额度" to "Checking official quota",
         "正在查询配额" to "Checking quota",
         "正在校验" to "Verifying",
-        "正在校验安装包…" to "Verifying installer…",
-        "正在核对子任务状态，以下为最后已知信息" to "Checking subtask status. Showing the last known information.",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "正在校验安装包…" to "Verifying installer…",
+        "正在核对子任务状态，以下为最后已知信息" to "Checking subtask status. Showing the last known information.",
         "正在检查…" to "Checking…",
         "正在检查更新…" to "Checking for updates…",
         "正在测试连接..." to "Testing connection...",
@@ -2302,10 +2304,10 @@ internal object LocalizationCatalog {
         "清单未读到" to "List not loaded",
         "清单被截断" to "List truncated",
         "清单里没有这个领域" to "This domain is absent from the list",
-        "清晰" to "Sharp",
-        "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "清晰" to "Sharp",
+        "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
         "清理孤儿" to "Clean Orphans",
         "清理已完成" to "Clear finished",
         "清理已完成任务" to "Clear finished tasks",
@@ -2318,6 +2320,7 @@ internal object LocalizationCatalog {
         "渠道类型" to "Channel type",
         "渲染预览" to "Rendered view",
         "源文件已不可读，无法续传" to "Source file is no longer readable. Cannot resume.",
+        "滑开取消" to "Slide away to cancel",
         "滚轮" to "Scroll",
         "灰绿" to "Sage",
         "点「键盘」或「组合键」可使用电脑全键盘、组合快捷键与手机输入法（长按修饰键可锁定连按）" to "Tap Keyboard or Shortcuts for full PC keys, combo shortcuts, and phone IME (long-press modifiers to lock)",
@@ -2453,11 +2456,11 @@ internal object LocalizationCatalog {
         "目录缺少总数" to "Catalog is missing total count",
         "目录缺少条数" to "Catalog is missing entry count",
         "目录读取请求未送达。" to "Folder request was not delivered.",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "目录读取超时，请重试" to "Folder read timed out. Try again.",
         "目录读取超时，请重试。" to "Folder read timed out. Try again.",
         "目标 Agent 配置目录尚未初始化" to "The target Agent configuration directory is not initialized yet.",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "目标技能目录存在未托管同名内容" to "An unmanaged item with the same name exists in the target Skill directory.",
         "目标技能目录被非托管内容占用" to "The target Skill directory is occupied by unmanaged content.",
         "目标电脑已变更、未连接或正在创建会话，请返回目录重试" to "Target computer changed, disconnected or is creating a session. Return to folders and try again.",
@@ -2605,11 +2608,11 @@ internal object LocalizationCatalog {
         "缺少 OpenClaw Gateway 令牌。此连接由环境变量管理，请在电脑为 Orbis Host 设置 ORBIS_OPENCLAW_TOKEN，再重启 Host。" to "OpenClaw Gateway token missing. This connection is managed by environment variables. Set ORBIS_OPENCLAW_TOKEN for Orbis Host and restart Host.",
         "缺少 OpenClaw Gateway 令牌。请在电脑的 Orbis Host → OpenClaw 填入 Gateway 令牌并应用。" to "OpenClaw Gateway token missing. On your computer, open Orbis Host → OpenClaw, enter the Gateway token, and apply the change.",
         "缺席原因：" to "Reason for absence: ",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "缺席没有给原因，不能当成 0 条" to "No reason for absence; cannot assume zero records",
         "缺席没有给原因，不能当成完整目录" to "No reason for absence; cannot assume a complete catalog",
         "缺席没有给原因，不能当成没有切换" to "No reason for absence; cannot assume no pending switch",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "网易 126" to "NetEase 126 Mail",
         "网易 163" to "NetEase 163 Mail",
         "网格" to "Grid",
@@ -2706,6 +2709,9 @@ internal object LocalizationCatalog {
         "设置未确认" to "Settings unconfirmed",
         "设置未确认，请检查当前权限后重试" to "Settings unconfirmed. Check current permissions before retrying.",
         "设置此 Codex 会话的思考强度" to "Set the reasoning effort for this Codex session",
+        "识别语言：中文" to "Recognition language: Chinese",
+        "识别语言：英语" to "Recognition language: English",
+        "识别语言：跟随系统" to "Recognition language: System",
         "诊断记录" to "Diagnostics",
         "该 Session 当前由在线 Runtime 打开，请从 Runtime 列表进入" to "This session is open in an online runtime. Open it from the runtime list.",
         "该 Session 没有可用的本地历史缓存" to "No local history cache for this session",
@@ -2754,14 +2760,14 @@ internal object LocalizationCatalog {
         "请更新电脑上的 Orbis 以管理 Skill 与 MCP" to "Update Orbis on your computer to manage Skills & MCP",
         "请更新电脑端 Orbis Host" to "Update Orbis Host on your computer",
         "请查看附件。" to "Please see the attachments.",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "请求响应较慢，点击重试" to "Response is taking longer than expected. Tap to retry",
         "请求已取消" to "Request cancelled",
         "请求范围不可读取" to "Requested range is unreadable",
         "请求范围不可读取。" to "Requested range is unreadable.",
         "请确认电脑上的配对窗口还开着，再扫一次二维码" to "Make sure the pairing window is open on the computer, then scan again",
         "请立即复制保存，关闭后将不再明文显示。" to "Copy and save this now. It won't be shown in plaintext again after closing.",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "请立即复制并保存该 Webhook 签名密钥，关闭后将不再显示。" to "Copy and save this Webhook signing secret now. It won't be shown again after closing.",
         "请输入 {0}–{1} 个字符" to "Enter {0}–{1} characters",
         "请选择 {0}–{1} 项" to "Select {0}–{1} items",
@@ -2906,14 +2912,14 @@ internal object LocalizationCatalog {
         "这条内容已选定其他会话" to "This item is already assigned to another session",
         "这条记录只能预览" to "This record is preview only",
         "这里修改的是当前会话的持久权限设置，不会改变其他会话或新会话默认值。允许一次（once）只批准当前操作，不会修改会话权限。" to "These changes apply to the current session's persistent permissions. They do not change other sessions or defaults for new sessions. Allow once approves only the current operation and does not change session permissions.",
+    )
+    private fun part19(): Map<String, String> = mapOf(
         "进入" to "Open",
         "进入对话" to "Open chat",
         "进入总管对话" to "Open bot chat",
         "进程" to "Processes",
         "进行中" to "In progress",
         "进行中 {0} 项" to "{0} in progress",
-    )
-    private fun part19(): Map<String, String> = mapOf(
         "进行中与协作" to "Active & collaboration",
         "进行中与已跟踪" to "In progress & tracked",
         "远程" to "Remote",
@@ -3058,14 +3064,14 @@ internal object LocalizationCatalog {
         "重新核对" to "Check again",
         "重新检查" to "Check again",
         "重新读取" to "Reload",
+    )
+    private fun part20(): Map<String, String> = mapOf(
         "重新读取文件清单" to "Reload file list",
         "重新连接" to "Reconnect",
         "重新配对" to "Pair again",
         "重置 " to "Resets ",
         "重置 {0}" to "Resets {0}",
         "重置倒计时 {0}" to "Reset in {0}",
-    )
-    private fun part20(): Map<String, String> = mapOf(
         "重置时间：" to "Resets at: ",
         "重置缩放" to "Reset zoom",
         "重试" to "Retry",

@@ -15,71 +15,67 @@ class VoiceTextCleanupRulesTest {
         assertEquals("我就是这么想的。", VoiceTextCleanupRules.clean("我就是这么想的。"))
     }
 
-    @Test fun remoteDesktopVoiceHoldIntentResolvesAcrossAllAnchors() {
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.Inject,
-            resolveRemoteDesktopVoiceHoldIntent(0f, 0f, RemoteDesktopVoiceAnchor.RightEdge),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.Inject,
-            resolveRemoteDesktopVoiceHoldIntent(-16f, -15f, RemoteDesktopVoiceAnchor.RightEdge),
-        )
+    @Test fun remoteDesktopVoiceHoldIntentUsesSimplifiedSafeInjectOrEscapeCancelAcrossAllAnchors() {
+        for (anchor in RemoteDesktopVoiceAnchor.entries) {
+            // Normal grip jitter and moderate thumb drift (< 64dp) always safely inject without accidental Enter
+            assertEquals(
+                RemoteDesktopVoiceCommitIntent.Inject,
+                resolveRemoteDesktopVoiceHoldIntent(0f, 0f, anchor),
+            )
+            assertEquals(
+                RemoteDesktopVoiceCommitIntent.Inject,
+                resolveRemoteDesktopVoiceHoldIntent(-38f, -42f, anchor),
+            )
+            assertEquals(
+                RemoteDesktopVoiceCommitIntent.Inject,
+                resolveRemoteDesktopVoiceHoldIntent(45f, 40f, anchor),
+            )
 
-        // Right edge rail
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.InjectAndEnter,
-            resolveRemoteDesktopVoiceHoldIntent(-6f, -44f, RemoteDesktopVoiceAnchor.RightEdge),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.StageInQuickText,
-            resolveRemoteDesktopVoiceHoldIntent(-48f, -4f, RemoteDesktopVoiceAnchor.RightEdge),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.Cancel,
-            resolveRemoteDesktopVoiceHoldIntent(4f, 46f, RemoteDesktopVoiceAnchor.RightEdge),
-        )
+            // Deliberate escape slide (>= 64dp in any direction) cancels cleanly
+            assertEquals(
+                RemoteDesktopVoiceCommitIntent.Cancel,
+                resolveRemoteDesktopVoiceHoldIntent(0f, 64f, anchor),
+            )
+            assertEquals(
+                RemoteDesktopVoiceCommitIntent.Cancel,
+                resolveRemoteDesktopVoiceHoldIntent(-65f, 0f, anchor),
+            )
+            assertEquals(
+                RemoteDesktopVoiceCommitIntent.Cancel,
+                resolveRemoteDesktopVoiceHoldIntent(48f, -48f, anchor),
+            )
+        }
 
-        // Left edge rail (mirrored inward horizontal gesture)
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.InjectAndEnter,
-            resolveRemoteDesktopVoiceHoldIntent(6f, -44f, RemoteDesktopVoiceAnchor.LeftEdge),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.StageInQuickText,
-            resolveRemoteDesktopVoiceHoldIntent(48f, 4f, RemoteDesktopVoiceAnchor.LeftEdge),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.Cancel,
-            resolveRemoteDesktopVoiceHoldIntent(-4f, 46f, RemoteDesktopVoiceAnchor.LeftEdge),
-        )
+        // Single-handed edge taps up to 340ms promote reliably to Hands-Free
+        org.junit.Assert.assertTrue(shouldPromoteRemoteDesktopVoiceTapToHandsFree(290L, 12f))
+        org.junit.Assert.assertTrue(shouldPromoteRemoteDesktopVoiceTapToHandsFree(340L, 23.5f))
+        org.junit.Assert.assertFalse(shouldPromoteRemoteDesktopVoiceTapToHandsFree(341L, 10f))
+        org.junit.Assert.assertFalse(shouldPromoteRemoteDesktopVoiceTapToHandsFree(200L, 25f))
+    }
 
-        // Bottom portrait dock
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.InjectAndEnter,
-            resolveRemoteDesktopVoiceHoldIntent(0f, -42f, RemoteDesktopVoiceAnchor.BottomDock),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.StageInQuickText,
-            resolveRemoteDesktopVoiceHoldIntent(-46f, 0f, RemoteDesktopVoiceAnchor.BottomDock),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.Cancel,
-            resolveRemoteDesktopVoiceHoldIntent(0f, 42f, RemoteDesktopVoiceAnchor.BottomDock),
-        )
+    @Test fun voiceLanguageDefaultsToChineseAndContextualHintsExtractWorkspaceIdentifiers() {
+        assertEquals(OrbisVoiceLanguage.Chinese, OrbisVoiceLanguage.fromStorageId(null))
+        assertEquals(OrbisVoiceLanguage.Chinese, OrbisVoiceLanguage.fromStorageId(""))
+        assertEquals("zh-CN", OrbisVoiceLanguage.Chinese.resolvedLocaleTag("en-US"))
+        assertEquals("中", OrbisVoiceLanguage.Chinese.badge)
 
-        // Top HUD
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.InjectAndEnter,
-            resolveRemoteDesktopVoiceHoldIntent(45f, 4f, RemoteDesktopVoiceAnchor.TopHud),
+        val second = OrbisVoiceLanguage.Chinese.next()
+        assertEquals(OrbisVoiceLanguage.English, second)
+        assertEquals("en-US", second.resolvedLocaleTag("zh-CN"))
+
+        val third = second.next()
+        assertEquals(OrbisVoiceLanguage.System, third)
+        assertEquals("ja-JP", third.resolvedLocaleTag("ja-JP"))
+        assertEquals(OrbisVoiceLanguage.Chinese, third.next())
+
+        val hints = buildOrbisVoiceContextualStrings(
+            extraHints = listOf("/Volumes/WD1TB/Orbis/orbis", "feat/remote-desktop-voice-input", "/compact"),
         )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.StageInQuickText,
-            resolveRemoteDesktopVoiceHoldIntent(-45f, 4f, RemoteDesktopVoiceAnchor.TopHud),
-        )
-        assertEquals(
-            RemoteDesktopVoiceCommitIntent.Cancel,
-            resolveRemoteDesktopVoiceHoldIntent(4f, 48f, RemoteDesktopVoiceAnchor.TopHud),
-        )
+        org.junit.Assert.assertTrue(hints.contains("Orbis"))
+        org.junit.Assert.assertTrue(hints.contains("orbis"))
+        org.junit.Assert.assertTrue(hints.contains("remote-desktop-voice-input"))
+        org.junit.Assert.assertTrue(hints.contains("compact"))
+        org.junit.Assert.assertTrue(hints.contains("TypeScript"))
     }
 
     @Test fun remoteDesktopVoiceAccumulatorAndUndoReceiptHandleMultiSegmentPausesAndGraphemes() {

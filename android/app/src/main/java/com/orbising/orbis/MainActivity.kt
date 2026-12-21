@@ -3523,10 +3523,31 @@ internal fun ChatScreen(
                                     voiceCleanupStatus != null -> voiceCleanupStatus!!
                                     else -> "聆听中…"
                                 }
-                                Text(L10n.tr(status), Modifier.semantics {
-                                    liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
-                                }, style = MaterialTheme.typography.labelSmall,
-                                    color = if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(L10n.tr(status), Modifier.semantics {
+                                        liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
+                                    }, style = MaterialTheme.typography.labelSmall,
+                                        color = if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if (voiceInput.phase == VoiceCapturePhase.Listening) {
+                                        Text(
+                                            text = voiceInput.language.badge,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                                .clickable(role = Role.Button) { voiceInput.cycleLanguage() }
+                                                .padding(horizontal = 6.dp, vertical = 1.dp)
+                                                .semantics {
+                                                    contentDescription = L10n.tr(voiceInput.language.accessibilityKey)
+                                                }
+                                                .testTag("chat-voice-lang"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
                                 if (voiceInput.phase == VoiceCapturePhase.Listening && voiceInput.transcript.isNotBlank()) {
                                     Text(voiceInput.transcript, style = MaterialTheme.typography.bodySmall,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)

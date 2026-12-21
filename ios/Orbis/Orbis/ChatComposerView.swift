@@ -348,10 +348,28 @@ struct ChatComposerView: View, Equatable {
                     Image(systemName: voiceInput.errorMessage == nil ? "waveform" : "exclamationmark.circle")
                         .foregroundStyle(voiceInput.errorMessage == nil ? accent : p.error)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(voiceInput.errorMessage.map { L10n.tr($0) } ?? L10n.tr(
-                            voiceInput.isFinishing ? "正在整理语音" :
-                                voiceCleanupStatus ?? "聆听中…"))
-                            .font(.orbisCaption()).foregroundStyle(voiceInput.errorMessage == nil ? p.secondary : p.error)
+                        HStack(spacing: 8) {
+                            Text(voiceInput.errorMessage.map { L10n.tr($0) } ?? L10n.tr(
+                                voiceInput.isFinishing ? "正在整理语音" :
+                                    voiceCleanupStatus ?? "聆听中…"))
+                                .font(.orbisCaption()).foregroundStyle(voiceInput.errorMessage == nil ? p.secondary : p.error)
+                            if voiceInput.isListening {
+                                Button {
+                                    OrbisHaptics.selectionChanged()
+                                    _ = voiceInput.cycleLanguage()
+                                } label: {
+                                    Text(voiceInput.language.badge)
+                                        .font(.orbisCaption(.semibold))
+                                        .foregroundStyle(accent)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(p.lift, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(L10n.tr(voiceInput.language.accessibilityKey))
+                                .accessibilityIdentifier("chat-voice-lang")
+                            }
+                        }
                         if voiceCleanupCleanedDraft == currentDraft, let original = voiceCleanupRawDraft {
                             Button(L10n.tr("还原识别原文")) {
                                 setProgrammaticDraft(original)
@@ -590,7 +608,8 @@ struct ChatComposerView: View, Equatable {
         cancelVoiceCleanup()
         voiceSavedDraft = nil
         let revision = facts.draftRevision
-        voiceInput.start(draft: currentDraft) { spoken in
+        let hints = ([runtime.cwd] + facts.commands.map(\.name) + attachments.map(\.name)).filter { !$0.isEmpty }
+        voiceInput.start(draft: currentDraft, contextualHints: hints) { spoken in
             let expected = voiceSavedDraft ?? spoken.original
             voiceSavedDraft = nil
             guard actions.isCurrent, facts.draftRevision == revision, currentDraft == expected,

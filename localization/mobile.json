@@ -2929,5 +2929,11 @@
   "迷你编辑条": "Mini edit bar",
   "收起编辑条": "Close edit bar",
   "光标左移": "Move cursor left",
-  "光标右移": "Move cursor right"
+  "光标右移": "Move cursor right",
+  "松手上屏": "Release to insert",
+  "松手取消": "Release to cancel",
+  "滑开取消": "Slide away to cancel",
+  "识别语言：中文": "Recognition language: Chinese",
+  "识别语言：英语": "Recognition language: English",
+  "识别语言：跟随系统": "Recognition language: System"
 }

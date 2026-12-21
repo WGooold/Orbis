@@ -675,8 +675,10 @@ private struct RemoteDesktopSessionContent: View {
         armVoiceUndoReceipt(nil)
         OrbisHaptics.selectionChanged()
         let initialMode: RemoteDesktopVoiceCaptureMode = RemoteDesktopVoiceController.hasImmediatePermissions ? .hold : .handsFree
+        let hints = ([store.selectedHost?.hostName ?? ""] + store.runtimes.map(\.cwd)).filter { !$0.isEmpty }
         voiceController.start(
             mode: initialMode,
+            contextualHints: hints,
             onAudioDuckingChanged: { [weak desktop] active in
                 desktop?.setVoiceCaptureDucking(active)
             },
@@ -703,7 +705,7 @@ private struct RemoteDesktopSessionContent: View {
             return
         }
         guard voiceController.isActive, voiceController.captureMode == .hold else { return }
-        if elapsedMs <= 240 && maxDistPt < 18 {
+        if shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: elapsedMs, maxDistPt: Double(maxDistPt)) {
             voiceController.promoteToHandsFree()
         } else {
             let resolved = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: anchor)
@@ -725,8 +727,10 @@ private struct RemoteDesktopSessionContent: View {
             voiceController.finish(intent: .inject)
         } else if !voiceController.isActive {
             armVoiceUndoReceipt(nil)
+            let hints = ([store.selectedHost?.hostName ?? ""] + store.runtimes.map(\.cwd)).filter { !$0.isEmpty }
             voiceController.start(
                 mode: .handsFree,
+                contextualHints: hints,
                 onAudioDuckingChanged: { [weak desktop] active in
                     desktop?.setVoiceCaptureDucking(active)
                 },
@@ -826,8 +830,13 @@ private struct RemoteDesktopSessionContent: View {
                         isFinishing: voiceController.isFinishing,
                         captureMode: voiceController.captureMode,
                         holdIntent: voiceController.holdIntent,
+                        language: voiceController.language,
                         liveText: voiceController.liveDisplayText,
                         receipt: voiceUndoReceipt,
+                        onCycleLanguage: {
+                            OrbisHaptics.selectionChanged()
+                            _ = voiceController.cycleLanguage()
+                        },
                         onHandsFreeCommit: { intent in
                             OrbisHaptics.selectionChanged()
                             voiceController.finish(intent: intent)
@@ -5659,8 +5668,10 @@ private struct RemoteDesktopVoiceCapsuleView: View {
     let isFinishing: Bool
     let captureMode: RemoteDesktopVoiceCaptureMode
     let holdIntent: RemoteDesktopVoiceCommitIntent
+    let language: OrbisVoiceLanguage
     let liveText: String
     let receipt: RemoteDesktopVoiceUndoReceipt?
+    var onCycleLanguage: () -> Void = {}
     let onHandsFreeCommit: (RemoteDesktopVoiceCommitIntent) -> Void
     var onHandsFreeBackspaceStart: (() -> Void)? = nil
     var onHandsFreeBackspaceStep: () -> Void = {}
@@ -5678,6 +5689,13 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                     .fill(isFinishing ? darkHud.accent : (holdIntent == .cancel ? darkHud.error.opacity(0.65) : darkHud.error))
                     .frame(width: 8, height: 8)
 
+                capsuleChip(
+                    label: language.badge,
+                    accessibilityLabel: L10n.tr(language.accessibilityKey),
+                    id: "remote-desktop-voice-lang",
+                    action: (captureMode == .handsFree && !isFinishing) ? onCycleLanguage : nil
+                )
+
                 Text(liveText.isEmpty ? L10n.tr(isFinishing ? "正在整理语音" : "聆听中…") : liveText)
                     .font(.orbisCaption(liveText.isEmpty ? .regular : .medium))
                     .foregroundStyle(liveText.isEmpty ? darkHud.secondary : darkHud.text)
@@ -5685,11 +5703,16 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                     .frame(maxWidth: 230, alignment: .leading)
 
                 if captureMode == .hold {
-                    HStack(spacing: 4) {
-                        capsuleChip(label: L10n.tr("取消"), highlighted: holdIntent == .cancel, danger: true, action: nil)
-                        capsuleChip(label: L10n.tr("转快发"), highlighted: holdIntent == .stageInQuickText, action: nil)
-                        capsuleChip(label: L10n.tr("上屏"), highlighted: holdIntent == .inject, action: nil)
-                        capsuleChip(label: L10n.tr("上屏 + ↵"), highlighted: holdIntent == .injectAndEnter, accent: true, action: nil)
+                    HStack(spacing: 6) {
+                        if holdIntent == .cancel {
+                            capsuleChip(label: L10n.tr("松手取消"), highlighted: true, danger: true, action: nil)
+                        } else {
+                            Text(L10n.tr("滑开取消"))
+                                .font(.orbisCaption())
+                                .foregroundStyle(darkHud.secondary)
+                                .lineLimit(1)
+                            capsuleChip(label: L10n.tr("松手上屏"), highlighted: true, accent: true, action: nil)
+                        }
                     }
                 } else {
                     HStack(spacing: 5) {

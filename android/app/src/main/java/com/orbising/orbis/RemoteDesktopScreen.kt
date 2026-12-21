@@ -1437,7 +1437,7 @@ internal fun RemoteDesktopScreen(
                         voiceController.finish(RemoteDesktopVoiceCommitIntent.Inject)
                     }
                 } else if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
-                    if (elapsedMs <= 240L && maxDistDp < 18f) {
+                    if (shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs, maxDistDp)) {
                         voiceController.promoteToHandsFree()
                     } else {
                         val resolved = resolveRemoteDesktopVoiceHoldIntent(dxDp, dyDp, anchor)
@@ -2206,8 +2206,13 @@ internal fun RemoteDesktopScreen(
                             phase = voiceController.phase,
                             captureMode = voiceController.captureMode,
                             holdIntent = voiceController.holdIntent,
+                            language = voiceController.language,
                             liveText = voiceController.liveDisplayText,
                             receipt = voiceUndoReceipt,
+                            onCycleLanguage = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                voiceController.cycleLanguage()
+                            },
                             onHandsFreeCommit = { intent ->
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 voiceController.finish(intent)
@@ -2390,8 +2395,13 @@ internal fun RemoteDesktopScreen(
                                     phase = voiceController.phase,
                                     captureMode = voiceController.captureMode,
                                     holdIntent = voiceController.holdIntent,
+                                    language = voiceController.language,
                                     liveText = voiceController.liveDisplayText,
                                     receipt = voiceUndoReceipt,
+                                    onCycleLanguage = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        voiceController.cycleLanguage()
+                                    },
                                     onHandsFreeCommit = { intent ->
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         voiceController.finish(intent)
@@ -7944,8 +7954,10 @@ private fun RemoteDesktopVoiceFloatingCapsule(
     phase: VoiceCapturePhase,
     captureMode: RemoteDesktopVoiceCaptureMode,
     holdIntent: RemoteDesktopVoiceCommitIntent,
+    language: OrbisVoiceLanguage,
     liveText: String,
     receipt: RemoteDesktopVoiceUndoReceipt?,
+    onCycleLanguage: () -> Unit = {},
     onHandsFreeCommit: (RemoteDesktopVoiceCommitIntent) -> Unit,
     onHandsFreeBackspaceStart: () -> Unit = {},
     onHandsFreeBackspaceStep: () -> Unit = {},
@@ -7984,6 +7996,17 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                     .background(dotColor),
             )
 
+            VoiceCapsuleActionChip(
+                label = language.badge,
+                tag = "remote-desktop-voice-lang",
+                contentDescription = L10n.tr(language.accessibilityKey),
+                onClick = if (captureMode == RemoteDesktopVoiceCaptureMode.HandsFree && phase == VoiceCapturePhase.Listening) {
+                    onCycleLanguage
+                } else {
+                    null
+                },
+            )
+
             Text(
                 text = when {
                     liveText.isNotEmpty() -> liveText
@@ -8002,30 +8025,30 @@ private fun RemoteDesktopVoiceFloatingCapsule(
             if (captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    VoiceCapsuleActionChip(
-                        label = L10n.tr("取消"),
-                        highlighted = holdIntent == RemoteDesktopVoiceCommitIntent.Cancel,
-                        danger = true,
-                        onClick = null,
-                    )
-                    VoiceCapsuleActionChip(
-                        label = L10n.tr("转快发"),
-                        highlighted = holdIntent == RemoteDesktopVoiceCommitIntent.StageInQuickText,
-                        onClick = null,
-                    )
-                    VoiceCapsuleActionChip(
-                        label = L10n.tr("上屏"),
-                        highlighted = holdIntent == RemoteDesktopVoiceCommitIntent.Inject,
-                        onClick = null,
-                    )
-                    VoiceCapsuleActionChip(
-                        label = L10n.tr("上屏 + ↵"),
-                        highlighted = holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter,
-                        accent = true,
-                        onClick = null,
-                    )
+                    if (holdIntent == RemoteDesktopVoiceCommitIntent.Cancel) {
+                        VoiceCapsuleActionChip(
+                            label = L10n.tr("松手取消"),
+                            highlighted = true,
+                            danger = true,
+                            onClick = null,
+                        )
+                    } else {
+                        Text(
+                            text = L10n.tr("滑开取消"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = RemoteDesktopTokens.HudOnDarkMuted,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        VoiceCapsuleActionChip(
+                            label = L10n.tr("松手上屏"),
+                            highlighted = true,
+                            accent = true,
+                            onClick = null,
+                        )
+                    }
                 }
             } else {
                 Row(
