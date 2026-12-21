@@ -701,9 +701,10 @@ function wsTransport(url: string, timeoutMs: number): Promise<CodexTransport> {
             if (settled) return;
             settled = true;
             try {
-              socket.close();
+              if (typeof socket.terminate === "function") socket.terminate();
+              else socket.close();
             } catch {
-              // 尚未建立时的 close 报错可忽略。
+              // 尚未建立时的 terminate/close 报错可忽略。
             }
             reject(new Error(`连接 app-server WebSocket 超时（${url}）`));
           }, timeoutMs).unref()

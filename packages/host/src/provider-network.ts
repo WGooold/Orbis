@@ -11,11 +11,17 @@ import { ProviderError } from "./provider-error.js";
 const execute = promisify(execFile);
 const nativeFetch = globalThis.fetch;
 
+const isValidIpv4Loopback = (addr: string): boolean => {
+  const parts = addr.split(".");
+  if (parts.length !== 4 || parts[0] !== "127") return false;
+  return parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255);
+};
+
 export const isLoopbackHost = (host: string): boolean => {
   const clean = host.trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
   if (clean === "localhost" || clean.endsWith(".localhost") || clean === "::1") return true;
-  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) return true;
-  if (clean.startsWith("::ffff:127.")) return true;
+  if (isValidIpv4Loopback(clean)) return true;
+  if (clean.startsWith("::ffff:") && isValidIpv4Loopback(clean.slice("::ffff:".length))) return true;
   const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(clean);
   if (mappedHex && (Number.parseInt(mappedHex[1]!, 16) >> 8) === 127) return true;
   return false;

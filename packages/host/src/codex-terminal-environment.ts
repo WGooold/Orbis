@@ -50,6 +50,7 @@ export async function loopbackHttpRequest(
       options.timeoutMs && options.timeoutMs > 0
         ? setTimeout(() => controller.abort(new Error(`Loopback HTTP timeout (${options.timeoutMs}ms)`)), options.timeoutMs)
         : undefined;
+    timer?.unref?.();
     try {
       const response = await globalThis.fetch(url, {
         method: options.method ?? "GET",
@@ -119,6 +120,11 @@ export async function loopbackHttpRequest(
           const status = res.statusCode ?? 0;
           const text = Buffer.concat(chunks).toString("utf8");
           finish(() => resolve({ status, ok: status >= 200 && status < 300, text }));
+        });
+        res.on("close", () => {
+          if (!settled && !res.complete) {
+            finish(() => reject(new Error("Loopback HTTP response closed prematurely")));
+          }
         });
       },
     );

@@ -4507,4 +4507,54 @@ describe("Codex all-state input lifecycle (AIN-04)", () => {
       createSpy.mockRestore();
     }
   });
+
+  it("serializes concurrent reloadProviderConfiguration calls and skips onUnexpectedServerExit on deliberate cancellation", async () => {
+    const makeMockServer = (tag: string) => ({
+      tag,
+      mode: "owned" as const,
+      request: vi.fn(async () => ({ data: [] })),
+      notify: vi.fn(),
+      stop: vi.fn(async () => {}),
+      onExit: undefined as ((code: number | null) => void) | undefined,
+    });
+    const initial = makeMockServer("s0");
+    const s1 = makeMockServer("s1");
+    const s2 = makeMockServer("s2");
+    const onUnexpectedServerExit = vi.fn();
+    const runtime = new CodexRuntime({
+      server: initial as unknown as CodexAppServer,
+      onUnexpectedServerExit,
+      onEvent: () => {},
+    });
+    runtime.markStarted();
+
+    const createSpy = vi
+      .spyOn(CodexAppServer, "create")
+      .mockImplementationOnce(async () => {
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return s1 as unknown as CodexAppServer;
+      })
+      .mockImplementationOnce(async () => s2 as unknown as CodexAppServer);
+
+    try {
+      await Promise.all([runtime.reloadProviderConfiguration(), runtime.reloadProviderConfiguration()]);
+      expect(initial.stop).toHaveBeenCalledOnce();
+      expect(s1.stop).toHaveBeenCalledOnce();
+      expect(s2.stop).not.toHaveBeenCalled();
+      expect(runtime.appServer).toBe(s2);
+      expect(runtime.isReady()).toBe(true);
+      expect(onUnexpectedServerExit).not.toHaveBeenCalled();
+
+      // Deliberate cancellation (`current() === false`) stops cleanly without firing unexpected crash callback
+      let active = true;
+      s2.stop.mockImplementationOnce(async () => {
+        active = false;
+      });
+      await runtime.reloadProviderConfiguration(() => active);
+      expect(runtime.isReady()).toBe(false);
+      expect(onUnexpectedServerExit).not.toHaveBeenCalled();
+    } finally {
+      createSpy.mockRestore();
+    }
+  });
 });

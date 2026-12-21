@@ -472,6 +472,7 @@ export class CodexRuntime implements AgentBackend {
   readonly #permissionUnconfirmed = new Map<string, readonly { name: string; value: string }[]>();
   #started = false;
   #reloading = false;
+  #reloadTask: Promise<void> | undefined;
   #stopping: Promise<void> | undefined;
   #eventSink: ((event: RuntimeEvent, threadId: string | undefined) => void) | undefined;
   /**
@@ -812,11 +813,27 @@ export class CodexRuntime implements AgentBackend {
     }
   }
 
-  async reloadProviderConfiguration(current = (): boolean => true): Promise<void> {
+  reloadProviderConfiguration(current = (): boolean => true): Promise<void> {
+    const previous = this.#reloadTask ?? Promise.resolve();
+    const run = previous.then(() => this.#reloadProviderConfigurationOnce(current));
+    const tracked: Promise<void> = run.then(
+      () => {
+        if (this.#reloadTask === tracked) this.#reloadTask = undefined;
+      },
+      () => {
+        if (this.#reloadTask === tracked) this.#reloadTask = undefined;
+      },
+    );
+    this.#reloadTask = tracked;
+    return run;
+  }
+
+  async #reloadProviderConfigurationOnce(current: () => boolean): Promise<void> {
     this.#modelListCache = undefined;
     this.#modelListInFlight = undefined;
     this.#modelListFailedAt = undefined;
-    if (!this.#started || isDesktopAppServer(this.#server) || this.#activating > 0 || this.#permissionUpdates.size > 0 || this.#terminalConnections.size > 0
+    if (!this.#started || !current() || this.#stopping || isDesktopAppServer(this.#server) || this.#activating > 0
+      || this.#permissionUpdates.size > 0 || this.#terminalConnections.size > 0
       || [...this.#threads.values()].some(thread => this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       return;
     }
@@ -826,8 +843,6 @@ export class CodexRuntime implements AgentBackend {
       await old.stop();
       old.onExit?.(0);
       if (!current() || this.#stopping || old !== this.#server) {
-        this.#reloading = false;
-        if (!this.#stopping) this.#options.onUnexpectedServerExit?.();
         return;
       }
       let server: CodexAppServer;
@@ -838,13 +853,11 @@ export class CodexRuntime implements AgentBackend {
         });
       } catch (error) {
         this.#reloading = false;
-        if (!this.#stopping) this.#options.onUnexpectedServerExit?.();
+        if (!this.#stopping && current()) this.#options.onUnexpectedServerExit?.();
         throw error;
       }
       if (!current() || this.#stopping || old !== this.#server) {
         await server.stop();
-        this.#reloading = false;
-        if (!this.#stopping) this.#options.onUnexpectedServerExit?.();
         return;
       }
       this.#server = server;

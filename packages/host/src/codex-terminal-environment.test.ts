@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexAppServer } from "./codex-daemon.js";
+import { isLoopbackHost } from "./provider-network.js";
 import {
   codexTerminalEnvironment,
   isLoopbackEndpointUrl,
@@ -96,6 +97,9 @@ describe("independent Codex terminal source environment", () => {
     expect(isLoopbackEndpointUrl("http://[::ffff:127.0.0.1]:8080/healthz")).toBe(true);
     expect(isLoopbackEndpointUrl("ws://[::ffff:127.255.0.1]:9000")).toBe(true);
     expect(isLoopbackEndpointUrl("http://[::ffff:192.168.1.1]:8080/healthz")).toBe(false);
+    expect(isLoopbackHost("::ffff:127.evil.com")).toBe(false);
+    expect(isLoopbackHost("127.999.0.1")).toBe(false);
+    expect(isLoopbackHost("::ffff:127.0.0.1")).toBe(true);
 
     let observedHeaders: Record<string, string | string[] | undefined> = {};
     const target = createServer((req, res) => {

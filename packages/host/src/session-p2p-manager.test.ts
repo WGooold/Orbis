@@ -749,15 +749,30 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       );
       await vi.waitFor(() => expect(host!.activePathOf("phone-1")).toBe("p2p"));
 
+      // Exchange > 5 KiB of small (<300B) control frames one-by-one over P2P first:
+      // these pass under the 500B TUN MTU limit and accumulate > 4 KiB of small ACKs,
+      // which MUST NOT bypass anti-flapping cooldown when full-MSS segments later blackhole!
+      for (let i = 0; i < 24; i++) {
+        host!.sendData(
+          "phone-1",
+          Buffer.from(JSON.stringify({ type: "small.meta", seq: i, pad: "m".repeat(120) }), "utf8"),
+          "ctl",
+        );
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+
       // Send a multi-KB conversation snapshot payload (> 500B UDP datagrams -> dropped by TUN blackhole)
+      const stallStartedAt = Date.now();
       host!.sendData(
         "phone-1",
         Buffer.from(JSON.stringify({ type: "codex.snapshot", text: "X".repeat(8_000) }), "utf8"),
         "msg",
       );
 
-      // Even while mobile sends small inbound KCP requests every 400ms (which pass through the TUN filter
-      // without ACKing Host's dropped 1200B KCP segments), outboundStallSince must still fire in ~2.4s!
+      // Simultaneously:
+      // 1) Mobile sends small inbound KCP requests every 400ms.
+      // 2) Host sends trailing small (<300B) control frames every 350ms that pass through the 500B TUN filter
+      //    and earn out-of-order Selective ACKs from clientKcp while head-of-line `sndUna` stays stuck!
       const smallInboundNoise = setInterval(() => {
         if (!attemptChannel) return;
         const probeEnv = attemptChannel.seal(
@@ -772,7 +787,12 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
           Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, type: "host.lan.request" }), "utf8"),
         );
         sendP2pFrame(probeEnv);
-      }, 400);
+        host!.sendData(
+          "phone-1",
+          Buffer.from(JSON.stringify({ type: "small.trailing", t: Date.now() }), "utf8"),
+          "ctl",
+        );
+      }, 350);
       timers.push(smallInboundNoise);
 
       // Host must tear down P2P after active stall (~2.4s), notify mobile via host.p2p.close(reason="timeout"), and fall back to Relay!
@@ -785,8 +805,9 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
             ),
           ).toBe(true);
         },
-        { timeout: 5_000 },
+        { timeout: 4_500 },
       );
+      expect(Date.now() - stallStartedAt).toBeLessThan(4_200);
       clearInterval(smallInboundNoise);
       clearInterval(tick);
       clientUdp.close();

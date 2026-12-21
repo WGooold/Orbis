@@ -174,6 +174,7 @@ export class KcpSession {
   #tsProbe = 0;
   #probeWait = 0;
   #pendingBytes = 0;
+  #fullMssAckedBytes = 0;
   #readableBytes = 0;
   #dead = false;
   #retransmitCount = 0;
@@ -206,6 +207,16 @@ export class KcpSession {
   /** Unacknowledged + unsent payload bytes currently buffered in KCP (`PathSink.backlog()`). */
   get pendingBytes(): number {
     return this.#pendingBytes;
+  }
+
+  /** Oldest unacknowledged segment sequence number (`snd_una`) for head-of-line forward-progress checks. */
+  get sndUna(): number {
+    return this.#sndUna;
+  }
+
+  /** Cumulative payload bytes acknowledged specifically from full-MSS (`>= this.mss`) segments. */
+  get fullMssAckedBytes(): number {
+    return this.#fullMssAckedBytes;
   }
 
   /** Unsent + unacknowledged segment count (`ikcp_waitsnd`). */
@@ -577,6 +588,9 @@ export class KcpSession {
       const seg = this.#sndBuf[i]!;
       if (sn === seg.sn) {
         this.#pendingBytes = Math.max(0, this.#pendingBytes - seg.data.byteLength);
+        if (seg.data.byteLength >= this.mss) {
+          this.#fullMssAckedBytes += seg.data.byteLength;
+        }
         this.#sndBuf.splice(i, 1);
         break;
       }
@@ -605,6 +619,9 @@ export class KcpSession {
       const seg = this.#sndBuf[0]!;
       if (timeDiff32(una, seg.sn) > 0) {
         this.#pendingBytes = Math.max(0, this.#pendingBytes - seg.data.byteLength);
+        if (seg.data.byteLength >= this.mss) {
+          this.#fullMssAckedBytes += seg.data.byteLength;
+        }
         this.#sndBuf.shift();
       } else {
         break;
