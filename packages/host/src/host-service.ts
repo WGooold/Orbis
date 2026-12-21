@@ -1833,7 +1833,7 @@ export class HostService {
       }
     };
     codex.onOffline = (reason, runtimes) => {
-      if (codex.kind === "codexDesktop" || !codex.isReady()) {
+      if (codex.kind === "codexDesktop" || (!codex.isReady() && !codex.isReloading)) {
         this.#invalidateCatalog();
         this.#broadcastDeviceReady();
       }
@@ -2217,7 +2217,15 @@ export class HostService {
   }
 
   async reloadProviderConfiguration(kind: AgentKind, env: NodeJS.ProcessEnv, live = false): Promise<void> {
-    if (kind === "codex" && !this.#disabledSources.has("codex")) await this.#options.codexRuntime?.reloadProviderConfiguration(this.#sourceCurrent("codex"));
+    if (kind === "codex" && !this.#disabledSources.has("codex")) {
+      try {
+        await this.#options.codexRuntime?.reloadProviderConfiguration(this.#sourceCurrent("codex"));
+      } finally {
+        if (this.#options.codexRuntime && !this.#options.codexRuntime.isReady()) {
+          this.#broadcastDeviceReady();
+        }
+      }
+    }
     if (kind === "dsh" && !this.#disabledSources.has("dsh")) {
       try { await this.#dsh.dsh.runtime?.reloadProviderConfiguration(env, live); }
       catch (error) { if (!live) throw error; }
@@ -2629,16 +2637,20 @@ export class HostService {
       && !this.#disabledSources.has(backend.kind) && (store === undefined || backend.historyStore === store));
   }
 
-  #canEnsureCodexForStore(deviceId: string, kind: CodexRuntimeKind, store: string): boolean {
+  #canEnsureCodexForStore(deviceId: string, kind: CodexRuntimeKind, store?: string): boolean {
     if (this.#disabledSources.has(kind) || !allowsAgent(this.#agentView(deviceId), kind)) return false;
     if (this.#managedCodexLaunchable.has(kind)) return true;
     if (kind === "codexDesktop" && !this.#managedPolicy && this.#options.codexDesktopLaunchable === true) return true;
     return this.#backends.some(
-      backend => backend instanceof CodexRuntime && backend.kind === kind && !backend.isReady() && backend.historyStore === store,
+      backend =>
+        backend instanceof CodexRuntime &&
+        backend.kind === kind &&
+        !backend.isReady() &&
+        (store === undefined || backend.historyStore === store),
     );
   }
 
-  async #reviveCodexForStore(deviceId: string, store: string, mode?: CodexLaunchMode): Promise<void> {
+  async #reviveCodexForStore(deviceId: string, store?: string, mode?: CodexLaunchMode): Promise<void> {
     const ensureKind = async (kind: CodexRuntimeKind): Promise<void> => {
       if (kind === "codex") {
         await this.#ensureManagedCodex("codex");
@@ -2651,24 +2663,20 @@ export class HostService {
         throw new ActivationError("agent_unsupported", `Codex Desktop 启动或接入失败：${describeError(error)}`);
       }
     };
+    const active = this.#codexRuntimes(store);
     if (mode !== undefined) {
       const targetKind: CodexRuntimeKind = mode === "terminal" ? "codex" : "codexDesktop";
-      if (!this.#codexRuntimes(store).some(runtime => runtime.kind === targetKind) && this.#canEnsureCodexForStore(deviceId, targetKind, store)) {
+      if (!active.some(runtime => runtime.kind === targetKind) && this.#canEnsureCodexForStore(deviceId, targetKind, store)) {
         await ensureKind(targetKind);
       }
       return;
     }
-    if (this.#codexRuntimes(store).length === 0) {
-      // Never pop open Codex Desktop GUI implicitly when mode is omitted; prefer headless terminal Codex,
-      // and only reconnect Codex Desktop implicitly if it was already an attached backend for this store.
+    if (active.length === 0) {
+      // Prefer headless terminal Codex whenever launchable so omitted mode never pops open Codex.app
+      // unless Codex Desktop is the user's sole enabled/launchable Codex source.
       if (this.#canEnsureCodexForStore(deviceId, "codex", store)) {
         await ensureKind("codex");
-      } else if (
-        this.#backends.some(
-          backend => backend instanceof CodexRuntime && backend.kind === "codexDesktop" && !backend.isReady() && backend.historyStore === store,
-        ) &&
-        this.#canEnsureCodexForStore(deviceId, "codexDesktop", store)
-      ) {
+      } else if (this.#canEnsureCodexForStore(deviceId, "codexDesktop", store)) {
         await ensureKind("codexDesktop");
       }
     }
@@ -7553,16 +7561,24 @@ export class HostService {
     }
   }
 
-  async #codexHistoryRoute(sessionId: string) {
+  async #codexHistoryRoute(sessionId: string, revive?: { deviceId: string; mode?: CodexLaunchMode }) {
     await this.#catalogWithCache();
-    const route = this.#codexHistory.route(sessionId);
+    let route = this.#codexHistory.route(sessionId);
+    if (!route && revive && this.#codexRuntimes().length === 0) {
+      await this.#reviveCodexForStore(revive.deviceId, undefined, revive.mode);
+      if (this.#codexRuntimes().length > 0) {
+        this.#invalidateCatalog();
+        await this.#catalogWithCache();
+        route = this.#codexHistory.route(sessionId);
+      }
+    }
     if (!route) throw new ActivationError("session_not_found", "找不到这个 Codex 历史会话，请刷新目录");
     return route;
   }
 
   async #resumeCodexHistory(deviceId: string, requestId: string, id: string, mode: CodexLaunchMode | undefined,
     context: AgentActivateContext, requireLaunch: (kind: AgentKind) => () => void): Promise<void> {
-    const route = await this.#codexHistoryRoute(id);
+    const route = await this.#codexHistoryRoute(id, { deviceId, ...(mode === undefined ? {} : { mode }) });
     if (route.archived) throw new ActivationError("session_not_found", "请先恢复这个已归档会话");
     await this.#reviveCodexForStore(deviceId, route.store, mode);
     const candidates = this.#codexRuntimes(route.store);
@@ -7755,7 +7771,7 @@ export class HostService {
     try {
       if (message.type === "session.archive" && isCodexHistoryId(message.sessionId)) {
         const link = this.#links.get(deviceId), epoch = this.#deviceViewEpochs.get(deviceId);
-        const route = await this.#codexHistoryRoute(message.sessionId);
+        const route = await this.#codexHistoryRoute(message.sessionId, { deviceId });
         await this.#reviveCodexForStore(deviceId, route.store);
         const candidates = this.#codexRuntimes(route.store);
         const live = candidates.filter(runtime => runtime.servingActivation(route.threadId));

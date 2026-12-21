@@ -226,6 +226,7 @@ export class CodexAppServer {
   #nextId = 0;
   #stopping: Promise<void> | undefined;
   #closed = false;
+  #initialized = false;
   /** 上层（CodexRuntime）接管后替换；缺省落到 options 里的同名回调。 */
   onNotification: ((method: string, params: unknown) => void) | undefined;
   onServerRequest: ((request: CodexServerRequest) => void) | undefined;
@@ -346,6 +347,7 @@ export class CodexAppServer {
       if (server.#closed) throw new Error("codex app-server 初始化期间已退出");
       // Clear startup-time warnings so they never pollute a later runtime crash or signal exit.
       server.#clearStartupStderr();
+      server.#initialized = true;
       return server;
     } catch (error) {
       await server.stop();
@@ -482,9 +484,12 @@ export class CodexAppServer {
     const detail = code !== 0 ? this.#stderrSummary() : undefined;
     this.#rejectAll(new Error(`codex app-server 已退出（code=${code ?? "signal"}）${detail ? `：${detail}` : ""}`));
     void this.stop().catch(error => this.#options.log?.(`codex app-server 收尾失败：${String(error)}`));
-    this.onExit?.(code);
-    if (this.#options.onExit && this.#options.onExit !== this.onExit) {
-      this.#options.onExit(code);
+    try {
+      this.onExit?.(code);
+    } finally {
+      if (this.#initialized && this.#options.onExit && this.#options.onExit !== this.onExit) {
+        this.#options.onExit(code);
+      }
     }
   }
 
@@ -657,12 +662,14 @@ async function freePort(): Promise<number> {
 
 /** app-server 就绪后提供 /healthz；直连回环端口（绕过代理）并限制单次探测超时，启动结束时可取消。 */
 async function waitHealthz(port: number, timeoutMs: number, signal: AbortSignal): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
   let lastError = "";
   while (!signal.aborted && Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
-    const attemptTimeoutMs = Math.min(3_000, Math.max(250, remaining));
+    const attemptTimeoutMs = Number.isFinite(remaining)
+      ? Math.min(3_000, Math.max(250, remaining))
+      : 3_000;
     try {
       const response = await loopbackHttpRequest(`http://127.0.0.1:${port}/healthz`, {
         timeoutMs: attemptTimeoutMs,
@@ -688,26 +695,29 @@ function wsTransport(url: string, timeoutMs: number): Promise<CodexTransport> {
       ...(timeoutMs > 0 ? { handshakeTimeout: timeoutMs } : {}),
     };
     const socket = new WebSocket(url, wsOptions);
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        socket.close();
-      } catch {
-        // 尚未建立时的 close 报错可忽略。
-      }
-      reject(new Error(`连接 app-server WebSocket 超时（${url}）`));
-    }, timeoutMs).unref();
+    const timer =
+      timeoutMs > 0
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              socket.close();
+            } catch {
+              // 尚未建立时的 close 报错可忽略。
+            }
+            reject(new Error(`连接 app-server WebSocket 超时（${url}）`));
+          }, timeoutMs).unref()
+        : undefined;
     socket.addEventListener("open", () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       resolve(makeTransport(socket));
     });
     socket.addEventListener("error", () => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== undefined) clearTimeout(timer);
       reject(new Error(`连接 app-server WebSocket 失败（${url}）`));
     });
   });

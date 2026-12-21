@@ -671,6 +671,7 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       });
       const hostCandidate = offer.candidates.find(c => c.address === "127.0.0.1")!;
       const p2pHs = new DeviceHandshake(psk);
+      let attemptChannel: E2eChannel | undefined;
       const p2pReassembler = new EnvelopeReassembler();
       const p2pDecoder = new LengthPrefixedFrameDecoder();
       let hsStarted = false;
@@ -721,6 +722,7 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
               const hs2 = readHandshakeEnvelope(full);
               if (hs2.type === "hs2") {
                 const hs3 = p2pHs.accept(hs2);
+                attemptChannel = new E2eChannel({ keys: p2pHs.keys, role: "device" });
                 sendP2pFrame(
                   buildHandshakeEnvelope({
                     room: identity.hostId,
@@ -754,6 +756,25 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
         "msg",
       );
 
+      // Even while mobile sends small inbound KCP requests every 400ms (which pass through the TUN filter
+      // without ACKing Host's dropped 1200B KCP segments), outboundStallSince must still fire in ~2.4s!
+      const smallInboundNoise = setInterval(() => {
+        if (!attemptChannel) return;
+        const probeEnv = attemptChannel.seal(
+          {
+            k: "data",
+            room: identity.hostId,
+            from: "phone-1",
+            to: identity.hostId,
+            ch: "ctl",
+            n: attemptChannel.nextSequence("ctl"),
+          },
+          Buffer.from(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, type: "host.lan.request" }), "utf8"),
+        );
+        sendP2pFrame(probeEnv);
+      }, 400);
+      timers.push(smallInboundNoise);
+
       // Host must tear down P2P after active stall (~2.4s), notify mobile via host.p2p.close(reason="timeout"), and fall back to Relay!
       await vi.waitFor(
         () => {
@@ -766,6 +787,7 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
         },
         { timeout: 5_000 },
       );
+      clearInterval(smallInboundNoise);
       clearInterval(tick);
       clientUdp.close();
     };

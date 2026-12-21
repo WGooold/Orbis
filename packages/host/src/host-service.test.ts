@@ -4530,6 +4530,98 @@ describe("Codex 虚拟 runtime 接线（spec §7.4 的 M4 验收）", () => {
     expect(revivedRpc.mock.calls.some(([method]) => method === "thread/resume")).toBe(true);
   });
 
+  it("revives lazy Codex on cold start when mobile resumes a cached codex-history ID before catalog was ever populated", async () => {
+    stateDir = await mkdtemp(join(tmpdir(), "orbis-codex-cold-revive-"));
+    relay = await startRelayLocal(stateDir);
+    const historyHome = join(stateDir, "codex-home");
+    const id = "cold-cached-thread";
+    const saved = {
+      id,
+      cwd: stateDir,
+      createdAt: 10,
+      updatedAt: 20,
+      preview: "cached",
+      path: join(historyHome, "sessions", "rollout-cold.jsonl"),
+      status: { type: "notLoaded" },
+    };
+    const rpc = vi.fn(async (method: string, params?: { archived?: boolean }) => {
+      if (method === "thread/list") {
+        return { data: params?.archived ? [] : [saved], nextCursor: null };
+      }
+      if (method === "thread/read") return { thread: saved };
+      if (method === "thread/resume") {
+        return { thread: { ...saved, status: { type: "idle" }, turns: [] } };
+      }
+      if (method === "thread/loaded/list" || method === "model/list") return { data: [] };
+      if (method === "config/read") return { config: {} };
+      return {};
+    });
+    const lazyRuntime = new CodexRuntime({
+      server: {
+        mode: "owned",
+        historyHome,
+        request: rpc,
+        notify: vi.fn(),
+        stop: vi.fn(async () => {}),
+      } as unknown as CodexAppServer,
+      onEvent: () => {},
+    });
+    const ensureCodexRuntime = vi.fn(async () => lazyRuntime);
+    const ensureCodexDesktop = vi.fn(async () => {
+      throw new Error("must not open Codex Desktop GUI when terminal Codex is launchable");
+    });
+    const enablement = new AgentEnablementController(
+      new AgentEnablementStore(stateDir, async () => ({ codex: true, codexDesktop: true })),
+      () => {},
+    );
+    await enablement.read();
+    host = await HostService.create({
+      relayUrl: relay.url,
+      ...relayBusinessHostOptions(relay.url),
+      credential: "runtime-secret",
+      adminToken: "owner-secret",
+      stateDir,
+      sessionsRoot: join(stateDir, "pi"),
+      reconnect: false,
+      lan: false,
+      agentEnablement: enablement,
+      prepareManagedCodex: async () => true,
+      ensureCodexRuntime,
+      ensureCodexDesktop,
+    });
+    await host.start();
+    const connected = await readyDeviceCapturing({ host, relay });
+    device = connected.device;
+    const send = (message: Record<string, unknown>) =>
+      sendRequest(device!, { ...message, protocolVersion: PROTOCOL_VERSION });
+    const next = async (matches: (row: Record<string, unknown>) => boolean) => {
+      for (let i = 0; i < 60; i++) {
+        const row = (await device!.receiveMessage()) as Record<string, unknown>;
+        if (matches(row)) return row;
+      }
+      throw new Error("Expected correlated cold Codex revival response");
+    };
+
+    send({ type: "device.features", features: [CODEX_UNIFIED_HISTORY] });
+    await next(row => row.type === "device.ready");
+    expect(ensureCodexRuntime).not.toHaveBeenCalled();
+
+    const cachedWireId = codexHistoryId(host.hostId, `local:${historyHome}`, id);
+    send({
+      type: "session.activate",
+      requestId: "cold-resume-1",
+      target: { type: "resume", agentKind: "codex", sessionId: cachedWireId },
+      spawnMode: "headless",
+    });
+    expect(await next(row => row.requestId === "cold-resume-1")).toMatchObject({
+      type: "session.activated",
+      sessionId: id,
+      codexCatalogId: cachedWireId,
+    });
+    expect(ensureCodexRuntime).toHaveBeenCalledOnce();
+    expect(ensureCodexDesktop).not.toHaveBeenCalled();
+  });
+
   // CODEX-SOURCE-04: the real Host/Relay must replace a capped Desktop checkpoint
   // and its tool inventory together, including a history request racing native reconciliation.
   it("recovers latest messages, history and live updates after the Desktop epoch budget is full", async () => {

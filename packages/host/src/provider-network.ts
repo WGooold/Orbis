@@ -16,6 +16,8 @@ export const isLoopbackHost = (host: string): boolean => {
   if (clean === "localhost" || clean.endsWith(".localhost") || clean === "::1") return true;
   if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) return true;
   if (clean.startsWith("::ffff:127.")) return true;
+  const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(clean);
+  if (mappedHex && (Number.parseInt(mappedHex[1]!, 16) >> 8) === 127) return true;
   return false;
 };
 

@@ -17,7 +17,7 @@ import { ToolContentStore } from "@orbis/runtime-bridge";
 import { BOT_FOREMAN_SESSION_FEATURES } from "./session-profile.js";
 import { AgentStateFacts } from "./agent-state-facts.js";
 import { AgentStateRegistry } from "./agent-state-registry.js";
-import { CODEX_RUNTIME_ID, CodexRequestError, type CodexAppServer, type CodexServerRequest } from "./codex-daemon.js";
+import { CODEX_RUNTIME_ID, CodexAppServer, CodexRequestError, type CodexServerRequest } from "./codex-daemon.js";
 import { CODEX_WRITER_BUSY, CodexRuntime, codexHeadWindowLaunch, type CodexRuntimeOptions } from "./codex-runtime.js";
 import type { CodexTerminalConnectionInput } from "./codex-terminal-connection.js";
 
@@ -4466,8 +4466,45 @@ describe("Codex all-state input lifecycle (AIN-04)", () => {
         },
       });
       expect(second.binding).toBe(first.binding);
+
+      // Sequential calls within the 30s failure negative-cache cooldown must skip re-stalling on model/list
+      const third = await runtime.sessionConfiguration("/repo/c");
+      expect(modelCalls).toBe(1);
+      expect(third.models).toEqual([]);
     } finally {
       server.onExit?.(0);
+    }
+  });
+
+  it("reloadProviderConfiguration suppresses mid-reload false offline state and notifies onUnexpectedServerExit if recreate fails", async () => {
+    const server = {
+      mode: "owned",
+      request: vi.fn(async () => ({ data: [] })),
+      notify: vi.fn(),
+      stop: vi.fn(async () => {}),
+      onExit: undefined as ((code: number | null) => void) | undefined,
+    };
+    const onUnexpectedServerExit = vi.fn();
+    const runtime = new CodexRuntime({
+      server: server as unknown as CodexAppServer,
+      onUnexpectedServerExit,
+      onEvent: () => {},
+    });
+    let reloadingDuringOffline: boolean | undefined;
+    runtime.onOffline = () => {
+      reloadingDuringOffline = runtime.isReloading;
+    };
+    runtime.markStarted();
+
+    const createSpy = vi.spyOn(CodexAppServer, "create").mockRejectedValueOnce(new Error("bad provider toml"));
+    try {
+      await expect(runtime.reloadProviderConfiguration()).rejects.toThrow("bad provider toml");
+      expect(reloadingDuringOffline).toBe(true);
+      expect(runtime.isReloading).toBe(false);
+      expect(runtime.isReady()).toBe(false);
+      expect(onUnexpectedServerExit).toHaveBeenCalledOnce();
+    } finally {
+      createSpy.mockRestore();
     }
   });
 });

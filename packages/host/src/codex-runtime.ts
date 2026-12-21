@@ -157,6 +157,7 @@ const CODEX_SLASH_COMMANDS: readonly RuntimeSlashCommand[] = [
 ];
 
 export const CODEX_SOURCE_COALESCE_MS = 100;
+const MODEL_LIST_FAILURE_COOLDOWN_MS = 30_000;
 
 /** Codex refuses a second writer for one thread (`thread … already has an active writer`, -32600). */
 export function isCodexWriterConflict(error: unknown): boolean {
@@ -470,6 +471,7 @@ export class CodexRuntime implements AgentBackend {
   }>();
   readonly #permissionUnconfirmed = new Map<string, readonly { name: string; value: string }[]>();
   #started = false;
+  #reloading = false;
   #stopping: Promise<void> | undefined;
   #eventSink: ((event: RuntimeEvent, threadId: string | undefined) => void) | undefined;
   /**
@@ -487,6 +489,7 @@ export class CodexRuntime implements AgentBackend {
     effortsByModel: Map<string, RuntimeSlashCommandOption[]>;
   } | undefined;
   #modelListInFlight: Promise<void> | undefined;
+  #modelListFailedAt: number | undefined;
   #integrationCatalog = new Map<string, IntegrationCatalog>();
   /** Each TUI has a private endpoint. Its successful selection response binds
    * the current thread to that endpoint for both monitoring and close. */
@@ -792,6 +795,10 @@ export class CodexRuntime implements AgentBackend {
     return this.#started;
   }
 
+  get isReloading(): boolean {
+    return this.#reloading;
+  }
+
   get appServer(): CodexAppServer {
     return this.#server;
   }
@@ -808,23 +815,45 @@ export class CodexRuntime implements AgentBackend {
   async reloadProviderConfiguration(current = (): boolean => true): Promise<void> {
     this.#modelListCache = undefined;
     this.#modelListInFlight = undefined;
+    this.#modelListFailedAt = undefined;
     if (!this.#started || isDesktopAppServer(this.#server) || this.#activating > 0 || this.#permissionUpdates.size > 0 || this.#terminalConnections.size > 0
       || [...this.#threads.values()].some(thread => this.#statusOf(thread) !== "idle" || thread.queue.length > 0)) {
       return;
     }
     const old = this.#server;
-    await old.stop();
-    old.onExit?.(0);
-    if (!current() || this.#stopping || old !== this.#server) return;
-    const server = await CodexAppServer.create({
-      ...(this.#options.log ? { log: this.#options.log } : {}),
-      ...(this.#options.onUnexpectedServerExit ? { onExit: () => this.#options.onUnexpectedServerExit?.() } : {}),
-    });
-    if (!current() || this.#stopping || old !== this.#server) { await server.stop(); return; }
-    this.#server = server;
-    this.#catalogConnection = randomUUID();
-    this.#attachServer(server);
-    this.markStarted();
+    this.#reloading = true;
+    try {
+      await old.stop();
+      old.onExit?.(0);
+      if (!current() || this.#stopping || old !== this.#server) {
+        this.#reloading = false;
+        if (!this.#stopping) this.#options.onUnexpectedServerExit?.();
+        return;
+      }
+      let server: CodexAppServer;
+      try {
+        server = await CodexAppServer.create({
+          ...(this.#options.log ? { log: this.#options.log } : {}),
+          ...(this.#options.onUnexpectedServerExit ? { onExit: () => this.#options.onUnexpectedServerExit?.() } : {}),
+        });
+      } catch (error) {
+        this.#reloading = false;
+        if (!this.#stopping) this.#options.onUnexpectedServerExit?.();
+        throw error;
+      }
+      if (!current() || this.#stopping || old !== this.#server) {
+        await server.stop();
+        this.#reloading = false;
+        if (!this.#stopping) this.#options.onUnexpectedServerExit?.();
+        return;
+      }
+      this.#server = server;
+      this.#catalogConnection = randomUUID();
+      this.#attachServer(server);
+      this.markStarted();
+    } finally {
+      this.#reloading = false;
+    }
   }
 
   isIdleForReload(): boolean {
@@ -1139,6 +1168,7 @@ export class CodexRuntime implements AgentBackend {
   /** 标记已就绪（host-service 在 server 握手成功后调用）。 */
   markStarted(): void {
     this.#started = true;
+    this.#modelListFailedAt = undefined;
     if (this.#desktopClientRefresh !== undefined && this.#desktopClientRecovery === undefined) {
       this.#desktopClientRecovery = this.#initializeDesktopRefreshRecovery().catch(error => {
         this.#options.log?.(`Codex 桌面刷新恢复记录无法读取：${describeError(error)}`);
@@ -1388,10 +1418,27 @@ export class CodexRuntime implements AgentBackend {
    */
   #loadModelList(): Promise<void> {
     if (this.#modelListInFlight) return this.#modelListInFlight;
+    if (
+      this.#modelListCache === undefined &&
+      this.#modelListFailedAt !== undefined &&
+      Date.now() - this.#modelListFailedAt < MODEL_LIST_FAILURE_COOLDOWN_MS
+    ) {
+      return Promise.resolve();
+    }
     const server = this.#server;
-    const task = this.#loadModelListOnce(server).finally(() => {
-      if (this.#modelListInFlight === task) this.#modelListInFlight = undefined;
-    });
+    const task = this.#loadModelListOnce(server)
+      .then(() => {
+        if (server === this.#server) this.#modelListFailedAt = undefined;
+      })
+      .catch(error => {
+        if (server === this.#server && this.#modelListCache === undefined) {
+          this.#modelListFailedAt = Date.now();
+        }
+        throw error;
+      })
+      .finally(() => {
+        if (this.#modelListInFlight === task) this.#modelListInFlight = undefined;
+      });
     return this.#modelListInFlight = task;
   }
 

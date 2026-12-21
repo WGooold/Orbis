@@ -84,6 +84,12 @@ export async function loopbackHttpRequest(
       fn();
     };
     const bodyBytes = options.body === undefined ? undefined : Buffer.from(options.body, "utf8");
+    const callerHeaders = Object.fromEntries(
+      Object.entries(options.headers ?? {}).filter(([key]) => {
+        const lower = key.toLowerCase();
+        return lower !== "connection" && (bodyBytes === undefined || lower !== "content-length");
+      }),
+    );
     const req = http.request(
       {
         hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
@@ -92,9 +98,9 @@ export async function loopbackHttpRequest(
         method: options.method ?? "GET",
         agent: false,
         headers: {
+          ...callerHeaders,
           Connection: "close",
           ...(bodyBytes ? { "Content-Length": String(bodyBytes.byteLength) } : {}),
-          ...options.headers,
         },
       },
       res => {

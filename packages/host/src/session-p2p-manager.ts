@@ -85,6 +85,7 @@ interface ActiveSessionP2pEntry {
   drainListener: (() => void) | undefined;
   tickTimer: ReturnType<typeof setInterval> | undefined;
   lastKcpInboundAt: number;
+  outboundStallSince: number | undefined;
   outboundAckedBytes: number;
   closed: boolean;
 }
@@ -233,7 +234,11 @@ export class SessionP2pManager {
         protocolVersion: entryRef.protocolVersion ?? PROTOCOL_VERSION,
         envelope,
       });
-      kcp.send(encodeLengthPrefixedFrame(frameText), this.#now());
+      const now = this.#now();
+      kcp.send(encodeLengthPrefixedFrame(frameText), now);
+      if (kcp.pendingBytes > 0 && entryRef.outboundStallSince === undefined) {
+        entryRef.outboundStallSince = now;
+      }
       this.#syncTimer(entryRef);
     };
     sink.backlog = () => kcp.pendingBytes;
@@ -256,6 +261,7 @@ export class SessionP2pManager {
       drainListener: undefined,
       tickTimer: undefined,
       lastKcpInboundAt: this.#now(),
+      outboundStallSince: undefined,
       outboundAckedBytes: 0,
       closed: false,
     };
@@ -354,18 +360,27 @@ export class SessionP2pManager {
 
     // Flush ACKs and newly unblocked window segments immediately on the same tick
     entry.kcp.flush(now);
+    const progressed = entry.kcp.pendingBytes < backlogBefore;
+    if (progressed) {
+      entry.outboundAckedBytes += backlogBefore - entry.kcp.pendingBytes;
+      entry.outboundStallSince = entry.kcp.pendingBytes > 0 ? now : undefined;
+      if (entry.outboundAckedBytes >= SESSION_P2P_SUSTAINED_ACK_BYTES) {
+        this.#stallState.delete(entry.deviceId);
+      }
+    } else if (entry.kcp.pendingBytes === 0) {
+      entry.outboundStallSince = undefined;
+    }
     if (entry.kcp.isDeadLink) {
       this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
       return;
     }
 
     // Wake OutboundChannelMux immediately whenever KCP pendingBytes drained!
-    if (entry.kcp.pendingBytes < backlogBefore) {
-      entry.outboundAckedBytes += backlogBefore - entry.kcp.pendingBytes;
-      if (entry.outboundAckedBytes >= SESSION_P2P_SUSTAINED_ACK_BYTES) {
-        this.#stallState.delete(entry.deviceId);
-      }
+    if (progressed) {
       entry.drainListener?.();
+      if (!entry.closed && entry.kcp.pendingBytes > 0 && entry.outboundStallSince === undefined) {
+        entry.outboundStallSince = this.#now();
+      }
     }
     this.#syncTimer(entry);
 
@@ -417,9 +432,14 @@ export class SessionP2pManager {
   #flushAndSyncTimer(entry: ActiveSessionP2pEntry): void {
     if (entry.closed) return;
     const now = this.#now();
-    if (entry.kcp.pendingBytes > 0 && now - entry.lastKcpInboundAt >= DEFAULT_SESSION_P2P_ACTIVE_STALL_MS) {
-      this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
-      return;
+    if (entry.kcp.pendingBytes > 0) {
+      entry.outboundStallSince ??= now;
+      if (now - entry.outboundStallSince >= DEFAULT_SESSION_P2P_ACTIVE_STALL_MS) {
+        this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
+        return;
+      }
+    } else {
+      entry.outboundStallSince = undefined;
     }
     if (entry.kcp.hasPendingWork()) {
       entry.kcp.flush(now);

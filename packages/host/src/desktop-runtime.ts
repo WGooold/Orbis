@@ -1879,7 +1879,8 @@ export class DesktopRuntime {
         this.#codex = undefined;
         this.#codexRuntime = undefined;
         this.#service?.detachCodexRuntime(deadRuntime);
-        if (this.#desired === settings && settings.codexEnabled && !controller.signal.aborted && current()) {
+        void deadRuntime.stop().catch(() => undefined);
+        if (this.#desired === settings && !controller.signal.aborted && current()) {
           this.#codexCrashCount += 1;
           const backoffs = [1_500, 5_000, 15_000] as const;
           const delayMs = backoffs[this.#codexCrashCount - 1];

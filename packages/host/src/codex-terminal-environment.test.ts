@@ -5,7 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexAppServer } from "./codex-daemon.js";
-import { codexTerminalEnvironment, loopbackHttpRequest } from "./codex-terminal-environment.js";
+import {
+  codexTerminalEnvironment,
+  isLoopbackEndpointUrl,
+  loopbackHttpRequest,
+} from "./codex-terminal-environment.js";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -84,6 +88,35 @@ describe("independent Codex terminal source environment", () => {
       expect(proxyHits).toBe(0);
     } finally {
       await new Promise<void>(resolve => hostileProxy.close(() => resolve()));
+      await new Promise<void>(resolve => target.close(() => resolve()));
+    }
+  });
+
+  it("recognizes WHATWG hex-normalized IPv4-mapped IPv6 loopback URLs and deduplicates lowercase headers", async () => {
+    expect(isLoopbackEndpointUrl("http://[::ffff:127.0.0.1]:8080/healthz")).toBe(true);
+    expect(isLoopbackEndpointUrl("ws://[::ffff:127.255.0.1]:9000")).toBe(true);
+    expect(isLoopbackEndpointUrl("http://[::ffff:192.168.1.1]:8080/healthz")).toBe(false);
+
+    let observedHeaders: Record<string, string | string[] | undefined> = {};
+    const target = createServer((req, res) => {
+      observedHeaders = req.headers;
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise<void>(resolve => target.listen(0, "127.0.0.1", resolve));
+    const port = (target.address() as AddressInfo).port;
+    try {
+      const res = await loopbackHttpRequest(`http://127.0.0.1:${port}/control`, {
+        method: "POST",
+        headers: { connection: "keep-alive", "content-length": "999", "X-Test": "1" },
+        body: "hello",
+        timeoutMs: 1_000,
+      });
+      expect(res).toEqual({ status: 200, ok: true, text: "ok" });
+      expect(observedHeaders.connection).toBe("close");
+      expect(observedHeaders["content-length"]).toBe("5");
+      expect(observedHeaders["x-test"]).toBe("1");
+    } finally {
       await new Promise<void>(resolve => target.close(() => resolve()));
     }
   });
