@@ -546,6 +546,7 @@ describe("Orbis Bot Work Software & Email Connectors End-to-End (ADR-0117)", () 
     let imapIdSent = false;
     const appendedDrafts: string[] = [];
     const imapServer = createNetServer((socket) => {
+      socket.on("error", () => {});
       socket.write("* OK Coremail System IMap Server Ready\r\n");
       let expectingLiteralBytes = 0;
       let literalTag = "";

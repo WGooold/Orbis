@@ -56,7 +56,24 @@ async function writeAtomicJson(path: string, data: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
   await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  await rename(tmp, path);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmp, path);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (
+        process.platform === "win32" &&
+        (code === "EPERM" || code === "EBUSY" || code === "EACCES") &&
+        attempt < 5
+      ) {
+        await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+        continue;
+      }
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
+  }
 }
 
 export type BotFleetAskHandler = (params: {

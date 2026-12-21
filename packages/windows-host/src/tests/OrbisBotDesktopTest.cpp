@@ -260,6 +260,7 @@ private slots:
                 {"adminState", state}, {"elevated", elevated}, {"adminError", error}, {"authorizedClients", 2}
             }}});
         };
+        adminEvent("off", false);
         QTRY_VERIFY(adminToggle->isEnabled());
         controller.m_geminiMcpAdminRequested = true;
         adminEvent("requesting", false);

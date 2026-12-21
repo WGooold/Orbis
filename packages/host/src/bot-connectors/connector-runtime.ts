@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   BotConnectorAccessPolicySchema,
@@ -1217,7 +1217,24 @@ export class BotConnectorRuntime {
     const tmp = `${this.#connectorsPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
     await writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     await chmod(tmp, 0o600).catch(() => undefined);
-    await rename(tmp, this.#connectorsPath);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(tmp, this.#connectorsPath);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (
+          process.platform === "win32" &&
+          (code === "EPERM" || code === "EBUSY" || code === "EACCES") &&
+          attempt < 5
+        ) {
+          await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+          continue;
+        }
+        await rm(tmp, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    }
     await chmod(this.#connectorsPath, 0o600).catch(() => undefined);
     this.#recordsCache = records.map((r) => structuredClone(r));
   }

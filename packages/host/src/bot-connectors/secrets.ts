@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { BotConnectorId, BotConnectorSecretPatch } from "@orbis/protocol";
@@ -171,7 +171,24 @@ export class BotConnectorSecretVault {
     const tmp = `${this.#filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
     await writeFile(tmp, `${JSON.stringify(doc, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
     await chmod(tmp, 0o600).catch(() => undefined);
-    await rename(tmp, this.#filePath);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(tmp, this.#filePath);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (
+          process.platform === "win32" &&
+          (code === "EPERM" || code === "EBUSY" || code === "EACCES") &&
+          attempt < 5
+        ) {
+          await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+          continue;
+        }
+        await rm(tmp, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    }
     await chmod(this.#filePath, 0o600).catch(() => undefined);
   }
 

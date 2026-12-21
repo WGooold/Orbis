@@ -9008,7 +9008,8 @@ export class BotManager {
           this.#notify(snap);
           return { status: "applied", message: "已删除定时任务", snapshot: snap };
         }
-        await this.#schedules.startRunNow(input.scheduleId);
+        const { done } = await this.#schedules.startRunNow(input.scheduleId);
+        void done.catch(() => undefined);
         const snap = await this.read();
         this.#notify(snap);
         return { status: "applied", message: "已触发定时任务立即运行", snapshot: snap };

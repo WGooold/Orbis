@@ -428,11 +428,23 @@ async function writeAtomicJson(filePath: string, payload: unknown): Promise<void
     encoding: "utf8",
     mode: 0o600,
   });
-  try {
-    await rename(tmpPath, filePath);
-  } catch (error) {
-    await rm(tmpPath, { force: true }).catch(() => undefined);
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await rename(tmpPath, filePath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (
+        process.platform === "win32" &&
+        (code === "EPERM" || code === "EBUSY" || code === "EACCES") &&
+        attempt < 5
+      ) {
+        await new Promise((r) => setTimeout(r, 30 * (attempt + 1)));
+        continue;
+      }
+      await rm(tmpPath, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 }
 
@@ -1204,6 +1216,7 @@ export class BotSchedulesManager {
     });
 
     const done = this.#executeClaimedRun(claimed.schedule.id, claimed.runRecord.runId, "manual");
+    void done.catch(() => undefined);
     return { run: toWireRun(claimed.runRecord), done };
   }
 
