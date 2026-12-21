@@ -12,7 +12,8 @@ AppPublisher=Orbis
 AppPublisherURL=https://github.com/WGooold/Orbis
 DefaultDirName={localappdata}\Programs\Orbis Host
 DefaultGroupName=Orbis
-PrivilegesRequired=lowest
+PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
@@ -39,7 +40,7 @@ Name: "{group}\Orbis Host"; Filename: "{app}\OrbisHost.exe"
 Name: "{userdesktop}\Orbis Host"; Filename: "{app}\OrbisHost.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\OrbisHost.exe"; Description: "Launch Orbis Host"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\OrbisHost.exe"; Description: "Launch Orbis Host"; Flags: nowait postinstall runasoriginaluser skipifsilent
 Filename: "{app}\OrbisHost.exe"; Flags: nowait runasoriginaluser; Check: RelaunchAfterUpdate
 
 [Code]
@@ -94,11 +95,17 @@ end;
 function PrepareOldHost: String;
 var
   ExitCode, Inspection, WaitPid: Integer;
-  InstalledHost, Details, ShellDetails: String;
+  InstalledHost, InstalledHelper, Details, ShellDetails: String;
 begin
   Result := '';
   InstalledHost := ExpandConstant('{app}\OrbisHost.exe');
+  InstalledHelper := ExpandConstant('{app}\orbis-desktop-helper.exe');
   if not FileExists(InstalledHost) and not DirExists(ExpandConstant('{app}\runtime')) then Exit;
+
+  if (IsAdminInstallMode or IsAdmin) and FileExists(InstalledHelper) then begin
+    ExitCode := 0;
+    Exec(InstalledHelper, '--stop-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  end;
 
   WaitPid := StrToIntDef(ExpandConstant('{param:ORBISWAITPID|0}'), 0);
   { ADR-0075 HOST-UPDATE-03: a verified idle install can be repaired without executing old code. }
@@ -192,36 +199,51 @@ begin
   Result := '';
 end;
 
+function ExecUserNode(const NodeExe, Params: String; var ResultCode: Integer): Boolean;
+begin
+  Result := False;
+  if IsAdminInstallMode and not WizardSilent then
+    Result := ExecAsOriginalUser(NodeExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if not Result then
+    Result := Exec(NodeExe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ExitCode: Integer;
-  RuntimeRoot: String;
+  RuntimeRoot, HelperExe: String;
 begin
   if CurStep <> ssPostInstall then Exit;
   RuntimeRoot := ExpandConstant('{app}\runtime');
+  HelperExe := ExpandConstant('{app}\orbis-desktop-helper.exe');
   { CODEX-DESKTOP-BOOTSTRAP-01: repair a registered legacy bootstrap before the user opens Codex from Start. }
   ExitCode := -1;
-  if not Exec(RuntimeRoot + '\node\node.exe',
+  if not ExecUserNode(RuntimeRoot + '\node\node.exe',
     '"' + RuntimeRoot + '\packages\host\dist\codex-desktop-launcher.js" --repair-windows-entry',
-    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    ExitCode) or (ExitCode <> 0) then
     Log('Could not refresh the registered Orbis Codex Desktop bootstrap.');
   ExitCode := -1;
-  if not Exec(RuntimeRoot + '\node\node.exe',
+  if not ExecUserNode(RuntimeRoot + '\node\node.exe',
     '"' + RuntimeRoot + '\packages\host\dist\pi-integration-install.js" "' + RuntimeRoot + '\packages\pi-extension"',
-    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    ExitCode) or (ExitCode <> 0) then
     RaiseException('Could not register Orbis with Pi. Check the current user''s Pi configuration.');
   ExitCode := -1;
-  if not Exec(RuntimeRoot + '\node\node.exe',
+  if not ExecUserNode(RuntimeRoot + '\node\node.exe',
     '"' + RuntimeRoot + '\packages\host\dist\codex-shim-install.js" --install "' + RuntimeRoot + '"',
-    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    ExitCode) or (ExitCode <> 0) then
     RaiseException('Could not install the Codex terminal shim.');
   ExitCode := -1;
-  if not Exec(RuntimeRoot + '\node\node.exe',
+  if not ExecUserNode(RuntimeRoot + '\node\node.exe',
     '"' + RuntimeRoot + '\packages\host\dist\claude-integration-install.js" "' + RuntimeRoot + '\packages\claude-mod" --settings "' + ExpandConstant('{localappdata}\Orbis\Orbis Host\settings.ini') + '"',
-    '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    ExitCode) or (ExitCode <> 0) then
     Log('Could not register Orbis with Claude Code. The desktop app will retry when opened.');
-  { ADR-0120: When running elevated, register UDP P2P inbound + edge-traversal allowance so UPnP/Cone NAT hole-punching works on Public Wi-Fi without dropping 5G Symmetric NAT packets. }
+  { ADR-0120: When running elevated, register OrbisDesktopService (LocalSystem + TokenUIAccess=1 session worker for unrestricted UIPI/UAC/lock-screen remote control) and UDP P2P inbound + edge-traversal allowance. }
   if IsAdminInstallMode or IsAdmin then begin
+    if FileExists(HelperExe) then begin
+      ExitCode := -1;
+      if not Exec(HelperExe, '--install-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+        Log(Format('Could not register OrbisDesktopService (exit=%d).', [ExitCode]));
+    end;
     Exec(ExpandConstant('{sys}\netsh.exe'),
       'advfirewall firewall delete rule name="Orbis Host UDP P2P" program="' + RuntimeRoot + '\node\node.exe"',
       '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
@@ -234,10 +256,15 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ExitCode: Integer;
-  RuntimeRoot: String;
+  RuntimeRoot, HelperExe: String;
 begin
   if CurUninstallStep <> usUninstall then Exit;
   RuntimeRoot := ExpandConstant('{app}\runtime');
+  HelperExe := ExpandConstant('{app}\orbis-desktop-helper.exe');
+  if (IsAdminInstallMode or IsAdmin) and FileExists(HelperExe) then begin
+    ExitCode := 0;
+    Exec(HelperExe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  end;
   if FileExists(RuntimeRoot + '\packages\host\dist\pi-integration-install.js') then begin
     ExitCode := -1;
     if not Exec(RuntimeRoot + '\node\node.exe',

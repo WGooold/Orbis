@@ -42,6 +42,12 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <oleacc.h>
+#include <sddl.h>
+#include <aclapi.h>
+
+#ifndef PIPE_REJECT_REMOTE_CLIENTS
+#define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
+#endif
 
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
@@ -706,12 +712,19 @@ std::vector<uint8_t> buildOrhPacket(uint8_t kind, const uint8_t* payload, size_t
 
 class PacketWriter {
 public:
+    using WriteSink = std::function<bool(const uint8_t*, size_t)>;
+
     explicit PacketWriter(int fd) : fd_(fd) {}
+    explicit PacketWriter(WriteSink customSink) : fd_(-1), customSink_(std::move(customSink)) {}
 
     void sendRawPacket(uint8_t kind, const uint8_t* payload, size_t len) {
         auto pkt = buildOrhPacket(kind, payload, len);
         if (pkt.empty()) return;
         std::lock_guard<std::mutex> lock(mu_);
+        if (customSink_) {
+            customSink_(pkt.data(), pkt.size());
+            return;
+        }
         size_t written = 0;
         while (written < pkt.size()) {
             const unsigned chunk = static_cast<unsigned>(
@@ -779,6 +792,7 @@ public:
 
 private:
     int fd_;
+    WriteSink customSink_;
     std::mutex mu_;
 };
 
@@ -5439,6 +5453,143 @@ bool dynamicShellExecuteOpen(const std::wstring& target) {
     return res > 32;
 }
 
+// nnDesk win_user_process.rs pattern: When the session worker runs as LocalSystem + TokenUIAccess=1,
+// user-requested URLs/apps must ALWAYS launch under the active interactive user's Medium-IL token
+// with TokenUIAccess explicitly cleared to 0 (never spawning browsers or editors as NT AUTHORITY\SYSTEM).
+bool openInteractiveUserPrimaryToken(HANDLE& outPrimaryToken) {
+    outPrimaryToken = nullptr;
+    DWORD sessionId = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &sessionId) || sessionId == 0) {
+        sessionId = WTSGetActiveConsoleSessionId();
+    }
+    HANDLE hBaseToken = nullptr;
+    if (sessionId != 0 && sessionId != 0xFFFFFFFFu) {
+        WTSQueryUserToken(sessionId, &hBaseToken);
+    }
+    if (!hBaseToken) {
+        HWND shellWnd = GetShellWindow();
+        DWORD shellPid = 0;
+        if (shellWnd && GetWindowThreadProcessId(shellWnd, &shellPid) && shellPid != 0) {
+            HANDLE hShellProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shellPid);
+            if (hShellProc) {
+                OpenProcessToken(hShellProc, TOKEN_DUPLICATE | TOKEN_QUERY, &hBaseToken);
+                CloseHandle(hShellProc);
+            }
+        }
+    }
+    if (!hBaseToken) return false;
+
+    HANDLE hPrimary = nullptr;
+    const BOOL dupOk = DuplicateTokenEx(
+        hBaseToken,
+        TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+        nullptr,
+        SecurityImpersonation,
+        TokenPrimary,
+        &hPrimary);
+    CloseHandle(hBaseToken);
+    if (!dupOk || !hPrimary) return false;
+
+    DWORD uiZero = 0;
+    SetTokenInformation(hPrimary, TokenUIAccess, &uiZero, sizeof(uiZero));
+    outPrimaryToken = hPrimary;
+    return true;
+}
+
+bool launchTargetAsInteractiveUser(const std::wstring& target, bool isUrl) {
+    if (target.empty()) return false;
+    if (getSelfPrivilege().integrityRid < SECURITY_MANDATORY_SYSTEM_RID) {
+        return dynamicShellExecuteOpen(target);
+    }
+
+    // Reject control characters or embedded double-quotes before constructing command lines.
+    for (wchar_t ch : target) {
+        if (ch < 0x20 || ch == L'"') return false;
+    }
+
+    HANDLE hUserPrimary = nullptr;
+    if (!openInteractiveUserPrimaryToken(hUserPrimary) || !hUserPrimary) {
+        return false;
+    }
+
+    using FnCreateEnv = BOOL(WINAPI*)(LPVOID*, HANDLE, BOOL);
+    using FnDestroyEnv = BOOL(WINAPI*)(LPVOID);
+    using FnGetProfileDir = BOOL(WINAPI*)(HANDLE, LPWSTR, LPDWORD);
+    static HMODULE sUserEnv = LoadLibraryW(L"userenv.dll");
+    static auto sCreateEnv = sUserEnv ? reinterpret_cast<FnCreateEnv>(GetProcAddress(sUserEnv, "CreateEnvironmentBlock")) : nullptr;
+    static auto sDestroyEnv = sUserEnv ? reinterpret_cast<FnDestroyEnv>(GetProcAddress(sUserEnv, "DestroyEnvironmentBlock")) : nullptr;
+    static auto sGetProfileDir = sUserEnv ? reinterpret_cast<FnGetProfileDir>(GetProcAddress(sUserEnv, "GetUserProfileDirectoryW")) : nullptr;
+
+    LPVOID envBlock = nullptr;
+    if (sCreateEnv) sCreateEnv(&envBlock, hUserPrimary, FALSE);
+
+    wchar_t profileDir[MAX_PATH]{};
+    DWORD profileLen = MAX_PATH;
+    const wchar_t* workDir = nullptr;
+    if (sGetProfileDir && sGetProfileDir(hUserPrimary, profileDir, &profileLen) && profileDir[0] != L'\0') {
+        workDir = profileDir;
+    }
+
+    wchar_t sysDir[MAX_PATH]{};
+    GetSystemDirectoryW(sysDir, MAX_PATH);
+    wchar_t winDir[MAX_PATH]{};
+    GetWindowsDirectoryW(winDir, MAX_PATH);
+
+    std::wstring appPath;
+    std::wstring cmdLine;
+    if (isUrl) {
+        for (wchar_t ch : target) {
+            if (ch == L' ' || ch == L'\t') {
+                if (envBlock && sDestroyEnv) sDestroyEnv(envBlock);
+                CloseHandle(hUserPrimary);
+                return false;
+            }
+        }
+        appPath = std::wstring(sysDir) + L"\\rundll32.exe";
+        cmdLine = L"\"" + appPath + L"\" url.dll,FileProtocolHandler " + target;
+    } else {
+        const DWORD attrs = GetFileAttributesW(target.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            appPath = target;
+            cmdLine = L"\"" + target + L"\"";
+        } else {
+            wchar_t resolvedBuf[MAX_PATH]{};
+            const DWORD found = SearchPathW(nullptr, target.c_str(), L".exe", MAX_PATH, resolvedBuf, nullptr);
+            if (found > 0 && found < MAX_PATH) {
+                appPath = resolvedBuf;
+                cmdLine = L"\"" + appPath + L"\"";
+            } else {
+                appPath = std::wstring(winDir) + L"\\explorer.exe";
+                cmdLine = L"\"" + appPath + L"\" \"" + target + L"\"";
+            }
+        }
+    }
+
+    wchar_t desktopName[] = L"winsta0\\default";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.lpDesktop = desktopName;
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = (envBlock ? CREATE_UNICODE_ENVIRONMENT : 0);
+    const BOOL ok = CreateProcessAsUserW(
+        hUserPrimary,
+        appPath.empty() ? nullptr : appPath.c_str(),
+        cmdLine.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        flags,
+        envBlock,
+        workDir,
+        &si,
+        &pi);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (pi.hProcess) CloseHandle(pi.hProcess);
+    if (envBlock && sDestroyEnv) sDestroyEnv(envBlock);
+    CloseHandle(hUserPrimary);
+    return ok != FALSE;
+}
+
 bool handleWinWindowsCommand(const JsonValue& params, JsonValue& outResult, std::string& outError) {
     const std::string action = toLowerAscii(params.find("action") ? params.find("action")->asString("list") : "list");
     if (action == "list") {
@@ -5458,7 +5609,7 @@ bool handleWinWindowsCommand(const JsonValue& params, JsonValue& outResult, std:
             outError = "invalid_http_url";
             return false;
         }
-        if (!dynamicShellExecuteOpen(utf8ToWide(url))) {
+        if (!launchTargetAsInteractiveUser(utf8ToWide(url), true)) {
             outError = "open_url_failed";
             return false;
         }
@@ -5475,7 +5626,7 @@ bool handleWinWindowsCommand(const JsonValue& params, JsonValue& outResult, std:
             outError = "invalid_app_target";
             return false;
         }
-        if (!dynamicShellExecuteOpen(utf8ToWide(app))) {
+        if (!launchTargetAsInteractiveUser(utf8ToWide(app), false)) {
             outError = "launch_app_failed";
             return false;
         }
@@ -6720,6 +6871,16 @@ private:
         caps.emplace_back("release_inputs");
         caps.emplace_back("uipi_probe");
         caps.emplace_back("secure_field_guard");
+        const auto& selfPriv = getSelfPrivilege();
+        if (selfPriv.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
+            caps.emplace_back("system_privilege");
+            caps.emplace_back("secure_desktop");
+        } else if (selfPriv.integrityRid >= SECURITY_MANDATORY_HIGH_RID) {
+            caps.emplace_back("high_privilege");
+        }
+        if (selfPriv.uiAccess) {
+            caps.emplace_back("ui_access");
+        }
 
         JsonValue::Object res;
         res["platform"] = "win32";
@@ -7110,15 +7271,1425 @@ int maybeHealOptimusHybridGpuAndReexec() {
     return static_cast<int>(exitCode);
 }
 
+// ── Highest-Privilege Windows Service & Session-1 Worker (CrossDesk + nnDesk Architecture) ──
+//
+// Why this architecture exists:
+// - Windows 10/11 UIPI silently drops `SendInput` and blocks `SetCursorPos` / `SetForegroundWindow`
+//   whenever the foreground window belongs to a higher Integrity Level (High-IL 0x3000 Admin apps like
+//   Task Manager, Admin Terminal, installers) OR `TokenUIAccess=1` utilities (like OrbisKVM or
+//   ScreenClippingHost.exe), and blocks `OpenInputDesktop("Winlogon")` on UAC prompts & Lock Screen.
+// - Running `OrbisHost.exe` / `node.exe` itself as SYSTEM or Admin breaks user DPAPI credentials,
+//   `~/.codex` / `~/.claude` profiles, and Medium-IL Explorer drag-and-drop.
+// - Therefore, `OrbisDesktopService` runs on-demand (`SERVICE_DEMAND_START`) as `LocalSystem` in Session 0
+//   with `Authenticated Users` granted `SERVICE_START`, spawns `orbis-desktop-helper.exe --session-worker`
+//   into the active interactive session with `LocalSystem (0x4000) + TokenUIAccess=1`, bridges binary
+//   `stdin` / `ORH stdout` over dedicated per-client SDDL-locked unidirectional pipes, and auto-stops
+//   after 8s idle (`0 MB` idle RAM, `0` locked `.exe` files during updates).
+
+static constexpr const wchar_t* kOrbisServiceName = L"OrbisDesktopService";
+static constexpr const wchar_t* kOrbisServiceDisplayName = L"Orbis Remote Desktop Service";
+static constexpr const wchar_t* kOrbisServiceDescription =
+    L"Provides highest-privilege desktop capture, input injection, and UAC/lock-screen passthrough for Orbis Remote Desktop.";
+static constexpr const wchar_t* kOrbisServiceControlPipe = L"\\\\.\\pipe\\OrbisDesktopService_v1";
+
+std::wstring currentExecutablePathWide() {
+    std::vector<wchar_t> buf(1024, L'\0');
+    while (buf.size() <= 32768) {
+        const DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size() - 1) return std::wstring(buf.data(), len);
+        buf.resize(buf.size() * 2, L'\0');
+    }
+    return {};
+}
+
+std::wstring queryProcessImagePathWide(DWORD pid) {
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return {};
+    wchar_t buf[4096]{};
+    DWORD len = static_cast<DWORD>(std::size(buf) - 1);
+    std::wstring out;
+    if (QueryFullProcessImageNameW(hProc, 0, buf, &len) && len > 0) {
+        out.assign(buf, len);
+    }
+    CloseHandle(hProc);
+    return out;
+}
+
+std::wstring normalizeWinPathForCompare(const std::wstring& raw) {
+    std::wstring s = raw;
+    for (wchar_t& ch : s) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (s.size() > 3 && s.back() == L'\\') s.pop_back();
+    return s;
+}
+
+bool equalsPathCaseInsensitive(const std::wstring& a, const std::wstring& b) {
+    if (a.empty() || b.empty()) return false;
+    const std::wstring na = normalizeWinPathForCompare(a);
+    const std::wstring nb = normalizeWinPathForCompare(b);
+    return _wcsicmp(na.c_str(), nb.c_str()) == 0;
+}
+
+std::wstring extractExecutableFromServiceCommand(const std::wstring& cmdLine) {
+    size_t i = 0;
+    while (i < cmdLine.size() && (cmdLine[i] == L' ' || cmdLine[i] == L'\t')) ++i;
+    if (i >= cmdLine.size()) return {};
+    if (cmdLine[i] == L'"') {
+        const size_t closeQuote = cmdLine.find(L'"', i + 1);
+        if (closeQuote == std::wstring::npos) return cmdLine.substr(i + 1);
+        return cmdLine.substr(i + 1, closeQuote - (i + 1));
+    }
+    const size_t sp = cmdLine.find_first_of(L" \t", i);
+    return sp == std::wstring::npos ? cmdLine.substr(i) : cmdLine.substr(i, sp - i);
+}
+
+std::wstring queryTokenUserSidString(HANDLE hToken) {
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenUser, nullptr, 0, &needed);
+    if (needed == 0) return {};
+    std::vector<BYTE> buf(needed, 0);
+    if (!GetTokenInformation(hToken, TokenUser, buf.data(), needed, &needed)) return {};
+    const auto* tu = reinterpret_cast<const TOKEN_USER*>(buf.data());
+    if (!tu->User.Sid || !IsValidSid(tu->User.Sid)) return {};
+    LPWSTR sidStr = nullptr;
+    if (!ConvertSidToStringSidW(tu->User.Sid, &sidStr) || !sidStr) return {};
+    std::wstring out(sidStr);
+    LocalFree(sidStr);
+    return out;
+}
+
+bool tokenHasEnabledBuiltinAdminGroup(HANDLE hToken) {
+    DWORD needed = 0;
+    GetTokenInformation(hToken, TokenGroups, nullptr, 0, &needed);
+    if (needed == 0) return false;
+    std::vector<BYTE> buf(needed, 0);
+    if (!GetTokenInformation(hToken, TokenGroups, buf.data(), needed, &needed)) return false;
+
+    BYTE adminSid[SECURITY_MAX_SID_SIZE]{};
+    DWORD sidSize = sizeof(adminSid);
+    if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, adminSid, &sidSize)) return false;
+
+    const auto* groups = reinterpret_cast<const TOKEN_GROUPS*>(buf.data());
+    for (DWORD i = 0; i < groups->GroupCount; ++i) {
+        const auto& g = groups->Groups[i];
+        if (!g.Sid) continue;
+        const bool enabled = (g.Attributes & SE_GROUP_ENABLED) != 0 &&
+                             (g.Attributes & SE_GROUP_USE_FOR_DENY_ONLY) == 0;
+        if (enabled && EqualSid(g.Sid, adminSid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void enableTokenPrivilegeBestEffort(HANDLE hToken, const wchar_t* privName) {
+    LUID luid{};
+    if (!LookupPrivilegeValueW(nullptr, privName, &luid)) return;
+    TOKEN_PRIVILEGES tp{};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Luid = luid;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+}
+
+bool isValidSidText(const std::wstring& sid) {
+    if (sid.size() < 5 || sid.size() > 128) return false;
+    if (_wcsnicmp(sid.c_str(), L"S-1-", 4) != 0) return false;
+    for (wchar_t ch : sid) {
+        const bool ok = (ch >= L'0' && ch <= L'9') || ch == L'-' || ch == L'S' || ch == L's';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+// CrossDesk service_host.cpp GrantCrossDeskServiceStartAccessToAuthenticatedUsers pattern:
+// Allow standard interactive users (`AU`) to start and query `OrbisDesktopService` on-demand without UAC.
+bool grantServiceStartAccessToAuthenticatedUsers(SC_HANDLE hService, DWORD* outErr = nullptr) {
+    PACL existingDacl = nullptr;
+    PACL updatedDacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    DWORD err = GetSecurityInfo(
+        hService,
+        SE_SERVICE,
+        DACL_SECURITY_INFORMATION,
+        nullptr,
+        nullptr,
+        &existingDacl,
+        nullptr,
+        &sd);
+    if (err != ERROR_SUCCESS) {
+        if (outErr) *outErr = err;
+        return false;
+    }
+
+    BYTE sidBuf[SECURITY_MAX_SID_SIZE]{};
+    DWORD sidSize = sizeof(sidBuf);
+    if (!CreateWellKnownSid(WinAuthenticatedUserSid, nullptr, sidBuf, &sidSize)) {
+        err = GetLastError();
+        LocalFree(sd);
+        if (outErr) *outErr = err;
+        return false;
+    }
+
+    EXPLICIT_ACCESSW access{};
+    access.grfAccessPermissions = SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG;
+    access.grfAccessMode = GRANT_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sidBuf);
+
+    err = SetEntriesInAclW(1, &access, existingDacl, &updatedDacl);
+    if (err != ERROR_SUCCESS) {
+        LocalFree(sd);
+        if (outErr) *outErr = err;
+        return false;
+    }
+
+    err = SetSecurityInfo(hService, SE_SERVICE, DACL_SECURITY_INFORMATION, nullptr, nullptr, updatedDacl, nullptr);
+    LocalFree(updatedDacl);
+    LocalFree(sd);
+    if (outErr) *outErr = err;
+    return err == ERROR_SUCCESS;
+}
+
+struct DesktopServiceProbeInfo {
+    bool installed = false;
+    DWORD currentState = 0;
+    bool binaryMatches = false;
+    std::wstring binaryPath;
+};
+
+DesktopServiceProbeInfo queryDesktopServiceInfo() {
+    DesktopServiceProbeInfo info{};
+    const std::wstring selfExe = currentExecutablePathWide();
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return info;
+
+    SC_HANDLE svc = OpenServiceW(scm, kOrbisServiceName, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return info;
+    }
+    info.installed = true;
+
+    SERVICE_STATUS ss{};
+    if (QueryServiceStatus(svc, &ss)) {
+        info.currentState = ss.dwCurrentState;
+    }
+
+    DWORD bytesNeeded = 0;
+    QueryServiceConfigW(svc, nullptr, 0, &bytesNeeded);
+    if (bytesNeeded > 0 && bytesNeeded <= 65536) {
+        std::vector<BYTE> cfgBuf(bytesNeeded, 0);
+        auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(cfgBuf.data());
+        if (QueryServiceConfigW(svc, cfg, bytesNeeded, &bytesNeeded) && cfg->lpBinaryPathName) {
+            info.binaryPath = extractExecutableFromServiceCommand(cfg->lpBinaryPathName);
+            info.binaryMatches = equalsPathCaseInsensitive(info.binaryPath, selfExe);
+        }
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return info;
+}
+
+bool waitServiceStoppedBounded(SC_HANDLE svc, DWORD maxWaitMs = 12000) {
+    SERVICE_STATUS ss{};
+    if (!QueryServiceStatus(svc, &ss)) return false;
+    if (ss.dwCurrentState == SERVICE_STOPPED) return true;
+    if (ss.dwCurrentState != SERVICE_STOP_PENDING) {
+        ControlService(svc, SERVICE_CONTROL_STOP, &ss);
+    }
+    const ULONGLONG deadline = GetTickCount64() + maxWaitMs;
+    while (GetTickCount64() < deadline) {
+        if (!QueryServiceStatus(svc, &ss)) return false;
+        if (ss.dwCurrentState == SERVICE_STOPPED) return true;
+        Sleep(200);
+    }
+    return QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_STOPPED;
+}
+
+int installOrUpdateDesktopService(bool quiet = false) {
+    const std::wstring exePath = currentExecutablePathWide();
+    if (exePath.empty()) {
+        if (!quiet) std::fprintf(stderr, "Failed to resolve executable path\n");
+        return 1;
+    }
+    const std::wstring cmdLine = L"\"" + exePath + L"\" --run-service";
+
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    if (!scm) {
+        const DWORD err = GetLastError();
+        if (!quiet) std::fprintf(stderr, "OpenSCManagerW failed (error=%lu, administrator required)\n", err);
+        return static_cast<int>(err ? err : 5);
+    }
+
+    SC_HANDLE svc = OpenServiceW(
+        scm,
+        kOrbisServiceName,
+        SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP |
+            READ_CONTROL | WRITE_DAC);
+    if (svc) {
+        // Stop any running older instance before updating binary path so upgrades swap cleanly.
+        waitServiceStoppedBounded(svc, 10000);
+        if (!ChangeServiceConfigW(
+                svc,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL,
+                cmdLine.c_str(),
+                nullptr,
+                nullptr,
+                nullptr,
+                L"LocalSystem",
+                L"",
+                kOrbisServiceDisplayName)) {
+            const DWORD err = GetLastError();
+            if (!quiet) std::fprintf(stderr, "ChangeServiceConfigW failed (error=%lu)\n", err);
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return static_cast<int>(err ? err : 1);
+        }
+    } else {
+        svc = CreateServiceW(
+            scm,
+            kOrbisServiceName,
+            kOrbisServiceDisplayName,
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_DEMAND_START,
+            SERVICE_ERROR_NORMAL,
+            cmdLine.c_str(),
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr);
+        if (!svc) {
+            const DWORD err = GetLastError();
+            if (!quiet) std::fprintf(stderr, "CreateServiceW failed (error=%lu)\n", err);
+            CloseServiceHandle(scm);
+            return static_cast<int>(err ? err : 1);
+        }
+    }
+
+    SERVICE_DESCRIPTIONW desc{};
+    desc.lpDescription = const_cast<LPWSTR>(kOrbisServiceDescription);
+    ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, &desc);
+
+    DWORD aclErr = 0;
+    if (!grantServiceStartAccessToAuthenticatedUsers(svc, &aclErr)) {
+        if (!quiet) std::fprintf(stderr, "Warning: grantServiceStartAccessToAuthenticatedUsers failed (error=%lu)\n", aclErr);
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return 0;
+}
+
+int stopDesktopService(bool quiet = false) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return 0;
+    SC_HANDLE svc = OpenServiceW(scm, kOrbisServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (!svc) {
+        const DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        return (err == ERROR_SERVICE_DOES_NOT_EXIST) ? 0 : static_cast<int>(err);
+    }
+    const bool stopped = waitServiceStoppedBounded(svc, 12000);
+    if (!stopped && !quiet) {
+        std::fprintf(stderr, "Timed out waiting for OrbisDesktopService to stop\n");
+    }
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return stopped ? 0 : 1;
+}
+
+int uninstallDesktopService(bool quiet = false) {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) {
+        const DWORD err = GetLastError();
+        if (!quiet) std::fprintf(stderr, "OpenSCManagerW failed (error=%lu)\n", err);
+        return static_cast<int>(err ? err : 5);
+    }
+    SC_HANDLE svc = OpenServiceW(scm, kOrbisServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE);
+    if (!svc) {
+        const DWORD err = GetLastError();
+        CloseServiceHandle(scm);
+        if (err == ERROR_SERVICE_DOES_NOT_EXIST) return 0;
+        if (!quiet) std::fprintf(stderr, "OpenServiceW failed (error=%lu)\n", err);
+        return static_cast<int>(err ? err : 1);
+    }
+    if (!waitServiceStoppedBounded(svc, 12000)) {
+        if (!quiet) std::fprintf(stderr, "Timed out stopping OrbisDesktopService before uninstall\n");
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return 1;
+    }
+    const BOOL delOk = DeleteService(svc);
+    const DWORD delErr = delOk ? 0 : GetLastError();
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    if (!delOk && delErr != ERROR_SERVICE_MARKED_FOR_DELETE) {
+        if (!quiet) std::fprintf(stderr, "DeleteService failed (error=%lu)\n", delErr);
+        return static_cast<int>(delErr ? delErr : 1);
+    }
+    return 0;
+}
+
+const char* serviceStateToString(DWORD st) {
+    switch (st) {
+        case SERVICE_STOPPED: return "stopped";
+        case SERVICE_START_PENDING: return "start_pending";
+        case SERVICE_STOP_PENDING: return "stop_pending";
+        case SERVICE_RUNNING: return "running";
+        case SERVICE_CONTINUE_PENDING: return "continue_pending";
+        case SERVICE_PAUSE_PENDING: return "pause_pending";
+        case SERVICE_PAUSED: return "paused";
+        default: return "unknown";
+    }
+}
+
+int printPrivilegeStatusJson() {
+    const auto& self = getSelfPrivilege();
+    DWORD sessionId = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &sessionId);
+    std::wstring sid;
+    HANDLE hTok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hTok) && hTok) {
+        sid = queryTokenUserSidString(hTok);
+        CloseHandle(hTok);
+    }
+    const bool isSystem = (_wcsicmp(sid.c_str(), L"S-1-5-18") == 0);
+    const auto svc = queryDesktopServiceInfo();
+
+    JsonValue::Object out;
+    out["ok"] = true;
+    out["selfIntegrityRid"] = static_cast<int>(self.integrityRid);
+    out["selfUiAccess"] = self.uiAccess;
+    out["isLocalSystem"] = isSystem;
+    out["sessionId"] = static_cast<int>(sessionId);
+    out["userSid"] = wideToUtf8(sid);
+    out["serviceInstalled"] = svc.installed;
+    out["serviceState"] = serviceStateToString(svc.currentState);
+    out["serviceBinaryMatches"] = svc.binaryMatches;
+    out["serviceBinaryPath"] = wideToUtf8(svc.binaryPath);
+    if (self.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
+        out["effectiveMode"] = "direct_system";
+    } else if (svc.installed && svc.binaryMatches) {
+        out["effectiveMode"] = "service_system_uiaccess";
+    } else if (self.integrityRid >= SECURITY_MANDATORY_HIGH_RID) {
+        out["effectiveMode"] = self.uiAccess ? "direct_high_uiaccess" : "auto_install_service_on_launch";
+    } else {
+        out["effectiveMode"] = "direct_medium_fallback";
+    }
+
+    const std::string json = serializeJson(JsonValue(std::move(out)));
+    std::printf("%s\n", json.c_str());
+    std::fflush(stdout);
+    return 0;
+}
+
+std::wstring generateRandomHexNonce() {
+    GUID guid{};
+    if (FAILED(CoCreateGuid(&guid))) {
+        guid.Data1 = GetCurrentProcessId() ^ static_cast<DWORD>(GetTickCount64());
+        guid.Data2 = static_cast<WORD>(GetCurrentThreadId());
+        guid.Data3 = static_cast<WORD>(GetTickCount64() >> 16);
+    }
+    wchar_t buf[48]{};
+    std::swprintf(
+        buf,
+        std::size(buf),
+        L"%08lx%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x",
+        static_cast<unsigned long>(guid.Data1),
+        static_cast<unsigned int>(guid.Data2),
+        static_cast<unsigned int>(guid.Data3),
+        static_cast<unsigned int>(guid.Data4[0]),
+        static_cast<unsigned int>(guid.Data4[1]),
+        static_cast<unsigned int>(guid.Data4[2]),
+        static_cast<unsigned int>(guid.Data4[3]),
+        static_cast<unsigned int>(guid.Data4[4]),
+        static_cast<unsigned int>(guid.Data4[5]),
+        static_cast<unsigned int>(guid.Data4[6]),
+        static_cast<unsigned int>(guid.Data4[7]));
+    return std::wstring(buf);
+}
+
+// nnDesk win_session.rs `spawn_worker_in_session` + CrossDesk `CreateSessionSystemToken` pattern:
+// Duplicates the Session-0 `LocalSystem` token, binds `TokenSessionId` to the active console/interactive
+// session, enables `TokenUIAccess = 1`, and launches `--session-worker` in `winsta0\default`.
+bool spawnSessionSystemWorker(
+    DWORD targetSessionId,
+    const std::wstring& nonce,
+    DWORD clientPid,
+    const std::wstring& clientSid,
+    HANDLE& outProcess,
+    DWORD& outWorkerPid,
+    DWORD& outError) {
+    outProcess = nullptr;
+    outWorkerPid = 0;
+    outError = 0;
+
+    const std::wstring exePath = currentExecutablePathWide();
+    if (exePath.empty() || !isValidSidText(clientSid)) {
+        outError = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+
+    HANDLE procToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &procToken) || !procToken) {
+        outError = GetLastError();
+        return false;
+    }
+    enableTokenPrivilegeBestEffort(procToken, SE_TCB_NAME);
+    enableTokenPrivilegeBestEffort(procToken, SE_ASSIGNPRIMARYTOKEN_NAME);
+    enableTokenPrivilegeBestEffort(procToken, SE_INCREASE_QUOTA_NAME);
+
+    HANDLE primaryToken = nullptr;
+    const BOOL dupOk = DuplicateTokenEx(
+        procToken,
+        TOKEN_ALL_ACCESS,
+        nullptr,
+        SecurityImpersonation,
+        TokenPrimary,
+        &primaryToken);
+    CloseHandle(procToken);
+    if (!dupOk || !primaryToken) {
+        outError = GetLastError();
+        return false;
+    }
+
+    enableTokenPrivilegeBestEffort(primaryToken, SE_TCB_NAME);
+    enableTokenPrivilegeBestEffort(primaryToken, SE_ASSIGNPRIMARYTOKEN_NAME);
+    enableTokenPrivilegeBestEffort(primaryToken, SE_INCREASE_QUOTA_NAME);
+
+    if (!SetTokenInformation(primaryToken, TokenSessionId, &targetSessionId, sizeof(targetSessionId))) {
+        outError = GetLastError();
+        CloseHandle(primaryToken);
+        return false;
+    }
+
+    // Enable TokenUIAccess = 1 under LocalSystem SeTcbPrivilege so even Windows UIAccess overlays
+    // (OrbisKVM, ScreenClippingHost.exe, On-Screen Keyboard, WinUI Z-band windows) receive input freely!
+    DWORD uiAccess = 1;
+    SetTokenInformation(primaryToken, TokenUIAccess, &uiAccess, sizeof(uiAccess));
+
+    std::wstring cmdLine = L"\"" + exePath + L"\" --session-worker " + nonce + L" " +
+                           std::to_wstring(clientPid) + L" " + clientSid;
+    wchar_t desktopName[] = L"winsta0\\default";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.lpDesktop = desktopName;
+    PROCESS_INFORMATION pi{};
+
+    const BOOL created = CreateProcessAsUserW(
+        primaryToken,
+        exePath.c_str(),
+        cmdLine.data(),
+        nullptr,
+        nullptr,
+        FALSE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    outError = created ? 0 : GetLastError();
+    CloseHandle(primaryToken);
+    if (pi.hThread) CloseHandle(pi.hThread);
+    if (!created) {
+        if (pi.hProcess) CloseHandle(pi.hProcess);
+        return false;
+    }
+    outProcess = pi.hProcess;
+    outWorkerPid = pi.dwProcessId;
+    return true;
+}
+
+class OrbisDesktopServiceRuntime {
+public:
+    static OrbisDesktopServiceRuntime& instance() {
+        static OrbisDesktopServiceRuntime sInst;
+        return sInst;
+    }
+
+    int runFromScm() {
+        SERVICE_TABLE_ENTRYW table[] = {
+            {const_cast<LPWSTR>(kOrbisServiceName), &OrbisDesktopServiceRuntime::serviceMainThunk},
+            {nullptr, nullptr}};
+        if (!StartServiceCtrlDispatcherW(table)) {
+            return static_cast<int>(GetLastError());
+        }
+        return 0;
+    }
+
+private:
+    SERVICE_STATUS_HANDLE statusHandle_ = nullptr;
+    SERVICE_STATUS status_{};
+    HANDLE stopEvent_ = nullptr;
+
+    static void WINAPI serviceMainThunk(DWORD, LPWSTR*) {
+        instance().serviceMain();
+    }
+
+    static DWORD WINAPI controlHandlerThunk(DWORD control, DWORD, LPVOID, LPVOID ctx) {
+        auto* self = static_cast<OrbisDesktopServiceRuntime*>(ctx);
+        if (!self) return ERROR_CALL_NOT_IMPLEMENTED;
+        switch (control) {
+            case SERVICE_CONTROL_INTERROGATE:
+                self->reportStatus(self->status_.dwCurrentState, NO_ERROR, 0);
+                return NO_ERROR;
+            case SERVICE_CONTROL_STOP:
+            case SERVICE_CONTROL_SHUTDOWN:
+                self->reportStatus(SERVICE_STOP_PENDING, NO_ERROR, 10000);
+                if (self->stopEvent_) SetEvent(self->stopEvent_);
+                return NO_ERROR;
+            default:
+                return ERROR_CALL_NOT_IMPLEMENTED;
+        }
+    }
+
+    void reportStatus(DWORD state, DWORD exitCode, DWORD waitHintMs) {
+        if (!statusHandle_) return;
+        status_.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
+        status_.dwCurrentState = state;
+        status_.dwWin32ExitCode = exitCode;
+        status_.dwWaitHint = waitHintMs;
+        status_.dwControlsAccepted = (state == SERVICE_RUNNING)
+            ? (SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN)
+            : 0;
+        SetServiceStatus(statusHandle_, &status_);
+    }
+
+    bool verifyControlPipeClient(HANDLE hPipe, DWORD& outClientPid, DWORD& outSessionId, std::wstring& outSid) {
+        ULONG clientPid = 0;
+        if (!GetNamedPipeClientProcessId(hPipe, &clientPid) || clientPid == 0) return false;
+        outClientPid = static_cast<DWORD>(clientPid);
+
+        // Caller MUST be the exact same `orbis-desktop-helper.exe` binary as this service.
+        const std::wstring selfExe = currentExecutablePathWide();
+        const std::wstring callerExe = queryProcessImagePathWide(outClientPid);
+        if (!equalsPathCaseInsensitive(selfExe, callerExe)) {
+            return false;
+        }
+
+        DWORD clientSession = 0xFFFFFFFFu;
+        if (!ProcessIdToSessionId(outClientPid, &clientSession) ||
+            clientSession == 0 || clientSession == 0xFFFFFFFFu) {
+            return false;
+        }
+        outSessionId = clientSession;
+
+        HANDLE hClientProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, outClientPid);
+        if (!hClientProc) return false;
+        HANDLE hClientTok = nullptr;
+        const BOOL tokOk = OpenProcessToken(hClientProc, TOKEN_QUERY, &hClientTok);
+        CloseHandle(hClientProc);
+        if (!tokOk || !hClientTok) return false;
+
+        outSid = queryTokenUserSidString(hClientTok);
+        const bool isAdmin = tokenHasEnabledBuiltinAdminGroup(hClientTok);
+        CloseHandle(hClientTok);
+        if (!isValidSidText(outSid)) return false;
+
+        if (_wcsicmp(outSid.c_str(), L"S-1-5-18") == 0 || isAdmin) {
+            return true;
+        }
+
+        // Standard interactive user: verify SID matches the logged-in user of that session.
+        HANDLE hSessionUserTok = nullptr;
+        if (WTSQueryUserToken(clientSession, &hSessionUserTok) && hSessionUserTok) {
+            const std::wstring sessionUserSid = queryTokenUserSidString(hSessionUserTok);
+            CloseHandle(hSessionUserTok);
+            if (!sessionUserSid.empty() && _wcsicmp(sessionUserSid.c_str(), outSid.c_str()) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool overlappedTransferWithTimeout(
+        HANDLE hPipe,
+        HANDLE hEvent,
+        bool isWrite,
+        void* buffer,
+        DWORD len,
+        DWORD timeoutMs,
+        DWORD& outBytes) {
+        outBytes = 0;
+        OVERLAPPED ov{};
+        ResetEvent(hEvent);
+        ov.hEvent = hEvent;
+        BOOL ok = isWrite
+            ? WriteFile(hPipe, buffer, len, &outBytes, &ov)
+            : ReadFile(hPipe, buffer, len, &outBytes, &ov);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_IO_PENDING) return false;
+            if (WaitForSingleObject(hEvent, timeoutMs) != WAIT_OBJECT_0) {
+                CancelIoEx(hPipe, &ov);
+                DWORD ignored = 0;
+                GetOverlappedResult(hPipe, &ov, &ignored, TRUE);
+                return false;
+            }
+            if (!GetOverlappedResult(hPipe, &ov, &outBytes, FALSE)) return false;
+        }
+        return outBytes > 0;
+    }
+
+    void serviceMain() {
+        statusHandle_ = RegisterServiceCtrlHandlerExW(
+            kOrbisServiceName,
+            &OrbisDesktopServiceRuntime::controlHandlerThunk,
+            this);
+        if (!statusHandle_) return;
+        reportStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
+
+        stopEvent_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stopEvent_) {
+            reportStatus(SERVICE_STOPPED, GetLastError(), 0);
+            return;
+        }
+
+        PSECURITY_DESCRIPTOR pipeSd = nullptr;
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)",
+                SDDL_REVISION_1,
+                &pipeSd,
+                nullptr)) {
+            const DWORD err = GetLastError();
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+            reportStatus(SERVICE_STOPPED, err, 0);
+            return;
+        }
+        SECURITY_ATTRIBUTES pipeSa{sizeof(SECURITY_ATTRIBUTES), pipeSd, FALSE};
+
+        HANDLE hPipe = CreateNamedPipeW(
+            kOrbisServiceControlPipe,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            &pipeSa);
+        LocalFree(pipeSd);
+        if (hPipe == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+            reportStatus(SERVICE_STOPPED, err, 0);
+            return;
+        }
+
+        HANDLE hIoEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!hIoEvent) {
+            const DWORD err = GetLastError();
+            CloseHandle(hPipe);
+            CloseHandle(stopEvent_);
+            stopEvent_ = nullptr;
+            reportStatus(SERVICE_STOPPED, err, 0);
+            return;
+        }
+
+        reportStatus(SERVICE_RUNNING, NO_ERROR, 0);
+
+        std::vector<HANDLE> activeWorkers;
+        auto reapExitedWorkers = [&]() {
+            size_t writeIdx = 0;
+            for (size_t i = 0; i < activeWorkers.size(); ++i) {
+                if (WaitForSingleObject(activeWorkers[i], 0) == WAIT_TIMEOUT) {
+                    activeWorkers[writeIdx++] = activeWorkers[i];
+                } else {
+                    CloseHandle(activeWorkers[i]);
+                }
+            }
+            activeWorkers.resize(writeIdx);
+        };
+
+        ULONGLONG lastActivityTick = GetTickCount64();
+        constexpr ULONGLONG kIdleAutoStopMs = 8000;
+
+        while (WaitForSingleObject(stopEvent_, 0) != WAIT_OBJECT_0) {
+            OVERLAPPED connectOv{};
+            ResetEvent(hIoEvent);
+            connectOv.hEvent = hIoEvent;
+            BOOL connected = ConnectNamedPipe(hPipe, &connectOv);
+            const DWORD connErr = connected ? ERROR_SUCCESS : GetLastError();
+            if (!connected && connErr == ERROR_PIPE_CONNECTED) {
+                connected = TRUE;
+                SetEvent(hIoEvent);
+            } else if (!connected && connErr != ERROR_IO_PENDING) {
+                Sleep(100);
+                continue;
+            }
+
+            bool stopRequested = false;
+            while (!connected) {
+                HANDLE waits[2] = {stopEvent_, hIoEvent};
+                const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, 1000);
+                if (wr == WAIT_OBJECT_0) {
+                    stopRequested = true;
+                    break;
+                }
+                if (wr == WAIT_OBJECT_0 + 1) {
+                    DWORD dummy = 0;
+                    connected = GetOverlappedResult(hPipe, &connectOv, &dummy, FALSE);
+                    break;
+                }
+                reapExitedWorkers();
+                if (!activeWorkers.empty()) {
+                    lastActivityTick = GetTickCount64();
+                } else if (GetTickCount64() - lastActivityTick >= kIdleAutoStopMs) {
+                    stopRequested = true;
+                    break;
+                }
+            }
+
+            if (stopRequested) {
+                if (!connected) {
+                    CancelIoEx(hPipe, &connectOv);
+                    DWORD ignored = 0;
+                    GetOverlappedResult(hPipe, &connectOv, &ignored, TRUE);
+                }
+                break;
+            }
+            if (!connected) {
+                DisconnectNamedPipe(hPipe);
+                continue;
+            }
+
+            lastActivityTick = GetTickCount64();
+            char reqBuf[512]{};
+            DWORD bytesRead = 0;
+            if (overlappedTransferWithTimeout(hPipe, hIoEvent, false, reqBuf, sizeof(reqBuf) - 1, 1500, bytesRead)) {
+                std::string respJson;
+                DWORD clientPid = 0;
+                DWORD clientSession = 0;
+                std::wstring clientSid;
+                if (!verifyControlPipeClient(hPipe, clientPid, clientSession, clientSid)) {
+                    respJson = "{\"ok\":false,\"error\":\"unauthorized_pipe_client\"}";
+                } else {
+                    const std::wstring nonce = generateRandomHexNonce();
+                    const std::wstring readyName = L"Global\\OrbisDesktopReady_" + nonce;
+
+                    PSECURITY_DESCRIPTOR evSd = nullptr;
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        L"D:P(A;;GA;;;SY)",
+                        SDDL_REVISION_1,
+                        &evSd,
+                        nullptr);
+                    SECURITY_ATTRIBUTES evSa{sizeof(SECURITY_ATTRIBUTES), evSd, FALSE};
+                    HANDLE hReadyEv = CreateEventW(evSd ? &evSa : nullptr, TRUE, FALSE, readyName.c_str());
+                    if (evSd) LocalFree(evSd);
+
+                    HANDLE hWorker = nullptr;
+                    DWORD workerPid = 0;
+                    DWORD spawnErr = 0;
+                    if (hReadyEv && spawnSessionSystemWorker(clientSession, nonce, clientPid, clientSid, hWorker, workerPid, spawnErr)) {
+                        HANDLE spawnWaits[3] = {stopEvent_, hReadyEv, hWorker};
+                        const DWORD swr = WaitForMultipleObjects(3, spawnWaits, FALSE, 3500);
+                        if (swr == WAIT_OBJECT_0 + 1) {
+                            activeWorkers.push_back(hWorker);
+                            JsonValue::Object okObj;
+                            okObj["ok"] = true;
+                            okObj["nonce"] = wideToUtf8(nonce);
+                            okObj["workerPid"] = static_cast<int>(workerPid);
+                            respJson = serializeJson(JsonValue(std::move(okObj)));
+                        } else {
+                            TerminateProcess(hWorker, 1);
+                            CloseHandle(hWorker);
+                            respJson = "{\"ok\":false,\"error\":\"worker_ready_timeout\"}";
+                        }
+                    } else {
+                        respJson = "{\"ok\":false,\"error\":\"worker_spawn_failed\",\"code\":" + std::to_string(spawnErr) + "}";
+                    }
+                    if (hReadyEv) CloseHandle(hReadyEv);
+                }
+
+                DWORD bytesWritten = 0;
+                overlappedTransferWithTimeout(
+                    hPipe,
+                    hIoEvent,
+                    true,
+                    const_cast<char*>(respJson.data()),
+                    static_cast<DWORD>(respJson.size()),
+                    1500,
+                    bytesWritten);
+                FlushFileBuffers(hPipe);
+            }
+            DisconnectNamedPipe(hPipe);
+            reapExitedWorkers();
+        }
+
+        reportStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+        CloseHandle(hIoEvent);
+        CloseHandle(hPipe);
+
+        // If SCM explicitly stopped the service (e.g. during installer upgrade), terminate remaining workers cleanly.
+        if (WaitForSingleObject(stopEvent_, 0) == WAIT_OBJECT_0) {
+            for (HANDLE h : activeWorkers) {
+                if (WaitForSingleObject(h, 500) == WAIT_TIMEOUT) {
+                    TerminateProcess(h, 0);
+                    WaitForSingleObject(h, 1500);
+                }
+                CloseHandle(h);
+            }
+            activeWorkers.clear();
+        } else {
+            for (HANDLE h : activeWorkers) CloseHandle(h);
+            activeWorkers.clear();
+        }
+
+        CloseHandle(stopEvent_);
+        stopEvent_ = nullptr;
+        reportStatus(SERVICE_STOPPED, NO_ERROR, 0);
+    }
+};
+
+// Ensures Optimus hybrid laptops bind compositor iGPU (`GpuPreference=1;`) inside `--session-worker` before DXGI init.
+int maybeHealOptimusForSessionWorker(const std::wstring& nonce, DWORD clientPid, const std::wstring& clientSid) {
+    wchar_t reexecGuard[16]{};
+    if (GetEnvironmentVariableW(L"ORBIS_HELPER_GPU_REEXEC", reexecGuard, 16) > 0) {
+        return -1;
+    }
+    const std::wstring exePath = currentExecutablePathWide();
+    if (exePath.empty()) return -1;
+
+    static constexpr const wchar_t* kGpuPrefSubkey = L"Software\\Microsoft\\DirectX\\UserGpuPreferences";
+    DWORD existingBytes = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, kGpuPrefSubkey, exePath.c_str(), RRF_RT_REG_SZ, nullptr, nullptr, &existingBytes) == ERROR_SUCCESS &&
+        existingBytes > sizeof(wchar_t)) {
+        return -1;
+    }
+
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.put()))) || !factory) {
+        return -1;
+    }
+    std::vector<UINT> hwVendors;
+    for (UINT ai = 0;; ++ai) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (factory->EnumAdapters1(ai, adapter.put()) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 adesc{};
+        if (FAILED(adapter->GetDesc1(&adesc))) continue;
+        if ((adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 || adesc.VendorId == 0x1414 || adesc.VendorId == 0) continue;
+        if (adesc.VendorId == 0x8086 || adesc.VendorId == 0x10DE || adesc.VendorId == 0x1002 || adesc.VendorId == 0x5143) {
+            if (std::find(hwVendors.begin(), hwVendors.end(), adesc.VendorId) == hwVendors.end()) {
+                hwVendors.push_back(adesc.VendorId);
+            }
+        }
+    }
+    if (hwVendors.size() < 2 || !syncThreadInputDesktop(true)) return -1;
+    const auto displays = enumerateDisplays();
+    const DisplayInfo* primary = resolveDisplay("primary", displays);
+    if (!primary || !primary->hMonitor) return -1;
+
+    DxgiDuplicator probeDxgi;
+    if (probeDxgi.init(primary->hMonitor)) {
+        probeDxgi.shutdown();
+        return -1;
+    }
+    if (probeDxgi.lastDuplicateHr() != DXGI_ERROR_UNSUPPORTED) return -1;
+
+    HKEY hKey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kGpuPrefSubkey, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr, &hKey, nullptr) != ERROR_SUCCESS || !hKey) {
+        return -1;
+    }
+    static constexpr const wchar_t kIgpuValue[] = L"GpuPreference=1;";
+    const LSTATUS setSt = RegSetValueExW(hKey, exePath.c_str(), 0, REG_SZ, reinterpret_cast<const BYTE*>(kIgpuValue), static_cast<DWORD>(sizeof(kIgpuValue)));
+    RegCloseKey(hKey);
+    if (setSt != ERROR_SUCCESS) return -1;
+
+    SetEnvironmentVariableW(L"ORBIS_HELPER_GPU_REEXEC", L"1");
+    std::wstring cmdLine = L"\"" + exePath + L"\" --session-worker " + nonce + L" " +
+                           std::to_wstring(clientPid) + L" " + clientSid;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exePath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return -1;
+    }
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exitCode = 0;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exitCode);
+}
+
+int runSessionWorkerMain(const std::wstring& nonce, DWORD expectedClientPid, const std::wstring& allowedClientSid) {
+    if (nonce.empty() || expectedClientPid == 0 || !isValidSidText(allowedClientSid)) {
+        return 1;
+    }
+
+    const int reexecRc = maybeHealOptimusForSessionWorker(nonce, expectedClientPid, allowedClientSid);
+    if (reexecRc >= 0) {
+        return reexecRc;
+    }
+
+    const std::wstring sddl = L"D:P(A;;GA;;;SY)(A;;GRGW;;;" + allowedClientSid + L")";
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+        return 1;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), sd, FALSE};
+
+    const std::wstring pipeInName = L"\\\\.\\pipe\\OrbisDesktopIn_" + nonce;
+    const std::wstring pipeOutName = L"\\\\.\\pipe\\OrbisDesktopOut_" + nonce;
+
+    HANDLE hPipeIn = CreateNamedPipeW(
+        pipeInName.c_str(),
+        PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+        1,
+        262144,
+        262144,
+        0,
+        &sa);
+    HANDLE hPipeOut = (hPipeIn != INVALID_HANDLE_VALUE)
+        ? CreateNamedPipeW(
+              pipeOutName.c_str(),
+              PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+              PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+              1,
+              1048576,
+              1048576,
+              0,
+              &sa)
+        : INVALID_HANDLE_VALUE;
+    LocalFree(sd);
+
+    if (hPipeIn == INVALID_HANDLE_VALUE || hPipeOut == INVALID_HANDLE_VALUE) {
+        if (hPipeIn != INVALID_HANDLE_VALUE) CloseHandle(hPipeIn);
+        if (hPipeOut != INVALID_HANDLE_VALUE) CloseHandle(hPipeOut);
+        return 1;
+    }
+
+    // Signal Session-0 service that both unidirectional worker pipes exist and are ready for Proxy open!
+    const std::wstring readyName = L"Global\\OrbisDesktopReady_" + nonce;
+    if (HANDLE hReady = OpenEventW(EVENT_MODIFY_STATE, FALSE, readyName.c_str())) {
+        SetEvent(hReady);
+        CloseHandle(hReady);
+    }
+
+    // Guard against a crashed Proxy never completing the two-pipe handshake.
+    HANDLE hHandshakeDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::thread handshakeGuard([hHandshakeDone]() {
+        if (hHandshakeDone && WaitForSingleObject(hHandshakeDone, 5000) == WAIT_TIMEOUT) {
+            ExitProcess(1);
+        }
+    });
+
+    auto connectAndVerifyClient = [&](HANDLE hPipe) -> bool {
+        const BOOL ok = ConnectNamedPipe(hPipe, nullptr);
+        if (!ok && GetLastError() != ERROR_PIPE_CONNECTED) return false;
+        ULONG connectedPid = 0;
+        if (!GetNamedPipeClientProcessId(hPipe, &connectedPid)) return false;
+        return static_cast<DWORD>(connectedPid) == expectedClientPid;
+    };
+
+    const bool connectedOk = connectAndVerifyClient(hPipeIn) && connectAndVerifyClient(hPipeOut);
+    if (hHandshakeDone) SetEvent(hHandshakeDone);
+    if (handshakeGuard.joinable()) handshakeGuard.join();
+    if (hHandshakeDone) CloseHandle(hHandshakeDone);
+
+    if (!connectedOk) {
+        CloseHandle(hPipeIn);
+        CloseHandle(hPipeOut);
+        return 1;
+    }
+
+    const bool mfInit = SUCCEEDED(MFStartup(MF_VERSION));
+    ULONG_PTR gdiplusToken = 0;
+    Gdiplus::GdiplusStartupInput gdiInput;
+    const bool gdipInit = (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiInput, nullptr) == Gdiplus::Ok);
+
+    HANDLE hOwnerProc = OpenProcess(SYNCHRONIZE, FALSE, expectedClientPid);
+    HANDLE hWorkerDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE hMainThread = nullptr;
+    DuplicateHandle(
+        GetCurrentProcess(),
+        GetCurrentThread(),
+        GetCurrentProcess(),
+        &hMainThread,
+        0,
+        FALSE,
+        DUPLICATE_SAME_ACCESS);
+
+    std::atomic<bool> ownerLost{false};
+    std::thread ownerWatchdog;
+    if (hOwnerProc && hWorkerDone) {
+        ownerWatchdog = std::thread([hOwnerProc, hWorkerDone, hMainThread, &ownerLost]() {
+            HANDLE waits[2] = {hWorkerDone, hOwnerProc};
+            const DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+            if (wr == WAIT_OBJECT_0 + 1) {
+                ownerLost.store(true);
+                if (hMainThread) {
+                    using FnCancelSyncIo = BOOL(WINAPI*)(HANDLE);
+                    static auto sCancel = reinterpret_cast<FnCancelSyncIo>(
+                        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CancelSynchronousIo"));
+                    if (sCancel) sCancel(hMainThread);
+                }
+            }
+        });
+    }
+
+    {
+        PacketWriter writer([hPipeOut](const uint8_t* data, size_t len) -> bool {
+            size_t offset = 0;
+            while (offset < len) {
+                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - offset, 1u << 20));
+                DWORD written = 0;
+                if (!WriteFile(hPipeOut, data + offset, chunk, &written, nullptr) || written == 0) {
+                    return false;
+                }
+                offset += static_cast<size_t>(written);
+            }
+            return true;
+        });
+        HelperServer server(writer);
+
+        std::string buffer;
+        char chunk[16384];
+        while (!ownerLost.load()) {
+            DWORD nRead = 0;
+            const BOOL ok = ReadFile(hPipeIn, chunk, sizeof(chunk), &nRead, nullptr);
+            if (!ok || nRead == 0) {
+                break;
+            }
+            buffer.append(chunk, static_cast<size_t>(nRead));
+            size_t nlPos = 0;
+            while ((nlPos = buffer.find('\n')) != std::string::npos) {
+                const std::string line = buffer.substr(0, nlPos);
+                buffer.erase(0, nlPos + 1);
+                server.handleLine(line);
+            }
+        }
+        if (!ownerLost.load() && !buffer.empty()) {
+            server.handleLine(buffer);
+        }
+        server.shutdown();
+    }
+
+    if (hWorkerDone) SetEvent(hWorkerDone);
+    if (ownerWatchdog.joinable()) ownerWatchdog.join();
+    if (hMainThread) CloseHandle(hMainThread);
+    if (hOwnerProc) CloseHandle(hOwnerProc);
+    if (hWorkerDone) CloseHandle(hWorkerDone);
+
+    FlushFileBuffers(hPipeOut);
+    DisconnectNamedPipe(hPipeOut);
+    DisconnectNamedPipe(hPipeIn);
+    CloseHandle(hPipeOut);
+    CloseHandle(hPipeIn);
+
+    if (gdipInit) Gdiplus::GdiplusShutdown(gdiplusToken);
+    if (mfInit) MFShutdown();
+    return 0;
+}
+
+bool verifyServicePipeServerIsLocalSystem(HANDLE hPipe) {
+    ULONG serverPid = 0;
+    if (!GetNamedPipeServerProcessId(hPipe, &serverPid) || serverPid == 0) return false;
+    if (serverPid == GetCurrentProcessId()) return true;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(serverPid));
+    if (hProc) {
+        HANDLE hTok = nullptr;
+        if (OpenProcessToken(hProc, TOKEN_QUERY, &hTok) && hTok) {
+            const std::wstring sid = queryTokenUserSidString(hTok);
+            CloseHandle(hTok);
+            CloseHandle(hProc);
+            return _wcsicmp(sid.c_str(), L"S-1-5-18") == 0;
+        }
+        const std::wstring serverExe = queryProcessImagePathWide(static_cast<DWORD>(serverPid));
+        CloseHandle(hProc);
+        if (!serverExe.empty() && !equalsPathCaseInsensitive(serverExe, currentExecutablePathWide())) {
+            return false;
+        }
+    }
+    const auto svc = queryDesktopServiceInfo();
+    return svc.installed && svc.binaryMatches &&
+           (svc.currentState == SERVICE_RUNNING || svc.currentState == SERVICE_START_PENDING);
+}
+
+bool ensureOrbisDesktopServiceStarted() {
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (!scm) return false;
+    SC_HANDLE svc = OpenServiceW(scm, kOrbisServiceName, SERVICE_QUERY_STATUS | SERVICE_START);
+    if (!svc) {
+        CloseServiceHandle(scm);
+        return false;
+    }
+
+    SERVICE_STATUS ss{};
+    if (!QueryServiceStatus(svc, &ss)) {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        return false;
+    }
+
+    // If the service is just finishing an idle shutdown, wait briefly for SERVICE_STOPPED before restarting.
+    if (ss.dwCurrentState == SERVICE_STOP_PENDING) {
+        const ULONGLONG stopWaitDeadline = GetTickCount64() + 2500;
+        while (GetTickCount64() < stopWaitDeadline && ss.dwCurrentState == SERVICE_STOP_PENDING) {
+            Sleep(50);
+            if (!QueryServiceStatus(svc, &ss)) break;
+        }
+    }
+
+    if (ss.dwCurrentState == SERVICE_STOPPED) {
+        if (!StartServiceW(svc, 0, nullptr)) {
+            const DWORD err = GetLastError();
+            if (err != ERROR_SERVICE_ALREADY_RUNNING) {
+                CloseServiceHandle(svc);
+                CloseServiceHandle(scm);
+                return false;
+            }
+        }
+    }
+
+    const ULONGLONG runDeadline = GetTickCount64() + 3500;
+    bool running = false;
+    while (GetTickCount64() < runDeadline) {
+        if (!QueryServiceStatus(svc, &ss)) break;
+        if (ss.dwCurrentState == SERVICE_RUNNING) {
+            running = true;
+            break;
+        }
+        if (ss.dwCurrentState == SERVICE_STOPPED) break;
+        Sleep(25);
+    }
+
+    CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return running;
+}
+
+std::optional<int> tryRunViaDesktopServiceProxy() {
+    wchar_t directGuard[16]{};
+    if (GetEnvironmentVariableW(L"ORBIS_DESKTOP_HELPER_DIRECT", directGuard, 16) > 0 &&
+        directGuard[0] != L'0') {
+        return std::nullopt;
+    }
+
+    const auto& self = getSelfPrivilege();
+    if (self.integrityRid >= SECURITY_MANDATORY_SYSTEM_RID) {
+        return std::nullopt; // Already running at highest SYSTEM privilege.
+    }
+
+    DWORD selfSession = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &selfSession) || selfSession == 0) {
+        return std::nullopt;
+    }
+
+    auto svcInfo = queryDesktopServiceInfo();
+    if (!svcInfo.installed || !svcInfo.binaryMatches) {
+        wchar_t noAutoInstall[16]{};
+        const bool skipAuto = GetEnvironmentVariableW(L"ORBIS_NO_AUTO_SERVICE_INSTALL", noAutoInstall, 16) > 0 &&
+                              noAutoInstall[0] != L'0';
+        if (!skipAuto && self.integrityRid >= SECURITY_MANDATORY_HIGH_RID) {
+            if (installOrUpdateDesktopService(true) == 0) {
+                svcInfo = queryDesktopServiceInfo();
+            }
+        }
+    }
+    if (!svcInfo.installed || !svcInfo.binaryMatches) {
+        return std::nullopt;
+    }
+
+    if (!ensureOrbisDesktopServiceStarted()) {
+        return std::nullopt;
+    }
+
+    HANDLE hCtrl = INVALID_HANDLE_VALUE;
+    const ULONGLONG connectDeadline = GetTickCount64() + 3500;
+    while (GetTickCount64() < connectDeadline) {
+        hCtrl = CreateFileW(
+            kOrbisServiceControlPipe,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            0,
+            nullptr);
+        if (hCtrl != INVALID_HANDLE_VALUE) break;
+        const DWORD err = GetLastError();
+        if (err == ERROR_PIPE_BUSY) {
+            WaitNamedPipeW(kOrbisServiceControlPipe, 80);
+        } else {
+            Sleep(25);
+        }
+    }
+    if (hCtrl == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+
+    if (!verifyServicePipeServerIsLocalSystem(hCtrl)) {
+        CloseHandle(hCtrl);
+        return std::nullopt;
+    }
+
+    DWORD pipeMode = PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(hCtrl, &pipeMode, nullptr, nullptr);
+
+    static constexpr const char kSpawnReq[] = "spawn";
+    DWORD written = 0;
+    if (!WriteFile(hCtrl, kSpawnReq, sizeof(kSpawnReq) - 1, &written, nullptr)) {
+        CloseHandle(hCtrl);
+        return std::nullopt;
+    }
+
+    char respBuf[1024]{};
+    DWORD nRead = 0;
+    const BOOL readOk = ReadFile(hCtrl, respBuf, sizeof(respBuf) - 1, &nRead, nullptr);
+    CloseHandle(hCtrl);
+    if (!readOk || nRead == 0) {
+        return std::nullopt;
+    }
+
+    JsonParser parser(std::string(respBuf, nRead));
+    auto parsed = parser.parse();
+    if (!parsed || !parsed->isObject()) return std::nullopt;
+    if (!parsed->find("ok") || !parsed->find("ok")->asBool(false)) return std::nullopt;
+    const std::string nonceUtf8 = parsed->find("nonce") ? parsed->find("nonce")->asString() : "";
+    if (nonceUtf8.empty()) return std::nullopt;
+
+    const std::wstring nonce = utf8ToWide(nonceUtf8);
+    const std::wstring pipeInName = L"\\\\.\\pipe\\OrbisDesktopIn_" + nonce;
+    const std::wstring pipeOutName = L"\\\\.\\pipe\\OrbisDesktopOut_" + nonce;
+
+    HANDLE hPipeIn = CreateFileW(pipeInName.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hPipeIn == INVALID_HANDLE_VALUE) {
+        return std::nullopt;
+    }
+    HANDLE hPipeOut = CreateFileW(pipeOutName.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (hPipeOut == INVALID_HANDLE_VALUE) {
+        CloseHandle(hPipeIn);
+        return std::nullopt;
+    }
+
+    std::fflush(stdout);
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    const int rawOutFd = _dup(_fileno(stdout));
+    if (rawOutFd < 0) {
+        CloseHandle(hPipeOut);
+        CloseHandle(hPipeIn);
+        return 1;
+    }
+    _dup2(_fileno(stderr), _fileno(stdout));
+
+    // Pump stdin -> hPipeIn on a detached thread; closing hPipeIn on stdin EOF sends clean half-close to worker.
+    std::thread stdinPump([hPipeIn]() {
+        char buf[16384];
+        while (true) {
+            const int n = _read(_fileno(stdin), buf, sizeof(buf));
+            if (n <= 0) break;
+            size_t offset = 0;
+            bool ok = true;
+            while (offset < static_cast<size_t>(n)) {
+                DWORD w = 0;
+                if (!WriteFile(hPipeIn, buf + offset, static_cast<DWORD>(static_cast<size_t>(n) - offset), &w, nullptr) || w == 0) {
+                    ok = false;
+                    break;
+                }
+                offset += static_cast<size_t>(w);
+            }
+            if (!ok) break;
+        }
+        FlushFileBuffers(hPipeIn);
+        CloseHandle(hPipeIn);
+    });
+    stdinPump.detach();
+
+    // Pump hPipeOut -> rawOutFd on main thread until worker flushes all ORH frames and closes hPipeOut.
+    std::vector<uint8_t> outBuf(65536);
+    while (true) {
+        DWORD nr = 0;
+        const BOOL ok = ReadFile(hPipeOut, outBuf.data(), static_cast<DWORD>(outBuf.size()), &nr, nullptr);
+        if (!ok || nr == 0) break;
+        size_t offset = 0;
+        bool writeOk = true;
+        while (offset < static_cast<size_t>(nr)) {
+            const int nw = _write(rawOutFd, outBuf.data() + offset, static_cast<unsigned int>(static_cast<size_t>(nr) - offset));
+            if (nw <= 0) {
+                writeOk = false;
+                break;
+            }
+            offset += static_cast<size_t>(nw);
+        }
+        if (!writeOk) break;
+    }
+
+    CloseHandle(hPipeOut);
+    _close(rawOutFd);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--install-service") == 0) {
+            return installOrUpdateDesktopService(false);
+        }
+        if (std::strcmp(argv[i], "--stop-service") == 0) {
+            return stopDesktopService(false);
+        }
+        if (std::strcmp(argv[i], "--uninstall-service") == 0) {
+            return uninstallDesktopService(false);
+        }
+        if (std::strcmp(argv[i], "--privilege-status") == 0) {
+            return printPrivilegeStatusJson();
+        }
+        if (std::strcmp(argv[i], "--run-service") == 0) {
+            const HRESULT svcComHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            const int rc = OrbisDesktopServiceRuntime::instance().runFromScm();
+            if (SUCCEEDED(svcComHr)) CoUninitialize();
+            return rc;
+        }
+    }
+
     enablePerMonitorDpiAwareness();
 
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInit = SUCCEEDED(comHr);
 
+    if (argc >= 5 && std::strcmp(argv[1], "--session-worker") == 0) {
+        const std::wstring nonce = utf8ToWide(argv[2]);
+        const DWORD clientPid = static_cast<DWORD>(std::strtoul(argv[3], nullptr, 10));
+        const std::wstring clientSid = utf8ToWide(argv[4]);
+        const int rc = runSessionWorkerMain(nonce, clientPid, clientSid);
+        if (comInit) CoUninitialize();
+        return rc;
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--self-test-encode") == 0) {
+            const bool mfInit = SUCCEEDED(MFStartup(MF_VERSION));
+            ULONG_PTR gdiplusToken = 0;
+            Gdiplus::GdiplusStartupInput gdiInput;
+            const bool gdipInit = (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiInput, nullptr) == Gdiplus::Ok);
+            const int rc = runSelfTestEncode();
+            if (gdipInit) Gdiplus::GdiplusShutdown(gdiplusToken);
+            if (mfInit) MFShutdown();
+            if (comInit) CoUninitialize();
+            return rc;
+        }
+    }
+
     if (argc <= 1) {
+        if (const auto proxyRc = tryRunViaDesktopServiceProxy(); proxyRc.has_value()) {
+            if (comInit) CoUninitialize();
+            return *proxyRc;
+        }
         const int reexecRc = maybeHealOptimusHybridGpuAndReexec();
         if (reexecRc >= 0) {
             if (comInit) CoUninitialize();
@@ -7131,16 +8702,6 @@ int main(int argc, char** argv) {
     ULONG_PTR gdiplusToken = 0;
     Gdiplus::GdiplusStartupInput gdiInput;
     const bool gdipInit = (Gdiplus::GdiplusStartup(&gdiplusToken, &gdiInput, nullptr) == Gdiplus::Ok);
-
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--self-test-encode") == 0) {
-            const int rc = runSelfTestEncode();
-            if (gdipInit) Gdiplus::GdiplusShutdown(gdiplusToken);
-            if (mfInit) MFShutdown();
-            if (comInit) CoUninitialize();
-            return rc;
-        }
-    }
 
     std::fflush(stdout);
     _setmode(_fileno(stdin), _O_BINARY);
