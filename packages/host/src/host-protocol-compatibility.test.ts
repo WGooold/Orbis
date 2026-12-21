@@ -186,7 +186,7 @@ describe("Host Agent settings through the desktop JSON bridge", () => {
         return phone;
       };
       try {
-        const allOff = { revision: 0, agents: agentEnablementOrder.filter(kind => kind !== "agy").map(kind => ({ kind, label: agentEnablementCatalog[kind].label, enabled: false })) };
+        const allOff = { revision: 0, agents: agentEnablementOrder.filter(kind => kind !== "agy" && kind !== "agyDesktop").map(kind => ({ kind, label: agentEnablementCatalog[kind].label, enabled: false })) };
         const phoneView = (snapshot: typeof allOff) => ({ ...snapshot, agents: snapshot.agents.filter(row => negotiatedAgentFeature(row.kind) === undefined) });
         expect(await command("initialize")).toMatchObject({ agentEnablement: allOff });
         await command("start");
@@ -205,8 +205,8 @@ describe("Host Agent settings through the desktop JSON bridge", () => {
         expect(await command("agent.enablement.write", { kind: "pi", enabled: true, expectedRevision: 1 })).toMatchObject({ status: "conflict", snapshot: retired });
         expect(await command("agent.enablement.read")).toMatchObject(retired);
         const persisted = await new AgentEnablementStore(directory).read();
-        expect(persisted).toMatchObject({ revision: 2, agents: expect.arrayContaining([{ kind: "agy", label: "Antigravity CLI", enabled: false }]) });
-        expect(persisted.agents.filter(row => row.kind !== "agy")).toEqual(retired.agents);
+        expect(persisted).toMatchObject({ revision: 2, agents: expect.arrayContaining([{ kind: "agy", label: "Antigravity CLI", enabled: false }, { kind: "agyDesktop", label: "Antigravity Desktop", enabled: false }]) });
+        expect(persisted.agents.filter(row => row.kind !== "agy" && row.kind !== "agyDesktop")).toEqual(retired.agents);
         expect(events.filter(row => row.event === "state" && row.state === "connected")).toHaveLength(1);
         await command("stop");
         const pausedEdit = { ...enabled, revision: 3 };

@@ -23,7 +23,6 @@ import {
   inspectTargetInfo,
   isManagedExtensionTarget,
   MANAGED_EXTENSION_TARGETS,
-  pathExists,
   resolveAllBotSkillTargets,
   resolveAllTargetPaths,
   resolveSkillsSsotDir,

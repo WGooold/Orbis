@@ -50,10 +50,8 @@ import {
   normalizeRegionToDisplayLocal,
   projectRegionCoordinatesToFullDisplay,
   type DesktopMcpAnnotateArgs,
-  type DesktopMcpAnnotateShapeInput,
   type DesktopMcpBatchArgs,
   type DesktopMcpBatchOutput,
-  type DesktopMcpBatchStep,
   type DesktopMcpInspectArgs,
   type DesktopMcpStopArgs,
   type DesktopMcpWaitArgs,
@@ -100,6 +98,7 @@ export interface RemoteDesktopFullPolicy {
 }
 
 export function sanitizeDesktopUploadFileName(raw: string): string {
+  // eslint-disable-next-line no-control-regex
   let name = raw.replace(/[<>:"/\\|?*\x00-\x1f]/gu, "_").replace(/[. ]+$/u, "");
   if (!name || name === "." || name === ".." || /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/iu.test(name)) {
     name = `file-${name || "upload"}`;
@@ -1284,7 +1283,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
           onControlMessage: (rawPayload, meta) => {
             if (this.#sessions.get(deviceId) !== session) return;
             if (!isRecord(rawPayload) || typeof rawPayload.type !== "string") return;
-            const { protocolVersion: _pv, ...cleanPayload } = rawPayload;
+            const cleanPayload: Record<string, unknown> = { ...rawPayload };
+            delete cleanPayload.protocolVersion;
             if (cleanPayload.type === "host.desktop.input") {
               const parsed = HostDesktopInputRequestSchema.safeParse(cleanPayload);
               if (!parsed.success) return;

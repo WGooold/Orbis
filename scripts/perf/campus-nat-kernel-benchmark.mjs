@@ -106,7 +106,7 @@ class KernelNatGateway {
       new Promise((resolve, reject) => {
         const s = createSocket("udp4");
         s.once("error", (e) => {
-          try { s.close(); } catch {}
+          try { s.close(); } catch { /* ignore close error */ }
           reject(e);
         });
         s.bind(port, "127.0.0.1", () => resolve(s));
@@ -176,7 +176,7 @@ class KernelNatGateway {
         if (!this.blackhole && this.lanEntrySock) {
           try {
             this.lanEntrySock.send(wrapped, this.clientRealPort, "127.0.0.1");
-          } catch {}
+          } catch { /* ignore closed socket */ }
         }
       }, this.delayMs);
     });
@@ -225,7 +225,7 @@ class KernelNatGateway {
       if (!this.blackhole) {
         try {
           pinhole.sock.send(copy, destPort, destIp);
-        } catch {}
+        } catch { /* ignore closed socket */ }
       }
     }, this.delayMs);
   }
@@ -364,14 +364,14 @@ class KernelMobilePeer {
           const reply = encodeUdpHandshakePing(this.offer.sessionKey, this.offer.token, 2);
           this.sendViaNat(srcIp, srcPort, reply);
         }
-      } catch {}
+      } catch { /* ignore invalid pong */ }
       return;
     }
     if (kind === 4) {
       try {
         decodeUdpAudioDatagram(payload, this.offer.sessionKey);
         this.receivedAudio += 1;
-      } catch {}
+      } catch { /* ignore invalid audio datagram */ }
       return;
     }
     if (kind === 3) {
@@ -390,7 +390,7 @@ class KernelMobilePeer {
           const frame = decodeRemoteDesktopMediaFrame(assembled);
           this.receivedFrames.push(frame.seq);
         }
-      } catch {}
+      } catch { /* ignore invalid media chunk */ }
     }
   }
 
