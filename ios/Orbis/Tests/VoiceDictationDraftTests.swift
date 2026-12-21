@@ -93,4 +93,47 @@ struct VoiceDictationDraftTests {
         #expect(submittedReceipt?.canAppendEnter == false)
         #expect(RemoteDesktopVoiceUndoReceipt.make(injectedText: "", enterAppended: false) == nil)
     }
+
+    @Test func progressiveRepeatScheduleAndLiveOrReceiptManualBackspaceStayGraphemeExact() {
+        #expect(remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 0) == 300)
+        #expect(remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 300) == 95)
+        #expect(remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 1299) == 95)
+        #expect(remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 1300) == 40)
+        #expect(remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 2600) == 40)
+
+        var acc = RemoteDesktopVoiceSegmentAccumulator()
+        _ = acc.commitSegment("开会")
+        acc.updatePartial("👨‍👩‍👧‍👦。")
+        let firstDel = acc.deleteLastGrapheme()
+        #expect(firstDel == RemoteDesktopVoiceBackspaceOutcome(deleted: true, consumedActivePartial: true))
+        #expect(acc.cleanedTranscript == "开会👨‍👩‍👧‍👦")
+
+        let secondDel = acc.deleteLastGrapheme()
+        #expect(secondDel == RemoteDesktopVoiceBackspaceOutcome(deleted: true, consumedActivePartial: false))
+        #expect(acc.cleanedTranscript == "开会")
+
+        _ = acc.deleteLastGrapheme()
+        _ = acc.deleteLastGrapheme()
+        #expect(acc.cleanedTranscript == "")
+        let emptyDel = acc.deleteLastGrapheme()
+        #expect(emptyDel == RemoteDesktopVoiceBackspaceOutcome(deleted: false, consumedActivePartial: false))
+
+        var receipt = RemoteDesktopVoiceUndoReceipt.make(injectedText: "好👨‍👩‍👧‍👦。", enterAppended: false)!
+        #expect(receipt.backspaceCount == 3)
+        receipt = receipt.applyingManualBackspace()
+        #expect(receipt.text == "好👨‍👩‍👧‍👦")
+        #expect(receipt.backspaceCount == 2)
+        #expect(receipt.canBackspaceUndo == true)
+        #expect(receipt.canCopyText == true)
+
+        receipt = receipt.applyingManualBackspace().applyingManualBackspace()
+        #expect(receipt.text == "")
+        #expect(receipt.backspaceCount == 0)
+        #expect(receipt.canBackspaceUndo == false)
+        #expect(receipt.canCopyText == false)
+        #expect(receipt.canAppendEnter == true)
+
+        let submitted = RemoteDesktopVoiceUndoReceipt.make(injectedText: "pwd", enterAppended: true)!
+        #expect(submitted.applyingManualBackspace() == submitted)
+    }
 }

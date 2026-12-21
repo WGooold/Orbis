@@ -113,6 +113,33 @@ func joinRemoteDesktopVoiceSegments(_ segments: [String]) -> String {
     return output
 }
 
+func dropLastRemoteDesktopGrapheme(_ text: String) -> String {
+    let normalized = text
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+    guard !normalized.isEmpty else { return "" }
+    return String(normalized.dropLast())
+}
+
+/// Two-stage progressive key-repeat cadence for Remote Desktop zero-keyboard editing:
+/// - 0ms: 300ms initial dead-zone guard against accidental edge brushes
+/// - <1300ms: 95ms single-character cadence trackable across network frame latency
+/// - >=1300ms: 40ms accelerated sweep stopping immediately on finger release
+func remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: Int) -> Int {
+    if holdElapsedMs <= 0 {
+        return 300
+    } else if holdElapsedMs < 1300 {
+        return 95
+    } else {
+        return 40
+    }
+}
+
+struct RemoteDesktopVoiceBackspaceOutcome: Equatable {
+    let deleted: Bool
+    let consumedActivePartial: Bool
+}
+
 struct RemoteDesktopVoiceSegmentAccumulator: Equatable {
     private(set) var committedSegments: [String] = []
     private(set) var livePartial: String = ""
@@ -148,6 +175,21 @@ struct RemoteDesktopVoiceSegmentAccumulator: Equatable {
         return true
     }
 
+    mutating func deleteLastGrapheme() -> RemoteDesktopVoiceBackspaceOutcome {
+        let hadActivePartial = !livePartial.isEmpty
+        let current = cleanedTranscript
+        guard !current.isEmpty else {
+            reset()
+            return RemoteDesktopVoiceBackspaceOutcome(deleted: false, consumedActivePartial: false)
+        }
+        let remaining = dropLastRemoteDesktopGrapheme(current)
+        reset()
+        if !remaining.isEmpty {
+            committedSegments.append(remaining)
+        }
+        return RemoteDesktopVoiceBackspaceOutcome(deleted: true, consumedActivePartial: hadActivePartial)
+    }
+
     mutating func reset() {
         committedSegments.removeAll()
         livePartial = ""
@@ -165,6 +207,20 @@ struct RemoteDesktopVoiceUndoReceipt: Equatable {
 
     var canAppendEnter: Bool {
         !enterAppended
+    }
+
+    var canCopyText: Bool {
+        !text.isEmpty
+    }
+
+    func applyingManualBackspace() -> RemoteDesktopVoiceUndoReceipt {
+        guard !enterAppended, backspaceCount > 0 else { return self }
+        let trimmed = dropLastRemoteDesktopGrapheme(text)
+        return RemoteDesktopVoiceUndoReceipt(
+            text: trimmed,
+            backspaceCount: max(0, backspaceCount - 1),
+            enterAppended: enterAppended
+        )
     }
 
     static func make(injectedText: String, enterAppended: Bool) -> RemoteDesktopVoiceUndoReceipt? {
@@ -466,6 +522,20 @@ final class RemoteDesktopVoiceController {
         guard isActive, !isFinishing else { return }
         captureMode = .handsFree
         holdIntent = .inject
+    }
+
+    @discardableResult
+    func backspaceLiveTranscript() -> Bool {
+        guard isActive, !isFinishing else { return false }
+        let outcome = accumulator.deleteLastGrapheme()
+        if outcome.deleted && outcome.consumedActivePartial,
+           isListening,
+           let id = sessionID,
+           let activeRecognizer = recognizer,
+           activeRecognizer.isAvailable {
+            startRecognitionSegment(sessionId: id, recognizer: activeRecognizer)
+        }
+        return outcome.deleted
     }
 
     @discardableResult

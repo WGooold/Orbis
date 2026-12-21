@@ -128,6 +128,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -137,6 +138,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -1006,9 +1008,11 @@ internal fun RemoteDesktopScreen(
     val voiceController = remember(context) { RemoteDesktopVoiceController(context) }
     var voiceUndoReceipt by remember { mutableStateOf<RemoteDesktopVoiceUndoReceipt?>(null) }
     var voiceReceiptSeq by remember { mutableIntStateOf(0) }
-    var showVoicePrivacyNotice by remember { mutableStateOf(false) }
-    var systemSpeechExplained by rememberSaveable { mutableStateOf(false) }
     var voicePressTappedHandsFree by remember { mutableStateOf(false) }
+    var handsFreeBackspaceEditingLiveBuffer by remember { mutableStateOf(false) }
+    var miniEditBarOpen by rememberSaveable { mutableStateOf(false) }
+    var miniEditBarOffsetXDp by rememberSaveable { mutableFloatStateOf(0f) }
+    var miniEditBarOffsetYDp by rememberSaveable { mutableFloatStateOf(0f) }
 
     DisposableEffect(voiceController) {
         onDispose {
@@ -1258,6 +1262,7 @@ internal fun RemoteDesktopScreen(
     val selectInputPanel: (RemoteDesktopInputPanel) -> Unit = { target ->
         if (ui.controlEnabled || target == RemoteDesktopInputPanel.None) {
             if (target != RemoteDesktopInputPanel.None) {
+                miniEditBarOpen = false
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 if (isImmersive && !settingsSheetOpen && !clipboardSheetOpen && !gestureGuideOpen) {
                     hudVisible = false
@@ -1333,6 +1338,7 @@ internal fun RemoteDesktopScreen(
     }
 
     val openQuickTextWithDraft: (String, Boolean) -> Unit = { incoming, replaceExisting ->
+        miniEditBarOpen = false
         val nextDraft = if (replaceExisting || quickTextDraft.isBlank()) {
             incoming
         } else {
@@ -1399,14 +1405,6 @@ internal fun RemoteDesktopScreen(
         }
     }
 
-    val requestVoicePermissionAndStartHandsFree: () -> Unit = {
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-            startVoiceSession(RemoteDesktopVoiceCaptureMode.HandsFree)
-        } else {
-            voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
-    }
-
     val buildVoiceGestureCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks = { anchor ->
         RemoteDesktopVoiceGestureCallbacks(
             onPressStart = {
@@ -1415,9 +1413,6 @@ internal fun RemoteDesktopScreen(
                     if (voiceController.isActive) {
                         voicePressTappedHandsFree = voiceController.captureMode == RemoteDesktopVoiceCaptureMode.HandsFree &&
                             voiceController.phase == VoiceCapturePhase.Listening
-                    } else if (!VoiceInputController.hasOnDeviceRecognition(context) && !systemSpeechExplained) {
-                        voicePressTappedHandsFree = false
-                        showVoicePrivacyNotice = true
                     } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                         voicePressTappedHandsFree = false
                         voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
@@ -1459,10 +1454,52 @@ internal fun RemoteDesktopScreen(
         )
     }
 
+    val toggleMiniEditBar: () -> Unit = {
+        if (ui.controlEnabled && connected && supported) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            val nextOpen = !miniEditBarOpen
+            if (nextOpen && panelOpen) {
+                selectInputPanel(RemoteDesktopInputPanel.None)
+            }
+            miniEditBarOpen = nextOpen
+        }
+    }
+
+    val handleHandsFreeBackspaceStart: () -> Unit = {
+        handsFreeBackspaceEditingLiveBuffer = voiceController.liveDisplayText.isNotEmpty()
+    }
+
+    val handleHandsFreeBackspaceStep: () -> Unit = {
+        if (ui.controlEnabled) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            if (handsFreeBackspaceEditingLiveBuffer) {
+                voiceController.backspaceLiveTranscript()
+            } else {
+                controller?.sendKeyPress("Backspace", emptyList(), consumeSticky = true)
+            }
+        }
+    }
+
+    val handleReceiptBackspaceStep: () -> Unit = {
+        if (ui.controlEnabled) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            controller?.sendKeyPress("Backspace", emptyList(), consumeSticky = true)
+            voiceUndoReceipt = voiceUndoReceipt?.applyingManualBackspace()
+            voiceReceiptSeq++
+        }
+    }
+
+    val handleReceiptBackspaceRelease: () -> Unit = {
+        if (voiceUndoReceipt != null) {
+            voiceReceiptSeq++
+        }
+    }
+
     val leaveRemoteDesktop: () -> Unit = {
         voiceController.cancel()
         controller?.setVoiceCaptureDucking(false)
         voiceUndoReceipt = null
+        miniEditBarOpen = false
         dismissMiniWindowKeyboard()
         inputPanel = RemoteDesktopInputPanel.None
         directImeView?.hideKeyboard(hostActivity)
@@ -1470,9 +1507,11 @@ internal fun RemoteDesktopScreen(
         onBack()
     }
 
-    BackHandler(enabled = !miniWindowOpen && (isImmersive || (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible))) {
+    BackHandler(enabled = !miniWindowOpen && (miniEditBarOpen || isImmersive || (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible))) {
         if (inputPanel != RemoteDesktopInputPanel.None && !systemImeVisible) {
             selectInputPanel(RemoteDesktopInputPanel.None)
+        } else if (miniEditBarOpen) {
+            miniEditBarOpen = false
         } else if (isImmersive) {
             toggleImmersive()
         }
@@ -1571,6 +1610,7 @@ internal fun RemoteDesktopScreen(
             voiceController.cancel()
             controller?.setVoiceCaptureDucking(false)
             voiceUndoReceipt = null
+            miniEditBarOpen = false
             wheelModeLocked = false
             inputPanel = RemoteDesktopInputPanel.None
             imeRequested = false
@@ -2026,6 +2066,7 @@ internal fun RemoteDesktopScreen(
                     hudExpanded = hudVisible,
                     chatActive = miniWindowOpen,
                     voiceActive = voiceController.isActive,
+                    miniEditBarActive = miniEditBarOpen,
                     statusDotColor = railStatusDotColor,
                     showChat = showFloatingChatAction,
                     showVoice = showFloatingKeyboardAction,
@@ -2053,6 +2094,10 @@ internal fun RemoteDesktopScreen(
                             dismissMiniWindowKeyboard()
                         }
                         selectInputPanel(RemoteDesktopInputPanel.SystemIme)
+                    },
+                    onToggleMiniEditBar = {
+                        hudRailInteractionTick++
+                        toggleMiniEditBar()
                     },
                     onToggleMore = {
                         hudRailInteractionTick++
@@ -2138,54 +2183,85 @@ internal fun RemoteDesktopScreen(
                         },
                         voiceActive = voiceController.isActive,
                         voiceCallbacks = buildVoiceGestureCallbacks(RemoteDesktopVoiceAnchor.BottomDock),
+                        miniEditBarActive = miniEditBarOpen,
+                        onToggleMiniEditBar = toggleMiniEditBar,
                     )
                 }
             }
 
-            if (ui.controlEnabled && connected && supported && (voiceController.isActive || voiceUndoReceipt != null)) {
-                Box(
+            val showVoiceCapsuleImmersive = voiceController.isActive || voiceUndoReceipt != null
+            val showMiniEditBarImmersive = miniEditBarOpen && !panelOpen
+            if (ui.controlEnabled && connected && supported && (showVoiceCapsuleImmersive || showMiniEditBarImmersive)) {
+                Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .then(if (panelOpen) Modifier.imePadding().padding(bottom = 58.dp) else Modifier.navigationBarsPadding().padding(bottom = 12.dp))
                         .displayCutoutPadding()
                         .padding(horizontal = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    RemoteDesktopVoiceFloatingCapsule(
-                        phase = voiceController.phase,
-                        captureMode = voiceController.captureMode,
-                        holdIntent = voiceController.holdIntent,
-                        liveText = voiceController.liveDisplayText,
-                        receipt = voiceUndoReceipt,
-                        onHandsFreeCommit = { intent ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            voiceController.finish(intent)
-                        },
-                        onUndoReceipt = { receipt ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            voiceUndoReceipt = null
-                            if (receipt.canBackspaceUndo) {
-                                controller?.sendRepeatedKeyPress("Backspace", receipt.backspaceCount)
-                            }
-                            openQuickTextWithDraft(receipt.text, true)
-                        },
-                        onReceiptAppendEnter = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            voiceUndoReceipt = null
-                            controller?.sendKeyPress("Enter", emptyList(), consumeSticky = true)
-                        },
-                        onReceiptCopyToRemote = { receipt ->
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            voiceUndoReceipt = null
-                            controller?.writeRemoteClipboard(receipt.text) { res ->
-                                res.onSuccess {
-                                    transientModeToast = L10n.tr("已发送到电脑剪贴板")
-                                }.onFailure { err ->
-                                    inlineBanner = err.message ?: L10n.tr("剪贴板发送失败")
+                    if (showVoiceCapsuleImmersive) {
+                        RemoteDesktopVoiceFloatingCapsule(
+                            phase = voiceController.phase,
+                            captureMode = voiceController.captureMode,
+                            holdIntent = voiceController.holdIntent,
+                            liveText = voiceController.liveDisplayText,
+                            receipt = voiceUndoReceipt,
+                            onHandsFreeCommit = { intent ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                voiceController.finish(intent)
+                            },
+                            onHandsFreeBackspaceStart = handleHandsFreeBackspaceStart,
+                            onHandsFreeBackspaceStep = handleHandsFreeBackspaceStep,
+                            onUndoReceipt = { receipt ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                voiceUndoReceipt = null
+                                if (receipt.canBackspaceUndo) {
+                                    controller?.sendRepeatedKeyPress("Backspace", receipt.backspaceCount)
                                 }
-                            }
-                        },
-                        onDismissReceipt = { voiceUndoReceipt = null },
-                    )
+                                openQuickTextWithDraft(receipt.text, true)
+                            },
+                            onReceiptAppendEnter = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                voiceUndoReceipt = null
+                                controller?.sendKeyPress("Enter", emptyList(), consumeSticky = true)
+                            },
+                            onReceiptCopyToRemote = { receipt ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                voiceUndoReceipt = null
+                                controller?.writeRemoteClipboard(receipt.text) { res ->
+                                    res.onSuccess {
+                                        transientModeToast = L10n.tr("已发送到电脑剪贴板")
+                                    }.onFailure { err ->
+                                        inlineBanner = err.message ?: L10n.tr("剪贴板发送失败")
+                                    }
+                                }
+                            },
+                            onReceiptBackspaceStep = handleReceiptBackspaceStep,
+                            onReceiptBackspaceRelease = handleReceiptBackspaceRelease,
+                            onDismissReceipt = { voiceUndoReceipt = null },
+                        )
+                    }
+
+                    if (showMiniEditBarImmersive) {
+                        RemoteDesktopMiniEditBar(
+                            offsetXDp = miniEditBarOffsetXDp,
+                            offsetYDp = miniEditBarOffsetYDp,
+                            onOffsetDeltaDp = { dx, dy ->
+                                miniEditBarOffsetXDp = (miniEditBarOffsetXDp + dx).coerceIn(-280f, 280f)
+                                miniEditBarOffsetYDp = (miniEditBarOffsetYDp + dy).coerceIn(-260f, 24f)
+                            },
+                            onStepKey = { key ->
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                controller?.sendKeyPress(key, emptyList(), consumeSticky = true)
+                            },
+                            onClose = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                miniEditBarOpen = false
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -2299,48 +2375,77 @@ internal fun RemoteDesktopScreen(
                         )
                     }
 
-                    if (ui.controlEnabled && connected && supported && (voiceController.isActive || voiceUndoReceipt != null)) {
-                        Box(
+                    val showVoiceCapsulePortrait = voiceController.isActive || voiceUndoReceipt != null
+                    val showMiniEditBarPortrait = miniEditBarOpen && !panelOpen
+                    if (ui.controlEnabled && connected && supported && (showVoiceCapsulePortrait || showMiniEditBarPortrait)) {
+                        Column(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .padding(horizontal = 8.dp, vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            RemoteDesktopVoiceFloatingCapsule(
-                                phase = voiceController.phase,
-                                captureMode = voiceController.captureMode,
-                                holdIntent = voiceController.holdIntent,
-                                liveText = voiceController.liveDisplayText,
-                                receipt = voiceUndoReceipt,
-                                onHandsFreeCommit = { intent ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    voiceController.finish(intent)
-                                },
-                                onUndoReceipt = { receipt ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    voiceUndoReceipt = null
-                                    if (receipt.canBackspaceUndo) {
-                                        controller?.sendRepeatedKeyPress("Backspace", receipt.backspaceCount)
-                                    }
-                                    openQuickTextWithDraft(receipt.text, true)
-                                },
-                                onReceiptAppendEnter = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    voiceUndoReceipt = null
-                                    controller?.sendKeyPress("Enter", emptyList(), consumeSticky = true)
-                                },
-                                onReceiptCopyToRemote = { receipt ->
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    voiceUndoReceipt = null
-                                    controller?.writeRemoteClipboard(receipt.text) { res ->
-                                        res.onSuccess {
-                                            transientModeToast = L10n.tr("已发送到电脑剪贴板")
-                                        }.onFailure { err ->
-                                            inlineBanner = err.message ?: L10n.tr("剪贴板发送失败")
+                            if (showVoiceCapsulePortrait) {
+                                RemoteDesktopVoiceFloatingCapsule(
+                                    phase = voiceController.phase,
+                                    captureMode = voiceController.captureMode,
+                                    holdIntent = voiceController.holdIntent,
+                                    liveText = voiceController.liveDisplayText,
+                                    receipt = voiceUndoReceipt,
+                                    onHandsFreeCommit = { intent ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        voiceController.finish(intent)
+                                    },
+                                    onHandsFreeBackspaceStart = handleHandsFreeBackspaceStart,
+                                    onHandsFreeBackspaceStep = handleHandsFreeBackspaceStep,
+                                    onUndoReceipt = { receipt ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        voiceUndoReceipt = null
+                                        if (receipt.canBackspaceUndo) {
+                                            controller?.sendRepeatedKeyPress("Backspace", receipt.backspaceCount)
                                         }
-                                    }
-                                },
-                                onDismissReceipt = { voiceUndoReceipt = null },
-                            )
+                                        openQuickTextWithDraft(receipt.text, true)
+                                    },
+                                    onReceiptAppendEnter = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        voiceUndoReceipt = null
+                                        controller?.sendKeyPress("Enter", emptyList(), consumeSticky = true)
+                                    },
+                                    onReceiptCopyToRemote = { receipt ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        voiceUndoReceipt = null
+                                        controller?.writeRemoteClipboard(receipt.text) { res ->
+                                            res.onSuccess {
+                                                transientModeToast = L10n.tr("已发送到电脑剪贴板")
+                                            }.onFailure { err ->
+                                                inlineBanner = err.message ?: L10n.tr("剪贴板发送失败")
+                                            }
+                                        }
+                                    },
+                                    onReceiptBackspaceStep = handleReceiptBackspaceStep,
+                                    onReceiptBackspaceRelease = handleReceiptBackspaceRelease,
+                                    onDismissReceipt = { voiceUndoReceipt = null },
+                                )
+                            }
+
+                            if (showMiniEditBarPortrait) {
+                                RemoteDesktopMiniEditBar(
+                                    offsetXDp = miniEditBarOffsetXDp,
+                                    offsetYDp = miniEditBarOffsetYDp,
+                                    onOffsetDeltaDp = { dx, dy ->
+                                        miniEditBarOffsetXDp = (miniEditBarOffsetXDp + dx).coerceIn(-140f, 140f)
+                                        miniEditBarOffsetYDp = (miniEditBarOffsetYDp + dy).coerceIn(-240f, 16f)
+                                    },
+                                    onStepKey = { key ->
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        controller?.sendKeyPress(key, emptyList(), consumeSticky = true)
+                                    },
+                                    onClose = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        miniEditBarOpen = false
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -2412,30 +2517,12 @@ internal fun RemoteDesktopScreen(
                         },
                         voiceActive = voiceController.isActive,
                         voiceCallbacks = buildVoiceGestureCallbacks(RemoteDesktopVoiceAnchor.BottomDock),
+                        miniEditBarActive = miniEditBarOpen,
+                        onToggleMiniEditBar = toggleMiniEditBar,
                     )
                 }
             }
         }
-    }
-
-    if (showVoicePrivacyNotice) {
-        AlertDialog(
-            onDismissRequest = { showVoicePrivacyNotice = false },
-            title = { Text(L10n.tr("语音识别说明")) },
-            text = { Text(L10n.tr("此设备没有可用的本机语音识别服务。继续后，Android 系统语音服务可能通过网络处理音频。请勿口述密码等敏感信息。")) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        systemSpeechExplained = true
-                        showVoicePrivacyNotice = false
-                        requestVoicePermissionAndStartHandsFree()
-                    },
-                ) { Text(L10n.tr("继续")) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showVoicePrivacyNotice = false }) { Text(L10n.tr("取消")) }
-            },
-        )
     }
 
     if (isImmersive && miniWindowOpen && onMiniWindowOpenChange != null && miniWindowContent != null) {
@@ -5013,6 +5100,8 @@ private fun RemoteDesktopControlDock(
     onTriggerShortcut: (RemoteDesktopShortcutItem) -> Unit,
     voiceActive: Boolean = false,
     voiceCallbacks: RemoteDesktopVoiceGestureCallbacks? = null,
+    miniEditBarActive: Boolean = false,
+    onToggleMiniEditBar: (() -> Unit)? = null,
 ) {
     val allShortcuts = remember(isMacHost) { remoteDesktopShortcuts(isMacHost) }
     val quickStripShortcuts = remember(allShortcuts) {
@@ -5075,8 +5164,9 @@ private fun RemoteDesktopControlDock(
                     DockToolButton(
                         label = L10n.tr("键盘"),
                         icon = if (keyboardActive) Icons.Rounded.KeyboardHide else Icons.Rounded.Keyboard,
-                        active = keyboardActive,
+                        active = keyboardActive || miniEditBarActive,
                         tag = "remote-desktop-ime-toggle",
+                        onLongClick = onToggleMiniEditBar,
                         onClick = onToggleKeyboard,
                     )
 
@@ -5315,6 +5405,26 @@ private fun RemoteDesktopControlDock(
                             }
 
                             DockKeyCap(
+                                label = "⌫",
+                                contentDescription = L10n.tr("退格"),
+                                darkGlass = darkGlass,
+                                compact = singleRowSystemIme,
+                                repeatable = true,
+                                tag = "remote-desktop-key-backspace",
+                                onClick = { onPressKey("Backspace", emptyList(), true) },
+                            )
+                            DockKeyCap(
+                                label = "Enter",
+                                icon = Icons.AutoMirrored.Rounded.KeyboardReturn,
+                                darkGlass = darkGlass,
+                                compact = singleRowSystemIme,
+                                tag = "remote-desktop-key-enter",
+                                onClick = { onPressKey("Enter", emptyList(), true) },
+                            )
+
+                            KeyStripDivider(darkGlass = darkGlass)
+
+                            DockKeyCap(
                                 label = "Ctrl",
                                 active = RemoteDesktopModifier.Ctrl in ui.stickyModifiers,
                                 locked = RemoteDesktopModifier.Ctrl in ui.lockedModifiers,
@@ -5366,21 +5476,6 @@ private fun RemoteDesktopControlDock(
                                 compact = singleRowSystemIme,
                                 repeatable = true,
                                 onClick = { onPressKey("Delete", emptyList(), true) },
-                            )
-                            DockKeyCap(
-                                label = "⌫",
-                                contentDescription = L10n.tr("退格"),
-                                darkGlass = darkGlass,
-                                compact = singleRowSystemIme,
-                                repeatable = true,
-                                onClick = { onPressKey("Backspace", emptyList(), true) },
-                            )
-                            DockKeyCap(
-                                label = "Enter",
-                                icon = Icons.AutoMirrored.Rounded.KeyboardReturn,
-                                darkGlass = darkGlass,
-                                compact = singleRowSystemIme,
-                                onClick = { onPressKey("Enter", emptyList(), true) },
                             )
                             DockKeyCap(label = "←", contentDescription = "Arrow Left", darkGlass = darkGlass, compact = singleRowSystemIme, repeatable = true, onClick = { onPressKey("ArrowLeft", emptyList(), true) })
                             DockKeyCap(label = "↑", contentDescription = "Arrow Up", darkGlass = darkGlass, compact = singleRowSystemIme, repeatable = true, onClick = { onPressKey("ArrowUp", emptyList(), true) })
@@ -6304,6 +6399,7 @@ private fun DockToolButton(
     icon: ImageVector,
     active: Boolean,
     tag: String,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val contentColor = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
@@ -6317,6 +6413,7 @@ private fun DockToolButton(
         flat = !active,
         selectionSelected = if (active) true else null,
         shadowScale = 0.38f,
+        onLongClick = onLongClick,
         onClick = onClick,
     ) {
         Row(
@@ -6363,22 +6460,46 @@ private fun DockKeyCap(
 
     val repeatModifier = if (repeatable) {
         Modifier.pointerInput(repeatable) {
+            val slop = viewConfiguration.touchSlop
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                down.consume()
-                currentOnClick()
+                val startPos = down.position
+                var repeating = false
+                var scrolledAway = false
                 val job = scope.launch {
-                    delay(400L)
+                    val initialDelay = remoteDesktopProgressiveRepeatDelayMs(0L)
+                    delay(initialDelay)
+                    repeating = true
+                    var elapsed = initialDelay
+                    currentOnClick()
                     while (isActive) {
+                        val stepDelay = remoteDesktopProgressiveRepeatDelayMs(elapsed)
+                        delay(stepDelay)
+                        elapsed += stepDelay
                         currentOnClick()
-                        delay(45L)
                     }
                 }
                 try {
                     while (true) {
                         val ev = awaitPointerEvent()
-                        if (ev.changes.none { it.pressed }) break
-                        ev.changes.forEach { it.consume() }
+                        val tracked = ev.changes.firstOrNull { it.id == down.id } ?: ev.changes.firstOrNull()
+                        if (tracked == null || !tracked.pressed) {
+                            if (!repeating && !scrolledAway) {
+                                tracked?.consume()
+                                currentOnClick()
+                            }
+                            break
+                        }
+                        if (!repeating) {
+                            val dist = (tracked.position - startPos).getDistance()
+                            if (dist > slop || tracked.isConsumed) {
+                                scrolledAway = true
+                                job.cancel()
+                                break
+                            }
+                        } else {
+                            tracked.consume()
+                        }
                     }
                 } finally {
                     job.cancel()
@@ -7383,6 +7504,7 @@ private fun OrbisMiniWindowEdgeCapsule(
  * Automatically centers inside the landscape pillarbox gutter whenever available, supports
  * vertical dragging + horizontal edge flipping, and softly dims when idle.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ImmersiveEdgeQuickRail(
     contentWidth: Int,
@@ -7393,6 +7515,7 @@ private fun ImmersiveEdgeQuickRail(
     hudExpanded: Boolean,
     chatActive: Boolean = false,
     voiceActive: Boolean = false,
+    miniEditBarActive: Boolean = false,
     statusDotColor: Color,
     showChat: Boolean,
     showVoice: Boolean = false,
@@ -7402,6 +7525,7 @@ private fun ImmersiveEdgeQuickRail(
     onYRatioChange: (Float) -> Unit,
     onToggleChat: () -> Unit,
     onOpenKeyboard: () -> Unit,
+    onToggleMiniEditBar: (() -> Unit)? = null,
     onToggleMore: () -> Unit,
 ) {
     val density = LocalDensity.current
@@ -7566,15 +7690,23 @@ private fun ImmersiveEdgeQuickRail(
                     modifier = Modifier
                         .size(34.dp)
                         .clip(CircleShape)
-                        .clickable(role = Role.Button, onClick = onOpenKeyboard)
+                        .background(if (miniEditBarActive) MaterialTheme.colorScheme.primary else Color.Transparent)
+                        .combinedClickable(
+                            role = Role.Button,
+                            onClick = onOpenKeyboard,
+                            onLongClick = onToggleMiniEditBar,
+                        )
                         .testTag("remote-desktop-fab-keyboard")
-                        .semantics { contentDescription = L10n.tr("打开键盘") },
+                        .semantics {
+                            contentDescription = L10n.tr("打开键盘")
+                            selected = miniEditBarActive
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Keyboard,
                         contentDescription = null,
-                        tint = RemoteDesktopTokens.HudOnDark,
+                        tint = if (miniEditBarActive) MaterialTheme.colorScheme.onPrimary else RemoteDesktopTokens.HudOnDark,
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -7764,6 +7896,50 @@ private fun DockVoiceToolButton(
 }
 
 @Composable
+private fun Modifier.remoteDesktopDirectProgressiveRepeat(
+    onPressStart: (() -> Unit)? = null,
+    onRelease: (() -> Unit)? = null,
+    onStep: () -> Unit,
+): Modifier {
+    val latestOnStart by rememberUpdatedState(onPressStart)
+    val latestOnRelease by rememberUpdatedState(onRelease)
+    val latestOnStep by rememberUpdatedState(onStep)
+    val scope = rememberCoroutineScope()
+    return this.pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            down.consume()
+            latestOnStart?.invoke()
+            latestOnStep()
+            val job = scope.launch {
+                val initialDelay = remoteDesktopProgressiveRepeatDelayMs(0L)
+                delay(initialDelay)
+                var elapsed = initialDelay
+                while (isActive) {
+                    latestOnStep()
+                    val stepDelay = remoteDesktopProgressiveRepeatDelayMs(elapsed)
+                    delay(stepDelay)
+                    elapsed += stepDelay
+                }
+            }
+            try {
+                while (true) {
+                    val ev = awaitPointerEvent()
+                    if (ev.changes.none { it.pressed }) {
+                        ev.changes.forEach { it.consume() }
+                        break
+                    }
+                    ev.changes.forEach { it.consume() }
+                }
+            } finally {
+                job.cancel()
+                latestOnRelease?.invoke()
+            }
+        }
+    }
+}
+
+@Composable
 private fun RemoteDesktopVoiceFloatingCapsule(
     phase: VoiceCapturePhase,
     captureMode: RemoteDesktopVoiceCaptureMode,
@@ -7771,9 +7947,13 @@ private fun RemoteDesktopVoiceFloatingCapsule(
     liveText: String,
     receipt: RemoteDesktopVoiceUndoReceipt?,
     onHandsFreeCommit: (RemoteDesktopVoiceCommitIntent) -> Unit,
+    onHandsFreeBackspaceStart: () -> Unit = {},
+    onHandsFreeBackspaceStep: () -> Unit = {},
     onUndoReceipt: (RemoteDesktopVoiceUndoReceipt) -> Unit,
     onReceiptAppendEnter: () -> Unit,
     onReceiptCopyToRemote: (RemoteDesktopVoiceUndoReceipt) -> Unit,
+    onReceiptBackspaceStep: () -> Unit = {},
+    onReceiptBackspaceRelease: () -> Unit = {},
     onDismissReceipt: () -> Unit,
 ) {
     val active = phase != VoiceCapturePhase.Idle
@@ -7781,7 +7961,7 @@ private fun RemoteDesktopVoiceFloatingCapsule(
 
     Row(
         modifier = Modifier
-            .widthIn(max = 520.dp)
+            .widthIn(max = 560.dp)
             .shadow(10.dp, RoundedCornerShape(18.dp))
             .clip(RoundedCornerShape(18.dp))
             .background(RemoteDesktopTokens.HudDockFill)
@@ -7877,17 +8057,24 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                         contentDescription = L10n.tr("发送并回车"),
                         onClick = { onHandsFreeCommit(RemoteDesktopVoiceCommitIntent.InjectAndEnter) },
                     )
+                    VoiceCapsuleBackspaceChip(
+                        tag = "remote-desktop-voice-backspace",
+                        onPressStart = onHandsFreeBackspaceStart,
+                        onStep = onHandsFreeBackspaceStep,
+                    )
                 }
             }
         } else if (receipt != null) {
-            Text(
-                text = receipt.text,
-                modifier = Modifier.weight(1f, fill = false),
-                style = MaterialTheme.typography.labelSmall,
-                color = RemoteDesktopTokens.HudOnDarkMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (receipt.text.isNotEmpty()) {
+                Text(
+                    text = receipt.text,
+                    modifier = Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = RemoteDesktopTokens.HudOnDarkMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -7908,22 +8095,228 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                         onClick = onReceiptAppendEnter,
                     )
                 }
-                VoiceCapsuleActionChip(
-                    label = L10n.tr("写剪贴板"),
-                    tag = "remote-desktop-voice-copy-pc",
-                    onClick = { onReceiptCopyToRemote(receipt) },
+                if (receipt.canCopyText) {
+                    VoiceCapsuleActionChip(
+                        label = L10n.tr("写剪贴板"),
+                        tag = "remote-desktop-voice-copy-pc",
+                        onClick = { onReceiptCopyToRemote(receipt) },
+                    )
+                }
+                VoiceCapsuleBackspaceChip(
+                    tag = "remote-desktop-voice-receipt-backspace",
+                    onRelease = onReceiptBackspaceRelease,
+                    onStep = onReceiptBackspaceStep,
                 )
                 Icon(
                     imageVector = OrbisSymbols.Close,
                     contentDescription = L10n.tr("关闭"),
                     tint = RemoteDesktopTokens.HudOnDarkMuted,
                     modifier = Modifier
-                        .size(18.dp)
+                        .size(22.dp)
                         .clip(CircleShape)
                         .clickable(role = Role.Button, onClick = onDismissReceipt),
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun VoiceCapsuleBackspaceChip(
+    tag: String,
+    onPressStart: (() -> Unit)? = null,
+    onRelease: (() -> Unit)? = null,
+    onStep: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .sizeIn(minWidth = 38.dp, minHeight = 30.dp)
+            .clip(RoundedCornerShape(9.dp))
+            .background(RemoteDesktopTokens.HudButtonActiveFill)
+            .remoteDesktopDirectProgressiveRepeat(
+                onPressStart = onPressStart,
+                onRelease = onRelease,
+                onStep = onStep,
+            )
+            .semantics {
+                role = Role.Button
+                contentDescription = L10n.tr("退格")
+            }
+            .testTag(tag)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "⌫",
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = Color.White,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
+private fun RemoteDesktopMiniEditBar(
+    offsetXDp: Float,
+    offsetYDp: Float,
+    onOffsetDeltaDp: (dxDp: Float, dyDp: Float) -> Unit,
+    onStepKey: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
+    val latestOnDelta by rememberUpdatedState(onOffsetDeltaDp)
+    Row(
+        modifier = Modifier
+            .offset {
+                IntOffset(
+                    (offsetXDp * density).roundToInt(),
+                    (offsetYDp * density).roundToInt(),
+                )
+            }
+            .shadow(12.dp, RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(18.dp))
+            .background(RemoteDesktopTokens.HudDockFill)
+            .border(0.9.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(18.dp))
+            .pointerInput(density) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    latestOnDelta(dragAmount.x / density, dragAmount.y / density)
+                }
+            }
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .semantics { contentDescription = L10n.tr("迷你编辑条") }
+            .testTag("remote-desktop-mini-edit-bar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // Tactile drag grip pill
+        Box(
+            modifier = Modifier
+                .size(width = 14.dp, height = 34.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 3.5.dp, height = 16.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.34f)),
+            )
+        }
+
+        MiniEditBarKeyButton(
+            label = "←",
+            contentDescription = L10n.tr("光标左移"),
+            tag = "remote-desktop-mini-left",
+            minWidth = 44.dp,
+            repeatable = true,
+            onStep = { onStepKey("ArrowLeft") },
+        )
+        MiniEditBarKeyButton(
+            label = "→",
+            contentDescription = L10n.tr("光标右移"),
+            tag = "remote-desktop-mini-right",
+            minWidth = 44.dp,
+            repeatable = true,
+            onStep = { onStepKey("ArrowRight") },
+        )
+        MiniEditBarKeyButton(
+            label = "⌫",
+            contentDescription = L10n.tr("退格"),
+            tag = "remote-desktop-mini-backspace",
+            minWidth = 48.dp,
+            repeatable = true,
+            highlighted = true,
+            onStep = { onStepKey("Backspace") },
+        )
+        MiniEditBarKeyButton(
+            label = "↵",
+            contentDescription = L10n.tr("回车"),
+            tag = "remote-desktop-mini-enter",
+            minWidth = 46.dp,
+            repeatable = false,
+            accent = true,
+            onStep = { onStepKey("Enter") },
+        )
+
+        Box(
+            modifier = Modifier
+                .padding(horizontal = 1.dp)
+                .size(width = 1.dp, height = 20.dp)
+                .background(RemoteDesktopTokens.HudDivider),
+        )
+
+        Box(
+            modifier = Modifier
+                .size(width = 34.dp, height = 38.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .clickable(role = Role.Button, onClick = onClose)
+                .semantics { contentDescription = L10n.tr("收起编辑条") }
+                .testTag("remote-desktop-mini-close"),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = OrbisSymbols.Close,
+                contentDescription = null,
+                tint = RemoteDesktopTokens.HudOnDarkMuted,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun MiniEditBarKeyButton(
+    label: String,
+    contentDescription: String,
+    tag: String,
+    minWidth: Dp,
+    repeatable: Boolean,
+    highlighted: Boolean = false,
+    accent: Boolean = false,
+    onStep: () -> Unit,
+) {
+    val bg = when {
+        accent -> MaterialTheme.colorScheme.primary
+        highlighted -> RemoteDesktopTokens.HudButtonActiveFill
+        else -> RemoteDesktopTokens.HudButtonFill
+    }
+    val fg = when {
+        accent -> MaterialTheme.colorScheme.onPrimary
+        else -> Color.White
+    }
+    val gestureMod = if (repeatable) {
+        Modifier.remoteDesktopDirectProgressiveRepeat(onStep = onStep)
+    } else {
+        Modifier.clickable(role = Role.Button, onClick = onStep)
+    }
+    Box(
+        modifier = Modifier
+            .sizeIn(minWidth = minWidth, minHeight = 38.dp)
+            .clip(RoundedCornerShape(11.dp))
+            .background(bg)
+            .then(gestureMod)
+            .semantics {
+                role = Role.Button
+                this.contentDescription = contentDescription
+            }
+            .testTag(tag)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge.copy(
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = fg,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
 }
 

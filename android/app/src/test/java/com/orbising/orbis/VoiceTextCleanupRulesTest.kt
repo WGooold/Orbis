@@ -109,4 +109,49 @@ class VoiceTextCleanupRulesTest {
         org.junit.Assert.assertFalse(submitted.canAppendEnter)
         org.junit.Assert.assertNull(RemoteDesktopVoiceUndoReceipt.create("", enterAppended = false))
     }
+
+    @Test fun progressiveRepeatScheduleAndLiveOrReceiptManualBackspaceStayGraphemeExact() {
+        assertEquals(300L, remoteDesktopProgressiveRepeatDelayMs(0L))
+        assertEquals(95L, remoteDesktopProgressiveRepeatDelayMs(300L))
+        assertEquals(95L, remoteDesktopProgressiveRepeatDelayMs(1299L))
+        assertEquals(40L, remoteDesktopProgressiveRepeatDelayMs(1300L))
+        assertEquals(40L, remoteDesktopProgressiveRepeatDelayMs(2600L))
+
+        val acc = RemoteDesktopVoiceSegmentAccumulator()
+        acc.commitSegment("开会")
+        acc.updatePartial("👨‍👩‍👧‍👦。")
+        val firstDel = acc.deleteLastGrapheme()
+        assertEquals(RemoteDesktopVoiceBackspaceOutcome(deleted = true, consumedActivePartial = true), firstDel)
+        assertEquals("开会👨‍👩‍👧‍👦", acc.cleanedTranscript)
+
+        val secondDel = acc.deleteLastGrapheme()
+        assertEquals(RemoteDesktopVoiceBackspaceOutcome(deleted = true, consumedActivePartial = false), secondDel)
+        assertEquals("开会", acc.cleanedTranscript)
+
+        acc.deleteLastGrapheme()
+        acc.deleteLastGrapheme()
+        assertEquals("", acc.cleanedTranscript)
+        assertEquals(
+            RemoteDesktopVoiceBackspaceOutcome(deleted = false, consumedActivePartial = false),
+            acc.deleteLastGrapheme(),
+        )
+
+        var receipt = RemoteDesktopVoiceUndoReceipt.create("好👨‍👩‍👧‍👦。", enterAppended = false)!!
+        assertEquals(3, receipt.backspaceCount)
+        receipt = receipt.applyingManualBackspace()
+        assertEquals("好👨‍👩‍👧‍👦", receipt.text)
+        assertEquals(2, receipt.backspaceCount)
+        org.junit.Assert.assertTrue(receipt.canBackspaceUndo)
+        org.junit.Assert.assertTrue(receipt.canCopyText)
+
+        receipt = receipt.applyingManualBackspace().applyingManualBackspace()
+        assertEquals("", receipt.text)
+        assertEquals(0, receipt.backspaceCount)
+        org.junit.Assert.assertFalse(receipt.canBackspaceUndo)
+        org.junit.Assert.assertFalse(receipt.canCopyText)
+        org.junit.Assert.assertTrue(receipt.canAppendEnter)
+
+        val submitted = RemoteDesktopVoiceUndoReceipt.create("pwd", enterAppended = true)!!
+        assertEquals(submitted, submitted.applyingManualBackspace())
+    }
 }

@@ -2925,5 +2925,9 @@
   "上屏 + ↵": "Insert + ↵",
   "转快发": "Edit",
   "回车": "Enter",
-  "此设备没有可用的本机语音识别服务。继续后，Android 系统语音服务可能通过网络处理音频。请勿口述密码等敏感信息。": "On-device speech recognition is unavailable. If you continue, Android system speech services may process audio over the network. Do not dictate passwords or other sensitive information."
+  "此设备没有可用的本机语音识别服务。继续后，Android 系统语音服务可能通过网络处理音频。请勿口述密码等敏感信息。": "On-device speech recognition is unavailable. If you continue, Android system speech services may process audio over the network. Do not dictate passwords or other sensitive information.",
+  "迷你编辑条": "Mini edit bar",
+  "收起编辑条": "Close edit bar",
+  "光标左移": "Move cursor left",
+  "光标右移": "Move cursor right"
 }

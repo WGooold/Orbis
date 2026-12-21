@@ -2688,8 +2688,6 @@ internal fun ChatScreen(
     var voiceCleanupRawDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
     var voiceCleanupCleanedDraft by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
     var voicePermissionError by remember(runtimeId, sessionId) { mutableStateOf<String?>(null) }
-    var showVoicePrivacyNotice by remember { mutableStateOf(false) }
-    var systemSpeechExplained by rememberSaveable { mutableStateOf(false) }
     fun cancelVoiceCleanup() {
         voiceCleanupStatus = null
         voiceCleanupRawDraft = null
@@ -2736,11 +2734,7 @@ internal fun ChatScreen(
         }
     }
     val startVoiceInput: () -> Unit = {
-        if (!VoiceInputController.hasOnDeviceRecognition(context) && !systemSpeechExplained) {
-            showVoicePrivacyNotice = true
-        } else {
-            requestVoicePermission()
-        }
+        requestVoicePermission()
     }
     // 这个 composer 上挂着的上传任务（taskId）。只有传完的才能随消息发出。
     // 关联记在 ViewModel（按会话）：退出会话窗口再回来，chip 原样恢复——上传不因退出窗口取消。
@@ -3527,17 +3521,12 @@ internal fun ChatScreen(
                                     voiceInput.errorKey != null -> voiceInput.errorKey!!
                                     voiceInput.phase == VoiceCapturePhase.Finishing -> "正在整理语音"
                                     voiceCleanupStatus != null -> voiceCleanupStatus!!
-                                    voiceInput.isOnDevice -> "正在聆听 · 本机识别，不会自动发送"
-                                    else -> "正在聆听 · 系统识别，不会自动发送"
+                                    else -> "聆听中…"
                                 }
                                 Text(L10n.tr(status), Modifier.semantics {
                                     liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite
                                 }, style = MaterialTheme.typography.labelSmall,
                                     color = if (voicePermissionError != null || voiceInput.errorKey != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-                                if (voiceInput.phase != VoiceCapturePhase.Idle) {
-                                    Text(L10n.tr("请勿口述密码等敏感信息"), style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
                                 if (voiceInput.phase == VoiceCapturePhase.Listening && voiceInput.transcript.isNotBlank()) {
                                     Text(voiceInput.transcript, style = MaterialTheme.typography.bodySmall,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -4225,21 +4214,6 @@ internal fun ChatScreen(
                     showDeliveryChoices = false
                 }
             },
-        )
-    }
-    if (showVoicePrivacyNotice) {
-        AlertDialog(
-            onDismissRequest = { showVoicePrivacyNotice = false },
-            title = { Text(L10n.tr("语音识别说明")) },
-            text = { Text(L10n.tr("此设备没有可用的本机语音识别服务。继续后，Android 系统语音服务可能通过网络处理音频。请勿口述密码等敏感信息。识别结果只写入当前草稿，不会自动发送。")) },
-            confirmButton = {
-                TextButton(onClick = {
-                    systemSpeechExplained = true
-                    showVoicePrivacyNotice = false
-                    requestVoicePermission()
-                }) { Text(L10n.tr("继续")) }
-            },
-            dismissButton = { TextButton(onClick = { showVoicePrivacyNotice = false }) { Text(L10n.tr("取消")) } },
         )
     }
     }

@@ -114,6 +114,12 @@ private struct RemoteDesktopSessionContent: View {
     @State private var voiceUndoReceipt: RemoteDesktopVoiceUndoReceipt? = nil
     @State private var voiceReceiptTask: Task<Void, Never>? = nil
     @State private var voiceTappedWhileHandsFree = false
+    @State private var handsFreeBackspaceEditingLiveBuffer = false
+    @State private var miniEditBarOpen = false
+    @State private var miniEditBarOffset: CGSize = .zero
+    @State private var keyboardLongPressFiredInCurrentTouch = false
+    @State private var suppressKeyboardTap = false
+    @State private var lastKeyboardLongPressReleaseAt: Date = .distantPast
 
     private var isPadDevice: Bool { UIDevice.current.userInterfaceIdiom == .pad }
     private var hasMiniWindow: Bool { miniWindowOpen != nil && miniWindowContent != nil }
@@ -397,6 +403,7 @@ private struct RemoteDesktopSessionContent: View {
             guard !previewMode else { return }
             if nextPhase == .background {
                 cancelVoiceSessionAndReceipt()
+                miniEditBarOpen = false
                 inputPanel = .none
                 directKeyboardActive = false
                 quickTextFocused = false
@@ -408,6 +415,7 @@ private struct RemoteDesktopSessionContent: View {
         .onChange(of: desktop.controlEnabled) { _, next in
             if !next {
                 cancelVoiceSessionAndReceipt()
+                miniEditBarOpen = false
                 inputPanel = .none
                 directKeyboardActive = false
                 quickTextFocused = false
@@ -425,6 +433,7 @@ private struct RemoteDesktopSessionContent: View {
             voiceReceiptTask?.cancel()
             voiceController.cancel()
             desktop.setVoiceCaptureDucking(false)
+            miniEditBarOpen = false
             inputPanel = .none
             directKeyboardActive = false
             quickTextFocused = false
@@ -440,6 +449,7 @@ private struct RemoteDesktopSessionContent: View {
     private func selectInputPanel(_ target: RemoteDesktopInputPanel) {
         guard desktop.controlEnabled || target == .none else { return }
         if target != .none {
+            miniEditBarOpen = false
             OrbisHaptics.selectionChanged()
             if !settingsSheetOpen && !gestureGuideVisible && !previewMode {
                 hudAutoHideTask?.cancel()
@@ -518,6 +528,7 @@ private struct RemoteDesktopSessionContent: View {
     private func leavePage() {
         hudAutoHideTask?.cancel()
         cancelVoiceSessionAndReceipt()
+        miniEditBarOpen = false
         inputPanel = .none
         directKeyboardActive = false
         quickTextFocused = false
@@ -600,7 +611,11 @@ private struct RemoteDesktopSessionContent: View {
 
     private func armVoiceUndoReceipt(_ receipt: RemoteDesktopVoiceUndoReceipt?) {
         voiceReceiptTask?.cancel()
-        withAnimation(motionAnimation) {
+        if (voiceUndoReceipt == nil) != (receipt == nil) {
+            withAnimation(motionAnimation) {
+                voiceUndoReceipt = receipt
+            }
+        } else {
             voiceUndoReceipt = receipt
         }
         guard receipt != nil else { return }
@@ -615,6 +630,7 @@ private struct RemoteDesktopSessionContent: View {
 
     private func openQuickTextWithDraft(_ incoming: String, replaceExisting: Bool) {
         guard desktop.controlEnabled else { return }
+        miniEditBarOpen = false
         if replaceExisting || quickTextDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             quickTextDraft = incoming
         } else {
@@ -721,47 +737,160 @@ private struct RemoteDesktopSessionContent: View {
         }
     }
 
-    @ViewBuilder
-    private func voiceFloatingOverlay(palette: OrbisPalette) -> some View {
-        let darkHud = darkHudPalette(for: palette)
-        if desktop.controlEnabled && connected && desktopSupported && (voiceController.isActive || voiceUndoReceipt != nil) {
-            RemoteDesktopVoiceCapsuleView(
-                darkHud: darkHud,
-                isActive: voiceController.isActive,
-                isFinishing: voiceController.isFinishing,
-                captureMode: voiceController.captureMode,
-                holdIntent: voiceController.holdIntent,
-                liveText: voiceController.liveDisplayText,
-                receipt: voiceUndoReceipt,
-                onHandsFreeCommit: { intent in
-                    OrbisHaptics.selectionChanged()
-                    voiceController.finish(intent: intent)
-                },
-                onUndoReceipt: { receipt in
-                    OrbisHaptics.selectionChanged()
-                    armVoiceUndoReceipt(nil)
-                    if receipt.canBackspaceUndo {
-                        desktop.sendRepeatedKeyPress("Backspace", count: receipt.backspaceCount)
-                    }
-                    openQuickTextWithDraft(receipt.text, replaceExisting: true)
-                },
-                onAppendEnter: {
-                    OrbisHaptics.selectionChanged()
-                    armVoiceUndoReceipt(nil)
-                    desktop.sendKeyPress("Enter")
-                },
-                onCopyReceiptToHost: { receipt in
-                    OrbisHaptics.selectionChanged()
-                    armVoiceUndoReceipt(nil)
-                    if desktop.writeHostClipboard(receipt.text) {
-                        showTransientToast(L10n.tr("已发送到电脑剪贴板"))
-                    }
-                },
-                onDismissReceipt: {
-                    armVoiceUndoReceipt(nil)
+    private func toggleMiniEditBar() {
+        guard desktop.controlEnabled, connected, desktopSupported else { return }
+        OrbisHaptics.commit()
+        let nextOpen = !miniEditBarOpen
+        if nextOpen && (inputPanel != .none || directKeyboardActive || quickTextFocused) {
+            selectInputPanel(.none)
+        }
+        withAnimation(motionAnimation) {
+            miniEditBarOpen = nextOpen
+        }
+    }
+
+    private func performKeyboardShortTap(_ action: () -> Void) {
+        if suppressKeyboardTap || Date().timeIntervalSince(lastKeyboardLongPressReleaseAt) <= 0.20 {
+            suppressKeyboardTap = false
+            return
+        }
+        action()
+    }
+
+    private var keyboardLongPressGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.38)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                if case .second(true, _) = value, !keyboardLongPressFiredInCurrentTouch {
+                    keyboardLongPressFiredInCurrentTouch = true
+                    suppressKeyboardTap = true
+                    toggleMiniEditBar()
                 }
-            )
-            .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+            .onEnded { _ in
+                if keyboardLongPressFiredInCurrentTouch {
+                    keyboardLongPressFiredInCurrentTouch = false
+                    lastKeyboardLongPressReleaseAt = Date()
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(150))
+                        suppressKeyboardTap = false
+                    }
+                }
+            }
+    }
+
+    private func handleHandsFreeBackspaceStart() {
+        handsFreeBackspaceEditingLiveBuffer = !voiceController.liveDisplayText.isEmpty
+    }
+
+    private func handleHandsFreeBackspaceStep() {
+        guard desktop.controlEnabled else { return }
+        OrbisHaptics.selectionChanged()
+        if handsFreeBackspaceEditingLiveBuffer {
+            _ = voiceController.backspaceLiveTranscript()
+        } else {
+            desktop.sendKeyPress("Backspace")
+        }
+    }
+
+    private func handleReceiptBackspaceStep() {
+        guard desktop.controlEnabled else { return }
+        OrbisHaptics.selectionChanged()
+        desktop.sendKeyPress("Backspace")
+        if let updated = voiceUndoReceipt?.applyingManualBackspace() {
+            armVoiceUndoReceipt(updated)
+        }
+    }
+
+    private func handleReceiptBackspaceRelease() {
+        if let current = voiceUndoReceipt {
+            armVoiceUndoReceipt(current)
+        }
+    }
+
+    @ViewBuilder
+    private func floatingEditingOverlays(
+        palette: OrbisPalette,
+        activePanel: RemoteDesktopInputPanel,
+        isImmersive: Bool
+    ) -> some View {
+        let darkHud = darkHudPalette(for: palette)
+        let showVoice = voiceController.isActive || voiceUndoReceipt != nil
+        let showMiniBar = miniEditBarOpen && activePanel == .none
+        if desktop.controlEnabled && connected && desktopSupported && (showVoice || showMiniBar) {
+            VStack(spacing: 8) {
+                if showVoice {
+                    RemoteDesktopVoiceCapsuleView(
+                        darkHud: darkHud,
+                        isActive: voiceController.isActive,
+                        isFinishing: voiceController.isFinishing,
+                        captureMode: voiceController.captureMode,
+                        holdIntent: voiceController.holdIntent,
+                        liveText: voiceController.liveDisplayText,
+                        receipt: voiceUndoReceipt,
+                        onHandsFreeCommit: { intent in
+                            OrbisHaptics.selectionChanged()
+                            voiceController.finish(intent: intent)
+                        },
+                        onHandsFreeBackspaceStart: {
+                            handleHandsFreeBackspaceStart()
+                        },
+                        onHandsFreeBackspaceStep: {
+                            handleHandsFreeBackspaceStep()
+                        },
+                        onUndoReceipt: { receipt in
+                            OrbisHaptics.selectionChanged()
+                            armVoiceUndoReceipt(nil)
+                            if receipt.canBackspaceUndo {
+                                desktop.sendRepeatedKeyPress("Backspace", count: receipt.backspaceCount)
+                            }
+                            openQuickTextWithDraft(receipt.text, replaceExisting: true)
+                        },
+                        onAppendEnter: {
+                            OrbisHaptics.selectionChanged()
+                            armVoiceUndoReceipt(nil)
+                            desktop.sendKeyPress("Enter")
+                        },
+                        onCopyReceiptToHost: { receipt in
+                            OrbisHaptics.selectionChanged()
+                            armVoiceUndoReceipt(nil)
+                            if desktop.writeHostClipboard(receipt.text) {
+                                showTransientToast(L10n.tr("已发送到电脑剪贴板"))
+                            }
+                        },
+                        onReceiptBackspaceStep: {
+                            handleReceiptBackspaceStep()
+                        },
+                        onReceiptBackspaceRelease: {
+                            handleReceiptBackspaceRelease()
+                        },
+                        onDismissReceipt: {
+                            armVoiceUndoReceipt(nil)
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if showMiniBar {
+                    RemoteDesktopMiniEditBarView(
+                        darkHud: darkHud,
+                        offset: $miniEditBarOffset,
+                        maxHorizontalOffset: isImmersive ? 280 : 140,
+                        maxUpwardOffset: 250,
+                        onStepKey: { key in
+                            OrbisHaptics.selectionChanged()
+                            desktop.sendKeyPress(key)
+                        },
+                        onClose: {
+                            OrbisHaptics.selectionChanged()
+                            withAnimation(motionAnimation) {
+                                miniEditBarOpen = false
+                            }
+                        }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
         }
     }
 
@@ -785,9 +914,10 @@ private struct RemoteDesktopSessionContent: View {
                     .padding(.bottom, 8)
             }
 
+            let activePortraitPanel: RemoteDesktopInputPanel = (inputPanel == .none && directKeyboardActive) ? .systemIme : inputPanel
             ZStack(alignment: .bottom) {
                 canvasArea(palette: palette, isImmersive: false)
-                voiceFloatingOverlay(palette: palette)
+                floatingEditingOverlays(palette: palette, activePanel: activePortraitPanel, isImmersive: false)
                     .padding(.horizontal, 8)
                     .padding(.bottom, 8)
             }
@@ -959,17 +1089,24 @@ private struct RemoteDesktopSessionContent: View {
                             }
 
                             Button {
-                                selectInputPanel(.systemIme)
+                                performKeyboardShortTap {
+                                    selectInputPanel(.systemIme)
+                                }
                             } label: {
                                 Image(systemName: "keyboard")
                                     .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(darkHud.text)
+                                    .foregroundStyle(miniEditBarOpen ? darkHud.onAccent : darkHud.text)
                                     .frame(width: 44, height: 44)
-                                    .background(darkHud.base.opacity(0.84), in: Circle())
+                                    .background((miniEditBarOpen ? darkHud.accent : darkHud.base.opacity(0.84)), in: Circle())
                                     .overlay(Circle().strokeBorder(darkHud.outline.opacity(0.75), lineWidth: 0.75))
                             }
                             .buttonStyle(.plain)
+                            .simultaneousGesture(keyboardLongPressGesture)
                             .accessibilityLabel(L10n.tr("打开键盘"))
+                            .accessibilityAddTraits(miniEditBarOpen ? .isSelected : [])
+                            .accessibilityAction(named: L10n.tr("迷你编辑条")) {
+                                toggleMiniEditBar()
+                            }
                             .accessibilityIdentifier("remote-desktop-fab-keyboard")
                         }
                     }
@@ -980,7 +1117,7 @@ private struct RemoteDesktopSessionContent: View {
 
             VStack {
                 Spacer(minLength: 0)
-                voiceFloatingOverlay(palette: palette)
+                floatingEditingOverlays(palette: palette, activePanel: activePanel, isImmersive: true)
                     .padding(.horizontal, 16)
                     .padding(.bottom, activePanel == .none ? 14 : 64)
             }
@@ -1121,11 +1258,17 @@ private struct RemoteDesktopSessionContent: View {
                     hudIconButton(
                         symbol: keyboardHudActive ? "keyboard.chevron.compact.down" : "keyboard",
                         label: L10n.tr("键盘"),
-                        active: keyboardHudActive,
+                        active: keyboardHudActive || miniEditBarOpen,
                         darkHud: darkHud,
                         id: "remote-desktop-hud-keyboard"
                     ) {
-                        toggleKeyboardPanel()
+                        performKeyboardShortTap {
+                            toggleKeyboardPanel()
+                        }
+                    }
+                    .simultaneousGesture(keyboardLongPressGesture)
+                    .accessibilityAction(named: L10n.tr("迷你编辑条")) {
+                        toggleMiniEditBar()
                     }
 
                     ZStack {
@@ -2325,7 +2468,9 @@ private struct RemoteDesktopSessionContent: View {
                     keyStripDivider(palette: palette, darkGlass: false)
 
                     Button {
-                        toggleKeyboardPanel()
+                        performKeyboardShortTap {
+                            toggleKeyboardPanel()
+                        }
                     } label: {
                         HStack(spacing: 5) {
                             Image(systemName: keyboardActive ? "keyboard.chevron.compact.down" : "keyboard")
@@ -2333,13 +2478,17 @@ private struct RemoteDesktopSessionContent: View {
                             Text(L10n.tr("键盘"))
                                 .font(.orbisCaption(.semibold))
                         }
-                        .foregroundStyle(keyboardActive ? palette.accent : palette.text)
+                        .foregroundStyle((keyboardActive || miniEditBarOpen) ? palette.accent : palette.text)
                         .padding(.horizontal, 10)
                         .frame(minHeight: 42)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(NeuButtonStyle(selected: keyboardActive, radius: 11))
-                    .accessibilityAddTraits(keyboardActive ? .isSelected : [])
+                    .buttonStyle(NeuButtonStyle(selected: keyboardActive || miniEditBarOpen, radius: 11))
+                    .simultaneousGesture(keyboardLongPressGesture)
+                    .accessibilityAddTraits((keyboardActive || miniEditBarOpen) ? .isSelected : [])
+                    .accessibilityAction(named: L10n.tr("迷你编辑条")) {
+                        toggleMiniEditBar()
+                    }
                     .accessibilityIdentifier("remote-desktop-keyboard-toggle")
 
                     ZStack {
@@ -3009,6 +3158,29 @@ private struct RemoteDesktopSessionContent: View {
                         keyStripDivider(palette: palette, darkGlass: darkGlass)
                     }
 
+                    tactileKeyButton(
+                        label: "⌫",
+                        accessibilityLabel: L10n.tr("退格"),
+                        repeatable: true,
+                        palette: palette,
+                        darkGlass: darkGlass,
+                        compact: singleRowIme,
+                        id: "remote-desktop-key-backspace"
+                    ) {
+                        desktop.sendKeyPress("Backspace")
+                    }
+                    tactileKeyButton(
+                        label: "Enter",
+                        palette: palette,
+                        darkGlass: darkGlass,
+                        compact: singleRowIme,
+                        id: "remote-desktop-key-enter"
+                    ) {
+                        desktop.sendKeyPress("Enter")
+                    }
+
+                    keyStripDivider(palette: palette, darkGlass: darkGlass)
+
                     ForEach([RemoteDesktopModifier.ctrl, .alt, .meta, .shift], id: \.rawValue) { mod in
                         let armed = desktop.stickyModifiers.isArmed(mod)
                         let locked = desktop.stickyModifiers.isLocked(mod)
@@ -3039,28 +3211,22 @@ private struct RemoteDesktopSessionContent: View {
                     tactileKeyButton(label: "Tab", palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-tab") {
                         desktop.sendKeyPress("Tab")
                     }
-                    tactileKeyButton(label: "Del", accessibilityLabel: L10n.tr("向前删除"), palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-delete") {
+                    tactileKeyButton(label: "Del", accessibilityLabel: L10n.tr("向前删除"), repeatable: true, palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-delete") {
                         desktop.sendKeyPress("Delete")
-                    }
-                    tactileKeyButton(label: "⌫", accessibilityLabel: L10n.tr("退格"), palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-backspace") {
-                        desktop.sendKeyPress("Backspace")
-                    }
-                    tactileKeyButton(label: "Enter", palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-enter") {
-                        desktop.sendKeyPress("Enter")
                     }
 
                     keyStripDivider(palette: palette, darkGlass: darkGlass)
 
-                    tactileKeyButton(label: "←", accessibilityLabel: "Arrow Left", palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-left") {
+                    tactileKeyButton(label: "←", accessibilityLabel: "Arrow Left", repeatable: true, palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-left") {
                         desktop.sendKeyPress("ArrowLeft")
                     }
-                    tactileKeyButton(label: "↑", accessibilityLabel: "Arrow Up", palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-up") {
+                    tactileKeyButton(label: "↑", accessibilityLabel: "Arrow Up", repeatable: true, palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-up") {
                         desktop.sendKeyPress("ArrowUp")
                     }
-                    tactileKeyButton(label: "↓", accessibilityLabel: "Arrow Down", palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-down") {
+                    tactileKeyButton(label: "↓", accessibilityLabel: "Arrow Down", repeatable: true, palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-down") {
                         desktop.sendKeyPress("ArrowDown")
                     }
-                    tactileKeyButton(label: "→", accessibilityLabel: "Arrow Right", palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-right") {
+                    tactileKeyButton(label: "→", accessibilityLabel: "Arrow Right", repeatable: true, palette: palette, darkGlass: darkGlass, compact: singleRowIme, id: "remote-desktop-key-right") {
                         desktop.sendKeyPress("ArrowRight")
                     }
 
@@ -3106,6 +3272,7 @@ private struct RemoteDesktopSessionContent: View {
         selected: Bool = false,
         locked: Bool = false,
         accent: Bool = false,
+        repeatable: Bool = false,
         palette: OrbisPalette,
         darkGlass: Bool,
         compact: Bool = false,
@@ -3113,66 +3280,21 @@ private struct RemoteDesktopSessionContent: View {
         onLongPress: (() -> Void)? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        let minW: CGFloat = compact ? 34 : 44
-        let minH: CGFloat = compact ? 31 : 44
-        let hPad: CGFloat = compact ? 8 : 11
-        if darkGlass {
-            let darkHud = darkHudPalette(for: palette)
-            Button(action: action) {
-                ZStack(alignment: .bottom) {
-                    Text(label)
-                        .font(.orbisCaption(.semibold, mono: label.count <= 5 && label.allSatisfy(\.isASCII)))
-                        .foregroundStyle(selected ? darkHud.onAccent : darkHud.text)
-                        .lineLimit(1)
-                        .padding(.horizontal, hPad)
-                        .frame(minWidth: minW, minHeight: minH)
-                    if locked {
-                        Capsule()
-                            .fill(selected ? darkHud.onAccent : darkHud.text)
-                            .frame(width: 12, height: 2.5)
-                            .padding(.bottom, 3)
-                    }
-                }
-                .background(selected ? darkHud.accent : darkHud.lift.opacity(0.76), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.36).onEnded { _ in
-                    onLongPress?()
-                }
-            )
-            .accessibilityLabel(accessibilityLabel ?? label)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityIdentifier(id)
-        } else {
-            Button(action: action) {
-                ZStack(alignment: .bottom) {
-                    Text(label)
-                        .font(.orbisCaption(.semibold, mono: label.count <= 5 && label.allSatisfy(\.isASCII)))
-                        .foregroundStyle(accent ? palette.accent : palette.text)
-                        .lineLimit(1)
-                        .padding(.horizontal, 11)
-                        .frame(minWidth: 44, minHeight: 44)
-                    if locked {
-                        Capsule()
-                            .fill(accent ? palette.accent : palette.text)
-                            .frame(width: 12, height: 2.5)
-                            .padding(.bottom, 3)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(NeuButtonStyle(selected: selected, radius: 8))
-            .simultaneousGesture(
-                LongPressGesture(minimumDuration: 0.36).onEnded { _ in
-                    onLongPress?()
-                }
-            )
-            .accessibilityLabel(accessibilityLabel ?? label)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityIdentifier(id)
-        }
+        RemoteDesktopStripKeyButton(
+            label: label,
+            accessibilityLabel: accessibilityLabel ?? label,
+            selected: selected,
+            locked: locked,
+            accent: accent,
+            repeatable: repeatable,
+            palette: palette,
+            darkHud: darkHudPalette(for: palette),
+            darkGlass: darkGlass,
+            compact: compact,
+            id: id,
+            onLongPress: onLongPress,
+            action: action
+        )
     }
 
     @ViewBuilder
@@ -3844,10 +3966,14 @@ private struct RemoteDesktopPcKeyCapView: View {
                                 onPress()
                                 repeatTask?.cancel()
                                 repeatTask = Task { @MainActor in
-                                    try? await Task.sleep(for: .milliseconds(400))
+                                    let initialDelay = remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 0)
+                                    try? await Task.sleep(for: .milliseconds(initialDelay))
+                                    var elapsed = initialDelay
                                     while !Task.isCancelled {
                                         onPress()
-                                        try? await Task.sleep(for: .milliseconds(45))
+                                        let stepDelay = remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: elapsed)
+                                        try? await Task.sleep(for: .milliseconds(stepDelay))
+                                        elapsed += stepDelay
                                     }
                                 }
                             }
@@ -5177,6 +5303,356 @@ private struct RemoteDesktopVoiceTouchOverlay: UIViewRepresentable {
     }
 }
 
+private struct RemoteDesktopStripKeyButton: View {
+    let label: String
+    let accessibilityLabel: String
+    let selected: Bool
+    let locked: Bool
+    let accent: Bool
+    let repeatable: Bool
+    let palette: OrbisPalette
+    let darkHud: OrbisPalette
+    let darkGlass: Bool
+    let compact: Bool
+    let id: String
+    let onLongPress: (() -> Void)?
+    let action: () -> Void
+
+    @State private var repeatTask: Task<Void, Never>?
+    @State private var repeatStartedInTouch = false
+    @State private var suppressTap = false
+    @State private var lastRepeatEndAt: Date = .distantPast
+
+    private func stopRepeat(markEnded: Bool) {
+        let wasActive = repeatStartedInTouch || repeatTask != nil
+        repeatTask?.cancel()
+        repeatTask = nil
+        repeatStartedInTouch = false
+        if markEnded && wasActive {
+            lastRepeatEndAt = Date()
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
+                suppressTap = false
+            }
+        }
+    }
+
+    private var scrollFriendlyRepeatGesture: some Gesture {
+        LongPressGesture(minimumDuration: 0.30)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .onChanged { value in
+                guard repeatable else { return }
+                if case .second(true, _) = value, !repeatStartedInTouch {
+                    repeatStartedInTouch = true
+                    suppressTap = true
+                    OrbisHaptics.selectionChanged()
+                    action()
+                    repeatTask?.cancel()
+                    repeatTask = Task { @MainActor in
+                        var elapsed = remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 0)
+                        while !Task.isCancelled {
+                            let stepDelay = remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: elapsed)
+                            try? await Task.sleep(for: .milliseconds(stepDelay))
+                            guard !Task.isCancelled else { break }
+                            elapsed += stepDelay
+                            OrbisHaptics.selectionChanged()
+                            action()
+                        }
+                    }
+                }
+            }
+            .onEnded { _ in
+                stopRepeat(markEnded: true)
+            }
+    }
+
+    private func handleTap() {
+        if suppressTap || Date().timeIntervalSince(lastRepeatEndAt) <= 0.18 {
+            suppressTap = false
+            return
+        }
+        OrbisHaptics.selectionChanged()
+        action()
+    }
+
+    var body: some View {
+        let minW: CGFloat = compact ? 34 : 44
+        let minH: CGFloat = compact ? 31 : 44
+        let hPad: CGFloat = compact ? 8 : 11
+        if darkGlass {
+            Button(action: handleTap) {
+                ZStack(alignment: .bottom) {
+                    Text(label)
+                        .font(.orbisCaption(.semibold, mono: label.count <= 5 && label.allSatisfy(\.isASCII)))
+                        .foregroundStyle(selected ? darkHud.onAccent : darkHud.text)
+                        .lineLimit(1)
+                        .padding(.horizontal, hPad)
+                        .frame(minWidth: minW, minHeight: minH)
+                    if locked {
+                        Capsule()
+                            .fill(selected ? darkHud.onAccent : darkHud.text)
+                            .frame(width: 12, height: 2.5)
+                            .padding(.bottom, 3)
+                    }
+                }
+                .background(selected ? darkHud.accent : darkHud.lift.opacity(0.76), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .simultaneousGesture(scrollFriendlyRepeatGesture)
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.36).onEnded { _ in
+                    if !repeatable {
+                        onLongPress?()
+                    }
+                }
+            )
+            .onDisappear { stopRepeat(markEnded: false) }
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier(id)
+        } else {
+            Button(action: handleTap) {
+                ZStack(alignment: .bottom) {
+                    Text(label)
+                        .font(.orbisCaption(.semibold, mono: label.count <= 5 && label.allSatisfy(\.isASCII)))
+                        .foregroundStyle(accent ? palette.accent : palette.text)
+                        .lineLimit(1)
+                        .padding(.horizontal, 11)
+                        .frame(minWidth: 44, minHeight: 44)
+                    if locked {
+                        Capsule()
+                            .fill(accent ? palette.accent : palette.text)
+                            .frame(width: 12, height: 2.5)
+                            .padding(.bottom, 3)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(NeuButtonStyle(selected: selected, radius: 8))
+            .simultaneousGesture(scrollFriendlyRepeatGesture)
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.36).onEnded { _ in
+                    if !repeatable {
+                        onLongPress?()
+                    }
+                }
+            )
+            .onDisappear { stopRepeat(markEnded: false) }
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityIdentifier(id)
+        }
+    }
+}
+
+private struct RemoteDesktopProgressiveRepeatChip: View {
+    let label: String
+    let minWidth: CGFloat
+    let minHeight: CGFloat
+    let fontSize: CGFloat
+    let cornerRadius: CGFloat
+    let highlighted: Bool
+    let accent: Bool
+    let darkHud: OrbisPalette
+    let accessibilityLabel: String
+    let id: String
+    var onPressStart: (() -> Void)? = nil
+    var onRelease: (() -> Void)? = nil
+    let onStep: () -> Void
+
+    @State private var isPressed = false
+    @State private var repeatTask: Task<Void, Never>?
+    @GestureState private var isTouching = false
+
+    private func stopRepeating(notifyRelease: Bool) {
+        let hadPress = isPressed
+        isPressed = false
+        repeatTask?.cancel()
+        repeatTask = nil
+        if notifyRelease && hadPress {
+            onRelease?()
+        }
+    }
+
+    var body: some View {
+        let bg: Color = {
+            if accent { return darkHud.accent }
+            if highlighted { return Color.white.opacity(isPressed ? 0.34 : 0.24) }
+            return Color.white.opacity(isPressed ? 0.24 : 0.13)
+        }()
+        let fg: Color = accent ? darkHud.onAccent : .white
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+
+        Text(label)
+            .font(.system(size: fontSize, weight: .semibold))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 10)
+            .frame(minWidth: minWidth, minHeight: minHeight)
+            .background(bg, in: shape)
+            .contentShape(shape)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($isTouching) { _, state, _ in state = true }
+                    .onChanged { _ in
+                        guard !isPressed else { return }
+                        isPressed = true
+                        onPressStart?()
+                        onStep()
+                        repeatTask?.cancel()
+                        repeatTask = Task { @MainActor in
+                            let initialDelay = remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: 0)
+                            try? await Task.sleep(for: .milliseconds(initialDelay))
+                            var elapsed = initialDelay
+                            while !Task.isCancelled {
+                                onStep()
+                                let stepDelay = remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: elapsed)
+                                try? await Task.sleep(for: .milliseconds(stepDelay))
+                                elapsed += stepDelay
+                            }
+                        }
+                    }
+                    .onEnded { _ in stopRepeating(notifyRelease: true) }
+            )
+            .onChange(of: isTouching) { _, down in
+                if !down { stopRepeating(notifyRelease: true) }
+            }
+            .onDisappear { stopRepeating(notifyRelease: false) }
+            .accessibilityElement()
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                onPressStart?()
+                onStep()
+                onRelease?()
+            }
+            .accessibilityIdentifier(id)
+    }
+}
+
+private struct RemoteDesktopMiniEditBarView: View {
+    let darkHud: OrbisPalette
+    @Binding var offset: CGSize
+    let maxHorizontalOffset: CGFloat
+    let maxUpwardOffset: CGFloat
+    let onStepKey: (String) -> Void
+    let onClose: () -> Void
+
+    @State private var dragStartOffset: CGSize? = nil
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Capsule()
+                .fill(Color.white.opacity(0.34))
+                .frame(width: 3.5, height: 16)
+                .frame(width: 16, height: 36)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { value in
+                            let base = dragStartOffset ?? offset
+                            if dragStartOffset == nil {
+                                dragStartOffset = offset
+                            }
+                            let nextW = min(maxHorizontalOffset, max(-maxHorizontalOffset, base.width + value.translation.width))
+                            let nextH = min(20, max(-maxUpwardOffset, base.height + value.translation.height))
+                            offset = CGSize(width: nextW, height: nextH)
+                        }
+                        .onEnded { _ in
+                            dragStartOffset = nil
+                        }
+                )
+                .accessibilityHidden(true)
+
+            RemoteDesktopProgressiveRepeatChip(
+                label: "←",
+                minWidth: 44,
+                minHeight: 38,
+                fontSize: 15,
+                cornerRadius: 11,
+                highlighted: false,
+                accent: false,
+                darkHud: darkHud,
+                accessibilityLabel: L10n.tr("光标左移"),
+                id: "remote-desktop-mini-left",
+                onStep: { onStepKey("ArrowLeft") }
+            )
+
+            RemoteDesktopProgressiveRepeatChip(
+                label: "→",
+                minWidth: 44,
+                minHeight: 38,
+                fontSize: 15,
+                cornerRadius: 11,
+                highlighted: false,
+                accent: false,
+                darkHud: darkHud,
+                accessibilityLabel: L10n.tr("光标右移"),
+                id: "remote-desktop-mini-right",
+                onStep: { onStepKey("ArrowRight") }
+            )
+
+            RemoteDesktopProgressiveRepeatChip(
+                label: "⌫",
+                minWidth: 48,
+                minHeight: 38,
+                fontSize: 15,
+                cornerRadius: 11,
+                highlighted: true,
+                accent: false,
+                darkHud: darkHud,
+                accessibilityLabel: L10n.tr("退格"),
+                id: "remote-desktop-mini-backspace",
+                onStep: { onStepKey("Backspace") }
+            )
+
+            Button {
+                onStepKey("Enter")
+            } label: {
+                Text("↵")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(darkHud.onAccent)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 46, minHeight: 38)
+                    .background(darkHud.accent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("回车"))
+            .accessibilityIdentifier("remote-desktop-mini-enter")
+
+            RoundedRectangle(cornerRadius: 1)
+                .fill(darkHud.outline.opacity(0.75))
+                .frame(width: 1, height: 20)
+                .padding(.horizontal, 1)
+                .accessibilityHidden(true)
+
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(darkHud.secondary)
+                    .frame(width: 34, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.tr("收起编辑条"))
+            .accessibilityIdentifier("remote-desktop-mini-close")
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(darkHud.base.opacity(0.94), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(darkHud.outline.opacity(0.85), lineWidth: 0.85)
+        )
+        .shadow(color: .black.opacity(0.40), radius: 12, y: 4)
+        .offset(offset)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(L10n.tr("迷你编辑条"))
+        .accessibilityIdentifier("remote-desktop-mini-edit-bar")
+    }
+}
+
 private struct RemoteDesktopVoiceCapsuleView: View {
     let darkHud: OrbisPalette
     let isActive: Bool
@@ -5186,9 +5662,13 @@ private struct RemoteDesktopVoiceCapsuleView: View {
     let liveText: String
     let receipt: RemoteDesktopVoiceUndoReceipt?
     let onHandsFreeCommit: (RemoteDesktopVoiceCommitIntent) -> Void
+    var onHandsFreeBackspaceStart: (() -> Void)? = nil
+    var onHandsFreeBackspaceStep: () -> Void = {}
     let onUndoReceipt: (RemoteDesktopVoiceUndoReceipt) -> Void
     let onAppendEnter: () -> Void
     let onCopyReceiptToHost: (RemoteDesktopVoiceUndoReceipt) -> Void
+    var onReceiptBackspaceStep: () -> Void = {}
+    var onReceiptBackspaceRelease: (() -> Void)? = nil
     let onDismissReceipt: () -> Void
 
     var body: some View {
@@ -5202,7 +5682,7 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                     .font(.orbisCaption(liveText.isEmpty ? .regular : .medium))
                     .foregroundStyle(liveText.isEmpty ? darkHud.secondary : darkHud.text)
                     .lineLimit(2)
-                    .frame(maxWidth: 240, alignment: .leading)
+                    .frame(maxWidth: 230, alignment: .leading)
 
                 if captureMode == .hold {
                     HStack(spacing: 4) {
@@ -5231,14 +5711,30 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                         ) {
                             onHandsFreeCommit(.injectAndEnter)
                         }
+                        RemoteDesktopProgressiveRepeatChip(
+                            label: "⌫",
+                            minWidth: 38,
+                            minHeight: 30,
+                            fontSize: 13,
+                            cornerRadius: 8,
+                            highlighted: true,
+                            accent: false,
+                            darkHud: darkHud,
+                            accessibilityLabel: L10n.tr("退格"),
+                            id: "remote-desktop-voice-backspace",
+                            onPressStart: onHandsFreeBackspaceStart,
+                            onStep: onHandsFreeBackspaceStep
+                        )
                     }
                 }
             } else if let receipt {
-                Text(receipt.text)
-                    .font(.orbisCaption())
-                    .foregroundStyle(darkHud.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: 160, alignment: .leading)
+                if !receipt.text.isEmpty {
+                    Text(receipt.text)
+                        .font(.orbisCaption())
+                        .foregroundStyle(darkHud.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: 150, alignment: .leading)
+                }
 
                 HStack(spacing: 5) {
                     if receipt.canBackspaceUndo {
@@ -5251,9 +5747,25 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                             onAppendEnter()
                         }
                     }
-                    capsuleChip(label: L10n.tr("写剪贴板"), id: "remote-desktop-voice-copy-pc") {
-                        onCopyReceiptToHost(receipt)
+                    if receipt.canCopyText {
+                        capsuleChip(label: L10n.tr("写剪贴板"), id: "remote-desktop-voice-copy-pc") {
+                            onCopyReceiptToHost(receipt)
+                        }
                     }
+                    RemoteDesktopProgressiveRepeatChip(
+                        label: "⌫",
+                        minWidth: 38,
+                        minHeight: 30,
+                        fontSize: 13,
+                        cornerRadius: 8,
+                        highlighted: true,
+                        accent: false,
+                        darkHud: darkHud,
+                        accessibilityLabel: L10n.tr("退格"),
+                        id: "remote-desktop-voice-receipt-backspace",
+                        onRelease: onReceiptBackspaceRelease,
+                        onStep: onReceiptBackspaceStep
+                    )
                     Button(action: onDismissReceipt) {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .bold))

@@ -350,12 +350,8 @@ struct ChatComposerView: View, Equatable {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(voiceInput.errorMessage.map { L10n.tr($0) } ?? L10n.tr(
                             voiceInput.isFinishing ? "正在整理语音" :
-                                voiceCleanupStatus ?? "正在聆听 · 结束后可编辑，不会自动发送"))
+                                voiceCleanupStatus ?? "聆听中…"))
                             .font(.orbisCaption()).foregroundStyle(voiceInput.errorMessage == nil ? p.secondary : p.error)
-                        if voiceInput.isListening || voiceInput.isFinishing {
-                            Text(L10n.tr("请勿口述密码等敏感信息"))
-                                .font(.orbisCaption()).foregroundStyle(p.secondary)
-                        }
                         if voiceCleanupCleanedDraft == currentDraft, let original = voiceCleanupRawDraft {
                             Button(L10n.tr("还原识别原文")) {
                                 setProgrammaticDraft(original)

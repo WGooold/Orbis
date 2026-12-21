@@ -620,6 +620,8 @@ internal object LocalizationCatalog {
         "允许读取文件；写入需要额外授权。" to "Allows reading files. Writes require additional authorization.",
         "先存入 Orbis" to "Save to Orbis for later",
         "先生成分模块草案确认后再开跑" to "Draft modular topology for review before running",
+        "光标右移" to "Move cursor right",
+        "光标左移" to "Move cursor left",
         "全员可问" to "Anyone",
         "全局工作模式" to "Workspace mode",
         "全屏" to "Full screen",
@@ -630,10 +632,10 @@ internal object LocalizationCatalog {
         "全部 provider" to "All providers",
         "全部 {0} 个" to "All {0}",
         "全部人工审批（推荐）" to "Always require approval (recommended)",
-        "全部工作区" to "All workspaces",
-        "全部模型" to "All models",
     )
     private fun part4(): Map<String, String> = mapOf(
+        "全部工作区" to "All workspaces",
+        "全部模型" to "All models",
         "全部模型 ({0})" to "All models ({0})",
         "全部目标" to "All targets",
         "全部磁盘" to "All drives",
@@ -782,10 +784,10 @@ internal object LocalizationCatalog {
         "前置跳过" to "Precheck skipped",
         "剩余 " to "Remaining ",
         "剩余 {0}" to "remaining {0}",
-        "剩余 {0} 秒" to "{0} seconds remaining",
-        "剩余 {0}{1}" to "{0}{1} remaining",
     )
     private fun part5(): Map<String, String> = mapOf(
+        "剩余 {0} 秒" to "{0} seconds remaining",
+        "剩余 {0}{1}" to "{0}{1} remaining",
         "剪切" to "Cut",
         "剪贴板" to "Clipboard",
         "剪贴板发送失败" to "Failed to send clipboard",
@@ -934,10 +936,10 @@ internal object LocalizationCatalog {
         "取消草案" to "Cancel draft",
         "取消请求" to "Cancel request",
         "取消跟踪" to "Stop tracking",
-        "取消配对" to "Unpair",
-        "取消配对 {0}" to "Unpair {0}",
     )
     private fun part6(): Map<String, String> = mapOf(
+        "取消配对" to "Unpair",
+        "取消配对 {0}" to "Unpair {0}",
         "取消配对 {0}？" to "Unpair {0}?",
         "取消配对「{0}」" to "Unpair “{0}”",
         "取消配对这台电脑？" to "Unpair this computer?",
@@ -1086,10 +1088,10 @@ internal object LocalizationCatalog {
         "均衡" to "Medium",
         "基于官方企微智能机器人长连接，支持通过官方微信插件在个人微信互通。" to "Powered by official WeCom Smart Bot long connection, supporting personal WeChat interop via the official WeChat plugin.",
         "基于这张图的效果生成对应的深色模式版本" to "Create a dark-mode counterpart based on this image",
-        "填写其他答案" to "Enter another answer",
-        "填写回答" to "Enter your answer",
     )
     private fun part7(): Map<String, String> = mapOf(
+        "填写其他答案" to "Enter another answer",
+        "填写回答" to "Enter your answer",
         "处理中" to "Working",
         "处理中…" to "Processing…",
         "复制" to "Copy",
@@ -1238,10 +1240,10 @@ internal object LocalizationCatalog {
         "工作区写入" to "Workspace write",
         "工作区可写" to "Workspace write",
         "工作台" to "Workbench",
-        "工作台 {0} 项待确认" to "Workbench · {0} awaiting confirmation",
-        "工作台 任务 {0} 项" to "Workbench · {0} tasks",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "工作台 {0} 项待确认" to "Workbench · {0} awaiting confirmation",
+        "工作台 任务 {0} 项" to "Workbench · {0} tasks",
         "工作台 任务 {0} 项 跟踪 {1} 项" to "Workbench · {0} tasks · {1} tracked",
         "工作台 协作组 {0} 个 任务 {1} 项" to "Workbench · {0} groups · {1} tasks",
         "工作台 跟踪 {0} 项" to "Workbench · {0} tracked",
@@ -1390,10 +1392,10 @@ internal object LocalizationCatalog {
         "已连接" to "Connected",
         "已送入上下文" to "Added to context",
         "已送达" to "Delivered",
-        "已选" to "Selected",
-        "已选 {0} 个" to "{0} selected",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "已选" to "Selected",
+        "已选 {0} 个" to "{0} selected",
         "已选 {0} 项" to "{0} selected",
         "已选 {0}/{1} 个模型" to "Selected {0}/{1} models",
         "已选当前目录" to "Current folder selected",
@@ -1542,10 +1544,10 @@ internal object LocalizationCatalog {
         "思考中…" to "Thinking…",
         "思考深度" to "Reasoning depth",
         "思考级别" to "Reasoning level",
-        "思考过程" to "Reasoning",
-        "急停" to "Stop",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "思考过程" to "Reasoning",
+        "急停" to "Stop",
         "急停协作组" to "Stop Group",
         "总管" to "Bot",
         "总管单流与活态工作台" to "Single stream and live workbench",
@@ -1694,10 +1696,10 @@ internal object LocalizationCatalog {
         "操作交由我批" to "Manual approval",
         "操作尚未确认，请刷新查看电脑端状态。" to "Operation is unconfirmed. Refresh to check the computer's state.",
         "操作未完成" to "Action incomplete",
-        "操作未完成，请稍后重试" to "Operation did not complete. Try again shortly.",
-        "操作未完成，请重试" to "The action did not complete. Try again.",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "操作未完成，请稍后重试" to "Operation did not complete. Try again shortly.",
+        "操作未完成，请重试" to "The action did not complete. Try again.",
         "操作未送达，请连接后重试。" to "Operation was not delivered. Connect and try again.",
         "操作超时，请刷新以确认实际状态" to "Operation timed out. Refresh to check its actual state.",
         "操控" to "Control",
@@ -1724,6 +1726,7 @@ internal object LocalizationCatalog {
         "收起新会话" to "Close new session draft",
         "收起目录" to "Collapse folder",
         "收起细节" to "Hide details",
+        "收起编辑条" to "Close edit bar",
         "收起较早会话" to "Hide earlier sessions",
         "收起这个分支" to "Collapse this branch",
         "收起键盘" to "Dismiss keyboard",
@@ -1845,11 +1848,11 @@ internal object LocalizationCatalog {
         "显示名称（可选）" to "Display name (optional)",
         "显示工具与细节" to "Show tools and details",
         "显示工具栏" to "Show toolbar",
+    )
+    private fun part12(): Map<String, String> = mapOf(
         "显示工具调用输出" to "Show tool call output",
         "显示投影版本不匹配（Host：{0}），请更新 App" to "Presentation version mismatch (Host: {0}). Update the app.",
         "显示更多工具（剩余 {0} 项）" to "Show more tools ({0} remaining)",
-    )
-    private fun part12(): Map<String, String> = mapOf(
         "显示桌面" to "Show desktop",
         "显示电脑全部会话列表 按单个会话直连交互与通知" to "Shows all computer sessions with per-session interaction and notifications",
         "显示自带" to "Show built-ins",
@@ -1997,11 +2000,11 @@ internal object LocalizationCatalog {
         "本轮耗时" to "Turn duration",
         "本轮耗时 %.1f 秒" to "Turn duration %.1f s",
         "权限" to "Permissions",
+    )
+    private fun part13(): Map<String, String> = mapOf(
         "权限与自动化" to "Permissions & automation",
         "权限模式" to "Permission mode",
         "权限设置尚未确认，请稍后重试" to "Permissions are unconfirmed. Try again shortly.",
-    )
-    private fun part13(): Map<String, String> = mapOf(
         "权限设置未发送：中继服务器当前离线" to "Permission update not sent: relay is offline",
         "权限设置未发送：当前离线" to "Permission settings not sent: offline",
         "权限设置正在保存，请稍后重试" to "Permission settings are being saved. Try again shortly.",
@@ -2149,11 +2152,11 @@ internal object LocalizationCatalog {
         "正在校验" to "Verifying",
         "正在校验安装包…" to "Verifying installer…",
         "正在核对子任务状态，以下为最后已知信息" to "Checking subtask status. Showing the last known information.",
+    )
+    private fun part14(): Map<String, String> = mapOf(
         "正在检查…" to "Checking…",
         "正在检查更新…" to "Checking for updates…",
         "正在测试连接..." to "Testing connection...",
-    )
-    private fun part14(): Map<String, String> = mapOf(
         "正在确认配置…" to "Confirming configuration…",
         "正在等待电脑连接：请确认电脑上的 Orbis Host 已打开，APP 会自动重连" to "Waiting for the computer. Make sure Orbis Host is running. The app will reconnect automatically.",
         "正在统计文件变化" to "Checking file changes",
@@ -2301,11 +2304,11 @@ internal object LocalizationCatalog {
         "清单里没有这个领域" to "This domain is absent from the list",
         "清晰" to "Sharp",
         "清理 {0} 个孤儿进程？" to "Clean up {0} orphan processes?",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "清理孤儿" to "Clean Orphans",
         "清理已完成" to "Clear finished",
         "清理已完成任务" to "Clear finished tasks",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "清空" to "Clear",
         "清空已读并继续" to "Clear loaded content and continue",
         "清除" to "Clear",
@@ -2453,11 +2456,11 @@ internal object LocalizationCatalog {
         "目录读取超时，请重试" to "Folder read timed out. Try again.",
         "目录读取超时，请重试。" to "Folder read timed out. Try again.",
         "目标 Agent 配置目录尚未初始化" to "The target Agent configuration directory is not initialized yet.",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "目标技能目录存在未托管同名内容" to "An unmanaged item with the same name exists in the target Skill directory.",
         "目标技能目录被非托管内容占用" to "The target Skill directory is occupied by unmanaged content.",
         "目标电脑已变更、未连接或正在创建会话，请返回目录重试" to "Target computer changed, disconnected or is creating a session. Return to folders and try again.",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "目标电脑或供应商列表已变化，请刷新后重试" to "Target computer or provider list changed. Refresh and try again.",
         "目标电脑或供应商列表已变化，请刷新确认结果" to "Target computer or provider list changed. Refresh to check the result.",
         "目标路径冲突" to "Target path conflict.",
@@ -2605,11 +2608,11 @@ internal object LocalizationCatalog {
         "缺席没有给原因，不能当成 0 条" to "No reason for absence; cannot assume zero records",
         "缺席没有给原因，不能当成完整目录" to "No reason for absence; cannot assume a complete catalog",
         "缺席没有给原因，不能当成没有切换" to "No reason for absence; cannot assume no pending switch",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "网易 126" to "NetEase 126 Mail",
         "网易 163" to "NetEase 163 Mail",
         "网格" to "Grid",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "网络访问" to "Network access",
         "网络：允许联网。" to "Network: access allowed.",
         "网络：受限；是否能申请放行取决于审批策略。" to "Network: restricted. Whether access can be requested depends on the approval policy.",
@@ -2757,11 +2760,11 @@ internal object LocalizationCatalog {
         "请求范围不可读取。" to "Requested range is unreadable.",
         "请确认电脑上的配对窗口还开着，再扫一次二维码" to "Make sure the pairing window is open on the computer, then scan again",
         "请立即复制保存，关闭后将不再明文显示。" to "Copy and save this now. It won't be shown in plaintext again after closing.",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "请立即复制并保存该 Webhook 签名密钥，关闭后将不再显示。" to "Copy and save this Webhook signing secret now. It won't be shown again after closing.",
         "请输入 {0}–{1} 个字符" to "Enter {0}–{1} characters",
         "请选择 {0}–{1} 项" to "Select {0}–{1} items",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "请选择新的导出文件路径。" to "Choose a new export file path.",
         "请选择电脑上存在的绝对工作目录" to "Select an existing working directory on the computer.",
         "请重试" to "Try again",
@@ -2909,11 +2912,11 @@ internal object LocalizationCatalog {
         "进程" to "Processes",
         "进行中" to "In progress",
         "进行中 {0} 项" to "{0} in progress",
+    )
+    private fun part19(): Map<String, String> = mapOf(
         "进行中与协作" to "Active & collaboration",
         "进行中与已跟踪" to "In progress & tracked",
         "远程" to "Remote",
-    )
-    private fun part19(): Map<String, String> = mapOf(
         "远程交互" to "Remote interaction",
         "远程桌面" to "Remote desktop",
         "远程桌面已停止" to "Remote desktop stopped",
@@ -2959,6 +2962,7 @@ internal object LocalizationCatalog {
         "连接错误" to "Connection error",
         "连接：{0}" to "Connection: {0}",
         "连续失败已自动暂停" to "Paused after repeated failures",
+        "迷你编辑条" to "Mini edit bar",
         "退出 Codex（关闭电脑上的 TUI 窗口）" to "Quit Codex (close the TUI window on the computer)",
         "退出 {0} 个手机视图？" to "Leave {0} mobile views?",
         "退出全屏" to "Exit full screen",
@@ -3060,12 +3064,12 @@ internal object LocalizationCatalog {
         "重置 " to "Resets ",
         "重置 {0}" to "Resets {0}",
         "重置倒计时 {0}" to "Reset in {0}",
+    )
+    private fun part20(): Map<String, String> = mapOf(
         "重置时间：" to "Resets at: ",
         "重置缩放" to "Reset zoom",
         "重试" to "Retry",
         "重试上传" to "Retry upload",
-    )
-    private fun part20(): Map<String, String> = mapOf(
         "重试历史加载" to "Retry history load",
         "重试工具清单" to "Retry tool inventory",
         "重试读取" to "Retry loading",

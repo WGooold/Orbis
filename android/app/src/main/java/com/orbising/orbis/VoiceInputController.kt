@@ -241,6 +241,35 @@ internal fun countRemoteDesktopGraphemeBackspaces(text: String): Int {
     return count
 }
 
+internal fun dropLastRemoteDesktopGrapheme(text: String): String {
+    val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+    if (normalized.isEmpty()) return ""
+    val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+    iterator.setText(normalized)
+    val end = iterator.last()
+    if (end <= 0) return ""
+    val prev = iterator.previous()
+    if (prev == BreakIterator.DONE || prev <= 0) return ""
+    return normalized.substring(0, prev)
+}
+
+/**
+ * Two-stage progressive key-repeat cadence for Remote Desktop zero-keyboard editing:
+ * - 0ms: 300ms initial dead-zone guard against accidental edge brushes
+ * - <1300ms: 95ms single-character cadence trackable across network frame latency
+ * - >=1300ms: 40ms accelerated sweep stopping immediately on finger release
+ */
+internal fun remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: Long): Long = when {
+    holdElapsedMs <= 0L -> 300L
+    holdElapsedMs < 1300L -> 95L
+    else -> 40L
+}
+
+internal data class RemoteDesktopVoiceBackspaceOutcome(
+    val deleted: Boolean,
+    val consumedActivePartial: Boolean,
+)
+
 internal class RemoteDesktopVoiceSegmentAccumulator {
     private val committed = ArrayList<String>()
     var livePartial: String = ""
@@ -277,6 +306,21 @@ internal class RemoteDesktopVoiceSegmentAccumulator {
         return true
     }
 
+    fun deleteLastGrapheme(): RemoteDesktopVoiceBackspaceOutcome {
+        val hadActivePartial = livePartial.isNotEmpty()
+        val current = cleanedTranscript
+        if (current.isEmpty()) {
+            reset()
+            return RemoteDesktopVoiceBackspaceOutcome(deleted = false, consumedActivePartial = false)
+        }
+        val remaining = dropLastRemoteDesktopGrapheme(current)
+        reset()
+        if (remaining.isNotEmpty()) {
+            committed.add(remaining)
+        }
+        return RemoteDesktopVoiceBackspaceOutcome(deleted = true, consumedActivePartial = hadActivePartial)
+    }
+
     fun reset() {
         committed.clear()
         livePartial = ""
@@ -293,6 +337,18 @@ internal data class RemoteDesktopVoiceUndoReceipt(
 
     val canAppendEnter: Boolean
         get() = !enterAppended
+
+    val canCopyText: Boolean
+        get() = text.isNotEmpty()
+
+    fun applyingManualBackspace(): RemoteDesktopVoiceUndoReceipt {
+        if (enterAppended || backspaceCount <= 0) return this
+        val trimmed = dropLastRemoteDesktopGrapheme(text)
+        return copy(
+            text = trimmed,
+            backspaceCount = (backspaceCount - 1).coerceAtLeast(0),
+        )
+    }
 
     companion object {
         fun create(injectedText: String, enterAppended: Boolean): RemoteDesktopVoiceUndoReceipt? {
@@ -375,6 +431,17 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
             captureMode = RemoteDesktopVoiceCaptureMode.HandsFree
             holdIntent = RemoteDesktopVoiceCommitIntent.Inject
         }
+    }
+
+    fun backspaceLiveTranscript(): Boolean {
+        if (phase != VoiceCapturePhase.Listening) return false
+        val outcome = accumulator.deleteLastGrapheme()
+        liveDisplayText = accumulator.cleanedTranscript
+        if (outcome.deleted && outcome.consumedActivePartial) {
+            destroyRecognizer()
+            scheduleNextSegment(15L)
+        }
+        return outcome.deleted
     }
 
     fun updateHoldDrag(dx: Float, dy: Float, anchor: RemoteDesktopVoiceAnchor): Boolean {
@@ -498,7 +565,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
     override fun onPartialResults(partialResults: Bundle?) {
-        if (phase == VoiceCapturePhase.Idle) return
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
         val candidate = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
         if (candidate.isNotBlank()) {
@@ -508,7 +575,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     }
 
     override fun onResults(results: Bundle?) {
-        if (phase == VoiceCapturePhase.Idle) return
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
         val segment = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.takeIf(String::isNotBlank)
         val added = accumulator.commitSegment(segment)
@@ -532,7 +599,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     }
 
     override fun onError(error: Int) {
-        if (phase == VoiceCapturePhase.Idle) return
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
         val added = accumulator.commitSegment()
         liveDisplayText = accumulator.cleanedTranscript
 
