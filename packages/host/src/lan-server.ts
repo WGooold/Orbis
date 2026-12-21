@@ -174,18 +174,46 @@ export class HostLanServer {
   }
 }
 
-/** 本机能被局域网访问到的 IPv4 地址。回环与 APIPA 不算——它们到不了手机。 */
+function isExcludedFromLocalLanEndpoints(ifaceName: string, address: string): boolean {
+  const lower = ifaceName.trim().toLowerCase();
+  if (
+    lower === "meta" ||
+    lower.includes("mihomo") ||
+    lower.includes("clash") ||
+    lower.includes("sing-box") ||
+    lower.includes("singbox") ||
+    lower.includes("surge") ||
+    lower.includes("tailscale") ||
+    lower.includes("zerotier") ||
+    lower.startsWith("zt")
+  ) {
+    return true;
+  }
+  const parts = address.split(".");
+  if (parts.length !== 4) return true;
+  const a = Number(parts[0]);
+  const b = Number(parts[1]);
+  if (a === 169 && b === 254) return true; // APIPA link-local
+  if (a === 198 && (b === 18 || b === 19)) return true; // Clash/Mihomo Fake-IP proxy TUN
+  if (a === 172 && b === 19 && parts[2] === "0" && (lower.startsWith("tun") || lower.startsWith("utun") || lower.includes("wintun"))) {
+    return true; // Sing-box / Clash default point-to-point TUN
+  }
+  if (a === 100 && b >= 64 && b <= 127) return true; // Tailscale / CGNAT overlay (handled by P2P, not local LAN)
+  return false;
+}
+
+/** 本机能被局域网访问到的 IPv4 地址。回环、APIPA、代理 Fake-IP TUN 与 Tailscale CGNAT 隧道不算。 */
 export function localLanEndpoints(
   port: number,
   interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces(),
 ): PairingQrLanEndpoint[] {
   const seen = new Set<string>();
   const endpoints: PairingQrLanEndpoint[] = [];
-  for (const entries of Object.values(interfaces)) {
+  for (const [ifaceName, entries] of Object.entries(interfaces)) {
     for (const entry of entries ?? []) {
       if (entry.internal) continue;
       if (entry.family !== "IPv4") continue;
-      if (entry.address.startsWith("169.254.")) continue;
+      if (isExcludedFromLocalLanEndpoints(ifaceName, entry.address)) continue;
       if (seen.has(entry.address)) continue;
       seen.add(entry.address);
       endpoints.push({ host: entry.address, port });

@@ -379,14 +379,22 @@ internal fun RemoteApp(
     val botTabAvailable = effectiveBotMode
     val actionHaptic = rememberActionHaptic()
     val modelLifecycle = LocalLifecycleOwner.current
-    DisposableEffect(model, modelLifecycle) {
+    val lifecycleHostActivity = remember(appContext) { appContext.findHostActivity() }
+    DisposableEffect(model, modelLifecycle, lifecycleHostActivity) {
         model.setFeedbackVisible(modelLifecycle.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_START) model.setFeedbackVisible(true)
-            if (event == Lifecycle.Event.ON_STOP) model.setFeedbackVisible(false)
+            if (event == Lifecycle.Event.ON_STOP && lifecycleHostActivity?.isChangingConfigurations != true) {
+                model.setFeedbackVisible(false)
+            }
         }
         modelLifecycle.lifecycle.addObserver(observer)
-        onDispose { modelLifecycle.lifecycle.removeObserver(observer); model.setFeedbackVisible(false) }
+        onDispose {
+            modelLifecycle.lifecycle.removeObserver(observer)
+            if (lifecycleHostActivity?.isChangingConfigurations != true) {
+                model.setFeedbackVisible(false)
+            }
+        }
     }
     LaunchedEffect(model, modelLifecycle) {
         modelLifecycle.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -609,6 +617,8 @@ internal fun RemoteApp(
     // 会话列表既是默认页，也是聊天页右滑返回时露出的底层页面，因此抽成一处复用。
     val homeState = (homeUi?.state ?: state).copy(
         supportsRemoteDesktop = state.supportsRemoteDesktop,
+        desktopCapabilitiesConfirmed = state.desktopCapabilitiesConfirmed,
+        lastConfirmedRemoteDesktop = state.lastConfirmedRemoteDesktop,
         supportsHostBot = state.supportsHostBot,
         supportsHostBotConnectors = state.supportsHostBotConnectors,
         supportsHostBotSchedules = state.supportsHostBotSchedules,
@@ -1795,7 +1805,7 @@ internal fun RuntimeListScreen(
                     actions = {
                         SelectionToolbar(selecting = selecting, contentAlignment = Alignment.CenterEnd, normal = {
                             ExternalImportButton(importCount, onOpenImports)
-                            if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                            if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                                 NeumorphIconButton(
                                     onClick = onOpenRemoteDesktop,
                                     icon = OrbisSymbols.RemoteDesktop,
@@ -1914,7 +1924,7 @@ internal fun RuntimeListScreen(
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Spacer(Modifier.height(14.dp))
                                 Text(L10n.tr("暂无在线会话"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                                if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                                if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                                     Spacer(Modifier.height(16.dp))
                                     NeumorphActionButton(
                                         onClick = onOpenRemoteDesktop,
@@ -3299,7 +3309,7 @@ internal fun ChatScreen(
                     )
                 },
                 actions = {
-                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                    if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                         val chatFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
                         NeumorphIconButton(
                             onClick = {

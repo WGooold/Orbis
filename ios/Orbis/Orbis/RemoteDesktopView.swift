@@ -195,6 +195,16 @@ private struct RemoteDesktopSessionContent: View {
 
     private var connected: Bool { previewMode || store.connection == .secured }
     private var desktopSupported: Bool { previewMode || store.supportsRemoteDesktop }
+    private var isConnectingOrNegotiating: Bool {
+        guard !previewMode else { return false }
+        if store.connection == .connecting || store.connection == .online {
+            return true
+        }
+        if store.connection == .secured && !store.desktopCapabilitiesConfirmed && store.lastConfirmedRemoteDesktop != false {
+            return true
+        }
+        return false
+    }
     private var platform: String { desktop.stateSnapshot?.platform ?? "darwin" }
     private var hostTitle: String {
         if let displays = desktop.stateSnapshot?.displays, displays.count > 1, let active = desktop.activeDisplay {
@@ -318,6 +328,9 @@ private struct RemoteDesktopSessionContent: View {
             }
         }
         .onAppear {
+            if !previewMode {
+                desktop.setScreenMounted(true)
+            }
             if immersiveRequested && !previewMode && !isPadDevice {
                 requestOrientation(.landscape)
             }
@@ -364,6 +377,7 @@ private struct RemoteDesktopSessionContent: View {
         }
         .orbisTaskAfterArrival(id: "\(previewMode)|\(store.selectedHostId ?? "")|\(connected)|\(desktopSupported)|\(scenePhase == .active)") {
             guard !previewMode else { return }
+            desktop.setScreenMounted(scenePhase == .active)
             guard connected, desktopSupported, scenePhase == .active else { return }
             desktop.readState()
             if desktop.activeSessionId == nil && desktop.endedReason == nil {
@@ -600,11 +614,7 @@ private struct RemoteDesktopSessionContent: View {
                 .accessibilityIdentifier("remote-desktop-back")
 
             // Unified Host / Display & Live Transport Pill
-            let compactPath: String = {
-                if desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P { return "P2P" }
-                if store.activePath == "lan" { return "LAN" }
-                return "Relay"
-            }()
+            let compactPath = desktop.routeLabel(activePath: store.activePath)
             let isFastPath = desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P || store.activePath == "lan"
             let dotTone = !connected ? palette.faint : (desktop.isStreaming ? (isFastPath ? palette.success : palette.accent) : palette.warning)
 
@@ -693,11 +703,7 @@ private struct RemoteDesktopSessionContent: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                 } else {
                     Button(action: revealHud) {
-                        let compactPath: String = {
-                            if desktop.udpDirectActive || desktop.stateSnapshot?.transportMode == .udpP2P { return "P2P" }
-                            if store.activePath == "lan" { return "LAN" }
-                            return "Relay"
-                        }()
+                        let compactPath = desktop.routeLabel(activePath: store.activePath)
                         HStack(spacing: 6) {
                             OrbisStatusDot(
                                 tone: desktop.isStreaming ? darkHud.success : darkHud.warning,
@@ -1704,7 +1710,8 @@ private struct RemoteDesktopSessionContent: View {
     private func canvasArea(palette: OrbisPalette, isImmersive: Bool) -> some View {
         let cornerRadius: CGFloat = isImmersive ? 0 : 20
         let darkHud = darkHudPalette(for: palette)
-        let isBlockedEmpty = !connected || !desktopSupported || desktop.stateSnapshot?.policy.enabled == false
+        let awaitingConnectionOrNegotiation = (!connected || !desktopSupported) && (isConnectingOrNegotiating || desktop.isStarting)
+        let isBlockedEmpty = (!awaitingConnectionOrNegotiation && (!connected || !desktopSupported)) || desktop.stateSnapshot?.policy.enabled == false
 
         ZStack {
             if isBlockedEmpty && !isImmersive {
@@ -1716,8 +1723,31 @@ private struct RemoteDesktopSessionContent: View {
                     .fill(darkHud.base)
             }
 
-            if !connected {
-                OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("电脑尚未连接"))
+            if awaitingConnectionOrNegotiation {
+                VStack(spacing: 14) {
+                    ProgressView()
+                        .tint(darkHud.text.opacity(0.88))
+                        .scaleEffect(1.08)
+                    VStack(spacing: 4) {
+                        Text(hostTitle)
+                            .font(.orbisLabel(.semibold))
+                            .foregroundStyle(darkHud.text)
+                        Text(L10n.tr("正在连接远程桌面…"))
+                            .font(.orbisCaption())
+                            .foregroundStyle(darkHud.secondary)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .background(darkHud.lift.opacity(0.65), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(darkHud.outline.opacity(0.75), lineWidth: 0.75))
+            } else if !connected {
+                VStack(spacing: 14) {
+                    OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("电脑尚未连接"))
+                    OrbisTextButton(title: L10n.tr("重新连接"), symbol: "arrow.clockwise") {
+                        store.refresh()
+                    }
+                }
             } else if !desktopSupported {
                 OrbisEmptyState(symbol: "desktopcomputer.trianglebadge.exclamationmark", title: L10n.tr("电脑端暂不支持远程桌面"))
             } else if desktop.stateSnapshot?.policy.enabled == false {

@@ -490,10 +490,9 @@ private struct BotChatMenu: View {
                     onOpenSettings()
                 }
             ]
-            if store.supportsRemoteDesktop, let onRemoteDesktop {
+            if store.canOpenRemoteDesktop, let onRemoteDesktop {
                 items.append(OrbisMenuItem(title: L10n.tr("远程桌面"), symbol: "desktopcomputer",
-                                           disabled: !secured, identifier: "orbis-bot-remote-desktop-menu") {
-                    guard secured else { return }
+                                           identifier: "orbis-bot-remote-desktop-menu") {
                     onRemoteDesktop()
                 })
             }
@@ -771,9 +770,8 @@ struct OrbisBotTopBar: View {
         } trailing: {
             let liveActions = runtime.flatMap { store.chatScreens.actions.runtimeId == $0.runtimeId ? store.chatScreens.actions : nil }
             HStack(spacing: 6) {
-                if store.supportsRemoteDesktop, let onRemoteDesktop {
+                if store.canOpenRemoteDesktop, let onRemoteDesktop {
                     OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面"), action: onRemoteDesktop)
-                        .disabled(store.connection != .secured)
                         .accessibilityIdentifier("orbis-bot-remote-desktop")
                 }
                 ZStack(alignment: .topTrailing) {
@@ -1765,9 +1763,8 @@ struct OrbisBotLiveWorkbench: View {
             }
         } trailing: {
             OrbisSelectionToolbar(selecting: selecting) { _ in
-                if store.supportsRemoteDesktop, let onRemoteDesktop {
+                if store.canOpenRemoteDesktop, let onRemoteDesktop {
                     OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面"), action: onRemoteDesktop)
-                        .disabled(store.connection != .secured)
                         .accessibilityIdentifier("orbis-bot-workbench-remote-desktop")
                 } else {
                     EmptyView()
@@ -3241,7 +3238,7 @@ struct OrbisBotDrawerView: View {
                 )
                 .accessibilityIdentifier("orbis-bot-drawer-sessions")
 
-                if store.supportsRemoteDesktop, let onOpenRemoteDesktop {
+                if store.canOpenRemoteDesktop, let onOpenRemoteDesktop {
                     Button {
                         OrbisHaptics.selectionChanged()
                         onOpenRemoteDesktop()
@@ -3813,7 +3810,7 @@ struct OrbisBotWorkspaceView: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     let chipHeight: CGFloat = 38
-                                    if store.supportsRemoteDesktop, let onRemoteDesktop {
+                                    if store.canOpenRemoteDesktop, let onRemoteDesktop {
                                         Button {
                                             OrbisHaptics.selectionChanged()
                                             onRemoteDesktop()

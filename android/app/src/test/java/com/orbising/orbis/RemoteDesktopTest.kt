@@ -1658,6 +1658,164 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun coldStartEntryBackgroundStopEchoAndFeatureNegotiationAutoHeal() = kotlinx.coroutines.runBlocking {
+        // 1. Cold-start entry visibility & smooth negotiating blocker suppression
+        val coldState = RemoteState()
+        assertFalse(coldState.supportsRemoteDesktop)
+        assertTrue("Cold start before device.ready should expose Remote Desktop entry", coldState.canOpenRemoteDesktop)
+        val confirmedModern = coldState.copy(
+            supportsRemoteDesktop = true,
+            desktopCapabilitiesConfirmed = true,
+            lastConfirmedRemoteDesktop = true,
+        )
+        assertTrue(confirmedModern.canOpenRemoteDesktop)
+        val reconnectingModern = confirmedModern.markReconnecting()
+        assertFalse(reconnectingModern.supportsRemoteDesktop)
+        assertTrue("Reconnecting modern host should keep entry visible", reconnectingModern.canOpenRemoteDesktop)
+        val confirmedLegacy = coldState.copy(
+            supportsRemoteDesktop = false,
+            desktopCapabilitiesConfirmed = true,
+            lastConfirmedRemoteDesktop = false,
+        )
+        assertFalse("Confirmed legacy host without host.desktop.v1 must hide entry", confirmedLegacy.canOpenRemoteDesktop)
+
+        assertNull(
+            "While handshake or feature negotiation is in progress, do not flash an error card",
+            resolveRemoteDesktopBlocker(
+                connected = false,
+                supported = false,
+                negotiating = true,
+                ui = RemoteDesktopUiState(),
+            ),
+        )
+        assertNotNull(
+            resolveRemoteDesktopBlocker(
+                connected = true,
+                supported = false,
+                negotiating = false,
+                ui = RemoteDesktopUiState(),
+            ),
+        )
+
+        // 2. Background -> foreground stop echo guard + fresh surfaceEpoch + agent_feature_required self-healing
+        val sent = java.util.Collections.synchronizedList(ArrayList<JsonObject>())
+        val ready = java.util.concurrent.atomic.AtomicBoolean(true)
+        val renegotiations = java.util.concurrent.atomic.AtomicInteger(0)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val controller = RemoteDesktopController(
+            scope = scope,
+            hostId = "host-heal",
+            sendControl = { msg ->
+                sent.add(msg)
+                true
+            },
+            isReady = { ready.get() },
+            onRequestFeatureRenegotiation = {
+                renegotiations.incrementAndGet()
+                ready.set(true)
+            },
+        )
+        try {
+            controller.onScreenStarted()
+            val firstSid = controller.uiState.value.sessionId!!
+            val initialEpoch = controller.uiState.value.surfaceEpoch
+            val firstStartDeadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < firstStartDeadline &&
+                sent.none { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            ) {
+                kotlinx.coroutines.delay(25L)
+            }
+            val firstStartMsg = sent.first { it["type"]?.jsonPrimitive?.content == "host.desktop.start" }
+            val firstStartReqId = firstStartMsg["requestId"]!!.jsonPrimitive.content
+
+            // Simulate racing path switch returning `agent_feature_required` on start:
+            ready.set(false)
+            assertTrue(
+                controller.consumeControlMessage(
+                    buildJsonObject {
+                        put("type", "protocol.error")
+                        put("protocolVersion", PROTOCOL_VERSION)
+                        put("requestId", firstStartReqId)
+                        put("code", "agent_feature_required")
+                        put("message", "当前客户端未协商此 Agent 功能")
+                    },
+                ),
+            )
+            assertEquals(1, renegotiations.get())
+            assertNull("Self-heal must not surface unnegotiated error to user", controller.uiState.value.error)
+            assertTrue("Screen remains in smooth connecting state while auto-retrying", controller.uiState.value.connecting)
+
+            // Wait for automatic retry to issue a fresh `host.desktop.start` without exiting/re-opening!
+            val retryDeadline = System.currentTimeMillis() + 2_500L
+            while (System.currentTimeMillis() < retryDeadline &&
+                sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" } < 2
+            ) {
+                kotlinx.coroutines.delay(30L)
+            }
+            assertEquals(2, sent.count { it["type"]?.jsonPrimitive?.content == "host.desktop.start" })
+            val healedSid = controller.uiState.value.sessionId
+            assertNotNull("Controller must establish a fresh session automatically", healedSid)
+            assertTrue(healedSid != firstSid)
+
+            // Simulate switching to background (`onScreenStopped`) and late Host `host.desktop.ended(reason="stopped")` echo
+            controller.onScreenStopped()
+            controller.consumeControlMessage(
+                buildJsonObject {
+                    put("type", "host.desktop.ended")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                    put("sessionId", healedSid!!)
+                    put("reason", "stopped")
+                },
+            )
+            assertNull(
+                "Late stopped echo from our own background pause must not wedge endedReason",
+                controller.uiState.value.endedReason,
+            )
+
+            // Returning to foreground (`onScreenStarted`) immediately resumes with a bumped surfaceEpoch!
+            controller.onScreenStarted()
+            assertNotNull(controller.uiState.value.sessionId)
+            assertTrue(controller.uiState.value.surfaceEpoch > initialEpoch)
+        } finally {
+            controller.close()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun physicalLanUdpPeerAndPathBadgeClassificationDistinguishesLanFromWanAndOverlayP2p() {
+        assertTrue(isPhysicalLanUdpPeer("192.168.1.111"))
+        assertTrue(isPhysicalLanUdpPeer("10.12.34.56"))
+        assertTrue(isPhysicalLanUdpPeer("172.16.0.10"))
+        assertTrue(isPhysicalLanUdpPeer("127.0.0.1"))
+        assertTrue(isPhysicalLanUdpPeer("::1"))
+        assertTrue(isPhysicalLanUdpPeer("fe80::1b2a:91b5:6a2:d324%wlan0"))
+
+        // Overlay VPN / Fake-IP / WAN endpoints are NOT local LAN
+        assertFalse(isPhysicalLanUdpPeer("100.86.157.85"))
+        assertFalse(isPhysicalLanUdpPeer("fd7a:115c:a1e0::3829:9d56"))
+        assertFalse(isPhysicalLanUdpPeer("198.18.0.1"))
+        assertFalse(isPhysicalLanUdpPeer("171.213.183.8"))
+        assertFalse(isPhysicalLanUdpPeer("240c:c983:5:174::1001"))
+        assertFalse(isPhysicalLanUdpPeer("192.168.1.111", viaOverlaySocket = true))
+
+        // Badge label matrix:
+        // 1. Local Wi-Fi UDP direct -> LAN
+        assertEquals("LAN", resolveRemoteDesktopPathLabel(isUdpTransport = true, udpPeerIsLan = true, devicePath = "lan"))
+        assertEquals("LAN", resolveRemoteDesktopPathLabel(isUdpTransport = true, udpPeerIsLan = true, devicePath = "relay"))
+        // 2. Cross-network WAN / IPv6 / Tailscale UDP direct -> P2P
+        assertEquals("P2P", resolveRemoteDesktopPathLabel(isUdpTransport = true, udpPeerIsLan = false, devicePath = "relay"))
+        assertEquals("P2P", resolveRemoteDesktopPathLabel(isUdpTransport = true, udpPeerIsLan = false, devicePath = "lan"))
+        // 3. TCP E2EE over LAN -> LAN
+        assertEquals("LAN", resolveRemoteDesktopPathLabel(isUdpTransport = false, udpPeerIsLan = false, devicePath = "lan"))
+        // 4. Session KCP P2P fallback -> P2P
+        assertEquals("P2P", resolveRemoteDesktopPathLabel(isUdpTransport = false, udpPeerIsLan = false, devicePath = "p2p"))
+        // 5. Relay E2EE fallback -> Relay
+        assertEquals("Relay", resolveRemoteDesktopPathLabel(isUdpTransport = false, udpPeerIsLan = false, devicePath = "relay"))
+        assertEquals("Relay", resolveRemoteDesktopPathLabel(isUdpTransport = false, udpPeerIsLan = false, devicePath = null))
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

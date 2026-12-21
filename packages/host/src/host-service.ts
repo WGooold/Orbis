@@ -8041,14 +8041,20 @@ export class HostService {
     // Features belong to the App process on the other end; a new handshake may be a different (older) build.
     const previousView = this.#agentView(deviceId);
     const previousUnifiedCodex = this.#unifiedCodex(deviceId);
+    const existingFeatures = this.#deviceFeatures.get(deviceId);
+    const preserveFullP2pSession =
+      kind === "p2p" && existingFeatures?.has(HOST_FEATURE_SESSION_P2P) === true;
     const preservedSessionP2p =
-      (kind === "p2p" || kind === "lan") &&
-      this.#deviceFeatures.get(deviceId)?.has(HOST_FEATURE_SESSION_P2P) === true;
-    this.#deviceFeatures.delete(deviceId);
-    if (preservedSessionP2p) {
-      this.#deviceFeatures.set(deviceId, new Set([HOST_FEATURE_SESSION_P2P]));
+      kind === "lan" && existingFeatures?.has(HOST_FEATURE_SESSION_P2P) === true;
+    if (!preserveFullP2pSession) {
+      this.#deviceFeatures.delete(deviceId);
+      if (preservedSessionP2p) {
+        this.#deviceFeatures.set(deviceId, new Set([HOST_FEATURE_SESSION_P2P]));
+      }
+      this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
+    } else {
+      this.#remoteDesktopManager.handleDevicePathChanged(deviceId, active);
     }
-    this.#remoteDesktopManager.handleDeviceDisconnected(deviceId);
     if (kind !== "p2p") {
       this.#sessionP2pManager.handleDeviceDisconnected(deviceId);
     }

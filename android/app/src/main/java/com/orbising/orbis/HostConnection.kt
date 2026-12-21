@@ -134,6 +134,25 @@ internal fun firstPageOutcome(loaded: SessionGraph?, hasAnyLocalData: Boolean): 
         else -> FirstPageOutcome.GAP
     }
 
+internal object RemoteDesktopCapabilityStore {
+    private fun key(hostId: String): String = "orbis.remoteDesktop.supported.$hostId"
+
+    fun read(context: android.content.Context, hostId: String): Boolean? = runCatching {
+        val prefs = context.getSharedPreferences(OrbisAppMode.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+        val k = key(hostId)
+        if (!prefs.contains(k)) null else prefs.getBoolean(k, true)
+    }.getOrNull()
+
+    fun write(context: android.content.Context, hostId: String, supported: Boolean) {
+        runCatching {
+            context.getSharedPreferences(OrbisAppMode.PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(key(hostId), supported)
+                .apply()
+        }
+    }
+}
+
 internal class HostConnection(
     private val application: Application,
     private val scope: CoroutineScope,
@@ -155,6 +174,23 @@ internal class HostConnection(
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },
     )
+    @Volatile private var negotiatingDeviceFeatures = false
+    private val negotiatedDesktopGeneration = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingDeviceFeatures = java.util.concurrent.atomic.AtomicReference<List<String>?>(null)
+    @Volatile private var lastRequestedFeatures: List<String> = emptyList()
+
+    private fun requestDesktopFeatureRenegotiation() {
+        val features = lastRequestedFeatures.ifEmpty { listOf(HOST_FEATURE_REMOTE_DESKTOP, HOST_FEATURE_SESSION_P2P) }
+        val payload = buildJsonObject {
+            put("type", "device.features")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("features", JsonArray(features.map(::JsonPrimitive)))
+        }
+        if (!relay.sendDeviceMessage(payload)) {
+            pendingDeviceFeatures.set(features)
+        }
+    }
+
     val browserPreview = ChatFilePreview(scope, hostId, relay::sendFilePreviewControl, ::filePreviewPressure)
     val imageThumbnails = ChatImageThumbnails(scope, relay::sendFilePreviewControl)
     internal val remoteDesktop: RemoteDesktopController = RemoteDesktopController(
@@ -163,12 +199,12 @@ internal class HostConnection(
         sendControl = { payload ->
             relay.sendReadyDeviceMessage(payload) {
                 val cur = mutableState.value
-                cur.e2eReady && cur.supportsRemoteDesktop
+                cur.e2eReady && cur.supportsRemoteDesktop && !negotiatingDeviceFeatures
             }
         },
         isReady = {
             val cur = mutableState.value
-            cur.e2eReady && cur.supportsRemoteDesktop && (cur.connection == RelayConnection.ONLINE || cur.path == "lan" || cur.path == "p2p")
+            cur.e2eReady && cur.supportsRemoteDesktop && !negotiatingDeviceFeatures && (cur.connection == RelayConnection.ONLINE || cur.path == "lan" || cur.path == "p2p")
         },
         sendUploadChunk = { transferId, offset, bytes ->
             relay.sendUploadChunk(REMOTE_DESKTOP_BINARY_RUNTIME_ID, transferId, offset, bytes)
@@ -178,6 +214,7 @@ internal class HostConnection(
         resolveOnPhysicalNetwork = { host ->
             runCatching { findBestPhysicalNetwork(application)?.getByName(host) }.getOrNull()
         },
+        onRequestFeatureRenegotiation = ::requestDesktopFeatureRenegotiation,
     )
 
     fun openFilePreview(runtimeId: String, sessionId: String?, key: ChatFilePreview.Key, fullScreen: Boolean = false, thumbnail: ByteArray? = null) {
@@ -604,6 +641,7 @@ internal class HostConnection(
             deviceId = initial.deviceId,
             hostId = initial.hostId,
             hostName = initial.hostName,
+            lastConfirmedRemoteDesktop = RemoteDesktopCapabilityStore.read(application, initial.hostId),
         ),
     )
     val state: StateFlow<RemoteState> = mutableState.asStateFlow()
@@ -4373,9 +4411,13 @@ internal class HostConnection(
         relay.setForegroundActive(visible)
         if (!visible) {
             browserPreview.close()
-            remoteDesktop.stopSession(sendStop = true, preservePreferences = true)
+            if (remoteDesktop.hasActiveOrPendingSession()) {
+                remoteDesktop.stopSession(sendStop = true, preservePreferences = true)
+            }
         }
-        updateState { it.copy(feedback = it.feedback.visible(visible)) }
+        if (mutableState.value.feedback.foreground != visible) {
+            updateState { it.copy(feedback = it.feedback.visible(visible)) }
+        }
     }
     fun clearFeedbackScope() {
         updateState { it.copy(feedback = it.feedback.clearScope(preservingConnectionConditions = true), menuOptionErrors = emptyMap(), sessionListError = null, sessionOperationErrors = emptyMap(),
@@ -4474,9 +4516,19 @@ internal class HostConnection(
         reconnectJob?.cancel()
         relayEventJob?.cancel()
         val currentGeneration = ++generation
+        negotiatingDeviceFeatures = false
+        pendingDeviceFeatures.set(null)
         browserPreview.resetConnection()
         imageThumbnails.resetConnection()
         remoteDesktop.onConnectionReset()
+        updateState { cur ->
+            cur.copy(
+                supportsRemoteDesktop = false,
+                desktopCapabilitiesConfirmed = false,
+                lastConfirmedRemoteDesktop = cur.confirmedRemoteDesktopAvailability()
+                    ?: RemoteDesktopCapabilityStore.read(application, hostId),
+            )
+        }
         val filteredReady = java.util.concurrent.atomic.AtomicReference<String?>(null)
         var stopReconnectOnClose = false
         // Relay closes immediately after protocol.error; the async reducer may run after onClosed.
@@ -4800,28 +4852,44 @@ internal class HostConnection(
                     // Wait for the acknowledged view without tying negotiation to whether Gateway is online.
                     val fallback = "_orbisFilteredFallback" in incomingMessage
                     if (fallback && filteredReady.get() != payload) continue
-                    val features = if (fallback) emptyList() else requestedAgentFeatures(incomingMessage)
+                    val allRequested = requestedAgentFeatures(incomingMessage)
+                    if (allRequested.isNotEmpty()) {
+                        lastRequestedFeatures = allRequested
+                    }
+                    val features = if (fallback) emptyList() else allRequested
                     if (features.isNotEmpty()) {
                         if (filteredReady.get() != null) continue
-                        if (relay.sendDeviceMessage(buildJsonObject {
-                                put("type", "device.features")
-                                put("protocolVersion", PROTOCOL_VERSION)
-                                put("features", JsonArray(features.map(::JsonPrimitive)))
-                            })) {
-                            val frame = JsonObject(incomingMessage + ("_orbisFilteredFallback" to JsonPrimitive(true))).toString()
-                            filteredReady.set(frame)
-                            scope.launch {
-                                delay(5_000)
-                                if (currentGeneration == generation && filteredReady.get() == frame) lanes.offer(frame, interactiveChannel)
-                            }
-                            continue
+                        val sentNow = relay.sendDeviceMessage(buildJsonObject {
+                            put("type", "device.features")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            put("features", JsonArray(features.map(::JsonPrimitive)))
+                        })
+                        if (!sentNow) {
+                            pendingDeviceFeatures.set(features)
                         }
+                        negotiatingDeviceFeatures = true
+                        val frame = JsonObject(incomingMessage + ("_orbisFilteredFallback" to JsonPrimitive(true))).toString()
+                        filteredReady.set(frame)
+                        scope.launch {
+                            delay(5_000)
+                            if (currentGeneration == generation && filteredReady.get() == frame) lanes.offer(frame, interactiveChannel)
+                        }
+                        continue
                     }
                     filteredReady.set(null)
+                    negotiatingDeviceFeatures = false
                     supportsCatalogScope = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive("session.catalog.scope.v1")) == true
                     val supportsResources = readyAdmitsHostResources(incomingMessage)
                     val supportsWorkspace = readyAdmitsSharedWorkspace(incomingMessage)
+                    val hostOffersDesktop = (incomingMessage["hostFeatures"] as? JsonArray)?.contains(JsonPrimitive(HOST_FEATURE_REMOTE_DESKTOP)) == true
                     val supportsDesktop = readyAdmitsRemoteDesktop(incomingMessage)
+                    val desktopConfirmed = supportsDesktop || !hostOffersDesktop
+                    if (supportsDesktop) {
+                        negotiatedDesktopGeneration.set(currentGeneration)
+                        RemoteDesktopCapabilityStore.write(application, hostId, true)
+                    } else if (!hostOffersDesktop) {
+                        RemoteDesktopCapabilityStore.write(application, hostId, false)
+                    }
                     val supportsBot = readyAdmitsHostBot(incomingMessage)
                     val supportsBotConnectors = supportsBot && readyAdmitsHostBotConnectors(incomingMessage)
                     val supportsBotSchedules = supportsBot && readyAdmitsHostBotSchedules(incomingMessage)
@@ -4830,6 +4898,12 @@ internal class HostConnection(
                             supportsHostResources = supportsResources,
                             supportsSharedWorkspace = supportsWorkspace,
                             supportsRemoteDesktop = supportsDesktop,
+                            desktopCapabilitiesConfirmed = desktopConfirmed,
+                            lastConfirmedRemoteDesktop = when {
+                                supportsDesktop -> true
+                                !hostOffersDesktop -> false
+                                else -> it.lastConfirmedRemoteDesktop
+                            },
                             supportsHostBot = supportsBot,
                             supportsHostBotConnectors = supportsBotConnectors,
                             supportsHostBotSchedules = supportsBotSchedules,
@@ -5282,10 +5356,17 @@ internal class HostConnection(
         }
         // Transport callbacks share the reducer lock so a late snapshot cannot revert readiness.
         relay.onE2eStateChanged = { ready ->
-            if (!ready) filteredReady.set(null)
+            if (!ready) {
+                filteredReady.set(null)
+                negotiatingDeviceFeatures = false
+                pendingDeviceFeatures.set(null)
+            }
             scope.launch {
+                var transitionedToReady = false
                 relayStateLock.withLock {
                     if (currentGeneration != generation) return@launch
+                    val wasReady = mutableState.value.e2eReady
+                    transitionedToReady = ready && !wasReady
                     if (ready) handshakeStalled = false else {
                         expectedMessageDisplayVersion = null
                         browserPreview.resetConnection()
@@ -5303,7 +5384,8 @@ internal class HostConnection(
                             listedWorkspacePath = if (ready) current.listedWorkspacePath else null,
                             sharedWorkspaceLoadingMore = if (ready) current.sharedWorkspaceLoadingMore else false,
                             supportsHostResources = if (ready) current.supportsHostResources else false,
-                            supportsRemoteDesktop = if (ready) current.supportsRemoteDesktop else false,
+                            supportsRemoteDesktop = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.supportsRemoteDesktop else false,
+                            desktopCapabilitiesConfirmed = if (ready && negotiatedDesktopGeneration.get() == currentGeneration) current.desktopCapabilitiesConfirmed else false,
                             supportsSharedWorkspace = if (ready) current.supportsSharedWorkspace else false,
                             supportsHostBotSchedules = if (ready) current.supportsHostBotSchedules else false,
                             sharedWorkspaceLoading = if (ready) current.sharedWorkspaceLoading else false,
@@ -5325,17 +5407,28 @@ internal class HostConnection(
                     }
                 }
                 if (ready) {
-                    if (!mutableState.value.agentDial.synchronized) refreshAgentEnablement()
-                    if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
-                    flushReadySends()
-                    autoResumeDownloads()
-                    if (mutableState.value.supportsRemoteDesktop) remoteDesktop.onConnectionReady()
-                    // device.ready can be reduced before the handshake flips e2eReady (device order:
-                    // device.ready, then e2e.hs.confirmed). That first path returns early because the
-                    // model read needs an encrypted channel, so the committed-model read has to be
-                    // retried here instead of waiting for a resumed 15s reconcile tick.
-                    refreshHostModel()
-                    mutableState.value.runtimes.keys.forEach { runtimeId -> refreshAgentModel(runtimeId) }
+                    pendingDeviceFeatures.getAndSet(null)?.let { deferredFeatures ->
+                        relay.sendDeviceMessage(buildJsonObject {
+                            put("type", "device.features")
+                            put("protocolVersion", PROTOCOL_VERSION)
+                            put("features", JsonArray(deferredFeatures.map(::JsonPrimitive)))
+                        })
+                    }
+                    if (transitionedToReady) {
+                        if (!mutableState.value.agentDial.synchronized) refreshAgentEnablement()
+                        if (mutableState.value.agentExtensions.available && mutableState.value.agentExtensions.snapshot == null && mutableState.value.agentExtensions.requestId == null) refreshAgentExtensions()
+                        flushReadySends()
+                        autoResumeDownloads()
+                        if (negotiatedDesktopGeneration.get() == currentGeneration && mutableState.value.supportsRemoteDesktop && !negotiatingDeviceFeatures) {
+                            remoteDesktop.onConnectionReady()
+                        }
+                        // device.ready can be reduced before the handshake flips e2eReady (device order:
+                        // device.ready, then e2e.hs.confirmed). That first path returns early because the
+                        // model read needs an encrypted channel, so the committed-model read has to be
+                        // retried here instead of waiting for a resumed 15s reconcile tick.
+                        refreshHostModel()
+                        mutableState.value.runtimes.keys.forEach { runtimeId -> refreshAgentModel(runtimeId) }
+                    }
                 }
             }
         }

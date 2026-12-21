@@ -142,7 +142,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                     value = state.hostResourceSnapshot?.let { formatResourceBytes(it.summary.trackedBytes) },
                     onClick = { if (onOpenResources != null) onOpenResources() else fallbackResourcesOpen = true },
                 )
-                if (state.supportsRemoteDesktop) {
+                if (state.canOpenRemoteDesktop) {
                     SettingsRowDivider()
                     SettingsRow(
                         title = L10n.tr("远程桌面"),

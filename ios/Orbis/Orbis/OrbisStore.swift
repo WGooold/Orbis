@@ -1075,7 +1075,48 @@ final class HostConnection: ObservableObject {
     @Published private(set) var supportsRemoteDesktop = false {
         didSet { if oldValue != supportsRemoteDesktop { homeViewRevision &+= 1 } }
     }
+    @Published private(set) var desktopCapabilitiesConfirmed = false {
+        didSet { if oldValue != desktopCapabilitiesConfirmed { homeViewRevision &+= 1 } }
+    }
+    @Published private(set) var lastConfirmedRemoteDesktop: Bool? {
+        didSet { if oldValue != lastConfirmedRemoteDesktop { homeViewRevision &+= 1 } }
+    }
+    var canOpenRemoteDesktop: Bool {
+        supportsRemoteDesktop || (!desktopCapabilitiesConfirmed && lastConfirmedRemoteDesktop != false)
+    }
+    private var pendingDeviceFeatures: [String]?
+    private var lastRequestedAgentFeatures: [String] = []
     let remoteDesktop = RemoteDesktopController()
+
+    private func persistedRemoteDesktopKey(_ hostId: String) -> String {
+        "orbis.remoteDesktop.supported." + hostId
+    }
+
+    private func loadPersistedRemoteDesktop(for hostId: String?) -> Bool? {
+        guard let hostId, !hostId.isEmpty else { return nil }
+        return preferences?.object(forKey: persistedRemoteDesktopKey(hostId)) as? Bool
+    }
+
+    private func recordConfirmedRemoteDesktop(_ supported: Bool, for hostId: String?) {
+        lastConfirmedRemoteDesktop = supported
+        if let hostId, !hostId.isEmpty {
+            preferences?.set(supported, forKey: persistedRemoteDesktopKey(hostId))
+        }
+    }
+
+    private func renegotiateDeviceFeaturesIfNeeded() {
+        let features = lastRequestedAgentFeatures.isEmpty
+            ? [hostRemoteDesktopFeature, hostSessionP2PFeature]
+            : lastRequestedAgentFeatures
+        let payload: [String: Any] = [
+            "type": "device.features",
+            "protocolVersion": orbisProtocolVersion,
+            "features": features,
+        ]
+        if !transport.send(payload) {
+            pendingDeviceFeatures = features
+        }
+    }
     @Published private(set) var resourceSnapshot: HostResourceSnapshotUi?
     @Published private(set) var resourcesLoading = false
     @Published private(set) var resourceActionBusy = false
@@ -1125,6 +1166,8 @@ final class HostConnection: ObservableObject {
     private func resetHostResources() {
         supportsHostResources = false
         supportsRemoteDesktop = false
+        desktopCapabilitiesConfirmed = false
+        pendingDeviceFeatures = nil
         remoteDesktop.handleDisconnect()
         resourceSnapshot = nil
         resourcesLoading = false
@@ -1787,6 +1830,7 @@ final class HostConnection: ObservableObject {
         #endif
         pairings = isolated ? initialPairing.map { [$0] } ?? [] : secure.pairings()
         selectedHostId = pairings.first?.hostId
+        lastConfirmedRemoteDesktop = loadPersistedRemoteDesktop(for: selectedHostId)
         do { identity = try secure.deviceIdentity() }
         catch { recordConnectionEvent(String(describing: error)); connectionFeedback(.pairing) }
         transfers.send = { [weak self] in self?.transport.send($0) ?? false }
@@ -1798,12 +1842,19 @@ final class HostConnection: ObservableObject {
         }
         hostState.send = { [weak self] in self?.transport.send($0) ?? false }
         agentState.send = { [weak self] in self?.transport.send($0) ?? false }
+        remoteDesktop.isReady = { [weak self] in
+            guard let self else { return false }
+            return self.connection == .secured && self.supportsRemoteDesktop && self.filteredReady == nil
+        }
+        remoteDesktop.requestFeatureRenegotiation = { [weak self] in
+            self?.renegotiateDeviceFeaturesIfNeeded()
+        }
         remoteDesktop.send = { [weak self] payload in
-            guard let self, self.connection == .secured, self.supportsRemoteDesktop else { return false }
+            guard let self, self.connection == .secured, self.supportsRemoteDesktop, self.filteredReady == nil else { return false }
             return self.transport.send(payload)
         }
         remoteDesktop.sendBinary = { [weak self] payload in
-            guard let self, self.connection == .secured, self.supportsRemoteDesktop else { return false }
+            guard let self, self.connection == .secured, self.supportsRemoteDesktop, self.filteredReady == nil else { return false }
             return self.transport.sendBinary(payload)
         }
         remoteDesktop.relayUrlProvider = { [weak self] in
@@ -2076,6 +2127,8 @@ final class HostConnection: ObservableObject {
         pairings = []
         guard selectedHostId == hostId else { return }
         lastConfirmedBotAvailability = nil
+        lastConfirmedRemoteDesktop = nil
+        preferences?.removeObject(forKey: persistedRemoteDesktopKey(hostId))
         importReady = false; resetHostResources(); finishExternalImport(.unconfirmed); finishExternalLaunch(.unconfirmed)
         connectionGeneration = UUID(); runtimeCloseNegotiated = false; filteredReady = nil; resetAgentEnablement()
         inboundTask?.cancel(); inboundTask = nil; incomingMessages = []; incomingBytes = 0
@@ -2131,7 +2184,12 @@ final class HostConnection: ObservableObject {
     }
 
     private func connect(pairing: HostPairing, identity: DeviceIdentity) {
-        if selectedHostId != pairing.hostId { lastConfirmedBotAvailability = nil }
+        if selectedHostId != pairing.hostId {
+            lastConfirmedBotAvailability = nil
+            lastConfirmedRemoteDesktop = loadPersistedRemoteDesktop(for: pairing.hostId)
+        } else if lastConfirmedRemoteDesktop == nil {
+            lastConfirmedRemoteDesktop = loadPersistedRemoteDesktop(for: pairing.hostId)
+        }
         homeDirectoryReceived = false
         notificationConnectionStartedAt = Date(); notificationDirectoryConfirmedAt = nil
         notificationDirectoryUpdates = 0; notificationOfflineRuntimes = []
@@ -2196,6 +2254,13 @@ final class HostConnection: ObservableObject {
             }
             else { self.ledgerOpenConnection() }
             self.connection = state
+            if state == .secured, let pendingFeatures = self.pendingDeviceFeatures {
+                self.pendingDeviceFeatures = nil
+                _ = self.transport.send(["type": "device.features", "protocolVersion": orbisProtocolVersion, "features": pendingFeatures])
+            }
+            if state == .secured, self.supportsRemoteDesktop, self.filteredReady == nil {
+                self.remoteDesktop.handleConnectionNegotiated()
+            }
             if state == .secured, self.agentEnablementAvailable, !self.agentDialSynchronized { self.refreshAgentEnablement() }
             if state == .secured, self.agentExtensionsAvailable, self.agentExtensionsSnapshot == nil, self.agentExtensionsRequestId == nil { self.refreshAgentExtensions() }
             if state != .secured, self.browse?.forDownload == true, self.browse?.loading == true { self.dismissDownloadBrowser() }
@@ -4635,7 +4700,11 @@ final class HostConnection: ObservableObject {
             resourceError = FeedbackText.reason(detail ?? L10n.tr("操作未完成，请稍后重试"))
             owned = true
         }
-        if remoteDesktop.consumeProtocolError(requestId: requestId, detail: detail.map(FeedbackText.reason)) {
+        if remoteDesktop.consumeProtocolError(
+            requestId: requestId,
+            code: message["code"] as? String,
+            detail: detail.map(FeedbackText.reason)
+        ) {
             owned = true
         }
         if let requestId, requestId.hasPrefix("host-bot:close:") {
@@ -4812,22 +4881,28 @@ final class HostConnection: ObservableObject {
                features.contains(hostBotDispatchPoolFeature) && !readyAdmitsHostBotDispatchPool(message) ||
                features.contains(hostBotConnectorsFeature) && !readyAdmitsHostBotConnectors(message) ||
                features.contains(hostBotSchedulesFeature) && !readyAdmitsHostBotSchedules(message))
+            let requested = deviceAgentFeatures(message)
+            if !requested.isEmpty {
+                lastRequestedAgentFeatures = requested
+            }
             if filtered, message["_orbisFilteredFallback"] == nil {
                 if filteredReady != nil { return }
-                let requested = deviceAgentFeatures(message)
-                if transport.send(["type": "device.features", "protocolVersion": orbisProtocolVersion, "features": requested]) {
-                    let id = UUID()
-                    filteredReady = (id, message, channel)
-                    Task { [weak self] in
-                        do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                        guard let self, let pending = self.filteredReady, pending.id == id else { return }
-                        var fallback = pending.message; fallback["_orbisFilteredFallback"] = true
-                        await self.receive(fallback, channel: pending.channel)
-                    }
-                    return
+                let sentNow = transport.send(["type": "device.features", "protocolVersion": orbisProtocolVersion, "features": requested])
+                if !sentNow {
+                    pendingDeviceFeatures = requested
                 }
+                let id = UUID()
+                filteredReady = (id, message, channel)
+                Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    guard let self, let pending = self.filteredReady, pending.id == id else { return }
+                    var fallback = pending.message; fallback["_orbisFilteredFallback"] = true
+                    await self.receive(fallback, channel: pending.channel)
+                }
+                return
             }
             filteredReady = nil
+            pendingDeviceFeatures = nil
             let management = readyAdmitsAgentEnablement(message)
             if management {
                 if !agentEnablementAvailable { agentEnablementAvailable = true }
@@ -4877,11 +4952,21 @@ final class HostConnection: ObservableObject {
             if let modelEpoch { authenticatedModelEpoch = modelEpoch }
             importReady = (message["hostFeatures"] as? [String])?.contains("external-import.target-v1") == true
             supportsHostResources = readyAdmitsHostResources(message)
+            let hostOffersDesktop = (message["hostFeatures"] as? [String])?.contains(hostRemoteDesktopFeature) == true
             let remoteDesktopAdmitted = readyAdmitsRemoteDesktop(message)
             if !remoteDesktopAdmitted {
                 remoteDesktop.handleDisconnect()
             }
+            desktopCapabilitiesConfirmed = remoteDesktopAdmitted || !hostOffersDesktop
+            if remoteDesktopAdmitted {
+                recordConfirmedRemoteDesktop(true, for: selectedHostId)
+            } else if !hostOffersDesktop {
+                recordConfirmedRemoteDesktop(false, for: selectedHostId)
+            }
             supportsRemoteDesktop = remoteDesktopAdmitted
+            if remoteDesktopAdmitted && connection == .secured {
+                remoteDesktop.handleConnectionNegotiated()
+            }
             supportsSharedWorkspace = readyAdmitsSharedWorkspace(message)
             let botAdmitted = readyAdmitsHostBot(message)
             if !botAdmitted {

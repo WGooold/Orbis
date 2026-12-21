@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { randomBytes } from "node:crypto";
+import { createCipheriv, randomBytes } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
@@ -58,6 +58,7 @@ import {
 import {
   DEFAULT_REMOTE_DESKTOP_UDP_STALL_TIMEOUT_MS,
   REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES,
+  RemoteDesktopUdpTransport,
   UdpMediaFrameReassembler,
   decodeUdpAudioDatagram,
   decodeUdpControlAck,
@@ -661,13 +662,13 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       bitrateKbps: 48_000,
     });
 
-    // DeviceLink switches from Relay to LAN -> automatically upgrades to native 3840px @ 60fps / 32000kbps + IDR!
+    // DeviceLink switches from Relay to LAN while on TCP E2EE (`enableUdp: false`) -> upgrades to TCP-safe 1080p @ 30fps / 6000kbps + IDR (avoiding 32Mbps JSON WebSocket floods)!
     h.setPath("lan");
     h.manager.handleDevicePathChanged("dev-1", "lan");
     expect(h.helper.configuredStreams.at(-1)).toMatchObject({
-      maxDimension: 3840,
-      maxFps: 60,
-      bitrateKbps: 32_000,
+      maxDimension: 1920,
+      maxFps: 30,
+      bitrateKbps: 6_000,
       requestKeyframe: true,
     });
 
@@ -688,8 +689,8 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       decodeMs: 80,
     });
     const scaledDown = h.manager.getStatus().activeDevices[0]!;
-    expect(scaledDown.targetBitrateKbps).toBeLessThan(32_000);
-    expect(scaledDown.targetFps).toBeLessThan(60);
+    expect(scaledDown.targetBitrateKbps).toBeLessThan(6_000);
+    expect(scaledDown.targetFps).toBe(30);
 
     // Steady high-base-RTT ACKs (e.g. 280ms 5G Relay with 0 standing queue buildup) do NOT cascade-crush bitrate
     const hRelay = await createHarness({ path: "relay", enableUdp: false });
@@ -2310,10 +2311,10 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
       expect(helper.startedStreams[0]).toMatchObject({
         maxDimension: 1920,
         maxFps: 90,
-        bitrateKbps: 19_200,
+        bitrateKbps: 7_200,
       });
 
-      // Reset resolution back to Auto while keeping explicit 90 FPS
+      // Reset resolution back to Auto (1920p on LAN TCP E2EE) while keeping explicit 90 FPS
       await manager.handleDeviceMessage("dev-1", {
         type: "host.desktop.configure",
         protocolVersion: PROTOCOL_VERSION,
@@ -2324,13 +2325,13 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         requestKeyframe: true,
       });
       expect(helper.configuredStreams.at(-1)).toMatchObject({
-        maxDimension: 3840,
+        maxDimension: 1920,
         maxFps: 90,
-        bitrateKbps: 48_000,
+        bitrateKbps: 7_200,
         requestKeyframe: true,
       });
 
-      // Reset FPS back to Auto as well
+      // Reset FPS back to Auto as well (TCP-safe 1920p @ 30fps / 6000kbps on LAN E2EE)
       await manager.handleDeviceMessage("dev-1", {
         type: "host.desktop.configure",
         protocolVersion: PROTOCOL_VERSION,
@@ -2340,9 +2341,9 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
         requestKeyframe: true,
       });
       expect(helper.configuredStreams.at(-1)).toMatchObject({
-        maxDimension: 3840,
-        maxFps: 60,
-        bitrateKbps: 32_000,
+        maxDimension: 1920,
+        maxFps: 30,
+        bitrateKbps: 6_000,
       });
     } finally {
       await manager.close();
@@ -2463,6 +2464,137 @@ describe("HostService E2EE feature negotiation & DesktopRuntime bridge RPCs", ()
     } finally {
       await manager.close();
       await rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("caps LAN E2EE TCP fallback profile and penalizes asymmetric media-blackhole UDP peers to prevent 400ms oscillation loops", async () => {
+    expect(
+      selectDesktopStreamProfile({
+        quality: "auto",
+        isDirectPath: true,
+        transportMode: "e2ee",
+      }),
+    ).toEqual({
+      maxDimension: 1920,
+      maxFps: 30,
+      bitrateKbps: 6_000,
+    });
+    expect(
+      selectDesktopStreamProfile({
+        quality: "sharp",
+        isDirectPath: true,
+        transportMode: "e2ee",
+      }),
+    ).toEqual({
+      maxDimension: 2560,
+      maxFps: 30,
+      bitrateKbps: 8_000,
+    });
+    expect(
+      selectDesktopStreamProfile({
+        quality: "auto",
+        isDirectPath: true,
+        transportMode: "udp_p2p",
+      }),
+    ).toEqual({
+      maxDimension: 3840,
+      maxFps: 60,
+      bitrateKbps: 32_000,
+    });
+
+    let nowMs = 1_000;
+    const activatedPeers: string[] = [];
+    let fallbackCount = 0;
+    const udp = await RemoteDesktopUdpTransport.create({
+      bindAddress: "127.0.0.1",
+      bindAddress6: "::1",
+      stunServers: false,
+      natPmpGateway: false,
+      now: () => nowMs,
+      livenessTimeoutMs: 4_000,
+      stallTimeoutMs: 1_200,
+      sendHook: () => {
+        // Drop outbound datagrams to simulate carrier IPv6 MTU/firewall asymmetric media blackhole
+      },
+      onActivated: (peer) => {
+        activatedPeers.push(`${peer.address}:${peer.port}`);
+      },
+      onFallback: () => {
+        fallbackCount += 1;
+      },
+    });
+    try {
+      const offer = udp.offer;
+      const key = Buffer.from(offer.sessionKey, "base64url");
+      const tokenBytes = Buffer.from(offer.token, "utf8");
+      const makePing = (seq: number): Buffer => {
+        const header = Buffer.from([0x4f, 0x52, 0x42, 0x55, 1, 0, 0, 0]);
+        const nonce = Buffer.alloc(12, seq & 0xff);
+        const plain = Buffer.allocUnsafe(tokenBytes.length + 4);
+        tokenBytes.copy(plain, 0);
+        plain.writeUInt32BE(seq >>> 0, tokenBytes.length);
+        const cipher = createCipheriv("aes-256-gcm", key, nonce);
+        cipher.setAAD(header);
+        const enc = Buffer.concat([cipher.update(plain), cipher.final()]);
+        return Buffer.concat([header, nonce, enc, cipher.getAuthTag()]);
+      };
+
+      // 1. Small 62B PING from blackholed IPv6 peer activates UDP
+      udp.deliverVirtualDatagram(makePing(1), {
+        address: "2409:8964:f09:a3::1",
+        family: "IPv6",
+        port: 37165,
+        size: 62,
+      });
+      expect(udp.isActive).toBe(true);
+      expect(activatedPeers).toEqual(["2409:8964:f09:a3::1:37165"]);
+
+      // 2. Host sends media frame 1 while 62B PINGs keep arriving every 400ms, but 0 frame ACKs arrive
+      expect(udp.sendMediaFrame(1, Buffer.from([0x4f, 0x52, 0x42, 0x44, 0, 1, 0, 0]), { keyframe: true })).toBe(true);
+      nowMs += 800;
+      udp.deliverVirtualDatagram(makePing(2), {
+        address: "2409:8964:f09:a3::1",
+        family: "IPv6",
+        port: 37165,
+        size: 62,
+      });
+      expect(udp.checkLiveness()).toBe(true);
+
+      // 3. At +1600ms (>= 1500ms blackhole window), checkLiveness triggers fallback and penalizes the blackholed IPv6 peer!
+      nowMs += 800;
+      udp.deliverVirtualDatagram(makePing(3), {
+        address: "2409:8964:f09:a3::1",
+        family: "IPv6",
+        port: 37165,
+        size: 62,
+      });
+      expect(udp.checkLiveness()).toBe(false);
+      expect(fallbackCount).toBe(1);
+      expect(udp.isActive).toBe(false);
+
+      // 4. Another 62B PING from the same blackholed IPv6 peer 220ms later MUST NOT re-activate UDP (no oscillation loop!)
+      nowMs += 220;
+      udp.deliverVirtualDatagram(makePing(4), {
+        address: "2409:8964:f09:a3::1",
+        family: "IPv6",
+        port: 37165,
+        size: 62,
+      });
+      expect(udp.isActive).toBe(false);
+      expect(activatedPeers).toHaveLength(1);
+
+      // 5. Meanwhile, a working IPv4 candidate nominates and activates immediately!
+      nowMs += 50;
+      udp.deliverVirtualDatagram(makePing(5), {
+        address: "171.213.183.8",
+        family: "IPv4",
+        port: 26844,
+        size: 62,
+      });
+      expect(udp.isActive).toBe(true);
+      expect(activatedPeers).toEqual(["2409:8964:f09:a3::1:37165", "171.213.183.8:26844"]);
+    } finally {
+      udp.close();
     }
   });
 });

@@ -51,7 +51,24 @@ internal class LanTransport(
     private var attempt: Attempt? = null
     private var closed = false
 
-    val isReady: Boolean get() = synchronized(lock) { attempt?.channel != null && !closed }
+    @Volatile
+    var isReady: Boolean = false
+        private set
+
+    @Volatile
+    var importChannel: Any? = null
+        private set
+
+    @Volatile
+    var protocolVersion: Int = INITIAL_WIRE_PROTOCOL_VERSION
+        private set
+
+    private fun syncPublishedStateLocked() {
+        val active = attempt?.takeIf { !closed && it.channel != null }
+        isReady = active != null
+        importChannel = active?.importChannel
+        protocolVersion = attempt?.protocolVersion ?: INITIAL_WIRE_PROTOCOL_VERSION
+    }
 
     fun start() {
         scope.launch {
@@ -66,6 +83,7 @@ internal class LanTransport(
                         synchronized(lock) {
                             if (closed) return@launch
                             attempt = next
+                            syncPublishedStateLocked()
                             trace("lan.connect url=$url version=$version")
                             next.socket = http.newWebSocket(Request.Builder().url(url).build(), next)
                         }
@@ -75,7 +93,10 @@ internal class LanTransport(
                             next.down.await()
                             break
                         }
-                        synchronized(lock) { if (next.failureReason == null) next.fail("handshake_timeout") }
+                        val notifyDown = synchronized(lock) {
+                            if (next.failureReason == null) next.failLocked("handshake_timeout") else false
+                        }
+                        if (notifyDown) onDown()
                         if (next.failureReason != "handshake_timeout") break
                     }
                     if (connected) break // Prefer the first reachable address after a disconnect.
@@ -85,51 +106,69 @@ internal class LanTransport(
         }
     }
 
-    val importChannel: Any? get() = synchronized(lock) { attempt?.takeIf { it.channel != null && !closed }?.importChannel }
-
-    val protocolVersion: Int get() = synchronized(lock) { attempt?.protocolVersion ?: INITIAL_WIRE_PROTOCOL_VERSION }
-
-    fun sendPayload(payload: JsonObject, importChannel: Any? = null): Boolean = synchronized(lock) {
-        if (importChannel != null && attempt?.importChannel !== importChannel) return false
-        send("data", payload.withWireProtocolVersion(protocolVersion).toString().toByteArray(Charsets.UTF_8), "ctl")
-    }
-    fun sendFilePreview(payload: JsonObject): Boolean = synchronized(lock) {
-        val current = attempt ?: return false
-        // Opening commands need their own capability; ranges, completion and cancellation follow either.
-        if (imageThumbnailCommand(payload)) {
-            if (!current.allowsImageThumbnail) return false
-        } else if (nativeFilePreviewCommand(payload)) {
-            if (!current.allowsNativeFilePreview) return false
-        } else if (webFilePreviewCommand(payload)) {
-            if (!current.allowsFilePreview) return false
-        } else if (!current.allowsFilePreview && !current.allowsNativeFilePreview) return false
-        sendPayload(payload)
-    }
-    fun sendBinary(payload: ByteArray, channel: String, importChannel: Any? = null): Boolean = synchronized(lock) {
-        if (importChannel != null && attempt?.importChannel !== importChannel) return false
-        send("bin", payload, channel)
+    fun sendPayload(payload: JsonObject, importChannel: Any? = null): Boolean {
+        val current: Attempt
+        val pv: Int
+        synchronized(lock) {
+            current = attempt ?: return false
+            if (closed || current.channel == null) return false
+            if (importChannel != null && current.importChannel !== importChannel) return false
+            pv = current.protocolVersion
+        }
+        val bytes = payload.withWireProtocolVersion(pv).toString().toByteArray(Charsets.UTF_8)
+        return current.sealAndSend("data", bytes, "ctl")
     }
 
-    private fun send(kind: String, payload: ByteArray, channel: String): Boolean = synchronized(lock) {
-        val current = attempt ?: return false
-        val crypto = current.channel ?: return false
-        if (closed) return false
-        current.sendFrame(crypto.seal(kind, hostId, deviceId, hostId, payload, channel))
+    fun sendFilePreview(payload: JsonObject): Boolean {
+        val current: Attempt
+        val pv: Int
+        synchronized(lock) {
+            current = attempt ?: return false
+            if (closed || current.channel == null) return false
+            // Opening commands need their own capability; ranges, completion and cancellation follow either.
+            if (imageThumbnailCommand(payload)) {
+                if (!current.allowsImageThumbnail) return false
+            } else if (nativeFilePreviewCommand(payload)) {
+                if (!current.allowsNativeFilePreview) return false
+            } else if (webFilePreviewCommand(payload)) {
+                if (!current.allowsFilePreview) return false
+            } else if (!current.allowsFilePreview && !current.allowsNativeFilePreview) return false
+            pv = current.protocolVersion
+        }
+        val bytes = payload.withWireProtocolVersion(pv).toString().toByteArray(Charsets.UTF_8)
+        return current.sealAndSend("data", bytes, "ctl")
     }
 
-    fun close() = synchronized(lock) {
-        closed = true
-        val old = attempt
-        attempt = null // Invalidate callbacks before closing the socket.
-        old?.channel = null
-        old?.socket?.cancel()
+    fun sendBinary(payload: ByteArray, channel: String, importChannel: Any? = null): Boolean {
+        val current: Attempt
+        synchronized(lock) {
+            current = attempt ?: return false
+            if (closed || current.channel == null) return false
+            if (importChannel != null && current.importChannel !== importChannel) return false
+        }
+        return current.sealAndSend("bin", payload, channel)
+    }
+
+    fun close() {
+        val oldSocket: WebSocket?
+        synchronized(lock) {
+            closed = true
+            val old = attempt
+            attempt = null // Invalidate callbacks before closing the socket.
+            old?.channel = null
+            syncPublishedStateLocked()
+            oldSocket = old?.socket
+        }
+        oldSocket?.cancel()
         scope.cancel()
     }
 
-    private inner class Attempt(var protocolVersion: Int) : WebSocketListener() {
+    private inner class Attempt(@Volatile var protocolVersion: Int) : WebSocketListener() {
+        val rxLock = Any()
+        val txLock = Any()
         var failureReason: String? = null
-        var socket: WebSocket? = null
-        var channel: E2eChannel? = null
+        @Volatile var socket: WebSocket? = null
+        @Volatile var channel: E2eChannel? = null
         var importChannel: Any? = null
         var allowsFilePreview = false
         var allowsNativeFilePreview = false
@@ -140,86 +179,159 @@ internal class LanTransport(
         private val pieces = EnvelopeReassembler { reason, _ -> trace("lan.piece.rejected reason=$reason") }
         private fun current() = !closed && attempt === this && !down.isCompleted
 
-        override fun onOpen(webSocket: WebSocket, response: Response) = synchronized(lock) {
-            if (!current()) return
-            sendFrame(PlaintextEnvelope.build("hs", hostId, deviceId, hostId, handshake.start()))
-            Unit
-        }
-
-        override fun onMessage(webSocket: WebSocket, text: String) = synchronized(lock) {
-            if (!current()) return
-            runCatching {
-                val frame = E2eJson.decode<V2Frame>(text, "v2.frame")
-                require(frame.type == "v2.frame" && isSupportedProtocolVersion(frame.protocolVersion))
-                if (channel != null) require(frame.protocolVersion == protocolVersion)
-                val envelope = pieces.accept(frame.envelope) ?: return
-                require(envelope.hdr.room == hostId && envelope.hdr.from == hostId && envelope.hdr.to == deviceId)
-                when (envelope.hdr.k) {
-                    "hs" -> {
-                        check(channel == null)
-                        val accept = PlaintextEnvelope.read<HandshakeAcceptBody>(envelope, "hs")
-                        require(accept.type == "hs2")
-                        val confirm = handshake.accept(accept)
-                        protocolVersion = frame.protocolVersion
-                        check(sendFrame(PlaintextEnvelope.build("hs", hostId, deviceId, hostId, confirm)))
-                        channel = E2eChannel(handshake.sessionKeys(), E2eChannel.ROLE_DEVICE)
-                        ready.complete(true)
-                        trace("lan.path ready")
-                        onReady()
-                    }
-                    "data", "bin", "ping" -> {
-                        val crypto = checkNotNull(channel)
-                        val bytes = crypto.open(envelope) ?: return
-                        when (envelope.hdr.k) {
-                            "data" -> {
-                                val text = bytes.toString(Charsets.UTF_8)
-                                if (envelope.hdr.ch == "ctl" && text.contains("device.ready")) {
-                                    val message = runCatching { E2eJson.json.parseToJsonElement(text) as? JsonObject }.getOrNull()
-                                    if (message?.get("type") == JsonPrimitive("device.ready")) {
-                                        importChannel = if (announcesImportTarget(message)) importChannel ?: Any() else null
-                                        allowsFilePreview = announcesFilePreview(message, deviceId)
-                                        allowsNativeFilePreview = announcesFilePreview(message, deviceId, ChatFilePreview.NATIVE_FEATURE)
-                                        allowsImageThumbnail = announcesFilePreview(message, deviceId, ChatImageThumbnails.FEATURE)
-                                    }
-                                }
-                                onPlaintext(text, envelope.hdr.ch)
-                            }
-                            "bin" -> onBinary(bytes)
-                            "ping" -> sendFrame(crypto.seal("ping", hostId, deviceId, hostId, bytes, "ctl"))
-                        }
-                    }
-                    else -> error("Unexpected LAN envelope kind")
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            var notifyDown = false
+            synchronized(txLock) {
+                val pv = synchronized(lock) {
+                    if (!current()) return
+                    protocolVersion
                 }
-            }.onFailure { fail(it.message ?: "invalid_frame") }
-            Unit
+                val hs1 = PlaintextEnvelope.build("hs", hostId, deviceId, hostId, handshake.start())
+                if (!sendFrameOnTxLock(hs1, pv)) {
+                    notifyDown = synchronized(lock) { failLocked("write_failed") }
+                }
+            }
+            if (notifyDown) onDown()
         }
 
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = synchronized(lock) {
-            fail("closed:$code")
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            var becameReady = false
+            var plainAction: Pair<String, String?>? = null
+            var binAction: ByteArray? = null
+            var notifyDown = false
+            // Strictly decoupled rxLock vs txLock (DAG: rxLock -> txLock -> lock):
+            // 60fps inbound video reassembly & AES-GCM decryption never block outbound control frames!
+            synchronized(rxLock) {
+                val (live, existingChannel, expectedPv) = synchronized(lock) {
+                    Triple(current(), channel, protocolVersion)
+                }
+                if (!live) return
+                runCatching {
+                    val frame = E2eJson.decode<V2Frame>(text, "v2.frame")
+                    require(frame.type == "v2.frame" && isSupportedProtocolVersion(frame.protocolVersion))
+                    if (existingChannel != null) require(frame.protocolVersion == expectedPv)
+                    val envelope = pieces.accept(frame.envelope) ?: return@runCatching
+                    require(envelope.hdr.room == hostId && envelope.hdr.from == hostId && envelope.hdr.to == deviceId)
+                    when (envelope.hdr.k) {
+                        "hs" -> {
+                            check(existingChannel == null)
+                            val accept = PlaintextEnvelope.read<HandshakeAcceptBody>(envelope, "hs")
+                            require(accept.type == "hs2")
+                            val confirm = handshake.accept(accept)
+                            val hs3 = PlaintextEnvelope.build("hs", hostId, deviceId, hostId, confirm)
+                            val newChannel = E2eChannel(handshake.sessionKeys(), E2eChannel.ROLE_DEVICE)
+                            val sentHs3 = synchronized(txLock) {
+                                sendFrameOnTxLock(hs3, frame.protocolVersion)
+                            }
+                            check(sentHs3)
+                            becameReady = synchronized(lock) {
+                                if (!current()) {
+                                    false
+                                } else {
+                                    check(channel == null)
+                                    protocolVersion = frame.protocolVersion
+                                    channel = newChannel
+                                    syncPublishedStateLocked()
+                                    ready.complete(true)
+                                    trace("lan.path ready")
+                                    true
+                                }
+                            }
+                        }
+                        "data", "bin", "ping" -> {
+                            val crypto = checkNotNull(existingChannel)
+                            val bytes = crypto.open(envelope) ?: return@runCatching
+                            when (envelope.hdr.k) {
+                                "data" -> {
+                                    val decodedText = bytes.toString(Charsets.UTF_8)
+                                    if (envelope.hdr.ch == "ctl" && decodedText.contains("device.ready")) {
+                                        val message = runCatching { E2eJson.json.parseToJsonElement(decodedText) as? JsonObject }.getOrNull()
+                                        if (message?.get("type") == JsonPrimitive("device.ready")) {
+                                            synchronized(lock) {
+                                                if (current()) {
+                                                    importChannel = if (announcesImportTarget(message)) importChannel ?: Any() else null
+                                                    allowsFilePreview = announcesFilePreview(message, deviceId)
+                                                    allowsNativeFilePreview = announcesFilePreview(message, deviceId, ChatFilePreview.NATIVE_FEATURE)
+                                                    allowsImageThumbnail = announcesFilePreview(message, deviceId, ChatImageThumbnails.FEATURE)
+                                                    syncPublishedStateLocked()
+                                                }
+                                            }
+                                        }
+                                    }
+                                    plainAction = decodedText to envelope.hdr.ch
+                                }
+                                "bin" -> binAction = bytes
+                                "ping" -> {
+                                    val pongOk = synchronized(txLock) {
+                                        val activePv = synchronized(lock) {
+                                            if (!current()) -1 else protocolVersion
+                                        }
+                                        if (activePv < 0) true
+                                        else sendFrameOnTxLock(crypto.seal("ping", hostId, deviceId, hostId, bytes, "ctl"), activePv)
+                                    }
+                                    check(pongOk)
+                                }
+                            }
+                        }
+                        else -> error("Unexpected LAN envelope kind")
+                    }
+                }.onFailure {
+                    notifyDown = synchronized(lock) { failLocked(it.message ?: "invalid_frame") }
+                }
+            }
+            if (becameReady) onReady()
+            plainAction?.let { (plain, ch) -> onPlaintext(plain, ch) }
+            binAction?.let(onBinary)
+            if (notifyDown) onDown()
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = synchronized(lock) {
-            fail(t.message ?: "connection_failed")
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            val notifyDown = synchronized(lock) { failLocked("closed:$code") }
+            if (notifyDown) onDown()
         }
 
-        fun fail(reason: String) {
-            if (!current() || failureReason != null) return
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val notifyDown = synchronized(lock) { failLocked(t.message ?: "connection_failed") }
+            if (notifyDown) onDown()
+        }
+
+        fun failLocked(reason: String): Boolean {
+            if (!current() || failureReason != null) return false
             // Cancellation callbacks can arrive after the handshake deadline. Keep the first
             // cause so a timeout probe cannot be mistaken for a later socket cancellation.
             failureReason = reason
             val wasReady = channel != null
             channel = null
+            syncPublishedStateLocked()
             down.complete(Unit)
             ready.complete(false)
             socket?.cancel()
             trace("lan.path down reason=$reason")
-            if (wasReady) onDown()
+            return wasReady
         }
 
-        fun sendFrame(envelope: EnvelopeV2): Boolean {
+        fun sealAndSend(kind: String, payload: ByteArray, channelName: String): Boolean {
+            var notifyDown = false
+            val ok = synchronized(txLock) {
+                val (crypto, pv) = synchronized(lock) {
+                    if (!current()) null to protocolVersion else channel to protocolVersion
+                }
+                if (crypto == null) return@synchronized false
+                val envelope = crypto.seal(kind, hostId, deviceId, hostId, payload, channelName)
+                val sent = sendFrameOnTxLock(envelope, pv)
+                if (!sent) {
+                    notifyDown = synchronized(lock) { failLocked("write_failed") }
+                }
+                sent
+            }
+            if (notifyDown) onDown()
+            return ok
+        }
+
+        private fun sendFrameOnTxLock(envelope: EnvelopeV2, pv: Int): Boolean {
+            val sock = socket ?: return false
             for (piece in EnvelopePieces.fragment(envelope)) {
-                if (socket?.send(E2eJson.json.encodeToString(V2Frame("v2.frame", protocolVersion, piece))) != true) {
-                    fail("write_failed")
+                if (!sock.send(E2eJson.json.encodeToString(V2Frame("v2.frame", pv, piece)))) {
                     return false
                 }
             }

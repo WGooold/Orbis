@@ -589,9 +589,16 @@ internal class SessionP2pTransport(
     private var lastKcpInboundAtMs: Long = 0L
     private var tickJob: Job? = null
 
+    @Volatile
     var protocolVersion: Int = PROTOCOL_VERSION
         private set
+
+    @Volatile
     var importChannel: Any? = null
+        private set
+
+    @Volatile
+    var isReady: Boolean = false
         private set
     private var allowsFilePreview = false
     private var allowsNativeFilePreview = false
@@ -626,9 +633,6 @@ internal class SessionP2pTransport(
         stallTimeoutMs = 3_600L,
         steadyKeepaliveTicks = 5,
     )
-
-    val isReady: Boolean
-        get() = synchronized(lock) { channel != null && !closed }
 
     private fun monoMs(): Long = System.nanoTime() / 1_000_000L
 
@@ -820,6 +824,7 @@ internal class SessionP2pTransport(
                                 protocolVersion = frame.protocolVersion
                                 check(sendEnvelopeLocked(PlaintextEnvelope.build("hs", hostId, deviceId, hostId, confirm)))
                                 channel = E2eChannel(handshake.sessionKeys(), E2eChannel.ROLE_DEVICE)
+                                isReady = !closed
                                 becameReady = true
                             }
                             "data", "bin", "ping" -> {
@@ -941,7 +946,9 @@ internal class SessionP2pTransport(
     private fun failLocked(reason: String): Boolean {
         val wasReady = channel != null
         closed = true
+        isReady = false
         channel = null
+        importChannel = null
         kcp = null
         tickJob?.cancel()
         tickJob = null

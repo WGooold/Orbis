@@ -272,8 +272,12 @@ struct RemoteDesktopTests {
         ])
         #expect(modernStore.supportsRemoteDesktop)
         #expect(formatRemoteDesktopTransportBadge(activePath: "lan", transportMode: .e2ee, udpDirectActive: false, codec: .h264) == "LAN · H.264")
-        #expect(formatRemoteDesktopTransportBadge(activePath: "relay", transportMode: .udpP2P, udpDirectActive: true, codec: .h264) == "P2P · H.264")
+        #expect(formatRemoteDesktopTransportBadge(activePath: "lan", transportMode: .udpP2P, udpDirectActive: true, codec: .h264, udpPeerIsLan: true) == "LAN · H.264")
+        #expect(formatRemoteDesktopTransportBadge(activePath: "relay", transportMode: .udpP2P, udpDirectActive: true, codec: .h264, udpPeerIsLan: false) == "P2P · H.264")
         #expect(formatRemoteDesktopTransportBadge(activePath: "relay", transportMode: nil, udpDirectActive: false, codec: nil) == "Relay")
+        #expect(isPhysicalLanUdpPeer(address: "192.168.1.111") == true)
+        #expect(isPhysicalLanUdpPeer(address: "100.86.157.85") == false)
+        #expect(isPhysicalLanUdpPeer(address: "171.213.183.8") == false)
     }
 
     @Test("Encodes and decodes 20-byte ORBD binary media frames and routes ArtifactChunk without polluting FileTransfers")
@@ -1581,5 +1585,109 @@ struct RemoteDesktopTests {
             }
         }
         ctrl.stopSession()
+    }
+
+    @Test @MainActor
+    func coldStartEntryBackgroundStopEchoMultiObserverAndFeatureAutoHeal() async throws {
+        // 1. Cold-start entry (`canOpenRemoteDesktop`) vs wire admission (`supportsRemoteDesktop`)
+        let suiteName = "orbis.rd.coldstart." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let transport = Transport()
+        let store = OrbisStore(secure: Storage(), transport: transport, preferences: defaults)
+        transport.drain = { [weak store] in await store?.waitForPendingEvents() }
+        #expect(!store.supportsRemoteDesktop)
+        #expect(store.canOpenRemoteDesktop)
+
+        await transport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-cold",
+            "runtimes": [],
+            "hostFeatures": ["device.features", "host.desktop.v1"],
+            "deviceFeatures": ["host.desktop.v1"],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(store.supportsRemoteDesktop)
+        #expect(store.canOpenRemoteDesktop)
+
+        let legacyTransport = Transport()
+        let legacyStore = OrbisStore(secure: Storage(), transport: legacyTransport, preferences: nil)
+        legacyTransport.drain = { [weak legacyStore] in await legacyStore?.waitForPendingEvents() }
+        await legacyTransport.emit([
+            "type": "device.ready",
+            "protocolVersion": orbisProtocolVersion,
+            "modelEpoch": "epoch-legacy",
+            "runtimes": [],
+            "hostFeatures": ["device.features"],
+            "deviceFeatures": [],
+            "dshDesktop": NSNull(),
+        ])
+        #expect(!legacyStore.supportsRemoteDesktop)
+        #expect(!legacyStore.canOpenRemoteDesktop)
+
+        // 2. Token-isolated frame render observers: removing outgoing view A must never wipe view B's callback
+        let desktop = RemoteDesktopController()
+        var observerACount = 0
+        var observerBCount = 0
+        let tokenA = desktop.addFrameRenderObserver { _ in observerACount += 1 }
+        let tokenB = desktop.addFrameRenderObserver { _ in observerBCount += 1 }
+        #expect(desktop.hasFrameRenderObserver(tokenA))
+        #expect(desktop.hasFrameRenderObserver(tokenB))
+        desktop.removeFrameRenderObserver(tokenA)
+        #expect(!desktop.hasFrameRenderObserver(tokenA))
+        #expect(desktop.hasFrameRenderObserver(tokenB))
+
+        // 3. Self-healing on `agent_feature_required` without manual exit & re-open, plus background stop echo guard
+        var sentPayloads: [[String: Any]] = []
+        var readyFlag = true
+        var renegotiationCount = 0
+        desktop.isReady = { readyFlag }
+        desktop.requestFeatureRenegotiation = {
+            renegotiationCount += 1
+            readyFlag = true
+        }
+        desktop.send = { msg in
+            sentPayloads.append(msg)
+            return true
+        }
+        desktop.setScreenMounted(true)
+        #expect(desktop.startSession())
+        let firstSid = try #require(desktop.activeSessionId)
+        let firstStart = try #require(sentPayloads.first { ($0["type"] as? String) == "host.desktop.start" })
+        let firstReqId = try #require(firstStart["requestId"] as? String)
+
+        readyFlag = false
+        let consumed = desktop.consumeProtocolError(
+            requestId: firstReqId,
+            code: "agent_feature_required",
+            detail: "当前客户端未协商此 Agent 功能"
+        )
+        #expect(consumed)
+        #expect(renegotiationCount == 1)
+        #expect(desktop.statusError == nil)
+        #expect(desktop.isStarting)
+
+        let retryDeadline = Date().addingTimeInterval(2.0)
+        while Date() < retryDeadline && sentPayloads.filter({ ($0["type"] as? String) == "host.desktop.start" }).count < 2 {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        #expect(sentPayloads.filter { ($0["type"] as? String) == "host.desktop.start" }.count == 2)
+        let healedSid = try #require(desktop.activeSessionId)
+        #expect(healedSid != firstSid)
+
+        // Simulate backgrounding (`stopSession(sendStop: true)`) + late `host.desktop.ended(reason: "stopped")` echo
+        desktop.stopSession(sendStop: true, preserveViewOnlyPreference: true)
+        desktop.consumeEnded([
+            "type": "host.desktop.ended",
+            "protocolVersion": orbisProtocolVersion,
+            "sessionId": healedSid,
+            "reason": "stopped",
+        ])
+        #expect(desktop.endedReason == nil)
+        #expect(desktop.startSession())
+        #expect(desktop.activeSessionId != nil)
+        desktop.exitScreen()
     }
 }

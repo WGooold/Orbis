@@ -228,16 +228,17 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       expect(relayInbox.some((m) => m.type === "protocol.error" && m.requestId === "unneg-p2p")).toBe(true),
     );
 
-    // 2. Negotiate `HOST_FEATURE_SESSION_P2P`
+    // 2. Negotiate `HOST_FEATURE_SESSION_P2P` + `host.desktop.v1`
     relayInbox.length = 0;
-    sendRelayE2e({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P] });
+    sendRelayE2e({ type: "device.features", features: [HOST_FEATURE_SESSION_P2P, "host.desktop.v1"] });
     await vi.waitFor(() =>
       expect(
         relayInbox.some(
           (m) =>
             m.type === "device.ready" &&
             Array.isArray(m.deviceFeatures) &&
-            m.deviceFeatures.includes(HOST_FEATURE_SESSION_P2P),
+            m.deviceFeatures.includes(HOST_FEATURE_SESSION_P2P) &&
+            m.deviceFeatures.includes("host.desktop.v1"),
         ),
       ).toBe(true),
     );
@@ -407,10 +408,19 @@ describe("ADR-0122 HostService SessionP2pManager end-to-end", () => {
       hostCandidate.address,
     );
 
-    // Wait for P2P path to complete HS1..HS3 and upgrade activePath to `"p2p"`!
+    // Wait for P2P path to complete HS1..HS3 and upgrade activePath to `"p2p"` without wiping `host.desktop.v1`!
     await vi.waitFor(() => {
       expect(host!.activePathOf("phone-1")).toBe("p2p");
       expect(p2pInbox.some((m) => m.type === "device.path" && m.path === "p2p")).toBe(true);
+      expect(
+        p2pInbox.some(
+          (m) =>
+            m.type === "device.ready" &&
+            Array.isArray(m.deviceFeatures) &&
+            m.deviceFeatures.includes(HOST_FEATURE_SESSION_P2P) &&
+            m.deviceFeatures.includes("host.desktop.v1"),
+        ),
+      ).toBe(true);
     });
 
     // 4. Enable 10% UDP packet loss + 25% jitter and stream a 200 KiB multi-piece payload over `"p2p"`!

@@ -865,20 +865,64 @@ func buildRemoteDesktopTextEvents(_ text: String, maxUtf16Units: Int = 4096) -> 
     return events
 }
 
+func isPhysicalLanUdpPeer(address: String?, viaOverlaySocket: Bool = false) -> Bool {
+    guard !viaOverlaySocket, let raw = address?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return false
+    }
+    let withoutScope = raw.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+    let lower = withoutScope.lowercased()
+    let clean = lower.hasPrefix("::ffff:") ? String(withoutScope.dropFirst(7)) : withoutScope
+    if clean.contains(":") {
+        let low6 = clean.lowercased()
+        if low6 == "::1" { return true }
+        return low6.hasPrefix("fe8") || low6.hasPrefix("fe9") || low6.hasPrefix("fea") || low6.hasPrefix("feb")
+    }
+    let parts = clean.split(separator: ".")
+    guard parts.count == 4,
+          let a = Int(parts[0]), let b = Int(parts[1]),
+          let c = Int(parts[2]), let d = Int(parts[3]),
+          (0...255).contains(a), (0...255).contains(b),
+          (0...255).contains(c), (0...255).contains(d) else {
+        return false
+    }
+    if a == 127 { return true }
+    if a == 198 && (b == 18 || b == 19) { return false }
+    if a == 100 && (64...127).contains(b) { return false }
+    return (a == 192 && b == 168) || a == 10 || (a == 172 && (16...31).contains(b))
+}
+
+func resolveRemoteDesktopRouteLabel(
+    activePath: String?,
+    transportMode: RemoteDesktopTransportMode?,
+    udpDirectActive: Bool,
+    udpPeerIsLan: Bool = false
+) -> String {
+    let isUdp = udpDirectActive || transportMode == .udpP2P
+    if isUdp {
+        return udpPeerIsLan ? "LAN" : "P2P"
+    }
+    if activePath == "lan" {
+        return "LAN"
+    }
+    if activePath == "p2p" {
+        return "P2P"
+    }
+    return "Relay"
+}
+
 func formatRemoteDesktopTransportBadge(
     activePath: String?,
     transportMode: RemoteDesktopTransportMode?,
     udpDirectActive: Bool,
-    codec: RemoteDesktopCodec?
+    codec: RemoteDesktopCodec?,
+    udpPeerIsLan: Bool = false
 ) -> String {
-    let route: String
-    if udpDirectActive || transportMode == .udpP2P || activePath == "p2p" {
-        route = "P2P"
-    } else if activePath == "lan" {
-        route = "LAN"
-    } else {
-        route = "Relay"
-    }
+    let route = resolveRemoteDesktopRouteLabel(
+        activePath: activePath,
+        transportMode: transportMode,
+        udpDirectActive: udpDirectActive,
+        udpPeerIsLan: udpPeerIsLan
+    )
     if let codec {
         return "\(route) · \(codec.displayLabel)"
     }
@@ -2608,8 +2652,10 @@ final class RemoteDesktopUdpClient {
     private var pingSentAtNs: [UInt32: UInt64] = [:]
     private var nextControlSeq: UInt32 = 1
     private var pendingControlAcks: Set<UInt32> = []
+    private var peerActivatedAtNs: UInt64 = 0
     private var lastInboundAtNs: UInt64 = 0
     private var lastMediaInboundAtNs: UInt64 = 0
+    private var penalizedPeersUntilNs: [String: UInt64] = [:]
     private var latestRttMs: Int = 35
     private var heldFrames: [(frame: RemoteDesktopMediaFrame, storedAtNs: UInt64)] = []
     private var markedActive = false
@@ -2619,6 +2665,7 @@ final class RemoteDesktopUdpClient {
     var onAudioPacket: ((RemoteDesktopAudioPacket) -> Void)?
     var onKcpPacket: ((Data) -> Void)?
     var onActiveChanged: ((Bool) -> Void)?
+    var onPeerLanChanged: ((Bool) -> Void)?
     var onRttMs: ((Int) -> Void)?
     var onLocalCandidatesRefreshed: (([RemoteDesktopUdpCandidate], String, Int?) -> Void)?
     var relayUrlProvider: (() -> String?)?
@@ -3331,16 +3378,22 @@ final class RemoteDesktopUdpClient {
                 && nowNs > self.lastInboundAtNs
                 && (nowNs - self.lastInboundAtNs) >= self.livenessTimeoutNs
             let mediaBlackholeTimeout = max(self.livenessTimeoutNs, Self.mediaBlackholeTimeoutNs)
+            let mediaRefNs = self.lastMediaInboundAtNs > 0 ? self.lastMediaInboundAtNs : self.peerActivatedAtNs
             let mediaBlackholeStall = (self.isWaitingForKeyframeProvider?() == true)
-                && self.lastMediaInboundAtNs > 0
-                && nowNs > self.lastMediaInboundAtNs
-                && (nowNs - self.lastMediaInboundAtNs) >= mediaBlackholeTimeout
+                && mediaRefNs > 0
+                && nowNs > mediaRefNs
+                && (nowNs - mediaRefNs) >= mediaBlackholeTimeout
             if self.markedActive && (totalSilenceStall || mediaBlackholeStall) {
+                if mediaBlackholeStall && !totalSilenceStall, let peerAddr = self.verifiedPeer?.address.lowercased() {
+                    self.penalizedPeersUntilNs[peerAddr] = nowNs + 15_000_000_000
+                }
                 self.markedActive = false
                 self.verifiedPeer = nil
                 self.verifiedSockFd = -1
+                self.peerActivatedAtNs = 0
                 self.lastMediaInboundAtNs = 0
                 self.pingCount = 0
+                self.onPeerLanChanged?(false)
                 self.onActiveChanged?(false)
             }
 
@@ -3400,8 +3453,20 @@ final class RemoteDesktopUdpClient {
         }
     }
 
+    private func isPeerPenalized(_ address: String, nowNs: UInt64) -> Bool {
+        let key = address.lowercased()
+        guard let until = penalizedPeersUntilNs[key] else { return false }
+        if nowNs >= until {
+            penalizedPeersUntilNs.removeValue(forKey: key)
+            return false
+        }
+        return true
+    }
+
     private func probeAllCandidates(includePredicted: Bool) {
-        var targets = candidateEndpoints
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let unpenalized = candidateEndpoints.filter { !isPeerPenalized($0.address, nowNs: nowNs) }
+        var targets = unpenalized.isEmpty ? candidateEndpoints : unpenalized
         if includePredicted && !predictedEndpoints.isEmpty {
             targets.append(contentsOf: predictedEndpoints)
         }
@@ -3535,7 +3600,8 @@ final class RemoteDesktopUdpClient {
         if kind == RemoteDesktopUdpPacket.audioType {
             if let orbaData = try? RemoteDesktopUdpPacket.decodeAudioDatagram(data, key: key),
                let audioPacket = try? RemoteDesktopAudioPacket.decode(orbaData) {
-                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+                lastMediaInboundAtNs = nowNs
+                noteActive(from: sender, viaFd: viaFd, nowNs: nowNs, fromMediaPacket: true)
                 onAudioPacket?(audioPacket)
             }
             return
@@ -3552,7 +3618,7 @@ final class RemoteDesktopUdpClient {
             return
         }
         lastMediaInboundAtNs = nowNs
-        noteActive(from: sender, viaFd: viaFd, nowNs: nowNs)
+        noteActive(from: sender, viaFd: viaFd, nowNs: nowNs, fromMediaPacket: true)
         let assembled = reassembler.ingest(chunk, nowNs: nowNs)
         let missing = reassembler.drainPendingNacks(
             nowNs: nowNs,
@@ -3621,19 +3687,31 @@ final class RemoteDesktopUdpClient {
         heldFrames.removeAll()
     }
 
-    private func noteActive(from sender: UdpEndpoint, viaFd: Int32, nowNs: UInt64) {
+    private func noteActive(from sender: UdpEndpoint, viaFd: Int32, nowNs: UInt64, fromMediaPacket: Bool = false) {
+        if fromMediaPacket {
+            penalizedPeersUntilNs.removeValue(forKey: sender.address.lowercased())
+        } else if isPeerPenalized(sender.address, nowNs: nowNs) {
+            return
+        }
         if let current = verifiedPeer, current != sender {
             let freshActive = lastInboundAtNs > 0 && nowNs >= lastInboundAtNs && (nowNs - lastInboundAtNs) < 1_200_000_000
             if freshActive && remoteDesktopCandidatePriorityRank(sender.address) > remoteDesktopCandidatePriorityRank(current.address) {
                 return
             }
         }
+        let peerChanged = verifiedPeer != sender
         lastInboundAtNs = nowNs
         verifiedPeer = sender
         if viaFd >= 0 {
             verifiedSockFd = viaFd
         }
-        guard !markedActive else { return }
+        let becameActive = !markedActive
+        if becameActive || peerChanged {
+            peerActivatedAtNs = nowNs
+            let viaOverlay = (overlaySock4 >= 0 && viaFd == overlaySock4)
+            onPeerLanChanged?(isPhysicalLanUdpPeer(address: sender.address, viaOverlaySocket: viaOverlay))
+        }
+        guard becameActive else { return }
         markedActive = true
         onActiveChanged?(true)
     }
@@ -3641,6 +3719,8 @@ final class RemoteDesktopUdpClient {
     private func teardownSocketsOnQueue() {
         verifiedPeer = nil
         verifiedSockFd = -1
+        peerActivatedAtNs = 0
+        penalizedPeersUntilNs.removeAll()
         candidateEndpoints.removeAll()
         predictedEndpoints.removeAll()
         sock4 = -1
@@ -4577,6 +4657,7 @@ final class RemoteDesktopController: ObservableObject {
     @Published private(set) var localCursorNormY: Double = 500
     @Published private(set) var activeCodec: RemoteDesktopCodec?
     @Published private(set) var udpDirectActive = false
+    @Published private(set) var udpPeerIsLan = false
     @Published private(set) var frameSize: CGSize = .zero
     @Published private(set) var fps: Int?
     @Published private(set) var rttMs: Int?
@@ -4616,6 +4697,8 @@ final class RemoteDesktopController: ObservableObject {
         frameRenderObservers[token] != nil
     }
 
+    var isReady: (() -> Bool)?
+    var requestFeatureRenegotiation: (() -> Void)?
     var send: (([String: Any]) -> Bool)?
     var sendBinary: ((Data) -> Bool)?
     var relayUrlProvider: (() -> String?)? {
@@ -4637,6 +4720,10 @@ final class RemoteDesktopController: ObservableObject {
     private var startDispatchedSessionId: String?
     private var locallyStoppedSessionId: String?
     private var healedControlSessionId: String?
+    private(set) var screenMounted = false
+    private var pendingStartAfterNegotiation = false
+    private var featureRetryCount = 0
+    private var featureRetryTask: Task<Void, Never>?
 
     private final class ActiveDesktopFileUpload {
         let requestId: String
@@ -4750,6 +4837,7 @@ final class RemoteDesktopController: ObservableObject {
                 self.latestDisplaySampleBuffer = decoded.displaySampleBuffer
                 self.latestDecodedFrame = decoded
                 self.decodedFrameCount += 1
+                self.featureRetryCount = 0
                 if !self.isStreaming {
                     self.isStreaming = true
                     self.isStarting = false
@@ -4816,6 +4904,18 @@ final class RemoteDesktopController: ObservableObject {
                 if self.udpDirectActive != active {
                     self.udpDirectActive = active
                 }
+                if !active && self.udpPeerIsLan {
+                    self.udpPeerIsLan = false
+                }
+            }
+        }
+
+        udpClient.onPeerLanChanged = { [weak self] isLan in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.udpPeerIsLan != isLan {
+                    self.udpPeerIsLan = isLan
+                }
             }
         }
 
@@ -4857,12 +4957,22 @@ final class RemoteDesktopController: ObservableObject {
         return displays.first(where: { $0.isPrimary }) ?? displays.first
     }
 
+    func routeLabel(activePath: String?) -> String {
+        resolveRemoteDesktopRouteLabel(
+            activePath: activePath,
+            transportMode: stateSnapshot?.transportMode,
+            udpDirectActive: udpDirectActive,
+            udpPeerIsLan: udpPeerIsLan
+        )
+    }
+
     func transportBadge(activePath: String?) -> String {
         formatRemoteDesktopTransportBadge(
             activePath: activePath,
             transportMode: stateSnapshot?.transportMode,
             udpDirectActive: udpDirectActive,
-            codec: activeCodec ?? stateSnapshot?.activeCodec
+            codec: activeCodec ?? stateSnapshot?.activeCodec,
+            udpPeerIsLan: udpPeerIsLan
         )
     }
 
@@ -4876,12 +4986,48 @@ final class RemoteDesktopController: ObservableObject {
         !userRequestedViewOnly && (stateSnapshot?.policy.allowInput != false)
     }
 
+    func setScreenMounted(_ mounted: Bool) {
+        screenMounted = mounted
+        if mounted {
+            featureRetryCount = 0
+        } else {
+            pendingStartAfterNegotiation = false
+            featureRetryTask?.cancel()
+            featureRetryTask = nil
+        }
+    }
+
+    func handleConnectionNegotiated() {
+        guard (screenMounted || pendingStartAfterNegotiation),
+              activeSessionId == nil,
+              endedReason == nil,
+              (isReady?() ?? true) else {
+            return
+        }
+        pendingStartAfterNegotiation = false
+        _ = readState()
+        _ = startSession()
+    }
+
     @discardableResult
     func startSession(displayId: String? = nil, initialControlEnabled: Bool? = nil) -> Bool {
         guard let send else { return false }
         if let explicitControl = initialControlEnabled {
             userRequestedViewOnly = !explicitControl
         }
+        if let isReady, !isReady() {
+            if let displayId, !displayId.isEmpty {
+                selectedDisplayId = displayId
+            }
+            pendingStartAfterNegotiation = true
+            isStarting = true
+            statusError = nil
+            endedReason = nil
+            return false
+        }
+        pendingStartAfterNegotiation = false
+        featureRetryTask?.cancel()
+        featureRetryTask = nil
         if activeSessionId != nil {
             stopSession(sendStop: true, preserveViewOnlyPreference: true)
         }
@@ -4902,6 +5048,7 @@ final class RemoteDesktopController: ObservableObject {
         isStreaming = false
         hasReceivedFrame = false
         udpDirectActive = false
+        udpPeerIsLan = false
         fps = nil
         rttMs = nil
         statsTracker.reset()
@@ -5010,6 +5157,9 @@ final class RemoteDesktopController: ObservableObject {
         idrWatchdogTask = nil
         telemetryTask?.cancel()
         telemetryTask = nil
+        featureRetryTask?.cancel()
+        featureRetryTask = nil
+        pendingStartAfterNegotiation = false
         startDispatchedSessionId = nil
         statsTracker.reset()
         pendingStateReadSentAtMs.removeAll()
@@ -5025,6 +5175,7 @@ final class RemoteDesktopController: ObservableObject {
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
+        udpPeerIsLan = false
         stickyModifiers.clear()
         healedControlSessionId = nil
         if !preserveViewOnlyPreference {
@@ -5053,11 +5204,15 @@ final class RemoteDesktopController: ObservableObject {
     }
 
     func exitScreen() {
+        setScreenMounted(false)
+        featureRetryCount = 0
         stopSession(sendStop: true, preserveViewOnlyPreference: false)
     }
 
     func handleDisconnect() {
+        let shouldAutoStartOnReconnect = screenMounted || pendingStartAfterNegotiation || activeSessionId != nil || isStarting
         stopSession(sendStop: false, preserveViewOnlyPreference: true)
+        pendingStartAfterNegotiation = shouldAutoStartOnReconnect && screenMounted
         stateSnapshot = nil
         controlEnabled = desiredControlEnabled
         cursorState = nil
@@ -5868,6 +6023,7 @@ final class RemoteDesktopController: ObservableObject {
         } else if snapshot.permissions.screenRecording == "denied" {
             statusError = L10n.tr("电脑端缺少屏幕录制权限")
         } else {
+            featureRetryCount = 0
             statusError = nil
         }
 
@@ -5917,6 +6073,7 @@ final class RemoteDesktopController: ObservableObject {
             isStarting = false
             if snapshot.transportMode == .e2ee, udpDirectActive {
                 udpDirectActive = false
+                udpPeerIsLan = false
             }
             if let offer = snapshot.udpOffer, !offer.candidates.isEmpty {
                 udpClient.connect(offer: offer)
@@ -5943,6 +6100,7 @@ final class RemoteDesktopController: ObservableObject {
         audioPlayer.stop()
         udpClient.stop()
         udpDirectActive = false
+        udpPeerIsLan = false
         decoder.reset(sessionId: nil)
         activeSessionId = nil
         isStarting = false
@@ -6023,7 +6181,7 @@ final class RemoteDesktopController: ObservableObject {
         }
     }
 
-    func consumeProtocolError(requestId: String?, detail: String?) -> Bool {
+    func consumeProtocolError(requestId: String?, code: String? = nil, detail: String?) -> Bool {
         guard let requestId, requestId.hasPrefix("host-desktop:") else { return false }
         if requestId.hasPrefix("host-desktop:upload:") {
             if let active = activeFileUpload, active.requestId == requestId {
@@ -6041,7 +6199,46 @@ final class RemoteDesktopController: ObservableObject {
                 fileCb(.failure(NSError(domain: "OrbisRemoteDesktop", code: 15, userInfo: [NSLocalizedDescriptionKey: errMsg])))
             }
         }
+        let isFeatureUnnegotiated = code == "agent_feature_required" || (detail?.contains("未协商") == true)
+        if isFeatureUnnegotiated && featureRetryCount < 3 {
+            featureRetryCount += 1
+            requestFeatureRenegotiation?()
+            if requestId.hasPrefix("host-desktop:start:") || ((screenMounted || pendingStartAfterNegotiation) && !isStreaming) {
+                idrWatchdogTask?.cancel()
+                idrWatchdogTask = nil
+                telemetryTask?.cancel()
+                telemetryTask = nil
+                startDispatchedSessionId = nil
+                activeSessionId = nil
+                isStreaming = false
+                isStarting = true
+                statusError = nil
+                pendingStartAfterNegotiation = true
+                featureRetryTask?.cancel()
+                featureRetryTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(120))
+                    let deadline = Date().addingTimeInterval(3.0)
+                    while !Task.isCancelled, let self, Date() < deadline {
+                        guard self.screenMounted || self.pendingStartAfterNegotiation else { break }
+                        if self.activeSessionId != nil { break }
+                        if self.isReady?() ?? true {
+                            self.pendingStartAfterNegotiation = false
+                            _ = self.readState()
+                            _ = self.startSession()
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(80))
+                    }
+                }
+            }
+            return true
+        }
         if requestId.hasPrefix("host-desktop:start:") {
+            idrWatchdogTask?.cancel()
+            idrWatchdogTask = nil
+            telemetryTask?.cancel()
+            telemetryTask = nil
+            startDispatchedSessionId = nil
             isStarting = false
             isStreaming = false
             activeSessionId = nil
@@ -6068,8 +6265,9 @@ final class RemoteDesktopController: ObservableObject {
         guard let mediaFrame = try? RemoteDesktopMediaFrame.decode(chunk.bytes) else {
             return
         }
-        if udpDirectActive {
+        if udpDirectActive, stateSnapshot?.transportMode != .udpP2P {
             udpDirectActive = false
+            udpPeerIsLan = false
         }
         decoder.enqueue(mediaFrame, sessionId: chunk.transferId)
     }

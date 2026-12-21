@@ -70,16 +70,15 @@ internal object AppUpdateController {
     private var downloadJob: Job? = null
 
     fun configure(context: Context) {
+        if (configured) return
         val appContext = context.applicationContext
         val resolvedVersion = runCatching {
             appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
         }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() } ?: "0.0.0"
         currentVersionName = resolvedVersion
-        if (!configured) {
-            configured = true
-            scope.launch(Dispatchers.IO) {
-                cleanupStaleUpdateFiles(appContext, resolvedVersion)
-            }
+        configured = true
+        scope.launch(Dispatchers.IO) {
+            cleanupStaleUpdateFiles(appContext, resolvedVersion)
         }
     }
 

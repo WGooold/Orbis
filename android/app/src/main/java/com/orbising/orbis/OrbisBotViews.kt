@@ -1388,7 +1388,7 @@ internal fun OrbisBotTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.padding(end = 8.dp),
                 ) {
-                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                    if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                         val topFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
                         NeumorphIconButton(
                             onClick = {
@@ -1513,11 +1513,11 @@ internal fun OrbisBotTopBar(
                                     modifier = Modifier.testTag("orbis-bot-workspace-btn"),
                                 )
                             }
-                            if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                            if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                                 val menuFocusManager = androidx.compose.ui.platform.LocalFocusManager.current
                                 NeumorphMenuItem(
                                     text = { Text(L10n.tr("远程桌面"), color = palette.ink, fontWeight = FontWeight.Medium) },
-                                    enabled = state.e2eReady,
+                                    enabled = true,
                                     onClick = {
                                         actionsMenuOpen = false
                                         menuFocusManager.clearFocus()
@@ -2353,7 +2353,7 @@ internal fun OrbisBotDrawer(
                     palette = palette,
                     onClick = onOpenSessions,
                 )
-                if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                     BotDrawerNavRow(
                         icon = OrbisSymbols.RemoteDesktop,
                         title = L10n.tr("远程桌面"),
@@ -2912,7 +2912,7 @@ internal fun OrbisBotLiveWorkbench(
             },
             actions = {
                 SelectionToolbar(selecting = cards.selecting, contentAlignment = Alignment.CenterEnd, normal = {
-                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                    if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                         NeumorphIconButton(
                             onClick = onOpenRemoteDesktop,
                             icon = OrbisSymbols.RemoteDesktop,
@@ -4690,7 +4690,7 @@ private fun OrbisBotColdChat(
                         .testTag("orbis-bot-quick-prompts"),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (state.supportsRemoteDesktop && onOpenRemoteDesktop != null) {
+                    if (state.canOpenRemoteDesktop && onOpenRemoteDesktop != null) {
                         val promptHeight = 38.dp
                         val leadPad = botCapsuleIconPadding(promptHeight, 16.dp)
                         val trailPad = botCapsuleTextPadding(promptHeight)
@@ -4704,7 +4704,7 @@ private fun OrbisBotColdChat(
                                 modifier = Modifier.height(promptHeight).testTag("orbis-bot-cold-remote-desktop"),
                                 shape = CircleShape,
                                 shadowScale = 0.28f,
-                                enabled = state.e2eReady,
+                                enabled = true,
                                 onClick = onOpenRemoteDesktop,
                             ) {
                                 Row(

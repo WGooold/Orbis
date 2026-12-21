@@ -920,8 +920,12 @@ internal fun RemoteDesktopScreen(
     val remoteCursor by (controller?.cursorState?.collectAsState() ?: remember { mutableStateOf(null) })
     val jpegBitmap by (controller?.jpegFrame?.collectAsState() ?: remember { mutableStateOf(null) })
 
-    val connected = state.e2eReady && (state.connection == RelayConnection.ONLINE || state.path == "lan")
+    val connected = state.e2eReady && (state.connection == RelayConnection.ONLINE || state.path == "lan" || state.path == "p2p")
     val supported = state.supportsRemoteDesktop
+    val negotiating =
+        state.connection == RelayConnection.CONNECTING ||
+            state.connection == RelayConnection.RECONNECTING ||
+            (state.e2eReady && !state.desktopCapabilitiesConfirmed && state.lastConfirmedRemoteDesktop != false)
     val hasMiniWindow = onMiniWindowOpenChange != null && miniWindowContent != null
     val palette = LocalOrbisPalette.current
     val context = LocalContext.current
@@ -1420,11 +1424,11 @@ internal fun RemoteDesktopScreen(
     val activeDisplay = ui.activeDisplay
     val isMacHost = hostState?.platform == "darwin"
 
-    val pathLabel = when {
-        ui.isUdpTransport -> "P2P"
-        state.path == "lan" -> "LAN"
-        else -> "Relay"
-    }
+    val pathLabel = resolveRemoteDesktopPathLabel(
+        isUdpTransport = ui.isUdpTransport,
+        udpPeerIsLan = ui.udpPeerIsLan,
+        devicePath = state.path,
+    )
     val badgeText = if (ui.streaming || ui.connecting) {
         "$pathLabel ${ui.effectiveCodecLabel}"
     } else {
@@ -1537,6 +1541,7 @@ internal fun RemoteDesktopScreen(
                 val emptyState = resolveRemoteDesktopBlocker(
                     connected = connected,
                     supported = supported,
+                    negotiating = negotiating,
                     ui = ui,
                 )
                 if (emptyState != null) {
@@ -1550,6 +1555,7 @@ internal fun RemoteDesktopScreen(
                 } else {
                     RemoteDesktopViewport(
                         ui = ui,
+                        forceConnectingIndicator = negotiating,
                         isDirectPath = ui.isUdpTransport || state.path == "lan",
                         remoteCursor = remoteCursor,
                         jpegBitmap = jpegBitmap,
@@ -1996,6 +2002,7 @@ internal fun RemoteDesktopScreen(
                     val emptyState = resolveRemoteDesktopBlocker(
                         connected = connected,
                         supported = supported,
+                        negotiating = negotiating,
                         ui = ui,
                     )
                     if (emptyState != null) {
@@ -2009,6 +2016,7 @@ internal fun RemoteDesktopScreen(
                     } else {
                         RemoteDesktopViewport(
                             ui = ui,
+                            forceConnectingIndicator = negotiating,
                             isDirectPath = ui.isUdpTransport || state.path == "lan",
                             remoteCursor = remoteCursor,
                             jpegBitmap = jpegBitmap,
@@ -3088,25 +3096,28 @@ private fun CompactTopPillButton(
     }
 }
 
-private data class RemoteDesktopBlocker(
+internal data class RemoteDesktopBlocker(
     val title: String,
     val detail: String? = null,
     val icon: ImageVector = OrbisSymbols.Computer,
     val canRetry: Boolean = false,
 )
 
-private fun resolveRemoteDesktopBlocker(
+internal fun resolveRemoteDesktopBlocker(
     connected: Boolean,
     supported: Boolean,
+    negotiating: Boolean = false,
     ui: RemoteDesktopUiState,
 ): RemoteDesktopBlocker? {
     if (!connected) {
+        if (negotiating) return null
         return RemoteDesktopBlocker(
             title = L10n.tr("电脑未连接"),
             icon = OrbisSymbols.Computer,
         )
     }
     if (!supported) {
+        if (negotiating || ui.connecting) return null
         return RemoteDesktopBlocker(
             title = L10n.tr("请更新电脑端 Orbis Host"),
             icon = OrbisSymbols.Info,
@@ -3214,6 +3225,7 @@ private class RemoteDesktopTextureSurfaceSlot(
 @Composable
 private fun RemoteDesktopViewport(
     ui: RemoteDesktopUiState,
+    forceConnectingIndicator: Boolean = false,
     isDirectPath: Boolean = false,
     remoteCursor: RemoteDesktopCursorStateUi?,
     jpegBitmap: androidx.compose.ui.graphics.ImageBitmap?,
@@ -4321,7 +4333,7 @@ private fun RemoteDesktopViewport(
         }
 
         // Connecting indicator overlay before first frame arrives
-        if (ui.connecting && !ui.streaming) {
+        if ((ui.connecting || forceConnectingIndicator) && !ui.streaming) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(28.dp),

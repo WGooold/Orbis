@@ -1364,7 +1364,7 @@ struct HomeView: View, Equatable {
             OrbisSelectionToolbar(selecting: selecting) { progress in
                 HStack(spacing: 8) {
                     ExternalImportInboxButton()
-                    if store.supportsRemoteDesktop, let onRemoteDesktop {
+                    if store.canOpenRemoteDesktop, let onRemoteDesktop {
                         OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面"), action: onRemoteDesktop)
                             .offset(x: 24 * progress)
                             .accessibilityIdentifier("home-remote-desktop")
@@ -1421,7 +1421,7 @@ struct HomeView: View, Equatable {
                 onExitSelection: { selectedRuntimeIds = [] },
                 onDirectory: onDirectory,
                 onDownloads: onDownloads,
-                onRemoteDesktop: store.supportsRemoteDesktop ? onRemoteDesktop : nil,
+                onRemoteDesktop: store.canOpenRemoteDesktop ? onRemoteDesktop : nil,
                 onDraft: onDraft,
                 onCloseSelected: closeSelectedRuntimes
             ))
@@ -1482,7 +1482,7 @@ struct HomeView: View, Equatable {
                     } else if presentedCards(host).isEmpty {
                         OrbisEmptyState(symbol: "desktopcomputer", title: L10n.tr("暂无在线会话"))
                             .frame(minHeight: 180).accessibilityIdentifier("home-session-empty")
-                        if store.supportsRemoteDesktop, let onRemoteDesktop {
+                        if store.canOpenRemoteDesktop, let onRemoteDesktop {
                             Button(action: onRemoteDesktop) {
                                 HStack(spacing: 8) {
                                     OrbisRemoteDesktopGlyph(size: 18)

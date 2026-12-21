@@ -477,6 +477,9 @@ final class OrbisStore: ObservableObject {
     func performHostResourceAction(_ action: [String: Any]) { activeConnection.performHostResourceAction(action) }
     func clearResourceError() { activeConnection.clearResourceError() }
     var supportsRemoteDesktop: Bool { activeConnection.supportsRemoteDesktop }
+    var desktopCapabilitiesConfirmed: Bool { activeConnection.desktopCapabilitiesConfirmed }
+    var lastConfirmedRemoteDesktop: Bool? { activeConnection.lastConfirmedRemoteDesktop }
+    var canOpenRemoteDesktop: Bool { activeConnection.canOpenRemoteDesktop }
     var remoteDesktop: RemoteDesktopController { activeConnection.remoteDesktop }
     var supportsHostBot: Bool { activeConnection.supportsHostBot }
     var supportsHostBotConnectors: Bool { activeConnection.supportsHostBotConnectors }

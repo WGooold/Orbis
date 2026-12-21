@@ -1586,6 +1586,7 @@ export class RemoteDesktopUdpTransport {
   #lastMediaProgressAt = 0;
   #firstUdpFrameSeq: number | null = null;
   #lastUdpAckedSeq = -1;
+  readonly #penalizedPeers = new Map<string, { untilMs: number; strikes: number }>();
   #watchdogTimer: ReturnType<typeof setInterval> | undefined;
 
   private constructor(options: RemoteDesktopUdpTransportOptions) {
@@ -1891,6 +1892,28 @@ export class RemoteDesktopUdpTransport {
     return this.#pendingPacedChunks.some((item) => item.isKeyframe);
   }
 
+  #isPeerPenalized(address: string, now = this.#now()): boolean {
+    const clean = address.trim().toLowerCase();
+    const entry = this.#penalizedPeers.get(clean);
+    if (!entry) return false;
+    if (now >= entry.untilMs) {
+      this.#penalizedPeers.delete(clean);
+      return false;
+    }
+    return true;
+  }
+
+  #penalizeBlackholedPeer(address: string, now = this.#now()): void {
+    const clean = address.trim().toLowerCase();
+    if (!clean) return;
+    const prev = this.#penalizedPeers.get(clean);
+    const strikes = Math.min(4, (prev?.strikes ?? 0) + 1);
+    this.#penalizedPeers.set(clean, {
+      untilMs: now + 15_000 * strikes,
+      strikes,
+    });
+  }
+
   /**
    * Notifies the UDP transport that the client decoded frames up to `lastSeq`.
    * Clears acknowledged UDP frames from the stall tracker and refreshes both peer and media-progress liveness.
@@ -1907,6 +1930,9 @@ export class RemoteDesktopUdpTransport {
       const now = this.#now();
       this.#lastVerifiedAt = now;
       this.#lastMediaProgressAt = now;
+      if (this.#peer) {
+        this.#penalizedPeers.delete(this.#peer.address.trim().toLowerCase());
+      }
     }
   }
 
@@ -2404,6 +2430,9 @@ export class RemoteDesktopUdpTransport {
           Math.max(this.#stallTimeoutMs, DEFAULT_REMOTE_DESKTOP_UDP_MEDIA_BLACKHOLE_TIMEOUT_MS),
         );
         if (oldestAge >= blackholeTimeoutMs && now - this.#lastMediaProgressAt >= blackholeTimeoutMs) {
+          if (this.#peer) {
+            this.#penalizeBlackholedPeer(this.#peer.address, now);
+          }
           this.#triggerFallback("liveness_timeout");
           return false;
         }
@@ -3120,11 +3149,12 @@ export class RemoteDesktopUdpTransport {
         : rinfo.address;
       const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
       const shouldNominate =
-        !this.#active ||
-        !this.#peer ||
-        (this.#peer.address === cleanAddr && this.#peer.port === rinfo.port) ||
-        now - this.#lastVerifiedAt >= 1_200 ||
-        candidatePathPriorityRank(cleanAddr) <= candidatePathPriorityRank(this.#peer.address);
+        !this.#isPeerPenalized(cleanAddr, now) &&
+        (!this.#active ||
+          !this.#peer ||
+          (this.#peer.address === cleanAddr && this.#peer.port === rinfo.port) ||
+          now - this.#lastVerifiedAt >= 1_200 ||
+          candidatePathPriorityRank(cleanAddr) <= candidatePathPriorityRank(this.#peer.address));
       if (shouldNominate) {
         const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
         this.#peer = { address: cleanAddr, port: rinfo.port, family };
@@ -3154,6 +3184,7 @@ export class RemoteDesktopUdpTransport {
       const cleanAddr = rinfo.address.toLowerCase().startsWith("::ffff:")
         ? rinfo.address.slice(7)
         : rinfo.address;
+      this.#penalizedPeers.delete(cleanAddr.trim().toLowerCase());
       const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
       const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
       this.#peer = { address: cleanAddr, port: rinfo.port, family };
@@ -3190,23 +3221,24 @@ export class RemoteDesktopUdpTransport {
         ? rinfo.address.slice(7)
         : rinfo.address;
       const family: "ipv4" | "ipv6" = cleanAddr.includes(":") ? "ipv6" : "ipv4";
-      const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
-      this.#peer = { address: cleanAddr, port: rinfo.port, family };
-      if (rxSocket) this.#activePeerSocket = rxSocket;
       const nowCtrl = this.#now();
-      this.#lastVerifiedAt = nowCtrl;
-      if (!wasActive || peerChanged) {
-        this.#lastMediaProgressAt = nowCtrl;
-      }
-      this.#active = true;
-      this.#clearPunchBurstTimers();
-
       const requiresAck = (controlFlags & REMOTE_DESKTOP_UDP_CONTROL_FLAG_REQUIRES_ACK) !== 0;
       if (requiresAck) {
         this.#sendControlAck(cleanAddr, rinfo.port, parsedControl.controlSeq, rxSocket);
       }
-      if (!wasActive || peerChanged) {
-        this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
+      if (!this.#isPeerPenalized(cleanAddr, nowCtrl)) {
+        const peerChanged = !this.#peer || this.#peer.address !== cleanAddr || this.#peer.port !== rinfo.port;
+        this.#peer = { address: cleanAddr, port: rinfo.port, family };
+        if (rxSocket) this.#activePeerSocket = rxSocket;
+        this.#lastVerifiedAt = nowCtrl;
+        if (!wasActive || peerChanged) {
+          this.#lastMediaProgressAt = nowCtrl;
+        }
+        this.#active = true;
+        this.#clearPunchBurstTimers();
+        if (!wasActive || peerChanged) {
+          this.#options.onActivated?.({ address: cleanAddr, port: rinfo.port, family });
+        }
       }
       if (requiresAck) {
         if (this.#seenReliableControlSeqs.has(parsedControl.controlSeq)) {
@@ -3249,11 +3281,12 @@ export class RemoteDesktopUdpTransport {
     // while nominating `this.#peer` using Best-Rank Path Priority so a slower Tailscale/WAN
     // probe from the same burst never downgrades an already-active 1ms LAN / Campus-L3 path!
     const shouldNominate =
-      !this.#active ||
-      !this.#peer ||
-      (this.#peer.address === cleanAddr && this.#peer.port === rinfo.port) ||
-      now - this.#lastVerifiedAt >= 1_200 ||
-      candidatePathPriorityRank(cleanAddr) <= candidatePathPriorityRank(this.#peer.address);
+      !this.#isPeerPenalized(cleanAddr, now) &&
+      (!this.#active ||
+        !this.#peer ||
+        (this.#peer.address === cleanAddr && this.#peer.port === rinfo.port) ||
+        now - this.#lastVerifiedAt >= 1_200 ||
+        candidatePathPriorityRank(cleanAddr) <= candidatePathPriorityRank(this.#peer.address));
 
     if (kind === REMOTE_DESKTOP_UDP_KIND_PING) {
       this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket);
@@ -3315,6 +3348,8 @@ export class RemoteDesktopUdpTransport {
   #triggerFallback(reason: "liveness_timeout" | "socket_error"): void {
     if (!this.#active || this.#closed) return;
     this.#active = false;
+    this.#peer = undefined;
+    this.#activePeerSocket = undefined;
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
     this.#lastMediaProgressAt = 0;

@@ -57,7 +57,7 @@ struct ConnectionStatusView: View {
                             identifier: "settings-resources",
                             action: onOpenResources
                         )
-                        if store.supportsRemoteDesktop {
+                        if store.canOpenRemoteDesktop {
                             settingsRowDivider(palette)
                             settingsListRow(
                                 title: L10n.tr("远程桌面"),

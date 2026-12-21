@@ -80,8 +80,8 @@ import {
 export const REMOTE_DESKTOP_POLICY_FILE = "remote-desktop-policy.json";
 export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT = 48;
 export const REMOTE_DESKTOP_UDP_MAX_IN_FLIGHT = 96;
-export const REMOTE_DESKTOP_E2EE_MIN_IN_FLIGHT_BYTES = 960 * 1024;
-export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT_BYTES_CAP = 1_024 * 1024;
+export const REMOTE_DESKTOP_E2EE_MIN_IN_FLIGHT_BYTES = 256 * 1024;
+export const REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT_BYTES_CAP = 512 * 1024;
 export const REMOTE_DESKTOP_UDP_MIN_IN_FLIGHT_BYTES = 2_560 * 1024;
 export const REMOTE_DESKTOP_MAX_IN_FLIGHT_BYTES_CAP = 8 * 1024 * 1024;
 export const REMOTE_DESKTOP_IN_FLIGHT_STALE_MS = 1_100;
@@ -343,13 +343,16 @@ function isNewerUint32Seq(candidate: number, previous: number): boolean {
 export function selectDesktopStreamProfile(opts: {
   quality: RemoteDesktopQualityPreset;
   isDirectPath: boolean;
+  transportMode?: RemoteDesktopTransportMode | undefined;
   explicitMaxDimension?: number | undefined;
   explicitMaxFps?: number | undefined;
   clientMaxFps?: number | undefined;
   hostDisplayRefreshHz?: number | undefined;
 }): StreamTargetProfile {
+  const isRawUdpDirect = opts.isDirectPath && (opts.transportMode ?? "udp_p2p") === "udp_p2p";
+  const isTcpLanE2ee = opts.isDirectPath && !isRawUdpDirect;
   let directFps = 60;
-  if (opts.isDirectPath) {
+  if (isRawUdpDirect) {
     const requestedClientFps =
       opts.clientMaxFps !== undefined && Number.isFinite(opts.clientMaxFps)
         ? Math.min(120, Math.max(60, Math.round(opts.clientMaxFps)))
@@ -365,25 +368,32 @@ export function selectDesktopStreamProfile(opts: {
 
   let base: StreamTargetProfile;
   if (opts.quality === "sharp") {
-    base = opts.isDirectPath
+    base = isRawUdpDirect
       ? { maxDimension: 3840, maxFps: directFps, bitrateKbps: Math.round(48_000 * highRefreshScale) }
-      : { maxDimension: 1920, maxFps: 30, bitrateKbps: 3_800 };
+      : isTcpLanE2ee
+        ? { maxDimension: 2560, maxFps: 30, bitrateKbps: 8_000 }
+        : { maxDimension: 1920, maxFps: 30, bitrateKbps: 3_800 };
   } else if (opts.quality === "fluency") {
-    base = opts.isDirectPath
+    base = isRawUdpDirect
       ? { maxDimension: 2560, maxFps: directFps, bitrateKbps: Math.round(18_000 * highRefreshScale) }
-      : { maxDimension: 1280, maxFps: 30, bitrateKbps: 1_500 };
+      : isTcpLanE2ee
+        ? { maxDimension: 1600, maxFps: 45, bitrateKbps: 4_500 }
+        : { maxDimension: 1280, maxFps: 30, bitrateKbps: 1_500 };
   } else {
-    // "auto" preset: full native 4K/Retina (up to 3840px) @ 60..120fps (32..40 Mbps) on Direct (LAN / UDP P2P),
+    // "auto" preset: full native 4K/Retina (up to 3840px) @ 60..120fps (32..40 Mbps) on raw UDP Direct,
+    // TCP-safe 1080p @ 30fps (6 Mbps, zero JSON WebSocket head-of-line flood) on LAN E2EE TCP fallback,
     // and steady 1600p @ 30fps (2.5 Mbps -> ~415 KB/s after E2EE framing) on Relay.
-    base = opts.isDirectPath
+    base = isRawUdpDirect
       ? { maxDimension: 3840, maxFps: directFps, bitrateKbps: Math.round(32_000 * highRefreshScale) }
-      : { maxDimension: 1600, maxFps: 30, bitrateKbps: 2_500 };
+      : isTcpLanE2ee
+        ? { maxDimension: 1920, maxFps: 30, bitrateKbps: 6_000 }
+        : { maxDimension: 1600, maxFps: 30, bitrateKbps: 2_500 };
   }
   const finalMaxDimension = opts.explicitMaxDimension ?? base.maxDimension;
   const finalMaxFps = opts.explicitMaxFps ?? base.maxFps;
   let finalBitrateKbps = base.bitrateKbps;
   if (opts.explicitMaxDimension !== undefined || opts.explicitMaxFps !== undefined) {
-    if (opts.isDirectPath) {
+    if (isRawUdpDirect) {
       const dimBaseKbps =
         finalMaxDimension <= 1280
           ? 8_000
@@ -401,6 +411,17 @@ export function selectDesktopStreamProfile(opts: {
               ? 1.2
               : 1.35;
       finalBitrateKbps = Math.min(60_000, Math.max(3_000, Math.round(dimBaseKbps * fpsFactor)));
+    } else if (isTcpLanE2ee) {
+      const lanTcpDimKbps =
+        finalMaxDimension <= 1280
+          ? 3_200
+          : finalMaxDimension <= 1920
+            ? 6_000
+            : finalMaxDimension <= 2560
+              ? 8_000
+              : 10_000;
+      const lanTcpFpsFactor = finalMaxFps <= 30 ? 1.0 : 1.2;
+      finalBitrateKbps = Math.min(12_000, Math.max(1_500, Math.round(lanTcpDimKbps * lanTcpFpsFactor)));
     } else {
       const relayDimKbps =
         finalMaxDimension <= 1280
@@ -966,12 +987,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
       natKind: session.remoteUdpNatKind,
       portDelta: session.remoteUdpPortDelta,
     });
-    // Only physical LAN WebSocket (`nextPath === "lan"`) gets unlocked 4K/60Mbps E2EE ceiling;
-    // ADR-0122 KCP (`nextPath === "p2p"`) stays on the 1 MiB-safe E2EE profile until UDP P2P media activates.
+    // When UDP is not active (`transportMode === "e2ee"`), physical LAN WebSocket uses the TCP-safe E2EE ceiling
+    // (avoiding 40+ Mbps base64 JSON WebSocket floods), while ADR-0122 KCP (`nextPath === "p2p"`) uses Relay-safe E2EE.
     const isDirect = nextPath === "lan";
     const profile = selectDesktopStreamProfile({
       quality: session.quality,
       isDirectPath: isDirect,
+      transportMode: session.transportMode,
       explicitMaxDimension: session.explicitMaxDimension,
       explicitMaxFps: session.explicitMaxFps,
       clientMaxFps: session.clientMaxFps,
@@ -1120,6 +1142,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const profile = selectDesktopStreamProfile({
       quality,
       isDirectPath,
+      transportMode: "e2ee",
       explicitMaxDimension: request.maxDimension,
       explicitMaxFps: request.maxFps,
       clientMaxFps: request.clientMaxFps,
@@ -1219,6 +1242,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             const directProfile = selectDesktopStreamProfile({
               quality: session.quality,
               isDirectPath: true,
+              transportMode: "udp_p2p",
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
               clientMaxFps: session.clientMaxFps,
@@ -1294,6 +1318,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
             const fallbackProfile = selectDesktopStreamProfile({
               quality: session.quality,
               isDirectPath: currentPath === "lan",
+              transportMode: "e2ee",
               explicitMaxDimension: session.explicitMaxDimension,
               explicitMaxFps: session.explicitMaxFps,
               clientMaxFps: session.clientMaxFps,
@@ -1557,11 +1582,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
     }
 
     if (requiresHelperUpdate) {
+      const isUdpActive = session.transportMode === "udp_p2p" && Boolean(session.udp?.isActive);
       const isDirect =
-        session.transportMode === "udp_p2p" || this.#transport?.getDevicePath?.(deviceId) === "lan";
+        isUdpActive || this.#transport?.getDevicePath?.(deviceId) === "lan";
       const profile = selectDesktopStreamProfile({
         quality: session.quality,
         isDirectPath: isDirect,
+        transportMode: isUdpActive ? "udp_p2p" : "e2ee",
         explicitMaxDimension: session.explicitMaxDimension,
         explicitMaxFps: session.explicitMaxFps,
         clientMaxFps: session.clientMaxFps,
@@ -1654,13 +1681,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
       // recovery IDR shrinks to clear narrow WAN / Wi-Fi upload bottlenecks without tail-drop loops.
       if (session.consecutivePliCount >= 2 && now - session.lastCongestedAtMs >= 600) {
         const isUdp = session.transportMode === "udp_p2p" && Boolean(session.udp?.isActive);
-        const isDirect = isUdp || this.#transport?.getDevicePath?.(session.deviceId) === "lan";
         const rawFloor =
           session.quality === "sharp"
-            ? (isDirect ? 2_500 : 1_200)
+            ? (isUdp ? 2_500 : 1_200)
             : session.quality === "fluency"
-              ? (isDirect ? 1_200 : 600)
-              : (isDirect ? 1_500 : 800);
+              ? (isUdp ? 1_200 : 600)
+              : (isUdp ? 1_500 : 800);
         const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, rawFloor);
         const trimmed = Math.max(bitrateFloor, Math.round(session.currentBitrateKbps * 0.8));
         session.lastCongestedAtMs = now;
@@ -1736,13 +1762,13 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
     const rawBitrateFloor =
       session.quality === "sharp"
-        ? (isDirect ? 2_500 : 1_200)
+        ? (isUdp ? 2_500 : 1_200)
         : session.quality === "fluency"
-          ? (isDirect ? 1_200 : 600)
-          : (isDirect ? 1_500 : 800);
+          ? (isUdp ? 1_200 : 600)
+          : (isUdp ? 1_500 : 800);
     const bitrateFloor = Math.min(session.ceilingProfile.bitrateKbps, rawBitrateFloor);
-    // Keep motion locked at >= 60 FPS on Direct fluency, >= 45 FPS on Direct auto/sharp, and >= 30 FPS on Relay.
-    const rawFpsFloor = !isDirect ? 30 : session.quality === "fluency" ? 60 : 45;
+    // Keep motion locked at >= 60 FPS on UDP Direct fluency, >= 45 FPS on UDP Direct auto/sharp, and >= 30 FPS on TCP E2EE.
+    const rawFpsFloor = !isUdp ? 30 : session.quality === "fluency" ? 60 : 45;
     const fpsFloor = Math.min(session.ceilingProfile.maxFps, rawFpsFloor);
 
     // IdleHold (from nnDesk): freeze upward bitrate probing after >= 2s of continuous tiny static P_SKIP frames.
@@ -1966,8 +1992,8 @@ export class RemoteDesktopManager implements DesktopMcpController {
     const isUdp = session.transportMode === "udp_p2p" && session.udp?.isActive;
     const minFloor = isUdp ? REMOTE_DESKTOP_UDP_MIN_IN_FLIGHT_BYTES : REMOTE_DESKTOP_E2EE_MIN_IN_FLIGHT_BYTES;
     const maxCap = isUdp ? REMOTE_DESKTOP_MAX_IN_FLIGHT_BYTES_CAP : REMOTE_DESKTOP_E2EE_MAX_IN_FLIGHT_BYTES_CAP;
-    // Allow ~350ms on UDP P2P (up to 8 MiB for 4K/120fps) and cap E2EE TCP at 1 MiB to prevent TCP bufferbloat.
-    const windowSeconds = isUdp ? 0.35 : 0.65;
+    // Allow ~350ms on UDP P2P (up to 8 MiB for 4K/120fps) and cap E2EE TCP at 256..512 KiB (~250ms) to prevent TCP bufferbloat.
+    const windowSeconds = isUdp ? 0.35 : 0.25;
     const bdpBytes = Math.round(((session.currentBitrateKbps * 1_000) / 8) * windowSeconds);
     return Math.min(maxCap, Math.max(minFloor, bdpBytes));
   }

@@ -751,6 +751,9 @@ data class RemoteState(
     val botLastResultStatus: String? = null,
     val supportsHostResources: Boolean = false,
     val supportsRemoteDesktop: Boolean = false,
+    val desktopCapabilitiesConfirmed: Boolean = false,
+    // Per pairing, for navigation/cold-start entry only. Never grant wire capabilities from this hint.
+    val lastConfirmedRemoteDesktop: Boolean? = null,
     val hostResourceSnapshot: HostResourceSnapshotUi? = null,
     val hostResourcesLoading: Boolean = false,
     val hostResourceActionBusy: Boolean = false,
@@ -2038,6 +2041,14 @@ private fun RemoteState.confirmedBotAvailability(): Boolean? = when {
     else -> botSnapshot?.enabled ?: lastConfirmedBotAvailability
 }
 
+internal val RemoteState.canOpenRemoteDesktop: Boolean
+    get() = supportsRemoteDesktop || (!desktopCapabilitiesConfirmed && lastConfirmedRemoteDesktop != false)
+
+internal fun RemoteState.confirmedRemoteDesktopAvailability(): Boolean? = when {
+    !desktopCapabilitiesConfirmed -> lastConfirmedRemoteDesktop
+    else -> supportsRemoteDesktop
+}
+
 internal fun RemoteState.markReconnecting(): RemoteState {
     // A response command may be in flight when the phone disappears. Its outcome is
     // unknown, so keep the request and let the next interaction.snapshot reconcile it.
@@ -2053,6 +2064,9 @@ internal fun RemoteState.markReconnecting(): RemoteState {
     return copy(
         connection = RelayConnection.RECONNECTING,
         lastConfirmedBotAvailability = confirmedBotAvailability(),
+        lastConfirmedRemoteDesktop = confirmedRemoteDesktopAvailability(),
+        supportsRemoteDesktop = false,
+        desktopCapabilitiesConfirmed = false,
         // Keep a visible Bot chat, but revisions are scoped to one connection.
         botSnapshotsById = emptyMap(),
         botError = null,
@@ -2630,6 +2644,9 @@ class RelayReducer(
                     agentDial = state.agentDial.disconnected(),
                     agentExtensions = state.agentExtensions.disconnected(),
                     lastConfirmedBotAvailability = state.confirmedBotAvailability(),
+                    lastConfirmedRemoteDesktop = state.confirmedRemoteDesktopAvailability(),
+                    supportsRemoteDesktop = false,
+                    desktopCapabilitiesConfirmed = false,
                     botSnapshotsById = emptyMap(),
                     botError = null,
                     supportsHostBot = false,

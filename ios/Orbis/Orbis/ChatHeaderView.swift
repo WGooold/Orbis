@@ -401,7 +401,7 @@ struct ChatHeaderView: View, Equatable {
                 .accessibilityHint(runtime.agentKind == "opencode" ? L10n.tr("会话配置") : L10n.tr("模型与深度")).accessibilityIdentifier("chat-title")
                 .accessibilityAddTraits(.isButton)
         } trailing: {
-            if actions.connection.supportsRemoteDesktop, let onRemoteDesktop {
+            if actions.connection.canOpenRemoteDesktop, let onRemoteDesktop {
                 OrbisRemoteDesktopIconButton(label: L10n.tr("远程桌面")) {
                     composerFocus.focused = false
                     onRemoteDesktop()

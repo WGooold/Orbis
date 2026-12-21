@@ -41,10 +41,16 @@ describe("localLanEndpoints", () => {
     expect(endpoints.map((item) => item.host)).toEqual(["10.0.0.5", "10.0.0.6"]);
   });
 
-  it("APIPA 地址不算——169.254 到不了手机，写进二维码只会白等一次连接超时", () => {
+  it("APIPA、Clash Fake-IP TUN 与 Tailscale CGNAT 地址不算——避免把代理虚拟网卡或异地隧道误判为局域网", () => {
     const endpoints = localLanEndpoints(42130, {
       eth0: [
         { address: "169.254.12.34", netmask: "255.255.0.0", family: "IPv4", mac: "aa:bb:cc:dd:ee:ff", internal: false, cidr: "169.254.12.34/16" },
+      ],
+      Meta: [
+        { address: "198.18.0.1", netmask: "255.255.255.252", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "198.18.0.1/30" },
+      ],
+      Tailscale: [
+        { address: "100.86.157.85", netmask: "255.255.255.255", family: "IPv4", mac: "00:00:00:00:00:00", internal: false, cidr: "100.86.157.85/32" },
       ],
     });
 

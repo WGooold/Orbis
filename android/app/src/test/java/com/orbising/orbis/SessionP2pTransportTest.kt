@@ -329,4 +329,204 @@ class SessionP2pTransportTest {
             client.disconnect()
         }
     }
+
+    @Test(timeout = 10_000)
+    fun setForegroundActiveAndOutboundSendDoNotBlockUiThreadWhileRelayLockIsHeld() {
+        val enteredRelayLock = java.util.concurrent.CountDownLatch(1)
+        val releaseRelayLock = java.util.concurrent.CountDownLatch(1)
+        val listenerRef = AtomicReference<RelaySocketListener?>()
+        val connectionRef = AtomicReference<RelaySocketConnection?>()
+
+        val client = RelayClient(
+            socketFactory = { _, listener ->
+                object : RelaySocketConnection {
+                    override fun start() {
+                        connectionRef.set(this)
+                        listenerRef.set(listener)
+                        listener.onOpen(this)
+                    }
+                    override fun queueSize(): Long = 0L
+                    override fun send(text: String): Boolean = true
+                    override fun close(code: Int, reason: String?): Boolean = true
+                    override fun cancel() {}
+                }
+            },
+        )
+
+        try {
+            client.connect(
+                device = DeviceCredential(
+                    relayUrl = "wss://relay.example.test",
+                    deviceId = "dev-ui-lock",
+                    credential = "cred",
+                ),
+                onMessage = { text, _ ->
+                    if (text.contains("block_inside_relay_lock")) {
+                        enteredRelayLock.countDown()
+                        releaseRelayLock.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                },
+                onOpen = {},
+                onClosed = {},
+                e2eOptions = E2eConnectOptions(
+                    hostId = "host-ui-lock",
+                    deviceId = "dev-ui-lock",
+                    deviceKeyPair = X25519KeyPair.generate(),
+                    pskRoot = ByteArray(32) { 7 },
+                ),
+            )
+
+            val readerThread = Thread {
+                listenerRef.get()!!.onMessage(
+                    connectionRef.get()!!,
+                    """{"type":"block_inside_relay_lock"}""",
+                )
+            }.apply { isDaemon = true; start() }
+
+            assertTrue("Background reader did not enter relayLock", enteredRelayLock.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+            val t0 = System.nanoTime()
+            client.setForegroundActive(false)
+            client.setForegroundActive(true)
+            val e2eReady = client.hasE2eChannel()
+            val queued = client.sendDeviceMessage(
+                buildJsonObject {
+                    put("type", "agent.state.request")
+                    put("protocolVersion", PROTOCOL_VERSION)
+                },
+            )
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+            assertFalse(e2eReady)
+            assertTrue("Expected pre-bootstrap message to queue without blocking on relayLock", queued)
+            assertTrue("UI lifecycle/send blocked on relayLock for ${elapsedMs}ms", elapsedMs < 250L)
+
+            releaseRelayLock.countDown()
+            readerThread.join(2_000)
+        } finally {
+            releaseRelayLock.countDown()
+            client.disconnect()
+        }
+    }
+
+    @Test(timeout = 15_000)
+    fun concurrentLanCallbacksAndForegroundTogglesNeverDeadlock() {
+        val psk = ByteArray(32) { (it + 3).toByte() }
+        val hostId = "host-lan-race"
+        val deviceId = "dev-lan-race"
+
+        val server = okhttp3.mockwebserver.MockWebServer()
+        server.start()
+        val port = server.port
+
+        val lanReadyCount = java.util.concurrent.atomic.AtomicInteger(0)
+        // Enqueue multiple WebSocket upgrades that genuinely complete HS2 -> onReady(), send encrypted device.ready -> handlePathControl(), and close -> onDown()
+        repeat(8) {
+            server.enqueue(
+                okhttp3.mockwebserver.MockResponse().withWebSocketUpgrade(
+                    object : okhttp3.WebSocketListener() {
+                        override fun onMessage(webSocket: okhttp3.WebSocket, text: String) {
+                            runCatching {
+                                val v2 = E2eJson.decode<V2Frame>(text, "v2.frame") ?: return
+                                if (v2.envelope.hdr.k == "hs") {
+                                    val hello = PlaintextEnvelope.read<HandshakeHello>(v2.envelope, "hs")
+                                    if (hello.type == "hs1") {
+                                        val devPub = Crypto.fromBase64UrlFixed(hello.ePubD, Crypto.X25519_KEY_BYTES, "ePubD")
+                                        val hostKp = X25519KeyPair.generate()
+                                        val shared = Crypto.deriveSharedSecret(hostKp.privateRaw, devPub)
+                                        val keys = HandshakeE2e.deriveSessionKeys(shared, psk, hostKp.publicRaw, devPub)
+                                        val macH = HandshakeE2e.handshakeMacFromHost(keys, hostKp.publicRaw, devPub)
+                                        val hs2Env = PlaintextEnvelope.build(
+                                            "hs",
+                                            room = hostId,
+                                            from = hostId,
+                                            to = deviceId,
+                                            body = HandshakeAcceptBody("hs2", Crypto.toBase64Url(hostKp.publicRaw), Crypto.toBase64Url(macH)),
+                                        )
+                                        webSocket.send(E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, hs2Env)))
+                                        val hostChan = E2eChannel(keys, E2eChannel.ROLE_HOST)
+                                        val readyJson = buildJsonObject {
+                                            put("type", "device.ready")
+                                            put("protocolVersion", PROTOCOL_VERSION)
+                                            put("deviceId", deviceId)
+                                            put("hostFeatures", buildJsonArray { add(JsonPrimitive(HOST_FEATURE_SESSION_P2P)) })
+                                            put("deviceFeatures", buildJsonArray { add(JsonPrimitive(HOST_FEATURE_SESSION_P2P)) })
+                                        }.toString().toByteArray(Charsets.UTF_8)
+                                        val readyEnv = hostChan.seal("data", hostId, hostId, deviceId, readyJson, "ctl")
+                                        webSocket.send(E2eJson.json.encodeToString(V2Frame.serializer(), V2Frame("v2.frame", PROTOCOL_VERSION, readyEnv)))
+                                        lanReadyCount.incrementAndGet()
+                                        Thread.sleep(5)
+                                        webSocket.close(1001, "flap")
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ),
+            )
+        }
+
+        val client = RelayClient(
+            socketFactory = { _, listener ->
+                object : RelaySocketConnection {
+                    override fun start() { listener.onOpen(this) }
+                    override fun queueSize(): Long = 0L
+                    override fun send(text: String): Boolean = true
+                    override fun close(code: Int, reason: String?): Boolean = true
+                    override fun cancel() {}
+                }
+            },
+        )
+
+        try {
+            client.connect(
+                device = DeviceCredential(
+                    relayUrl = "wss://relay.example.test",
+                    deviceId = deviceId,
+                    credential = "cred",
+                ),
+                onMessage = { _, _ -> },
+                onOpen = {},
+                onClosed = {},
+                e2eOptions = E2eConnectOptions(
+                    hostId = hostId,
+                    deviceId = deviceId,
+                    deviceKeyPair = X25519KeyPair.generate(),
+                    pskRoot = psk,
+                    lanEndpoints = listOf(LanEndpoint("127.0.0.1", port)),
+                ),
+            )
+
+            val done = java.util.concurrent.CountDownLatch(2)
+            val errRef = AtomicReference<Throwable?>(null)
+            repeat(2) { worker ->
+                Thread {
+                    try {
+                        repeat(120) { i ->
+                            client.setForegroundActive((i + worker) % 2 == 0)
+                            client.hasE2eChannel()
+                            client.sendDeviceMessage(
+                                buildJsonObject {
+                                    put("type", "host.bot.read")
+                                    put("protocolVersion", PROTOCOL_VERSION)
+                                },
+                            )
+                            if (i % 10 == 0) Thread.sleep(2)
+                        }
+                    } catch (t: Throwable) {
+                        errRef.compareAndSet(null, t)
+                    } finally {
+                        done.countDown()
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+
+            assertTrue("Concurrent LAN + foreground toggle deadlocked!", done.await(8, java.util.concurrent.TimeUnit.SECONDS))
+            assertNull(errRef.get())
+            assertTrue("Expected LAN MockWebServer to complete at least one HS2/ready/down cycle", lanReadyCount.get() >= 1)
+        } finally {
+            client.disconnect()
+            runCatching { server.shutdown() }
+        }
+    }
 }
