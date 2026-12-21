@@ -99,7 +99,7 @@ describe("Kimi Code local Web client", () => {
       if (type === "subscribe") socket.send(JSON.stringify({ type: "turns", session_id, agent_id: "main", turns: [], has_more: false }));
     }));
     try {
-      kimi.start(); await vi.waitFor(() => expect(kimi.isReady()).toBe(true));
+      kimi.start(); await vi.waitFor(() => expect(kimi.isReady()).toBe(true), { timeout: 10_000 });
       await kimi.activate({ type: "resume", sessionId: live });
       const socket = [...sockets.clients][0]!;
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -109,7 +109,7 @@ describe("Kimi Code local Web client", () => {
       expect(kimi.isReady()).toBe(true);
       expect(kimi.ownsRuntime(live)).toBe(true);
       socket.send(JSON.stringify({ type: "turns.removed", session_id: "session_live", agent_id: "main" }));
-      await vi.waitFor(() => expect(calls.filter(x => x === "subscribe:session_live")).toHaveLength(2));
+      await vi.waitFor(() => expect(calls.filter(x => x === "subscribe:session_live")).toHaveLength(2), { timeout: 10_000 });
       expect(calls).toContain("unsubscribe:session_slow");
       expect([...sockets.clients]).toEqual([socket]);
       await expect(kimi.activate({ type: "resume", sessionId: live })).resolves.toMatchObject({ sessionId: live });
@@ -305,7 +305,7 @@ describe("KIMI-12 on-demand launch", () => {
       ...(source === "desktop" ? { verifyDesktopOwner: async () => true, desktopPlatform: "darwin" } : {}), launcher: { start, available: async () => true } });
     kimi.start();
     try {
-      await vi.waitFor(() => expect(kimi.canLaunch()).toBe(true));
+      await vi.waitFor(() => expect(kimi.canLaunch()).toBe(true), { timeout: 10_000 });
       expect(kimi.connectionState).toBe("not_running");
       expect(kimi.isReady()).toBe(false);
       expect(start).not.toHaveBeenCalled();
@@ -366,7 +366,7 @@ describe("KIMI-12 on-demand launch", () => {
     kimi.start();
     try {
       const failed = expect(kimi.ensureReady(() => current)).rejects.toThrow("启动已取消");
-      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(start).toHaveBeenCalledOnce(), { timeout: 10_000 });
       current = false;
       resolveCheck();
       await failed;

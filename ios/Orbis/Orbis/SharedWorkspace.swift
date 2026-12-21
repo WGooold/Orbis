@@ -1781,122 +1781,132 @@ struct SharedWorkspaceSheetView: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder
+    private var workspaceModalAndFolderStack: some View {
         mainContentStack
-        .onAppear(perform: handleWorkspaceAppear)
-        .onChange(of: connection.sharedWorkspaceNotice) { _, notice in
-            guard let notice else { return }
-            showTransientFeedback(notice)
-            connection.clearSharedWorkspaceNotice()
-        }
-        .orbisBottomSheet(isPresented: $dependencySheetOpen) {
-            dependencyBottomSheetContent
-        }
-        .alert(item: $folderToAdd) { save in
-            Alert(title: Text(L10n.tr("添加到此 Bot 的负责目录")), message: Text(verbatim: save.confirmation),
-                  primaryButton: .default(Text(L10n.tr("确认添加"))) {
-                      guard botRuntimeId == save.target.runtimeId, connection.addBotFolder(save) else {
-                          showTransientFeedback(L10n.tr("Bot 或目录已变化，请重新确认"))
-                          return
-                      }
-                      submittedFolderId = save.id
-                      showTransientFeedback(connection.botFolderSave?.feedback ?? L10n.tr("正在保存负责目录…"))
-                  }, secondaryButton: .cancel(Text(L10n.tr("取消"))))
-        }
-        .onChange(of: connection.botFolderSave) { _, receipt in
-            guard let receipt, receipt.id == submittedFolderId, let feedback = receipt.feedback,
-                  receipt.target.runtimeId == botRuntimeId, receipt.target.botId == connection.selectedBotId else { return }
-            submittedFolderId = nil
-            showTransientFeedback(feedback)
-        }
-        // A first assignment changes projectDirs.first, not the user's browsing location.
-        .onChange(of: botRuntimeId ?? sessionCwd) { _, _ in
-            fileShare.cancel()
-            folderToAdd = nil
-            submittedFolderId = nil
-            let next = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !next.isEmpty else { return }
-            connection.clearSharedWorkspacePreview()
-            connection.clearSharedWorkspaceHighlight()
-            connection.listSharedWorkspace(path: next)
-        }
-        .onDisappear { fileShare.cancel() }
-        .onChange(of: scenePhase) { _, phase in if phase == .background { fileShare.cancel() } }
-        .onChange(of: ObjectIdentifier(connection)) { _, _ in fileShare.cancel() }
-        .onChange(of: connection.sharedWorkspacePreviewFile?.path) { _, _ in fileShare.cancel() }
-        .onChange(of: currentPath) { _, _ in
-            fileShare.cancel()
-            folderToAdd = nil
-            searchText = ""
-            hadRemoteSearch = false
-            renamingEntryPath = nil
-            exitMultiSelect()
-        }
-        .task(id: "\(currentPath)\u{0000}\(searchText)") {
-            guard !currentPath.isEmpty else { return }
-            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
-                guard !Task.isCancelled else { return }
-                hadRemoteSearch = true
-                connection.listSharedWorkspace(path: currentPath, query: trimmed)
-            } else if hadRemoteSearch {
+            .onAppear(perform: handleWorkspaceAppear)
+            .onChange(of: connection.sharedWorkspaceNotice) { _, notice in
+                guard let notice else { return }
+                showTransientFeedback(notice)
+                connection.clearSharedWorkspaceNotice()
+            }
+            .orbisBottomSheet(isPresented: $dependencySheetOpen) {
+                dependencyBottomSheetContent
+            }
+            .alert(item: $folderToAdd) { save in
+                Alert(title: Text(L10n.tr("添加到此 Bot 的负责目录")), message: Text(verbatim: save.confirmation),
+                      primaryButton: .default(Text(L10n.tr("确认添加"))) {
+                          guard botRuntimeId == save.target.runtimeId, connection.addBotFolder(save) else {
+                              showTransientFeedback(L10n.tr("Bot 或目录已变化，请重新确认"))
+                              return
+                          }
+                          submittedFolderId = save.id
+                          showTransientFeedback(connection.botFolderSave?.feedback ?? L10n.tr("正在保存负责目录…"))
+                      }, secondaryButton: .cancel(Text(L10n.tr("取消"))))
+            }
+            .onChange(of: connection.botFolderSave) { _, receipt in
+                guard let receipt, receipt.id == submittedFolderId, let feedback = receipt.feedback,
+                      receipt.target.runtimeId == botRuntimeId, receipt.target.botId == connection.selectedBotId else { return }
+                submittedFolderId = nil
+                showTransientFeedback(feedback)
+            }
+    }
+
+    @ViewBuilder
+    private var workspaceLifecycleAndSyncStack: some View {
+        workspaceModalAndFolderStack
+            // A first assignment changes projectDirs.first, not the user's browsing location.
+            .onChange(of: botRuntimeId ?? sessionCwd) { _, _ in
+                fileShare.cancel()
+                folderToAdd = nil
+                submittedFolderId = nil
+                let next = sessionCwd.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !next.isEmpty else { return }
+                connection.clearSharedWorkspacePreview()
+                connection.clearSharedWorkspaceHighlight()
+                connection.listSharedWorkspace(path: next)
+            }
+            .onDisappear { fileShare.cancel() }
+            .onChange(of: scenePhase) { _, phase in if phase == .background { fileShare.cancel() } }
+            .onChange(of: ObjectIdentifier(connection)) { _, _ in fileShare.cancel() }
+            .onChange(of: connection.sharedWorkspacePreviewFile?.path) { _, _ in fileShare.cancel() }
+            .onChange(of: currentPath) { _, _ in
+                fileShare.cancel()
+                folderToAdd = nil
+                searchText = ""
                 hadRemoteSearch = false
-                connection.listSharedWorkspace(path: currentPath, query: "")
+                renamingEntryPath = nil
+                exitMultiSelect()
             }
-        }
-        .onChange(of: isAgentWorking) { wasWorking, nowWorking in
-            if nowWorking {
-                hasUnreadReply = false
-            } else if wasWorking && !nowWorking {
-                if !isDockedSplit { hasUnreadReply = true }
-                refreshCurrentFolderSilently()
-            }
-            lastObservedWorking = nowWorking
-        }
-        .onChange(of: connection.messages.count) { oldCount, newCount in
-            if newCount > oldCount, let last = connection.messages.last, last.role == "assistant" {
-                if !isDockedSplit && !isAgentWorking {
-                    hasUnreadReply = true
-                    feedbackMessage = nil
+    }
+
+    var body: some View {
+        workspaceLifecycleAndSyncStack
+            .task(id: "\(currentPath)\u{0000}\(searchText)") {
+                guard !currentPath.isEmpty else { return }
+                let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    hadRemoteSearch = true
+                    connection.listSharedWorkspace(path: currentPath, query: trimmed)
+                } else if hadRemoteSearch {
+                    hadRemoteSearch = false
+                    connection.listSharedWorkspace(path: currentPath, query: "")
                 }
-                refreshCurrentFolderSilently()
             }
-            lastObservedMessageCount = newCount
-        }
-        .photosPicker(isPresented: $uploadPhotoOpen, selection: $uploadPhotoItem, matching: .images)
-        .onChange(of: uploadPhotoItem) { _, item in
-            guard let item, canWriteCurrentDirectory else { return }
-            let targetDir = currentPath
-            uploadPhotoItem = nil
-            Task {
-                if let loaded = try? await item.loadTransferable(type: SharedWorkspacePhotoUpload.self) {
-                    await MainActor.run {
-                        connection.writeSharedWorkspaceFile(directoryPath: targetDir, fileName: loaded.fileName, data: loaded.data, overwrite: true)
-                        showTransientFeedback(L10n.tr("正在上传 {0}", loaded.fileName))
+            .onChange(of: isAgentWorking) { wasWorking, nowWorking in
+                if nowWorking {
+                    hasUnreadReply = false
+                } else if wasWorking && !nowWorking {
+                    if !isDockedSplit { hasUnreadReply = true }
+                    refreshCurrentFolderSilently()
+                }
+                lastObservedWorking = nowWorking
+            }
+            .onChange(of: connection.messages.count) { oldCount, newCount in
+                if newCount > oldCount, let last = connection.messages.last, last.role == "assistant" {
+                    if !isDockedSplit && !isAgentWorking {
+                        hasUnreadReply = true
+                        feedbackMessage = nil
                     }
-                } else {
-                    await MainActor.run {
-                        showTransientFeedback(L10n.tr("无法读取所选照片"))
+                    refreshCurrentFolderSilently()
+                }
+                lastObservedMessageCount = newCount
+            }
+            .photosPicker(isPresented: $uploadPhotoOpen, selection: $uploadPhotoItem, matching: .images)
+            .onChange(of: uploadPhotoItem) { _, item in
+                guard let item, canWriteCurrentDirectory else { return }
+                let targetDir = currentPath
+                uploadPhotoItem = nil
+                Task {
+                    if let loaded = try? await item.loadTransferable(type: SharedWorkspacePhotoUpload.self) {
+                        await MainActor.run {
+                            connection.writeSharedWorkspaceFile(directoryPath: targetDir, fileName: loaded.fileName, data: loaded.data, overwrite: true)
+                            showTransientFeedback(L10n.tr("正在上传 {0}", loaded.fileName))
+                        }
+                    } else {
+                        await MainActor.run {
+                            showTransientFeedback(L10n.tr("无法读取所选照片"))
+                        }
                     }
                 }
             }
-        }
-        .fileImporter(isPresented: $uploadFileOpen, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
-            guard canWriteCurrentDirectory else { return }
-            let targetDir = currentPath
-            if case .success(let urls) = result, let url = urls.first {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url) {
-                    let fileName = url.lastPathComponent.isEmpty ? "upload.dat" : url.lastPathComponent
-                    connection.writeSharedWorkspaceFile(directoryPath: targetDir, fileName: fileName, data: data, overwrite: true)
-                    showTransientFeedback(L10n.tr("正在上传 {0}", fileName))
-                } else {
-                    showTransientFeedback(L10n.tr("无法读取所选文件"))
+            .fileImporter(isPresented: $uploadFileOpen, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
+                guard canWriteCurrentDirectory else { return }
+                let targetDir = currentPath
+                if case .success(let urls) = result, let url = urls.first {
+                    let accessed = url.startAccessingSecurityScopedResource()
+                    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                    if let data = try? Data(contentsOf: url) {
+                        let fileName = url.lastPathComponent.isEmpty ? "upload.dat" : url.lastPathComponent
+                        connection.writeSharedWorkspaceFile(directoryPath: targetDir, fileName: fileName, data: data, overwrite: true)
+                        showTransientFeedback(L10n.tr("正在上传 {0}", fileName))
+                    } else {
+                        showTransientFeedback(L10n.tr("无法读取所选文件"))
+                    }
                 }
             }
-        }
     }
 
     private func refreshCurrentFolderSilently() {

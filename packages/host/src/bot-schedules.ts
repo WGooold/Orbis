@@ -257,7 +257,7 @@ function executeShellCommand(params: {
 
     const isWin = process.platform === "win32";
     const shell = isWin ? process.env.ComSpec || "cmd.exe" : "/bin/sh";
-    const args = isWin ? ["/d", "/s", "/c", params.command] : ["-c", params.command];
+    const args = isWin ? ["/d", "/s", "/c", `"${params.command}"`] : ["-c", params.command];
 
     let child: ReturnType<typeof spawn>;
     try {
@@ -269,6 +269,7 @@ function executeShellCommand(params: {
           GIT_TERMINAL_PROMPT: "0",
         },
         detached: !isWin,
+        windowsVerbatimArguments: isWin,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       });

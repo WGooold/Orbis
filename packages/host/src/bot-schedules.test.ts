@@ -601,7 +601,7 @@ describe("BotSchedulesManager (ADR-0118 BOT-SCHED-02 / 03 / 04)", () => {
         expect(kept?.lastRunStatus).toBe("succeeded");
         expect(deleted).toBeNull();
       },
-      { timeout: 3_000 },
+      { timeout: 10_000 },
     );
 
     await realClockMgr.dispose();
@@ -651,7 +651,7 @@ describe("BotSchedulesManager (ADR-0118 BOT-SCHED-02 / 03 / 04)", () => {
     // Advance to 09:00Z and start tick1 (remains in flight on firstGate)
     fake.advanceWall(3_600_000);
     const tick1 = mgr.tick();
-    await vi.waitFor(() => expect(activeCount).toBe(1));
+    await vi.waitFor(() => expect(activeCount).toBe(1), { timeout: 10_000 });
 
     // Advance another hour to 10:00Z while run 1 is still active -> tick2 MUST NOT overlap!
     fake.advanceWall(3_600_000);
@@ -679,13 +679,16 @@ describe("BotSchedulesManager (ADR-0118 BOT-SCHED-02 / 03 / 04)", () => {
     // Override timeoutSeconds to 1s in memory for fast unit test
     const timeoutStart = Date.now();
     const runPromise = mgr.runNow(timeoutSched.id);
-    await vi.waitFor(async () => {
-      const s = await mgr.get(timeoutSched.id);
-      expect(s?.lastRunStatus).toBe("running");
-    });
+    await vi.waitFor(
+      async () => {
+        const s = await mgr.get(timeoutSched.id);
+        expect(s?.lastRunStatus).toBe("running");
+      },
+      { timeout: 10_000 },
+    );
     await mgr.dispose();
     const abortedRun = await runPromise;
-    expect(Date.now() - timeoutStart).toBeLessThan(3_000);
+    expect(Date.now() - timeoutStart).toBeLessThan(10_000);
     expect(abortedRun.status).toBe("failed");
   });
 

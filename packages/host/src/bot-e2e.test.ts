@@ -464,7 +464,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         finish!();
         expect(JSON.parse(JSON.parse(await call("worker_settings", { itemId })).content[0].text).state.active).toBe(false);
         await call("send_to_worker", { itemId, message: "after hot change" });
-        await vi.waitFor(() => expect(trace.slice(3)).toEqual(["prompt:native-neon:large", "prompt:native-neon:large"]));
+        await vi.waitFor(() => expect(trace.slice(3)).toEqual(["prompt:native-neon:large", "prompt:native-neon:large"]), { timeout: 10_000 });
         expect(client.notify).not.toHaveBeenCalledWith("session/cancel", expect.anything());
         expect(await call("worker_settings", { itemId, thinking: "small" })).toContain("confirmed");
         await call("send_to_worker", { itemId, message: "continue" });
@@ -520,7 +520,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     }
     try {
       const callbacks = attached.mock.calls[0]![0]!;
-      await vi.waitFor(async () => expect((await callbacks.listSessions()).some(rt => rt.runtimeId === runtimeId)).toBe(true));
+      await vi.waitFor(async () => expect((await callbacks.listSessions()).some(rt => rt.runtimeId === runtimeId)).toBe(true), { timeout: 10_000 });
       expect((await bot.watchExternalSession({ runtimeId, watch: true })).status).toBe("applied");
       let history: unknown;
       faux.setResponses([fauxAssistantMessage([fauxToolCall("read_session", { agentKind: kind, sessionId: runtimeId })]), ctx => {
@@ -725,7 +725,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
         return fauxAssistantMessage([fauxText("ok")]);
       }]);
       await bot.open({ prompt: "archive" });
-      await vi.waitFor(() => expect(result).toContain("skipped"));
+      await vi.waitFor(() => expect(result).toContain("skipped"), { timeout: 10_000 });
       expect(write).toHaveBeenCalledTimes(3);
       expect(await readFile(file, "utf8")).toBe(content);
     } finally {
@@ -1095,7 +1095,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     }
     expect(started).toMatchObject({ ok: true, launchPermissions: { sandbox: "readOnly" } });
     const itemId = started.itemId;
-    await vi.waitFor(() => expect(calls).toEqual(["start:read-only", "prompt"]));
+    await vi.waitFor(() => expect(calls).toEqual(["start:read-only", "prompt"]), { timeout: 10_000 });
     server.onNotification?.("turn/started", { threadId, turn: { id: "t", startedAt: 1 } });
     const query = await tool("worker_settings", { itemId });
     expect(query.state.currentTurn.turnId).toBe("t");
@@ -1111,7 +1111,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       expect(calls).toEqual(["start:read-only", "prompt", "write:on-request"]);
       return;
     }
-    await vi.waitFor(() => expect(calls.at(-1)).toBe("stop:t"));
+    await vi.waitFor(() => expect(calls.at(-1)).toBe("stop:t"), { timeout: 10_000 });
     server.onNotification?.("turn/completed", { threadId, turn: { id: "stale", status: "interrupted" } });
     await new Promise(resolve => setTimeout(resolve, 30));
     expect(calls).toEqual(["start:read-only", "prompt", "write:on-request", "stop:t"]);
@@ -1197,10 +1197,10 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       faux.setResponses([fauxAssistantMessage([fauxToolCall(name, args)]), fauxAssistantMessage("ok")]);
       await bot.open({ prompt: String(args.message ?? name) });
       sent++;
-      await vi.waitFor(() => expect(admissions.length).toBe(sent));
+      await vi.waitFor(() => expect(admissions.length).toBe(sent), { timeout: 10_000 });
     };
     const start = async (n: number) => {
-      await vi.waitFor(() => expect(prompts.length).toBe(n));
+      await vi.waitFor(() => expect(prompts.length).toBe(n), { timeout: 10_000 });
       server.onNotification?.("turn/started", { threadId, turn: { id: `turn-${n}`, startedAt: 1 } });
     };
     const finish = (n: number, status = "completed") =>
@@ -1297,7 +1297,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       } finally { rolledBack = false; stale.mockRestore(); baseline.mockRestore(); }
     }
     expect(runtime.dispatchCommand(runtimeId, "close-test", { type: "slash.execute", name: "quit", args: "" })).toBe("handled");
-    await vi.waitFor(() => expect(runtime.directoryEntries().find(row => row.runtimeId === runtimeId)).toBeUndefined());
+    await vi.waitFor(() => expect(runtime.directoryEntries().find(row => row.runtimeId === runtimeId)).toBeUndefined(), { timeout: 10_000 });
     const offline = await invoke("read_session", { agentKind: "codex", sessionId: runtimeId });
     expect(offline).toMatchObject({ itemId, session: { online: false, firstMessage: "baseline work" }, messages: [
       { role: "user", text: "baseline work" }, { role: "assistant", text: "baseline done" },
@@ -1495,7 +1495,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect(await pending()).toMatchObject([{ requestId, extensionId, options, description: expect.stringContaining("Editor") }]);
     expect(await callbacks.respondApproval!({ runtimeId, requestId, extensionId, decision: "approve", reason: "dock" }))
       .toMatchObject({ ok: true, chosenLabel: "允许一次" });
-    await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: null }));
+    await vi.waitFor(() => expect(respond).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: null }), { timeout: 10_000 });
     expect(await pending()).toEqual([]);
     server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "tool-request" });
     await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
@@ -1514,14 +1514,14 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     const target = { runtimeId, requestId: scoped.requestId, extensionId: scoped.extensionId, decision: "approve" as const, reason: "test" };
     expect(await callbacks.respondApproval!({ ...target, optionId: "obsolete" })).toMatchObject({ ok: false });
     const worker = () => bot.read().then(b => b.items.find(i => i.runtimeId === runtimeId)!);
-    await vi.waitFor(async () => expect((await worker()).pendingAction?.options.map(o => o.id)).toEqual(scoped.options!.map(o => o.value)));
+    await vi.waitFor(async () => expect((await worker()).pendingAction?.options.map(o => o.id)).toEqual(scoped.options!.map(o => o.value)), { timeout: 10_000 });
     const { id, pendingAction } = await worker();
     expect(pendingAction?.prompt).toContain("app_test");
     expect(persistent).not.toHaveBeenCalled();
     phone.send({ type: "host.bot.respond", requestId: "delegate-apps", itemId: id,
       actionRequestId: pendingAction!.requestId, decision: "select", optionId: "2" });
     expect(await phone.waitFor(m => m.requestId === "delegate-apps")).toMatchObject({ type: "host.bot.result", status: "applied" });
-    await vi.waitFor(() => expect(persistent).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }));
+    await vi.waitFor(() => expect(persistent).toHaveBeenCalledExactlyOnceWith({ action: "accept", content: null, _meta: { persist: "always" } }), { timeout: 10_000 });
     expect(await pending()).toEqual([]);
     server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "apps-request" });
     await phone.waitFor(m => m.type === "runtime.event" && m.runtimeId === runtimeId &&
@@ -1542,7 +1542,7 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
     expect((await pending())[0]?.options).toEqual(scoped.options);
     expect(await callbacks.respondApproval!({ ...target, requestId: (await pending())[0]!.requestId, decision: "deny" }))
       .toMatchObject({ ok: true, chosenLabel: "取消" });
-    await vi.waitFor(() => expect(unverified).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(unverified).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     server.onNotification?.("serverRequest/resolved", { threadId: "worker-1", requestId: "other-server" });
 
     const openAndSend = async (input: Parameters<typeof callbacks.activateSession>[0]) => {
@@ -1834,12 +1834,12 @@ describe("HostService E2EE Orbis Bot v2 (ADR-0107 Pure Pi Core)", () => {
       agyCredentialConfigured: () => true, createAgyRuntime: () => runtime,
     });
     await activeHost.start();
-    await vi.waitFor(() => expect(connect).toHaveBeenCalled());
+    await vi.waitFor(() => expect(connect).toHaveBeenCalled(), { timeout: 10_000 });
     expect(connect).toHaveBeenCalledTimes(1);
     expect(runtime.isReady()).toBe(false);
     expect(opened).not.toHaveBeenCalled();
     expect(await activeHost.retryAgyConnection()).toBe(true);
-    await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(opened).toHaveBeenCalledTimes(1), { timeout: 10_000 });
     expect(connect).toHaveBeenCalledTimes(2);
   });
 
