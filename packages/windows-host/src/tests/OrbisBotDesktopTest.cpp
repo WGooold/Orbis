@@ -207,7 +207,7 @@ private slots:
         QCOMPARE(controller.geminiMcpEnabled(), false);
         QVERIFY(QMetaObject::invokeMethod(geminiToggleBtn, "clicked"));
         QTRY_COMPARE(controller.geminiMcpEnabled(), true);
-        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("error"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.geminiMcpState() == QString("error") && !controller.busy(), 10000);
         QVERIFY(controller.geminiMcpError().contains("Relay"));
         const QString sampleEndpoint = QStringLiteral("https://u-8f3k2a9b10.mcp.orbis.test/mcp");
         const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -261,14 +261,19 @@ private slots:
             }}});
         };
         adminEvent("off", false);
-        QTRY_VERIFY(adminToggle->isEnabled());
+        QTRY_VERIFY2(adminToggle->isEnabled(),
+                     qPrintable(QString("adminToggle disabled: bridgeReady=%1 busy=%2 enabled=%3 adminState=%4 state=%5")
+                                    .arg(controller.bridgeReady())
+                                    .arg(controller.busy())
+                                    .arg(controller.geminiMcpEnabled())
+                                    .arg(controller.geminiMcpAdminState(), controller.geminiMcpState())));
         controller.m_geminiMcpAdminRequested = true;
         adminEvent("requesting", false);
         QVERIFY(!adminToggle->property("powered").toBool());
         QVERIFY(adminLabel->property("text").toString().contains("正在请求"));
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           adminToggle->mapToScene(adminToggle->boundingRect().center()).toPoint());
-        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("error"));
+        QTRY_VERIFY(controller.geminiMcpAdminState() == QString("error") && !controller.busy());
         adminEvent("active", true); // The user cancelled before this grant reached Qt.
         QCOMPARE(controller.geminiMcpAdminState(), QString("error"));
         QVERIFY(!adminToggle->property("powered").toBool());
@@ -277,7 +282,7 @@ private slots:
         QVERIFY(standardBtn->isVisible());
         QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled", false).toBool());
         QVERIFY(QMetaObject::invokeMethod(standardBtn, "clicked"));
-        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("off"));
+        QTRY_VERIFY(controller.geminiMcpAdminState() == QString("off") && !controller.busy());
         controller.m_geminiMcpAdminRequested = true;
         adminEvent("active", true);
         QCOMPARE(controller.geminiMcpAuthorizedClients(), 2);
@@ -289,7 +294,7 @@ private slots:
         QVERIFY(adminLabel->property("text").toString().contains("重新授权"));
         QVERIFY(controller.m_settings.value("geminiMcpAdminEnabled").toBool());
         QVERIFY(QMetaObject::invokeMethod(standardBtn, "clicked"));
-        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("off"));
+        QTRY_VERIFY(controller.geminiMcpAdminState() == QString("off") && !controller.busy());
         QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
         adminEvent("active", true);
         QCOMPARE(controller.geminiMcpAdminState(), QString("off"));
@@ -299,7 +304,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(adminToggle, "clicked"));
         adminEvent("active", true);
         QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
-        QTRY_COMPARE(controller.geminiMcpAdminState(), QString("off"));
+        QTRY_VERIFY(controller.geminiMcpAdminState() == QString("off") && !controller.busy());
         adminEvent("active", true);
         QVERIFY(!controller.geminiMcpAdminEnabled());
         QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
@@ -309,7 +314,7 @@ private slots:
         QTRY_COMPARE(controller.geminiMcpEnabled(), false);
         QTRY_VERIFY(!controller.geminiMcpAdminEnabled());
         QVERIFY(!controller.m_settings.value("geminiMcpAdminEnabled").toBool());
-        QTRY_COMPARE_WITH_TIMEOUT(controller.geminiMcpState(), QString("off"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(controller.geminiMcpState() == QString("off") && !controller.busy(), 10000);
         QTRY_VERIFY(!geminiUrlField->isVisible());
 
         // Return to Bot page (page 7) to test per-bot Settings & per-bot SOUL.md / MEMORY.md across multiple bots

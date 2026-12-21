@@ -37,8 +37,19 @@ def save(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def bundle_executable(bundle):
+    for info, bin_dir in ((bundle / "Contents/Info.plist", bundle / "Contents/MacOS"),
+                          (bundle / "Info.plist", bundle)):
+        if info.is_file():
+            exe = plistlib.loads(info.read_bytes()).get("CFBundleExecutable")
+            if exe:
+                return bin_dir / exe
+    return None
+
+
 def signing_targets(app):
     targets = set()
+    bundle_executables = set()
     for directory, dirs, files in os.walk(app, followlinks=False):
         current = Path(directory)
         dirs[:] = [name for name in dirs if not (current / name).is_symlink()]
@@ -51,12 +62,19 @@ def signing_targets(app):
                     targets.add(path)
         if current.suffix in BUNDLES:
             # Resource-only .bundle directories do not have executable code.
-            if current.suffix == ".framework" or any(
-                info.is_file() and plistlib.loads(info.read_bytes()).get("CFBundleExecutable")
-                for info in (current / "Contents/Info.plist", current / "Info.plist")
-            ):
+            exe = bundle_executable(current)
+            if current.suffix == ".framework" or exe:
                 targets.add(current)
+                if current.suffix != ".framework" and exe:
+                    bundle_executables.add(exe)
     targets.add(app)
+    app_exe = bundle_executable(app)
+    if app_exe:
+        bundle_executables.add(app_exe)
+    # Signing a bundle directory signs its CFBundleExecutable and requires every
+    # sibling/nested subcomponent (such as Contents/MacOS/orbis-desktop-helper) to
+    # already be signed first.
+    targets.difference_update(bundle_executables)
     return sorted(targets, key=lambda path: (-len(path.parts), str(path)))
 
 

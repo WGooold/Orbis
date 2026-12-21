@@ -45,17 +45,19 @@ class SigningTests(unittest.TestCase):
             (app / "Contents").mkdir(parents=True)
             (app / "Contents/Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "Host"}))
             host_bin = app / "Contents/MacOS/Host"
+            desktop_helper_bin = app / "Contents/MacOS/orbis-desktop-helper"
             framework = app / "Contents/Frameworks/QtCore.framework"
             qt_bin = framework / "Versions/A/QtCore"
             node_bin = app / "Contents/Resources/runtime/node/node"
             helper_bin = app / "Contents/Resources/runtime/helper"
-            for path in (host_bin, qt_bin, node_bin, helper_bin):
+            for path in (host_bin, desktop_helper_bin, qt_bin, node_bin, helper_bin):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(bytes.fromhex("cffaedfe") + bytes(64))
 
             layers = SIGN.signing_layers(SIGN.signing_targets(app))
             self.assertEqual(len(layers), 3)
-            self.assertEqual(set(layers[0]), {host_bin, qt_bin, node_bin, helper_bin})
+            self.assertNotIn(host_bin, layers[0])
+            self.assertEqual(set(layers[0]), {desktop_helper_bin, qt_bin, node_bin, helper_bin})
             self.assertEqual(layers[1], [framework])
             self.assertEqual(layers[2], [app])
 
@@ -86,6 +88,7 @@ class SigningTests(unittest.TestCase):
                  patch.object(SIGN, "verify_identity"):
                 SIGN.sign_app(args, max_workers=4)
 
+            self.assertLess(signed_order.index(desktop_helper_bin), signed_order.index(app))
             self.assertLess(signed_order.index(qt_bin), signed_order.index(framework))
             self.assertLess(signed_order.index(framework), signed_order.index(app))
             self.assertLess(signed_order.index(node_bin), signed_order.index(app))
