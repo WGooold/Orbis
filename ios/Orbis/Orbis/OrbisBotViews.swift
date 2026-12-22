@@ -1514,6 +1514,7 @@ private struct WorkbenchCardGestures: UIViewRepresentable {
         var actions: WorkbenchCardGestures?
         private lazy var pan = UIPanGestureRecognizer(target: self, action: #selector(panned))
         private lazy var hold = UILongPressGestureRecognizer(target: self, action: #selector(held))
+        private let simultaneous = NSHashTable<UIGestureRecognizer>.weakObjects()
 
         override func didMoveToWindow() {
             super.didMoveToWindow()
@@ -1528,6 +1529,7 @@ private struct WorkbenchCardGestures: UIViewRepresentable {
         }
 
         func detach() {
+            simultaneous.removeAllObjects()
             pan.view?.removeGestureRecognizer(pan)
             hold.view?.removeGestureRecognizer(hold)
         }
@@ -1547,7 +1549,25 @@ private struct WorkbenchCardGestures: UIViewRepresentable {
             recognizer === pan && other === (other.view as? UIScrollView)?.panGestureRecognizer
         }
 
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === hold, !(otherGestureRecognizer is UIPanGestureRecognizer) else { return false }
+            simultaneous.add(otherGestureRecognizer)
+            return true
+        }
+
         @objc private func held() {
+            if hold.state == .began {
+                for other in simultaneous.allObjects where other !== hold && other !== pan {
+                    if other.state == .possible || other.state == .began || other.state == .changed {
+                        other.isEnabled = false
+                        other.isEnabled = true
+                    }
+                }
+                simultaneous.removeAllObjects()
+            } else if hold.state == .ended || hold.state == .cancelled || hold.state == .failed {
+                simultaneous.removeAllObjects()
+            }
             actions?.hold(hold.state)
         }
 
@@ -1559,10 +1579,10 @@ private struct WorkbenchCardGestures: UIViewRepresentable {
 
 private struct WorkbenchCardSwipe: ViewModifier {
     let actions: WorkbenchCardActions
+    @Binding var tracking: Bool
     @Environment(\.orbisReduceMotion) private var reduced
     @State private var swipe = CardCloseSwipe(width: 0, horizontal: 0)
     @State private var armed = false
-    @State private var tracking = false
 
     func body(content: Content) -> some View {
         content.allowsHitTesting(!tracking).offset(x: swipe.offset)
@@ -1618,11 +1638,12 @@ struct WorkbenchCard: ViewModifier {
     let open: (() -> Void)?
     var actions: WorkbenchCardActions? = nil
     @Environment(\.orbisSurface) private var parent
+    @State private var tracking = false
 
     func body(content: Content) -> some View {
         if let actions {
             card(content)
-                .modifier(WorkbenchCardSwipe(actions: actions))
+                .modifier(WorkbenchCardSwipe(actions: actions, tracking: $tracking))
                 .id(actions.target)
                 .transition(.asymmetric(insertion: .opacity, removal: .move(edge: .leading).combined(with: .opacity)))
         } else {
@@ -1644,7 +1665,7 @@ struct WorkbenchCard: ViewModifier {
                 .orbisNested(layer: min(3, (parent?.layer ?? 0) + 1),
                              innerRadius: max(0, (parent?.innerRadius ?? OrbisRadius.card) - padding))
                 .background {
-                    Button(action: tap) { Color.clear }
+                    Button(action: { guard !tracking else { return }; tap() }) { Color.clear }
                         .buttonStyle(OrbisSelectionButtonStyle(selected: selected, selecting: selecting))
                         .accessibilityLabel(title)
                         .accessibilityHint(selecting ? L10n.tr("选择卡片") : L10n.tr("打开原会话"))

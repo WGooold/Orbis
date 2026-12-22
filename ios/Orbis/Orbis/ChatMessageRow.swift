@@ -602,13 +602,16 @@ private struct ChatActivityTrace: View {
             OrbisCollapse(expanded: expanded) {
                 VStack(alignment: .leading, spacing: 4) {
                     Rectangle().fill(p.outline.opacity(0.45)).frame(height: 0.75).padding(.bottom, 3)
-                    ForEach(Array(items.prefix(visibleCount))) { item in
-                        switch item {
-                        case .thinking(let id, let text):
-                            timelineThinkingRow(id: id, text: text, palette: p)
-                        case .tool(let call):
-                            timelineToolRow(call: call, palette: p)
+                    ForEach(Array(items.prefix(visibleCount).enumerated()), id: \.element.id) { idx, item in
+                        Group {
+                            switch item {
+                            case .thinking(let id, let text):
+                                timelineThinkingRow(id: id, text: text, palette: p)
+                            case .tool(let call):
+                                timelineToolRow(call: call, palette: p)
+                            }
                         }
+                        .orbisMicroStagger(index: idx)
                     }
                     if visibleCount < items.count {
                         OrbisActionButton(title: L10n.tr("显示更多步骤（剩余 {0} 项）", items.count - visibleCount)) {
@@ -625,6 +628,7 @@ private struct ChatActivityTrace: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .neuSurface(inset: true, radius: 13, intensity: 0.4)
+        .orbisAgentAuraWell(active: anyRunning, radius: 13)
     }
 
     @ViewBuilder

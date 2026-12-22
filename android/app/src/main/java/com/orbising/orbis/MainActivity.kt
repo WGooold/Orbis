@@ -305,29 +305,31 @@ class MainActivity : ComponentActivity() {
                     LocalToolDetailAction provides { runtime, summary, part -> model.openToolDetail(runtime, summary, part) },
                     LocalToolContentAvailable provides (state.connection == RelayConnection.ONLINE),
                 ) {
-                    RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi,
-                        importCount = imports.batches.size, onOpenImports = externalImports::show,
-                        openBotRequestToken = openBotRequestToken, openBotWorkbench = openBotWorkbench)
-                    if (imports.open) ExternalImportSheet(imports, externalImports, model)
-                    state.changeViewer?.let { viewer ->
-                        state.turnChanges[viewer.runtimeId]?.manifests?.get(viewer.summary.versionKey)?.let { manifest ->
-                            key(viewer.runtimeId, viewer.summary.versionKey) { FileChangeViewerSheet(viewer, manifest,
-                                onClose = { model.closeChangeViewer() }, onSelectFile = { model.selectChangeFile(it) },
-                                onReadDetail = { model.readChangeDetail() }, onReadManifest = { model.readChangeManifest(viewer.runtimeId, viewer.summary) },
-                                onPosition = { file, index, offset -> model.rememberChangePosition(file, index, offset) }) }
+                    Box(Modifier.fillMaxSize().orbisCeramicGrainOverlay(LocalOrbisDarkTheme.current)) {
+                        RemoteApp(state, hosts, pairingError, pairingInProgress, model, homeUi,
+                            importCount = imports.batches.size, onOpenImports = externalImports::show,
+                            openBotRequestToken = openBotRequestToken, openBotWorkbench = openBotWorkbench)
+                        if (imports.open) ExternalImportSheet(imports, externalImports, model)
+                        state.changeViewer?.let { viewer ->
+                            state.turnChanges[viewer.runtimeId]?.manifests?.get(viewer.summary.versionKey)?.let { manifest ->
+                                key(viewer.runtimeId, viewer.summary.versionKey) { FileChangeViewerSheet(viewer, manifest,
+                                    onClose = { model.closeChangeViewer() }, onSelectFile = { model.selectChangeFile(it) },
+                                    onReadDetail = { model.readChangeDetail() }, onReadManifest = { model.readChangeManifest(viewer.runtimeId, viewer.summary) },
+                                    onPosition = { file, index, offset -> model.rememberChangePosition(file, index, offset) }) }
+                            }
                         }
+                        LaunchedEffect(AppChatPreferences.showToolOutput, state.toolDetail?.viewerId) {
+                            if (!AppChatPreferences.showToolOutput && state.toolDetail != null) model.closeToolDetail()
+                        }
+                        if (AppChatPreferences.showToolOutput) {
+                            state.toolDetail?.let { detail -> ToolDetailDialog(detail, model) {
+                                pendingToolExport = detail
+                                model.closeToolDetail()
+                                toolExport.launch("tool-${detail.part}.txt")
+                            } }
+                        }
+                        AppUpdateOverlays(suppressPrompt = pairingInProgress)
                     }
-                    LaunchedEffect(AppChatPreferences.showToolOutput, state.toolDetail?.viewerId) {
-                        if (!AppChatPreferences.showToolOutput && state.toolDetail != null) model.closeToolDetail()
-                    }
-                    if (AppChatPreferences.showToolOutput) {
-                        state.toolDetail?.let { detail -> ToolDetailDialog(detail, model) {
-                            pendingToolExport = detail
-                            model.closeToolDetail()
-                            toolExport.launch("tool-${detail.part}.txt")
-                        } }
-                    }
-                    AppUpdateOverlays(suppressPrompt = pairingInProgress)
                 }
             }
         }
@@ -4322,6 +4324,8 @@ internal fun ChatScreen(
                                 model.respondHostBotDecision(decisionId, action, optionIds, note)
                             },
                         )
+                        val composerAuraActive = runtime?.status == "running" || voiceInput.phase == VoiceCapturePhase.Listening
+                        val composerVoiceLevel = if (voiceInput.phase == VoiceCapturePhase.Listening) voiceInput.audioLevel else 0f
                         Box(
                             Modifier
                                 .fillMaxWidth()
@@ -4332,6 +4336,12 @@ internal fun ChatScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .border(1.dp, palette.hairline, RoundedCornerShape(24.dp))
+                                    .orbisAgentAuraWell(
+                                        active = composerAuraActive,
+                                        tint = palette.accent,
+                                        shape = RoundedCornerShape(24.dp),
+                                        voiceLevel = composerVoiceLevel,
+                                    )
                                     .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                 shape = RoundedCornerShape(24.dp),
                                 style = NeumorphStyle.Raised,
@@ -4433,6 +4443,8 @@ internal fun ChatScreen(
                             }
                         }
                     } else {
+                        val composerAuraActive = runtime?.status == "running" || voiceInput.phase == VoiceCapturePhase.Listening
+                        val composerVoiceLevel = if (voiceInput.phase == VoiceCapturePhase.Listening) voiceInput.audioLevel else 0f
                         if (voiceBarMode && input.isNotBlank() && voiceInput.phase == VoiceCapturePhase.Idle) {
                             Row(
                                 modifier = Modifier
@@ -4475,6 +4487,12 @@ internal fun ChatScreen(
                                     Modifier
                                         .weight(1f)
                                         .padding(bottom = 2.dp)
+                                        .orbisAgentAuraWell(
+                                            active = composerAuraActive,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            shape = RemoteUi.ControlShape,
+                                            voiceLevel = composerVoiceLevel,
+                                        )
                                         .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                     50.dp,
                                 )
@@ -4483,6 +4501,12 @@ internal fun ChatScreen(
                                     value = composerValue,
                                     onValueChange = onComposerValueChange,
                                     modifier = Modifier.weight(1f).focusRequester(composerFocusRequester)
+                                        .orbisAgentAuraWell(
+                                            active = composerAuraActive,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            shape = RemoteUi.ControlShape,
+                                            voiceLevel = composerVoiceLevel,
+                                        )
                                         .onGloballyPositioned { sendFlight.composer = it.boundsInWindow() },
                                     placeholder = { Text(L10n.tr(if (openClawComposer) "发给 {0}" else "发给 {0}，/ 命令", LocalAgentBrand.current.title), maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     trailingIcon = { voiceButton() },
@@ -6543,7 +6567,13 @@ private fun ChatActivityTrace(
     }
 
     NeumorphSurface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .orbisAgentAuraWell(
+                active = anyRunning,
+                tint = MaterialTheme.colorScheme.primary,
+                shape = RoundedCornerShape(14.dp),
+            ),
         style = NeumorphStyle.Pressed,
         shape = RoundedCornerShape(14.dp),
         shadowScale = 0.35f,
@@ -6626,27 +6656,29 @@ private fun ChatActivityTrace(
                             .background(palette.hairline.copy(alpha = 0.55f)),
                     )
                     Spacer(Modifier.height(2.dp))
-                    items.take(visible).forEach { item ->
+                    items.take(visible).forEachIndexed { itemIndex, item ->
                         key(item.key) {
-                            when (item) {
-                                is ChatProcessItem.Thinking -> TimelineThinkingRow(item.key, item.text)
-                                is ChatProcessItem.Tool -> {
-                                    val call = item.call
-                                    val sum = summaryFor(call)
-                                    val desc = descriptorFor(call)
-                                    val res = call.block.toolCallId?.let { results[it] }
-                                    val act = call.block.toolCallId?.let { activities[it] }
-                                    TimelineToolRow(
-                                        call = call,
-                                        descriptor = desc,
-                                        summary = sum,
-                                        activity = act,
-                                        result = res,
-                                        running = isRunning(call),
-                                        failed = isFailed(call),
-                                        canRead = canRead,
-                                        onOpenSheet = { s, part -> openDetail(runtimeId, s, part) },
-                                    )
+                            Box(Modifier.orbisMicroStagger(itemIndex)) {
+                                when (item) {
+                                    is ChatProcessItem.Thinking -> TimelineThinkingRow(item.key, item.text)
+                                    is ChatProcessItem.Tool -> {
+                                        val call = item.call
+                                        val sum = summaryFor(call)
+                                        val desc = descriptorFor(call)
+                                        val res = call.block.toolCallId?.let { results[it] }
+                                        val act = call.block.toolCallId?.let { activities[it] }
+                                        TimelineToolRow(
+                                            call = call,
+                                            descriptor = desc,
+                                            summary = sum,
+                                            activity = act,
+                                            result = res,
+                                            running = isRunning(call),
+                                            failed = isFailed(call),
+                                            canRead = canRead,
+                                            onOpenSheet = { s, part -> openDetail(runtimeId, s, part) },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -7372,7 +7404,7 @@ private fun FeedbackNoticeCard(
     onDismiss: () -> Unit,
     onAction: (FeedbackAction) -> Unit,
 ) {
-    NeumorphSurface(
+    OrbisFrostedFloaterSurface(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)

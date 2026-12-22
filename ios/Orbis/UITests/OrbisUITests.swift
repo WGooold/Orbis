@@ -7934,4 +7934,155 @@ final class OrbisUITests: XCTestCase {
         saveShot("05-stage5-after-phone2-disconnect-crimson", app: app)
     }
 
+    // ADR-0125 (VITALITY-01..05): live motion & full-page visual QA across iOS screens and appearances.
+    func testAdr0125VitalityPagesAndLiveMotions() throws {
+        let outDir = URL(fileURLWithPath: "/private/tmp/orbis-adr0125-shots/ios", isDirectory: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        func dump(_ name: String, app: XCUIApplication) {
+            capture(name, app: app)
+            let png = XCUIScreen.main.screenshot().pngRepresentation
+            try? png.write(to: outDir.appendingPathComponent("\(name).png"))
+        }
+        func backdropGrainStdDev(_ image: UIImage) -> Double {
+            guard let cg = image.cgImage else { return 0 }
+            let w = cg.width, h = cg.height
+            let px = max(0, min(w - 64, Int(Double(w) * 0.5) - 32))
+            let py = max(0, min(h - 64, Int(Double(h) * 0.83)))
+            var buf = [UInt8](repeating: 0, count: 64 * 64 * 4)
+            guard let ctx = CGContext(data: &buf, width: 64, height: 64, bitsPerComponent: 8,
+                                      bytesPerRow: 64 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                  let cropped = cg.cropping(to: CGRect(x: px, y: py, width: 64, height: 64)) else { return 0 }
+            ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 64, height: 64))
+            var vals: [Double] = []
+            vals.reserveCapacity(64 * 64)
+            for i in stride(from: 0, to: buf.count, by: 4) {
+                vals.append((Double(buf[i]) + Double(buf[i + 1]) + Double(buf[i + 2])) / 3.0)
+            }
+            let mean = vals.reduce(0, +) / Double(vals.count)
+            return sqrt(vals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(vals.count))
+        }
+
+        // 1. Classic Home, Frosted Notice, Sliding TabBar Recess, Provider Dial, Settings (Mist/Sage x Light/Dark), Drawer
+        do {
+            let app = launch("home", arguments: ["--preview-reset-design"])
+            defer { app.terminate() }
+            let newSession = app.buttons["home-new-session"]
+            XCTAssertTrue(newSession.waitForExistence(timeout: 8))
+            settle()
+            dump("ios-01-home-mist-light", app: app)
+            let lightGrain = backdropGrainStdDev(XCUIScreen.main.screenshot().image)
+            XCTAssertGreaterThan(lightGrain, 0.35, "VITALITY-05 ceramic grain must remain visible above child page backgrounds in light mode")
+            XCTAssertLessThan(lightGrain, 8.0, "VITALITY-05 ceramic grain must remain subtle")
+
+            // Trigger local draft + "草稿已保留" OrbisNotice (VITALITY-05 frosted jade floater)
+            newSession.tap()
+            let draft = app.descendants(matching: .any)["draft-message"].firstMatch
+            XCTAssertTrue(draft.waitForExistence(timeout: 4))
+            draft.tap(); draft.typeText("测试釉面与磨砂浮层")
+            dump("ios-02-draft-mist-light", app: app)
+            newSession.tap()
+            XCTAssertTrue(app.staticTexts["草稿已保留"].waitForExistence(timeout: 3))
+            dump("ios-03-frosted-notice-mist-light", app: app)
+
+            // VITALITY-02: Live TabBar matchedGeometryEffect sliding recess (Chat -> Providers -> Settings)
+            let navBefore = XCUIScreen.main.screenshot().image
+            app.buttons["root-tab-providers"].tap()
+            Thread.sleep(forTimeInterval: 0.09)
+            let navMid = XCUIScreen.main.screenshot().image
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(to: outDir.appendingPathComponent("ios-04-tab-recess-midslide-90ms.png"))
+            XCTAssertGreaterThan(changedPixels(navBefore, navMid), 200, "Tab switch must animate smoothly through intermediate frames")
+            XCTAssertTrue(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "provider-action-")).firstMatch.waitForExistence(timeout: 5))
+            settle()
+            dump("ios-05-providers-dial-mist-light", app: app)
+
+            app.buttons["root-tab-settings"].tap()
+            let settings = app.descendants(matching: .any)["settings-page"].firstMatch
+            XCTAssertTrue(settings.waitForExistence(timeout: 4))
+            settle()
+            dump("ios-06-settings-mist-light", app: app)
+
+            // Switch live across Mist Dark -> Sage Light -> Sage Dark
+            let sage = app.buttons["appearance-sage"]
+            for _ in 0..<6 where !sage.isHittable { settings.swipeUp() }
+            let darkBtn = app.buttons["appearance-dark"]
+            let lightBtn = app.buttons["appearance-light"]
+            XCTAssertTrue(darkBtn.isHittable); darkBtn.tap(); settle()
+            dump("ios-07-settings-mist-dark", app: app)
+
+            XCTAssertTrue(sage.isHittable); sage.tap(); settle()
+            dump("ios-08-settings-sage-dark", app: app)
+
+            if lightBtn.exists && lightBtn.isHittable {
+                lightBtn.tap(); settle()
+                dump("ios-09-settings-sage-light", app: app)
+                darkBtn.tap(); settle()
+            }
+
+            app.buttons["root-tab-chat"].tap()
+            XCTAssertTrue(newSession.waitForExistence(timeout: 4))
+            settle()
+            dump("ios-10-home-sage-dark", app: app)
+            let darkGrain = backdropGrainStdDev(XCUIScreen.main.screenshot().image)
+            XCTAssertGreaterThan(darkGrain, 0.35, "VITALITY-05 ceramic grain must remain visible above child page backgrounds in dark mode")
+            XCTAssertLessThan(darkGrain, 8.0, "VITALITY-05 ceramic grain must remain subtle")
+
+            app.buttons["打开会话目录"].tap()
+            XCTAssertTrue(app.descendants(matching: .any)["drawer-session-list"].waitForExistence(timeout: 4))
+            settle()
+            dump("ios-11-drawer-sage-dark", app: app)
+        }
+
+        // 2. Chat Activity Trace + Live 18ms Micro-Stagger (VITALITY-04, zero reading-anchor jump)
+        do {
+            let app = launch("tool", arguments: ["--preview-tool-group", "--preview-tool-thinking-loop", "--preview-reset-design"])
+            defer { app.terminate() }
+            let group = app.buttons["chat-tool-group"]
+            XCTAssertTrue(group.waitForExistence(timeout: 8))
+            let topBefore = group.frame.minY
+            dump("ios-12-chat-trace-collapsed", app: app)
+
+            group.tap()
+            Thread.sleep(forTimeInterval: 0.05)
+            try? XCUIScreen.main.screenshot().pngRepresentation.write(to: outDir.appendingPathComponent("ios-13-chat-stagger-mid-50ms.png"))
+            let readRow = app.buttons["read，已完成"]
+            XCTAssertTrue(readRow.waitForExistence(timeout: 4))
+            settle()
+            XCTAssertEqual(group.frame.minY, topBefore, accuracy: 1.5, "18ms micro-stagger must not shift trace header anchor")
+            dump("ios-14-chat-trace-stagger-settled", app: app)
+        }
+
+        // 3. Bot Chat + Frosted Menu (OrbisPanel) + Workbench Running Orbit & Swipe Latch
+        do {
+            let app = launch("home", dark: true, arguments: ["--preview-reset-design", "--preview-host-bot"])
+            defer { app.terminate() }
+            let entry = app.buttons["orbis-bot-workbench-entry"]
+            XCTAssertTrue(entry.waitForExistence(timeout: 8))
+            settle()
+            dump("ios-15-bot-chat-dark", app: app)
+
+            let menuBtn = app.buttons["bot-chat-menu"]
+            XCTAssertTrue(menuBtn.isHittable)
+            menuBtn.tap()
+            Thread.sleep(forTimeInterval: 0.3)
+            dump("ios-16-bot-frosted-menu-dark", app: app)
+            // Dismiss menu by tapping entry or backdrop
+            app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.25)).tap()
+            Thread.sleep(forTimeInterval: 0.25)
+
+            if entry.isHittable { entry.tap() }
+            let backToChat = app.buttons["orbis-bot-workbench-return"]
+            if !backToChat.waitForExistence(timeout: 3) {
+                app.swipeLeft()
+                XCTAssertTrue(backToChat.waitForExistence(timeout: 4))
+            }
+            settle()
+            let wbFrame1 = XCUIScreen.main.screenshot().image
+            Thread.sleep(forTimeInterval: 0.45)
+            let wbFrame2 = XCUIScreen.main.screenshot().image
+            XCTAssertGreaterThan(changedPixels(wbFrame1, wbFrame2), 10, "Running Bot workbench orbit/aura must animate smoothly when Reduce Motion is off")
+            dump("ios-17-bot-workbench-running-dark", app: app)
+        }
+    }
+
 }

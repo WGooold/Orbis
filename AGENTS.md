@@ -9,7 +9,7 @@
 ## 产品基线
 
 - 当前 UI 基线：[ADR-0051](docs/adr/0051-ui-style-motion-and-visual-stability-freeze.md) `2026-11-11/r58`。界面与交互修改先定位 feature、复用共用组件；基线按授权需求演进。
-- 交互见 [ADR-0058](docs/adr/0058-shared-interaction-motion.md)，输入生命周期见 [ADR-0055](docs/adr/0055-agent-input-lifecycle-and-state-coverage.md)，乐观操作见 [ADR-0049](docs/adr/0049-optimistic-send-and-source-reconciliation.md)，原生设置对账见 [ADR-0061](docs/adr/0061-codex-selection-and-native-settings-reconciliation.md)。
+- 交互见 [ADR-0058](docs/adr/0058-shared-interaction-motion.md)，新拟物灵动化材质与物理动效（`VITALITY-01`–`05`）见 [ADR-0125](docs/adr/0125-tactile-porcelain-and-living-ink-vitality.md)，输入生命周期见 [ADR-0055](docs/adr/0055-agent-input-lifecycle-and-state-coverage.md)，乐观操作见 [ADR-0049](docs/adr/0049-optimistic-send-and-source-reconciliation.md)，原生设置对账见 [ADR-0061](docs/adr/0061-codex-selection-and-native-settings-reconciliation.md)。
 - Orbis Bot 提示词、上下文组装与记忆体系严格遵守 [ADR-0116](docs/adr/0116-bot-prompt-assembly-and-targeted-memory-architecture.md)：System Prompt 仅保留核心身份、硬边界与底座适配，工具细则下沉至 Tool description；上下文严格按静态核心 -> `SOUL.md`/`MEMORY.md`/索引 -> 动态现场排序以保前缀缓存，未命中条件的规则（如后台静默、配额告警、未启用引擎特例）不注入；记忆与专题索引采用高指向性触发描述与 `When X -> Do Y` 具体事实，禁止泛化原则堆砌、跨层重复（`SOUL.md`/`skills/`/`MEMORY.md`）或重启无变更重灌。
 - 性能优化保持既有体验与同步语义，见 [ADR-0060](docs/adr/0060-mobile-relay-history-performance.md)；业务结果未确认时先核对。
 - 兼容性仅以已发版 Git tag（已有用户运行的版本）为边界，覆盖已发布 Host、Relay、App 与 Pi／Claude 等适配器的交叉版本组合及回退，见 [ADR-0064](docs/adr/0064-protocol-compatibility.md)。尚未进入任何已发版 tag 的提交直接按目标形态修改或替换，不保留过渡兼容层；已发版契约新增字段与能力按对端实际解析规则协商，注册帧与后续更新统一适配，可选字段和相同协议号仍须验证已发版旧端能否接收。

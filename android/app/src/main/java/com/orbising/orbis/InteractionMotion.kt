@@ -3,8 +3,12 @@ package com.orbising.orbis
 import android.animation.ValueAnimator
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -110,6 +114,15 @@ internal object InteractionMotion {
         return Rect(target.bottomRight - Offset(size.width, size.height), size)
     }
     fun duration(value: Int) = if (ValueAnimator.areAnimatorsEnabled()) value else 0
+    fun keycapSpring(): FiniteAnimationSpec<Float> =
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            spring(
+                stiffness = OrbisVitalityTokens.KeycapStiffness,
+                dampingRatio = OrbisVitalityTokens.KeycapDampingRatio,
+            )
+        } else {
+            snap()
+        }
     fun touchOrigin(point: Offset?, size: Size) = Offset(
         (point?.x ?: size.width / 2).coerceIn(0f, size.width),
         (point?.y ?: size.height / 2).coerceIn(0f, size.height),

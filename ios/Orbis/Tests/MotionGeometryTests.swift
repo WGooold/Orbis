@@ -136,4 +136,22 @@ struct MotionGeometryTests {
                 divisionFrame: division, compactHeight: true))
         }
     }
+
+    @Test("ADR-0125: micro-stagger caps at 6 items, organic orbits wrap smoothly, and reduceMotion zeroes motion")
+    func vitalityGeometryInvariants() {
+        #expect(VitalityGeometry.staggerDelay(index: 0) == 0)
+        #expect(abs(VitalityGeometry.staggerDelay(index: 3) - 0.054) < 0.0001)
+        #expect(abs(VitalityGeometry.staggerDelay(index: 5) - 0.090) < 0.0001)
+        #expect(VitalityGeometry.staggerDelay(index: 12) == VitalityGeometry.staggerDelay(index: 5))
+        #expect(VitalityGeometry.staggerDelay(index: 3, reducedMotion: true) == 0)
+
+        #expect(abs(VitalityGeometry.organicOrbitDegrees(elapsed: 0)) < 0.001)
+        #expect(abs(VitalityGeometry.organicOrbitDegrees(elapsed: VitalityGeometry.orbitOrganicDuration)) < 0.001)
+        let midOrbit = VitalityGeometry.organicOrbitDegrees(elapsed: VitalityGeometry.orbitOrganicDuration * 0.25)
+        #expect(midOrbit > 95 && midOrbit < 120)
+
+        #expect(VitalityGeometry.voiceAuraOpacity(level: 0.9, reducedMotion: true) == VitalityGeometry.auraInnerTintOpacity)
+        #expect(VitalityGeometry.voiceAuraOpacity(level: 1.0) > VitalityGeometry.voiceAuraOpacity(level: 0.0))
+        #expect(VitalityGeometry.voiceWellDepthScale(level: 0.8, reducedMotion: true) == 1.0)
+    }
 }

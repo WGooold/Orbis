@@ -58,6 +58,7 @@ private struct NavigationRoot: View, Equatable {
     @State private var draftCloseRequest = 0
     @State private var newSessionCwd: String?
     @State private var remoteDesktopMiniWindowOpen = false
+    @Namespace private var rootTabRecessNamespace
     @StateObject private var overlay = OrbisOverlay()
     @StateObject private var externalImports = ExternalImportInboxModel()
     #if DEBUG
@@ -208,6 +209,7 @@ private struct NavigationRoot: View, Equatable {
                                         onClosedChange: { foldClosed = $0 }) {
             drawer
         })
+        .orbisCeramicGrain()
         .orbisWindowBackdrop(color: resolvedBackdropColor)
         .modifier(VerticalBarObserver(hasVerticalEdge: $hasVerticalEdge))
     }
@@ -607,7 +609,12 @@ private struct NavigationRoot: View, Equatable {
                 ForEach(visibleRootTabs, id: \.self) { tab in
                     OrbisMotionButton {
                         guard tab != rootTab else { return }
-                        OrbisHaptics.selectionChanged(); selectRoot(tab)
+                        OrbisHaptics.selectionChanged()
+                        if reduceMotion {
+                            selectRoot(tab)
+                        } else {
+                            withAnimation(InteractionMotion.springKeycap) { selectRoot(tab) }
+                        }
                     } label: {
                         VStack(spacing: 2) {
                             Group {
@@ -632,7 +639,15 @@ private struct NavigationRoot: View, Equatable {
                             Text(tab.title).font(.orbisLabel(rootTab == tab ? .semibold : .regular))
                         }.foregroundStyle(rootTab == tab ? OrbisPalette(scheme).accent : OrbisPalette(scheme).secondary)
                             .frame(maxWidth: .infinity, minHeight: compactHeight ? 48 : 56)
-                    }.buttonStyle(NeuButtonStyle(selected: rootTab == tab, radius: 16))
+                            .background {
+                                if rootTab == tab && !reduceMotion {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(.clear)
+                                        .neuSurface(inset: true, radius: 16, intensity: 0.4, concentric: false)
+                                        .matchedGeometryEffect(id: "root-tab-recess", in: rootTabRecessNamespace)
+                                }
+                            }
+                    }.buttonStyle(NeuButtonStyle(selected: reduceMotion && rootTab == tab, radius: 16))
                         .accessibilityIdentifier("root-tab-" + tab.rawValue)
                         .accessibilityAddTraits(rootTab == tab ? .isSelected : [])
                 }
@@ -1897,7 +1912,7 @@ struct OrbisStatusDot: View {
                 if working {
                     Circle().trim(from: 0.10, to: 0.80)
                         .stroke(AngularGradient(colors: [tone.opacity(0), tone], center: .center), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                        .rotationEffect(.degrees(animated ? context.date.timeIntervalSince(started) / 1.1 * 360 : 0))
+                        .rotationEffect(.degrees(animated ? VitalityGeometry.organicOrbitDegrees(elapsed: context.date.timeIntervalSince(started)) : 0))
                 }
             }
         }.frame(width: 16, height: 16).accessibilityHidden(true)

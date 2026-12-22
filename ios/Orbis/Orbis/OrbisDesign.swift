@@ -364,11 +364,29 @@ private struct NeuDepthSurface: AnimatableModifier {
                     Group {
                         if inner > 0 {
                             shape.fill(fill
-                                .shadow(.inner(color: p.shadow.opacity(p.shadeOpacity * inner), radius: 4 * inner, x: 4 * inner, y: 4 * inner))
-                                .shadow(.inner(color: p.light.opacity(p.highlightOpacity * inner), radius: 4 * inner, x: -4 * inner, y: -4 * inner)))
+                                .shadow(.inner(color: p.shadow.opacity(min(1, p.shadeOpacity * inner)), radius: 4 * inner, x: 4 * inner, y: 4 * inner))
+                                .shadow(.inner(color: p.light.opacity(min(1, p.highlightOpacity * inner)), radius: 4 * inner, x: -4 * inner, y: -4 * inner)))
                         } else { shape.fill(fill) }
-                    }.shadow(color: p.shadow.opacity(p.shadeOpacity * outer), radius: 4 * outer, x: 4 * outer, y: 4 * outer)
-                        .shadow(color: p.light.opacity(p.highlightOpacity * outer), radius: 4 * outer, x: -4 * outer, y: -4 * outer)
+                    }
+                    .overlay {
+                        let rimStrength = min(1.0, max(0.0, Double(outer)))
+                        shape.strokeBorder(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: p.light.opacity(VitalityGeometry.specularRimOpacity * p.highlightOpacity * rimStrength), location: 0.0),
+                                    .init(color: p.light.opacity(0.18 * p.highlightOpacity * rimStrength), location: 0.38),
+                                    .init(color: .clear, location: 0.58),
+                                    .init(color: p.shadow.opacity(0.24 * p.shadeOpacity * rimStrength), location: 1.0),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.85
+                        )
+                        .opacity(rimStrength > 0.005 ? 1 : 0)
+                    }
+                    .shadow(color: p.shadow.opacity(min(1, p.shadeOpacity * outer)), radius: 4 * outer, x: 4 * outer, y: 4 * outer)
+                    .shadow(color: p.light.opacity(min(1, p.highlightOpacity * outer)), radius: 4 * outer, x: -4 * outer, y: -4 * outer)
                 }
             }
     }
@@ -1929,15 +1947,14 @@ struct OrbisMenuIconButton: View {
     }
 }
 
-/// A hand-drawn raised panel (menus, dialogs). Its content counts as nested inside one frame.
+/// A hand-drawn transient floating panel (menus). Uses Frosted Jade depth separation (ADR-0125 VITALITY-05).
 private struct OrbisPanel: ViewModifier {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.orbisAppearance) private var visualStyle
     let radius: CGFloat
     let padding: CGFloat
     func body(content: Content) -> some View {
-        content.neuSurface(radius: radius, intensity: 1, padding: padding, concentric: false)
-
+        content.orbisFrostedFloater(radius: radius, padding: padding)
     }
 }
 
@@ -2443,7 +2460,200 @@ struct OrbisNotice: View {
             OrbisMotionText(text).foregroundStyle(OrbisPalette(scheme).text).frame(maxWidth: .infinity, alignment: .leading)
             if let trailing { trailing.fixedSize(horizontal: true, vertical: false) }
         }.font(.orbisBody()).frame(minHeight: 16)
-            .neuSurface(radius: OrbisRadius.control, intensity: 1, padding: trailing == nil ? 16 : 12)
+            .orbisFrostedFloater(radius: OrbisRadius.control, padding: trailing == nil ? 16 : 12)
+    }
+}
+
+// MARK: - ADR-0125 Vitality Modifiers (Glaze, Aura Well, Micro-Stagger, Ceramic Grain & Frosted Jade)
+
+private enum OrbisCeramicGrainCache {
+    static let tile: UIImage = {
+        let side = 64
+        var bytes = [UInt8](repeating: 0, count: side * side * 4)
+        var seed: UInt64 = 1337
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            seed = (seed &* 16807) % 2147483647
+            let a = UInt8(110 + (seed % 145))
+            // Premultiplied RGBA invariant: RGB channels must not exceed alpha.
+            let pv: UInt8 = (seed & 1) == 1 ? a : 0
+            bytes[i] = pv
+            bytes[i + 1] = pv
+            bytes[i + 2] = pv
+            bytes[i + 3] = a
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let cg = CGImage(width: side, height: side, bitsPerComponent: 8, bitsPerPixel: 32,
+                               bytesPerRow: side * 4, space: colorSpace,
+                               bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return UIImage() }
+        return UIImage(cgImage: cg)
+    }()
+
+    static let patternColor = UIColor(patternImage: tile)
+}
+
+private struct OrbisCeramicGrainPatternView: UIViewRepresentable {
+    let alpha: CGFloat
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        view.isOpaque = false
+        view.backgroundColor = OrbisCeramicGrainCache.patternColor
+        view.alpha = alpha
+        return view
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {
+        if abs(uiView.alpha - alpha) > 0.0005 {
+            uiView.alpha = alpha
+        }
+    }
+}
+
+private struct OrbisCeramicGrainModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    func body(content: Content) -> some View {
+        let alpha = scheme == .dark ? VitalityGeometry.ceramicGrainDarkOpacity : VitalityGeometry.ceramicGrainLightOpacity
+        content.overlay {
+            OrbisCeramicGrainPatternView(alpha: alpha)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+private struct OrbisFrostedFloaterModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    let radius: CGFloat
+    let padding: CGFloat
+
+    func body(content: Content) -> some View {
+        let p = OrbisPalette(scheme)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let fillAlpha = p.dark ? VitalityGeometry.frostedDarkOpacity : VitalityGeometry.frostedLightOpacity
+        content
+            .padding(padding)
+            .environment(\.orbisSurface, OrbisSurfaceContext(layer: 2, depth: 1,
+                innerRadius: padding > 0 ? max(radius - padding, 0) : nil))
+            .background {
+                shape
+                    .fill(.ultraThinMaterial)
+                    .overlay { shape.fill(p.top.opacity(fillAlpha)) }
+                    .overlay {
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [p.light.opacity(0.68), p.outline.opacity(0.45)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
+                        )
+                    }
+                    .shadow(color: p.shadow.opacity(p.dark ? 0.46 : 0.28), radius: 14, x: 0, y: 6)
+            }
+    }
+}
+
+private struct OrbisAgentAuraWellModifier: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAccent) private var pageAccent
+    @Environment(\.orbisReduceMotion) private var reduced
+    @OrbisVisualActive private var visualActive
+    let active: Bool
+    let tint: Color?
+    let voiceLevel: CGFloat
+    let radius: CGFloat
+    @State private var started = Date()
+
+    func body(content: Content) -> some View {
+        let resolvedTint = tint ?? pageAccent ?? OrbisPalette(scheme).accent
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let seepageAlpha = active ? VitalityGeometry.voiceAuraOpacity(level: voiceLevel, reducedMotion: reduced) : 0
+        let animateRing = active && visualActive && !reduced
+        content
+            .overlay {
+                if active {
+                    shape
+                        .strokeBorder(resolvedTint.opacity(seepageAlpha), lineWidth: 2.2)
+                        .blur(radius: 2.4)
+                        .clipShape(shape)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .overlay {
+                if animateRing {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animateRing)) { context in
+                        let elapsed = context.date.timeIntervalSince(started)
+                        let deg = VitalityGeometry.organicAuraDegrees(elapsed: elapsed)
+                        let breathe = 0.58 + 0.34 * (0.5 + 0.5 * sin(elapsed * .pi * 2.0 / VitalityGeometry.auraCycleDuration))
+                        shape.strokeBorder(
+                            AngularGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: resolvedTint.opacity(0.66), location: 0.16),
+                                    .init(color: OrbisPalette(scheme).light.opacity(0.75), location: 0.24),
+                                    .init(color: resolvedTint.opacity(0.32), location: 0.38),
+                                    .init(color: .clear, location: 0.62),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                center: .center,
+                                angle: .degrees(deg)
+                            ),
+                            lineWidth: 1.4
+                        )
+                        .opacity(breathe)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+            .animation(visualActive && !reduced ? InteractionMotion.state : nil, value: active)
+    }
+}
+
+private struct OrbisMicroStaggerModifier: ViewModifier {
+    @Environment(\.orbisReduceMotion) private var reduced
+    @OrbisVisualActive private var visualActive
+    let index: Int
+    @State private var appeared = false
+
+    func body(content: Content) -> some View {
+        let skip = reduced || !visualActive
+        content
+            .opacity(skip || appeared ? 1 : 0)
+            .offset(y: skip || appeared ? 0 : 6)
+            .onAppear {
+                guard !skip, !appeared else { appeared = true; return }
+                let delay = VitalityGeometry.staggerDelay(index: index, reducedMotion: reduced)
+                withAnimation(InteractionMotion.springKeycap.delay(delay)) {
+                    appeared = true
+                }
+            }
+    }
+}
+
+extension View {
+    func orbisCeramicGrain() -> some View {
+        modifier(OrbisCeramicGrainModifier())
+    }
+
+    func orbisFrostedFloater(radius: CGFloat = OrbisRadius.control, padding: CGFloat = 0) -> some View {
+        modifier(OrbisFrostedFloaterModifier(radius: radius, padding: padding))
+    }
+
+    func orbisAgentAuraWell(active: Bool, tint: Color? = nil, voiceLevel: CGFloat = 0, radius: CGFloat = OrbisRadius.control) -> some View {
+        modifier(OrbisAgentAuraWellModifier(active: active, tint: tint, voiceLevel: voiceLevel, radius: radius))
+    }
+
+    func orbisMicroStagger(index: Int) -> some View {
+        modifier(OrbisMicroStaggerModifier(index: index))
     }
 }
 

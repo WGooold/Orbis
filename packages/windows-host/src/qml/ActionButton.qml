@@ -33,7 +33,14 @@ Button {
         clip: true
         scale: button.down ? 0.94 : 1
         opacity: button.down ? 0.82 : 1
-        Behavior on scale { enabled: Theme.motionEnabled; NumberAnimation { duration: button.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+        Behavior on scale {
+            enabled: Theme.motionEnabled
+            NumberAnimation {
+                duration: button.down ? Theme.durPress : 220
+                easing.type: button.down ? Easing.OutCubic : Easing.OutBack
+                easing.overshoot: 0.9
+            }
+        }
         Row {
             id: row
             anchors.centerIn: parent
@@ -76,7 +83,7 @@ Button {
                             ctx.stroke()
                         }
                         RotationAnimator on rotation {
-                            from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite
+                            from: 0; to: 360; duration: Theme.durOrbitOrganic; loops: Animation.Infinite
                             running: loadingArc.visible && Theme.motionEnabled
                         }
                         Accessible.ignored: true

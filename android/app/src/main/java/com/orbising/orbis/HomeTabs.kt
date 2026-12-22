@@ -3,13 +3,16 @@ package com.orbising.orbis
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -19,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -61,35 +65,59 @@ internal fun HomeTabBar(
             if (!reportFeedbackAnchor) feedbackGeometry.tabsTop = null
             onDispose { if (reportFeedbackAnchor) feedbackGeometry.tabsTop = null }
         }
-        Row(
+        val selectedIndex = visibleTabs.indexOf(selected).coerceAtLeast(0)
+        val motionEnabled = android.animation.ValueAnimator.areAnimatorsEnabled()
+        val animatedIndex by androidx.compose.animation.core.animateFloatAsState(
+            targetValue = selectedIndex.toFloat(),
+            animationSpec = InteractionMotion.keycapSpring(),
+            label = "home-tab-recess-slide",
+        )
+        BoxWithConstraints(
             modifier.fillMaxWidth()
                 .then(if (reportFeedbackAnchor) Modifier.onGloballyPositioned { feedbackGeometry.tabsTop = it.boundsInWindow().top } else Modifier)
                 .background(MaterialTheme.colorScheme.background)
-                .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 12.dp)
-                .selectableGroup().testTag("home-tabs"),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .navigationBarsPadding().padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 12.dp),
         ) {
-            visibleTabs.forEach { tab ->
-                val label = when (tab) {
-                    HomeTab.Chat -> L10n.tr("聊天")
-                    HomeTab.Bot -> "Bot"
-                    HomeTab.Providers -> "Agent"
-                    HomeTab.Settings -> L10n.tr("设置")
-                }
-                val active = selected == tab
-                val interaction = remember { MutableInteractionSource() }
-                val color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            val count = visibleTabs.size.coerceAtLeast(1)
+            val gap = 12.dp
+            val itemWidth = ((maxWidth - gap * (count - 1)) / count).coerceAtLeast(0.dp)
+            if (motionEnabled && itemWidth > 0.dp) {
                 NeumorphSurface(
-                    modifier = Modifier.weight(1f).heightIn(min = 56.dp)
-                        .testTag("home-tab-${tab.key}")
-                        .selectable(selected = active, role = Role.Tab, interactionSource = interaction, indication = null) {
-                            if (!active) { haptic(); onSelect(tab) }
-                        }.semantics { contentDescription = label },
+                    modifier = Modifier
+                        .width(itemWidth)
+                        .heightIn(min = 56.dp)
+                        .offset(x = (itemWidth + gap) * animatedIndex),
                     shape = RoundedCornerShape(16.dp),
-                    style = if (active) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                    style = NeumorphStyle.Pressed,
                     shadowScale = 0.4f,
-                    interactionSource = interaction,
-                ) {
+                ) {}
+            }
+            Row(
+                Modifier.fillMaxWidth().selectableGroup().testTag("home-tabs"),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                visibleTabs.forEach { tab ->
+                    val label = when (tab) {
+                        HomeTab.Chat -> L10n.tr("聊天")
+                        HomeTab.Bot -> "Bot"
+                        HomeTab.Providers -> "Agent"
+                        HomeTab.Settings -> L10n.tr("设置")
+                    }
+                    val active = selected == tab
+                    val interaction = remember { MutableInteractionSource() }
+                    val color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    NeumorphSurface(
+                        modifier = Modifier.weight(1f).heightIn(min = 56.dp)
+                            .testTag("home-tab-${tab.key}")
+                            .selectable(selected = active, role = Role.Tab, interactionSource = interaction, indication = null) {
+                                if (!active) { haptic(); onSelect(tab) }
+                            }.semantics { contentDescription = label },
+                        shape = RoundedCornerShape(16.dp),
+                        style = if (active && !motionEnabled) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                        flat = active && motionEnabled,
+                        shadowScale = 0.4f,
+                        interactionSource = interaction,
+                    ) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -127,6 +155,7 @@ internal fun HomeTabBar(
                     }
                 }
             }
+        }
         }
     }
 }

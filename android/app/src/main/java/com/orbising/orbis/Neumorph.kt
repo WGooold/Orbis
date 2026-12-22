@@ -34,9 +34,12 @@
  */
 package com.orbising.orbis
 
+import android.animation.ValueAnimator
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
+import android.graphics.Shader
 import android.os.Build
 import android.util.Log
 import androidx.compose.foundation.background
@@ -75,6 +78,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -87,10 +91,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ClipOp
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.geometry.CornerRadius
@@ -422,10 +436,11 @@ private fun Modifier.neumorphShadows(
     colors: NeumorphColors,
     shadowScale: Float,
     paints: ShadowPaints,
+    exteriorClipOut: Boolean = false,
     opacity: () -> Float = { 1f },
 ): Modifier {
     val currentOpacity = rememberUpdatedState(opacity)
-    return then(remember(shape, style, colors, shadowScale, paints) {
+    return then(remember(shape, style, colors, shadowScale, paints, exteriorClipOut) {
     // 保持缓存构建器跨内容重组稳定；drawWithCache 负责在尺寸、密度等变化时重新构建。
     Modifier.drawWithCache {
         val bodySize = size
@@ -436,6 +451,9 @@ private fun Modifier.neumorphShadows(
         val innerPaths = if (style == NeumorphStyle.Pressed && useGaussian) {
             InnerBlurPaths(bodySize, offsetPx, corner, paints.maxBlurPx)
         } else null
+        val clipOutPath = if (exteriorClipOut) Path().apply {
+            addRoundRect(RoundRect(0f, 0f, bodySize.width, bodySize.height, CornerRadius(corner, corner)))
+        } else null
         // ADR-0042：硬件 BlurMaskFilter 的蒙版纹理随「见过的尺寸」累积。把一组柔影渲染成
         // 「角块 + 可拉伸边」的小图集（与尺寸无关，只有圆角/配色/模糊半径进键），绘制时用
         // 九宫格贴回来：中间实色、边只沿一个方向拉伸，几何上与原绘制等价。
@@ -443,31 +461,38 @@ private fun Modifier.neumorphShadows(
         onDrawBehind {
             val alpha = currentOpacity.value().coerceIn(0f, 1f)
             if (alpha == 0f || bodySize.width <= 0f || bodySize.height <= 0f) return@onDrawBehind
-            if (patch != null && bodySize.width >= patch.block * 2 && bodySize.height >= patch.block * 2) {
-                drawShadowPatch(patch, bodySize, alpha)
-                return@onDrawBehind
-            }
-            val darkAlpha = paints.dark.alpha
-            val lightAlpha = paints.light.alpha
-            paints.dark.alpha = (darkAlpha * alpha).roundToInt()
-            paints.light.alpha = (lightAlpha * alpha).roundToInt()
-            if (style == NeumorphStyle.Raised) {
-                // 暗影先画，白光压在其上（对侧重叠仅高斯尾，可忽略）。
-                if (useGaussian) {
-                    drawOuterBlur(paints.dark, bodySize, 0f, 1f, offsetPx, corner)
-                    if (lightAlpha != 0) drawOuterBlur(paints.light, bodySize, 0f, -1f, offsetPx, corner)
-                } else {
-                    drawSoftShadow(shape, bodySize, 0f, 1f, colors.darkShadow, offsetPx, reachPx, paints.outerDarkAlphas.map { it * alpha }.toFloatArray())
-                    if (lightAlpha != 0) drawSoftShadow(shape, bodySize, 0f, -1f, colors.lightShadow, offsetPx, reachPx, paints.outerLightAlphas.map { it * alpha }.toFloatArray())
+            fun drawShadowBody() {
+                if (patch != null && bodySize.width >= patch.block * 2 && bodySize.height >= patch.block * 2) {
+                    drawShadowPatch(patch, bodySize, alpha)
+                    return
                 }
-            } else if (innerPaths != null) {
-                drawInnerBlur(innerPaths, paints)
-            } else {
-                drawInnerShadow(shape, bodySize, colors.darkShadow, 1f, offsetPx, reachPx, paints.innerDarkAlphas.map { it * alpha }.toFloatArray())
-                drawInnerShadow(shape, bodySize, colors.lightShadow, -1f, offsetPx, reachPx, paints.innerLightAlphas.map { it * alpha }.toFloatArray())
+                val darkAlpha = paints.dark.alpha
+                val lightAlpha = paints.light.alpha
+                paints.dark.alpha = (darkAlpha * alpha).roundToInt()
+                paints.light.alpha = (lightAlpha * alpha).roundToInt()
+                if (style == NeumorphStyle.Raised) {
+                    // 暗影先画，白光压在其上（对侧重叠仅高斯尾，可忽略）。
+                    if (useGaussian) {
+                        drawOuterBlur(paints.dark, bodySize, 0f, 1f, offsetPx, corner)
+                        if (lightAlpha != 0) drawOuterBlur(paints.light, bodySize, 0f, -1f, offsetPx, corner)
+                    } else {
+                        drawSoftShadow(shape, bodySize, 0f, 1f, colors.darkShadow, offsetPx, reachPx, paints.outerDarkAlphas.map { it * alpha }.toFloatArray())
+                        if (lightAlpha != 0) drawSoftShadow(shape, bodySize, 0f, -1f, colors.lightShadow, offsetPx, reachPx, paints.outerLightAlphas.map { it * alpha }.toFloatArray())
+                    }
+                } else if (innerPaths != null) {
+                    drawInnerBlur(innerPaths, paints)
+                } else {
+                    drawInnerShadow(shape, bodySize, colors.darkShadow, 1f, offsetPx, reachPx, paints.innerDarkAlphas.map { it * alpha }.toFloatArray())
+                    drawInnerShadow(shape, bodySize, colors.lightShadow, -1f, offsetPx, reachPx, paints.innerLightAlphas.map { it * alpha }.toFloatArray())
+                }
+                paints.dark.alpha = darkAlpha
+                paints.light.alpha = lightAlpha
             }
-            paints.dark.alpha = darkAlpha
-            paints.light.alpha = lightAlpha
+            if (clipOutPath != null) {
+                clipPath(clipOutPath, ClipOp.Difference) { drawShadowBody() }
+            } else {
+                drawShadowBody()
+            }
         }
     }
 })
@@ -665,8 +690,12 @@ fun NeumorphSurface(
     } else Modifier
     val currentStyle = if (pressed && active && !selectionMode) NeumorphStyle.Pressed else style
     val depth by animateFloatAsState(
-        if (!active) 0f else if (currentStyle == NeumorphStyle.Pressed) -1f else if (flat) 0f else 1f,
-        tween(InteractionMotion.duration(if (pressed) InteractionMotion.GlyphPress else if (style == NeumorphStyle.Pressed) InteractionMotion.Selection else InteractionMotion.GlyphRelease), easing = InteractionMotion.GlyphEase),
+        targetValue = if (!active) 0f else if (currentStyle == NeumorphStyle.Pressed) -1f else if (flat) 0f else 1f,
+        animationSpec = if (pressed) {
+            tween(InteractionMotion.duration(InteractionMotion.GlyphPress), easing = InteractionMotion.GlyphEase)
+        } else {
+            InteractionMotion.keycapSpring()
+        },
         label = "surface-depth",
     )
     var touchOrigin by remember { mutableStateOf<Offset?>(null) }
@@ -714,6 +743,10 @@ fun NeumorphSurface(
                 }).then(
                 if (active) {
                     Modifier.neumorphShadows(resolvedShape, NeumorphStyle.Pressed, colors, effectiveShadowScale, paints) { (-depth).coerceAtLeast(0f) }
+                } else Modifier,
+            ).then(
+                if (parent == null && active && !floatsOverModal && !flat) {
+                    Modifier.glazedSpecularRim(resolvedShape, colors.lightShadow, colors.darkShadow) { depth.coerceIn(0f, 1f) }
                 } else Modifier,
             ),
             propagateMinConstraints = true,
@@ -1318,4 +1351,254 @@ fun NeumorphSwitch(
             }
         }
     }
+}
+
+/**
+ * VITALITY-01: 0.85dp 135° glazed porcelain micro-bevel drawn strictly inside the clipped face so
+ * outer background pixels stay mathematically untouched while raised cards gain crisp porcelain edges.
+ */
+@Composable
+private fun Modifier.glazedSpecularRim(
+    shape: Shape,
+    lightColor: Color,
+    darkColor: Color,
+    opacity: () -> Float,
+): Modifier {
+    val currentOpacity = rememberUpdatedState(opacity)
+    return then(remember(shape, lightColor, darkColor) {
+        Modifier.drawWithCache {
+            val strokePx = 0.85.dp.toPx()
+            val half = strokePx / 2f
+            val corner = (shapeCornerPx(shape, size, this) - half).coerceAtLeast(0f)
+            val brush = Brush.linearGradient(
+                0f to lightColor.copy(alpha = OrbisVitalityTokens.SpecularRimAlpha * 0.55f),
+                0.48f to Color.Transparent,
+                1f to darkColor.copy(alpha = 0.16f),
+                start = Offset.Zero,
+                end = Offset(size.width.coerceAtLeast(1f), size.height.coerceAtLeast(1f)),
+            )
+            onDrawWithContent {
+                drawContent()
+                val alpha = currentOpacity.value().coerceIn(0f, 1f)
+                if (alpha <= 0.01f || size.width <= strokePx * 2f || size.height <= strokePx * 2f) return@onDrawWithContent
+                drawRoundRect(
+                    brush = brush,
+                    topLeft = Offset(half, half),
+                    size = Size(size.width - strokePx, size.height - strokePx),
+                    cornerRadius = CornerRadius(corner, corner),
+                    alpha = alpha,
+                    style = Stroke(width = strokePx),
+                )
+            }
+        }
+    })
+}
+
+/**
+ * VITALITY-05: Semi-translucent frosted jade floater exclusively for transient F3/F4 banners and
+ * anchored popovers/menus. Never used on primary reading cards or full sheets.
+ */
+@Composable
+internal fun OrbisFrostedFloaterSurface(
+    modifier: Modifier = Modifier,
+    shape: Shape = RemoteUi.CardShape,
+    shadowScale: Float = 0.65f,
+    contentPadding: Dp = 0.dp,
+    contentInset: Dp = contentPadding,
+    content: @Composable () -> Unit,
+) {
+    val colors = rememberNeumorphColors()
+    val palette = LocalOrbisPalette.current
+    val dark = LocalOrbisDarkTheme.current
+    val effectiveScale = orbisShadowScale(shadowScale)
+    val exterior = remember(colors, dark) {
+        colors.copy(
+            darkShadow = colors.scrim,
+            darkShadowOpacity = if (dark) 0.46f else 0.22f,
+            lightShadowOpacity = 0f,
+            lightShadowBlurScale = 1f,
+        )
+    }
+    val exteriorPaints = rememberShadowPaints(exterior, effectiveScale)
+    val fillAlpha = if (dark) OrbisVitalityTokens.FrostedDarkAlpha else OrbisVitalityTokens.FrostedLightAlpha
+    val fill = colors.top.copy(alpha = fillAlpha)
+    val corner = (shape as? RoundedCornerShape)?.topStart?.let { cs ->
+        with(LocalDensity.current) { cs.toPx(Size(1000f, 1000f), this).toDp() }
+    }
+    Box(
+        modifier.neumorphShadows(shape, NeumorphStyle.Raised, exterior, effectiveScale, exteriorPaints, exteriorClipOut = true),
+        propagateMinConstraints = true,
+    ) {
+        Box(
+            Modifier
+                .clip(shape)
+                .background(fill)
+                .drawWithCache {
+                    val strokePx = 1.dp.toPx()
+                    val half = strokePx / 2f
+                    val c = (shapeCornerPx(shape, size, this) - half).coerceAtLeast(0f)
+                    val rimBrush = Brush.linearGradient(
+                        0f to colors.lightShadow.copy(alpha = if (dark) 0.46f else 0.68f),
+                        0.5f to palette.hairline.copy(alpha = 0.42f),
+                        1f to colors.darkShadow.copy(alpha = 0.28f),
+                        start = Offset.Zero,
+                        end = Offset(size.width.coerceAtLeast(1f), size.height.coerceAtLeast(1f)),
+                    )
+                    onDrawWithContent {
+                        drawContent()
+                        if (size.width > strokePx * 2f && size.height > strokePx * 2f) {
+                            drawRoundRect(
+                                brush = rimBrush,
+                                topLeft = Offset(half, half),
+                                size = Size(size.width - strokePx, size.height - strokePx),
+                                cornerRadius = CornerRadius(c, c),
+                                style = Stroke(width = strokePx),
+                            )
+                        }
+                    }
+                },
+            propagateMinConstraints = true,
+        ) {
+            CompositionLocalProvider(
+                LocalContentColor provides MaterialTheme.colorScheme.onSurface,
+                LocalOrbisSurface provides OrbisSurfaceContext(
+                    layer = 2,
+                    depth = 1,
+                    innerRadius = corner?.let { (it - contentInset).coerceAtLeast(0.dp) },
+                ),
+            ) {
+                Box(Modifier.padding(contentPadding), propagateMinConstraints = true) { content() }
+            }
+        }
+    }
+}
+
+/**
+ * VITALITY-03: Inner-wall living-ink seepage for active recessed wells (running tool trace, active
+ * composer, voice capture). Strictly clipped inside the well perimeter; zero animation when inactive.
+ */
+@Composable
+internal fun Modifier.orbisAgentAuraWell(
+    active: Boolean,
+    tint: Color = MaterialTheme.colorScheme.primary,
+    shape: Shape = RoundedCornerShape(14.dp),
+    voiceLevel: Float = 0f,
+): Modifier {
+    if (!active) return this
+    val motionEnabled = ValueAnimator.areAnimatorsEnabled()
+    val unitProgress = if (motionEnabled) {
+        val transition = rememberInfiniteTransition(label = "orbis-aura-well")
+        val p by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(OrbisVitalityTokens.AuraCycleMs, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "aura-phase",
+        )
+        p
+    } else {
+        0.375f
+    }
+    val angleDeg = if (motionEnabled) OrbisVitalityTokens.organicAuraDegrees(unitProgress) else 135f
+    val wallAlpha = if (voiceLevel > 0.01f) {
+        OrbisVitalityTokens.voiceAuraAlpha(voiceLevel, motionEnabled)
+    } else {
+        OrbisVitalityTokens.AuraInnerTintAlpha
+    }
+    return drawWithCache {
+        val corner = shapeCornerPx(shape, size, this)
+        val bodyPath = Path().apply {
+            addRoundRect(RoundRect(0f, 0f, size.width, size.height, CornerRadius(corner, corner)))
+        }
+        val ringStroke = 1.6.dp.toPx()
+        val glowStroke = 4.2.dp.toPx()
+        onDrawWithContent {
+            drawContent()
+            if (size.width <= glowStroke || size.height <= glowStroke) return@onDrawWithContent
+            val rad = Math.toRadians(angleDeg.toDouble())
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val rx = size.width / 2f
+            val ry = size.height / 2f
+            val start = Offset(cx + kotlin.math.cos(rad).toFloat() * rx, cy + kotlin.math.sin(rad).toFloat() * ry)
+            val end = Offset(cx - kotlin.math.cos(rad).toFloat() * rx, cy - kotlin.math.sin(rad).toFloat() * ry)
+            val wallBrush = Brush.linearGradient(
+                0f to tint.copy(alpha = wallAlpha),
+                0.55f to tint.copy(alpha = wallAlpha * 0.35f),
+                1f to Color.Transparent,
+                start = start,
+                end = end,
+            )
+            clipPath(bodyPath) {
+                drawRoundRect(
+                    brush = wallBrush,
+                    topLeft = Offset(glowStroke / 2f, glowStroke / 2f),
+                    size = Size(size.width - glowStroke, size.height - glowStroke),
+                    cornerRadius = CornerRadius((corner - glowStroke / 2f).coerceAtLeast(0f)),
+                    alpha = 0.45f,
+                    style = Stroke(width = glowStroke),
+                )
+                drawRoundRect(
+                    brush = wallBrush,
+                    topLeft = Offset(ringStroke / 2f, ringStroke / 2f),
+                    size = Size(size.width - ringStroke, size.height - ringStroke),
+                    cornerRadius = CornerRadius((corner - ringStroke / 2f).coerceAtLeast(0f)),
+                    style = Stroke(width = ringStroke),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * VITALITY-04: 18ms piano-ripple micro-stagger (capped at 6 items / 90ms) purely in graphicsLayer
+ * so layout coordinates and scroll anchors never shift.
+ */
+@Composable
+internal fun Modifier.orbisMicroStagger(
+    index: Int,
+    enabled: Boolean = true,
+): Modifier {
+    val motionEnabled = enabled && ValueAnimator.areAnimatorsEnabled()
+    if (!motionEnabled) return this
+    val progress = remember { Animatable(0f) }
+    LaunchedEffect(index) {
+        val waitMs = OrbisVitalityTokens.staggerDelayMillis(index, true)
+        if (waitMs > 0L) kotlinx.coroutines.delay(waitMs)
+        progress.animateTo(1f, InteractionMotion.keycapSpring())
+    }
+    return graphicsLayer {
+        val p = progress.value
+        alpha = p.coerceIn(0f, 1f)
+        translationY = (1f - p) * 6.dp.toPx()
+    }
+}
+
+private object OrbisCeramicGrainBrush {
+    val brush: ShaderBrush by lazy {
+        val side = 64
+        val pixels = IntArray(side * side)
+        var seed = 0x51F15EEDu
+        for (i in pixels.indices) {
+            seed = seed * 1664525u + 1013904223u
+            val lum = ((seed shr 24) and 0xFFu).toInt()
+            val v = if (lum > 128) 255 else 0
+            val a = (kotlin.math.abs(lum - 128) * 2).coerceIn(0, 255)
+            pixels[i] = (a shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val bitmap = Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888)
+        ShaderBrush(BitmapShader(bitmap, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT))
+    }
+}
+
+/**
+ * VITALITY-05: Static 64x64 tiled monochrome ceramic grain overlay (zero frame loop, zero touch
+ * interception, zero per-frame allocation).
+ */
+internal fun Modifier.orbisCeramicGrainOverlay(dark: Boolean): Modifier = drawWithContent {
+    drawContent()
+    val alpha = if (dark) OrbisVitalityTokens.CeramicGrainDarkAlpha else OrbisVitalityTokens.CeramicGrainLightAlpha
+    drawRect(brush = OrbisCeramicGrainBrush.brush, alpha = alpha)
 }

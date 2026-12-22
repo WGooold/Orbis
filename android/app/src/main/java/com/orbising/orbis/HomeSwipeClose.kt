@@ -18,6 +18,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
@@ -180,18 +181,34 @@ internal fun SwipeCloseBox(
                                 maxLines = 1, softWrap = false, overflow = TextOverflow.Clip, textAlign = TextAlign.End)
                         }
                         Spacer(Modifier.width(12.dp))
-                        Box(Modifier.size(40.dp).testTag(progressTag), contentAlignment = Alignment.Center) {
-                            androidx.compose.foundation.Canvas(Modifier.size(36.dp)) {
-                                drawCircle(closeColor.copy(alpha = 0.2f),
-                                    style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
-                                drawArc(closeColor, -90f, 360f * (swipeOffset / closeThreshold.coerceAtLeast(1f)).coerceIn(0f, 1f),
-                                    false, style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
-                            }
-                            NeumorphSurface(Modifier.size(28.dp), shape = CircleShape,
-                                style = if (closeArmed || departing) NeumorphStyle.Raised else NeumorphStyle.Pressed, shadowScale = 0.4f) {
-                                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                                    Icon(if (swipeExplainsBlock) OrbisSymbols.Info else OrbisSymbols.Close,
-                                        null, tint = closeColor, modifier = Modifier.size(16.dp))
+                        val latchPopScale by androidx.compose.animation.core.animateFloatAsState(
+                            targetValue = if (closeArmed || departing) OrbisVitalityTokens.SwipeLatchPopScale else 1f,
+                            animationSpec = OrbisMotion.pop(),
+                            label = "close-latch-pop",
+                        )
+                        Box(
+                            Modifier.size(40.dp).testTag(progressTag),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier.fillMaxSize().graphicsLayer {
+                                    scaleX = latchPopScale
+                                    scaleY = latchPopScale
+                                },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                androidx.compose.foundation.Canvas(Modifier.size(36.dp)) {
+                                    drawCircle(closeColor.copy(alpha = 0.2f),
+                                        style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
+                                    drawArc(closeColor, -90f, 360f * (swipeOffset / closeThreshold.coerceAtLeast(1f)).coerceIn(0f, 1f),
+                                        false, style = androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx()))
+                                }
+                                NeumorphSurface(Modifier.size(28.dp), shape = CircleShape,
+                                    style = if (closeArmed || departing) NeumorphStyle.Raised else NeumorphStyle.Pressed, shadowScale = 0.4f) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                        Icon(if (swipeExplainsBlock) OrbisSymbols.Info else OrbisSymbols.Close,
+                                            null, tint = closeColor, modifier = Modifier.size(16.dp))
+                                    }
                                 }
                             }
                         }

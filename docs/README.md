@@ -6,6 +6,11 @@ This directory is organized by authority and maintenance horizon. The root `READ
 
 ## Current references
 
+- [ADR-0127](adr/0127-freefall-aligned-desktop-control-mcp.md)：对齐 Freefall 的同轮次 AX 无障碍树融合、后台窗口 PID 模式、`line`/`instant` 轨迹 DSL、遮挡守卫与密码框像素脱敏。
+- [ADR-0126](adr/0126-multi-account-automatic-subscription-switching.md)：跨 7 类订阅 Agent 家族的 Host 多账号自动轮换引擎、分池冷却自愈、Orbis Bot 派单前预故障转移与桌面端自动切号控制。
+- [ADR-0125](adr/0125-tactile-porcelain-and-living-ink-vitality.md)：活瓷与灵墨——新拟物灵动化五项材质与物理动效规范（`VITALITY-01`–`05`，规范见[设计规范 v1.4](design/orbis-design-system.md)与[交互实验场](design/orbis-motion-lab.html)）；涵盖 1px 同心釉面微倒角与指针追光、轨道共享凹槽滑移与键帽微过冲弹簧（`k=420, ζ=0.74`）、Agent 活跃凹槽内壁呼吸渗墨与语音实时声压凹陷、18ms 琴键微错峰与 40% 磁吸上膛、以及根底板置顶素瓷微噪点与外轮廓挖空投影的半透磨砂玉瞬态浮层；三端已合入并通过模拟器自动验证，待用户安装验收。
+- [ADR-0124](adr/0124-unified-voice-input-workspace-alignment-and-optional-cloud-asr.md)：统一双模语音交互、Host 工作区脱敏代码符号对齐（`voice.workspace.v1`）与完全独立的可选云语音 BYOK 通道（`VOICE-V2`）。
+- [ADR-0123](adr/0123-skydive-inspired-desktop-control-mcp.md)：Skydive 风格跨平台桌面控制与无遮挡视觉批注 MCP。
 - [ADR-0122](adr/0122-foreground-p2p-kcp-session-transport.md)：前台会话流 `ORBU + KCP` P2P 直连加速；复用远程桌面打洞 UDP Socket 承载前台会话 RPC / 事件流，无感降级回 WebSocket 并对齐跨网切换特性保留。
 - [ADR-0121](adr/0121-antigravity-desktop-plugin-bridge-and-twin-integration.md)：Antigravity Desktop 原生全局插件（`Sidecar + Hooks`）桥接与对称双生会话 `agyDesktop` 接入；对齐 `codexDesktop` 的目录发现、实时轨迹投影、Steer 插话、忙时排队、远程停止、工具权限审批、`ask_question` 交互问卷、子代理库存与只退视图语义。
 - [ADR-0120](adr/0120-lightweight-remote-desktop-and-mcp.md)：轻量级远程桌面与桌面控制 MCP；硬件 H.264 编码、校园网 / IPv6 P2P 打洞、`ORBU` 亚 200ms 防卡死自愈（异步 MFT + WAN IDR 步进 + 尾包 NACK / PLI）、独立分辨率与帧率档位（`720P`–`4K` / `30`–`120fps`）及会话页不透明震动小窗。

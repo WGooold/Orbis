@@ -116,4 +116,24 @@ class InteractionMotionTest {
         }
     }
 
+    @Test fun vitalityTokensPreserveStaggerCapOrganicPeriodicityAndReduceMotionFallback() {
+        assertEquals(0L, OrbisVitalityTokens.staggerDelayMillis(0, motionEnabled = true))
+        assertEquals(18L, OrbisVitalityTokens.staggerDelayMillis(1, motionEnabled = true))
+        assertEquals(90L, OrbisVitalityTokens.staggerDelayMillis(5, motionEnabled = true))
+        assertEquals(90L, OrbisVitalityTokens.staggerDelayMillis(12, motionEnabled = true))
+        assertEquals(0L, OrbisVitalityTokens.staggerDelayMillis(4, motionEnabled = false))
+
+        assertEquals(0f, OrbisVitalityTokens.organicOrbitDegrees(0f), 0.001f)
+        assertEquals(0f, OrbisVitalityTokens.organicOrbitDegrees(1f), 0.001f)
+        assertTrue(OrbisVitalityTokens.organicOrbitDegrees(0.25f) > 90f)
+        assertTrue(OrbisVitalityTokens.organicOrbitDegrees(0.75f) < 270f)
+
+        assertEquals(0f, OrbisVitalityTokens.organicAuraDegrees(0f), 0.001f)
+        assertEquals(0f, OrbisVitalityTokens.organicAuraDegrees(1f), 0.001f)
+        assertTrue(OrbisVitalityTokens.organicAuraDegrees(0.25f) > 90f)
+
+        assertEquals(OrbisVitalityTokens.AuraInnerTintAlpha, OrbisVitalityTokens.voiceAuraAlpha(0.9f, motionEnabled = false), 0.001f)
+        assertTrue(OrbisVitalityTokens.voiceAuraAlpha(1f, motionEnabled = true) > OrbisVitalityTokens.voiceAuraAlpha(0f, motionEnabled = true))
+    }
+
 }

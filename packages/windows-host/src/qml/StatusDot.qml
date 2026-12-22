@@ -29,7 +29,12 @@ Item {
                     ctx.beginPath(); ctx.arc(8, 8, 6.5, i * 0.2, (i + 1) * 0.2); ctx.stroke()
                 }
             }
-            RotationAnimator on rotation { from: 0; to: 360; duration: Theme.durLoop; loops: Animation.Infinite; running: root.syncing && Theme.motionEnabled }
+            SequentialAnimation on rotation {
+                loops: Animation.Infinite
+                running: root.syncing && Theme.motionEnabled
+                NumberAnimation { from: 0; to: 215; duration: Math.round(Theme.durOrbitOrganic * 0.46); easing.type: Easing.InOutSine }
+                NumberAnimation { from: 215; to: 360; duration: Math.round(Theme.durOrbitOrganic * 0.54); easing.type: Easing.InOutSine }
+            }
             Connections { target: root; function onColorChanged() { arc.requestPaint() } }
         }
     }

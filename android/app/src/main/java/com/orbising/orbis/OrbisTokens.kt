@@ -90,3 +90,44 @@ internal fun orbisPalette(dark: Boolean, appearance: OrbisMaterial = OrbisMateri
     )
 }
 internal val LocalOrbisPalette = staticCompositionLocalOf { orbisPalette(false) }
+
+/** ADR-0125 (VITALITY-01..05): shared tactile porcelain & living ink parameters. */
+internal object OrbisVitalityTokens {
+    const val SpecularRimAlpha = 0.82f
+    const val PointerSpotAlpha = 0.11f
+    const val KeycapStiffness = 420f
+    const val KeycapDampingRatio = 0.74f
+    const val AuraInnerTintAlpha = 0.18f
+    const val AuraCycleMs = 2200
+    const val OrbitOrganicMs = 1400
+    const val MicroStaggerStepMs = 18L
+    const val MicroStaggerMaxItems = 6
+    const val SwipeLatchPopScale = 1.15f
+    const val CeramicGrainLightAlpha = 0.018f
+    const val CeramicGrainDarkAlpha = 0.022f
+    const val FrostedLightAlpha = 0.78f
+    const val FrostedDarkAlpha = 0.82f
+    const val FrostedFallbackAlpha = 0.95f
+
+    fun staggerDelayMillis(index: Int, motionEnabled: Boolean = true): Long {
+        if (!motionEnabled || index <= 0) return 0L
+        return minOf(index, MicroStaggerMaxItems - 1) * MicroStaggerStepMs
+    }
+
+    fun organicOrbitDegrees(unitProgress: Float): Float {
+        if (!unitProgress.isFinite()) return 0f
+        val u = ((unitProgress % 1f) + 1f) % 1f
+        return u * 360f + kotlin.math.sin(u * Math.PI.toFloat() * 2f) * 20f
+    }
+
+    fun organicAuraDegrees(unitProgress: Float): Float {
+        if (!unitProgress.isFinite()) return 0f
+        val u = ((unitProgress % 1f) + 1f) % 1f
+        return u * 360f + kotlin.math.sin(u * Math.PI.toFloat() * 2f) * 26f
+    }
+
+    fun voiceAuraAlpha(level: Float, motionEnabled: Boolean = true): Float {
+        if (!motionEnabled || !level.isFinite()) return AuraInnerTintAlpha
+        return 0.12f + level.coerceIn(0f, 1f) * 0.14f
+    }
+}

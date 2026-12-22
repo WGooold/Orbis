@@ -22,9 +22,10 @@ import androidx.compose.ui.unit.dp
 @Composable
 internal fun NeumorphStatusDot(tint: Color, pulsing: Boolean, modifier: Modifier = Modifier,
     motionEnabled: Boolean = ValueAnimator.areAnimatorsEnabled(), idle: Boolean = false) {
-    val phase = if (pulsing && motionEnabled) rememberInfiniteTransition(label = "status-work").animateFloat(
-        0f, 360f, infiniteRepeatable(tween(InteractionMotion.Loop, easing = LinearEasing)), label = "status-orbit",
+    val progress = if (pulsing && motionEnabled) rememberInfiniteTransition(label = "status-work").animateFloat(
+        0f, 1f, infiniteRepeatable(tween(OrbisVitalityTokens.OrbitOrganicMs, easing = LinearEasing)), label = "status-orbit",
     ) else rememberUpdatedState(0f)
+    val phaseAngle = if (pulsing && motionEnabled) OrbisVitalityTokens.organicOrbitDegrees(progress.value) else 0f
     val outline = LocalOrbisPalette.current.controlOutline
     Canvas(modifier.size(10.dp)) {
         if (idle) drawCircle(outline, radius = 3.dp.toPx(), style = Stroke(OrbisIconLegibility.statusStroke.toPx()))
@@ -34,7 +35,7 @@ internal fun NeumorphStatusDot(tint: Color, pulsing: Boolean, modifier: Modifier
             val inset = stroke / 2
             // Short trailing segments fade into the material; the dot itself never pulses.
             repeat(12) { index ->
-                drawArc(tint.copy(alpha = (index + 1) / 12f), phase.value - 90 + index * 12f, 13f,
+                drawArc(tint.copy(alpha = (index + 1) / 12f), phaseAngle - 90 + index * 12f, 13f,
                     false, Offset(inset, inset), Size(size.width - stroke, size.height - stroke),
                     style = Stroke(stroke, cap = StrokeCap.Round))
             }

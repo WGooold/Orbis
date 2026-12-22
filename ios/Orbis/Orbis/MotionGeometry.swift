@@ -598,3 +598,54 @@ struct ChatHistoryPan {
         return progress(translation: translation, nearTop: nearTop, admitted: admitted) == 1
     }
 }
+
+/// ADR-0125 (VITALITY-01..05): cross-platform tactile porcelain & living ink parameters.
+enum VitalityGeometry {
+    static let specularRimOpacity: Double = 0.82
+    static let pointerSpotOpacity: Double = 0.11
+    static let pointerSpotRadius: CGFloat = 180
+    static let keycapStiffness: Double = 420
+    static let keycapDampingRatio: Double = 0.74
+    static let keycapResponse: Double = 0.31
+    static let auraInnerTintOpacity: Double = 0.18
+    static let auraCycleDuration: TimeInterval = 2.2
+    static let orbitOrganicDuration: TimeInterval = 1.4
+    static let microStaggerStep: TimeInterval = 0.018
+    static let microStaggerMaxItems: Int = 6
+    static let latchPopScale: CGFloat = 1.15
+    static let ceramicGrainLightOpacity: Double = 0.018
+    static let ceramicGrainDarkOpacity: Double = 0.022
+    static let frostedLightOpacity: Double = 0.78
+    static let frostedDarkOpacity: Double = 0.82
+
+    static func staggerDelay(index: Int, reducedMotion: Bool = false) -> TimeInterval {
+        guard !reducedMotion, index > 0 else { return 0 }
+        return Double(min(index, microStaggerMaxItems - 1)) * microStaggerStep
+    }
+
+    static func organicOrbitDegrees(elapsed: TimeInterval) -> Double {
+        guard elapsed.isFinite, orbitOrganicDuration > 0 else { return 0 }
+        let raw = (elapsed / orbitOrganicDuration).truncatingRemainder(dividingBy: 1.0)
+        let u = raw < 0 ? raw + 1.0 : raw
+        return u * 360.0 + sin(u * .pi * 2.0) * 20.0
+    }
+
+    static func organicAuraDegrees(elapsed: TimeInterval) -> Double {
+        guard elapsed.isFinite, auraCycleDuration > 0 else { return 0 }
+        let raw = (elapsed / auraCycleDuration).truncatingRemainder(dividingBy: 1.0)
+        let u = raw < 0 ? raw + 1.0 : raw
+        return u * 360.0 + sin(u * .pi * 2.0) * 26.0
+    }
+
+    static func voiceAuraOpacity(level: CGFloat, reducedMotion: Bool = false) -> Double {
+        guard !reducedMotion, level.isFinite else { return auraInnerTintOpacity }
+        let clamped = min(1.0, max(0.0, Double(level)))
+        return 0.12 + clamped * 0.14
+    }
+
+    static func voiceWellDepthScale(level: CGFloat, reducedMotion: Bool = false) -> CGFloat {
+        guard !reducedMotion, level.isFinite else { return 1.0 }
+        let clamped = min(1.0, max(0.0, level))
+        return 0.88 + clamped * 0.30
+    }
+}

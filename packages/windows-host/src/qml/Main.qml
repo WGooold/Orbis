@@ -1777,6 +1777,18 @@ ApplicationWindow {
         }
     }
     Image {
+        id: ceramicGrainTile
+        objectName: "ceramicGrainOverlay"
+        anchors.fill: parent
+        z: 999
+        source: Theme.ceramicGrainDataUri
+        fillMode: Image.Tile
+        opacity: Theme.ceramicGrainOpacity
+        visible: window.visible
+        enabled: false
+        Accessible.ignored: true
+    }
+    Image {
         id: themeOverlay
         anchors.fill: parent; z: 1000; visible: false
     }
@@ -1876,7 +1888,14 @@ ApplicationWindow {
                         clip: true
                         scale: botSpotlightBtn.down ? 0.96 : 1
                         opacity: botSpotlightBtn.down ? 0.86 : 1
-                        Behavior on scale { enabled: window.motionEnabled; NumberAnimation { duration: botSpotlightBtn.down ? Theme.durPress : Theme.durRelease; easing.type: Easing.OutCubic } }
+                        Behavior on scale {
+                            enabled: window.motionEnabled
+                            NumberAnimation {
+                                duration: botSpotlightBtn.down ? Theme.durPress : 220
+                                easing.type: botSpotlightBtn.down ? Easing.OutCubic : Easing.OutBack
+                                easing.overshoot: 0.85
+                            }
+                        }
                         RowLayout {
                             anchors.fill: parent
                             spacing: 10
@@ -1948,6 +1967,8 @@ ApplicationWindow {
                             opacity: 1 - botSpotlightBtn.selectionProgress
                             hovered: botSpotlightBtn.hovered
                             focused: botSpotlightBtn.activeFocus
+                            activeAura: botSpotlightBtn.botMascotState === "running" && botSpotlightBtn.selectionProgress < 0.5
+                            auraColor: botSpotlightBtn.botStatusColor
                         }
                         Surface {
                             anchors.fill: parent
@@ -1958,6 +1979,8 @@ ApplicationWindow {
                             shadowScale: 0.45
                             opacity: botSpotlightBtn.selectionProgress
                             focused: botSpotlightBtn.activeFocus
+                            activeAura: botSpotlightBtn.botMascotState === "running" && botSpotlightBtn.selectionProgress >= 0.5
+                            auraColor: botSpotlightBtn.botStatusColor
                         }
                     }
                 }
@@ -1969,38 +1992,71 @@ ApplicationWindow {
                     height: 1
                     color: Qt.alpha(Theme.hairline, 0.75)
                 }
-                Repeater {
-                    model: window.sidebarPageOrder
-                    delegate: Button {
-                        id: pageButton
-                        readonly property int pageIndex: Number(modelData)
-                        readonly property string pageTitle: window.pageNames[pageIndex]
-                        objectName: "page-button-" + pageIndex
-                        readonly property bool navSelected: window.sidebarActivePage === pageIndex
-                        property real selectionProgress: navSelected || down ? 1 : 0
-                        Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
-                        Accessible.role: Accessible.PageTab
-                        Accessible.name: pageTitle
-                        Accessible.selected: navSelected
-                        required property var modelData
-                        required property int index
-                        Layout.fillWidth: true; implicitHeight: 48
-                        onClicked: window.selectPage(pageIndex)
-                        contentItem: RowLayout {
-                            spacing: 15
-                            SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "bot", "bar_chart", "cloud"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
-                            Label { text: pageButton.pageTitle; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; font.weight: pageButton.navSelected ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
-                            StatusDot {
-                                visible: pageButton.pageIndex === 9 && (host.geminiMcpEnabled || host.geminiMcpState !== "off")
-                                Layout.rightMargin: 12
-                                color: host.geminiMcpState === "ready" ? Theme.success : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.accent)
-                                syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
-                            }
-                            Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; Layout.rightMargin: 12; visible: window.pageHasUpdate(pageButton.pageIndex) }
+                Item {
+                    id: sidebarNavGroup
+                    Layout.fillWidth: true
+                    implicitHeight: sidebarNavColumn.implicitHeight
+                    readonly property int activeOrderIndex: window.sidebarPageOrder.indexOf(window.sidebarActivePage)
+                    property int lastValidOrderIndex: activeOrderIndex >= 0 ? activeOrderIndex : 0
+                    onActiveOrderIndexChanged: if (activeOrderIndex >= 0) lastValidOrderIndex = activeOrderIndex
+                    Surface {
+                        id: sidebarSlidingRecess
+                        objectName: "sidebarSlidingRecess"
+                        x: -12
+                        y: sidebarNavGroup.lastValidOrderIndex * (48 + sidebarNavColumn.spacing) - 12
+                        width: sidebarNavGroup.width + 24
+                        height: 48 + 24
+                        margin: 12
+                        cornerRadius: Theme.radiusMd
+                        inset: true
+                        opacity: window.motionEnabled && sidebarNavGroup.activeOrderIndex >= 0 ? 1 : 0
+                        Behavior on y {
+                            enabled: window.motionEnabled
+                            NumberAnimation { duration: 280; easing.type: Easing.OutBack; easing.overshoot: 0.72 }
                         }
-                        background: Item {
-                            Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: false; opacity: (pageButton.hovered || pageButton.activeFocus ? 1 : 0) * (1 - pageButton.selectionProgress); focused: pageButton.activeFocus }
-                            Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: true; opacity: pageButton.selectionProgress; focused: pageButton.activeFocus }
+                        Behavior on opacity {
+                            enabled: window.motionEnabled
+                            NumberAnimation { duration: Theme.durState; easing.type: Easing.OutCubic }
+                        }
+                    }
+                    ColumnLayout {
+                        id: sidebarNavColumn
+                        width: parent.width
+                        spacing: 10
+                        Repeater {
+                            model: window.sidebarPageOrder
+                            delegate: Button {
+                                id: pageButton
+                                readonly property int pageIndex: Number(modelData)
+                                readonly property string pageTitle: window.pageNames[pageIndex]
+                                objectName: "page-button-" + pageIndex
+                                readonly property bool navSelected: window.sidebarActivePage === pageIndex
+                                property real selectionProgress: navSelected || down ? 1 : 0
+                                Behavior on selectionProgress { enabled: window.motionEnabled; NumberAnimation { duration: Theme.durSelection; easing.type: Easing.OutCubic } }
+                                Accessible.role: Accessible.PageTab
+                                Accessible.name: pageTitle
+                                Accessible.selected: navSelected
+                                required property var modelData
+                                required property int index
+                                Layout.fillWidth: true; implicitHeight: 48
+                                onClicked: window.selectPage(pageIndex)
+                                contentItem: RowLayout {
+                                    spacing: 15
+                                    SymbolIcon { name: ["computer", "qr_code_scanner", "tune", "settings", "menu", "memory", "build", "bot", "bar_chart", "cloud"][pageButton.pageIndex]; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; Layout.leftMargin: 16; Layout.preferredWidth: Theme.iconMd; Layout.preferredHeight: Theme.iconMd }
+                                    Label { text: pageButton.pageTitle; color: pageButton.navSelected ? Theme.accent : Theme.inkMuted; font.weight: pageButton.navSelected ? Font.DemiBold : Font.Normal; Layout.fillWidth: true }
+                                    StatusDot {
+                                        visible: pageButton.pageIndex === 9 && (host.geminiMcpEnabled || host.geminiMcpState !== "off")
+                                        Layout.rightMargin: 12
+                                        color: host.geminiMcpState === "ready" ? Theme.success : (host.geminiMcpState === "error" || host.geminiMcpState === "ct_alert" ? Theme.danger : Theme.accent)
+                                        syncing: host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert"
+                                    }
+                                    Rectangle { Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4; color: Theme.warning; Layout.rightMargin: 12; visible: window.pageHasUpdate(pageButton.pageIndex) }
+                                }
+                                background: Item {
+                                    Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: false; opacity: (pageButton.hovered || pageButton.activeFocus ? 1 : 0) * (1 - pageButton.selectionProgress); focused: pageButton.activeFocus }
+                                    Surface { anchors.fill: parent; anchors.margins: -12; margin: 12; cornerRadius: Theme.radiusMd; inset: true; opacity: !window.motionEnabled ? pageButton.selectionProgress : (pageButton.down && !pageButton.navSelected ? 1 : 0); focused: pageButton.activeFocus }
+                                }
+                            }
                         }
                     }
                 }
@@ -3454,7 +3510,7 @@ ApplicationWindow {
                                                 width: 248
                                                 background: Surface {
                                                     anchors.fill: parent; anchors.margins: -14; margin: 14
-                                                    cornerRadius: Theme.radiusMd; surface: Theme.surfaceBase; shadowScale: 0.8; floatsOverModal: true
+                                                    cornerRadius: Theme.radiusMd; shadowScale: 0.8; frostedFloater: true
                                                 }
                                                 Repeater {
                                                     model: headerAccountPill.accountList

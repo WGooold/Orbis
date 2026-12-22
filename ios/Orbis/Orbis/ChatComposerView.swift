@@ -430,6 +430,12 @@ struct ChatComposerView: View, Equatable {
                     .padding(.horizontal, 4).padding(.bottom, 4)
                 }
                 .neuSurface(inset: true, radius: 24, intensity: 0.45, concentric: false, press: false)
+                .orbisAgentAuraWell(
+                    active: runtime.status == "running" || voiceInput.isListening,
+                    tint: accent,
+                    voiceLevel: voiceInput.isListening ? CGFloat(voiceInput.audioLevel) : 0,
+                    radius: 24
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 24, style: .continuous)
                         .strokeBorder(focused ? accent.opacity(0.65) : .clear, lineWidth: 1.5)
@@ -488,7 +494,14 @@ struct ChatComposerView: View, Equatable {
                         .padding(.horizontal, 16).padding(.vertical, 16).padding(.trailing, 40)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(minHeight: 56)
-                        .orbisField(focused: focused).orbisAnchor(sendFlight.composer)
+                        .orbisField(focused: focused)
+                        .orbisAgentAuraWell(
+                            active: runtime.status == "running" || voiceInput.isListening,
+                            tint: accent,
+                            voiceLevel: voiceInput.isListening ? CGFloat(voiceInput.audioLevel) : 0,
+                            radius: OrbisRadius.control
+                        )
+                        .orbisAnchor(sendFlight.composer)
                         .overlay(alignment: .trailing) {
                             voiceButton.padding(.trailing, 2)
                         }

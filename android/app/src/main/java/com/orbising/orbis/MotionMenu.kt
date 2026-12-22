@@ -71,7 +71,10 @@ internal fun MotionMenu(
     LaunchedEffect(expanded) { visible.targetState = expanded }
     val transition = updateTransition(visible, label = "anchored-menu")
     val progress by transition.animateFloat(
-        transitionSpec = { tween(InteractionMotion.duration(if (targetState) InteractionMotion.Panel else InteractionMotion.Exit)) },
+        transitionSpec = {
+            if (targetState) InteractionMotion.keycapSpring()
+            else tween(InteractionMotion.duration(InteractionMotion.Exit))
+        },
         label = "panel-progress",
     ) { if (it) 1f else 0f }
     var origin by remember { mutableStateOf(TransformOrigin.Center) }
@@ -118,7 +121,7 @@ internal fun MotionMenu(
             properties = PopupProperties(focusable = true, dismissOnBackPress = false),
         ) {
             CompositionLocalProvider(LocalOrbisSurface provides null) {
-                NeumorphSurface(shape = RemoteUi.CardShape, modifier = Modifier
+                OrbisFrostedFloaterSurface(shape = RemoteUi.CardShape, modifier = Modifier
                     .widthIn(max = maxWidth).heightIn(max = maxHeight)
                     .onPreviewKeyEvent { event ->
                         if (event.key == Key.Back || event.key == Key.Escape) {
@@ -129,7 +132,7 @@ internal fun MotionMenu(
                     .then(if (!expanded) Modifier.clearAndSetSemantics { } else Modifier)
                     .graphicsLayer {
                         transformOrigin = origin
-                        alpha = progress
+                        alpha = progress.coerceIn(0f, 1f)
                         scaleX = 0.86f + 0.14f * progress; scaleY = scaleX
                         translationX = (origin.pivotFractionX - 0.5f) * 24.dp.toPx() * (1 - progress)
                         translationY = (origin.pivotFractionY - 0.5f) * 16.dp.toPx() * (1 - progress)

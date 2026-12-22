@@ -241,6 +241,11 @@ private struct CodeBlockView: View {
     let clock: RevealClock
     let base: Int
     let now: TimeInterval
+    @State private var containerWidth: CGFloat = 0
+    @State private var contentWidth: CGFloat = 0
+    private var fitsHorizontally: Bool {
+        containerWidth > 0 && contentWidth > 0 && contentWidth <= containerWidth + 1
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -251,7 +256,12 @@ private struct CodeBlockView: View {
             ScrollView(.horizontal) {
                 Text(text).reveal(clock, base: base, now: now)
                     .font(.orbisLabel(mono: true)).fixedSize(horizontal: true, vertical: false).textSelection(.enabled).padding(.bottom, 4)
-            }.accessibilityIdentifier("chat-code-horizontal")
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+            }
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { containerWidth = $0 }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .scrollDisabled(fitsHorizontally)
+            .accessibilityIdentifier("chat-code-horizontal")
         }.neuSurface(inset: true, radius: 12, intensity: 0.4, padding: 12)
     }
 }

@@ -185,10 +185,11 @@ struct OrbisActionPulse: ViewModifier {
 
 /// All business callers use these semantic tokens (ADR-0058), including reduced motion.
 enum InteractionMotion {
+    static let springKeycap = Animation.spring(response: VitalityGeometry.keycapResponse, dampingFraction: VitalityGeometry.keycapDampingRatio)
     static let glyphPress = Animation.timingCurve(0.2, 0, 0, 1, duration: MotionGeometry.glyphPressDuration)
-    static let glyphRelease = Animation.timingCurve(0.2, 0, 0, 1, duration: MotionGeometry.glyphReleaseDuration)
+    static let glyphRelease = springKeycap
     static let copyTransition = Animation.timingCurve(0.2, 0, 0, 1, duration: 0.16)
-    static let selection = Animation.timingCurve(0.2, 0, 0, 1, duration: 0.26)
+    static let selection = springKeycap
     static let state = Animation.easeOut(duration: 0.16)
     static let stateMorph = Animation.timingCurve(0.4, 0, 0.2, 1, duration: 0.16)
     static let panel = Animation.easeOut(duration: 0.22)
@@ -684,7 +685,7 @@ struct CardCloseReveal: View {
     @Environment(\.orbisReduceMotion) private var reduceMotion
 
     static func rebound(_ reduced: Bool) -> Animation {
-        reduced ? .easeOut(duration: 0.12) : .spring(response: 0.28, dampingFraction: 0.82)
+        reduced ? .easeOut(duration: 0.12) : InteractionMotion.springKeycap
     }
 
     var body: some View {
@@ -703,7 +704,7 @@ struct CardCloseReveal: View {
                     .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round))
                     .frame(width: 34, height: 34).rotationEffect(.degrees(-90))
                     .opacity(canClose || armed ? 1 : 0)
-            }.scaleEffect(armed ? 1.12 : 1)
+            }.scaleEffect(armed ? VitalityGeometry.latchPopScale : 1)
                 .animation(reduceMotion ? nil : .orbisPop, value: armed)
         }.foregroundStyle(armed ? OrbisPalette(scheme).error : OrbisPalette(scheme).secondary)
             .frame(width: 164, alignment: .trailing).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
