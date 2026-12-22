@@ -18,6 +18,7 @@ private final class ComposerDraftStorage {
     var revision = -1
     var programmaticRevision = 0
     var programmaticSelectionUTF16: Int?
+    var lastUserSelectionUTF16: Int?
     var measuredHeight = 0
     var text = ""
 
@@ -27,14 +28,16 @@ private final class ComposerDraftStorage {
         key = identity
         revision = draftRevision
         programmaticSelectionUTF16 = nil
+        lastUserSelectionUTF16 = nil
         text = loaded
         return loaded
     }
 
-    func updateFromUser(identity: String, draftRevision: Int, text: String, height: Int) {
+    func updateFromUser(identity: String, draftRevision: Int, text: String, height: Int, selectionUTF16: Int? = nil) {
         key = identity
         revision = draftRevision
         programmaticSelectionUTF16 = nil
+        lastUserSelectionUTF16 = selectionUTF16
         self.text = text
         measuredHeight = height
     }
@@ -44,6 +47,9 @@ private final class ComposerDraftStorage {
         revision = draftRevision
         programmaticRevision &+= 1
         programmaticSelectionUTF16 = selectionUTF16
+        if let selectionUTF16 {
+            lastUserSelectionUTF16 = selectionUTF16
+        }
         self.text = text
     }
 }
@@ -196,6 +202,8 @@ struct ChatComposerView: View, Equatable {
     @State private var photoLoadTask: Task<Void, Never>?
     @State private var voiceInput = VoiceInputController()
     @State private var voiceSavedDraft: String?
+    @State private var voicePreStartDraft: String?
+    @State private var voiceTappedWhileHandsFree = false
     @State private var voiceCleanupStatus: String?
     @State private var voiceCleanupRawDraft: String?
     @State private var voiceCleanupCleanedDraft: String?
@@ -344,48 +352,11 @@ struct ChatComposerView: View, Equatable {
                     .accessibilityIdentifier("composer-menu-error")
             }
             if voiceInput.isListening || voiceInput.isFinishing || voiceInput.errorMessage != nil || voiceCleanupStatus != nil {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: voiceInput.errorMessage == nil ? "waveform" : "exclamationmark.circle")
-                        .foregroundStyle(voiceInput.errorMessage == nil ? accent : p.error)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(voiceInput.errorMessage.map { L10n.tr($0) } ?? L10n.tr(
-                                voiceInput.isFinishing ? "正在整理语音" :
-                                    voiceCleanupStatus ?? "聆听中…"))
-                                .font(.orbisCaption()).foregroundStyle(voiceInput.errorMessage == nil ? p.secondary : p.error)
-                            if voiceInput.isListening {
-                                Button {
-                                    OrbisHaptics.selectionChanged()
-                                    _ = voiceInput.cycleLanguage()
-                                } label: {
-                                    Text(voiceInput.language.badge)
-                                        .font(.orbisCaption(.semibold))
-                                        .foregroundStyle(accent)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(p.lift, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel(L10n.tr(voiceInput.language.accessibilityKey))
-                                .accessibilityIdentifier("chat-voice-lang")
-                            }
-                        }
-                        if voiceCleanupCleanedDraft == currentDraft, let original = voiceCleanupRawDraft {
-                            Button(L10n.tr("还原识别原文")) {
-                                setProgrammaticDraft(original)
-                                voiceCleanupCleanedDraft = nil
-                                voiceCleanupRawDraft = nil
-                                voiceCleanupStatus = nil
-                            }
-                            .font(.orbisCaption(.medium)).foregroundStyle(accent)
-                            .accessibilityIdentifier("voice-cleanup-restore")
-                        }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 20).padding(.top, 6)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("voice-input-status")
+                chatVoiceStatusCapsule(palette: p)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 4)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("voice-input-status")
             }
             if !textOnly { AttachmentStrip(actions: actions, tasks: facts.attached, preparing: facts.preparing) }
             if slash && !textOnly && !voiceInput.isActive { SlashPickerView(commands: facts.commands, selected: $selectedCommand, input: draft, onHistory: onHistory).padding(.top, 10) }
@@ -537,20 +508,213 @@ struct ChatComposerView: View, Equatable {
                                 onEdit: { text, marked, height, selectionUTF16 in
                                     handleUserDraftEdit(text, marked: marked, height: height, selectionUTF16: selectionUTF16)
                                 }, onSubmit: handleReturnSubmit, onCancel: { composerFocus.focused = false })
-            .allowsHitTesting(!voiceInput.isActive)
+    }
+
+    @ViewBuilder
+    private func chatVoiceStatusCapsule(palette p: OrbisPalette) -> some View {
+        let isCancelling = voiceInput.isListening && voiceInput.captureMode == .hold && voiceInput.holdIntent == .cancel
+        let waveTint = isCancelling ? p.error : (voiceInput.isListening ? p.error : accent)
+
+        HStack(spacing: 8) {
+            if let err = voiceInput.errorMessage {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.error)
+                Text(L10n.tr(err))
+                    .font(.orbisCaption(.medium))
+                    .foregroundStyle(p.error)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if voiceInput.canRetryFailedCloud {
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        voiceInput.retryFailedCloudUtterance()
+                    } label: {
+                        Text(L10n.tr("重转"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.onAccent)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat-voice-retry")
+
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        voiceInput.useLocalFallbackForFailedCloud()
+                    } label: {
+                        Text(L10n.tr("本机文本"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.text)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(p.base, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Button {
+                    voiceInput.clearError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(p.secondary)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("关闭"))
+            } else if voiceInput.isListening || voiceInput.isFinishing {
+                OrbisVoiceWaveformBars(
+                    level: voiceInput.audioLevel,
+                    tint: waveTint,
+                    isFinishing: voiceInput.isFinishing
+                )
+
+                if voiceInput.isFinishing {
+                    Text(L10n.tr("正在整理语音"))
+                        .font(.orbisCaption(.medium))
+                        .foregroundStyle(p.secondary)
+                    Spacer(minLength: 0)
+                } else if voiceInput.captureMode == .hold {
+                    Text(L10n.tr(isCancelling ? "松手取消" : "正在听"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(isCancelling ? p.error : p.text)
+                    Spacer(minLength: 4)
+                    Text(L10n.tr(isCancelling ? "本次语音将丢弃" : "滑开取消 · 松手落字"))
+                        .font(.orbisCaption())
+                        .foregroundStyle(isCancelling ? p.error : p.secondary)
+                        .lineLimit(1)
+                } else {
+                    Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
+                        .font(.orbisCaption(.semibold).monospacedDigit())
+                        .foregroundStyle(p.text)
+
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        _ = voiceInput.cycleLanguage()
+                    } label: {
+                        Text(voiceInput.language.badge)
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(p.base, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr(voiceInput.language.accessibilityKey))
+                    .accessibilityIdentifier("chat-voice-lang")
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        cancelVoiceInputRestoringDraft()
+                    } label: {
+                        Text(L10n.tr("取消"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.error)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(p.base, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat-voice-cancel")
+
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        finishVoiceInput()
+                    } label: {
+                        Text(L10n.tr("完成"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.onAccent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chat-voice-done")
+                }
+            } else if let status = voiceCleanupStatus {
+                Image(systemName: "waveform.badge.magnifyingglass")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(accent)
+                Text(L10n.tr(status))
+                    .font(.orbisCaption())
+                    .foregroundStyle(p.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if voiceCleanupCleanedDraft == currentDraft, let original = voiceCleanupRawDraft {
+                    Button(L10n.tr("还原识别原文")) {
+                        setProgrammaticDraft(original)
+                        cancelVoiceCleanup()
+                    }
+                    .font(.orbisCaption(.semibold))
+                    .foregroundStyle(accent)
+                    .accessibilityIdentifier("voice-cleanup-restore")
+                }
+                Button {
+                    cancelVoiceCleanup()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(p.secondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.tr("关闭"))
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 6)
+        .frame(minHeight: 34)
+        .background(
+            isCancelling ? p.error.opacity(0.12) : p.lift,
+            in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(isCancelling ? p.error.opacity(0.45) : p.outline.opacity(0.65), lineWidth: 0.85)
+        )
+    }
+
+    private func formatVoiceElapsed(_ seconds: Int) -> String {
+        let mins = max(0, seconds) / 60
+        let secs = max(0, seconds) % 60
+        return String(format: "%d:%02d", mins, secs)
     }
 
     private var voiceButton: some View {
         let p = OrbisPalette(scheme)
-        return OrbisIconButton(symbol: voiceInput.isListening || voiceInput.isFinishing ? "stop.fill" : "mic.fill",
-                               label: L10n.tr(voiceInput.isListening ? "结束语音输入" : voiceInput.isFinishing ? "正在整理语音" : "开始语音输入"),
-                               tint: voiceInput.isListening ? p.error : (isBotMainChat ? p.secondary : accent), compact: true) {
-            guard actions.isCurrent else { return }
-            composerFocus.focused = false
-            if voiceInput.isListening { finishVoiceInput() }
-            else if !voiceInput.isActive { startVoiceInput() }
-        }.disabled(!voiceInput.isListening && (!facts.canSend || voiceInput.isActive))
-            .accessibilityIdentifier("chat-voice-input")
+        let active = voiceInput.isListening || voiceInput.isFinishing
+        let symbol = active ? "stop.fill" : "mic.fill"
+        let tintColor = voiceInput.isListening ? p.error : (isBotMainChat ? p.secondary : accent)
+        let canTrigger = actions.isCurrent && !voiceInput.isFinishing
+        return ZStack {
+            OrbisMotionGlyph(symbol: symbol, size: 18, activation: 0)
+                .foregroundStyle(canTrigger ? tintColor : p.faint)
+                .frame(width: 36, height: 36)
+                .background(
+                    voiceInput.isListening ? p.error.opacity(0.13) : .clear,
+                    in: Circle()
+                )
+                .frame(width: 40, height: 40)
+
+            if canTrigger {
+                RemoteDesktopVoiceTouchOverlay(
+                    accessibilityLabel: L10n.tr(voiceInput.isListening ? "结束语音输入" : voiceInput.isFinishing ? "正在整理语音" : "开始语音输入"),
+                    accessibilityIdentifier: "chat-voice-input",
+                    isSelected: voiceInput.isListening,
+                    onPressStart: { handleChatVoicePressStart() },
+                    onPressDrag: { dx, dy in handleChatVoicePressDrag(dx: dx, dy: dy) },
+                    onPressRelease: { ms, dist, dx, dy in handleChatVoicePressRelease(elapsedMs: ms, maxDistPt: dist, dx: dx, dy: dy) },
+                    onPressCancel: { handleChatVoicePressCancel() },
+                    onAccessibilityActivate: { handleChatVoiceAccessibilityToggle() }
+                )
+                .frame(width: 40, height: 40)
+            }
+        }
+        .allowsHitTesting(canTrigger)
     }
 
     @ViewBuilder private var submitButton: some View {
@@ -604,26 +768,110 @@ struct ChatComposerView: View, Equatable {
         .accessibilityLabel(L10n.tr("添加附件"))
     }
 
-    private func startVoiceInput() {
+    private func handleChatVoicePressStart() {
+        guard actions.isCurrent else { return }
+        if voiceInput.isListening && voiceInput.captureMode == .handsFree {
+            voiceTappedWhileHandsFree = true
+            return
+        }
+        voiceTappedWhileHandsFree = false
+        guard !voiceInput.isActive else { return }
+        OrbisHaptics.selectionChanged()
+        let initialMode: RemoteDesktopVoiceCaptureMode = VoiceInputController.hasImmediatePermissions ? .hold : .handsFree
+        startVoiceInput(mode: initialMode)
+    }
+
+    private func handleChatVoicePressDrag(dx: CGFloat, dy: CGFloat) {
+        guard !voiceTappedWhileHandsFree else { return }
+        if voiceInput.updateHoldDrag(dx: dx, dy: dy) {
+            OrbisHaptics.selectionChanged()
+        }
+    }
+
+    private func handleChatVoicePressRelease(elapsedMs: Int, maxDistPt: CGFloat, dx: CGFloat, dy: CGFloat) {
+        if voiceTappedWhileHandsFree {
+            voiceTappedWhileHandsFree = false
+            if maxDistPt < 24 {
+                OrbisHaptics.selectionChanged()
+                finishVoiceInput()
+            }
+            return
+        }
+        guard voiceInput.isActive, voiceInput.captureMode == .hold else { return }
+        if shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: elapsedMs, maxDistPt: Double(maxDistPt)) {
+            voiceInput.promoteToHandsFree()
+        } else {
+            let intent = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: .bottomDock)
+            if intent == .cancel {
+                OrbisHaptics.selectionChanged()
+                cancelVoiceInputRestoringDraft()
+            } else {
+                finishVoiceInput()
+            }
+        }
+    }
+
+    private func handleChatVoicePressCancel() {
+        voiceTappedWhileHandsFree = false
+        if voiceInput.isActive && voiceInput.captureMode == .hold {
+            cancelVoiceInputRestoringDraft()
+        }
+    }
+
+    private func handleChatVoiceAccessibilityToggle() {
+        guard actions.isCurrent else { return }
+        OrbisHaptics.selectionChanged()
+        if voiceInput.isListening {
+            finishVoiceInput()
+        } else if !voiceInput.isActive {
+            startVoiceInput(mode: .handsFree)
+        }
+    }
+
+    private func cancelVoiceInputRestoringDraft() {
+        let restore = voicePreStartDraft
+        voicePreStartDraft = nil
+        voiceSavedDraft = nil
+        voiceInput.cancel()
+        if let restore, restore != currentDraft {
+            setProgrammaticDraft(restore)
+        }
+    }
+
+    private func startVoiceInput(mode: RemoteDesktopVoiceCaptureMode = .handsFree) {
         cancelVoiceCleanup()
         voiceSavedDraft = nil
+        let preDraft = currentDraft
+        voicePreStartDraft = preDraft
+        let cursorAnchor = draftStorage.lastUserSelectionUTF16 ?? preDraft.utf16.count
         let revision = facts.draftRevision
+        actions.connection.refreshVoiceWorkspaceContext(runtimeId: target.runtimeId)
+        let wsCtx = actions.connection.voiceWorkspaceContext(runtimeId: target.runtimeId)
         let hints = ([runtime.cwd] + facts.commands.map(\.name) + attachments.map(\.name)).filter { !$0.isEmpty }
-        voiceInput.start(draft: currentDraft, contextualHints: hints) { spoken in
+        voiceInput.start(
+            draft: preDraft,
+            cursorUTF16: cursorAnchor,
+            mode: mode,
+            contextualHints: hints,
+            workspaceContext: wsCtx
+        ) { spoken, outcome in
             let expected = voiceSavedDraft ?? spoken.original
             voiceSavedDraft = nil
+            voicePreStartDraft = nil
             guard actions.isCurrent, facts.draftRevision == revision, currentDraft == expected,
                   actions.draft == expected else { return }
-            let rawDraft = spoken.text
-            let cleanedText = VoiceTextCleanupRules.clean(spoken.transcript)
-            let cleanedDraft = spoken.replacingTranscript(with: cleanedText)
-            let changed = cleanedDraft != rawDraft
-            let finalDraft = changed ? cleanedDraft : rawDraft
-            if finalDraft != expected { setProgrammaticDraft(finalDraft) }
+            let rawDraft = spoken.replacingTranscript(with: outcome.rawTranscript)
+            let alignedDraft = spoken.replacingTranscript(with: outcome.text)
+            let changed = outcome.changed && alignedDraft != rawDraft
+            let finalDraft = changed ? alignedDraft : rawDraft
+            let nextCursor = spoken.cursorAfterTranscript(for: changed ? outcome.text : outcome.rawTranscript)
+            if finalDraft != expected {
+                setProgrammaticDraft(finalDraft, selectionUTF16: nextCursor)
+            }
             if changed {
                 voiceCleanupRawDraft = rawDraft
-                voiceCleanupCleanedDraft = cleanedDraft
-                voiceCleanupStatus = "已去除明显口癖"
+                voiceCleanupCleanedDraft = alignedDraft
+                voiceCleanupStatus = "已对齐代码符号与口癖"
             } else {
                 cancelVoiceCleanup()
             }
@@ -631,11 +879,11 @@ struct ChatComposerView: View, Equatable {
     }
 
     private func finishVoiceInput() {
+        voicePreStartDraft = nil
         guard let spoken = voiceInput.stop(), !spoken.transcript.isEmpty,
               actions.isCurrent, actions.draft == spoken.original else { return }
-        // Persist the visible text at the tap, even if the editor goes away before Speech finishes.
         voiceSavedDraft = spoken.text
-        setProgrammaticDraft(spoken.text)
+        setProgrammaticDraft(spoken.text, selectionUTF16: spoken.cursorAfterTranscript)
     }
 
     private func cancelVoiceCleanup() {
@@ -648,7 +896,7 @@ struct ChatComposerView: View, Equatable {
         guard actions.isCurrent else { return }
         let previous = currentDraft
         if text != previous { cancelVoiceCleanup() }
-        draftStorage.updateFromUser(identity: target.identity, draftRevision: facts.draftRevision, text: text, height: height)
+        draftStorage.updateFromUser(identity: target.identity, draftRevision: facts.draftRevision, text: text, height: height, selectionUTF16: selectionUTF16)
         actions.editDraft(text, persist: !marked)
         reconcileDraftSideEffects(text)
         let next = ComposerDraftPresentation(key: target.identity, revision: facts.draftRevision,

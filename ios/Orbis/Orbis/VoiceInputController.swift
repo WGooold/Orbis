@@ -1,12 +1,27 @@
 import Foundation
 
-/// IOS-VOICE-01: each recognition update is a replacement of the current utterance,
-/// not an addition to it. Empty late results must not erase the last usable text.
+/// IOS-VOICE-01 / ADR-0124: each recognition update replaces the current utterance at its anchored
+/// insertion point. Empty late results never erase the last usable text. When `cursorUTF16` is supplied
+/// by the live editor, speech splices inline with smart CJK/ASCII word-boundary spacing instead of forcing `\n`.
 struct VoiceDictationDraft: Equatable {
     let original: String
+    let cursorUTF16: Int?
     private(set) var transcript = ""
 
+    init(original: String, cursorUTF16: Int? = nil) {
+        self.original = original
+        if let cursorUTF16 {
+            self.cursorUTF16 = min(max(0, cursorUTF16), original.utf16.count)
+        } else {
+            self.cursorUTF16 = nil
+        }
+    }
+
     var text: String { replacingTranscript(with: transcript) }
+
+    var cursorAfterTranscript: Int {
+        cursorAfterTranscript(for: transcript)
+    }
 
     mutating func update(_ candidate: String) {
         let text = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -14,10 +29,69 @@ struct VoiceDictationDraft: Equatable {
     }
 
     func replacingTranscript(with text: String) -> String {
-        guard !text.isEmpty else { return original }
-        let separator = original.isEmpty || original.hasSuffix("\n") ? "" : "\n"
-        return original + separator + text
+        splice(with: text).combined
     }
+
+    func cursorAfterTranscript(for text: String) -> Int {
+        splice(with: text).cursorUTF16
+    }
+
+    private func splice(with text: String) -> (combined: String, cursorUTF16: Int) {
+        let piece = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !piece.isEmpty else {
+            return (original, cursorUTF16 ?? original.utf16.count)
+        }
+        guard let anchor = cursorUTF16 else {
+            let separator = original.isEmpty || original.hasSuffix("\n") ? "" : "\n"
+            let out = original + separator + piece
+            return (out, out.utf16.count)
+        }
+
+        let utf16 = original.utf16
+        let clamped = min(max(0, anchor), utf16.count)
+        let splitIdx = utf16.index(utf16.startIndex, offsetBy: clamped)
+        let prefix = String(utf16[..<splitIdx]) ?? ""
+        let suffix = String(utf16[splitIdx...]) ?? ""
+
+        let leadSpace: String = {
+            guard let prev = prefix.unicodeScalars.last,
+                  let first = piece.unicodeScalars.first,
+                  !CharacterSet.whitespacesAndNewlines.contains(prev),
+                  isAsciiWordBoundaryScalar(prev) && isAsciiWordStartScalar(first) else {
+                return ""
+            }
+            return " "
+        }()
+
+        let trailSpace: String = {
+            guard let last = piece.unicodeScalars.last,
+                  let next = suffix.unicodeScalars.first,
+                  !CharacterSet.whitespacesAndNewlines.contains(next),
+                  isAsciiWordBoundaryScalar(last) && isAsciiWordStartScalar(next) else {
+                return ""
+            }
+            return " "
+        }()
+
+        let headAndPiece = prefix + leadSpace + piece
+        return (headAndPiece + trailSpace + suffix, headAndPiece.utf16.count)
+    }
+}
+
+/// Maps raw microphone dBFS (roughly -52..-10 dBFS) to a normalized [0, 1] visual meter level.
+func normalizeVoiceRmsLevel(dBFS: Float) -> Float {
+    guard dBFS.isFinite else { return 0 }
+    let floorDb: Float = -52
+    let ceilDb: Float = -11
+    let clamped = min(max(dBFS, floorDb), ceilDb)
+    return (clamped - floorDb) / (ceilDb - floorDb)
+}
+
+/// Asymmetric attack/release smoothing so voice bars react crisply on speech onset and settle smoothly.
+func smoothVoiceAudioLevel(previous: Float, target: Float) -> Float {
+    let clampedTarget = min(max(target, 0), 1)
+    let alpha: Float = clampedTarget > previous ? 0.52 : 0.24
+    return previous + (clampedTarget - previous) * alpha
 }
 
 enum OrbisVoiceLanguage: String, Equatable, CaseIterable {
@@ -87,6 +161,8 @@ enum OrbisVoiceLanguage: String, Equatable, CaseIterable {
 
 private let defaultDeveloperVoiceHints: [String] = [
     "Orbis",
+    "OrbisHost",
+    "agyDesktop",
     "Codex",
     "Claude",
     "git",
@@ -156,7 +232,7 @@ func buildOrbisVoiceContextualStrings(
     return result
 }
 
-// MARK: - RD-VOICE-01: Remote Desktop 1st-Level Voice Input Model
+// MARK: - RD-VOICE-01 & VOICE-V2: Shared Dual-Mode Gesture & Segment Model
 
 let remoteDesktopVoiceTapMaxMs: Int = 340
 let remoteDesktopVoiceTapMaxDistPt: Double = 24.0
@@ -188,10 +264,6 @@ func shouldPromoteRemoteDesktopVoiceTapToHandsFree(
     elapsedMs <= remoteDesktopVoiceTapMaxMs && maxDistPt < remoteDesktopVoiceTapMaxDistPt
 }
 
-/// Simplified zero-mis-tap Hold gesture resolution:
-/// - Releasing near the mic button (< 64pt) ALWAYS safely injects text without pressing Enter.
-/// - Dragging far away (>= 64pt in any direction) cancels capture cleanly.
-/// Explicit actions ([取消], [先编辑], [上屏], [↵], [⌫]) live as clear tappable buttons on the Hands-Free / receipt capsule.
 func resolveRemoteDesktopVoiceHoldIntent(
     dx: Double,
     dy: Double,
@@ -203,7 +275,7 @@ func resolveRemoteDesktopVoiceHoldIntent(
     return dist >= threshold ? .cancel : .inject
 }
 
-private func isAsciiWordBoundaryScalar(_ scalar: UnicodeScalar) -> Bool {
+fileprivate func isAsciiWordBoundaryScalar(_ scalar: UnicodeScalar) -> Bool {
     let v = scalar.value
     return (v >= 0x30 && v <= 0x39)
         || (v >= 0x41 && v <= 0x5A)
@@ -211,7 +283,7 @@ private func isAsciiWordBoundaryScalar(_ scalar: UnicodeScalar) -> Bool {
         || v == 0x2E || v == 0x2C || v == 0x3A || v == 0x3B || v == 0x29 || v == 0x5D
 }
 
-private func isAsciiWordStartScalar(_ scalar: UnicodeScalar) -> Bool {
+fileprivate func isAsciiWordStartScalar(_ scalar: UnicodeScalar) -> Bool {
     let v = scalar.value
     return (v >= 0x30 && v <= 0x39)
         || (v >= 0x41 && v <= 0x5A)
@@ -246,10 +318,6 @@ func dropLastRemoteDesktopGrapheme(_ text: String) -> String {
     return String(normalized.dropLast())
 }
 
-/// Two-stage progressive key-repeat cadence for Remote Desktop zero-keyboard editing:
-/// - 0ms: 300ms initial dead-zone guard against accidental edge brushes
-/// - <1300ms: 95ms single-character cadence trackable across network frame latency
-/// - >=1300ms: 40ms accelerated sweep stopping immediately on finger release
 func remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: Int) -> Int {
     if holdElapsedMs <= 0 {
         return 300
@@ -366,21 +434,108 @@ import AVFoundation
 import Observation
 import Speech
 
-private final class OrbisSpeechRequestBox: @unchecked Sendable {
+/// Thread-safe audio tap relay that feeds Apple's Speech request while measuring RMS audio level
+/// and optionally downsampling 16kHz Int16 mono PCM in-memory for optional Cloud Voice BYOK.
+private final class OrbisSpeechTapBox: @unchecked Sendable {
     private let lock = NSLock()
     private var current: SFSpeechAudioBufferRecognitionRequest?
+    private var recordPCM16 = false
+    private var pcm16Samples: [Int16] = []
+    private var resamplePhase: Double = 0
+    private var lastMeterDispatchTime: CFAbsoluteTime = 0
+    private let maxSamples = 16_000 * 90 // 90s cap (~2.8 MB max RAM, zero disk persistence)
+    var onMeterLevel: (@Sendable (Float) -> Void)?
 
-    func set(_ next: SFSpeechAudioBufferRecognitionRequest?) {
+    func configure(request: SFSpeechAudioBufferRecognitionRequest?, captureCloudPCM: Bool) {
         lock.lock()
-        current = next
+        current = request
+        recordPCM16 = captureCloudPCM
+        lock.unlock()
+    }
+
+    func resetCapture(captureCloudPCM: Bool) {
+        lock.lock()
+        recordPCM16 = captureCloudPCM
+        pcm16Samples.removeAll(keepingCapacity: false)
+        resamplePhase = 0
+        lock.unlock()
+    }
+
+    func clearRequest() {
+        lock.lock()
+        current = nil
+        lock.unlock()
+    }
+
+    func consumeRecordedWav() -> Data? {
+        lock.lock()
+        let samples = pcm16Samples
+        pcm16Samples.removeAll(keepingCapacity: false)
+        resamplePhase = 0
+        lock.unlock()
+        guard samples.count >= 2_400 else { return nil } // >= 150ms
+        return OrbisVoiceWavEncoder.encode16kMonoPCM(samples)
+    }
+
+    func clearAll() {
+        lock.lock()
+        current = nil
+        recordPCM16 = false
+        pcm16Samples.removeAll(keepingCapacity: false)
+        resamplePhase = 0
         lock.unlock()
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         let target = current
+        let wantPCM = recordPCM16
         lock.unlock()
+
         target?.append(buffer)
+
+        let frameCount = Int(buffer.frameLength)
+        guard frameCount > 0, let channelData = buffer.floatChannelData else { return }
+        let ch0 = channelData[0]
+
+        var sumSq: Float = 0
+        let strideStep = max(1, frameCount / 256)
+        var counted = 0
+        var idx = 0
+        while idx < frameCount {
+            let v = ch0[idx]
+            sumSq += v * v
+            counted += 1
+            idx += strideStep
+        }
+        let rms = counted > 0 ? sqrt(sumSq / Float(counted)) : 0
+        let db = rms > 1e-6 ? 20 * log10(rms) : -60
+        let level = normalizeVoiceRmsLevel(dBFS: db)
+
+        let now = CFAbsoluteTimeGetCurrent()
+        var meterCallback: (@Sendable (Float) -> Void)?
+        lock.lock()
+        if now - lastMeterDispatchTime >= 0.045 {
+            lastMeterDispatchTime = now
+            meterCallback = onMeterLevel
+        }
+        if wantPCM && pcm16Samples.count < maxSamples {
+            let sr = buffer.format.sampleRate
+            if sr > 0 {
+                let ratio = sr / 16_000.0
+                var pos = resamplePhase
+                while Int(pos) < frameCount && pcm16Samples.count < maxSamples {
+                    let s = max(-1.0, min(1.0, ch0[Int(pos)]))
+                    pcm16Samples.append(Int16(s * 32767.0))
+                    pos += ratio
+                }
+                resamplePhase = pos - Double(frameCount)
+                if resamplePhase < 0 { resamplePhase = 0 }
+            }
+        }
+        lock.unlock()
+
+        meterCallback?(level)
     }
 }
 
@@ -419,8 +574,6 @@ private func configureBestSpeechRecognitionRequest(
 ) {
     request.shouldReportPartialResults = true
     request.taskHint = .dictation
-    // Use Apple's full hybrid speech recognizer + server rescoring by default;
-    // fall back to forced on-device mode only if network recognition fails while offline.
     request.requiresOnDeviceRecognition = forceOfflineFallback && recognizer.supportsOnDeviceRecognition
     if #available(iOS 16.0, *) {
         request.addsPunctuation = true
@@ -435,26 +588,46 @@ private func configureBestSpeechRecognitionRequest(
 final class VoiceInputController {
     private(set) var isListening = false
     private(set) var isFinishing = false
+    private(set) var captureMode: RemoteDesktopVoiceCaptureMode = .handsFree
+    private(set) var holdIntent: RemoteDesktopVoiceCommitIntent = .inject
+    private(set) var audioLevel: Float = 0
+    private(set) var elapsedSeconds: Int = 0
     private(set) var draft: VoiceDictationDraft?
     private(set) var draftRevision = 0
     private(set) var errorMessage: String?
+    private(set) var canRetryFailedCloud = false
     private(set) var language: OrbisVoiceLanguage = OrbisVoiceLanguage.load()
     var isActive: Bool { draft != nil }
+
+    static var hasImmediatePermissions: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized
+            && AVAudioApplication.shared.recordPermission == .granted
+    }
 
     private var recognitionID: UUID?
     private var segmentToken = UUID()
     private var accumulator = RemoteDesktopVoiceSegmentAccumulator()
     private var contextualStrings: [String] = []
+    private var workspaceContext: OrbisVoiceWorkspaceContext = .empty
+    private var activeCloudCredentials: OrbisCloudVoiceStoredCredentials?
     private var forceOfflineFallback = false
     private var authorizationTask: Task<Void, Never>?
     private var finishTimeout: Task<Void, Never>?
+    private var elapsedTimerTask: Task<Void, Never>?
     private var audioSessionActive = false
     private var audioEngine: AVAudioEngine?
-    private let requestBox = OrbisSpeechRequestBox()
+    private let tapBox = OrbisSpeechTapBox()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
-    private var onComplete: ((VoiceDictationDraft) -> Void)?
+    private var onComplete: ((VoiceDictationDraft, VoiceWorkspaceAlignOutcome) -> Void)?
+
+    // ADR-0124: Zero-disk 25KB retry buffer for transient cloud network blips
+    private var retryCloudWavData: Data?
+    private var retryFallbackLocalText: String?
+    private var retryBaseDraft: VoiceDictationDraft?
+    private var retryWorkspaceContext: OrbisVoiceWorkspaceContext = .empty
+    private var retryCallback: ((VoiceDictationDraft, VoiceWorkspaceAlignOutcome) -> Void)?
 
     @discardableResult
     func cycleLanguage() -> OrbisVoiceLanguage {
@@ -475,36 +648,64 @@ final class VoiceInputController {
 
     func start(
         draft original: String,
+        cursorUTF16: Int? = nil,
+        mode: RemoteDesktopVoiceCaptureMode = .handsFree,
         contextualHints: [String] = [],
-        onComplete: @escaping (VoiceDictationDraft) -> Void
+        workspaceContext: OrbisVoiceWorkspaceContext = .empty,
+        onComplete: @escaping (VoiceDictationDraft, VoiceWorkspaceAlignOutcome) -> Void
     ) {
         guard !isActive else { return }
+        clearRetryBuffer()
         let id = UUID()
         recognitionID = id
+        captureMode = mode
+        holdIntent = .inject
+        audioLevel = 0
+        elapsedSeconds = 0
         accumulator.reset()
         forceOfflineFallback = false
         language = OrbisVoiceLanguage.load()
-        contextualStrings = buildOrbisVoiceContextualStrings(extraHints: contextualHints)
-        draft = VoiceDictationDraft(original: original)
+        self.workspaceContext = workspaceContext
+        let combinedHints = workspaceContext.files + workspaceContext.branches + contextualHints
+        contextualStrings = buildOrbisVoiceContextualStrings(extraHints: combinedHints)
+        if let creds = try? SecureStore.shared.cloudVoiceCredentials(),
+           creds.config.isUsable,
+           !creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            activeCloudCredentials = creds
+        } else {
+            activeCloudCredentials = nil
+        }
+        draft = VoiceDictationDraft(original: original, cursorUTF16: cursorUTF16)
         errorMessage = nil
         self.onComplete = onComplete
 
+        tapBox.onMeterLevel = { [weak self] level in
+            Task { @MainActor [weak self] in
+                guard let self, self.isListening else { return }
+                self.audioLevel = smoothVoiceAudioLevel(previous: self.audioLevel, target: level)
+            }
+        }
+
         authorizationTask = Task { [weak self] in
             guard let self, self.recognitionID == id else { return }
-            let speechStatus = await Self.requestSpeechAuthorization()
-            guard !Task.isCancelled, self.recognitionID == id else { return }
-            guard speechStatus == .authorized else {
-                self.fail(speechStatus == .denied || speechStatus == .restricted
-                          ? "请在系统设置中允许麦克风和语音识别"
-                          : "语音识别暂不可用")
-                return
-            }
-
             let microphoneGranted = await Self.requestMicrophonePermission()
             guard !Task.isCancelled, self.recognitionID == id else { return }
             guard microphoneGranted else {
                 self.fail("请在系统设置中允许麦克风和语音识别")
                 return
+            }
+
+            if self.activeCloudCredentials == nil {
+                let speechStatus = await Self.requestSpeechAuthorization()
+                guard !Task.isCancelled, self.recognitionID == id else { return }
+                guard speechStatus == .authorized else {
+                    self.fail(speechStatus == .denied || speechStatus == .restricted
+                              ? "请在系统设置中允许麦克风和语音识别"
+                              : "语音识别暂不可用")
+                    return
+                }
+            } else if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                _ = await Self.requestSpeechAuthorization()
             }
 
             do {
@@ -515,21 +716,157 @@ final class VoiceInputController {
         }
     }
 
+    /// Legacy overload retained for binary/callsite compatibility.
+    func start(
+        draft original: String,
+        contextualHints: [String] = [],
+        onComplete: @escaping (VoiceDictationDraft) -> Void
+    ) {
+        start(draft: original, cursorUTF16: nil, mode: .handsFree, contextualHints: contextualHints) { completed, _ in
+            onComplete(completed)
+        }
+    }
+
+    func promoteToHandsFree() {
+        guard isActive, !isFinishing else { return }
+        captureMode = .handsFree
+        holdIntent = .inject
+    }
+
+    @discardableResult
+    func updateHoldDrag(dx: CGFloat, dy: CGFloat) -> Bool {
+        guard isActive, captureMode == .hold, !isFinishing else { return false }
+        let next = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: .bottomDock)
+        if next != holdIntent {
+            holdIntent = next
+            return true
+        }
+        return false
+    }
+
     @discardableResult
     func stop() -> VoiceDictationDraft? {
-        guard isListening, let id = recognitionID else { return nil }
+        guard let id = recognitionID else { return nil }
+        if !isListening {
+            let snap = draft
+            cancel()
+            return snap
+        }
         isListening = false
         isFinishing = true
+        audioLevel = 0
+        elapsedTimerTask?.cancel()
+        elapsedTimerTask = nil
         stopCapture()
         recognitionRequest?.endAudio()
-        // Give Speech a brief chance to deliver its final revision. Some sessions
-        // never send a terminal callback; keep the last usable text in that case.
+
+        if let creds = activeCloudCredentials, let wavData = tapBox.consumeRecordedWav() {
+            let baseDraft = draft
+            let localSnap = accumulator.combinedTranscript
+            let wsCtx = workspaceContext
+            let hints = contextualStrings
+            let cb = onComplete
+            finishTimeout = Task { [weak self] in
+                guard let self, self.recognitionID == id else { return }
+                do {
+                    let outcome = try await OrbisCloudVoiceClient.transcribeAndAlign(
+                        wavData: wavData,
+                        credentials: creds,
+                        workspaceContext: wsCtx,
+                        hintTerms: hints
+                    )
+                    guard self.recognitionID == id else { return }
+                    var finishedDraft = baseDraft ?? VoiceDictationDraft(original: "")
+                    finishedDraft.update(outcome.text)
+                    self.cancel()
+                    cb?(finishedDraft, outcome)
+                } catch {
+                    guard self.recognitionID == id else { return }
+                    // Preserve the 25KB audio buffer in RAM so the user can retry in 1 tap or use local speech
+                    self.cancel()
+                    if let baseDraft {
+                        self.retryCloudWavData = wavData
+                        self.retryFallbackLocalText = localSnap.isEmpty ? nil : localSnap
+                        self.retryBaseDraft = baseDraft
+                        self.retryWorkspaceContext = wsCtx
+                        self.retryCallback = cb
+                        self.canRetryFailedCloud = true
+                    }
+                    self.errorMessage = "云语音连接超时，可点重转"
+                }
+            }
+            return draft
+        }
+
         finishTimeout = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
             guard let self, self.recognitionID == id else { return }
             self.completeRecognition(failed: false)
         }
         return draft
+    }
+
+    func retryFailedCloudUtterance() {
+        guard let wavData = retryCloudWavData,
+              let baseDraft = retryBaseDraft,
+              let cb = retryCallback,
+              let creds = try? SecureStore.shared.cloudVoiceCredentials(),
+              creds.config.isUsable else {
+            useLocalFallbackForFailedCloud()
+            return
+        }
+        let wsCtx = retryWorkspaceContext
+        let hints = buildOrbisVoiceContextualStrings(extraHints: wsCtx.files + wsCtx.branches)
+        isFinishing = true
+        errorMessage = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let outcome = try await OrbisCloudVoiceClient.transcribeAndAlign(
+                    wavData: wavData,
+                    credentials: creds,
+                    workspaceContext: wsCtx,
+                    hintTerms: hints
+                )
+                self.isFinishing = false
+                self.clearRetryBuffer()
+                var finishedDraft = baseDraft
+                finishedDraft.update(outcome.text)
+                cb(finishedDraft, outcome)
+            } catch {
+                self.isFinishing = false
+                self.errorMessage = "重转仍超时，请检查网络或密钥"
+            }
+        }
+    }
+
+    func useLocalFallbackForFailedCloud() {
+        guard let localText = retryFallbackLocalText, !localText.isEmpty,
+              let baseDraft = retryBaseDraft,
+              let cb = retryCallback else {
+            clearRetryBuffer()
+            errorMessage = nil
+            return
+        }
+        let outcome = VoiceWorkspaceAligner.align(localText, context: retryWorkspaceContext)
+        var finished = baseDraft
+        finished.update(outcome.text)
+        clearRetryBuffer()
+        errorMessage = nil
+        cb(finished, outcome)
+    }
+
+    func clearRetryBuffer() {
+        retryCloudWavData = nil
+        retryFallbackLocalText = nil
+        retryBaseDraft = nil
+        retryCallback = nil
+        canRetryFailedCloud = false
+    }
+
+    func clearError() {
+        errorMessage = nil
+        clearRetryBuffer()
     }
 
     func cancel() {
@@ -539,7 +876,10 @@ final class VoiceInputController {
         authorizationTask = nil
         finishTimeout?.cancel()
         finishTimeout = nil
+        elapsedTimerTask?.cancel()
+        elapsedTimerTask = nil
         stopCapture()
+        tapBox.clearAll()
         recognitionTask?.cancel()
         recognitionTask = nil
         recognitionRequest = nil
@@ -549,6 +889,9 @@ final class VoiceInputController {
         draft = nil
         isListening = false
         isFinishing = false
+        audioLevel = 0
+        elapsedSeconds = 0
+        holdIntent = .inject
         if audioSessionActive {
             audioSessionActive = false
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
@@ -556,7 +899,7 @@ final class VoiceInputController {
     }
 
     private func stopCapture() {
-        requestBox.set(nil)
+        tapBox.clearRequest()
         guard let engine = audioEngine else { return }
         audioEngine = nil
         engine.stop()
@@ -576,22 +919,28 @@ final class VoiceInputController {
     }
 
     private func beginRecognition(id: UUID) throws {
-        guard let recognizer = resolveBestSpeechRecognizer(for: language), recognizer.isAvailable else {
-            fail("此设备暂不支持语音识别")
-            return
+        let canUseAppleSpeech = SFSpeechRecognizer.authorizationStatus() == .authorized
+        let resolvedRecognizer = canUseAppleSpeech ? resolveBestSpeechRecognizer(for: language) : nil
+        if activeCloudCredentials == nil {
+            guard let resolvedRecognizer, resolvedRecognizer.isAvailable else {
+                fail("此设备暂不支持语音识别")
+                return
+            }
         }
-        self.recognizer = recognizer
+        self.recognizer = (resolvedRecognizer?.isAvailable == true) ? resolvedRecognizer : nil
 
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .measurement, options: [.duckOthers])
         try session.setActive(true)
         audioSessionActive = true
 
+        tapBox.resetCapture(captureCloudPCM: activeCloudCredentials != nil)
+
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { throw VoiceInputFailure.noInput }
-        let box = requestBox
+        let box = tapBox
         input.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, _ in
             box.append(buffer)
         }
@@ -599,7 +948,18 @@ final class VoiceInputController {
         audioEngine = engine
         try engine.start()
         isListening = true
-        startRecognitionSegment(sessionId: id, recognizer: recognizer)
+
+        elapsedTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, self.recognitionID == id, self.isListening else { return }
+                self.elapsedSeconds += 1
+            }
+        }
+
+        if let activeRecognizer = self.recognizer {
+            startRecognitionSegment(sessionId: id, recognizer: activeRecognizer)
+        }
     }
 
     private func startRecognitionSegment(sessionId: UUID, recognizer: SFSpeechRecognizer) {
@@ -615,7 +975,7 @@ final class VoiceInputController {
             forceOfflineFallback: forceOfflineFallback
         )
         recognitionRequest = request
-        requestBox.set(request)
+        tapBox.configure(request: request, captureCloudPCM: activeCloudCredentials != nil)
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let text = result?.bestTranscription.formattedString
@@ -628,7 +988,7 @@ final class VoiceInputController {
                     self.syncDraftFromAccumulator()
                 }
                 if self.isFinishing {
-                    if isFinal || failed {
+                    if self.activeCloudCredentials == nil && (isFinal || failed) {
                         self.completeRecognition(failed: failed)
                     }
                     return
@@ -638,7 +998,7 @@ final class VoiceInputController {
                     self.syncDraftFromAccumulator()
                     if self.isListening, let activeRecognizer = self.recognizer, activeRecognizer.isAvailable {
                         self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
-                    } else {
+                    } else if self.activeCloudCredentials == nil {
                         self.completeRecognition(failed: false)
                     }
                 } else if failed {
@@ -650,10 +1010,10 @@ final class VoiceInputController {
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
                         } else if hadSegment {
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
-                        } else {
+                        } else if self.activeCloudCredentials == nil {
                             self.completeRecognition(failed: true)
                         }
-                    } else {
+                    } else if self.activeCloudCredentials == nil {
                         self.completeRecognition(failed: true)
                     }
                 }
@@ -664,11 +1024,16 @@ final class VoiceInputController {
     private func completeRecognition(failed: Bool) {
         _ = accumulator.commitSegment()
         syncDraftFromAccumulator()
-        let completed = draft
+        let rawTranscript = draft?.transcript ?? ""
+        let outcome = VoiceWorkspaceAligner.align(rawTranscript, context: workspaceContext)
+        var completed = draft
+        if !outcome.text.isEmpty {
+            completed?.update(outcome.text)
+        }
         let callback = onComplete
         cancel()
         if let completed, !completed.transcript.isEmpty {
-            callback?(completed)
+            callback?(completed, outcome)
         } else if failed {
             errorMessage = "未听清，请再试一次"
         }
@@ -696,9 +1061,9 @@ final class VoiceInputController {
     }
 }
 
-/// Dedicated Remote Desktop voice controller supporting zero-keyboard Hold-to-Talk
-/// (release near mic = safe inject, slide >= 64pt away = cancel) and Hands-Free continuous
-/// dictation while preserving `.playAndRecord` compatibility with Remote Desktop audio playback.
+/// Dedicated Remote Desktop voice controller supporting zero-keyboard Hold-to-Talk,
+/// Hands-Free continuous dictation, live RMS waveform meter, workspace symbol alignment,
+/// and optional isolated Cloud Voice BYOK.
 @MainActor
 @Observable
 final class RemoteDesktopVoiceController {
@@ -706,6 +1071,7 @@ final class RemoteDesktopVoiceController {
     private(set) var isFinishing = false
     private(set) var captureMode: RemoteDesktopVoiceCaptureMode = .hold
     private(set) var holdIntent: RemoteDesktopVoiceCommitIntent = .inject
+    private(set) var audioLevel: Float = 0
     private(set) var accumulator = RemoteDesktopVoiceSegmentAccumulator()
     private(set) var errorMessage: String?
     private(set) var language: OrbisVoiceLanguage = OrbisVoiceLanguage.load()
@@ -716,12 +1082,14 @@ final class RemoteDesktopVoiceController {
     private var sessionID: UUID?
     private var segmentToken = UUID()
     private var contextualStrings: [String] = []
+    private var workspaceContext: OrbisVoiceWorkspaceContext = .empty
+    private var activeCloudCredentials: OrbisCloudVoiceStoredCredentials?
     private var forceOfflineFallback = false
     private var pendingCommitIntent: RemoteDesktopVoiceCommitIntent = .inject
     private var authorizationTask: Task<Void, Never>?
     private var finishTimeout: Task<Void, Never>?
     private var audioEngine: AVAudioEngine?
-    private let requestBox = OrbisSpeechRequestBox()
+    private let tapBox = OrbisSpeechTapBox()
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var recognizer: SFSpeechRecognizer?
@@ -730,8 +1098,12 @@ final class RemoteDesktopVoiceController {
     private var onAudioDuckingChanged: ((Bool) -> Void)?
 
     static var hasImmediatePermissions: Bool {
-        SFSpeechRecognizer.authorizationStatus() == .authorized
-            && AVAudioApplication.shared.recordPermission == .granted
+        let micOk = AVAudioApplication.shared.recordPermission == .granted
+        if let creds = try? SecureStore.shared.cloudVoiceCredentials(),
+           creds.config.isUsable, !creds.apiKey.isEmpty {
+            return micOk
+        }
+        return SFSpeechRecognizer.authorizationStatus() == .authorized && micOk
     }
 
     @discardableResult
@@ -753,6 +1125,7 @@ final class RemoteDesktopVoiceController {
     func start(
         mode: RemoteDesktopVoiceCaptureMode,
         contextualHints: [String] = [],
+        workspaceContext: OrbisVoiceWorkspaceContext = .empty,
         onAudioDuckingChanged: @escaping (Bool) -> Void,
         onCommit: @escaping (String, RemoteDesktopVoiceCommitIntent) -> Void
     ) {
@@ -761,31 +1134,51 @@ final class RemoteDesktopVoiceController {
         sessionID = id
         captureMode = mode
         holdIntent = .inject
+        audioLevel = 0
         pendingCommitIntent = .inject
         forceOfflineFallback = false
         language = OrbisVoiceLanguage.load()
-        contextualStrings = buildOrbisVoiceContextualStrings(extraHints: contextualHints)
+        self.workspaceContext = workspaceContext
+        contextualStrings = buildOrbisVoiceContextualStrings(extraHints: workspaceContext.files + workspaceContext.branches + contextualHints)
+        if let creds = try? SecureStore.shared.cloudVoiceCredentials(),
+           creds.config.isUsable,
+           !creds.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            activeCloudCredentials = creds
+        } else {
+            activeCloudCredentials = nil
+        }
         accumulator.reset()
         errorMessage = nil
         self.onCommit = onCommit
         self.onAudioDuckingChanged = onAudioDuckingChanged
 
+        tapBox.onMeterLevel = { [weak self] level in
+            Task { @MainActor [weak self] in
+                guard let self, self.isListening else { return }
+                self.audioLevel = smoothVoiceAudioLevel(previous: self.audioLevel, target: level)
+            }
+        }
+
         authorizationTask = Task { [weak self] in
             guard let self, self.sessionID == id else { return }
-            let speechStatus = await VoiceInputController.requestSpeechAuthorization()
-            guard !Task.isCancelled, self.sessionID == id else { return }
-            guard speechStatus == .authorized else {
-                self.fail(speechStatus == .denied || speechStatus == .restricted
-                          ? "请在系统设置中允许麦克风和语音识别"
-                          : "语音识别暂不可用")
-                return
-            }
-
             let micGranted = await VoiceInputController.requestMicrophonePermission()
             guard !Task.isCancelled, self.sessionID == id else { return }
             guard micGranted else {
                 self.fail("请在系统设置中允许麦克风和语音识别")
                 return
+            }
+
+            if self.activeCloudCredentials == nil {
+                let speechStatus = await VoiceInputController.requestSpeechAuthorization()
+                guard !Task.isCancelled, self.sessionID == id else { return }
+                guard speechStatus == .authorized else {
+                    self.fail(speechStatus == .denied || speechStatus == .restricted
+                              ? "请在系统设置中允许麦克风和语音识别"
+                              : "语音识别暂不可用")
+                    return
+                }
+            } else if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                _ = await VoiceInputController.requestSpeechAuthorization()
             }
 
             do {
@@ -836,8 +1229,7 @@ final class RemoteDesktopVoiceController {
         guard !isFinishing else { return }
         pendingCommitIntent = intent
         if !isListening {
-            // Permission or engine start had not completed yet before release.
-            let existing = accumulator.cleanedTranscript
+            let existing = VoiceWorkspaceAligner.align(accumulator.cleanedTranscript, context: workspaceContext).text
             let callback = onCommit
             cancel()
             if !existing.isEmpty {
@@ -847,10 +1239,45 @@ final class RemoteDesktopVoiceController {
         }
         isListening = false
         isFinishing = true
+        audioLevel = 0
         stopAudioEngine()
         recognitionRequest?.endAudio()
+
+        if let creds = activeCloudCredentials, let wavData = tapBox.consumeRecordedWav() {
+            let wsCtx = workspaceContext
+            let hints = contextualStrings
+            let fallbackLocal = accumulator.cleanedTranscript
+            let callback = onCommit
+            finishTimeout = Task { [weak self] in
+                guard let self, self.sessionID == id else { return }
+                do {
+                    let outcome = try await OrbisCloudVoiceClient.transcribeAndAlign(
+                        wavData: wavData,
+                        credentials: creds,
+                        workspaceContext: wsCtx,
+                        hintTerms: hints
+                    )
+                    guard self.sessionID == id else { return }
+                    self.cancel()
+                    if !outcome.text.isEmpty {
+                        callback?(outcome.text, intent)
+                    }
+                } catch {
+                    guard self.sessionID == id else { return }
+                    self.cancel()
+                    let fallbackAligned = VoiceWorkspaceAligner.align(fallbackLocal, context: wsCtx).text
+                    if !fallbackAligned.isEmpty {
+                        callback?(fallbackAligned, intent)
+                    } else {
+                        self.errorMessage = "云语音连接超时，请重试"
+                    }
+                }
+            }
+            return
+        }
+
         finishTimeout = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(750)) } catch { return }
+            do { try await Task.sleep(for: .milliseconds(650)) } catch { return }
             guard let self, self.sessionID == id else { return }
             self.completeSession(failed: false)
         }
@@ -864,7 +1291,7 @@ final class RemoteDesktopVoiceController {
         finishTimeout?.cancel()
         finishTimeout = nil
         stopAudioEngine()
-        requestBox.set(nil)
+        tapBox.clearAll()
         recognitionTask?.cancel()
         recognitionTask = nil
         recognitionRequest = nil
@@ -872,6 +1299,7 @@ final class RemoteDesktopVoiceController {
         accumulator.reset()
         isListening = false
         isFinishing = false
+        audioLevel = 0
         holdIntent = .inject
         setDucking(false)
         onAudioDuckingChanged = nil
@@ -888,7 +1316,7 @@ final class RemoteDesktopVoiceController {
     }
 
     private func stopAudioEngine() {
-        requestBox.set(nil)
+        tapBox.clearRequest()
         guard let engine = audioEngine else { return }
         audioEngine = nil
         engine.stop()
@@ -896,11 +1324,15 @@ final class RemoteDesktopVoiceController {
     }
 
     private func beginCapture(id: UUID) throws {
-        guard let recognizer = resolveBestSpeechRecognizer(for: language), recognizer.isAvailable else {
-            fail("此设备暂不支持语音识别")
-            return
+        let canUseAppleSpeech = SFSpeechRecognizer.authorizationStatus() == .authorized
+        let resolvedRecognizer = canUseAppleSpeech ? resolveBestSpeechRecognizer(for: language) : nil
+        if activeCloudCredentials == nil {
+            guard let resolvedRecognizer, resolvedRecognizer.isAvailable else {
+                fail("此设备暂不支持语音识别")
+                return
+            }
         }
-        self.recognizer = recognizer
+        self.recognizer = (resolvedRecognizer?.isAvailable == true) ? resolvedRecognizer : nil
         setDucking(true)
 
         let session = AVAudioSession.sharedInstance()
@@ -911,11 +1343,13 @@ final class RemoteDesktopVoiceController {
         )
         try session.setActive(true)
 
+        tapBox.resetCapture(captureCloudPCM: activeCloudCredentials != nil)
+
         let engine = AVAudioEngine()
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 else { throw VoiceInputFailure.noInput }
-        let box = requestBox
+        let box = tapBox
         input.installTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, _ in
             box.append(buffer)
         }
@@ -923,7 +1357,9 @@ final class RemoteDesktopVoiceController {
         audioEngine = engine
         try engine.start()
         isListening = true
-        startRecognitionSegment(sessionId: id, recognizer: recognizer)
+        if let activeRecognizer = self.recognizer {
+            startRecognitionSegment(sessionId: id, recognizer: activeRecognizer)
+        }
     }
 
     private func startRecognitionSegment(sessionId: UUID, recognizer: SFSpeechRecognizer) {
@@ -939,7 +1375,7 @@ final class RemoteDesktopVoiceController {
             forceOfflineFallback: forceOfflineFallback
         )
         recognitionRequest = request
-        requestBox.set(request)
+        tapBox.configure(request: request, captureCloudPCM: activeCloudCredentials != nil)
 
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let text = result?.bestTranscription.formattedString
@@ -951,7 +1387,7 @@ final class RemoteDesktopVoiceController {
                     self.accumulator.updatePartial(text)
                 }
                 if self.isFinishing {
-                    if isFinal || failed {
+                    if self.activeCloudCredentials == nil && (isFinal || failed) {
                         self.completeSession(failed: failed)
                     }
                     return
@@ -960,7 +1396,7 @@ final class RemoteDesktopVoiceController {
                     _ = self.accumulator.commitSegment(text)
                     if self.isListening, let activeRecognizer = self.recognizer, activeRecognizer.isAvailable {
                         self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
-                    } else {
+                    } else if self.activeCloudCredentials == nil {
                         self.completeSession(failed: false)
                     }
                 } else if failed {
@@ -971,10 +1407,10 @@ final class RemoteDesktopVoiceController {
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
                         } else if hadSegment {
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
-                        } else {
+                        } else if self.activeCloudCredentials == nil {
                             self.completeSession(failed: true)
                         }
-                    } else {
+                    } else if self.activeCloudCredentials == nil {
                         self.completeSession(failed: true)
                     }
                 }
@@ -984,13 +1420,13 @@ final class RemoteDesktopVoiceController {
 
     private func completeSession(failed: Bool) {
         _ = accumulator.commitSegment()
-        let cleaned = accumulator.cleanedTranscript
+        let aligned = VoiceWorkspaceAligner.align(accumulator.cleanedTranscript, context: workspaceContext).text
         let intent = pendingCommitIntent
         let callback = onCommit
         let showMissedSpeech = failed || captureMode == .handsFree
         cancel()
-        if !cleaned.isEmpty && intent != .cancel {
-            callback?(cleaned, intent)
+        if !aligned.isEmpty && intent != .cancel {
+            callback?(aligned, intent)
         } else if showMissedSpeech {
             errorMessage = "未听清，请再试一次"
         }

@@ -2964,6 +2964,21 @@ internal class HostConnection(
         })
     }
 
+    /** ADR-0124: Ask the Host for sanitized active filenames, git branches, and package manager for voice alignment. */
+    fun refreshVoiceWorkspaceContext(runtimeId: String? = null) {
+        val current = mutableState.value
+        if (!current.e2eReady) return
+        val targetId = runtimeId?.trim()?.takeIf { it.isNotEmpty() }
+        if (targetId != null && targetId !in current.runtimes) return
+        val requestId = connectionRequestId()
+        relay.sendDeviceMessage(buildJsonObject {
+            put("type", "voice.workspace.request")
+            put("protocolVersion", PROTOCOL_VERSION)
+            put("requestId", requestId)
+            if (targetId != null) put("runtimeId", targetId)
+        })
+    }
+
     /** Explicit refresh re-enables synchronization after a recoverable failure. */
     fun refreshRuntime(runtimeId: String? = mutableState.value.selectedRuntimeId, explicitRetry: Boolean = false,
         resumedHistorySession: String? = null): Boolean {
@@ -4626,6 +4641,25 @@ internal class HostConnection(
                         "host.shared_workspace.list.result" -> {
                             val listing = incomingMessage
                             updateState { it.finishSharedWorkspaceList(listing) }
+                            continue
+                        }
+                        "voice.workspace.result" -> {
+                            val files = (incomingMessage["files"] as? kotlinx.serialization.json.JsonArray)
+                                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                                .orEmpty()
+                            val branches = (incomingMessage["branches"] as? kotlinx.serialization.json.JsonArray)
+                                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                                .orEmpty()
+                            val pm = (incomingMessage["packageManager"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+                            val ctx = OrbisVoiceWorkspaceContext(files = files, branches = branches, packageManager = pm)
+                            val targetRuntimeId = (incomingMessage["runtimeId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty)
+                            updateState { state ->
+                                if (targetRuntimeId != null) {
+                                    state.copy(voiceWorkspaceContexts = state.voiceWorkspaceContexts + (targetRuntimeId to ctx))
+                                } else {
+                                    state.copy(aggregateVoiceWorkspaceContext = ctx)
+                                }
+                            }
                             continue
                         }
                         "host.shared_workspace.read_file.result" -> {

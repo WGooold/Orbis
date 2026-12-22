@@ -738,6 +738,9 @@ final class HostConnection: ObservableObject {
     @Published private(set) var pendingActionIds: Set<String> = []
     @Published private(set) var actionFeedback: String?
     @Published private(set) var workingBranches: [String: WorkingBranch] = [:]
+    private var voiceWorkspaceByRuntime: [String: OrbisVoiceWorkspaceContext] = [:]
+    private var aggregatedVoiceWorkspace = OrbisVoiceWorkspaceContext.empty
+    private var lastVoiceWorkspaceFetchAt: [String: CFAbsoluteTime] = [:]
     @Published private(set) var entryPreview: EntryPreview?
     @Published private(set) var historyRevision = 0
     @Published private(set) var interactions: [String: [InteractionRequest]] = [:] { didSet { homeInputRevision &+= 1 } }
@@ -2320,6 +2323,35 @@ final class HostConnection: ObservableObject {
                                  branch: branch?.branch, commit: branch?.commit, loaded: branch?.loaded ?? false)
         workingBranches[runtime.runtimeId] = next
         _ = transport.send(["type": "runtime.git.request", "protocolVersion": orbisProtocolVersion, "runtimeId": runtime.runtimeId, "requestId": id])
+    }
+
+    func voiceWorkspaceContext(runtimeId: String? = nil) -> OrbisVoiceWorkspaceContext {
+        if let runtimeId, let ctx = voiceWorkspaceByRuntime[runtimeId] {
+            var merged = ctx
+            if let activeBranch = workingBranches[runtimeId]?.branch, !activeBranch.isEmpty,
+               !merged.branches.contains(activeBranch) {
+                merged.branches.insert(activeBranch, at: 0)
+            }
+            return merged
+        }
+        return aggregatedVoiceWorkspace
+    }
+
+    func refreshVoiceWorkspaceContext(runtimeId: String? = nil) {
+        guard canSend else { return }
+        let cacheKey = runtimeId ?? "__all__"
+        let now = CFAbsoluteTimeGetCurrent()
+        if let last = lastVoiceWorkspaceFetchAt[cacheKey], now - last < 12.0 { return }
+        lastVoiceWorkspaceFetchAt[cacheKey] = now
+        var payload: [String: Any] = [
+            "type": "voice.workspace.request",
+            "protocolVersion": orbisProtocolVersion,
+            "requestId": "conn:voice-ws:" + UUID().uuidString,
+        ]
+        if let runtimeId, !runtimeId.isEmpty {
+            payload["runtimeId"] = runtimeId
+        }
+        _ = transport.send(payload)
     }
 
     func acquireChatInterest(runtimeId: String, sessionId: String?) -> AgentInterestLease? {
@@ -5106,6 +5138,16 @@ final class HostConnection: ObservableObject {
             workingBranches[id]?.branch = message["branch"] as? String
             workingBranches[id]?.commit = message["commit"] as? String
             workingBranches[id]?.loaded = true
+        case "voice.workspace.result":
+            let files = (message["files"] as? [String] ?? []).filter { !$0.isEmpty }
+            let branches = (message["branches"] as? [String] ?? []).filter { !$0.isEmpty }
+            let pm = message["packageManager"] as? String
+            let ctx = OrbisVoiceWorkspaceContext(files: files, branches: branches, packageManager: pm)
+            if let rid = message["runtimeId"] as? String, !rid.isEmpty {
+                voiceWorkspaceByRuntime[rid] = ctx
+            } else {
+                aggregatedVoiceWorkspace = ctx
+            }
         case "session.browse.result":
             guard var current = browse, current.loading, message["requestId"] as? String == current.requestId,
                   let path = message["path"] as? String, let rows = message["entries"] as? [[String: Any]] else { return }

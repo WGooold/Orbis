@@ -1384,8 +1384,20 @@ internal fun RemoteDesktopScreen(
         voiceUndoReceipt = null
         inlineBanner = null
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val wsContext = state.selectedRuntimeId?.let { state.voiceWorkspaceContexts[it] }
+            ?: state.aggregateVoiceWorkspaceContext
+        val extraHints = buildList {
+            state.runtimes.values.forEach { rt ->
+                if (rt.cwd.isNotBlank()) add(rt.cwd)
+            }
+            state.workingBranches.values.forEach { wb ->
+                wb.branch?.takeIf(String::isNotBlank)?.let(::add)
+            }
+        }
         voiceController.start(
             mode = mode,
+            workspaceContext = wsContext,
+            extraHints = extraHints,
             onAudioDuckingChanged = { active -> controller?.setVoiceCaptureDucking(active) },
             onCommit = handleVoiceCommit,
         )
@@ -2207,6 +2219,7 @@ internal fun RemoteDesktopScreen(
                             captureMode = voiceController.captureMode,
                             holdIntent = voiceController.holdIntent,
                             language = voiceController.language,
+                            audioLevel = voiceController.audioLevel,
                             liveText = voiceController.liveDisplayText,
                             receipt = voiceUndoReceipt,
                             onCycleLanguage = {
@@ -2396,6 +2409,7 @@ internal fun RemoteDesktopScreen(
                                     captureMode = voiceController.captureMode,
                                     holdIntent = voiceController.holdIntent,
                                     language = voiceController.language,
+                                    audioLevel = voiceController.audioLevel,
                                     liveText = voiceController.liveDisplayText,
                                     receipt = voiceUndoReceipt,
                                     onCycleLanguage = {
@@ -7947,6 +7961,7 @@ private fun RemoteDesktopVoiceFloatingCapsule(
     captureMode: RemoteDesktopVoiceCaptureMode,
     holdIntent: RemoteDesktopVoiceCommitIntent,
     language: OrbisVoiceLanguage,
+    audioLevel: Float = 0f,
     liveText: String,
     receipt: RemoteDesktopVoiceUndoReceipt?,
     onCycleLanguage: () -> Unit = {},
@@ -7963,86 +7978,78 @@ private fun RemoteDesktopVoiceFloatingCapsule(
     val active = phase != VoiceCapturePhase.Idle
     if (!active && receipt == null) return
 
-    Row(
-        modifier = Modifier
-            .widthIn(max = 560.dp)
-            .shadow(10.dp, RoundedCornerShape(18.dp))
-            .clip(RoundedCornerShape(18.dp))
-            .background(RemoteDesktopTokens.HudDockFill)
-            .border(0.9.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(18.dp))
-            .padding(horizontal = 11.dp, vertical = 7.dp)
-            .testTag(if (active) "remote-desktop-voice-capsule" else "remote-desktop-voice-receipt"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        if (active) {
-            val dotColor = when {
-                phase == VoiceCapturePhase.Finishing -> MaterialTheme.colorScheme.primary
-                holdIntent == RemoteDesktopVoiceCommitIntent.Cancel -> MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
-                else -> Color(0xFFEF4444)
-            }
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(dotColor),
-            )
+    val isHandsFreeActive = active && captureMode == RemoteDesktopVoiceCaptureMode.HandsFree
+    val cornerRadius = if (isHandsFreeActive) 20.dp else 18.dp
+    val indicatorColor = when {
+        phase == VoiceCapturePhase.Finishing -> MaterialTheme.colorScheme.primary
+        holdIntent == RemoteDesktopVoiceCommitIntent.Cancel -> MaterialTheme.colorScheme.error.copy(alpha = 0.72f)
+        else -> Color(0xFFEF4444)
+    }
 
-            VoiceCapsuleActionChip(
-                label = language.badge,
-                tag = "remote-desktop-voice-lang",
-                contentDescription = L10n.tr(language.accessibilityKey),
-                onClick = if (captureMode == RemoteDesktopVoiceCaptureMode.HandsFree && phase == VoiceCapturePhase.Listening) {
-                    onCycleLanguage
+    if (isHandsFreeActive) {
+        Column(
+            modifier = Modifier
+                .widthIn(min = 260.dp, max = 520.dp)
+                .shadow(12.dp, RoundedCornerShape(cornerRadius))
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(RemoteDesktopTokens.HudDockFill)
+                .border(0.9.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(cornerRadius))
+                .padding(horizontal = 13.dp, vertical = 9.dp)
+                .testTag("remote-desktop-voice-capsule"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+            ) {
+                if (phase == VoiceCapturePhase.Listening) {
+                    OrbisVoiceWaveformBars(level = audioLevel, color = indicatorColor)
                 } else {
-                    null
-                },
-            )
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(indicatorColor),
+                    )
+                }
+                Text(
+                    text = when {
+                        liveText.isNotEmpty() -> liveText
+                        phase == VoiceCapturePhase.Finishing -> L10n.tr("正在整理语音")
+                        else -> L10n.tr("正在听")
+                    },
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontWeight = if (liveText.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+                    ),
+                    color = if (liveText.isNotEmpty()) RemoteDesktopTokens.HudOnDark else RemoteDesktopTokens.HudOnDarkMuted,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
 
-            Text(
-                text = when {
-                    liveText.isNotEmpty() -> liveText
-                    phase == VoiceCapturePhase.Finishing -> L10n.tr("正在整理语音")
-                    else -> L10n.tr("聆听中…")
-                },
-                modifier = Modifier.weight(1f, fill = false),
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontWeight = if (liveText.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
-                ),
-                color = if (liveText.isNotEmpty()) RemoteDesktopTokens.HudOnDark else RemoteDesktopTokens.HudOnDarkMuted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            if (captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    if (holdIntent == RemoteDesktopVoiceCommitIntent.Cancel) {
-                        VoiceCapsuleActionChip(
-                            label = L10n.tr("松手取消"),
-                            highlighted = true,
-                            danger = true,
-                            onClick = null,
-                        )
-                    } else {
-                        Text(
-                            text = L10n.tr("滑开取消"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = RemoteDesktopTokens.HudOnDarkMuted,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                        VoiceCapsuleActionChip(
-                            label = L10n.tr("松手上屏"),
-                            highlighted = true,
-                            accent = true,
-                            onClick = null,
-                        )
-                    }
+                    VoiceCapsuleActionChip(
+                        label = language.badge,
+                        tag = "remote-desktop-voice-lang",
+                        contentDescription = L10n.tr(language.accessibilityKey),
+                        onClick = if (phase == VoiceCapturePhase.Listening) onCycleLanguage else null,
+                    )
+                    VoiceCapsuleBackspaceChip(
+                        tag = "remote-desktop-voice-backspace",
+                        onPressStart = onHandsFreeBackspaceStart,
+                        onStep = onHandsFreeBackspaceStep,
+                    )
                 }
-            } else {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -8072,10 +8079,76 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                         contentDescription = L10n.tr("发送并回车"),
                         onClick = { onHandsFreeCommit(RemoteDesktopVoiceCommitIntent.InjectAndEnter) },
                     )
-                    VoiceCapsuleBackspaceChip(
-                        tag = "remote-desktop-voice-backspace",
-                        onPressStart = onHandsFreeBackspaceStart,
-                        onStep = onHandsFreeBackspaceStep,
+                }
+            }
+        }
+        return
+    }
+
+    Row(
+        modifier = Modifier
+            .widthIn(max = 560.dp)
+            .shadow(10.dp, RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(18.dp))
+            .background(RemoteDesktopTokens.HudDockFill)
+            .border(0.9.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(18.dp))
+            .padding(horizontal = 11.dp, vertical = 7.dp)
+            .testTag(if (active) "remote-desktop-voice-capsule" else "remote-desktop-voice-receipt"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (active) {
+            if (phase == VoiceCapturePhase.Listening) {
+                OrbisVoiceWaveformBars(level = audioLevel, color = indicatorColor)
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(indicatorColor),
+                )
+            }
+
+            Text(
+                text = when {
+                    liveText.isNotEmpty() -> liveText
+                    phase == VoiceCapturePhase.Finishing -> L10n.tr("正在整理语音")
+                    holdIntent == RemoteDesktopVoiceCommitIntent.Cancel -> L10n.tr("本次语音将丢弃")
+                    else -> L10n.tr("正在听")
+                },
+                modifier = Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontWeight = if (liveText.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
+                ),
+                color = if (liveText.isNotEmpty()) RemoteDesktopTokens.HudOnDark else RemoteDesktopTokens.HudOnDarkMuted,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (holdIntent == RemoteDesktopVoiceCommitIntent.Cancel) {
+                    VoiceCapsuleActionChip(
+                        label = L10n.tr("松手取消"),
+                        highlighted = true,
+                        danger = true,
+                        onClick = null,
+                    )
+                } else {
+                    Text(
+                        text = L10n.tr("滑开取消"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = RemoteDesktopTokens.HudOnDarkMuted,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                    VoiceCapsuleActionChip(
+                        label = L10n.tr("松手上屏"),
+                        highlighted = true,
+                        accent = true,
+                        onClick = null,
                     )
                 }
             }

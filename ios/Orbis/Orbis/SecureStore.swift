@@ -84,6 +84,21 @@ final class SecureStore: SecureStorage {
         _ = SecItemDelete(query as CFDictionary)
     }
 
+    func cloudVoiceCredentials() throws -> OrbisCloudVoiceStoredCredentials? {
+        guard let data = try read(service: "orbis.cloudVoiceAPI.v1") else { return nil }
+        return try JSONDecoder().decode(OrbisCloudVoiceStoredCredentials.self, from: data)
+    }
+
+    func saveCloudVoiceCredentials(_ credentials: OrbisCloudVoiceStoredCredentials) throws {
+        try save(JSONEncoder().encode(credentials), service: "orbis.cloudVoiceAPI.v1")
+    }
+
+    func clearCloudVoiceCredentials() {
+        let service = namespace + "orbis.cloudVoiceAPI.v1"
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: service]
+        _ = SecItemDelete(query as CFDictionary)
+    }
+
     private func save(_ data: Data, service: String) throws {
         let service = namespace + service
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: service]

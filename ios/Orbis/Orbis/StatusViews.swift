@@ -13,6 +13,8 @@ struct ConnectionStatusView: View {
     @EnvironmentObject private var overlay: OrbisOverlay
     @State private var connectionOpen = false
     @State private var languageOpen = false
+    @State private var voiceInputOpen = false
+    @State private var voiceInputSummary = OrbisCloudVoiceSettingsSheet.currentStatusSummary()
     @State private var relayTelemetryEnabled = false
     @State private var relayTelemetryAvailable = false
     @State private var relayTelemetryBusy = false
@@ -112,6 +114,13 @@ struct ConnectionStatusView: View {
                             .toggleStyle(NeuCompactToggleStyle(label: showToolOutputTitle))
                             .accessibilityIdentifier("settings-show-tool-output")
                         }.frame(minHeight: 48).padding(.vertical, 4)
+                        settingsRowDivider(palette)
+                        settingsListRow(
+                            title: L10n.tr("语音输入"),
+                            value: voiceInputSummary,
+                            palette: palette,
+                            identifier: "settings-voice-input"
+                        ) { voiceInputOpen = true }
                     }
                     StatusSection(title: L10n.tr("语言"), verticalPadding: 8) {
                         let languageValue: String = switch AppLocalization.shared.preference {
@@ -139,6 +148,13 @@ struct ConnectionStatusView: View {
                     Spacer(minLength: 0)
                 }.padding(16).orbisSheet([.medium])
             }
+            .orbisBottomSheet(isPresented: $voiceInputOpen) {
+                OrbisCloudVoiceSettingsSheet(
+                    onSaved: { voiceInputSummary = OrbisCloudVoiceSettingsSheet.currentStatusSummary() },
+                    onClose: { voiceInputOpen = false }
+                ).orbisSheet([.medium, .large])
+            }
+            .onAppear { voiceInputSummary = OrbisCloudVoiceSettingsSheet.currentStatusSummary() }
             .task(id: "\(store.selectedHost?.hostId ?? "")|\(store.connection.rawValue)") { await loadRelayTelemetryConsent() }
 
     }
@@ -341,6 +357,252 @@ struct ConnectionStatusView: View {
         let title = choice == .system ? L10n.tr("跟随系统") : choice == .chinese ? "简体中文" : "English"
         return OrbisChoiceRow(title: title, subtitle: "", selected: selected) { AppLocalization.shared.select(choice) }
             .accessibilityIdentifier("language-\(choice.rawValue)")
+    }
+}
+
+struct OrbisCloudVoiceSettingsSheet: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var appearance
+    let onSaved: () -> Void
+    let onClose: () -> Void
+
+    @State private var config: OrbisCloudVoiceConfig
+    @State private var existingApiKey: String
+    @State private var apiKeyDraft: String = ""
+    @State private var statusError: String?
+
+    init(onSaved: @escaping () -> Void, onClose: @escaping () -> Void) {
+        self.onSaved = onSaved
+        self.onClose = onClose
+        let stored = try? SecureStore.shared.cloudVoiceCredentials()
+        _config = State(initialValue: stored?.config ?? OrbisCloudVoiceConfig())
+        _existingApiKey = State(initialValue: stored?.apiKey ?? "")
+    }
+
+    static func currentStatusSummary() -> String {
+        guard let stored = try? SecureStore.shared.cloudVoiceCredentials(),
+              stored.config.isUsable,
+              !stored.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return L10n.tr("系统免费识别")
+        }
+        switch stored.config.preset {
+        case .siliconFlow: return "SiliconFlow"
+        case .groq: return "Groq"
+        case .openAI: return "OpenAI"
+        case .custom: return L10n.tr("自定义云语音")
+        }
+    }
+
+    var body: some View {
+        let palette = OrbisPalette(scheme, appearance: OrbisAppearance(rawValue: appearance) ?? .mist)
+        let resolvedKey = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? existingApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            : apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(spacing: 16) {
+            OrbisPageHeader(title: L10n.tr("语音输入"), closes: true, back: onClose) { EmptyView() }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(L10n.tr("默认采用系统语音识别与工作区代码词对齐（零费用、零本地模型体积）。自定义云语音使用独立密钥，绝不复用对话 Agent 凭据。"))
+                        .font(.orbisLabel())
+                        .foregroundStyle(palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    OrbisChoiceRow(
+                        title: L10n.tr("系统免费识别"),
+                        subtitle: L10n.tr("本机或系统引擎 + 工作区文件名与分支自动对齐"),
+                        selected: !config.enabled
+                    ) {
+                        config.enabled = false
+                        statusError = nil
+                    }
+                    .accessibilityIdentifier("voice-settings-mode-system")
+
+                    OrbisChoiceRow(
+                        title: L10n.tr("自定义云语音 API"),
+                        subtitle: L10n.tr("使用独立 BYOK 云端语音识别与口误改口消解"),
+                        selected: config.enabled
+                    ) {
+                        config.enabled = true
+                        statusError = nil
+                    }
+                    .accessibilityIdentifier("voice-settings-mode-cloud")
+
+                    if config.enabled {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(L10n.tr("服务预设"))
+                                .font(.orbisLabel(.semibold))
+                                .foregroundStyle(palette.secondary)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach(OrbisCloudVoicePreset.allCases, id: \.rawValue) { preset in
+                                        let selected = config.preset == preset
+                                        OrbisMotionButton {
+                                            config.applyPreset(preset)
+                                            statusError = nil
+                                        } label: {
+                                            Text(L10n.tr(preset.displayName))
+                                                .font(.orbisLabel(selected ? .semibold : .regular))
+                                                .foregroundStyle(selected ? palette.accent : palette.text)
+                                                .padding(.horizontal, 12)
+                                                .frame(minHeight: 36)
+                                        }
+                                        .buttonStyle(NeuButtonStyle(selected: selected, radius: 14))
+                                        .accessibilityIdentifier("voice-settings-preset-\(preset.rawValue)")
+                                    }
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(L10n.tr("接口地址 (Base URL)"))
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(palette.secondary)
+                                TextField("api.siliconflow.cn/v1", text: $config.baseURL)
+                                    .font(.orbisBody())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 42)
+                                    .neuSurface(inset: true, radius: 12, intensity: 0.35, concentric: false)
+                                    .accessibilityIdentifier("voice-settings-base-url")
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(L10n.tr("语音模型 (ASR Model)"))
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(palette.secondary)
+                                TextField("Qwen/Qwen3-ASR-1.7B", text: $config.asrModel)
+                                    .font(.orbisBody())
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 42)
+                                    .neuSurface(inset: true, radius: 12, intensity: 0.35, concentric: false)
+                                    .accessibilityIdentifier("voice-settings-asr-model")
+                            }
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("API Key")
+                                        .font(.orbisCaption())
+                                        .foregroundStyle(palette.secondary)
+                                    Spacer()
+                                    if !existingApiKey.isEmpty {
+                                        Button {
+                                            SecureStore.shared.clearCloudVoiceCredentials()
+                                            existingApiKey = ""
+                                            apiKeyDraft = ""
+                                            config.enabled = false
+                                            onSaved()
+                                        } label: {
+                                            Text(L10n.tr("清除已存密钥"))
+                                                .font(.orbisCaption())
+                                                .foregroundStyle(palette.error)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityIdentifier("voice-settings-clear-key")
+                                    }
+                                }
+                                SecureField(
+                                    existingApiKey.isEmpty ? L10n.tr("输入独立云语音 API Key") : L10n.tr("已保存（留空保持不变）"),
+                                    text: $apiKeyDraft
+                                )
+                                .font(.orbisBody())
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 42)
+                                .neuSurface(inset: true, radius: 12, intensity: 0.35, concentric: false)
+                                .accessibilityIdentifier("voice-settings-api-key")
+                            }
+
+                            let correctionTitle = L10n.tr("智能口误改口消解")
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(correctionTitle)
+                                        .font(.orbisBody(.semibold))
+                                        .foregroundStyle(palette.text)
+                                    Text(L10n.tr("仅在说出“不对 / 哦不是 / 算了改成”时修正前半句口误"))
+                                        .font(.orbisCaption())
+                                        .foregroundStyle(palette.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                Toggle(correctionTitle, isOn: $config.smartSelfCorrection)
+                                    .toggleStyle(NeuCompactToggleStyle(label: correctionTitle))
+                                    .accessibilityIdentifier("voice-settings-self-correction")
+                            }
+                            .padding(.top, 4)
+
+                            if config.smartSelfCorrection {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(L10n.tr("口误消解模型 (可选)"))
+                                        .font(.orbisCaption())
+                                        .foregroundStyle(palette.secondary)
+                                    TextField("Qwen/Qwen2.5-7B-Instruct", text: $config.cleanupModel)
+                                        .font(.orbisBody())
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                        .padding(.horizontal, 12)
+                                        .frame(minHeight: 42)
+                                        .neuSurface(inset: true, radius: 12, intensity: 0.35, concentric: false)
+                                        .accessibilityIdentifier("voice-settings-cleanup-model")
+                                }
+                            }
+                        }
+                        .padding(14)
+                        .neuSurface(inset: false, radius: 18, intensity: 0.45, concentric: false)
+                    }
+
+                    if let statusError, !statusError.isEmpty {
+                        Text(statusError)
+                            .font(.orbisLabel())
+                            .foregroundStyle(palette.error)
+                    }
+
+                    OrbisActionButton(title: L10n.tr("保存"), symbol: "checkmark") {
+                        saveConfiguration(resolvedKey: resolvedKey)
+                    }
+                    .accessibilityIdentifier("voice-settings-save")
+                }
+                .padding(.vertical, 4)
+            }
+        }
+        .padding(16)
+    }
+
+    private func saveConfiguration(resolvedKey: String) {
+        var normalized = config
+        normalized.baseURL = normalized.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normalized.baseURL.isEmpty && !normalized.baseURL.contains("://") {
+            normalized.baseURL = "https" + "://" + normalized.baseURL
+        }
+        normalized.asrModel = normalized.asrModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.cleanupModel = normalized.cleanupModel.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if normalized.enabled {
+            guard !normalized.baseURL.isEmpty,
+                  OrbisCloudVoiceClient.resolveEndpointURL(base: normalized.baseURL, suffix: "/audio/transcriptions") != nil else {
+                statusError = L10n.tr("请填写有效的 HTTPS 接口地址")
+                return
+            }
+            guard !normalized.asrModel.isEmpty else {
+                statusError = L10n.tr("请填写语音模型名称")
+                return
+            }
+            guard !resolvedKey.isEmpty else {
+                statusError = L10n.tr("请填写独立云语音 API Key")
+                return
+            }
+        }
+        do {
+            try SecureStore.shared.saveCloudVoiceCredentials(
+                OrbisCloudVoiceStoredCredentials(config: normalized, apiKey: resolvedKey)
+            )
+            statusError = nil
+            onSaved()
+            onClose()
+        } catch {
+            statusError = error.localizedDescription
+        }
     }
 }
 

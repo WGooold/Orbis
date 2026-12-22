@@ -510,6 +510,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
         // take the state-writer/encryption locks; keep that work away from IME/layout.
         val connection = active() ?: return@withContext
         connection.reconcileHostModel()
+        connection.refreshVoiceWorkspaceContext()
         connection.state.value.runtimes.keys.forEach { connection.refreshAgentModel(it) }
     }
 
@@ -520,6 +521,7 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
             connection.syncNotifications(runtimeId)
             connection.reconcileRuntime(runtimeId)
             connection.refreshWorkingBranch(runtimeId)
+            connection.refreshVoiceWorkspaceContext(runtimeId)
         }
     }
 
@@ -650,6 +652,8 @@ class RemoteViewModel(application: Application) : AndroidViewModel(application) 
     fun selectRuntime(runtimeId: String?) = active()?.selectRuntime(runtimeId)
 
     fun refreshWorkingBranch(runtimeId: String) = active()?.refreshWorkingBranch(runtimeId)
+
+    fun refreshVoiceWorkspaceContext(runtimeId: String? = null) = active()?.refreshVoiceWorkspaceContext(runtimeId)
 
     fun refreshRuntime(runtimeId: String? = null, explicitRetry: Boolean = false): Boolean {
         val connection = active() ?: return false

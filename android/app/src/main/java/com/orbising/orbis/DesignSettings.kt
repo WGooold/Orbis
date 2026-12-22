@@ -3,6 +3,7 @@ package com.orbising.orbis
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
@@ -47,6 +49,8 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
     var telemetryBusy by remember(state.hostId) { mutableStateOf(false) }
     val telemetryScope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
+    var voiceInputOpen by rememberSaveable { mutableStateOf(false) }
+    var voiceInputSummary by remember { mutableStateOf(OrbisCloudVoiceStore.currentStatusSummary(context)) }
     LaunchedEffect(model, state.hostId, state.connection) {
         if (model == null || !model.hasActiveRelayPairing()) {
             telemetryStatus = L10n.tr("配对 Relay 后可设置")
@@ -223,6 +227,13 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
                         modifier = Modifier.testTag("settings-show-tool-output").semantics { contentDescription = showToolOutputTitle },
                     )
                 }
+                SettingsRowDivider()
+                SettingsRow(
+                    title = L10n.tr("语音输入"),
+                    tag = "settings-voice-input",
+                    value = voiceInputSummary,
+                    onClick = { voiceInputOpen = true },
+                )
             }
 
             SettingsListGroup(L10n.tr("语言"), tag = "settings-language-group") {
@@ -308,6 +319,272 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
             val label = when (choice) { AppLanguage.System -> L10n.tr("跟随手机"); AppLanguage.Chinese -> "简体中文"; AppLanguage.English -> "English" }
             ChoiceRow(label, "", AppLocalization.preference == choice, "language-${choice.key}", dismissOnSelect = true) {
                 AppLocalization.select(choice); languageOpen = false
+            }
+        }
+    }
+    if (voiceInputOpen) {
+        OrbisCloudVoiceSettingsSheet(
+            onSaved = { voiceInputSummary = OrbisCloudVoiceStore.currentStatusSummary(context) },
+            onDismiss = { voiceInputOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun OrbisCloudVoiceSettingsSheet(
+    onSaved: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val initialStored = remember { OrbisCloudVoiceStore.load(context) }
+    var config by remember { mutableStateOf(initialStored?.config ?: OrbisCloudVoiceConfig()) }
+    var existingApiKey by remember { mutableStateOf(initialStored?.apiKey.orEmpty()) }
+    var apiKeyDraft by remember { mutableStateOf("") }
+    var statusError by remember { mutableStateOf<String?>(null) }
+
+    OrbisChoiceSheet(title = L10n.tr("语音输入"), onDismiss = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = L10n.tr("默认采用系统语音识别与工作区代码词对齐（零费用、零本地模型体积）。自定义云语音使用独立密钥，绝不复用对话 Agent 凭据。"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            ChoiceRow(
+                title = L10n.tr("系统免费识别"),
+                sub = L10n.tr("本机或系统引擎 + 工作区文件名与分支自动对齐"),
+                selected = !config.enabled,
+                tag = "voice-settings-mode-system",
+            ) {
+                config = config.copy(enabled = false)
+                statusError = null
+            }
+
+            ChoiceRow(
+                title = L10n.tr("自定义云语音 API"),
+                sub = L10n.tr("使用独立 BYOK 云端语音识别与口误改口消解"),
+                selected = config.enabled,
+                tag = "voice-settings-mode-cloud",
+            ) {
+                config = config.copy(enabled = true)
+                statusError = null
+            }
+
+            if (config.enabled) {
+                NeumorphSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    shadowScale = 0.45f,
+                    contentPadding = 14.dp,
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = L10n.tr("服务预设"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            OrbisCloudVoicePreset.entries.forEach { preset ->
+                                val selected = config.preset == preset
+                                NeumorphSurface(
+                                    modifier = Modifier.testTag("voice-settings-preset-${preset.storageId}"),
+                                    shape = RoundedCornerShape(14.dp),
+                                    style = if (selected) NeumorphStyle.Pressed else NeumorphStyle.Raised,
+                                    shadowScale = 0.35f,
+                                    onClick = {
+                                        config = config.withPreset(preset)
+                                        statusError = null
+                                    },
+                                ) {
+                                    Text(
+                                        text = L10n.tr(preset.displayName),
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        ),
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+
+                        NeumorphTextField(
+                            value = config.baseUrl,
+                            onValueChange = { config = config.copy(baseUrl = it) },
+                            modifier = Modifier.fillMaxWidth().testTag("voice-settings-base-url"),
+                            label = { Text(L10n.tr("接口地址 (Base URL)")) },
+                            placeholder = { Text("api.siliconflow.cn/v1") },
+                            singleLine = true,
+                        )
+
+                        NeumorphTextField(
+                            value = config.asrModel,
+                            onValueChange = { config = config.copy(asrModel = it) },
+                            modifier = Modifier.fillMaxWidth().testTag("voice-settings-asr-model"),
+                            label = { Text(L10n.tr("语音模型 (ASR Model)")) },
+                            placeholder = { Text("Qwen/Qwen3-ASR-1.7B") },
+                            singleLine = true,
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "API Key",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (existingApiKey.isNotEmpty()) {
+                                TextButton(
+                                    onClick = {
+                                        OrbisCloudVoiceStore.clear(context)
+                                        existingApiKey = ""
+                                        apiKeyDraft = ""
+                                        config = config.copy(enabled = false)
+                                        onSaved()
+                                    },
+                                    modifier = Modifier.testTag("voice-settings-clear-key"),
+                                ) {
+                                    Text(
+                                        text = L10n.tr("清除已存密钥"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        }
+
+                        NeumorphTextField(
+                            value = apiKeyDraft,
+                            onValueChange = { apiKeyDraft = it },
+                            modifier = Modifier.fillMaxWidth().testTag("voice-settings-api-key"),
+                            placeholder = {
+                                Text(
+                                    if (existingApiKey.isEmpty()) L10n.tr("输入独立云语音 API Key")
+                                    else L10n.tr("已保存（留空保持不变）"),
+                                )
+                            },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                        )
+
+                        val correctionTitle = L10n.tr("智能口误改口消解")
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(correctionTitle, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                                Text(
+                                    text = L10n.tr("仅在说出“不对 / 哦不是 / 算了改成”时修正前半句口误"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            NeumorphSwitch(
+                                checked = config.smartSelfCorrection,
+                                onCheckedChange = { config = config.copy(smartSelfCorrection = it) },
+                                modifier = Modifier.testTag("voice-settings-self-correction"),
+                            )
+                        }
+
+                        if (config.smartSelfCorrection) {
+                            NeumorphTextField(
+                                value = config.cleanupModel,
+                                onValueChange = { config = config.copy(cleanupModel = it) },
+                                modifier = Modifier.fillMaxWidth().testTag("voice-settings-cleanup-model"),
+                                label = { Text(L10n.tr("口误消解模型 (可选)")) },
+                                placeholder = { Text("Qwen/Qwen2.5-7B-Instruct") },
+                                singleLine = true,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (!statusError.isNullOrEmpty()) {
+                Text(
+                    text = statusError!!,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            NeumorphSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 52.dp)
+                    .testTag("voice-settings-save"),
+                shape = RoundedCornerShape(16.dp),
+                onClick = {
+                    val resolvedKey = apiKeyDraft.trim().ifEmpty { existingApiKey.trim() }
+                    var baseUrl = config.baseUrl.trim()
+                    if (baseUrl.isNotEmpty() && !baseUrl.contains("://")) {
+                        baseUrl = "https" + "://" + baseUrl
+                    }
+                    val normalized = config.copy(
+                        baseUrl = baseUrl,
+                        asrModel = config.asrModel.trim(),
+                        cleanupModel = config.cleanupModel.trim(),
+                    )
+                    if (normalized.enabled) {
+                        if (normalized.baseUrl.isEmpty() ||
+                            OrbisCloudVoiceClient.resolveEndpointUrl(normalized.baseUrl, "/audio/transcriptions") == null
+                        ) {
+                            statusError = L10n.tr("请填写有效的 HTTPS 接口地址")
+                            return@NeumorphSurface
+                        }
+                        if (normalized.asrModel.isEmpty()) {
+                            statusError = L10n.tr("请填写语音模型名称")
+                            return@NeumorphSurface
+                        }
+                        if (resolvedKey.isEmpty()) {
+                            statusError = L10n.tr("请填写独立云语音 API Key")
+                            return@NeumorphSurface
+                        }
+                    }
+                    runCatching {
+                        OrbisCloudVoiceStore.save(
+                            context,
+                            OrbisCloudVoiceStoredCredentials(config = normalized, apiKey = resolvedKey),
+                        )
+                    }.onSuccess {
+                        statusError = null
+                        onSaved()
+                        onDismiss()
+                    }.onFailure { err ->
+                        statusError = err.message ?: L10n.tr("无法保存安全凭据，请解锁设备后重试。")
+                    }
+                },
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = L10n.tr("保存"),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
         }
     }

@@ -219,6 +219,7 @@ import { isNativeProviderKind } from "./provider-native.js";
 import { OPENCLAW_PREFIX } from "./openclaw-history.js";
 import { describeError } from "./describe-error.js";
 import { parseGitBranchRequest, readGitBranch, type GitBranchRequest } from "./git-branch.js";
+import { aggregateVoiceWorkspaceContexts, parseVoiceWorkspaceRequest, readVoiceWorkspaceContext, type VoiceWorkspaceRequest } from "./voice-workspace.js";
 import { DeviceLink, type ActivePathChange, type PathSink } from "./device-link.js";
 import { outboundQueueAdmissionRecord, outboundQueueDiagnosticRecords, outboundQueueSource } from "./outbound-queue-diagnostics.js";
 import { DEFAULT_LAN_PORT, HostLanServer, localLanEndpoints, parseLanDiscoveryRequest, type LanDiscoveryRequest } from "./lan-server.js";
@@ -6377,6 +6378,12 @@ export class HostService {
       });
       return;
     }
+    if (message.type === "voice.workspace.request") {
+      void this.#handleVoiceWorkspaceRequest(deviceId, message).catch((error: unknown) => {
+        this.#options.onDeviceError?.(deviceId, error);
+      });
+      return;
+    }
     if (message.type === "host.lan.request") {
       // Refresh addresses for already-paired phones and DHCP changes, only after E2E authentication.
       // Pairing-only processes do not advertise a listener they haven't started.
@@ -6828,6 +6835,30 @@ export class HostService {
       sessionId: runtime.sessionId ?? null,
       cwd: runtime.cwd,
       ...identity,
+    }, "ctl");
+  }
+
+  /** ADR-0124: return sanitized active filenames, git branches, and package manager for voice symbol alignment. */
+  async #handleVoiceWorkspaceRequest(deviceId: string, request: VoiceWorkspaceRequest): Promise<void> {
+    const runtimes = this.#runtimesSnapshot().filter((entry) => !entry.runtimeId.startsWith(OPENCLAW_PREFIX));
+    if (request.runtimeId !== undefined) {
+      const target = runtimes.find((entry) => entry.runtimeId === request.runtimeId);
+      const context = target ? await readVoiceWorkspaceContext(target.cwd) : { files: [], branches: [], packageManager: null };
+      this.#sendJsonToDevice(deviceId, {
+        type: "voice.workspace.result",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: request.requestId,
+        runtimeId: request.runtimeId,
+        ...context,
+      }, "ctl");
+      return;
+    }
+    const context = await aggregateVoiceWorkspaceContexts(runtimes.map((entry) => entry.cwd));
+    this.#sendJsonToDevice(deviceId, {
+      type: "voice.workspace.result",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: request.requestId,
+      ...context,
     }, "ctl");
   }
 
@@ -8845,7 +8876,7 @@ function parseRetiredVoiceCleanupRequest(value: unknown): RetiredVoiceCleanupReq
     : undefined;
 }
 
-function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | ProviderRequest | RetiredVoiceCleanupRequest | undefined {
+function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryRequest | GitBranchRequest | VoiceWorkspaceRequest | ProviderRequest | RetiredVoiceCleanupRequest | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(payload.toString("utf8")) as unknown;
@@ -8854,5 +8885,5 @@ function parseDevicePayload(payload: Buffer): DeviceE2ePayload | LanDiscoveryReq
   }
   const result = DeviceE2ePayloadSchema.safeParse(parsed);
   if (result.success) return result.data;
-  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseProviderRequest(parsed) ?? parseRetiredVoiceCleanupRequest(parsed);
+  return parseLanDiscoveryRequest(parsed) ?? parseGitBranchRequest(parsed) ?? parseVoiceWorkspaceRequest(parsed) ?? parseProviderRequest(parsed) ?? parseRetiredVoiceCleanupRequest(parsed);
 }

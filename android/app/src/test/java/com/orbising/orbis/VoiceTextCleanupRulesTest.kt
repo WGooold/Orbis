@@ -150,4 +150,65 @@ class VoiceTextCleanupRulesTest {
         val submitted = RemoteDesktopVoiceUndoReceipt.create("pwd", enterAppended = true)!!
         assertEquals(submitted, submitted.applyingManualBackspace())
     }
+
+    @Test fun workspaceAlignerMatchesActiveCodeFilesFuzzyBranchesAndPackageManager() {
+        val ctx = OrbisVoiceWorkspaceContext(
+            files = listOf("VoiceInputController.kt", "host-service.ts", "ChatComposerView.swift"),
+            branches = listOf("feat/voice-pipeline", "fix/relay-reconnect"),
+            packageManager = "pnpm",
+        )
+        val out = VoiceWorkspaceAligner.align(
+            "<|zh|>那个，嗯，请检查 voice input controller 点 kt 和 host 横杠 service 点 ts，切到 feat 斜杠 voice down pipeline 分支跑一下 npm test 监听 八零八零",
+            ctx,
+        )
+        org.junit.Assert.assertTrue(out.changed)
+        assertEquals(
+            "请检查 VoiceInputController.kt 和 host-service.ts，切到 feat/voice-pipeline 分支跑一下 pnpm test 监听 8080",
+            out.text,
+        )
+        org.junit.Assert.assertTrue(VoiceWorkspaceAligner.containsSelfCorrection("打开 StatusViews，呃不对，打开 DesignSettings"))
+        org.junit.Assert.assertFalse(VoiceWorkspaceAligner.containsSelfCorrection("查看当前 git worktree 状态"))
+    }
+
+    @Test fun cursorAnchoredVoiceDictationDraftSplicesInlineWithSmartBoundaries() {
+        val base = "请检查  的实现"
+        var draft = VoiceDictationDraft(original = base, cursorUtf16 = 4)
+        draft = draft.updating("VoiceInputController.kt")
+        assertEquals("请检查 VoiceInputController.kt 的实现", draft.text)
+        assertEquals(4 + "VoiceInputController.kt".length, draft.cursorAfterTranscript)
+
+        var asciiDraft = VoiceDictationDraft(original = "run status", cursorUtf16 = 3)
+        asciiDraft = asciiDraft.updating("git")
+        assertEquals("run git status", asciiDraft.text)
+        assertEquals("run git".length, asciiDraft.cursorAfterTranscript)
+
+        // Empty update never clobbers the last valid partial
+        assertEquals("run git status", asciiDraft.updating("   ").text)
+    }
+
+    @Test fun wavEncoderProducesValidRiffHeaderAndCloudPresetEndpointsEnforceHttps() {
+        val samples = shortArrayOf(0, 1200, -1200, 32767, -32768)
+        val wav = OrbisVoiceWavEncoder.encode16kMonoPcm(samples)
+        assertEquals(44 + samples.size * 2, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVEfmt ", String(wav, 8, 8, Charsets.US_ASCII))
+        assertEquals("data", String(wav, 36, 4, Charsets.US_ASCII))
+
+        val cfg = OrbisCloudVoiceConfig(enabled = true).withPreset(OrbisCloudVoicePreset.Groq)
+        org.junit.Assert.assertTrue(cfg.isUsable)
+        assertEquals("whisper-large-v3-turbo", cfg.asrModel)
+        org.junit.Assert.assertNotNull(
+            OrbisCloudVoiceClient.resolveEndpointUrl(cfg.baseUrl, "/audio/transcriptions"),
+        )
+        org.junit.Assert.assertNull(
+            OrbisCloudVoiceClient.resolveEndpointUrl("http" + "://insecure.example.com/v1", "/audio/transcriptions"),
+        )
+        org.junit.Assert.assertNotNull(
+            OrbisCloudVoiceClient.resolveEndpointUrl("http" + "://127.0.0.1:18960/v1", "/audio/transcriptions"),
+        )
+
+        assertEquals(0f, normalizeVoiceRmsLevel(-60f), 0.001f)
+        assertEquals(1f, normalizeVoiceRmsLevel(-5f), 0.001f)
+        org.junit.Assert.assertTrue(smoothVoiceAudioLevel(0f, 1f) in 0.5f..0.55f)
+    }
 }

@@ -55,6 +55,7 @@ internal val CONNECTION_OWNED_REPLIES = setOf(
     "host.desktop.state", "host.desktop.ended", "host.desktop.cursor", "host.desktop.clipboard.result",
     "host.shared_workspace.roots.result", "host.shared_workspace.list.result", "host.shared_workspace.read_file.result",
     "host.bot.snapshot", "host.bot.result",
+    "voice.workspace.result",
 )
 
 @Serializable
@@ -576,6 +577,8 @@ data class RemoteState(
     /** In-memory complete cards survive refresh/reconnect; never restored from disk history. */
     val homeSnapshot: List<HomeRuntimeCard>? = null,
     val workingBranches: Map<String, WorkingBranch> = emptyMap(),
+    val voiceWorkspaceContexts: Map<String, OrbisVoiceWorkspaceContext> = emptyMap(),
+    val aggregateVoiceWorkspaceContext: OrbisVoiceWorkspaceContext = OrbisVoiceWorkspaceContext.Empty,
     /** Last known session identity survives a transient runtime.offline event. */
     val knownRuntimeSessions: Map<String, String?> = emptyMap(),
     val conversations: Map<String, RuntimeConversation> = emptyMap(),
@@ -2683,6 +2686,7 @@ class RelayReducer(
                         follow = false, error = L10n.tr("会话已离线，仅显示已缓存内容")) else it },
                     runtimes = state.runtimes - runtimeId,
                     workingBranches = state.workingBranches - runtimeId,
+                    voiceWorkspaceContexts = state.voiceWorkspaceContexts - runtimeId,
                     selectedRuntimeId = state.selectedRuntimeId.takeUnless { it == runtimeId },
                     selectedOfflineSessionId = state.selectedOfflineSessionId,
                     pendingCommands = state.pendingCommands.filterValues { it != runtimeId },

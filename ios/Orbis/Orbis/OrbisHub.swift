@@ -378,6 +378,12 @@ final class OrbisStore: ObservableObject {
     var pendingActionIds: Set<String> { activeConnection.pendingActionIds }
     var actionFeedback: String? { activeConnection.actionFeedback }
     var workingBranches: [String: WorkingBranch] { activeConnection.workingBranches }
+    func voiceWorkspaceContext(runtimeId: String? = nil) -> OrbisVoiceWorkspaceContext {
+        activeConnection.voiceWorkspaceContext(runtimeId: runtimeId)
+    }
+    func refreshVoiceWorkspaceContext(runtimeId: String? = nil) {
+        activeConnection.refreshVoiceWorkspaceContext(runtimeId: runtimeId)
+    }
     var entryPreview: EntryPreview? { activeConnection.entryPreview }
     var historyRevision: Int { activeConnection.historyRevision }
     var interactions: [String: [InteractionRequest]] { activeConnection.interactions }
