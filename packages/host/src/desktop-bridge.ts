@@ -178,6 +178,8 @@ input.on("line", line => {
         case "provider.accounts.select": result = await runtime.selectAccount(String(p.kind), typeof p.accountId === "string" && p.accountId ? p.accountId : null); break;
         case "provider.accounts.rename": result = await runtime.renameAccount(String(p.kind), String(p.accountId ?? ""), String(p.displayName ?? "")); break;
         case "provider.accounts.remove": result = await runtime.removeAccount(String(p.kind), String(p.accountId ?? "")); break;
+        case "provider.autoSwitch.state": result = await runtime.autoSwitchState(); break;
+        case "provider.autoSwitch.update": result = await runtime.updateAutoSwitch(p); break;
         case "provider.claude.login.start": result = await runtime.startClaudeLogin(typeof p.targetId === "string" && p.targetId ? p.targetId : undefined); break;
         case "provider.open": await runtime.openProvider(String(p.kind), String(p.id), typeof p.cwd === "string" ? p.cwd : undefined); break;
         case "provider.save": result = await runtime.mutateProvider(String(p.kind), "save", p); break;

@@ -861,6 +861,57 @@ ApplicationWindow {
         for (var i = 0; i < value.length; ++i) out.push(value[i])
         return out
     }
+    function decorateAutoSwitchAccounts(kind, rows) {
+        var agentsMap = (host.autoSwitch && host.autoSwitch.agents) ? host.autoSwitch.agents : null
+        var autoState = (agentsMap && agentsMap[kind]) ? agentsMap[kind] : ({})
+        var pausedIds = toJsList(autoState.pausedAccountIds)
+        var orderIds = toJsList(autoState.accountOrder)
+        var cooldowns = autoState.cooldowns || ({})
+        var now = Date.now()
+        var rankMap = ({})
+        for (var oi = 0; oi < orderIds.length; ++oi) {
+            var oid = String(orderIds[oi] || "")
+            if (oid && rankMap[oid] === undefined) rankMap[oid] = oi
+        }
+        var decorated = []
+        for (var i = 0; i < rows.length; ++i) {
+            var r = rows[i]
+            var switchId = r.autoSwitchId || (r.isNative === true ? (r.providerId || "native") : r.id)
+            var isPaused = pausedIds.indexOf(switchId) >= 0
+                || pausedIds.indexOf(r.id) >= 0
+                || (r.isNative === true && (pausedIds.indexOf("native") >= 0 || pausedIds.indexOf("__native__") >= 0))
+            var coolingUntil = 0
+            for (var ck in cooldowns) {
+                var until = cooldowns[ck]
+                if (typeof until !== "number" || until <= now) continue
+                var matchesKey = ck === switchId || ck.indexOf(switchId + "#") === 0
+                    || ck === r.id || ck.indexOf(r.id + "#") === 0
+                    || (r.isNative === true && (ck === "native" || ck.indexOf("native#") === 0))
+                if (matchesKey && until > coolingUntil) coolingUntil = until
+            }
+            var rank = rankMap[switchId]
+            if (rank === undefined) rank = rankMap[r.id]
+            if (rank === undefined && r.isNative === true) {
+                rank = rankMap["native"] !== undefined ? rankMap["native"] : rankMap["__native__"]
+            }
+            decorated.push(Object.assign({}, r, {
+                autoSwitchId: switchId,
+                paused: isPaused,
+                coolingUntil: coolingUntil,
+                _origIndex: i,
+                _orderRank: rank !== undefined ? rank : (10000 + i)
+            }))
+        }
+        if (orderIds.length > 0) {
+            decorated.sort(function(a, b) {
+                return a._orderRank - b._orderRank
+            })
+        }
+        for (var j = 0; j < decorated.length; ++j) {
+            decorated[j].orderIndex = j
+        }
+        return decorated
+    }
     function codexDockAccounts() {
         var state = host.codexAccounts || ({})
         var rows = []
@@ -895,7 +946,7 @@ ApplicationWindow {
                 providerId: a.providerId || ""
             })
         }
-        return rows
+        return decorateAutoSwitchAccounts("codex", rows)
     }
     function claudeDockAccounts() {
         var state = host.claudeAccounts || ({})
@@ -930,7 +981,7 @@ ApplicationWindow {
                 providerId: a.providerId || ""
             })
         }
-        return rows
+        return decorateAutoSwitchAccounts("claude", rows)
     }
     function agyDockAccounts() {
         var list = toJsList(host.agySetup.accounts)
@@ -956,7 +1007,7 @@ ApplicationWindow {
                 gcpLocation: a.gcpLocation || ""
             })
         }
-        return rows
+        return decorateAutoSwitchAccounts("agy", rows)
     }
     function activeDetailAccountKind() {
         if (window.detailKind === "agy") return "agy"
@@ -3527,6 +3578,7 @@ ApplicationWindow {
                                             title: "账号"
                                             accounts: agyCard.agyAccounts
                                             quotas: host.providerQuotas
+                                            autoSwitchEnabled: host.autoSwitch.enabled === true
                                             canAdd: agyCard.editable
                                             busy: agyCard.checking || host.accountSwitching || host.busy
                                             addExpanded: agyCard.addingAccount || agyCard.signingIn
@@ -3538,6 +3590,9 @@ ApplicationWindow {
                                                 : agyCard.backend?.launchable === true ? "可启动" : ""
                                             statusColor: agyCard.checking ? Theme.accent : agyCard.backend?.ready === true ? Theme.success : Theme.inkMuted
                                             onAccountSelected: function(accountId) { host.selectAgyAccount(accountId) }
+                                            onAutoSwitchToggled: function(enabled) { host.setAutoSwitchEnabled(enabled) }
+                                            onPauseToggled: function(accountId, paused) { host.setAccountPaused("agy", accountId, paused) }
+                                            onMoveOrderRequested: function(accountId, delta, currentIds) { host.moveAccountOrder("agy", accountId, delta, currentIds) }
                                             onAddRequested: {
                                                 if (agyCard.signingIn) host.cancelAgyLogin()
                                                 agyCard.reauthAccountId = ""
@@ -3880,6 +3935,7 @@ ApplicationWindow {
                                                 title: "官方账号"
                                                 accounts: window.detailProviderGroup === "codex" ? window.codexDockAccounts() : window.claudeDockAccounts()
                                                 quotas: host.providerQuotas
+                                                autoSwitchEnabled: host.autoSwitch.enabled === true
                                                 canAdd: true
                                                 canImportNative: window.detailProviderGroup === "codex" && !!(host.codexAccounts.nativeLogin && !host.codexAccounts.nativeLogin.savedAccountId)
                                                 busy: host.accountSwitching || host.busy || !window.canEditProviders
@@ -3890,6 +3946,9 @@ ApplicationWindow {
                                                 onAccountSelected: function(accountId, isNative) {
                                                     host.selectAccount(window.detailProviderGroup, isNative ? "" : accountId)
                                                 }
+                                                onAutoSwitchToggled: function(enabled) { host.setAutoSwitchEnabled(enabled) }
+                                                onPauseToggled: function(accountId, paused) { host.setAccountPaused(window.detailProviderGroup, accountId, paused) }
+                                                onMoveOrderRequested: function(accountId, delta, currentIds) { host.moveAccountOrder(window.detailProviderGroup, accountId, delta, currentIds) }
                                                 onAddRequested: {
                                                     if (window.detailProviderGroup === "codex") {
                                                         if (window.codexAddDrawerOpen || !!window.oauthPending.deviceCode) {

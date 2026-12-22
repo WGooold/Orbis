@@ -5,7 +5,13 @@ import { parseArgs } from "node:util";
 import { resolveStateDir } from "@orbis/e2e";
 import { LoopbackDescriptorSchema, type AgentKind, type HostProviderSummary } from "@orbis/protocol";
 import { applyProviderFields, newProviderConfig, providerFields, type ProviderFields } from "./provider-form.js";
+import { isSubscriptionQuotaAgentKind } from "./bot-quota-awareness.js";
 import { ProviderError, ProviderManager, providerKind, providerMetadata, type ProviderSummary } from "./provider-manager.js";
+import {
+  SubscriptionAutoSwitchController,
+  type SubscriptionAutoSwitchPublicState,
+  type SubscriptionAutoSwitchUpdatePatch,
+} from "./subscription-auto-switch.js";
 
 export type ProviderChangeRunner = <T>(
   kind: AgentKind,
@@ -15,6 +21,8 @@ export type ProviderChangeRunner = <T>(
 
 export type ProviderLoopbackRpcOptions = {
   providers: ProviderManager;
+  stateDir?: string;
+  autoSwitch?: SubscriptionAutoSwitchController;
   changeProvider?: ProviderChangeRunner;
   announceProviderChange?: (kind: AgentKind) => void;
 };
@@ -62,6 +70,43 @@ export async function handleProviderLoopbackRpc(
   const announce = options.announceProviderChange ?? (() => {});
 
   const action = input.action;
+  if (action === "auto-switch") {
+    const controller =
+      options.autoSwitch ??
+      (options.stateDir
+        ? new SubscriptionAutoSwitchController({
+            stateDir: options.stateDir,
+            listCandidates: async () => [],
+            queryAgentQuota: async () => null,
+            performSwitch: async () => ({ ok: false, error: "offline" }),
+          })
+        : null);
+    if (!controller) {
+      throw new ProviderError("当前 Host 未配置自动切号状态目录");
+    }
+    if (isRecord(input.patch)) {
+      const rawPatch = input.patch;
+      const patch: SubscriptionAutoSwitchUpdatePatch = {
+        ...(typeof rawPatch.enabled === "boolean" ? { enabled: rawPatch.enabled } : {}),
+        ...(typeof rawPatch.autoContinue === "boolean" ? { autoContinue: rawPatch.autoContinue } : {}),
+        ...(isSubscriptionQuotaAgentKind(rawPatch.agentKind) ? { agentKind: rawPatch.agentKind } : {}),
+        ...(typeof rawPatch.pauseAccountId === "string" ? { pauseAccountId: rawPatch.pauseAccountId } : {}),
+        ...(typeof rawPatch.resumeAccountId === "string" ? { resumeAccountId: rawPatch.resumeAccountId } : {}),
+        ...(Array.isArray(rawPatch.setPausedAccountIds)
+          ? { setPausedAccountIds: rawPatch.setPausedAccountIds.map(String) }
+          : {}),
+        ...(Array.isArray(rawPatch.accountOrder)
+          ? { accountOrder: rawPatch.accountOrder.map(String) }
+          : {}),
+        ...(rawPatch.clearCooldowns === true ? { clearCooldowns: true } : {}),
+      };
+      const state = await controller.updateSettings(patch);
+      return { ok: true, mode, autoSwitch: state };
+    }
+    const state = await controller.getState();
+    return { ok: true, mode, autoSwitch: state };
+  }
+
   if (action === "list") {
     if (input.kind !== undefined && input.kind !== "") {
       const kind = providerKind(String(input.kind));
@@ -80,6 +125,7 @@ export async function handleProviderLoopbackRpc(
     await runChange(kind, async () => {
       await providers.switch(kind, id, enabled);
     }, "switch");
+    await options.autoSwitch?.noteManualAccountSelection(kind);
     announce(kind);
     return summarizeKind(providers, kind, mode);
   }
@@ -185,6 +231,7 @@ const PROVIDERS_USAGE = `orbis providers —— 查看与配置本机 Agent 供�
   orbis providers save --kind <kind> --name <名称> [选项]
   orbis providers switch --kind <kind> --id <id> [--disable] [--json]
   orbis providers remove --kind <kind> --id <id> [--json]
+  orbis providers auto-switch [--enable|--disable] [--auto-continue|--no-auto-continue] [--kind <kind>] [--pause <accountId>] [--resume <accountId>] [--order <id1,id2,...>] [--clear-cooldowns] [--json]
 
 save 常用选项：
   --kind <kind>                codex | claude | pi | dsh
@@ -316,7 +363,14 @@ export async function runProvidersCli(argv: string[]): Promise<void> {
       "common-config": { type: "boolean" },
       "no-common-config": { type: "boolean" },
       activate: { type: "boolean" },
+      enable: { type: "boolean" },
       disable: { type: "boolean" },
+      "auto-continue": { type: "boolean" },
+      "no-auto-continue": { type: "boolean" },
+      pause: { type: "string" },
+      resume: { type: "string" },
+      order: { type: "string" },
+      "clear-cooldowns": { type: "boolean" },
       json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -333,7 +387,44 @@ export async function runProvidersCli(argv: string[]): Promise<void> {
   const stateDir = resolveStateDir(parsed.values["state-dir"]);
   let payload: Record<string, unknown>;
 
-  if (subcommand === "list" || subcommand === "status") {
+  if (subcommand === "auto-switch" || subcommand === "autoswitch") {
+    const patch: Record<string, unknown> = {};
+    if (parsed.values.enable === true || positionalArg === "on" || positionalArg === "enable") {
+      patch.enabled = true;
+    } else if (parsed.values.disable === true || positionalArg === "off" || positionalArg === "disable") {
+      patch.enabled = false;
+    }
+    if (parsed.values["auto-continue"] === true) patch.autoContinue = true;
+    if (parsed.values["no-auto-continue"] === true) patch.autoContinue = false;
+    if (parsed.values.kind) {
+      if (!isSubscriptionQuotaAgentKind(parsed.values.kind)) {
+        throw new ProviderError(`不支持自动订阅切号的 Agent 类型: ${parsed.values.kind}`);
+      }
+      patch.agentKind = parsed.values.kind;
+    }
+    if (parsed.values.pause) {
+      if (!patch.agentKind) throw new ProviderError("暂停账号需同时传入 --kind <codex|claude|agy|pi|opencode|hermes|openclaw>");
+      patch.pauseAccountId = parsed.values.pause;
+    }
+    if (parsed.values.resume) {
+      if (!patch.agentKind) throw new ProviderError("恢复账号需同时传入 --kind <codex|claude|agy|pi|opencode|hermes|openclaw>");
+      patch.resumeAccountId = parsed.values.resume;
+    }
+    if (parsed.values.order !== undefined) {
+      if (!patch.agentKind) throw new ProviderError("设置切号优先级顺序需同时传入 --kind");
+      patch.accountOrder = parsed.values.order
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean);
+    }
+    if (parsed.values["clear-cooldowns"] === true) {
+      patch.clearCooldowns = true;
+    }
+    payload = {
+      action: "auto-switch",
+      ...(Object.keys(patch).length > 0 ? { patch } : {}),
+    };
+  } else if (subcommand === "list" || subcommand === "status") {
     const kind = parsed.values.kind ?? positionalArg;
     payload = { action: "list", ...(kind ? { kind } : {}) };
   } else if (subcommand === "switch") {
@@ -399,7 +490,7 @@ export async function runProvidersCli(argv: string[]): Promise<void> {
   if (result === null) {
     const manager = new ProviderManager(stateDir);
     try {
-      result = await handleProviderLoopbackRpc({ providers: manager }, payload, "direct");
+      result = await handleProviderLoopbackRpc({ providers: manager, stateDir }, payload, "direct");
     } finally {
       await manager.closeRouting();
     }
@@ -411,6 +502,20 @@ export async function runProvidersCli(argv: string[]): Promise<void> {
   }
 
   const record = result as Record<string, unknown>;
+  if (isRecord(record.autoSwitch)) {
+    const auto = record.autoSwitch as SubscriptionAutoSwitchPublicState;
+    console.log(
+      `多账号自动切换订阅: ${auto.enabled ? "已开启" : "已关闭"} · 自动续接会话: ${auto.autoContinue ? "开启" : "关闭"}（通道: ${record.mode === "live_host" ? "运行中 Host 实时同步" : "本地配置库直写"}）`,
+    );
+    for (const [k, info] of Object.entries(auto.agents)) {
+      const cdCount = Object.keys(info.cooldowns).length;
+      if (info.pausedAccountIds.length === 0 && info.accountOrder.length === 0 && cdCount === 0) continue;
+      console.log(
+        `  [${k}] 暂停切号: ${info.pausedAccountIds.join(", ") || "无"} | 顺序: ${info.accountOrder.join(" -> ") || "默认"} | 冷却中: ${cdCount}`,
+      );
+    }
+    return;
+  }
   if (Array.isArray(record.entries)) {
     for (const entry of record.entries as ProviderRpcListResult[]) {
       printSummaryBlock(entry);

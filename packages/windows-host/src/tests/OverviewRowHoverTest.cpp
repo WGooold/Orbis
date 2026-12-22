@@ -2130,6 +2130,15 @@ const agyAccounts = () => ([
   { id: "agy-1", label: "alice@gmail.com", email: "alice@gmail.com", authMethod: "oauth-personal", active: agyActive === "agy-1", hasVaultKey: false },
   { id: "agy-2", label: "Work Vertex", email: "bob@company.com", authMethod: "oauth-business", gcpProject: "orbis-prod", gcpLocation: "us-central1", active: agyActive === "agy-2", hasVaultKey: false }
 ]);
+const autoSwitchState = {
+  enabled: false,
+  autoContinue: true,
+  agents: {
+    codex: { agentKind: "codex", pausedAccountIds: [], accountOrder: [], cooldowns: {}, switchFloor: 0 },
+    claude: { agentKind: "claude", pausedAccountIds: [], accountOrder: [], cooldowns: {}, switchFloor: 0 },
+    agy: { agentKind: "agy", pausedAccountIds: [], accountOrder: [], cooldowns: {}, switchFloor: 0 }
+  }
+};
 require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "initialize") {
@@ -2152,7 +2161,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
           claude: { kind: "minimum", version: "2.1.287" },
           agy: { kind: "minimum", version: "1.5.17" }
         },
-        agySetup: { source: "saved", installed: true, authMethod: "oauth-personal", verification: "verified", activeAccountId: agyActive, accounts: agyAccounts() }
+        agySetup: { source: "saved", installed: true, authMethod: "oauth-personal", verification: "verified", activeAccountId: agyActive, accounts: agyAccounts() },
+        autoSwitch: autoSwitchState
       }
     });
     out({ event: "state", state: "connected" });
@@ -2172,6 +2182,31 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
   if (method === "provider.presets") { out({ id, result: [] }); return; }
   if (method === "provider.accounts.state") {
     out({ id, result: params.kind === "codex" ? codexState() : claudeState() });
+    return;
+  }
+  if (method === "provider.autoSwitch.state") {
+    out({ id, result: autoSwitchState });
+    return;
+  }
+  if (method === "provider.autoSwitch.update") {
+    if (typeof params.enabled === "boolean") autoSwitchState.enabled = params.enabled;
+    const k = params.agentKind;
+    if (k && autoSwitchState.agents[k]) {
+      const ag = autoSwitchState.agents[k];
+      if (params.pauseAccountId && !ag.pausedAccountIds.includes(params.pauseAccountId)) ag.pausedAccountIds.push(params.pauseAccountId);
+      if (params.resumeAccountId) ag.pausedAccountIds = ag.pausedAccountIds.filter(x => x !== params.resumeAccountId);
+      if (params.moveAccountOrder) {
+        const cur = ag.accountOrder.length ? [...ag.accountOrder] : [...(params.moveAccountOrder.currentIds || [])];
+        const idx = cur.indexOf(params.moveAccountOrder.accountId);
+        if (idx >= 0) {
+          const next = Math.max(0, Math.min(cur.length - 1, idx + params.moveAccountOrder.delta));
+          cur.splice(idx, 1);
+          cur.splice(next, 0, params.moveAccountOrder.accountId);
+          ag.accountOrder = cur;
+        }
+      }
+    }
+    out({ id, result: autoSwitchState });
     return;
   }
   if (method === "provider.accounts.select") {
@@ -2247,10 +2282,20 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         QTRY_VERIFY(findVisualItem(detail, "accountCard-codex-acc-work") != nullptr);
         auto *codexDock = findVisualItem(detail, "accountSwitcherDock-codex");
         auto *codexAddSlot = findVisualItem(detail, "addAccountSlot-codex");
+        auto *codexAutoToggle = findVisualItem(detail, "autoSwitchToggle-codex");
         auto *headerPill = findVisualItem(detail, "headerAccountSwitchPill");
         QVERIFY(codexDock && codexDock->isVisible());
         QVERIFY(codexAddSlot && codexAddSlot->isVisible());
+        QVERIFY(codexAutoToggle && codexAutoToggle->isVisible());
         QVERIFY(headerPill && headerPill->isVisible());
+        QCOMPARE(controller.autoSwitch().value("enabled").toBool(), false);
+        controller.setAutoSwitchEnabled(true);
+        QTRY_COMPARE(controller.autoSwitch().value("enabled").toBool(), true);
+        controller.setAccountPaused("codex", "acc-personal", true);
+        QTRY_VERIFY(findVisualItem(detail, "accountAutoSwitchBadge-codex-acc-personal") &&
+                    findVisualItem(detail, "accountAutoSwitchBadge-codex-acc-personal")->isVisible());
+        controller.moveAccountOrder("codex", "acc-personal", -1, QVariantList{"acc-work", "acc-personal"});
+        QTRY_COMPARE(codexDock->property("accounts").toList().first().toMap().value("id").toString(), QString("acc-personal"));
         // Managed Codex accounts stay in the account dock; only OpenRouter appears in the lower API provider list.
         QTRY_VERIFY(findVisualItem(detail, "providerRow-openrouter") != nullptr);
         QVERIFY(findVisualItem(detail, "providerRow-prov-work") == nullptr);

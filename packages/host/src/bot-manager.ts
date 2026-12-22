@@ -180,6 +180,7 @@ import {
   type EvaluatedAgentQuota,
   type SubscriptionQuotaAgentKind,
 } from "./bot-quota-awareness.js";
+import type { SubscriptionAutoSwitchOutcome } from "./subscription-auto-switch.js";
 import { extractSoulSpecialty, formatProjectScopeSummary, normalizeProjectDirs, pathBasename } from "./bot-templates.js";
 import {
   createBotForemanTools,
@@ -566,6 +567,11 @@ export type BotHostCallbacks = {
     accountId: string;
     defaultModel?: string;
   }) => Promise<unknown>;
+  autoSwitchSubscriptionBeforeDispatch?: (args: {
+    agentKind: AgentKind;
+    requestedModel?: string | null;
+    currentEvaluation?: EvaluatedAgentQuota | null;
+  }) => Promise<SubscriptionAutoSwitchOutcome | null>;
   desktopControl?: DesktopMcpController;
   onExternalEngineSessionBound?: (botId: string, engineKind: BotEngineKind, engineSessionId: string) => void;
   createEngineAdapter?: (input: {
@@ -4596,6 +4602,42 @@ export class BotManager {
       }
     }
 
+    let autoSwitchedAccount:
+      | {
+          fromAccountId?: string;
+          fromAccountLabel?: string;
+          toAccountId: string;
+          toAccountLabel: string;
+          notice: string;
+        }
+      | undefined;
+
+    const tryPreDispatchAutoSwitch = async (effectiveModel?: string | null): Promise<boolean> => {
+      if (!cb.autoSwitchSubscriptionBeforeDispatch || !targetQuotaKind) return false;
+      const autoOutcome = await cb
+        .autoSwitchSubscriptionBeforeDispatch({
+          agentKind,
+          ...(effectiveModel !== undefined ? { requestedModel: effectiveModel } : {}),
+          currentEvaluation: quotasByKind.get(targetQuotaKind) ?? null,
+        })
+        .catch(() => null);
+      if (!autoOutcome || !autoOutcome.switched) return false;
+      this.#quotaCache.invalidate(targetQuotaKind);
+      this.#quotaCooldown.clearAgent(agentKind);
+      if (agentKind === "codex") this.#quotaCooldown.clearAgent("codexDesktop");
+      if (agentKind === "codexDesktop") this.#quotaCooldown.clearAgent("codex");
+      const refreshedEntry = await this.#getAgentQuota(targetQuotaKind);
+      if (refreshedEntry) quotasByKind.set(targetQuotaKind, refreshedEntry);
+      autoSwitchedAccount = {
+        ...(autoOutcome.fromAccountId ? { fromAccountId: autoOutcome.fromAccountId } : {}),
+        ...(autoOutcome.fromAccountLabel ? { fromAccountLabel: autoOutcome.fromAccountLabel } : {}),
+        toAccountId: autoOutcome.toAccountId,
+        toAccountLabel: autoOutcome.toAccountLabel,
+        notice: autoOutcome.notice,
+      };
+      return true;
+    };
+
     let quotaDecision = evaluateDispatchQuotaDecision({
       targetAgentKind: agentKind,
       ...(configuration?.model !== undefined ? { requestedModel: configuration.model } : {}),
@@ -4611,6 +4653,14 @@ export class BotManager {
         dispatchableAgents: dispatchable,
         quotasByKind,
       });
+      if (quotaDecision.action === "block" && (await tryPreDispatchAutoSwitch(configuration?.model))) {
+        quotaDecision = evaluateDispatchQuotaDecision({
+          targetAgentKind: agentKind,
+          ...(configuration?.model !== undefined ? { requestedModel: configuration.model } : {}),
+          dispatchableAgents: dispatchable,
+          quotasByKind,
+        });
+      }
       if (quotaDecision.action === "block") {
         this.#quotaCooldown.record(agentKind, configuration?.model, {
           error: quotaDecision.error,
@@ -4652,6 +4702,14 @@ export class BotManager {
             dispatchableAgents: dispatchable,
             quotasByKind,
           });
+          if (quotaDecision.action === "block" && (await tryPreDispatchAutoSwitch(catalog.defaults.model))) {
+            quotaDecision = evaluateDispatchQuotaDecision({
+              targetAgentKind: agentKind,
+              confirmedDefaultModel: catalog.defaults.model,
+              dispatchableAgents: dispatchable,
+              quotasByKind,
+            });
+          }
           if (quotaDecision.action === "block") {
             this.#quotaCooldown.record(agentKind, catalog.defaults.model, {
               error: quotaDecision.error,
@@ -4836,6 +4894,7 @@ export class BotManager {
       ...(launch ? { launchPermissions: launch.permissions } : {}),
       ...(configuration ? { requested: configuration, confirmed: internal.itemMeta[item.id]?.binding?.confirmed } : {}),
       ...(quotaDecision.action === "allow" && quotaDecision.quotaWarning ? { quotaWarning: quotaDecision.quotaWarning } : {}),
+      ...(autoSwitchedAccount ? { autoSwitchedAccount } : {}),
       ...(softBudgetReminder ? { softBudgetReminder } : {}),
       itemId: item.id,
       ...(item.activitySummary ? { message: item.activitySummary } : {}),

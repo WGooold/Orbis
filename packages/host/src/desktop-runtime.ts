@@ -39,6 +39,12 @@ import { AgentBatchConfirmationRequired, AgentDisableConfirmationRequired, Agent
 import { ExtensionError, ExtensionManager, type DesktopMcpServerDetail, type ExtensionMutationResult, type ImportExtensionsResult } from "./extension-manager.js";
 import { agentVersionRequirements } from "./agent-version-requirements.js";
 import { HostService } from "./host-service.js";
+import { isSubscriptionQuotaAgentKind, type SubscriptionQuotaAgentKind } from "./bot-quota-awareness.js";
+import {
+  SubscriptionAutoSwitchController,
+  type SubscriptionAutoSwitchPublicState,
+  type SubscriptionAutoSwitchUpdatePatch,
+} from "./subscription-auto-switch.js";
 import { BotError } from "./bot-manager.js";
 import { BotFleetManager } from "./bot-fleet.js";
 import {
@@ -301,6 +307,7 @@ export class DesktopRuntime {
   #detected = new Map<string, AgentInstallStatus>();
   readonly #providers: ProviderManager;
   readonly #usage: ProviderUsageCache;
+  readonly #offlineAutoSwitch: SubscriptionAutoSwitchController;
   readonly #loopbackPids = new LoopbackPidCache();
   readonly #pausedResources: HostResourceManager;
 
@@ -326,6 +333,16 @@ export class DesktopRuntime {
     this.#qa = qa;
     this.#stateDir = resolveStateDir(stateDir);
     this.#agyAccounts = new AgyAccountManager(this.#stateDir);
+    this.#offlineAutoSwitch = new SubscriptionAutoSwitchController({
+      stateDir: this.#stateDir,
+      listCandidates: async () => [],
+      queryAgentQuota: async () => null,
+      performSwitch: async () => ({ ok: false, error: "offline" }),
+      onStateChanged: state => {
+        if (!this.#service) this.#emit({ event: "autoSwitchChanged", state });
+      },
+      log: line => this.log(line),
+    });
     this.#pausedResources = new HostResourceManager({
       stateDir: this.#stateDir,
       desktopUiPid: process.ppid,
@@ -519,6 +536,7 @@ export class DesktopRuntime {
       ...(!this.#qa && (process.platform === "darwin" || process.platform === "win32")
         ? { openCodeTuiTabsEnabled: await openCodeTuiTabsInstalled().catch(() => false) } : {}),
       agySetup: await this.agySetupInfo(),
+      autoSwitch: await this.autoSwitchState(),
       ...(this.#qa ? {} : { openClaw: await readOpenClawDesktopSettings(this.#stateDir) }),
       ...(this.#qa ? {} : { hermesRemote: await readHermesRemoteGatewaySettings(this.#stateDir) }),
       appDownloadQr: await QRCode.toDataURL(APP_DOWNLOAD_URL, { width: 320, margin: 2 }),
@@ -709,6 +727,7 @@ export class DesktopRuntime {
           activate: true,
         });
         this.#agyActiveAccountId = saved.account.id;
+        this.#noteAccountSignedIn("agy", saved.account.id);
         return this.#finishAgyLogin(auth, signal, existingAccounts.length > 0);
       }
       login.code = await startAgyPersonalLogin(this.#stateDir, auth, {
@@ -763,7 +782,10 @@ export class DesktopRuntime {
         ...(login.label ? { label: login.label } : {}),
         activate: true,
       }).catch(() => null);
-      if (saved) this.#agyActiveAccountId = saved.account.id;
+      if (saved) {
+        this.#agyActiveAccountId = saved.account.id;
+        this.#noteAccountSignedIn("agy", saved.account.id);
+      }
       return await this.#finishAgyLogin(login.auth, signal, Boolean(login.stagingInstanceId));
     } finally {
       if (stagingDir) await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
@@ -836,6 +858,7 @@ export class DesktopRuntime {
     await this.#syncAgyFromActiveAccount(result.accounts);
     this.#agyVerified = true;
     await this.#service?.refreshAgyConnection();
+    await this.#noteManualAccountSelection("agy");
     if (wasConfigured !== this.#agyHasCredential()) this.#service?.notifyAgyAvailabilityChanged();
     this.#service?.announceProviderChange("agy");
     await this.#service?.refreshProviderFacts();
@@ -1677,6 +1700,7 @@ export class DesktopRuntime {
         extensionManager: this.#extensions,
         botManager: this.#bot,
         remoteDesktopManager: this.#remoteDesktop,
+        onSubscriptionAutoSwitchChanged: state => this.#emit({ event: "autoSwitchChanged", state }),
         ...(this.#qa ? { openClaw: false as const, opencodeConnection: false as const } : {}),
         providers: this.#providers,
         prepareLocalAgent: async (kind, lease) => {
@@ -2813,10 +2837,69 @@ export class DesktopRuntime {
   async oauth(operation: string, id: string, extra = ""): Promise<unknown> {
     const result = await this.#providers.oauth(operation, id, extra);
     if (operation === "import" || operation === "rename" || (operation === "poll" && typeof result === "object" && result !== null && (result as { pending?: boolean }).pending === false)) {
+      if (operation === "import" || operation === "poll") {
+        const accountId =
+          typeof result === "object" && result !== null && typeof (result as { account?: { id?: unknown } }).account?.id === "string"
+            ? (result as { account: { id: string } }).account.id
+            : id;
+        if (accountId) this.#noteAccountSignedIn("codex", accountId);
+      }
       this.#service?.announceProviderChange("codex");
       this.#emit({ event: "providersChanged", kind: "codex" });
     }
     return result;
+  }
+  async autoSwitchState(): Promise<SubscriptionAutoSwitchPublicState> {
+    if (this.#service) return this.#service.subscriptionAutoSwitchState();
+    this.#offlineAutoSwitch.invalidateCache();
+    return this.#offlineAutoSwitch.getState();
+  }
+  async updateAutoSwitch(input: Record<string, unknown>): Promise<SubscriptionAutoSwitchPublicState> {
+    const moveRaw =
+      input.moveAccountOrder && typeof input.moveAccountOrder === "object" && !Array.isArray(input.moveAccountOrder)
+        ? (input.moveAccountOrder as Record<string, unknown>)
+        : undefined;
+    const patch: SubscriptionAutoSwitchUpdatePatch = {
+      ...(typeof input.enabled === "boolean" ? { enabled: input.enabled } : {}),
+      ...(typeof input.autoContinue === "boolean" ? { autoContinue: input.autoContinue } : {}),
+      ...(isSubscriptionQuotaAgentKind(input.agentKind) ? { agentKind: input.agentKind } : {}),
+      ...(typeof input.pauseAccountId === "string" ? { pauseAccountId: input.pauseAccountId } : {}),
+      ...(typeof input.resumeAccountId === "string" ? { resumeAccountId: input.resumeAccountId } : {}),
+      ...(Array.isArray(input.setPausedAccountIds)
+        ? { setPausedAccountIds: input.setPausedAccountIds.filter((v): v is string => typeof v === "string") }
+        : {}),
+      ...(Array.isArray(input.accountOrder)
+        ? { accountOrder: input.accountOrder.filter((v): v is string => typeof v === "string") }
+        : {}),
+      ...(moveRaw && typeof moveRaw.accountId === "string" && typeof moveRaw.delta === "number"
+        ? {
+            moveAccountOrder: {
+              accountId: moveRaw.accountId,
+              delta: moveRaw.delta,
+              ...(Array.isArray(moveRaw.currentIds)
+                ? { currentIds: moveRaw.currentIds.filter((v): v is string => typeof v === "string") }
+                : {}),
+            },
+          }
+        : {}),
+      ...(input.clearCooldowns === true ? { clearCooldowns: true } : {}),
+    };
+    if (this.#service) return this.#service.updateSubscriptionAutoSwitch(patch);
+    this.#offlineAutoSwitch.invalidateCache();
+    return this.#offlineAutoSwitch.updateSettings(patch);
+  }
+  async #noteManualAccountSelection(kind: AgentKind | SubscriptionQuotaAgentKind): Promise<void> {
+    if (this.#service) {
+      await this.#service.noteManualAccountSelection(kind);
+      return;
+    }
+    this.#offlineAutoSwitch.invalidateCache();
+    await this.#offlineAutoSwitch.noteManualAccountSelection(kind);
+  }
+  #noteAccountSignedIn(kind: SubscriptionQuotaAgentKind, accountId: string): void {
+    if (!accountId.trim()) return;
+    this.#service?.noteAccountSignedIn(kind, accountId.trim());
+    this.#offlineAutoSwitch.noteAccountSignedIn(kind, accountId.trim());
   }
   async accountsState(kind: string): Promise<unknown> {
     if (kind === "agy") return this.listAgyAccounts();
@@ -2833,6 +2916,7 @@ export class DesktopRuntime {
     if (this.#starting) throw new ProviderError("Host 正在启动，请稍后重试");
     const work = async () => {
       const result = await this.#providers.selectAccount(kind, accountId);
+      await this.#noteManualAccountSelection(kind);
       this.#bot.invalidateModels();
       this.#service?.announceProviderChange(kind);
       void this.#bot.read().then(snapshot => this.#emit({ event: "botChanged", snapshot })).catch(() => undefined);
@@ -2866,6 +2950,7 @@ export class DesktopRuntime {
           activate: true,
           onAuthorizationUrl: url => this.#emit({ event: "claudeLoginUrl", authorizationUrl: url, targetId: targetId ?? "" }),
         });
+        if (result.account?.id) this.#noteAccountSignedIn("claude", result.account.id);
         this.#bot.invalidateModels();
         this.#service?.announceProviderChange("claude");
         this.#emit({ event: "providersChanged", kind: "claude" });
@@ -2968,7 +3053,10 @@ export class DesktopRuntime {
         const defaultModel = typeof params.defaultModel === "string" && params.defaultModel.trim() ? params.defaultModel.trim() : undefined;
         result = await this.#providers.save(selected, String(params.id ?? ""), String(params.name ?? ""), config, params.create === true, params.addToLive !== false, providerMetadata(params.metadata ?? {}), params.activateNow === true, defaultModel);
       }
-      else if (operation === "switch") result = await this.#providers.switch(selected, String(params.id), params.enabled !== false);
+      else if (operation === "switch") {
+        result = await this.#providers.switch(selected, String(params.id), params.enabled !== false);
+        await this.#noteManualAccountSelection(selected);
+      }
       else if (operation === "default") result = await this.#providers.setDefault(selected, String(params.id));
       else if (operation === "copy") result = await this.#providers.copy(selected, String(params.id));
       else result = await this.#providers.remove(selected, String(params.id));
@@ -3197,6 +3285,7 @@ export class DesktopRuntime {
     this.#codexPending = undefined;
     const prepare = this.#codexPrepare; this.#codexPrepare = undefined; prepare?.abort();
     const service = this.#service; this.#service = undefined;
+    this.#offlineAutoSwitch.invalidateCache();
     const desktopLifecycle = this.#codexDesktopLifecycle; this.#codexDesktopLifecycle = undefined;
     this.#dshDesktopLifecycle?.stop(); this.#dshDesktopLifecycle = undefined;
     const codex = this.#codex; this.#codex = undefined;

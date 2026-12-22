@@ -421,6 +421,12 @@ HostController::HostController(QString runtimeRoot, QString dataDir, QString hos
             m_agyVaultPath = QDir::isAbsolutePath(stateDir) && !stateDir.isEmpty()
                 ? QDir(stateDir).filePath("antigravity-api-key.dat") : QString();
             finishAgySetup(agy);
+            if (obj.value("autoSwitch").isObject()) {
+                m_autoSwitch = obj.value("autoSwitch").toObject().toVariantMap();
+                emit autoSwitchChanged();
+            } else {
+                loadAutoSwitch();
+            }
             if (agy.value("source").toString() == "none") retryAgySetup();
             emit openClawChanged();
             emit hermesRemoteChanged();
@@ -632,6 +638,7 @@ bool HostController::configureBridge() {
 }
 static bool isProviderBackgroundRequest(const QString &method) {
     return method == "provider.check" || method == "provider.models" || method == "provider.accounts.state"
+        || method == "provider.autoSwitch.state" || method == "provider.autoSwitch.update"
         || method == "provider.claude.login.start" || method == "provider.claude.login.cancel";
 }
 /**
@@ -843,7 +850,7 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 emit resourcesChanged();
             } else if (method.startsWith("openclaw.config.")) m_openClawNativeFeedback = line.value("error").toString();
             else if (method == "selectAgentEntry") emit agentEntryFinished(params.value("kind").toString(), line.value("error").toString());
-            else if (method == "provider.accounts.state" || method == "agy.accounts.list") {
+            else if (method == "provider.accounts.state" || method == "provider.autoSwitch.state" || method == "agy.accounts.list") {
                 // Background account catalog reads fail quietly against older bridges or fixtures.
             } else if (method == "bot.connector.test") {
                 m_botConnectorTestBusy = false;
@@ -947,6 +954,14 @@ void HostController::receiveLine(const QJsonObject &line, const HostBridgeOutput
                 if (!err.contains("已取消")) m_claudeLogin.insert("error", err);
             }
             emit claudeLoginChanged();
+        }
+        else if (event == "autoSwitchChanged") {
+            if (line.value("state").isObject()) {
+                m_autoSwitch = line.value("state").toObject().toVariantMap();
+                emit autoSwitchChanged();
+                emit accountsChanged();
+            }
+            return;
         }
         else if (event == "providersChanged") {
             const auto changedKind = line.value("kind").toString();
@@ -2149,6 +2164,53 @@ void HostController::oauthAccount(const QString &operation, const QString &id) {
 }
 void HostController::copyText(const QString &text) {
     if (auto *clipboard = QApplication::clipboard()) clipboard->setText(text);
+}
+void HostController::loadAutoSwitch() {
+    if (!m_bridgeReady) return;
+    command("provider.autoSwitch.state", {}, [this](const QJsonValue &value) {
+        if (!value.isObject()) return;
+        m_autoSwitch = value.toObject().toVariantMap();
+        emit autoSwitchChanged();
+        emit accountsChanged();
+    });
+}
+void HostController::setAutoSwitchEnabled(bool enabled) {
+    if (!m_bridgeReady) return;
+    m_autoSwitch.insert("enabled", enabled);
+    emit autoSwitchChanged();
+    command("provider.autoSwitch.update", {{"enabled", enabled}}, [this](const QJsonValue &value) {
+        if (!value.isObject()) return;
+        m_autoSwitch = value.toObject().toVariantMap();
+        emit autoSwitchChanged();
+        emit accountsChanged();
+    });
+}
+void HostController::setAccountPaused(const QString &kind, const QString &accountId, bool paused) {
+    if (!m_bridgeReady || kind.trimmed().isEmpty() || accountId.trimmed().isEmpty()) return;
+    QJsonObject params{{"agentKind", kind.trimmed()}};
+    params.insert(paused ? QStringLiteral("pauseAccountId") : QStringLiteral("resumeAccountId"), accountId.trimmed());
+    command("provider.autoSwitch.update", params, [this](const QJsonValue &value) {
+        if (!value.isObject()) return;
+        m_autoSwitch = value.toObject().toVariantMap();
+        emit autoSwitchChanged();
+        emit accountsChanged();
+    });
+}
+void HostController::moveAccountOrder(const QString &kind, const QString &accountId, int delta, const QVariantList &currentIds) {
+    if (!m_bridgeReady || kind.trimmed().isEmpty() || accountId.trimmed().isEmpty() || delta == 0) return;
+    QJsonArray ids;
+    for (const auto &v : currentIds) {
+        const auto s = v.toString().trimmed();
+        if (!s.isEmpty()) ids.append(s);
+    }
+    QJsonObject move{{"accountId", accountId.trimmed()}, {"delta", delta}};
+    if (!ids.isEmpty()) move.insert("currentIds", ids);
+    command("provider.autoSwitch.update", {{"agentKind", kind.trimmed()}, {"moveAccountOrder", move}}, [this](const QJsonValue &value) {
+        if (!value.isObject()) return;
+        m_autoSwitch = value.toObject().toVariantMap();
+        emit autoSwitchChanged();
+        emit accountsChanged();
+    });
 }
 void HostController::loadAccounts(const QString &kind) {
     if (!m_bridgeReady) return;

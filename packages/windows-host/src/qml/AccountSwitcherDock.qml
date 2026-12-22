@@ -22,6 +22,7 @@ ColumnLayout {
     property bool addExpanded: false
     property string addButtonLabel: "添加账号"
     property bool showRefresh: false
+    property bool autoSwitchEnabled: false
     property string statusText: ""
     property color statusColor: Theme.inkMuted
 
@@ -29,6 +30,9 @@ ColumnLayout {
     signal addRequested()
     signal importNativeRequested()
     signal refreshRequested()
+    signal autoSwitchToggled(bool enabled)
+    signal pauseToggled(string accountId, bool paused)
+    signal moveOrderRequested(string accountId, int delta, var currentIds)
     signal renameRequested(string accountId, string currentLabel)
     signal reauthRequested(string accountId)
     signal removeRequested(string accountId, string label)
@@ -62,6 +66,16 @@ ColumnLayout {
         var n = Math.min(6, list.length)
         for (var i = 0; i < n; ++i) out.push(list[i])
         return out
+    }
+
+    function currentAutoSwitchIds() {
+        var list = root.accounts || []
+        var ids = []
+        for (var i = 0; i < list.length; ++i) {
+            var item = list[i]
+            ids.push(item.autoSwitchId || item.id)
+        }
+        return ids
     }
 
     // Header: title + overlapping mini-avatar roster stack + contextual micro-actions
@@ -179,6 +193,57 @@ ColumnLayout {
             color: root.statusColor
         }
 
+        AbstractButton {
+            id: autoSwitchBtn
+            objectName: "autoSwitchToggle-" + root.kind
+            visible: (root.accounts || []).length >= 2 || root.autoSwitchEnabled
+            implicitHeight: 28
+            implicitWidth: autoSwitchRow.implicitWidth + 18
+            hoverEnabled: true
+            enabled: !root.busy
+            Accessible.role: Accessible.CheckBox
+            Accessible.name: "自动切号"
+            Accessible.checked: root.autoSwitchEnabled
+            onClicked: root.autoSwitchToggled(!root.autoSwitchEnabled)
+
+            background: Rectangle {
+                radius: 14
+                color: root.autoSwitchEnabled
+                    ? Qt.alpha(root.accentColor, Theme.dark ? 0.22 : 0.12)
+                    : autoSwitchBtn.hovered
+                        ? Theme.surfaceLift
+                        : Qt.alpha(Theme.ink, Theme.dark ? 0.07 : 0.04)
+                border.width: 1
+                border.color: root.autoSwitchEnabled
+                    ? Qt.alpha(root.accentColor, 0.72)
+                    : Qt.alpha(Theme.hairline, 0.72)
+                Behavior on color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+                Behavior on border.color { enabled: Theme.motionEnabled; ColorAnimation { duration: Theme.durState } }
+            }
+
+            contentItem: Row {
+                id: autoSwitchRow
+                anchors.centerIn: parent
+                spacing: 5
+
+                Rectangle {
+                    width: 6
+                    height: 6
+                    radius: 3
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.autoSwitchEnabled ? root.accentColor : Theme.inkFaint
+                }
+
+                Label {
+                    text: "自动切号"
+                    font.pixelSize: Theme.caption
+                    font.weight: root.autoSwitchEnabled ? Font.DemiBold : Font.Medium
+                    color: root.autoSwitchEnabled ? root.accentColor : Theme.inkMuted
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+        }
+
         ActionButton {
             objectName: "importNativeAccount-" + root.kind
             visible: root.canImportNative
@@ -240,12 +305,16 @@ ColumnLayout {
                 readonly property bool isActive: modelData.active === true
                 readonly property bool isNative: modelData.isNative === true
                 readonly property bool needsSignIn: modelData.needsSignIn === true
+                readonly property bool isPaused: modelData.paused === true
+                readonly property double coolingUntil: typeof modelData.coolingUntil === "number" ? modelData.coolingUntil : 0
+                readonly property bool isCooling: coolingUntil > 0
                 readonly property bool hovered: cardHover.hovered || moreBtn.hovered
                 readonly property bool clickable: !root.busy && !isActive && !needsSignIn
                 readonly property var quota: modelData.providerId ? (root.quotas[root.kind + ":" + modelData.providerId] || null) : null
                 readonly property var quotaPools: root.quotaPoolsFor(quota)
                 readonly property bool showQuotaRow: isActive && !!modelData.providerId && (root.kind === "codex" || root.kind === "claude" || root.kind === "agy")
-                readonly property bool hasMenuActions: !isNative && (modelData.canRename === true || modelData.canReauth === true || modelData.canRemove === true)
+                readonly property bool hasAutoSwitchActions: (root.accounts || []).length >= 2 || isPaused
+                readonly property bool hasMenuActions: hasAutoSwitchActions || (!isNative && (modelData.canRename === true || modelData.canReauth === true || modelData.canRemove === true))
 
                 objectName: "accountCard-" + root.kind + "-" + modelData.id
                 Layout.fillWidth: true
@@ -396,6 +465,26 @@ ColumnLayout {
                                         font.pixelSize: Theme.caption
                                         font.weight: Font.Medium
                                         color: slotCard.needsSignIn ? Theme.warning : slotCard.isActive ? root.accentColor : Theme.inkMuted
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: slotCard.isPaused || slotCard.isCooling
+                                    objectName: "accountAutoSwitchBadge-" + root.kind + "-" + slotCard.modelData.id
+                                    radius: 6
+                                    implicitHeight: 18
+                                    implicitWidth: autoBadgeLabel.implicitWidth + 10
+                                    color: slotCard.isCooling
+                                        ? Qt.alpha(Theme.warning, 0.14)
+                                        : Qt.alpha(Theme.ink, Theme.dark ? 0.12 : 0.07)
+
+                                    Label {
+                                        id: autoBadgeLabel
+                                        anchors.centerIn: parent
+                                        text: slotCard.isPaused ? "暂停切号" : "冷却中"
+                                        font.pixelSize: Theme.caption
+                                        font.weight: Font.Medium
+                                        color: slotCard.isCooling ? Theme.warning : Theme.inkMuted
                                     }
                                 }
 
@@ -715,7 +804,7 @@ ColumnLayout {
         }
         padding: 6
         background: Surface {
-            implicitWidth: 152
+            implicitWidth: 164
             anchors.fill: parent
             anchors.margins: -14
             margin: 14
@@ -723,6 +812,30 @@ ColumnLayout {
             surface: Theme.surfaceBase
             shadowScale: 0.75
             floatsOverModal: true
+        }
+        MenuItem {
+            objectName: "accountPauseItem-" + root.kind
+            text: accountMenu.target.paused === true ? "恢复自动切号" : "暂停自动切号"
+            visible: (root.accounts || []).length >= 2 || accountMenu.target.paused === true
+            height: visible ? implicitHeight : 0
+            enabled: !root.busy
+            onTriggered: root.pauseToggled(accountMenu.target.autoSwitchId || accountMenu.target.id, accountMenu.target.paused !== true)
+        }
+        MenuItem {
+            objectName: "accountMoveUpItem-" + root.kind
+            text: "上移切号顺位"
+            visible: (root.accounts || []).length >= 2
+            height: visible ? implicitHeight : 0
+            enabled: !root.busy && (accountMenu.target.orderIndex || 0) > 0
+            onTriggered: root.moveOrderRequested(accountMenu.target.autoSwitchId || accountMenu.target.id, -1, root.currentAutoSwitchIds())
+        }
+        MenuItem {
+            objectName: "accountMoveDownItem-" + root.kind
+            text: "下移切号顺位"
+            visible: (root.accounts || []).length >= 2
+            height: visible ? implicitHeight : 0
+            enabled: !root.busy && (accountMenu.target.orderIndex || 0) < (root.accounts || []).length - 1
+            onTriggered: root.moveOrderRequested(accountMenu.target.autoSwitchId || accountMenu.target.id, 1, root.currentAutoSwitchIds())
         }
         MenuItem {
             text: "重命名"

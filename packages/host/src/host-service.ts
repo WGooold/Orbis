@@ -57,6 +57,12 @@ import {
   type MultiAgentSubscriptionPaths,
   type MultiUpstreamSubscriptionAgentKind,
 } from "./multi-agent-subscription.js";
+import {
+  SubscriptionAutoSwitchController,
+  type AutoSwitchCandidateInfo,
+  type SubscriptionAutoSwitchPublicState,
+  type SubscriptionAutoSwitchUpdatePatch,
+} from "./subscription-auto-switch.js";
 import { sharedViewBackend } from "./shared-session-view.js";
 import { KeyedLanes, ProviderLaunchGate, providerGroup } from "./launch-lanes.js";
 import type { ProviderSummary } from "./provider-manager.js";
@@ -392,6 +398,7 @@ export type HostServiceOptions = {
   queryAgyAccountSubscription?: (target: AgyAccountQuotaTarget) => Promise<SubscriptionQuota>;
   multiAgentSubscriptions?: MultiAgentSubscriptionManager;
   multiAgentSubscriptionPaths?: MultiAgentSubscriptionPaths;
+  onSubscriptionAutoSwitchChanged?: (state: SubscriptionAutoSwitchPublicState) => void;
   createOpenCodeConnection?: () => OpenCodeServiceConnection;
   /** 按需启动并连接 Codex Desktop；返回的 runtime 会被动态挂载到本服务。 */
   ensureCodexDesktop?: () => Promise<CodexRuntime | undefined>;
@@ -1048,6 +1055,8 @@ export class HostService {
   readonly #hermesConfigurations: SessionConfigurationStore;
   readonly #agyDesktopConfigurations: SessionConfigurationStore;
   readonly #multiAgentSubscriptions: MultiAgentSubscriptionManager;
+  readonly #subscriptionAutoSwitch: SubscriptionAutoSwitchController;
+  readonly #recentRuntimeErrors = new Map<string, { text: string; code?: string; at: number }>();
   #desktopLedgerWrite: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -1093,6 +1102,21 @@ export class HostService {
         stateDir,
         ...(derivedSubPaths ? { paths: derivedSubPaths } : {}),
       });
+    this.#subscriptionAutoSwitch = new SubscriptionAutoSwitchController({
+      stateDir,
+      listCandidates: (qk) => this.#listAutoSwitchCandidates(qk),
+      queryAgentQuota: async (qk) => {
+        const res = await this.#botQuerySubscriptionQuota({ agentKind: qk, includeStandby: true });
+        return res.results[0] ?? null;
+      },
+      isAgentBusy: (qk, excludeRuntimeId) => this.#isSubscriptionAgentBusy(qk, excludeRuntimeId),
+      performSwitch: (qk, targetAccountId) => this.#performSubscriptionSwitchInternal(qk, targetAccountId),
+      continueSession: (args) => this.#continueSessionAfterAutoSwitch(args),
+      ...(options.onSubscriptionAutoSwitchChanged
+        ? { onStateChanged: options.onSubscriptionAutoSwitchChanged }
+        : {}),
+      ...(options.log ? { log: options.log } : {}),
+    });
     // 记录要跨重启保留：重启后「上一轮为什么连不上」仍然读得到，否则排查只能靠现场的这一次。
     this.#diagnostics = new DiagnosticJournal({ persistence: createDiagnosticJournalFileStore(stateDir) });
     this.#identity = identity;
@@ -2867,6 +2891,7 @@ export class HostService {
         if (request.type === "provider.switch") {
           if (!this.#options.agySwitchAccount) throw new ProviderError("此 Host 暂不支持切换 Antigravity 账号");
           const providers = await this.changeProvider("agy", () => this.#options.agySwitchAccount!(request.id!));
+          await this.#subscriptionAutoSwitch.noteManualAccountSelection("agy");
           requireCurrent();
           send(providerResult(request, providers));
           this.announceProviderChange("agy", deviceId);
@@ -2903,7 +2928,10 @@ export class HostService {
         : await this.changeProvider(request.kind, () => manager.switch(request.kind, request.id!, request.enabled));
       requireCurrent();
       send(providerResult(request, providers, request.kind === "codex" && manager.proxyTakeoverActive));
-      if (request.type === "provider.switch") this.announceProviderChange(request.kind, deviceId);
+      if (request.type === "provider.switch") {
+        await this.#subscriptionAutoSwitch.noteManualAccountSelection(request.kind);
+        this.announceProviderChange(request.kind, deviceId);
+      }
       // 这次真的读了清单：把完整摘要写进模型。会话列表那条路径不再写这个领域，所以不会互相覆盖。
       void this.refreshProviderFacts();
     } catch (error) {
@@ -3353,6 +3381,8 @@ export class HostService {
                 handleProviderLoopbackRpc(
                   {
                     providers: this.#options.providers!,
+                    stateDir: this.#stateDir,
+                    autoSwitch: this.#subscriptionAutoSwitch,
                     changeProvider: (kind, work, mode) => this.changeProvider(kind, work, mode),
                     announceProviderChange: kind => this.announceProviderChange(kind),
                   },
@@ -4801,25 +4831,109 @@ export class HostService {
       return { ok: false, error: "缺少目标订阅账号标识 (accountId)" };
     }
 
-    // 1. Refuse switching while non-foreman worker/user sessions on the target agent are running or awaiting approval
+    if (this.#isSubscriptionAgentBusy(agentKind)) {
+      const targetRuntimeKinds: ReadonlySet<AgentKind> =
+        agentKind === "codex"
+          ? new Set<AgentKind>(["codex", "codexDesktop"])
+          : agentKind === "agy"
+            ? new Set<AgentKind>(["agy", "agyDesktop"])
+            : new Set<AgentKind>([agentKind as AgentKind]);
+      const busyRuntime = this.#runtimesSnapshot().find((r) => {
+        if (r.botRole === "foreman") return false;
+        const sc = this.#agentFacts.scopeOf(r.runtimeId);
+        const rk = (sc?.kind === "agent" ? sc.key.agentKind : "pi") as AgentKind;
+        return targetRuntimeKinds.has(rk) && (r.status === "running" || r.status === "waiting_local_interaction");
+      });
+      return {
+        ok: false,
+        code: "AGENT_BUSY",
+        error: `当前 ${agentKind} 有正在运行或等待确认的会话（${busyRuntime?.name || busyRuntime?.cwd || agentKind}），为避免中断任务，请等其结束后再切换订阅账号`,
+      };
+    }
+
+    const res = await this.#performSubscriptionSwitchInternal(agentKind, trimmedAccount, defaultModel);
+    if (res.ok) {
+      await this.#subscriptionAutoSwitch.noteManualAccountSelection(agentKind);
+    }
+    return res;
+  }
+
+  subscriptionAutoSwitchState(): Promise<SubscriptionAutoSwitchPublicState> {
+    return this.#subscriptionAutoSwitch.getState();
+  }
+
+  updateSubscriptionAutoSwitch(
+    patch: SubscriptionAutoSwitchUpdatePatch,
+  ): Promise<SubscriptionAutoSwitchPublicState> {
+    return this.#subscriptionAutoSwitch.updateSettings(patch);
+  }
+
+  noteManualAccountSelection(kind: AgentKind | SubscriptionQuotaAgentKind): Promise<void> {
+    return this.#subscriptionAutoSwitch.noteManualAccountSelection(kind);
+  }
+
+  noteAccountSignedIn(kind: SubscriptionQuotaAgentKind, accountId: string): void {
+    this.#subscriptionAutoSwitch.noteAccountSignedIn(kind, accountId);
+  }
+
+  #isSubscriptionAgentBusy(
+    agentKind: SubscriptionQuotaAgentKind,
+    excludeRuntimeId?: string,
+  ): boolean {
     const targetRuntimeKinds: ReadonlySet<AgentKind> =
       agentKind === "codex"
         ? new Set<AgentKind>(["codex", "codexDesktop"])
-        : new Set<AgentKind>([agentKind as AgentKind]);
-    const busyRuntime = this.#runtimesSnapshot().find((r) => {
+        : agentKind === "agy"
+          ? new Set<AgentKind>(["agy", "agyDesktop"])
+          : new Set<AgentKind>([agentKind as AgentKind]);
+    return this.#runtimesSnapshot().some((r) => {
       if (r.botRole === "foreman") return false;
+      if (excludeRuntimeId && r.runtimeId === excludeRuntimeId) return false;
       const sc = this.#agentFacts.scopeOf(r.runtimeId);
       const rk = (sc?.kind === "agent" ? sc.key.agentKind : "pi") as AgentKind;
       if (!targetRuntimeKinds.has(rk)) return false;
       return r.status === "running" || r.status === "waiting_local_interaction";
     });
-    if (busyRuntime) {
-      return {
-        ok: false,
-        code: "AGENT_BUSY",
-        error: `当前 ${agentKind} 有正在运行或等待确认的会话（${busyRuntime.name || busyRuntime.cwd}），为避免中断任务，请等其结束后再切换订阅账号`,
-      };
+  }
+
+  async #listAutoSwitchCandidates(
+    kind: SubscriptionQuotaAgentKind,
+  ): Promise<AutoSwitchCandidateInfo[]> {
+    if (kind === "agy") {
+      const targets = (await this.#options.agyListQuotaTargets?.().catch(() => [])) ?? [];
+      return targets
+        .filter((t) => agyUsesGoogle(t.account.authMethod))
+        .map((t) => ({
+          id: t.account.id,
+          label: t.account.label || t.account.email || t.account.id,
+          active: t.account.active,
+          sameUpstream: true,
+          authMethod: t.account.authMethod,
+        }));
     }
+    if (kind === "codex" || kind === "claude") {
+      const manager = this.#options.providers;
+      if (!manager) return [];
+      const { active, standby } = await manager.listSubscriptionCandidates(kind);
+      return [...(active ? [active] : []), ...standby].map((c) => ({
+        id: c.targetId,
+        label: c.label,
+        active: c.active,
+        sameUpstream: true,
+        ...(c.mode === "native_profile" ? { isNative: true } : {}),
+        ...(c.needsSignIn ? { needsSignIn: true } : {}),
+      }));
+    }
+    return this.#multiAgentSubscriptions.listCandidateSlots(
+      kind as MultiUpstreamSubscriptionAgentKind,
+    );
+  }
+
+  async #performSubscriptionSwitchInternal(
+    agentKind: SubscriptionQuotaAgentKind,
+    trimmedAccount: string,
+    defaultModel?: string,
+  ): Promise<{ ok: boolean; agentKind?: string; accountId?: string; accountLabel?: string; providerId?: string; changed?: boolean; error?: string }> {
 
     try {
       if (agentKind === "agy") {
@@ -5156,6 +5270,8 @@ export class HostService {
           ...(includeStandby !== undefined ? { includeStandby } : {}),
         }),
       switchSubscriptionAccount: async (args) => this.#botSwitchSubscriptionAccount(args),
+      autoSwitchSubscriptionBeforeDispatch: async (args) =>
+        this.#subscriptionAutoSwitch.ensureQuotaBeforeDispatch(args),
       publishBotNotice: (botId, notice) => {
         this.#botBackend?.publishNotice(botId, notice);
         if (notice.kind === "suggestion") return; // Chat only, never an approval push.
@@ -8374,6 +8490,11 @@ export class HostService {
       this.#notifications.attach(runtimeId, event.metadata.sessionId);
     }
     if (event.type === "notification.source") {
+      for (const n of event.notifications) {
+        if (n.severity === "error" || n.code === "codex.turn.failed") {
+          this.#recentRuntimeErrors.set(runtimeId, { text: n.message, code: n.code, at: Date.now() });
+        }
+      }
       if (!this.#notifications.apply(runtimeId, event)) this.#options.log?.(`通知来源尚未核对或被拒绝 (${runtimeId})`);
       return;
     }
@@ -8413,6 +8534,11 @@ export class HostService {
       }
     }
     if (event.type === "command.result" || (event.type === "runtime.error" && event.commandId !== undefined)) {
+      if (event.type === "runtime.error") {
+        this.#recentRuntimeErrors.set(runtimeId, { text: event.message, at: Date.now() });
+      } else if (!event.ok && event.error) {
+        this.#recentRuntimeErrors.set(runtimeId, { text: event.error, ...(event.status ? { code: event.status } : {}), at: Date.now() });
+      }
       this.#workerControls.observe(runtimeId, event);
       const turnBound = event.type === "command.result" && event.status === "pending" &&
         (this.#botBackend?.ownsRuntime(runtimeId) || this.#agy?.ownsRuntime(runtimeId) ||
@@ -8440,10 +8566,145 @@ export class HostService {
       return;
     }
     // All current remote notices have one authority. Uncorrelated legacy errors cannot revive them.
-    if (event.type === "runtime.error") { this.#options.log?.(`未关联 runtime.error (${runtimeId}): ${event.message}`); return; }
-    if (event.type === "turn.started") this.#workerControls.invalidate(runtimeId);
+    if (event.type === "runtime.error") {
+      this.#recentRuntimeErrors.set(runtimeId, { text: event.message, at: Date.now() });
+      this.#options.log?.(`未关联 runtime.error (${runtimeId}): ${event.message}`);
+      return;
+    }
+    if (event.type === "turn.started") {
+      this.#recentRuntimeErrors.delete(runtimeId);
+      this.#workerControls.invalidate(runtimeId);
+    }
+    this.#observeAutoSubscriptionSwitchEvent(runtimeId, event);
     this.#observeBotEvent(runtimeId, event);
     this.#broadcastDeviceMessage(this.#runtimeEventMessage(runtimeId, event));
+  }
+
+  #observeAutoSubscriptionSwitchEvent(runtimeId: string, event: RuntimeEvent): void {
+    if (this.#isBotEngineRuntime(runtimeId)) return;
+    const scope = this.#agentFacts.scopeOf(runtimeId);
+    const agentKind = (scope?.kind === "agent" ? scope.key.agentKind : undefined);
+    const sessionId = scope?.kind === "agent" ? scope.key.sessionId : undefined;
+
+    if (event.type === "message.finished" && event.message.role === "assistant") {
+      const text = event.message.content
+        .map((c) => ("text" in c && typeof c.text === "string" ? c.text : ""))
+        .join("\n")
+        .trim();
+      if (text && text.length <= 2048) {
+        const existing = this.#recentRuntimeErrors.get(runtimeId);
+        if (!existing || Date.now() - existing.at > 15_000) {
+          this.#recentRuntimeErrors.set(runtimeId, { text, at: Date.now() });
+        }
+      }
+      return;
+    }
+
+    if (event.type === "runtime.status" && event.status === "idle" && agentKind) {
+      void this.#subscriptionAutoSwitch.drainDeferredIfIdle(agentKind).catch(() => undefined);
+      return;
+    }
+
+    const turn =
+      event.type === "turn.finished"
+        ? event
+        : event.type === "session.patch"
+          ? event.live?.turn
+          : null;
+    if (!turn || !turn.outcome || turn.outcome === "unknown" || !agentKind) return;
+
+    if (turn.outcome === "completed") {
+      this.#recentRuntimeErrors.delete(runtimeId);
+      this.#subscriptionAutoSwitch.noteSessionTurnSucceeded(sessionId || runtimeId);
+      void this.#subscriptionAutoSwitch.drainDeferredIfIdle(agentKind).catch(() => undefined);
+      return;
+    }
+
+    if (turn.outcome === "failed") {
+      const turnErr =
+        "errorMessage" in turn && typeof (turn as { errorMessage?: unknown }).errorMessage === "string"
+          ? (turn as { errorMessage: string }).errorMessage
+          : undefined;
+      const recorded = this.#recentRuntimeErrors.get(runtimeId);
+      const errorText = turnErr || recorded?.text;
+      const errorCode = recorded?.code;
+      if (!errorText && !errorCode) return;
+      const liveMeta = this.#runtimesSnapshot().find((r) => r.runtimeId === runtimeId);
+      const rawModel = liveMeta?.currentTurnConfiguration?.model ?? liveMeta?.model;
+      const model =
+        typeof rawModel === "string"
+          ? rawModel
+          : rawModel && typeof rawModel === "object" && "id" in rawModel && typeof rawModel.id === "string"
+            ? rawModel.id
+            : undefined;
+      const turnId = turn.turnId || `turn-${Date.now()}`;
+      void this.#subscriptionAutoSwitch
+        .handleRuntimeUsageLimit({
+          runtimeId,
+          sessionId: sessionId ?? liveMeta?.sessionId ?? null,
+          agentKind,
+          turnId,
+          turnEndedAt: Date.now(),
+          ...(model ? { model } : {}),
+          ...(errorText ? { errorText } : {}),
+          ...(errorCode ? { errorCode } : {}),
+        })
+        .then((outcome) => {
+          if (!outcome) return;
+          if (outcome.switched || outcome.notice) {
+            this.#notifications.outcome(runtimeId, {
+              code: "subscription.auto_switch",
+              occurrenceId: `${turnId}:autoswitch`,
+              scope: { turnId },
+              lifecycle: "outcome",
+              severity: outcome.switched ? "info" : "warning",
+              message: outcome.notice ?? "已自动切换备用订阅账号",
+              displayMs: 12_000,
+            });
+          }
+        })
+        .catch((err) => {
+          this.#options.log?.(`[auto-switch] 处理用量上限失败: ${describeError(err)}`);
+        });
+    }
+  }
+
+  async #continueSessionAfterAutoSwitch(input: {
+    runtimeId: string;
+    sessionId?: string | null | undefined;
+    agentKind: AgentKind;
+  }): Promise<boolean> {
+    if (this.#providerFactsClosing || this.#serviceClosed) return false;
+    const continuationText = "请从刚才中断的位置继续。";
+    const live = this.#runtimesSnapshot().find((r) => r.runtimeId === input.runtimeId);
+    // If the runtime stayed alive in-process (e.g. OpenCode / Pi / Hermes / Codex hot-route), send directly
+    if (live && live.status === "idle" && input.agentKind !== "claude" && input.agentKind !== "agy") {
+      const sentDirect = await this.#botSendPrompt(input.runtimeId, continuationText);
+      if (sentDirect) return true;
+    }
+    // Otherwise re-open/resume by sessionId on the newly switched account credentials and send continuation
+    const sid = input.sessionId ?? live?.sessionId;
+    if (!sid) return false;
+    const current = this.#sourceCurrent(input.agentKind);
+    if (!current() || this.#disabledSources.has(input.agentKind)) return false;
+    const backend = await this.#configuredBackend(input.agentKind, current);
+    const spawnMode =
+      backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND
+        ? ("headless" as const)
+        : ("tui" as const);
+    const act = await this.#sessionLanes.run([sessionLane(sid)], () =>
+      backend.activate(
+        {
+          type: "resume",
+          sessionId: sid,
+        },
+        { spawnMode },
+      ),
+    );
+    const resolvedSessionId = act.sessionId ?? sid;
+    const found = await this.#waitForBotRuntime(backend, resolvedSessionId);
+    if (!found?.runtimeId) return false;
+    return this.#botSendPrompt(found.runtimeId, continuationText);
   }
 
   readonly #pushWakeReceipts = new PushWakeReceipts();

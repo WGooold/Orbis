@@ -147,6 +147,7 @@ class HostController : public QObject {
     Q_PROPERTY(bool providerModelsLoading READ providerModelsLoading NOTIFY changed)
     Q_PROPERTY(QVariantMap codexAccounts READ codexAccounts NOTIFY accountsChanged)
     Q_PROPERTY(QVariantMap claudeAccounts READ claudeAccounts NOTIFY accountsChanged)
+    Q_PROPERTY(QVariantMap autoSwitch READ autoSwitch NOTIFY autoSwitchChanged)
     Q_PROPERTY(QVariantMap claudeLogin READ claudeLogin NOTIFY claudeLoginChanged)
     Q_PROPERTY(bool accountSwitching READ accountSwitching NOTIFY accountsChanged)
     /** HOST-STAR-01: GitHub Star state ("checking", "notStarred", "web", "starring", "starred"). */
@@ -292,6 +293,7 @@ public:
     bool providerModelsLoading() const { return m_methods.values().contains("provider.models"); }
     QVariantMap codexAccounts() const { return m_codexAccounts; }
     QVariantMap claudeAccounts() const { return m_claudeAccounts; }
+    QVariantMap autoSwitch() const { return m_autoSwitch; }
     QVariantMap claudeLogin() const { return m_claudeLogin; }
     bool accountSwitching() const { return m_accountSwitching; }
     QString githubStarState() const { return m_githubStarState; }
@@ -371,6 +373,10 @@ public:
     Q_INVOKABLE void fetchProviderModels(const QVariantMap &draft);
     Q_INVOKABLE void oauthAccount(const QString &operation, const QString &id = "");
     Q_INVOKABLE void loadAccounts(const QString &kind);
+    Q_INVOKABLE void loadAutoSwitch();
+    Q_INVOKABLE void setAutoSwitchEnabled(bool enabled);
+    Q_INVOKABLE void setAccountPaused(const QString &kind, const QString &accountId, bool paused);
+    Q_INVOKABLE void moveAccountOrder(const QString &kind, const QString &accountId, int delta, const QVariantList &currentIds = {});
     Q_INVOKABLE void selectAccount(const QString &kind, const QString &accountId = "");
     Q_INVOKABLE void renameAccount(const QString &kind, const QString &accountId, const QString &displayName);
     Q_INVOKABLE void removeAccount(const QString &kind, const QString &accountId);
@@ -498,6 +504,7 @@ signals:
     void providersChanged();
     void providerPresetsChanged();
     void accountsChanged();
+    void autoSwitchChanged();
     void claudeLoginChanged();
     void paired();
     void providerDraftReady(const QVariantMap &draft);
@@ -704,6 +711,7 @@ private:
     QVariantMap m_providerQuotas;
     QVariantMap m_codexAccounts;
     QVariantMap m_claudeAccounts;
+    QVariantMap m_autoSwitch;
     QVariantMap m_claudeLogin;
     bool m_accountSwitching = false;
     QString m_providerKind = "codex";

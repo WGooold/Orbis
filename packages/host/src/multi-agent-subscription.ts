@@ -1143,6 +1143,30 @@ export class MultiAgentSubscriptionManager {
   }
 
   /**
+   * Lists all synced subscription slots (active + standby) for `kind` with zero network I/O.
+   */
+  listCandidateSlots(kind: MultiUpstreamSubscriptionAgentKind): Promise<
+    Array<{
+      id: string;
+      label: string;
+      active: boolean;
+      upstreamProvider: string;
+      sameUpstream: boolean;
+    }>
+  > {
+    return this.#withLock(kind, async () => {
+      const { vault, activeSlot, configuredUpstream } = await this.#syncLiveState(kind);
+      return vault.slots.map((slot) => ({
+        id: slot.accountId,
+        label: slot.label,
+        active: slot.accountId === activeSlot?.accountId,
+        upstreamProvider: slot.upstreamProvider,
+        sameUpstream: Boolean(configuredUpstream && slot.upstreamProvider === configuredUpstream),
+      }));
+    });
+  }
+
+  /**
    * Queries subscription quota for `pi`, `opencode`, `hermes`, or `openclaw`, applying lazy standby
    * probing unless `options.includeStandby === true` or the active subscription has a warning/unavailable state.
    */
