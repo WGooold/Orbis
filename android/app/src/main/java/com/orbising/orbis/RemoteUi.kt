@@ -180,6 +180,7 @@ internal fun NeumorphTextField(
     trailingIcon: (@Composable () -> Unit)? = null,
     supportingText: (@Composable () -> Unit)? = null,
     enabled: Boolean = true,
+    readOnly: Boolean = false,
     isError: Boolean = false,
     singleLine: Boolean = false,
     minLines: Int = 1,
@@ -195,7 +196,7 @@ internal fun NeumorphTextField(
     NeumorphTextField(field.copy(text = value), { next ->
         field = next
         if (next.text != value) onValueChange(next.text)
-    }, modifier, label, placeholder, leadingIcon, trailingIcon, supportingText, enabled, isError,
+    }, modifier, label, placeholder, leadingIcon, trailingIcon, supportingText, enabled, readOnly, isError,
         singleLine, minLines, maxLines, keyboardOptions, keyboardActions, visualTransformation, textStyle, colors, shape)
 }
 
@@ -211,6 +212,7 @@ internal fun NeumorphTextField(
     trailingIcon: (@Composable () -> Unit)? = null,
     supportingText: (@Composable () -> Unit)? = null,
     enabled: Boolean = true,
+    readOnly: Boolean = false,
     isError: Boolean = false,
     singleLine: Boolean = false,
     minLines: Int = 1,
@@ -241,6 +243,7 @@ internal fun NeumorphTextField(
             leadingIcon = leadingIcon,
             trailingIcon = trailingIcon,
             enabled = enabled,
+            readOnly = readOnly,
             isError = isError,
             singleLine = singleLine,
             minLines = minLines,

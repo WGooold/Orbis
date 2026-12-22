@@ -119,4 +119,41 @@ internal object OrbisSymbols {
             }
         }.build()
     }
+
+    val Keyboard: ImageVector by lazy {
+        ImageVector.Builder(
+            name = "Orbis.Keyboard",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f,
+        ).apply {
+            path(
+                stroke = SolidColor(Color(0xFF000000)),
+                strokeLineWidth = 1.85f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4.6f, 5.5f)
+                horizontalLineTo(19.4f)
+                quadTo(21.5f, 5.5f, 21.5f, 7.6f)
+                verticalLineTo(16.4f)
+                quadTo(21.5f, 18.5f, 19.4f, 18.5f)
+                horizontalLineTo(4.6f)
+                quadTo(2.5f, 18.5f, 2.5f, 16.4f)
+                verticalLineTo(7.6f)
+                quadTo(2.5f, 5.5f, 4.6f, 5.5f)
+                close()
+                moveTo(6.2f, 9.2f); horizontalLineTo(7.0f)
+                moveTo(9.8f, 9.2f); horizontalLineTo(10.6f)
+                moveTo(13.4f, 9.2f); horizontalLineTo(14.2f)
+                moveTo(17.0f, 9.2f); horizontalLineTo(17.8f)
+                moveTo(6.2f, 12.2f); horizontalLineTo(7.0f)
+                moveTo(9.8f, 12.2f); horizontalLineTo(10.6f)
+                moveTo(13.4f, 12.2f); horizontalLineTo(14.2f)
+                moveTo(17.0f, 12.2f); horizontalLineTo(17.8f)
+                moveTo(7.8f, 15.3f); horizontalLineTo(16.2f)
+            }
+        }.build()
+    }
 }

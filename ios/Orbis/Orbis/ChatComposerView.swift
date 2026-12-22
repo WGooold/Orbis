@@ -201,6 +201,9 @@ struct ChatComposerView: View, Equatable {
     @State private var photoSelection: ChatFileSelection?
     @State private var photoLoadTask: Task<Void, Never>?
     @State private var voiceInput = VoiceInputController()
+    @State private var voiceBarMode = false
+    @State private var voiceHoldFromFullBar = true
+    @State private var voiceDirectSendPending = false
     @State private var voiceSavedDraft: String?
     @State private var voicePreStartDraft: String?
     @State private var voiceTappedWhileHandsFree = false
@@ -363,13 +366,32 @@ struct ChatComposerView: View, Equatable {
             if isBotMainChat {
                 OrbisBotChatDecisionDock(connection: actions.connection)
                 VStack(spacing: 0) {
-                    draftField
-                        .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 4)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(minHeight: 40)
+                    if voiceBarMode {
+                        if hasText && !voiceInput.isActive {
+                            Text(currentDraft)
+                                .font(.orbisBody())
+                                .foregroundStyle(p.text)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 2)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    OrbisHaptics.selectionChanged()
+                                    voiceBarMode = false
+                                    composerFocus.focused = true
+                                }
+                        }
+                        holdToTalkBar
+                            .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, 6)
+                    } else {
+                        draftField
+                            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minHeight: 40)
+                    }
 
                     HStack(alignment: .center, spacing: 4) {
-                        if foldReading && focused {
+                        if foldReading && focused && !voiceBarMode {
                             OrbisIconButton(symbol: "keyboard.chevron.compact.down",
                                             label: L10n.tr("收起键盘"), tint: accent, compact: true) {
                                 composerFocus.focused = false
@@ -383,8 +405,26 @@ struct ChatComposerView: View, Equatable {
                                 enabled: facts.canSend && !voiceInput.isActive
                             )
                         }
+                        if voiceBarMode && !voiceInput.isActive {
+                            Button {
+                                OrbisHaptics.selectionChanged()
+                                _ = voiceInput.cycleLanguage()
+                            } label: {
+                                Text(voiceInput.language.badge)
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(p.lift, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
                         Spacer(minLength: 0)
-                        voiceButton
+                        if voiceBarMode {
+                            keyboardModeButton(compact: true)
+                        } else {
+                            voiceButton
+                        }
                         submitButton
                     }
                     .padding(.horizontal, 4).padding(.bottom, 4)
@@ -396,6 +436,42 @@ struct ChatComposerView: View, Equatable {
                 )
                 .orbisAnchor(sendFlight.composer)
                 .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 12)
+            } else if voiceBarMode {
+                VStack(spacing: 4) {
+                    if hasText && !voiceInput.isActive {
+                        HStack(spacing: 8) {
+                            Text(currentDraft)
+                                .font(.orbisCaption())
+                                .foregroundStyle(p.text)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Text(L10n.tr("编辑"))
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(accent)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(p.lift, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(.horizontal, 14)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            OrbisHaptics.selectionChanged()
+                            voiceBarMode = false
+                            composerFocus.focused = true
+                        }
+                    }
+                    HStack(alignment: .bottom, spacing: 8) {
+                        if !textOnly {
+                            attachmentMenu
+                        }
+                        keyboardModeButton(compact: false)
+                        holdToTalkBar
+                            .frame(maxWidth: .infinity)
+                            .orbisAnchor(sendFlight.composer)
+                        submitButton
+                    }
+                    .padding(.horizontal, 12).padding(.top, 4).padding(.bottom, 12)
+                }
             } else {
                 ChatComposerRowLayout {
                     if foldReading && focused {
@@ -574,25 +650,61 @@ struct ChatComposerView: View, Equatable {
                         .foregroundStyle(p.secondary)
                     Spacer(minLength: 0)
                 } else if voiceInput.captureMode == .hold {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(isCancelling ? Color.white : p.secondary)
-                        .frame(width: isCancelling ? 32 : 28, height: isCancelling ? 32 : 28)
-                        .background(isCancelling ? p.error : p.base, in: Circle())
+                    let isSendingDirect = voiceInput.holdAction == .sendDirect
+                    let liveSpeech = (voiceInput.draft?.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(liveSpeech.isEmpty ? L10n.tr("正在聆听，请直接说话…") : liveSpeech)
+                            .font(.orbisBody(liveSpeech.isEmpty ? .regular : .medium))
+                            .foregroundStyle(liveSpeech.isEmpty ? p.secondary : p.text)
+                            .lineLimit(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Spacer(minLength: 4)
-                    OrbisLiveVoiceWaveView(
-                        level: isCancelling ? voiceInput.audioLevel * 0.25 : voiceInput.audioLevel,
-                        tint: waveTint,
-                        barCount: 16,
-                        height: 26
-                    )
-                    Spacer(minLength: 4)
+                        HStack(spacing: 10) {
+                            Spacer(minLength: 0)
+                            OrbisLiveVoiceWaveView(
+                                level: isCancelling ? voiceInput.audioLevel * 0.25 : voiceInput.audioLevel,
+                                tint: isCancelling ? p.error : accent,
+                                barCount: 18,
+                                height: 26
+                            )
+                            Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
+                                .font(.orbisCaption(.semibold).monospacedDigit())
+                                .foregroundStyle(p.secondary)
+                            Spacer(minLength: 0)
+                        }
 
-                    Text(isCancelling ? L10n.tr("松开取消") : "\(L10n.tr("松手落字")) \(formatVoiceElapsed(voiceInput.elapsedSeconds))")
-                        .font(.orbisCaption(.semibold).monospacedDigit())
-                        .foregroundStyle(isCancelling ? p.error : accent)
-                        .lineLimit(1)
+                        HStack {
+                            HStack(spacing: 4) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text(L10n.tr(isCancelling ? "松开取消" : "左滑取消"))
+                                    .font(.orbisCaption(.semibold))
+                            }
+                            .foregroundStyle(isCancelling ? Color.white : p.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(isCancelling ? p.error : p.base, in: Capsule())
+
+                            Spacer(minLength: 4)
+                            Text(L10n.tr(isCancelling ? "松开手指即取消" : isSendingDirect ? "松手直接发送" : "松手转文字"))
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(isCancelling ? p.error : accent)
+                            Spacer(minLength: 4)
+
+                            if facts.canSend && !facts.preparing {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.up")
+                                        .font(.system(size: 11, weight: .bold))
+                                    Text(L10n.tr(isSendingDirect ? "松手发送" : voiceHoldFromFullBar ? "右滑发送" : "上滑发送"))
+                                        .font(.orbisCaption(.semibold))
+                                }
+                                .foregroundStyle(isSendingDirect ? p.onAccent : p.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(isSendingDirect ? accent : p.base, in: Capsule())
+                            }
+                        }
+                    }
                 } else {
                     Button {
                         OrbisHaptics.selectionChanged()
@@ -698,6 +810,61 @@ struct ChatComposerView: View, Equatable {
         return String(format: "%d:%02d", mins, secs)
     }
 
+    private func keyboardModeButton(compact: Bool) -> some View {
+        OrbisIconButton(symbol: "keyboard", label: L10n.tr("切换到键盘输入"), tint: accent, compact: compact) {
+            if voiceInput.isListening { finishVoiceInput() }
+            OrbisHaptics.selectionChanged()
+            voiceBarMode = false
+            composerFocus.focused = true
+        }
+        .accessibilityIdentifier("chat-keyboard-mode")
+    }
+
+    private var holdToTalkBar: some View {
+        let p = OrbisPalette(scheme)
+        let isHolding = voiceInput.isListening && voiceInput.captureMode == .hold
+        let isCancelling = isHolding && voiceInput.holdAction == .cancel
+        let isSendingDirect = isHolding && voiceInput.holdAction == .sendDirect
+        let canTrigger = actions.isCurrent && !voiceInput.isFinishing
+        let labelText = L10n.tr(
+            voiceInput.isFinishing ? "正在整理语音" :
+                isCancelling ? "松开 取消" :
+                isSendingDirect ? "松手 发送" :
+                isHolding ? "松开 结束" :
+                hasText ? "按住 继续说话" : "按住 说话"
+        )
+        let labelColor: Color = !canTrigger ? p.faint : isCancelling ? p.error : isHolding ? accent : p.text
+        return ZStack {
+            HStack(spacing: 6) {
+                Image(systemName: "mic.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                Text(labelText)
+                    .font(.orbisBody(.semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(labelColor)
+            .frame(maxWidth: .infinity)
+            .frame(height: isBotMainChat ? 44 : 48)
+            .neuSurface(inset: isHolding, radius: 24, intensity: 0.6, concentric: false, press: isHolding)
+
+            if canTrigger {
+                RemoteDesktopVoiceTouchOverlay(
+                    accessibilityLabel: labelText,
+                    accessibilityIdentifier: "chat-voice-hold-bar",
+                    isSelected: isHolding,
+                    onPressStart: { handleHoldBarPressStart() },
+                    onPressDrag: { dx, dy in handleHoldBarPressDrag(dx: dx, dy: dy) },
+                    onPressRelease: { _, _, _, _ in handleHoldBarPressRelease() },
+                    onPressCancel: { handleChatVoicePressCancel() },
+                    onAccessibilityActivate: { handleChatVoiceAccessibilityToggle() }
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: isBotMainChat ? 44 : 48)
+            }
+        }
+        .allowsHitTesting(canTrigger)
+    }
+
     private var voiceButton: some View {
         let p = OrbisPalette(scheme)
         let active = voiceInput.isListening || voiceInput.isFinishing
@@ -716,7 +883,7 @@ struct ChatComposerView: View, Equatable {
 
             if canTrigger {
                 RemoteDesktopVoiceTouchOverlay(
-                    accessibilityLabel: L10n.tr(voiceInput.isListening ? "结束语音输入" : voiceInput.isFinishing ? "正在整理语音" : "开始语音输入"),
+                    accessibilityLabel: L10n.tr(voiceInput.isListening ? "结束语音输入" : voiceInput.isFinishing ? "正在整理语音" : "切换到按住说话"),
                     accessibilityIdentifier: "chat-voice-input",
                     isSelected: voiceInput.isListening,
                     onPressStart: { handleChatVoicePressStart() },
@@ -782,6 +949,38 @@ struct ChatComposerView: View, Equatable {
         .accessibilityLabel(L10n.tr("添加附件"))
     }
 
+    private func handleHoldBarPressStart() {
+        guard actions.isCurrent, !voiceInput.isActive else { return }
+        voiceHoldFromFullBar = true
+        voiceDirectSendPending = false
+        OrbisHaptics.selectionChanged()
+        startVoiceInput(mode: .hold)
+    }
+
+    private func handleHoldBarPressDrag(dx: CGFloat, dy: CGFloat) {
+        let allowSend = facts.canSend && !facts.preparing && (!kimiComposer || runtime.status != "running")
+        if voiceInput.updateHoldDrag(dx: dx, dy: dy, fromFullWidthBar: true, allowDirectSend: allowSend) {
+            OrbisHaptics.selectionChanged()
+        }
+    }
+
+    private func handleHoldBarPressRelease() {
+        guard voiceInput.isActive, voiceInput.captureMode == .hold else { return }
+        switch voiceInput.holdAction {
+        case .cancel:
+            OrbisHaptics.selectionChanged()
+            cancelVoiceInputRestoringDraft()
+        case .sendDirect:
+            OrbisHaptics.commit()
+            voiceDirectSendPending = true
+            finishVoiceInput()
+            handleReturnSubmit()
+        case .dropToDraft:
+            voiceDirectSendPending = false
+            finishVoiceInput()
+        }
+    }
+
     private func handleChatVoicePressStart() {
         guard actions.isCurrent else { return }
         if voiceInput.isListening && voiceInput.captureMode == .handsFree {
@@ -790,14 +989,22 @@ struct ChatComposerView: View, Equatable {
         }
         voiceTappedWhileHandsFree = false
         guard !voiceInput.isActive else { return }
+        voiceHoldFromFullBar = false
+        voiceDirectSendPending = false
         OrbisHaptics.selectionChanged()
-        let initialMode: RemoteDesktopVoiceCaptureMode = VoiceInputController.hasImmediatePermissions ? .hold : .handsFree
-        startVoiceInput(mode: initialMode)
+        if VoiceInputController.hasImmediatePermissions {
+            startVoiceInput(mode: .hold)
+        } else {
+            composerFocus.focused = false
+            voiceBarMode = true
+            VoiceInputController.prewarmPermissionsIfNeeded()
+        }
     }
 
     private func handleChatVoicePressDrag(dx: CGFloat, dy: CGFloat) {
         guard !voiceTappedWhileHandsFree else { return }
-        if voiceInput.updateHoldDrag(dx: dx, dy: dy) {
+        let allowSend = facts.canSend && !facts.preparing && (!kimiComposer || runtime.status != "running")
+        if voiceInput.updateHoldDrag(dx: dx, dy: dy, fromFullWidthBar: false, allowDirectSend: allowSend) {
             OrbisHaptics.selectionChanged()
         }
     }
@@ -812,14 +1019,26 @@ struct ChatComposerView: View, Equatable {
             return
         }
         guard voiceInput.isActive, voiceInput.captureMode == .hold else { return }
-        if shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: elapsedMs, maxDistPt: Double(maxDistPt)) {
-            voiceInput.promoteToHandsFree()
+        let currentSpoken = (voiceInput.draft?.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: elapsedMs, maxDistPt: Double(maxDistPt)) && currentSpoken.isEmpty {
+            // Authentic WeChat interaction: tapping the mic button switches to the "按住 说话" bar!
+            cancelVoiceInputRestoringDraft()
+            composerFocus.focused = false
+            voiceBarMode = true
         } else {
-            let intent = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: .bottomDock)
-            if intent == .cancel {
+            let _ = dx
+            let _ = dy
+            switch voiceInput.holdAction {
+            case .cancel:
                 OrbisHaptics.selectionChanged()
                 cancelVoiceInputRestoringDraft()
-            } else {
+            case .sendDirect:
+                OrbisHaptics.commit()
+                voiceDirectSendPending = true
+                finishVoiceInput()
+                handleReturnSubmit()
+            case .dropToDraft:
+                voiceDirectSendPending = false
                 finishVoiceInput()
             }
         }
@@ -838,7 +1057,8 @@ struct ChatComposerView: View, Equatable {
         if voiceInput.isListening {
             finishVoiceInput()
         } else if !voiceInput.isActive {
-            startVoiceInput(mode: .handsFree)
+            composerFocus.focused = false
+            voiceBarMode.toggle()
         }
     }
 
@@ -869,6 +1089,8 @@ struct ChatComposerView: View, Equatable {
             contextualHints: hints,
             workspaceContext: wsCtx
         ) { spoken, outcome in
+            let directSend = voiceDirectSendPending
+            voiceDirectSendPending = false
             let expected = voiceSavedDraft ?? spoken.original
             voiceSavedDraft = nil
             voicePreStartDraft = nil
@@ -889,6 +1111,12 @@ struct ChatComposerView: View, Equatable {
             } else {
                 cancelVoiceCleanup()
             }
+            if !outcome.text.isEmpty && !directSend {
+                voiceBarMode = false
+            }
+            if directSend && !outcome.text.isEmpty {
+                handleReturnSubmit()
+            }
         }
     }
 
@@ -898,6 +1126,9 @@ struct ChatComposerView: View, Equatable {
               actions.isCurrent, actions.draft == spoken.original else { return }
         voiceSavedDraft = spoken.text
         setProgrammaticDraft(spoken.text, selectionUTF16: spoken.cursorAfterTranscript)
+        if !voiceDirectSendPending {
+            voiceBarMode = false
+        }
     }
 
     private func cancelVoiceCleanup() {

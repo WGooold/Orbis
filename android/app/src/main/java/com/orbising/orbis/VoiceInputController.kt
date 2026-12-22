@@ -258,6 +258,50 @@ internal fun buildOrbisVoiceContextualStrings(
 }
 
 private const val EXTRA_BIASING_STRINGS_KEY = "android.speech.extra.BIASING_STRINGS"
+private const val OEM_SEGMENT_RELEASE_DELAY_MS = 260L
+private const val OEM_READY_WATCHDOG_MS = 2600L
+
+internal enum class ChatVoiceHoldAction {
+    DropToDraft,
+    Cancel,
+    SendDirect,
+}
+
+internal fun resolveChatVoiceHoldAction(
+    dxDp: Float,
+    dyDp: Float,
+    fromFullWidthBar: Boolean = true,
+    allowDirectSend: Boolean = true,
+): ChatVoiceHoldAction {
+    if (dxDp <= -46f || (dyDp <= -58f && dxDp <= (if (fromFullWidthBar) -14f else -28f))) {
+        return ChatVoiceHoldAction.Cancel
+    }
+    if (allowDirectSend) {
+        if (fromFullWidthBar) {
+            if (dxDp >= 46f || (dyDp <= -58f && dxDp >= 18f)) {
+                return ChatVoiceHoldAction.SendDirect
+            }
+        } else {
+            if (dxDp >= 38f || (dyDp <= -50f && dxDp > -24f)) {
+                return ChatVoiceHoldAction.SendDirect
+            }
+        }
+    }
+    return ChatVoiceHoldAction.DropToDraft
+}
+
+internal fun resolveRemoteDesktopHoldBarIntent(
+    dxDp: Float,
+    dyDp: Float,
+): RemoteDesktopVoiceCommitIntent {
+    if (dxDp <= -46f || (dyDp <= -58f && dxDp <= -14f)) {
+        return RemoteDesktopVoiceCommitIntent.Cancel
+    }
+    if (dxDp >= 46f || (dyDp <= -58f && dxDp >= 18f)) {
+        return RemoteDesktopVoiceCommitIntent.InjectAndEnter
+    }
+    return RemoteDesktopVoiceCommitIntent.Inject
+}
 
 private fun isNetworkSpeechError(error: Int): Boolean =
     error == SpeechRecognizer.ERROR_NETWORK ||
@@ -283,19 +327,22 @@ private fun buildBestSpeechRecognizerIntent(
     languageTag: String,
     preferOfflineFallback: Boolean,
     contextualStrings: List<String> = emptyList(),
+    compatMinimalIntent: Boolean = false,
 ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
     putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 4500L)
-    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
-    putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 15000L)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
-        if (contextualStrings.isNotEmpty()) {
-            putStringArrayListExtra(EXTRA_BIASING_STRINGS_KEY, ArrayList(contextualStrings.take(64)))
+    if (!compatMinimalIntent) {
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 20000L)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
+            if (contextualStrings.isNotEmpty()) {
+                putStringArrayListExtra(EXTRA_BIASING_STRINGS_KEY, ArrayList(contextualStrings.take(64)))
+            }
         }
     }
     if (preferOfflineFallback) {
@@ -456,6 +503,10 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
     private var transientErrorCount: Int = 0
     private var fallbackLocaleOverride: String? = null
     private var offlineFallbackActive: Boolean = false
+    private var compatMinimalIntent: Boolean = false
+    private var everReadyInSession: Boolean = false
+    private var pendingSegmentRunnable: Runnable? = null
+    private var readyWatchdogRunnable: Runnable? = null
 
     private val elapsedTicker = object : Runnable {
         override fun run() {
@@ -477,8 +528,12 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         private set
     var captureMode by mutableStateOf(RemoteDesktopVoiceCaptureMode.Hold)
         private set
-    var holdCancelArmed by mutableStateOf(false)
+    var holdAction by mutableStateOf(ChatVoiceHoldAction.DropToDraft)
         private set
+    val holdCancelArmed: Boolean
+        get() = holdAction == ChatVoiceHoldAction.Cancel
+    val holdSendArmed: Boolean
+        get() = holdAction == ChatVoiceHoldAction.SendDirect
     var transcript by mutableStateOf("")
         private set
     var errorKey by mutableStateOf<String?>(null)
@@ -505,19 +560,18 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         OrbisVoiceLanguage.save(appContext, next)
         if (phase == VoiceCapturePhase.Listening && activeCloudCredentials == null) {
             accumulator.commitSegment()
-            transcript = accumulator.combinedTranscript
+            transcript = accumulator.alignedTranscript(activeWorkspaceContext)
             lastSpeechActivityMs = SystemClock.uptimeMillis()
             transientErrorCount = 0
             fallbackLocaleOverride = null
             offlineFallbackActive = false
-            destroyRecognizer()
-            scheduleNextSegment(delayMs = 140L, forceRecreate = true)
+            tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
         }
         return next
     }
 
     fun start(
-        mode: RemoteDesktopVoiceCaptureMode = RemoteDesktopVoiceCaptureMode.HandsFree,
+        mode: RemoteDesktopVoiceCaptureMode = RemoteDesktopVoiceCaptureMode.Hold,
         originalText: String = "",
         cursorUtf16: Int? = null,
         workspaceContext: OrbisVoiceWorkspaceContext = OrbisVoiceWorkspaceContext.Empty,
@@ -528,15 +582,18 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         if (phase != VoiceCapturePhase.Idle) return
         sessionEpoch++
         cloudJob?.cancel()
+        cancelPendingSegmentTimers()
         clearRetryBuffer()
         accumulator.reset()
         consecutiveEmptySegments = 0
         transientErrorCount = 0
         fallbackLocaleOverride = null
         offlineFallbackActive = false
+        compatMinimalIntent = false
+        everReadyInSession = false
         pendingAfterCommit = null
         captureMode = mode
-        holdCancelArmed = false
+        holdAction = ChatVoiceHoldAction.DropToDraft
         transcript = ""
         errorKey = null
         audioLevel = 0.08f
@@ -578,24 +635,34 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
             activeCloudCredentials = null
             usingCloudVoice = false
         }
-        startRecognizerSegment(sessionEpoch, forceRecreate = true)
+        startFreshRecognizerSegment(sessionEpoch)
     }
 
     fun promoteToHandsFree() {
         if (phase == VoiceCapturePhase.Listening) {
             captureMode = RemoteDesktopVoiceCaptureMode.HandsFree
-            holdCancelArmed = false
+            holdAction = ChatVoiceHoldAction.DropToDraft
             lastSpeechActivityMs = SystemClock.uptimeMillis()
         }
     }
 
-    fun updateHoldDrag(dxDp: Float, dyDp: Float): Boolean {
+    fun updateHoldDrag(
+        dxDp: Float,
+        dyDp: Float,
+        fromFullWidthBar: Boolean = true,
+        allowDirectSend: Boolean = true,
+    ): Boolean {
         if (phase != VoiceCapturePhase.Listening || captureMode != RemoteDesktopVoiceCaptureMode.Hold) {
             return false
         }
-        val nextCancel = hypot(dxDp, dyDp) >= REMOTE_DESKTOP_VOICE_CANCEL_THRESHOLD_DP
-        if (nextCancel != holdCancelArmed) {
-            holdCancelArmed = nextCancel
+        val next = resolveChatVoiceHoldAction(
+            dxDp = dxDp,
+            dyDp = dyDp,
+            fromFullWidthBar = fromFullWidthBar,
+            allowDirectSend = allowDirectSend,
+        )
+        if (next != holdAction) {
+            holdAction = next
             return true
         }
         return false
@@ -607,6 +674,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
             cancel()
             return
         }
+        cancelPendingSegmentTimers()
         pendingAfterCommit = onAfterCommit
         phase = VoiceCapturePhase.Finishing
         audioLevel = 0f
@@ -642,7 +710,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         }
 
         mainHandler.removeCallbacks(finishFallbackRunnable)
-        mainHandler.postDelayed(finishFallbackRunnable, 750L)
+        mainHandler.postDelayed(finishFallbackRunnable, 700L)
         try {
             if (recognizer != null) {
                 recognizer?.stopListening()
@@ -650,7 +718,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
                 completeRecognizerSession(error = null)
             }
         } catch (_: RuntimeException) {
-            completeRecognizerSession(error = "语音输入失败，请重试")
+            completeRecognizerSession(error = null)
         }
     }
 
@@ -700,6 +768,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         sessionEpoch++
         cloudJob?.cancel()
         cloudJob = null
+        cancelPendingSegmentTimers()
         mainHandler.removeCallbacksAndMessages(null)
         pcmRecorder?.stopAndReset()
         pcmRecorder = null
@@ -710,7 +779,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         onLiveDraft = null
         onComplete = null
         pendingAfterCommit = null
-        holdCancelArmed = false
+        holdAction = ChatVoiceHoldAction.DropToDraft
         audioLevel = 0f
         elapsedSeconds = 0
         phase = VoiceCapturePhase.Idle
@@ -792,6 +861,32 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         errorKey = message
     }
 
+    private fun cancelPendingSegmentTimers() {
+        pendingSegmentRunnable?.let(mainHandler::removeCallbacks)
+        pendingSegmentRunnable = null
+        readyWatchdogRunnable?.let(mainHandler::removeCallbacks)
+        readyWatchdogRunnable = null
+    }
+
+    private fun armReadyWatchdog(expectedEpoch: Int) {
+        readyWatchdogRunnable?.let(mainHandler::removeCallbacks)
+        val watchdog = Runnable {
+            readyWatchdogRunnable = null
+            if (sessionEpoch == expectedEpoch && phase == VoiceCapturePhase.Listening) {
+                tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
+            }
+        }
+        readyWatchdogRunnable = watchdog
+        mainHandler.postDelayed(watchdog, OEM_READY_WATCHDOG_MS)
+    }
+
+    private fun markSegmentAlive() {
+        readyWatchdogRunnable?.let(mainHandler::removeCallbacks)
+        readyWatchdogRunnable = null
+        everReadyInSession = true
+        transientErrorCount = 0
+    }
+
     private fun destroyRecognizer() {
         val current = recognizer ?: return
         recognizer = null
@@ -805,52 +900,69 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         }
     }
 
-    private fun startRecognizerSegment(expectedEpoch: Int, forceRecreate: Boolean = false) {
+    private fun startFreshRecognizerSegment(expectedEpoch: Int) {
         if (sessionEpoch != expectedEpoch || phase != VoiceCapturePhase.Listening) return
-        if (forceRecreate || recognizer == null) {
-            destroyRecognizer()
-            try {
-                val (instance, onDevice) = createBestSpeechRecognizer(appContext, offlineFallbackActive)
-                isOnDevice = onDevice
-                recognizer = instance.also { it.setRecognitionListener(this) }
-            } catch (_: RuntimeException) {
+        cancelPendingSegmentTimers()
+        destroyRecognizer()
+        val instance = try {
+            val (created, onDevice) = createBestSpeechRecognizer(appContext, offlineFallbackActive)
+            isOnDevice = onDevice
+            created.also { it.setRecognitionListener(this) }
+        } catch (_: RuntimeException) {
+            if (offlineFallbackActive) {
+                offlineFallbackActive = false
+                tearDownAndScheduleNextSegment(delayMs = 300L)
+            } else if (captureMode == RemoteDesktopVoiceCaptureMode.Hold || everReadyInSession || accumulator.combinedTranscript.isNotBlank()) {
+                tearDownAndScheduleNextSegment(delayMs = 450L)
+            } else {
                 completeRecognizerSession(error = "语音识别暂不可用")
-                return
             }
+            return
         }
+        recognizer = instance
         try {
             val localeTag = fallbackLocaleOverride ?: language.resolvedLocaleTag()
             val intent = buildBestSpeechRecognizerIntent(
                 languageTag = localeTag,
                 preferOfflineFallback = offlineFallbackActive && !isOnDevice,
                 contextualStrings = activeContextualStrings,
+                compatMinimalIntent = compatMinimalIntent,
             )
-            recognizer?.startListening(intent)
+            instance.startListening(intent)
+            armReadyWatchdog(expectedEpoch)
         } catch (_: RuntimeException) {
-            if (!forceRecreate) {
-                startRecognizerSegment(expectedEpoch, forceRecreate = true)
-            } else {
-                completeRecognizerSession(error = "语音识别暂不可用")
-            }
+            compatMinimalIntent = true
+            offlineFallbackActive = false
+            tearDownAndScheduleNextSegment(delayMs = 320L)
         }
     }
 
-    private fun scheduleNextSegment(delayMs: Long = 160L, forceRecreate: Boolean = false) {
+    private fun tearDownAndScheduleNextSegment(delayMs: Long = OEM_SEGMENT_RELEASE_DELAY_MS) {
         val epoch = sessionEpoch
-        mainHandler.postDelayed({
+        cancelPendingSegmentTimers()
+        // Immediately destroy the finished/faulted SpeechRecognizer BEFORE waiting [delayMs]
+        // so Xiaomi HyperOS / Chinese OEM RecognitionServices unbind and release AudioRecord
+        // over Binder IPC during the cooldown rather than colliding 0ms before startListening().
+        destroyRecognizer()
+        val next = Runnable {
+            pendingSegmentRunnable = null
             if (sessionEpoch == epoch && phase == VoiceCapturePhase.Listening) {
-                startRecognizerSegment(epoch, forceRecreate = forceRecreate)
+                startFreshRecognizerSegment(epoch)
             }
-        }, delayMs)
+        }
+        pendingSegmentRunnable = next
+        mainHandler.postDelayed(next, delayMs)
     }
 
     private fun publishLiveRecognizerPreview() {
         val raw = accumulator.combinedTranscript.trim()
-        transcript = raw
         if (raw.isNotEmpty()) {
             val alignedPreview = VoiceWorkspaceAligner.align(raw, activeWorkspaceContext).text
+            transcript = alignedPreview
             dictationDraft = dictationDraft.updating(alignedPreview)
             onLiveDraft?.invoke(dictationDraft.text, dictationDraft.cursorAfterTranscript)
+        } else {
+            transcript = ""
         }
     }
 
@@ -860,18 +972,19 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
     }
 
     override fun onReadyForSpeech(params: Bundle?) {
-        transientErrorCount = 0
+        markSegmentAlive()
     }
 
     override fun onBeginningOfSpeech() {
-        transientErrorCount = 0
+        markSegmentAlive()
         lastSpeechActivityMs = SystemClock.uptimeMillis()
     }
 
     override fun onRmsChanged(rmsdB: Float) {
         if (phase == VoiceCapturePhase.Listening) {
             val normalized = normalizeSpeechRecognizerRms(rmsdB)
-            if (normalized > 0.18f) {
+            if (normalized > 0.12f) {
+                markSegmentAlive()
                 lastSpeechActivityMs = SystemClock.uptimeMillis()
             }
             audioLevel = smoothVoiceAudioLevel(audioLevel, normalized)
@@ -887,7 +1000,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         val candidate = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
         if (candidate.isNotBlank()) {
-            transientErrorCount = 0
+            markSegmentAlive()
             lastSpeechActivityMs = SystemClock.uptimeMillis()
             accumulator.updatePartial(candidate)
             publishLiveRecognizerPreview()
@@ -896,7 +1009,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
 
     override fun onResults(results: Bundle?) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
-        transientErrorCount = 0
+        markSegmentAlive()
         val result = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.takeIf(String::isNotBlank)
         val added = accumulator.commitSegment(result)
@@ -913,28 +1026,22 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         } else {
             consecutiveEmptySegments++
         }
-        if (hasExceededHandsFreeQuietWindow()) {
+        if (hasExceededHandsFreeQuietWindow() && accumulator.combinedTranscript.isBlank()) {
             completeRecognizerSession(error = "未听清，请再试一次")
             return
         }
-        // Keep listening seamlessly across natural thinking pauses without recreating Binder
-        scheduleNextSegment(delayMs = 150L, forceRecreate = false)
+        // Two-phase OEM-safe handoff: destroy old recognizer immediately, wait 260ms for
+        // OEM AudioRecord Binder release, then start the next utterance seamlessly.
+        tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
     }
 
     override fun onError(error: Int) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
+        cancelPendingSegmentTimers()
         val added = accumulator.commitSegment()
         publishLiveRecognizerPreview()
         if (added) {
             lastSpeechActivityMs = SystemClock.uptimeMillis()
-        }
-
-        if (!offlineFallbackActive && isNetworkSpeechError(error) && hasOnDeviceRecognition(appContext)) {
-            offlineFallbackActive = true
-            if (phase == VoiceCapturePhase.Listening) {
-                scheduleNextSegment(delayMs = 160L, forceRecreate = true)
-                return
-            }
         }
 
         if (phase == VoiceCapturePhase.Finishing) {
@@ -947,43 +1054,66 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
             return
         }
 
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            completeRecognizerSession(error = "请在系统设置中允许麦克风权限")
+            return
+        }
+
+        if (!offlineFallbackActive && isNetworkSpeechError(error) && hasOnDeviceRecognition(appContext)) {
+            offlineFallbackActive = true
+            tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
+            return
+        }
+
         when (error) {
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                 if (added) consecutiveEmptySegments = 0 else consecutiveEmptySegments++
-                if (hasExceededHandsFreeQuietWindow()) {
+                if (hasExceededHandsFreeQuietWindow() && accumulator.combinedTranscript.isBlank()) {
                     completeRecognizerSession(error = "未听清，请再试一次")
                 } else {
-                    scheduleNextSegment(delayMs = 160L, forceRecreate = false)
+                    tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
                 }
-            }
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                completeRecognizerSession(error = "请在系统设置中允许麦克风权限")
             }
             12, 13 -> {
                 // ERROR_LANGUAGE_NOT_SUPPORTED (12) / ERROR_LANGUAGE_UNAVAILABLE (13) on OEM ROMs
+                offlineFallbackActive = false
+                compatMinimalIntent = true
                 if (fallbackLocaleOverride == null) {
                     fallbackLocaleOverride = Locale.getDefault().toLanguageTag().ifBlank { "zh-CN" }
-                    scheduleNextSegment(delayMs = 180L, forceRecreate = true)
+                    tearDownAndScheduleNextSegment(delayMs = 280L)
+                } else if (captureMode == RemoteDesktopVoiceCaptureMode.Hold || everReadyInSession || accumulator.combinedTranscript.isNotBlank()) {
+                    tearDownAndScheduleNextSegment(delayMs = 500L)
                 } else {
                     completeRecognizerSession(error = "语音识别暂不可用")
                 }
             }
             else -> {
-                // Chinese OEM SpeechServices frequently emit ERROR_CLIENT (5), ERROR_AUDIO (3),
-                // ERROR_RECOGNIZER_BUSY (8), ERROR_TOO_MANY_REQUESTS (10), or ERROR_SERVER_DISCONNECTED (11)
-                // during rapid segment handoffs. Recreate with progressive backoff instead of dropping the user's session.
+                // Chinese OEM SpeechServices (Xiaomi MiBrain, HarmonyOS, ColorOS, OriginOS)
+                // emit ERROR_CLIENT (5), ERROR_AUDIO (3), ERROR_RECOGNIZER_BUSY (8),
+                // ERROR_TOO_MANY_REQUESTS (10), or ERROR_SERVER_DISCONNECTED (11) across pauses.
+                // NEVER auto-close an active Hold session or a session that has already started!
                 transientErrorCount++
-                if (transientErrorCount <= 8) {
-                    val backoffMs = (180L + transientErrorCount * 110L).coerceAtMost(750L)
-                    scheduleNextSegment(delayMs = backoffMs, forceRecreate = true)
+                if (!everReadyInSession) {
+                    compatMinimalIntent = true
+                }
+                if (offlineFallbackActive) {
+                    offlineFallbackActive = false
+                }
+                val mustKeepSessionAlive = captureMode == RemoteDesktopVoiceCaptureMode.Hold ||
+                    everReadyInSession ||
+                    accumulator.combinedTranscript.isNotBlank()
+                if (mustKeepSessionAlive || transientErrorCount <= 10) {
+                    val backoffMs = (300L + transientErrorCount * 140L).coerceAtMost(900L)
+                    tearDownAndScheduleNextSegment(delayMs = backoffMs)
                 } else {
-                    completeRecognizerSession(error = "语音输入失败，请重试")
+                    completeRecognizerSession(error = "语音识别暂不可用")
                 }
             }
         }
     }
 
     private fun completeRecognizerSession(error: String?) {
+        cancelPendingSegmentTimers()
         mainHandler.removeCallbacks(finishFallbackRunnable)
         mainHandler.removeCallbacks(elapsedTicker)
         accumulator.commitSegment()
@@ -999,7 +1129,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         destroyRecognizer()
         accumulator.reset()
         phase = VoiceCapturePhase.Idle
-        holdCancelArmed = false
+        holdAction = ChatVoiceHoldAction.DropToDraft
         audioLevel = 0f
         onLiveDraft = null
         onComplete = null
@@ -1029,6 +1159,84 @@ internal data class OrbisVoiceGestureCallbacks(
     val onPressRelease: (elapsedMs: Long, maxDistDp: Float, dxDp: Float, dyDp: Float) -> Unit,
     val onPressCancel: () -> Unit,
 )
+
+internal data class OrbisVoiceTapOrHoldCallbacks(
+    val onTap: () -> Unit,
+    val onHoldStart: () -> Unit,
+    val onHoldDrag: (dxDp: Float, dyDp: Float) -> Unit,
+    val onHoldRelease: (dxDp: Float, dyDp: Float) -> Unit,
+    val onHoldCancel: () -> Unit,
+)
+
+@Composable
+internal fun Modifier.orbisVoiceTapOrHoldGesture(
+    enabled: Boolean = true,
+    holdThresholdMs: Long = 190L,
+    callbacks: OrbisVoiceTapOrHoldCallbacks,
+): Modifier {
+    if (!enabled) return this
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
+    val latestCallbacks by rememberUpdatedState(callbacks)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    return this.pointerInput(density, holdThresholdMs) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            down.consume()
+            val startPos = down.position
+            var maxDistDp = 0f
+            var lastDxDp = 0f
+            var lastDyDp = 0f
+            var holdActivated = false
+            var gestureActive = true
+            val holdRunnable = Runnable {
+                if (gestureActive && !holdActivated && maxDistDp < 24f) {
+                    holdActivated = true
+                    latestCallbacks.onHoldStart()
+                }
+            }
+            mainHandler.postDelayed(holdRunnable, holdThresholdMs)
+            var releasedCleanly = false
+            try {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val tracked = event.changes.firstOrNull { it.id == down.id } ?: event.changes.firstOrNull()
+                    if (tracked == null || !tracked.pressed) {
+                        tracked?.consume()
+                        releasedCleanly = true
+                        break
+                    }
+                    val deltaPx = tracked.position - startPos
+                    val dxDp = deltaPx.x / density
+                    val dyDp = deltaPx.y / density
+                    lastDxDp = dxDp
+                    lastDyDp = dyDp
+                    val distDp = hypot(dxDp, dyDp)
+                    if (distDp > maxDistDp) {
+                        maxDistDp = distDp
+                    }
+                    tracked.consume()
+                    if (holdActivated) {
+                        latestCallbacks.onHoldDrag(dxDp, dyDp)
+                    } else if (distDp >= 26f) {
+                        mainHandler.removeCallbacks(holdRunnable)
+                    }
+                }
+            } finally {
+                gestureActive = false
+                mainHandler.removeCallbacks(holdRunnable)
+                if (holdActivated) {
+                    if (releasedCleanly) {
+                        latestCallbacks.onHoldRelease(lastDxDp, lastDyDp)
+                    } else {
+                        latestCallbacks.onHoldCancel()
+                    }
+                } else if (releasedCleanly && maxDistDp < 24f) {
+                    latestCallbacks.onTap()
+                }
+            }
+        }
+    }
+}
 
 @Composable
 internal fun Modifier.orbisVoiceGesture(
@@ -1424,6 +1632,10 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     private var transientErrorCount: Int = 0
     private var fallbackLocaleOverride: String? = null
     private var offlineFallbackActive: Boolean = false
+    private var compatMinimalIntent: Boolean = false
+    private var everReadyInSession: Boolean = false
+    private var pendingSegmentRunnable: Runnable? = null
+    private var readyWatchdogRunnable: Runnable? = null
     private var duckingArmed: Boolean = false
     private var pendingCommitIntent: RemoteDesktopVoiceCommitIntent = RemoteDesktopVoiceCommitIntent.Inject
     private var onCommit: ((String, RemoteDesktopVoiceCommitIntent) -> Unit)? = null
@@ -1466,8 +1678,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
             transientErrorCount = 0
             fallbackLocaleOverride = null
             offlineFallbackActive = false
-            destroyRecognizer()
-            scheduleNextSegment(delayMs = 140L, forceRecreate = true)
+            tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
         }
         return next
     }
@@ -1482,12 +1693,15 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         if (phase != VoiceCapturePhase.Idle) return
         sessionEpoch++
         cloudJob?.cancel()
+        cancelPendingSegmentTimers()
         accumulator.reset()
         consecutiveEmptySegments = 0
         transientErrorCount = 0
         fallbackLocaleOverride = null
         lastSpeechActivityMs = SystemClock.uptimeMillis()
         offlineFallbackActive = false
+        compatMinimalIntent = false
+        everReadyInSession = false
         captureMode = mode
         holdIntent = RemoteDesktopVoiceCommitIntent.Inject
         pendingCommitIntent = RemoteDesktopVoiceCommitIntent.Inject
@@ -1522,7 +1736,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
             }
             activeCloudCredentials = null
         }
-        startRecognizerSegment(sessionEpoch, forceRecreate = true)
+        startFreshRecognizerSegment(sessionEpoch)
     }
 
     fun promoteToHandsFree() {
@@ -1538,8 +1752,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         val outcome = accumulator.deleteLastGrapheme()
         liveDisplayText = accumulator.alignedTranscript(activeWorkspaceContext)
         if (outcome.deleted && outcome.consumedActivePartial) {
-            destroyRecognizer()
-            scheduleNextSegment(15L)
+            tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
         }
         return outcome.deleted
     }
@@ -1556,6 +1769,18 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         return false
     }
 
+    fun updateHoldBarDrag(dx: Float, dy: Float): Boolean {
+        if (phase != VoiceCapturePhase.Listening || captureMode != RemoteDesktopVoiceCaptureMode.Hold) {
+            return false
+        }
+        val next = resolveRemoteDesktopHoldBarIntent(dxDp = dx, dyDp = dy)
+        if (next != holdIntent) {
+            holdIntent = next
+            return true
+        }
+        return false
+    }
+
     fun finish(intent: RemoteDesktopVoiceCommitIntent) {
         if (phase == VoiceCapturePhase.Idle) return
         if (intent == RemoteDesktopVoiceCommitIntent.Cancel) {
@@ -1563,6 +1788,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
             return
         }
         if (phase == VoiceCapturePhase.Finishing) return
+        cancelPendingSegmentTimers()
         pendingCommitIntent = intent
         phase = VoiceCapturePhase.Finishing
         audioLevel = 0f
@@ -1621,7 +1847,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
                 completeSession(error = null)
             }
         } catch (_: RuntimeException) {
-            completeSession(error = "语音输入失败，请重试")
+            completeSession(error = null)
         }
     }
 
@@ -1629,6 +1855,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         sessionEpoch++
         cloudJob?.cancel()
         cloudJob = null
+        cancelPendingSegmentTimers()
         mainHandler.removeCallbacksAndMessages(null)
         pcmRecorder?.stopAndReset()
         pcmRecorder = null
@@ -1659,6 +1886,32 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         onAudioDuckingChanged?.invoke(active)
     }
 
+    private fun cancelPendingSegmentTimers() {
+        pendingSegmentRunnable?.let(mainHandler::removeCallbacks)
+        pendingSegmentRunnable = null
+        readyWatchdogRunnable?.let(mainHandler::removeCallbacks)
+        readyWatchdogRunnable = null
+    }
+
+    private fun armReadyWatchdog(expectedEpoch: Int) {
+        readyWatchdogRunnable?.let(mainHandler::removeCallbacks)
+        val watchdog = Runnable {
+            readyWatchdogRunnable = null
+            if (sessionEpoch == expectedEpoch && phase == VoiceCapturePhase.Listening) {
+                tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
+            }
+        }
+        readyWatchdogRunnable = watchdog
+        mainHandler.postDelayed(watchdog, OEM_READY_WATCHDOG_MS)
+    }
+
+    private fun markSegmentAlive() {
+        readyWatchdogRunnable?.let(mainHandler::removeCallbacks)
+        readyWatchdogRunnable = null
+        everReadyInSession = true
+        transientErrorCount = 0
+    }
+
     private fun destroyRecognizer() {
         val current = recognizer ?: return
         recognizer = null
@@ -1672,43 +1925,55 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         }
     }
 
-    private fun startRecognizerSegment(expectedEpoch: Int, forceRecreate: Boolean = false) {
+    private fun startFreshRecognizerSegment(expectedEpoch: Int) {
         if (sessionEpoch != expectedEpoch || phase != VoiceCapturePhase.Listening) return
-        if (forceRecreate || recognizer == null) {
-            destroyRecognizer()
-            try {
-                val (instance, onDevice) = createBestSpeechRecognizer(appContext, offlineFallbackActive)
-                isOnDevice = onDevice
-                recognizer = instance.also { it.setRecognitionListener(this) }
-            } catch (_: RuntimeException) {
+        cancelPendingSegmentTimers()
+        destroyRecognizer()
+        val instance = try {
+            val (created, onDevice) = createBestSpeechRecognizer(appContext, offlineFallbackActive)
+            isOnDevice = onDevice
+            created.also { it.setRecognitionListener(this) }
+        } catch (_: RuntimeException) {
+            if (offlineFallbackActive) {
+                offlineFallbackActive = false
+                tearDownAndScheduleNextSegment(delayMs = 300L)
+            } else if (captureMode == RemoteDesktopVoiceCaptureMode.Hold || everReadyInSession || accumulator.combinedTranscript.isNotBlank()) {
+                tearDownAndScheduleNextSegment(delayMs = 450L)
+            } else {
                 completeSession(error = "语音识别暂不可用")
-                return
             }
+            return
         }
+        recognizer = instance
         try {
             val localeTag = fallbackLocaleOverride ?: language.resolvedLocaleTag()
             val intent = buildBestSpeechRecognizerIntent(
                 languageTag = localeTag,
                 preferOfflineFallback = offlineFallbackActive && !isOnDevice,
                 contextualStrings = activeContextualStrings,
+                compatMinimalIntent = compatMinimalIntent,
             )
-            recognizer?.startListening(intent)
+            instance.startListening(intent)
+            armReadyWatchdog(expectedEpoch)
         } catch (_: RuntimeException) {
-            if (!forceRecreate) {
-                startRecognizerSegment(expectedEpoch, forceRecreate = true)
-            } else {
-                completeSession(error = "语音识别暂不可用")
-            }
+            compatMinimalIntent = true
+            offlineFallbackActive = false
+            tearDownAndScheduleNextSegment(delayMs = 320L)
         }
     }
 
-    private fun scheduleNextSegment(delayMs: Long = 160L, forceRecreate: Boolean = false) {
+    private fun tearDownAndScheduleNextSegment(delayMs: Long = OEM_SEGMENT_RELEASE_DELAY_MS) {
         val epoch = sessionEpoch
-        mainHandler.postDelayed({
+        cancelPendingSegmentTimers()
+        destroyRecognizer()
+        val next = Runnable {
+            pendingSegmentRunnable = null
             if (sessionEpoch == epoch && phase == VoiceCapturePhase.Listening) {
-                startRecognizerSegment(epoch, forceRecreate = forceRecreate)
+                startFreshRecognizerSegment(epoch)
             }
-        }, delayMs)
+        }
+        pendingSegmentRunnable = next
+        mainHandler.postDelayed(next, delayMs)
     }
 
     private fun hasExceededHandsFreeQuietWindow(): Boolean {
@@ -1717,18 +1982,19 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     }
 
     override fun onReadyForSpeech(params: Bundle?) {
-        transientErrorCount = 0
+        markSegmentAlive()
     }
 
     override fun onBeginningOfSpeech() {
-        transientErrorCount = 0
+        markSegmentAlive()
         lastSpeechActivityMs = SystemClock.uptimeMillis()
     }
 
     override fun onRmsChanged(rmsdB: Float) {
         if (phase == VoiceCapturePhase.Listening) {
             val normalized = normalizeSpeechRecognizerRms(rmsdB)
-            if (normalized > 0.18f) {
+            if (normalized > 0.12f) {
+                markSegmentAlive()
                 lastSpeechActivityMs = SystemClock.uptimeMillis()
             }
             audioLevel = smoothVoiceAudioLevel(audioLevel, normalized)
@@ -1744,7 +2010,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         val candidate = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull().orEmpty()
         if (candidate.isNotBlank()) {
-            transientErrorCount = 0
+            markSegmentAlive()
             lastSpeechActivityMs = SystemClock.uptimeMillis()
             accumulator.updatePartial(candidate)
             liveDisplayText = accumulator.alignedTranscript(activeWorkspaceContext)
@@ -1753,7 +2019,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
 
     override fun onResults(results: Bundle?) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
-        transientErrorCount = 0
+        markSegmentAlive()
         val segment = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.takeIf(String::isNotBlank)
         val added = accumulator.commitSegment(segment)
@@ -1770,27 +2036,20 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         } else {
             consecutiveEmptySegments++
         }
-        if (hasExceededHandsFreeQuietWindow()) {
+        if (hasExceededHandsFreeQuietWindow() && accumulator.combinedTranscript.isBlank()) {
             completeSession(error = "未听清，请再试一次")
             return
         }
-        scheduleNextSegment(delayMs = 150L, forceRecreate = false)
+        tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
     }
 
     override fun onError(error: Int) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
+        cancelPendingSegmentTimers()
         val added = accumulator.commitSegment()
         liveDisplayText = accumulator.alignedTranscript(activeWorkspaceContext)
         if (added) {
             lastSpeechActivityMs = SystemClock.uptimeMillis()
-        }
-
-        if (!offlineFallbackActive && isNetworkSpeechError(error) && VoiceInputController.hasOnDeviceRecognition(appContext)) {
-            offlineFallbackActive = true
-            if (phase == VoiceCapturePhase.Listening) {
-                scheduleNextSegment(delayMs = 160L, forceRecreate = true)
-                return
-            }
         }
 
         if (phase == VoiceCapturePhase.Finishing) {
@@ -1803,39 +2062,61 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
             return
         }
 
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+            completeSession(error = "请在系统设置中允许麦克风权限")
+            return
+        }
+
+        if (!offlineFallbackActive && isNetworkSpeechError(error) && VoiceInputController.hasOnDeviceRecognition(appContext)) {
+            offlineFallbackActive = true
+            tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
+            return
+        }
+
         when (error) {
             SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> {
                 if (added) consecutiveEmptySegments = 0 else consecutiveEmptySegments++
-                if (hasExceededHandsFreeQuietWindow()) {
+                if (hasExceededHandsFreeQuietWindow() && accumulator.combinedTranscript.isBlank()) {
                     completeSession(error = "未听清，请再试一次")
                 } else {
-                    scheduleNextSegment(delayMs = 160L, forceRecreate = false)
+                    tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
                 }
             }
-            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
-                completeSession(error = "请在系统设置中允许麦克风权限")
-            }
             12, 13 -> {
+                offlineFallbackActive = false
+                compatMinimalIntent = true
                 if (fallbackLocaleOverride == null) {
                     fallbackLocaleOverride = Locale.getDefault().toLanguageTag().ifBlank { "zh-CN" }
-                    scheduleNextSegment(delayMs = 180L, forceRecreate = true)
+                    tearDownAndScheduleNextSegment(delayMs = 280L)
+                } else if (captureMode == RemoteDesktopVoiceCaptureMode.Hold || everReadyInSession || accumulator.combinedTranscript.isNotBlank()) {
+                    tearDownAndScheduleNextSegment(delayMs = 500L)
                 } else {
                     completeSession(error = "语音识别暂不可用")
                 }
             }
             else -> {
                 transientErrorCount++
-                if (transientErrorCount <= 8) {
-                    val backoffMs = (180L + transientErrorCount * 110L).coerceAtMost(750L)
-                    scheduleNextSegment(delayMs = backoffMs, forceRecreate = true)
+                if (!everReadyInSession) {
+                    compatMinimalIntent = true
+                }
+                if (offlineFallbackActive) {
+                    offlineFallbackActive = false
+                }
+                val mustKeepAlive = captureMode == RemoteDesktopVoiceCaptureMode.Hold ||
+                    everReadyInSession ||
+                    accumulator.combinedTranscript.isNotBlank()
+                if (mustKeepAlive || transientErrorCount <= 10) {
+                    val backoffMs = (300L + transientErrorCount * 140L).coerceAtMost(900L)
+                    tearDownAndScheduleNextSegment(delayMs = backoffMs)
                 } else {
-                    completeSession(error = "语音输入失败，请重试")
+                    completeSession(error = "语音识别暂不可用")
                 }
             }
         }
     }
 
     private fun completeSession(error: String?) {
+        cancelPendingSegmentTimers()
         mainHandler.removeCallbacks(finishFallbackRunnable)
         accumulator.commitSegment()
         val aligned = accumulator.alignedTranscript(activeWorkspaceContext)

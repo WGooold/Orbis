@@ -51,6 +51,17 @@ class VoiceTextCleanupRulesTest {
         org.junit.Assert.assertTrue(shouldPromoteRemoteDesktopVoiceTapToHandsFree(340L, 23.5f))
         org.junit.Assert.assertFalse(shouldPromoteRemoteDesktopVoiceTapToHandsFree(341L, 10f))
         org.junit.Assert.assertFalse(shouldPromoteRemoteDesktopVoiceTapToHandsFree(200L, 25f))
+
+        // WeChat-style Hold-to-Talk bar gesture zones (Chat + Remote Desktop):
+        assertEquals(ChatVoiceHoldAction.DropToDraft, resolveChatVoiceHoldAction(0f, 0f, fromFullWidthBar = true))
+        assertEquals(ChatVoiceHoldAction.Cancel, resolveChatVoiceHoldAction(-52f, -10f, fromFullWidthBar = true))
+        assertEquals(ChatVoiceHoldAction.SendDirect, resolveChatVoiceHoldAction(52f, -10f, fromFullWidthBar = true, allowDirectSend = true))
+        assertEquals(ChatVoiceHoldAction.DropToDraft, resolveChatVoiceHoldAction(52f, -10f, fromFullWidthBar = true, allowDirectSend = false))
+        assertEquals(ChatVoiceHoldAction.SendDirect, resolveChatVoiceHoldAction(0f, -58f, fromFullWidthBar = false, allowDirectSend = true))
+
+        assertEquals(RemoteDesktopVoiceCommitIntent.Inject, resolveRemoteDesktopHoldBarIntent(0f, 0f))
+        assertEquals(RemoteDesktopVoiceCommitIntent.Cancel, resolveRemoteDesktopHoldBarIntent(-50f, 0f))
+        assertEquals(RemoteDesktopVoiceCommitIntent.InjectAndEnter, resolveRemoteDesktopHoldBarIntent(50f, 0f))
     }
 
     @Test fun voiceLanguageDefaultsToChineseAndContextualHintsExtractWorkspaceIdentifiers() {

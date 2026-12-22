@@ -51,6 +51,13 @@ struct VoiceDictationDraftTests {
         #expect(shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: 340, maxDistPt: 23.5) == true)
         #expect(shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: 341, maxDistPt: 10) == false)
         #expect(shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: 200, maxDistPt: 25) == false)
+
+        // WeChat-style Hold-to-Talk bar gesture zones:
+        #expect(resolveChatVoiceHoldAction(dx: 0, dy: 0, fromFullWidthBar: true) == .dropToDraft)
+        #expect(resolveChatVoiceHoldAction(dx: -52, dy: -10, fromFullWidthBar: true) == .cancel)
+        #expect(resolveChatVoiceHoldAction(dx: 52, dy: -10, fromFullWidthBar: true, allowDirectSend: true) == .sendDirect)
+        #expect(resolveChatVoiceHoldAction(dx: 52, dy: -10, fromFullWidthBar: true, allowDirectSend: false) == .dropToDraft)
+        #expect(resolveChatVoiceHoldAction(dx: 0, dy: -58, fromFullWidthBar: false, allowDirectSend: true) == .sendDirect)
     }
 
     @Test func voiceLanguageDefaultsToChineseAndContextualHintsExtractWorkspaceIdentifiers() {

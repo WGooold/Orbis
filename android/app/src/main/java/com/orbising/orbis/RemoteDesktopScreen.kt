@@ -1010,6 +1010,7 @@ internal fun RemoteDesktopScreen(
     var voiceUndoReceipt by remember { mutableStateOf<RemoteDesktopVoiceUndoReceipt?>(null) }
     var voiceReceiptSeq by remember { mutableIntStateOf(0) }
     var voicePressTappedHandsFree by remember { mutableStateOf(false) }
+    var voiceHoldBarOpen by rememberSaveable { mutableStateOf(false) }
     var handsFreeBackspaceEditingLiveBuffer by remember { mutableStateOf(false) }
     var miniEditBarOpen by rememberSaveable { mutableStateOf(false) }
     var miniEditBarOffsetXDp by rememberSaveable { mutableFloatStateOf(0f) }
@@ -1407,7 +1408,7 @@ internal fun RemoteDesktopScreen(
     ) { granted ->
         if (granted) {
             if (ui.controlEnabled && connected && supported) {
-                startVoiceSession(RemoteDesktopVoiceCaptureMode.HandsFree)
+                voiceHoldBarOpen = true
             }
         } else {
             val msg = L10n.tr("请在系统设置中允许麦克风权限")
@@ -1415,6 +1416,36 @@ internal fun RemoteDesktopScreen(
             transientModeToast = msg
         }
     }
+
+    val holdPedalCallbacks = OrbisVoiceGestureCallbacks(
+        onPressStart = {
+            hudRailInteractionTick++
+            if (ui.controlEnabled && connected && supported && !voiceController.isActive) {
+                if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                } else {
+                    startVoiceSession(RemoteDesktopVoiceCaptureMode.Hold)
+                }
+            }
+        },
+        onPressDrag = { dxDp, dyDp ->
+            hudRailInteractionTick++
+            if (voiceController.updateHoldBarDrag(dxDp, dyDp)) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        },
+        onPressRelease = { _, _, _, _ ->
+            hudRailInteractionTick++
+            if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
+                voiceController.finish(voiceController.holdIntent)
+            }
+        },
+        onPressCancel = {
+            if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
+                voiceController.cancel()
+            }
+        },
+    )
 
     val buildVoiceGestureCallbacks: (RemoteDesktopVoiceAnchor) -> RemoteDesktopVoiceGestureCallbacks = { anchor ->
         RemoteDesktopVoiceGestureCallbacks(
@@ -1448,8 +1479,13 @@ internal fun RemoteDesktopScreen(
                         voiceController.finish(RemoteDesktopVoiceCommitIntent.Inject)
                     }
                 } else if (voiceController.isActive && voiceController.captureMode == RemoteDesktopVoiceCaptureMode.Hold) {
-                    if (shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs, maxDistDp)) {
-                        voiceController.promoteToHandsFree()
+                    if (shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs, maxDistDp) &&
+                        voiceController.liveDisplayText.isBlank()
+                    ) {
+                        // Authentic WeChat interaction: tapping the small mic icon toggles the
+                        // thumb-positioned "按住 说话" bar instead of abruptly leaving auto-recording on!
+                        voiceController.cancel()
+                        voiceHoldBarOpen = !voiceHoldBarOpen
                     } else {
                         val resolved = resolveRemoteDesktopVoiceHoldIntent(dxDp, dyDp, anchor)
                         voiceController.finish(resolved)
@@ -1510,6 +1546,7 @@ internal fun RemoteDesktopScreen(
         voiceController.cancel()
         controller?.setVoiceCaptureDucking(false)
         voiceUndoReceipt = null
+        voiceHoldBarOpen = false
         miniEditBarOpen = false
         dismissMiniWindowKeyboard()
         inputPanel = RemoteDesktopInputPanel.None
@@ -2201,8 +2238,9 @@ internal fun RemoteDesktopScreen(
             }
 
             val showVoiceCapsuleImmersive = voiceController.isActive || voiceUndoReceipt != null
+            val showVoiceHoldBarImmersive = voiceHoldBarOpen
             val showMiniEditBarImmersive = miniEditBarOpen && !panelOpen
-            if (ui.controlEnabled && connected && supported && (showVoiceCapsuleImmersive || showMiniEditBarImmersive)) {
+            if (ui.controlEnabled && connected && supported && (showVoiceCapsuleImmersive || showVoiceHoldBarImmersive || showMiniEditBarImmersive)) {
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -2258,6 +2296,23 @@ internal fun RemoteDesktopScreen(
                             onReceiptBackspaceStep = handleReceiptBackspaceStep,
                             onReceiptBackspaceRelease = handleReceiptBackspaceRelease,
                             onDismissReceipt = { voiceUndoReceipt = null },
+                        )
+                    }
+                    if (showVoiceHoldBarImmersive) {
+                        RemoteDesktopHoldToTalkBar(
+                            phase = voiceController.phase,
+                            holdIntent = voiceController.holdIntent,
+                            language = voiceController.language,
+                            holdCallbacks = holdPedalCallbacks,
+                            onCycleLanguage = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                voiceController.cycleLanguage()
+                            },
+                            onClose = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                voiceController.cancel()
+                                voiceHoldBarOpen = false
+                            },
                         )
                     }
 
@@ -2393,8 +2448,9 @@ internal fun RemoteDesktopScreen(
                     }
 
                     val showVoiceCapsulePortrait = voiceController.isActive || voiceUndoReceipt != null
+                    val showVoiceHoldBarPortrait = voiceHoldBarOpen
                     val showMiniEditBarPortrait = miniEditBarOpen && !panelOpen
-                    if (ui.controlEnabled && connected && supported && (showVoiceCapsulePortrait || showMiniEditBarPortrait)) {
+                    if (ui.controlEnabled && connected && supported && (showVoiceCapsulePortrait || showVoiceHoldBarPortrait || showMiniEditBarPortrait)) {
                         Column(
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
@@ -2448,6 +2504,23 @@ internal fun RemoteDesktopScreen(
                                     onReceiptBackspaceStep = handleReceiptBackspaceStep,
                                     onReceiptBackspaceRelease = handleReceiptBackspaceRelease,
                                     onDismissReceipt = { voiceUndoReceipt = null },
+                                )
+                            }
+                            if (showVoiceHoldBarPortrait) {
+                                RemoteDesktopHoldToTalkBar(
+                                    phase = voiceController.phase,
+                                    holdIntent = voiceController.holdIntent,
+                                    language = voiceController.language,
+                                    holdCallbacks = holdPedalCallbacks,
+                                    onCycleLanguage = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        voiceController.cycleLanguage()
+                                    },
+                                    onClose = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        voiceController.cancel()
+                                        voiceHoldBarOpen = false
+                                    },
                                 )
                             }
 
@@ -8134,13 +8207,124 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                     }
                 }
                 Text(
-                    text = if (cancelArmed) L10n.tr("松开取消") else L10n.tr("松手输入"),
+                    text = when {
+                        cancelArmed -> L10n.tr("松开取消")
+                        holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter -> L10n.tr("松手并回车")
+                        else -> L10n.tr("松手输入")
+                    },
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (cancelArmed) Color(0xFFF87171) else RemoteDesktopTokens.HudOnDark,
+                    color = when {
+                        cancelArmed -> Color(0xFFF87171)
+                        holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter -> Color(0xFF38BDF8)
+                        else -> RemoteDesktopTokens.HudOnDark
+                    },
                     maxLines = 1,
                     softWrap = false,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun RemoteDesktopHoldToTalkBar(
+    phase: VoiceCapturePhase,
+    holdIntent: RemoteDesktopVoiceCommitIntent,
+    language: OrbisVoiceLanguage,
+    holdCallbacks: OrbisVoiceGestureCallbacks,
+    onCycleLanguage: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val isHolding = phase == VoiceCapturePhase.Listening
+    val isCancelling = isHolding && holdIntent == RemoteDesktopVoiceCommitIntent.Cancel
+    val isEnterArmed = isHolding && holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter
+    val pedalLabel = L10n.tr(
+        when {
+            phase == VoiceCapturePhase.Finishing -> "正在整理语音"
+            isCancelling -> "松开 取消"
+            isEnterArmed -> "松手 并回车"
+            isHolding -> "松开 上屏（右滑回车）"
+            else -> "按住 说话"
+        },
+    )
+
+    Row(
+        modifier = Modifier
+            .widthIn(min = 250.dp, max = 380.dp)
+            .shadow(14.dp, RoundedCornerShape(26.dp))
+            .clip(RoundedCornerShape(26.dp))
+            .background(RemoteDesktopTokens.HudDockFill)
+            .border(1.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(26.dp))
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag("remote-desktop-voice-hold-bar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        VoiceCapsuleActionChip(
+            label = language.badge,
+            tag = "remote-desktop-hold-lang",
+            contentDescription = L10n.tr(language.accessibilityKey),
+            onClick = if (!isHolding) onCycleLanguage else null,
+        )
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(42.dp)
+                .clip(RoundedCornerShape(21.dp))
+                .background(
+                    when {
+                        isCancelling -> Color(0xFFEF4444).copy(alpha = 0.28f)
+                        isEnterArmed -> Color(0xFF38BDF8).copy(alpha = 0.30f)
+                        isHolding -> Color(0xFF38BDF8).copy(alpha = 0.22f)
+                        else -> Color.White.copy(alpha = 0.13f)
+                    },
+                )
+                .border(
+                    1.dp,
+                    when {
+                        isCancelling -> Color(0xFFEF4444).copy(alpha = 0.55f)
+                        isHolding -> Color(0xFF38BDF8).copy(alpha = 0.55f)
+                        else -> Color.White.copy(alpha = 0.20f)
+                    },
+                    RoundedCornerShape(21.dp),
+                )
+                .orbisVoiceGesture(enabled = phase != VoiceCapturePhase.Finishing, callbacks = holdCallbacks),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = RemoteDesktopSymbols.VoiceMic,
+                    contentDescription = null,
+                    tint = if (isCancelling) Color(0xFFF87171) else RemoteDesktopTokens.HudOnDark,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    text = pedalLabel,
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (isCancelling) Color(0xFFF87171) else RemoteDesktopTokens.HudOnDark,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .clickable(role = Role.Button, onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = OrbisSymbols.Close,
+                contentDescription = L10n.tr("关闭"),
+                tint = RemoteDesktopTokens.HudOnDarkMuted,
+                modifier = Modifier.size(15.dp),
+            )
         }
     }
 }

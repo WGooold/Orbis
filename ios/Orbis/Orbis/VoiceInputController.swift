@@ -257,6 +257,35 @@ enum RemoteDesktopVoiceCaptureMode: String, Equatable {
     case handsFree
 }
 
+enum ChatVoiceHoldAction: String, Equatable {
+    case dropToDraft
+    case cancel
+    case sendDirect
+}
+
+func resolveChatVoiceHoldAction(
+    dx: Double,
+    dy: Double,
+    fromFullWidthBar: Bool = true,
+    allowDirectSend: Bool = true
+) -> ChatVoiceHoldAction {
+    if dx <= -46 || (dy <= -58 && dx <= (fromFullWidthBar ? -14 : -28)) {
+        return .cancel
+    }
+    if allowDirectSend {
+        if fromFullWidthBar {
+            if dx >= 46 || (dy <= -58 && dx >= 18) {
+                return .sendDirect
+            }
+        } else {
+            if dx >= 38 || (dy <= -50 && dx > -24) {
+                return .sendDirect
+            }
+        }
+    }
+    return .dropToDraft
+}
+
 func shouldPromoteRemoteDesktopVoiceTapToHandsFree(
     elapsedMs: Int,
     maxDistPt: Double
@@ -588,8 +617,9 @@ private func configureBestSpeechRecognitionRequest(
 final class VoiceInputController {
     private(set) var isListening = false
     private(set) var isFinishing = false
-    private(set) var captureMode: RemoteDesktopVoiceCaptureMode = .handsFree
+    private(set) var captureMode: RemoteDesktopVoiceCaptureMode = .hold
     private(set) var holdIntent: RemoteDesktopVoiceCommitIntent = .inject
+    private(set) var holdAction: ChatVoiceHoldAction = .dropToDraft
     private(set) var audioLevel: Float = 0
     private(set) var elapsedSeconds: Int = 0
     private(set) var draft: VoiceDictationDraft?
@@ -602,6 +632,16 @@ final class VoiceInputController {
     static var hasImmediatePermissions: Bool {
         SFSpeechRecognizer.authorizationStatus() == .authorized
             && AVAudioApplication.shared.recordPermission == .granted
+    }
+
+    static func prewarmPermissionsIfNeeded() {
+        guard !hasImmediatePermissions else { return }
+        Task { @MainActor in
+            _ = await requestMicrophonePermission()
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                _ = await requestSpeechAuthorization()
+            }
+        }
     }
 
     private var recognitionID: UUID?
@@ -731,17 +771,28 @@ final class VoiceInputController {
         guard isActive, !isFinishing else { return }
         captureMode = .handsFree
         holdIntent = .inject
+        holdAction = .dropToDraft
     }
 
     @discardableResult
-    func updateHoldDrag(dx: CGFloat, dy: CGFloat) -> Bool {
+    func updateHoldDrag(
+        dx: CGFloat,
+        dy: CGFloat,
+        fromFullWidthBar: Bool = true,
+        allowDirectSend: Bool = true
+    ) -> Bool {
         guard isActive, captureMode == .hold, !isFinishing else { return false }
-        let next = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: .bottomDock)
-        if next != holdIntent {
-            holdIntent = next
-            return true
-        }
-        return false
+        let nextAction = resolveChatVoiceHoldAction(
+            dx: Double(dx),
+            dy: Double(dy),
+            fromFullWidthBar: fromFullWidthBar,
+            allowDirectSend: allowDirectSend
+        )
+        let nextIntent: RemoteDesktopVoiceCommitIntent = (nextAction == .cancel) ? .cancel : .inject
+        let changed = (nextAction != holdAction) || (nextIntent != holdIntent)
+        holdAction = nextAction
+        holdIntent = nextIntent
+        return changed
     }
 
     @discardableResult
@@ -892,6 +943,7 @@ final class VoiceInputController {
         audioLevel = 0
         elapsedSeconds = 0
         holdIntent = .inject
+        holdAction = .dropToDraft
         if audioSessionActive {
             audioSessionActive = false
             try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
@@ -1008,7 +1060,8 @@ final class VoiceInputController {
                         if !self.forceOfflineFallback && activeRecognizer.supportsOnDeviceRecognition {
                             self.forceOfflineFallback = true
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
-                        } else if hadSegment {
+                        } else if self.captureMode == .hold || hadSegment || !self.accumulator.combinedTranscript.isEmpty {
+                            // Never cut off an active Hold session or multi-sentence pause when SFSpeechRecognizer times out!
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
                         } else if self.activeCloudCredentials == nil {
                             self.completeRecognition(failed: true)
@@ -1405,7 +1458,7 @@ final class RemoteDesktopVoiceController {
                         if !self.forceOfflineFallback && activeRecognizer.supportsOnDeviceRecognition {
                             self.forceOfflineFallback = true
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
-                        } else if hadSegment {
+                        } else if self.captureMode == .hold || hadSegment || !self.accumulator.combinedTranscript.isEmpty {
                             self.startRecognitionSegment(sessionId: sessionId, recognizer: activeRecognizer)
                         } else if self.activeCloudCredentials == nil {
                             self.completeSession(failed: true)
