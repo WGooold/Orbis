@@ -47,6 +47,7 @@ import {
 } from "./agy-desktop-bridge.js";
 import {
   AGY_DESKTOP_KIND,
+  findAgyDesktopCatalogRecordFromDb,
   isAgyDesktopId,
   nativeAgyDesktopId,
   parseAgyWorkspaceUris,
@@ -633,7 +634,10 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (freshlyEnabled && !this.#bridge.sidecarPresence().online) {
       this.#needsAppRestartForFirstPluginLoad = await this.#checkDesktopProcessRunning();
     }
-    const initialDb = readAgyDesktopCatalogFromDb({ antigravityDataDir: this.#paths.antigravityDataDir });
+    const initialDb = readAgyDesktopCatalogFromDb({
+      antigravityDataDir: this.#paths.antigravityDataDir,
+      geminiConfigDir: this.#paths.geminiConfigDir,
+    });
     this.#hasCatalogHistory = initialDb.records.length > 0;
     this.#started = true;
 
@@ -748,7 +752,10 @@ export class AgyDesktopRuntime implements AgentBackend {
   }
 
   async readRunningSessions(): Promise<NativeRunningSession[]> {
-    const db = readAgyDesktopCatalogFromDb({ antigravityDataDir: this.#paths.antigravityDataDir });
+    const db = readAgyDesktopCatalogFromDb({
+      antigravityDataDir: this.#paths.antigravityDataDir,
+      geminiConfigDir: this.#paths.geminiConfigDir,
+    });
     const running = new Map<string, NativeRunningSession>();
     for (const rec of db.records) {
       if (rec.notFullyIdle) {
@@ -779,6 +786,7 @@ export class AgyDesktopRuntime implements AgentBackend {
     if (archived) return { sessions: [], complete: true };
     const dbResult = readAgyDesktopCatalogFromDb({
       antigravityDataDir: this.#paths.antigravityDataDir,
+      geminiConfigDir: this.#paths.geminiConfigDir,
     });
     this.#catalogComplete = dbResult.complete;
     if (dbResult.records.length > 0 && !this.#hasCatalogHistory) {
@@ -900,9 +908,6 @@ export class AgyDesktopRuntime implements AgentBackend {
   }
 
   async activate(target: AgentActivateTarget, context?: AgentActivateContext): Promise<BackendActivation> {
-    if (context?.spawnMode === "tui") {
-      throw new ActivationError("agent_unsupported", "Antigravity Desktop 为桌面窗口会话，不支持终端 TUI 模式");
-    }
     if (!this.isReady()) {
       throw new ActivationError("agent_unsupported", this.status().reason ?? "Antigravity Desktop 当前不可用");
     }
@@ -931,16 +936,22 @@ export class AgyDesktopRuntime implements AgentBackend {
         return { sessionId: target.sessionId, spawnMode: "headless" };
       }
 
-      const dbResult = readAgyDesktopCatalogFromDb({ antigravityDataDir: this.#paths.antigravityDataDir });
       const nativeId = resolvedNativeId ?? nativeAgyDesktopId(target.sessionId)!;
-      const matchedRecord = dbResult.records.find(rec => rec.nativeId === nativeId);
-      const transcriptExists = Boolean(
+      const directLookup = findAgyDesktopCatalogRecordFromDb({
+        antigravityDataDir: this.#paths.antigravityDataDir,
+        geminiConfigDir: this.#paths.geminiConfigDir,
+        nativeId,
+      });
+      const matchedRecord = directLookup.record;
+      const nativeArtifactExists = Boolean(
         existsSync(join(this.#paths.antigravityDataDir, "brain", nativeId, ".system_generated", "logs", "transcript_full.jsonl")) ||
-        existsSync(join(this.#paths.antigravityDataDir, "brain", nativeId, ".system_generated", "logs", "transcript.jsonl")),
+        existsSync(join(this.#paths.antigravityDataDir, "brain", nativeId, ".system_generated", "logs", "transcript.jsonl")) ||
+        existsSync(join(this.#paths.antigravityDataDir, "conversations", `${nativeId}.db`)) ||
+        existsSync(join(this.#paths.antigravityDataDir, "conversations", `${nativeId}.pb`)),
       );
-      if (!matchedRecord && !transcriptExists) {
+      if (!matchedRecord && !nativeArtifactExists) {
         throw new ActivationError(
-          dbResult.complete ? "session_not_found" : "spawn_failed",
+          directLookup.dbReadable ? "session_not_found" : "spawn_failed",
           "未找到对应的 Antigravity Desktop 会话",
         );
       }

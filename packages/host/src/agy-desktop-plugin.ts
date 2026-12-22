@@ -10,7 +10,7 @@ const execFileAsync = promisify(execFile);
 export const AGY_DESKTOP_PLUGIN_NAME = "orbis-agy-desktop";
 export const AGY_DESKTOP_SIDECAR_ID = `${AGY_DESKTOP_PLUGIN_NAME}/bridge`;
 const MANAGED_STAMP_FILE = ".orbis-managed.json";
-export const AGY_DESKTOP_PLUGIN_SCHEMA_VERSION = 4;
+export const AGY_DESKTOP_PLUGIN_SCHEMA_VERSION = 5;
 const PLUGIN_SCHEMA_VERSION = AGY_DESKTOP_PLUGIN_SCHEMA_VERSION;
 
 export interface AgyDesktopPaths {
@@ -716,50 +716,149 @@ async function readSidecarProjectId() {
   }
 }
 
+function stripTrailingSeparators(value) {
+  let out = value;
+  while (out.length > 1 && (out.endsWith("/") || out.endsWith("\\\\"))) {
+    if (process.platform === "win32" && out.length === 3 && out[1] === ":") break;
+    out = out.slice(0, -1);
+  }
+  return out;
+}
+
 function canonicalRealPath(target) {
   try {
-    return typeof realpathSync.native === "function" ? realpathSync.native(target) : realpathSync(target);
+    const resolved = typeof realpathSync.native === "function" ? realpathSync.native(target) : realpathSync(target);
+    return stripTrailingSeparators(resolved);
   } catch {
-    return resolve(target);
+    return stripTrailingSeparators(resolve(target));
   }
 }
 
-function normalizeFileUri(uri) {
-  if (typeof uri !== "string") return "";
-  const trimmed = uri.trim().replace(/\\/+$/, "");
-  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+const WIN_ENCODED_FILE_URI_3_RE = new RegExp("^file:///([a-zA-Z])%3[aA](?=/|$)", "u");
+const WIN_ENCODED_FILE_URI_2_RE = new RegExp("^file://([a-zA-Z])%3[aA](?=/|$)", "u");
+const WIN_LEADING_SLASH_DRIVE_RE = new RegExp("^/[a-zA-Z]:", "u");
+
+function decodeWorkspaceUriToPath(uriOrPath) {
+  if (typeof uriOrPath !== "string") return undefined;
+  const trimmed = uriOrPath.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("file://")) {
+    const normalizedUri = trimmed
+      .replace(WIN_ENCODED_FILE_URI_3_RE, "file:///$1:")
+      .replace(WIN_ENCODED_FILE_URI_2_RE, "file:///$1:");
+    try {
+      let converted = fileURLToPath(normalizedUri);
+      if (WIN_LEADING_SLASH_DRIVE_RE.test(converted)) {
+        converted = converted.slice(1);
+      }
+      return canonicalRealPath(converted);
+    } catch {
+      try {
+        const parsed = new URL(normalizedUri);
+        if (parsed.protocol === "file:" && parsed.pathname) {
+          let decoded = decodeURIComponent(parsed.pathname);
+          if (WIN_LEADING_SLASH_DRIVE_RE.test(decoded)) {
+            decoded = decoded.slice(1);
+          }
+          return canonicalRealPath(decoded);
+        }
+      } catch {
+        return undefined;
+      }
+      return undefined;
+    }
+  }
+  return canonicalRealPath(trimmed);
 }
 
-async function resolveLsConnection() {
+function normalizeComparablePath(filePath) {
+  if (typeof filePath !== "string" || !filePath) return "";
+  const stripped = stripTrailingSeparators(filePath).split("\\\\").join("/");
+  return process.platform === "win32" || process.platform === "darwin"
+    ? stripped.toLowerCase()
+    : stripped;
+}
+
+function pathsEqual(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return normalizeComparablePath(a) === normalizeComparablePath(b);
+}
+
+function findEnclosingGitRoot(startDir) {
+  let current = stripTrailingSeparators(startDir);
+  while (current) {
+    if (existsSync(join(current, ".git"))) {
+      return current;
+    }
+    const parent = stripTrailingSeparators(dirname(current));
+    if (!parent || parent === current) break;
+    current = parent;
+  }
+  return undefined;
+}
+
+function isPidAlive(pid) {
+  if (typeof pid !== "number" || !Number.isFinite(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === "EPERM");
+  }
+}
+
+async function listLsCandidates() {
+  const results = [];
+  const seen = new Set();
+  const pushCandidate = (address, csrfToken) => {
+    if (typeof address !== "string" || !address.trim() || typeof csrfToken !== "string" || !csrfToken.trim()) return;
+    const cleanAddr = address.trim();
+    const cleanToken = csrfToken.trim();
+    const key = cleanAddr + "|" + cleanToken;
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push({ address: cleanAddr, csrfToken: cleanToken });
+  };
+
+  const envHubPort = Number(process.env.ANTIGRAVITY_HUB_HTTP_PORT || 0);
   try {
     const daemonDir = join(resolveDataDir(), "daemon");
     const names = (await readdir(daemonDir).catch(() => []))
       .filter(n => n.startsWith("hub_") && n.endsWith(".json"));
-    const candidates = [];
+    const hubEntries = [];
     for (const name of names) {
       const full = join(daemonDir, name);
       try {
         const st = statSync(full);
-        candidates.push({ full, mtimeMs: st.mtimeMs });
+        const hub = JSON.parse(await readFile(full, "utf8"));
+        if (typeof hub?.httpPort !== "number" || hub.httpPort <= 0 || typeof hub?.csrfToken !== "string" || !hub.csrfToken) {
+          continue;
+        }
+        if (typeof hub.pid === "number" && hub.pid > 0 && !isPidAlive(hub.pid)) {
+          continue;
+        }
+        hubEntries.push({
+          httpPort: hub.httpPort,
+          csrfToken: hub.csrfToken,
+          matchesEnvPort: envHubPort > 0 && hub.httpPort === envHubPort ? 1 : 0,
+          mtimeMs: st.mtimeMs,
+        });
       } catch {}
     }
-    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const item of candidates) {
-      try {
-        const hub = JSON.parse(await readFile(item.full, "utf8"));
-        if (typeof hub?.httpPort === "number" && hub.httpPort > 0 && typeof hub?.csrfToken === "string" && hub.csrfToken) {
-          return { address: "127.0.0.1:" + hub.httpPort, csrfToken: hub.csrfToken };
-        }
-      } catch {}
+    hubEntries.sort((a, b) => (b.matchesEnvPort - a.matchesEnvPort) || (b.mtimeMs - a.mtimeMs));
+    for (const item of hubEntries) {
+      pushCandidate("127.0.0.1:" + item.httpPort, item.csrfToken);
     }
   } catch {}
-  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
-    return {
-      address: process.env.ANTIGRAVITY_LS_ADDRESS,
-      csrfToken: process.env.ANTIGRAVITY_CSRF_TOKEN,
-    };
+
+  if (envHubPort > 0 && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    pushCandidate("127.0.0.1:" + envHubPort, process.env.ANTIGRAVITY_CSRF_TOKEN);
   }
-  return undefined;
+  if (process.env.ANTIGRAVITY_LS_ADDRESS && process.env.ANTIGRAVITY_CSRF_TOKEN) {
+    pushCandidate(process.env.ANTIGRAVITY_LS_ADDRESS, process.env.ANTIGRAVITY_CSRF_TOKEN);
+  }
+  return results;
 }
 
 async function callLanguageServer(lsConn, method, body, timeoutMs = 3_000) {
@@ -787,57 +886,127 @@ async function callLanguageServer(lsConn, method, body, timeoutMs = 3_000) {
   }
 }
 
-async function resolveOrCreateWorkspaceProject(cwd) {
-  if (!cwd || !existsSync(cwd)) return undefined;
-  const realCwd = canonicalRealPath(cwd);
-  const targetUri = pathToFileURL(realCwd).href.replace(/\\/+$/, "");
-  const targetNorm = normalizeFileUri(targetUri);
-  const lsConn = await resolveLsConnection();
-
+async function scanProjectsOnDisk(realCwd, enclosingGitRoot) {
+  const existingNames = new Set();
+  let exactProjectId;
+  let gitRootProjectId;
   try {
     const files = (await readdir(projectsDir).catch(() => [])).filter(f => f.endsWith(".json"));
     for (const file of files) {
       try {
         const proj = JSON.parse(await readFile(join(projectsDir, file), "utf8"));
-        if (!proj || proj.sidecar || typeof proj.id !== "string" || !proj.id.trim()) continue;
+        if (!proj || typeof proj !== "object") continue;
+        if (typeof proj.name === "string" && proj.name.trim()) {
+          existingNames.add(proj.name.trim().toLowerCase());
+        }
+        if (proj.sidecar || typeof proj.id !== "string" || !proj.id.trim() || proj.id.trim() === "default-cli-project") {
+          continue;
+        }
+        const projectId = proj.id.trim();
         const resources = Array.isArray(proj?.projectResources?.resources) ? proj.projectResources.resources : [];
         for (const res of resources) {
           const uri = res?.folderUri || res?.gitFolder?.folderUri;
-          if (uri && normalizeFileUri(uri) === targetNorm) {
-            return { projectId: proj.id.trim(), realCwd, lsConn };
+          const decodedPath = uri ? decodeWorkspaceUriToPath(uri) : undefined;
+          if (!decodedPath) continue;
+          if (!exactProjectId && pathsEqual(decodedPath, realCwd)) {
+            exactProjectId = projectId;
+          } else if (!gitRootProjectId && enclosingGitRoot && pathsEqual(decodedPath, enclosingGitRoot)) {
+            gitRootProjectId = projectId;
           }
         }
       } catch {}
     }
   } catch {}
+  return {
+    matchedProjectId: exactProjectId || gitRootProjectId,
+    existingNames,
+  };
+}
 
-  if (!lsConn) {
+function chooseUniqueProjectName(realCwd, existingNames) {
+  const baseName = (basename(realCwd) || "workspace").trim() || "workspace";
+  if (!existingNames.has(baseName.toLowerCase())) {
+    return baseName;
+  }
+  const parentName = basename(dirname(realCwd)).trim();
+  if (parentName && parentName.toLowerCase() !== baseName.toLowerCase()) {
+    const withParent = baseName + " (" + parentName + ")";
+    if (!existingNames.has(withParent.toLowerCase())) {
+      return withParent;
+    }
+  }
+  for (let idx = 2; idx <= 200; idx++) {
+    const numbered = baseName + " " + idx;
+    if (!existingNames.has(numbered.toLowerCase())) {
+      return numbered;
+    }
+  }
+  return baseName + " (" + randomUUID().slice(0, 8) + ")";
+}
+
+async function resolveOrCreateWorkspaceProject(cwd) {
+  if (!cwd || !existsSync(cwd)) return undefined;
+  const realCwd = canonicalRealPath(cwd);
+  const enclosingGitRoot = findEnclosingGitRoot(realCwd);
+  const lsCandidates = await listLsCandidates();
+  const initialScan = await scanProjectsOnDisk(realCwd, enclosingGitRoot);
+  if (initialScan.matchedProjectId) {
+    return { projectId: initialScan.matchedProjectId, realCwd, lsConn: lsCandidates[0] };
+  }
+
+  if (lsCandidates.length === 0) {
     return { projectId: undefined, realCwd, lsConn: undefined };
   }
 
-  const folderInfo = await callLanguageServer(lsConn, "ResolveFolder", { folderUri: targetUri }, 2_500);
-  const isGit = folderInfo?.resourceType === "FOLDER_TYPE_GIT_FOLDER" || existsSync(join(realCwd, ".git"));
-  const resource = isGit
-    ? { gitFolder: { folderUri: targetUri, defaultBranch: "main" } }
-    : { folderUri: targetUri };
-  const newProjectId = randomUUID();
-  const projectName = basename(realCwd) || "workspace";
-  const created = await callLanguageServer(
-    lsConn,
-    "CreateProject",
-    {
-      project: {
-        id: newProjectId,
-        name: projectName,
-        projectResources: { resources: [resource] },
+  const targetUri = stripTrailingSeparators(pathToFileURL(realCwd).href);
+  const localHasGit = existsSync(join(realCwd, ".git"));
+  const primaryProjectName = chooseUniqueProjectName(realCwd, initialScan.existingNames);
+
+  for (const lsConn of lsCandidates) {
+    const folderInfo = await callLanguageServer(lsConn, "ResolveFolder", { folderUri: targetUri }, 2_000);
+    const isGit = folderInfo?.resourceType === "FOLDER_TYPE_GIT_FOLDER" || localHasGit;
+    const resource = isGit
+      ? { gitFolder: { folderUri: targetUri, defaultBranch: "main" } }
+      : { folderUri: targetUri };
+    const newProjectId = randomUUID();
+    const created = await callLanguageServer(
+      lsConn,
+      "CreateProject",
+      {
+        project: {
+          id: newProjectId,
+          name: primaryProjectName,
+          projectResources: { resources: [resource] },
+        },
       },
-    },
-    3_500,
-  );
-  if (created !== undefined) {
-    return { projectId: newProjectId, realCwd, lsConn };
+      3_500,
+    );
+    if (created !== undefined) {
+      return { projectId: newProjectId, realCwd, lsConn };
+    }
+
+    const fallbackName = (basename(realCwd) || "workspace") + " (" + newProjectId.slice(0, 8) + ")";
+    if (fallbackName.toLowerCase() !== primaryProjectName.toLowerCase()) {
+      const retried = await callLanguageServer(
+        lsConn,
+        "CreateProject",
+        {
+          project: {
+            id: newProjectId,
+            name: fallbackName,
+            projectResources: { resources: [resource] },
+          },
+        },
+        3_500,
+      );
+      if (retried !== undefined) {
+        return { projectId: newProjectId, realCwd, lsConn };
+      }
+    }
   }
-  return { projectId: undefined, realCwd, lsConn };
+
+  const rescan = await scanProjectsOnDisk(realCwd, enclosingGitRoot);
+  return { projectId: rescan.matchedProjectId, realCwd, lsConn: lsCandidates[0] };
 }
 
 function runAgentApi(bin, subArgs, cwd, workspaceBinding) {
@@ -852,8 +1021,12 @@ function runAgentApi(bin, subArgs, cwd, workspaceBinding) {
       delete childEnv.ANTIGRAVITY_SOURCE_METADATA;
     }
     if (workspaceBinding?.lsConn) {
-      childEnv.ANTIGRAVITY_LS_ADDRESS = workspaceBinding.lsConn.address;
-      childEnv.ANTIGRAVITY_CSRF_TOKEN = workspaceBinding.lsConn.csrfToken;
+      if (!childEnv.ANTIGRAVITY_LS_ADDRESS) {
+        childEnv.ANTIGRAVITY_LS_ADDRESS = workspaceBinding.lsConn.address;
+      }
+      if (!childEnv.ANTIGRAVITY_CSRF_TOKEN) {
+        childEnv.ANTIGRAVITY_CSRF_TOKEN = workspaceBinding.lsConn.csrfToken;
+      }
     }
     execFile(
       bin,

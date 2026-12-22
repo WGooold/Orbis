@@ -883,6 +883,30 @@ struct LaunchLedgerTests {
         #expect(fixture.transport.userMessages.count == 1)
         #expect(fixture.transport.userMessages.first?["runtimeId"] as? String == "agy-desktop:conv-1")
         #expect(fixture.host.selectedRuntime?.viewOnlyClose == true)
+
+        // Resuming an existing agyDesktop session (and retrying a failed resume) must always request headless spawnMode.
+        let existingSummary = SessionSummary(
+            sessionId: "agy-desktop:22222222-2222-4222-8222-222222222222",
+            name: "設置開機自啟",
+            cwd: "/repo/app",
+            firstMessage: nil,
+            createdAt: 1_700_000_000_000,
+            modifiedAt: 1_700_000_010_000,
+            messageCount: 6,
+            agentKind: "agyDesktop",
+            archived: nil,
+            hostname: "workstation",
+            codexLaunchModes: nil
+        )
+        fixture.host.activate(existingSummary)
+        let resumePayload = try #require(fixture.transport.activations.last)
+        #expect(resumePayload["spawnMode"] as? String == "headless")
+        let resumeReqId = try #require(resumePayload["requestId"] as? String)
+        await fixture.transport.emit(["type": "protocol.error", "requestId": resumeReqId, "code": "spawn_failed", "message": "temporary error"])
+        fixture.host.retryLaunch()
+        let retriedPayload = try #require(fixture.transport.activations.last)
+        #expect(retriedPayload["requestId"] as? String != resumeReqId)
+        #expect(retriedPayload["spawnMode"] as? String == "headless")
     }
 
     @Test func configuredLaunchReopensWithTheOriginalIdentityAndDoesNotResendTheFirstSentence() async throws {

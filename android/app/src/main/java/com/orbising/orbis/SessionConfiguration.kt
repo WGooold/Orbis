@@ -109,9 +109,19 @@ internal fun SessionConfigurationValues.payload(): JsonObject = buildJsonObject 
 /** ADR-0090: opt in only after authenticated Host readiness; preserve old Hosts' windowed default. */
 internal fun RemoteState.sessionSpawnMode(explicit: String?): String = explicit ?: if (prefersAutoSessionSpawn) "auto" else "tui"
 
+internal fun requiresHeadlessActivation(agentKind: String?, sessionId: String?): Boolean =
+    agentKind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND, AGY_DESKTOP_KIND, AGY_KIND, "openclaw") ||
+        kimiKind(agentKind, sessionId) != null ||
+        sessionId?.startsWith("agy-desktop:") == true ||
+        sessionId?.startsWith("$AGY_KIND:") == true ||
+        sessionId?.startsWith("openclaw:") == true
+
 internal fun RemoteState.sessionActivationRequest(id: String, target: JsonObject, spawnMode: String? = null, codexLaunchMode: String? = null): JsonObject = buildJsonObject {
+    val targetKind = (target["agentKind"] as? JsonPrimitive)?.contentOrNull
+    val targetSessionId = (target["sessionId"] as? JsonPrimitive)?.contentOrNull
+    val effectiveSpawnMode = spawnMode ?: if (requiresHeadlessActivation(targetKind, targetSessionId)) "headless" else null
     put("type", "session.activate"); put("protocolVersion", PROTOCOL_VERSION); put("requestId", id)
-    put("target", target); put("spawnMode", sessionSpawnMode(spawnMode))
+    put("target", target); put("spawnMode", sessionSpawnMode(effectiveSpawnMode))
     if (unifiedCodexHistory && codexLaunchMode != null) put("codexLaunchMode", codexLaunchMode)
 }
 

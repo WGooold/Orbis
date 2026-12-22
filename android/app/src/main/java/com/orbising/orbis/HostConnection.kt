@@ -2563,11 +2563,13 @@ internal class HostConnection(
             updateState { it.sessionFailure(sessionId, L10n.tr("请先恢复这个已归档会话")) }
             return
         }
+        val resolvedKind = if (unified) "codex" else kimiKind ?: state.sessions[sessionId]?.agentKind
+        val headlessResume = kimi || requiresHeadlessActivation(resolvedKind, sessionId)
         activateTarget(buildJsonObject {
             put("type", "resume")
             put("sessionId", sessionId)
-            (if (unified) "codex" else kimiKind ?: state.sessions[sessionId]?.agentKind)?.let { put("agentKind", it) }
-        }, if (unified) "auto" else if (kimi) "headless" else null, mode)
+            resolvedKind?.let { put("agentKind", it) }
+        }, if (unified) "auto" else if (headlessResume) "headless" else null, mode)
     }
 
     private fun validateNewSessionTarget(expectedHostId: String?): Boolean {
@@ -2694,8 +2696,10 @@ internal class HostConnection(
         val kind = launch.target["agentKind"] ?: launch.target["sessionId"]?.let { kimiKind(null, it) }
         if (!mutableState.value.supportsKimiCode(kind, launch.target["sessionId"]) && kind != null) return
         if (kind in setOf(KIMI_CODE_KIND, KIMI_CODE_DESKTOP_KIND) && launch.target["type"] == "new") return
+        val sessionId = launch.target["sessionId"]
+        val headlessRetry = requiresHeadlessActivation(kind, sessionId)
         activateTarget(buildJsonObject { launch.target.forEach { (key, value) -> put(key, value) } },
-            if (kind == KIMI_CODE_KIND || kind == KIMI_CODE_DESKTOP_KIND) "headless" else launch.spawnModeOverride, launch.codexLaunchMode)
+            if (headlessRetry) "headless" else launch.spawnModeOverride, launch.codexLaunchMode)
     }
 
     fun loadAgentProviders(kind: String) {

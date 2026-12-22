@@ -1,3 +1,4 @@
+import { createServer, type Server } from "node:http";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -5,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -20,7 +22,11 @@ import {
   installOrUpdateAgyDesktopPlugin,
   resolveAgyDesktopPaths,
 } from "./agy-desktop-plugin.js";
-import { readAgyDesktopCatalogFromDb } from "./agy-desktop-catalog.js";
+import {
+  decodeAgyWorkspaceUri,
+  findAgyDesktopCatalogRecordFromDb,
+  readAgyDesktopCatalogFromDb,
+} from "./agy-desktop-catalog.js";
 import { agyDesktopToolPartContent, readAndProjectAgyDesktopTranscript } from "./agy-desktop-transcript.js";
 import { AgyDesktopRuntime, formatAgyDesktopSidecarError } from "./agy-desktop-runtime.js";
 import { AGY_APPROVAL_SETTING } from "./agy-permissions.js";
@@ -69,10 +75,14 @@ function runHookProcess(scriptPath: string, payload: unknown, env: NodeJS.Proces
 describe("Antigravity Desktop integration (ADR-0121)", () => {
   const tempRoots: string[] = [];
   const children: ChildProcess[] = [];
+  const servers: Server[] = [];
 
   afterEach(async () => {
     for (const child of children.splice(0)) {
       child.kill("SIGTERM");
+    }
+    for (const srv of servers.splice(0)) {
+      await new Promise<void>(resolveClose => srv.close(() => resolveClose()));
     }
     for (const root of tempRoots.splice(0)) {
       await rm(root, { recursive: true, force: true }).catch(() => {});
@@ -690,5 +700,321 @@ if (args[0] === "new-conversation") {
     expect(formatAgyDesktopSidecarError("RESOURCE_EXHAUSTED: quota exceeded for model", 1)).toContain("额度已用尽");
     expect(formatAgyDesktopSidecarError("", 1, "unauthenticated")).toContain("尚未登录账号");
     expect(formatAgyDesktopSidecarError("", 1, "quota_exhausted")).toContain("额度已用尽");
+  });
+
+  it("resumes existing conversations with spawnMode='tui' (Android compat) and resolves project fallback cwd", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const dataDir = join(root, "antigravity");
+    const projectsDir = join(configDir, "projects");
+    const projectWorkspace = join(root, "設置開機自啟");
+    const convId = "55555555-6666-4777-8888-999999999999";
+    const projectId = "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb";
+
+    await mkdir(projectsDir, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(projectWorkspace, { recursive: true });
+
+    expect(decodeAgyWorkspaceUri("file:///c%3A/Users/demo/my%20repo")).toMatch(/^[cC]:[\\/]Users[\\/]demo[\\/]my repo$/u);
+    expect(decodeAgyWorkspaceUri("file:///D%3a/Projects/%E8%A8%AD%E7%BD%AE%E9%96%8B%E6%A9%9F")).toMatch(
+      /^[dD]:[\\/]Projects[\\/]設置開機$/u,
+    );
+
+    await writeFile(
+      join(projectsDir, `${projectId}.json`),
+      JSON.stringify({
+        id: projectId,
+        name: "設置開機自啟",
+        projectResources: {
+          resources: [{ folderUri: pathToFileURL(projectWorkspace).href }],
+        },
+      }),
+      "utf8",
+    );
+
+    const dbPath = join(dataDir, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT
+      );
+    `);
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      convId,
+      "設置開機自啟",
+      "",
+      4,
+      "2026-12-21T10:00:00Z",
+      "[]",
+      "CASCADE_RUN_STATUS_IDLE",
+      "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+      projectId,
+      "",
+      0,
+      0,
+      0,
+      "2026-12-21T09:50:00Z",
+    );
+    db.close();
+
+    const direct = findAgyDesktopCatalogRecordFromDb({
+      antigravityDataDir: dataDir,
+      geminiConfigDir: configDir,
+      nativeId: convId,
+    });
+    expect(direct.dbReadable).toBe(true);
+    expect(direct.record?.summary.cwd).toBe(projectWorkspace);
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    const runtime = new AgyDesktopRuntime({ stateDir, paths });
+    await runtime.start();
+    try {
+      const resumed = await runtime.activate(
+        { type: "resume", sessionId: `agy-desktop:${convId}` },
+        { spawnMode: "tui" },
+      );
+      expect(resumed).toEqual({
+        sessionId: `agy-desktop:${convId}`,
+        spawnMode: "headless",
+      });
+      const entry = runtime.directoryEntries().find(e => e.sessionId === `agy-desktop:${convId}`);
+      expect(entry?.cwd).toBe(projectWorkspace);
+      expect(entry?.sessionName).toBe("設置開機自啟");
+    } finally {
+      await runtime.stop();
+    }
+  });
+
+  it("binds new conversations to user-selected project (percent-encoded URI, git root, and duplicate-name CreateProject) instead of orbis-agy-desktop/bridge", async () => {
+    const root = await makeTempRoot();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "gemini-config");
+    const projectsDir = join(configDir, "projects");
+    const dataDir = join(root, "antigravity");
+    const daemonDir = join(dataDir, "daemon");
+    const binDir = join(dataDir, "bin");
+
+    const sidecarBridgeProjectId = "00000000-0000-4000-8000-sidecarbridge";
+    const existingUserProjectId = "11111111-2222-4333-8444-userproject1";
+    const collidingOtherProjectId = "22222222-3333-4444-8555-otherproject";
+
+    // Workspace 1: CJK path + subdirectory inside git repo (tests percent-encoded URI + enclosing git root matching)
+    const cjkRepoDir = join(root, "設置開機 项目");
+    const cjkSubDir = join(cjkRepoDir, "packages", "client");
+    // Workspace 2: Brand-new folder whose basename ("shared-app") collides with an already-registered project at a different path
+    const otherSharedAppDir = join(root, "first", "shared-app");
+    const targetSharedAppDir = join(root, "second", "shared-app");
+
+    await mkdir(projectsDir, { recursive: true });
+    await mkdir(daemonDir, { recursive: true });
+    await mkdir(binDir, { recursive: true });
+    await mkdir(join(cjkRepoDir, ".git"), { recursive: true });
+    await mkdir(cjkSubDir, { recursive: true });
+    await mkdir(otherSharedAppDir, { recursive: true });
+    await mkdir(targetSharedAppDir, { recursive: true });
+
+    // Write sidecar project + existing CJK user project (with extra percent-encoding/trailing slash) + colliding name project
+    await writeFile(
+      join(projectsDir, `${sidecarBridgeProjectId}.json`),
+      JSON.stringify({
+        id: sidecarBridgeProjectId,
+        name: "orbis-agy-desktop/bridge",
+        projectResources: {},
+        sidecar: { sidecarId: "orbis-agy-desktop/bridge" },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(projectsDir, `${existingUserProjectId}.json`),
+      JSON.stringify({
+        id: existingUserProjectId,
+        name: "設置開機 项目",
+        projectResources: {
+          resources: [{ gitFolder: { folderUri: pathToFileURL(cjkRepoDir).href + "/", defaultBranch: "main" } }],
+        },
+      }),
+      "utf8",
+    );
+    await writeFile(
+      join(projectsDir, `${collidingOtherProjectId}.json`),
+      JSON.stringify({
+        id: collidingOtherProjectId,
+        name: "shared-app",
+        projectResources: {
+          resources: [{ folderUri: pathToFileURL(otherSharedAppDir).href }],
+        },
+      }),
+      "utf8",
+    );
+
+    // Mock LanguageServer Connect-RPC HTTP server that strictly enforces unique project names (like real Antigravity NameConflicts)
+    const registeredNames = new Set<string>(["orbis-agy-desktop/bridge", "設置開機 项目", "shared-app"]);
+    const createdProjects: Array<{ id: string; name: string; resources: unknown[] }> = [];
+    const hubCsrf = "live-hub-csrf-token";
+    const hubServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      req.on("end", () => {
+        if (req.headers["x-codeium-csrf-token"] !== hubCsrf) {
+          res.writeHead(403).end("bad csrf");
+          return;
+        }
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as Record<string, unknown>;
+        if (req.url?.endsWith("/ResolveFolder")) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ resourceType: "FOLDER_TYPE_FOLDER" }));
+          return;
+        }
+        if (req.url?.endsWith("/CreateProject")) {
+          const project = body.project as { id: string; name: string; projectResources?: { resources?: unknown[] } };
+          const lower = project.name.trim().toLowerCase();
+          if (registeredNames.has(lower)) {
+            res.writeHead(409, { "content-type": "application/json" });
+            res.end(JSON.stringify({ code: "already_exists", message: `project with name "${project.name}" already exists` }));
+            return;
+          }
+          registeredNames.add(lower);
+          createdProjects.push({
+            id: project.id,
+            name: project.name,
+            resources: project.projectResources?.resources ?? [],
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ project }));
+          return;
+        }
+        res.writeHead(404).end();
+      });
+    });
+    servers.push(hubServer);
+    await new Promise<void>(resolveListen => hubServer.listen(0, "127.0.0.1", () => resolveListen()));
+    const hubPort = (hubServer.address() as { port: number }).port;
+
+    // Write a newer STALE hub_dead.json (dead PID 99999999) + live hub_live.json to ensure dead PIDs are ignored
+    await writeFile(
+      join(daemonDir, "hub_live.json"),
+      JSON.stringify({ pid: process.pid, httpPort: hubPort, csrfToken: hubCsrf }),
+      "utf8",
+    );
+    await delay(20);
+    await writeFile(
+      join(daemonDir, "hub_dead.json"),
+      JSON.stringify({ pid: 99_999_999, httpPort: 65530, csrfToken: "dead-csrf" }),
+      "utf8",
+    );
+
+    // Fake agentapi records exact env vars (ANTIGRAVITY_PROJECT_ID, ANTIGRAVITY_SOURCE_METADATA, ANTIGRAVITY_LS_ADDRESS) and cwd
+    const envLogFile = join(root, "agentapi-env-calls.jsonl");
+    const fakeAgentApiJs = join(binDir, "agentapi.cjs");
+    await writeFile(
+      fakeAgentApiJs,
+      `const fs = require("node:fs");
+const crypto = require("node:crypto");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(envLogFile)}, JSON.stringify({
+  args,
+  cwd: process.cwd(),
+  projectId: process.env.ANTIGRAVITY_PROJECT_ID || null,
+  sourceMetadata: process.env.ANTIGRAVITY_SOURCE_METADATA || null,
+  lsAddress: process.env.ANTIGRAVITY_LS_ADDRESS || null,
+}) + "\\n");
+process.stdout.write(crypto.randomUUID() + "\\n");
+`,
+      { mode: 0o755 },
+    );
+    const fakeAgentApi = process.platform === "win32" ? join(binDir, "agentapi.cmd") : join(binDir, "agentapi");
+    if (process.platform === "win32") {
+      await writeFile(fakeAgentApi, `@echo off\r\n"${process.execPath}" "${fakeAgentApiJs}" %*\r\n`, "utf8");
+    } else {
+      await writeFile(fakeAgentApi, `#!${process.execPath}\nrequire(${JSON.stringify(fakeAgentApiJs)});\n`, { mode: 0o755 });
+      await chmod(fakeAgentApi, 0o755);
+    }
+
+    const paths = resolveAgyDesktopPaths({ geminiConfigDir: configDir, antigravityDataDir: dataDir });
+    const runtime = new AgyDesktopRuntime({ stateDir, paths });
+    await runtime.start();
+    try {
+      const bridgeScript = join(paths.pluginDir, "sidecars", "bridge", "bridge.mjs");
+      const sidecarGrpcAddress = "127.0.0.1:54321";
+      const sidecarEnv = {
+        ...process.env,
+        ORBIS_AGY_AGENTAPI_BIN: fakeAgentApi,
+        ORBIS_AGY_DESKTOP_CONFIG_DIR: configDir,
+        ORBIS_AGY_DESKTOP_DATA_DIR: dataDir,
+        ANTIGRAVITY_PROJECT_ID: sidecarBridgeProjectId,
+        ANTIGRAVITY_SOURCE_METADATA: JSON.stringify({ sidecar: { sidecarId: "orbis-agy-desktop/bridge" } }),
+        ANTIGRAVITY_LS_ADDRESS: sidecarGrpcAddress,
+        ANTIGRAVITY_CSRF_TOKEN: "sidecar-grpc-csrf",
+      };
+      const sidecar = spawn(process.execPath, [bridgeScript], { env: sidecarEnv, stdio: "ignore" });
+      children.push(sidecar);
+      await waitFor(() => runtime.status().state, s => s === "attached");
+
+      // Case A: Launch in subdirectory of existing CJK project -> reuses existingUserProjectId without calling CreateProject
+      const act1 = await runtime.activate({ type: "new", cwd: cjkSubDir });
+      expect(
+        runtime.dispatchCommand(act1.sessionId!, "cmd-a", {
+          type: "user_message",
+          messageId: "msg-a",
+          text: "你好，介绍下当前仓库",
+        }),
+      ).toBe("handled");
+
+      await waitFor(async () => {
+        const lines = (await readFile(envLogFile, "utf8").catch(() => "")).trim().split("\n").filter(Boolean);
+        return lines.length >= 1;
+      }, ok => ok);
+
+      expect(createdProjects).toHaveLength(0);
+
+      // Case B: Launch in brand-new folder whose basename ("shared-app") collides with another project -> disambiguates name & binds new project
+      const act2 = await runtime.activate({ type: "new", cwd: targetSharedAppDir });
+      expect(
+        runtime.dispatchCommand(act2.sessionId!, "cmd-b", {
+          type: "user_message",
+          messageId: "msg-b",
+          text: "初始化第二个同名目录项目",
+        }),
+      ).toBe("handled");
+
+      const calls = await waitFor(async () => {
+        const lines = (await readFile(envLogFile, "utf8").catch(() => "")).trim().split("\n").filter(Boolean);
+        return lines.map(line => JSON.parse(line) as {
+          args: string[];
+          cwd: string;
+          projectId: string | null;
+          sourceMetadata: string | null;
+          lsAddress: string | null;
+        });
+      }, list => list.length >= 2);
+
+      expect(calls[0]?.projectId).toBe(existingUserProjectId);
+      expect(calls[0]?.projectId).not.toBe(sidecarBridgeProjectId);
+      expect(calls[0]?.sourceMetadata).toBeNull();
+      expect(calls[0]?.lsAddress).toBe(sidecarGrpcAddress);
+
+      expect(createdProjects).toHaveLength(1);
+      expect(createdProjects[0]?.name).toBe("shared-app (second)");
+      expect(calls[1]?.projectId).toBe(createdProjects[0]?.id);
+      expect(calls[1]?.projectId).not.toBe(sidecarBridgeProjectId);
+      expect(calls[1]?.sourceMetadata).toBeNull();
+      expect(calls[1]?.lsAddress).toBe(sidecarGrpcAddress);
+    } finally {
+      await runtime.stop();
+    }
   });
 });

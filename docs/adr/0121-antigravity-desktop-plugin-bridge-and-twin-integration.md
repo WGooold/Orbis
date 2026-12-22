@@ -112,3 +112,10 @@ Status: accepted
 3. **Sidecar 在线热升级（`expectedBridgeVersion`）**：`/v1/sidecar/poll` 校验 `bridgeVersion === AGY_DESKTOP_PLUGIN_SCHEMA_VERSION`，版本不一致时触发旧版 Sidecar 退出并利用 Antigravity `"restartPolicy": "always"` 秒级热拉起新版 `bridge.mjs`，升级 Orbis Host 无需重启 Antigravity App。
 4. **`ask_question` 真实用户步骤注入（防推理模型提示词注入误判）**：移动端提交问卷卡片后，除结束 `PreToolUse` 挂起外，同步通过紧随其后的 `PreInvocation` 返回 `injectSteps: [{ userMessage }]` 注入真实 `USER_INPUT` 步骤，避免开启扩展思考的模型（如 Claude Sonnet 5.5 Medium）将工具拒绝原因中的答复误判为第三方注入而二次追问。
 5. **模型额度感知与均衡默认模型回退**：结合本地 Hub `GetUserStatus` 与 `antigravity_state.pbtxt`，当历史缓存模型失效或额度耗尽（`<= 1%`）时，优先回退到有额度的均衡模型（如 `claude-sonnet-5-5-medium`）而非高消耗 Opus 模型，并在未登录或全模型额度耗尽时下发中文诊断提示。
+
+## 10. 已有会话恢复与跨平台工作区项目归属修复（`PLUGIN_SCHEMA_VERSION = 5`）
+
+针对用户实测反馈的两类兼容问题补齐修复并热升级 Sidecar：
+
+1. **已有会话恢复 `spawnMode` 归一与全量目录回退**：`agyDesktop` 本质为附着桌面窗口会话，Android 恢复会话（`session.activate` `resume`）默认下发 `"spawnMode": "tui"` 时，`HostService` 与 `AgyDesktopRuntime.activate` 统一将其归一为 `"headless"`（同时 Android `HostConnection.activateSession`/`retryLaunch` 与 iOS `OrbisStore` 显式下发 `"headless"`），确保已发版移动端升级 Host 后即可直接进入已有对话；恢复查找改为按主键直查 `conversation_summaries.db` 并兼容 `conversations/<id>.db`/`.pb` 与 `<geminiConfigDir>/projects/<project_id>.json` 工作区路径补全。
+2. **Windows 百分号编码 URI 解码、项目重名消歧与 Sidecar 连接保护**：`bridge.mjs` 将 `~/.gemini/config/projects/*.json` 中的 `folderUri`（含 Windows `file:///d%3A/...` 盘符编码、非 ASCII 路径编码及外层 Git 仓库根目录）统一解码为规范本机路径匹配既有非 Sidecar 项目；新建未建项目录时对 `CreateProject` 项目名执行不区分大小写的重名消歧（`basename`、`basename (parent)`、`basename N`），过滤失效 PID 的 `daemon/hub_*.json` 并保留宿主注入的 `ANTIGRAVITY_LS_ADDRESS`，彻底避免因 URI 不匹配或同名冲突静默回退到 `orbis-agy-desktop/bridge` Sidecar 项目。

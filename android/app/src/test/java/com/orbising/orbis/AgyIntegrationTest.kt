@@ -2,6 +2,9 @@ package com.orbising.orbis
 
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -78,6 +81,27 @@ class AgyIntegrationTest {
         assertEquals(
             AgentDialStatus("未安装", "warning"),
             base.copy(agyDesktop = CodexDesktopAttach("notInstalled", "未安装")).dialSourceStatus(AGY_DESKTOP_KIND, dialRow, online = true),
+        )
+
+        val desktopHostState = RemoteState(prefersAutoSessionSpawn = false, agyDesktopNegotiated = true, agyNegotiated = true)
+        val resumeAgyDesktop = buildJsonObject {
+            put("type", "resume")
+            put("sessionId", "agy-desktop:11111111-1111-4111-8111-111111111111")
+            put("agentKind", AGY_DESKTOP_KIND)
+        }
+        val resumeAgyDesktopByIdOnly = buildJsonObject {
+            put("type", "resume")
+            put("sessionId", "agy-desktop:11111111-1111-4111-8111-111111111111")
+        }
+        assertTrue(requiresHeadlessActivation(AGY_DESKTOP_KIND, "agy-desktop:11111111-1111-4111-8111-111111111111"))
+        assertTrue(requiresHeadlessActivation(null, "agy-desktop:11111111-1111-4111-8111-111111111111"))
+        assertEquals(
+            "headless",
+            desktopHostState.sessionActivationRequest("req-1", resumeAgyDesktop)["spawnMode"]?.jsonPrimitive?.content,
+        )
+        assertEquals(
+            "headless",
+            desktopHostState.sessionActivationRequest("req-2", resumeAgyDesktopByIdOnly)["spawnMode"]?.jsonPrimitive?.content,
         )
     }
 }

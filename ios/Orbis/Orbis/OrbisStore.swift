@@ -1339,7 +1339,8 @@ final class HostConnection: ObservableObject {
                                        "requestId": requestId, "launchId": launch.id]
             if let configuration {
                 wire["agentKind"] = launch.agent; wire["cwd"] = launch.cwd; wire["binding"] = configuration.binding
-                wire["revision"] = configuration.revision; wire["values"] = configuration.values.payload; wire["spawnMode"] = defaultSessionSpawnMode
+                wire["revision"] = configuration.revision; wire["values"] = configuration.values.payload
+                wire["spawnMode"] = ["openclaw", "agy", "agyDesktop", kimiCodeKind, kimiCodeDesktopKind].contains(launch.agent) ? "headless" : defaultSessionSpawnMode
             }
             if !transport.send(wire) { finishExternalLaunch(.unconfirmed) }
         }
@@ -3263,7 +3264,11 @@ final class HostConnection: ObservableObject {
         let modes = codexResumeModes(session)
         let mode = codexLaunchMode ?? (modes.count == 1 ? modes.first : nil)
         if unified && (mode == nil || !modes.contains(mode!)) { return }
-        activateTarget(target, sessionId: session.sessionId, spawnMode: kimi != nil || kind == "agyDesktop" ? "headless" : nil, codexLaunchMode: mode)
+        let headlessResume = kimi != nil ||
+            kind == "agyDesktop" || session.sessionId.hasPrefix("agy-desktop:") ||
+            kind == "agy" || session.sessionId.hasPrefix("agy:") ||
+            kind == "openclaw" || session.sessionId.hasPrefix("openclaw:")
+        activateTarget(target, sessionId: session.sessionId, spawnMode: headlessResume ? "headless" : nil, codexLaunchMode: mode)
     }
 
     func codexResumeModes(_ session: SessionSummary) -> [CodexLaunchMode] {
@@ -3418,7 +3423,11 @@ final class HostConnection: ObservableObject {
         var target: [String: Any] = launch.target
         if let kind { target["agentKind"] = kind }
         launching = nil
-        activateTarget(target, sessionId: launch.resumed ?? "new", spawnMode: [kimiCodeKind, kimiCodeDesktopKind].contains(kind ?? "") ? "headless" : launch.spawnModeOverride,
+        let headlessRetry = [kimiCodeKind, kimiCodeDesktopKind, "agyDesktop", "agy", "openclaw"].contains(kind ?? "") ||
+            launch.resumed?.hasPrefix("agy-desktop:") == true ||
+            launch.resumed?.hasPrefix("agy:") == true ||
+            launch.resumed?.hasPrefix("openclaw:") == true
+        activateTarget(target, sessionId: launch.resumed ?? "new", spawnMode: headlessRetry ? "headless" : launch.spawnModeOverride,
                        displayTitle: launch.title, codexLaunchMode: launch.codexLaunchMode)
     }
 

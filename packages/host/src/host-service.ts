@@ -7546,7 +7546,12 @@ export class HostService {
         const sessionId = record.sessionId;
         // Same session lane as session.activate/archive: a reopen never races an archive file move.
         const result = await this.#sessionLanes.run([sessionLane(sessionId)], () => backend.activate({ type: "resume", sessionId }, {
-          deviceId, requireCurrent, spawnMode: record.spawnMode ?? "tui", legacyCodexSpawn: true,
+          deviceId,
+          requireCurrent,
+          spawnMode: backend.kind === OPENCLAW_KIND || backend.kind === AGY_KIND || backend.kind === AGY_DESKTOP_KIND
+            ? "headless"
+            : record.spawnMode ?? "tui",
+          legacyCodexSpawn: true,
           ...(record.phase === "ready" ? {} : { configuration: record.values }),
         }));
         if (result.sessionId !== record.sessionId) throw new Error("恢复返回了不同会话身份，已停止发送");
@@ -7883,11 +7888,19 @@ export class HostService {
       if (target.type === "resume" && isKimiId(target.sessionId) && target.agentKind !== undefined && target.agentKind !== kimiKindFromId(target.sessionId)
         && !(legacyDesktopId && target.agentKind === KIMI_KIND))
         throw new ActivationError("session_not_found", "会话与 Agent 类型不一致");
+      const isAgyDesktopTarget =
+        (target.type === "new" && target.agentKind === AGY_DESKTOP_KIND) ||
+        (target.type === "resume" && (target.agentKind === AGY_DESKTOP_KIND || isAgyDesktopId(target.sessionId)));
       const context = {
         deviceId,
         legacyCodexSpawn: message.spawnMode === undefined || !this.#deviceFeatures.get(deviceId)?.has(DEVICE_FEATURE_EXPLICIT_TUI),
-        ...(message.spawnMode !== undefined ? { spawnMode: message.spawnMode }
-          : (target.type === "new" && target.agentKind === AGY_DESKTOP_KIND) || (target.type === "resume" && (isKimiId(target.sessionId) || isAgyDesktopId(target.sessionId))) ? { spawnMode: "headless" as const } : {}),
+        ...(isAgyDesktopTarget
+          ? { spawnMode: "headless" as const }
+          : message.spawnMode !== undefined
+            ? { spawnMode: message.spawnMode }
+            : (target.type === "resume" && isKimiId(target.sessionId))
+              ? { spawnMode: "headless" as const }
+              : {}),
       };
       if (target.type === "resume" && isCodexHistoryId(target.sessionId)) {
         await this.#resumeCodexHistory(deviceId, requestId, target.sessionId, message.codexLaunchMode, context, requireLaunch);
