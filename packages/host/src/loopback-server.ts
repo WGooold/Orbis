@@ -56,6 +56,7 @@ export type HostLoopbackServerOptions = {
   onClaudeModsEvent?: (input: unknown, signal?: AbortSignal) => "accepted" | "invalid" | "stale" | "offline" | Promise<"accepted" | "invalid" | "stale" | "offline">;
   onFileChangeBoundary?: (input: unknown, signal?: AbortSignal) => Promise<boolean>;
   onBotRpc?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
+  onProviderRpc?: (input: unknown, signal?: AbortSignal) => Promise<unknown>;
   onBotMcp?: (input: { botId: string; mcpToken: string; body: unknown }, signal: AbortSignal) => Promise<{ status: number; body?: unknown }>;
   onBotWebhook?: (input: {
     botId: string;
@@ -314,7 +315,7 @@ export class HostLoopbackServer {
       return;
     }
     const claudeModsPath = path === "/v1/claude/mods/hello" || path === "/v1/claude/mods/poll" || path === "/v1/claude/mods/event";
-    if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary" && path !== "/v1/bot/rpc" && path !== "/v1/bot/mcp") {
+    if (path !== "/v1/codex/launch" && path !== "/v1/claude/hook" && !claudeModsPath && path !== "/v1/changes/boundary" && path !== "/v1/bot/rpc" && path !== "/v1/bot/mcp" && path !== "/v1/providers/rpc") {
       response.writeHead(404).end();
       return;
     }
@@ -364,6 +365,29 @@ export class HostLoopbackServer {
         }
       } finally {
         response.off("close", disconnected);
+      }
+      return;
+    }
+    if (path === "/v1/providers/rpc") {
+      const secFetchSite =
+        typeof request.headers["sec-fetch-site"] === "string"
+          ? request.headers["sec-fetch-site"].toLowerCase()
+          : "";
+      if (request.headers.origin !== undefined || secFetchSite === "cross-site" || secFetchSite === "same-site") {
+        this.#writeJson(response, 403, { ok: false, error: "browser_csrf_rejected" });
+        return;
+      }
+      if (this.#options.onProviderRpc === undefined) {
+        this.#writeJson(response, 503, { ok: false, error: "providers_unavailable" });
+        return;
+      }
+      try {
+        const input = await readJsonRequest(request, 256 * 1024);
+        const result = await this.#options.onProviderRpc(input);
+        this.#writeJson(response, 200, result);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        this.#writeJson(response, msg === "request too large" ? 413 : 400, { ok: false, error: msg });
       }
       return;
     }

@@ -145,9 +145,14 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
             val activeSessionCount = if (connected && on) state.runtimes.values.count { it.agentKind == kind } else 0
             val externalSubtitle = visibleNotice?.takeIf { it.kind == kind && (it.status == "externalOn" || it.status == "externalOff") }
                 ?.let { if (it.status == "externalOn") "其他设备已启用" else "其他设备已停用" }
+            val unauthenticatedReason = if (on && connected && group != null && state.providerAuthenticated[group] == false) {
+                val activeProfile = state.currentProviderForKind(group)
+                L10n.tr(if (activeProfile == null || activeProfile.official) "未登录，请在电脑上登录" else "缺少凭据，请在电脑端配置")
+            } else null
             val errorReason = when {
                 kind == "codexDesktop" && on && connected && sourceStatus.tone == "error" -> state.codexDesktop?.reason
                 kind == AGY_DESKTOP_KIND && on && connected && (sourceStatus.tone == "error" || state.agyDesktop?.reason?.contains("首次启用插件") == true) -> state.agyDesktop?.reason
+                unauthenticatedReason != null -> unauthenticatedReason
                 else -> null
             }
             val pinRests = remember(kinds, rows, state.agentDial) {
@@ -198,12 +203,14 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                             ProviderQuotaPair(state, group, preview, canQuery = canUse, onQuery = { onQuerySubscription(it, hostId) })
                     }
                     val agyLocked = preview?.kind == "agy" && providers.size <= 1 && !preview.enabled
+                    val unauthenticatedEmpty = preview == null && operation?.loading != true && group != null && state.providerAuthenticated[group] == false
                     val title = when {
                         write != null -> L10n.tr(if (write.target) "正在启用" else "正在停用")
                         managed && row == null -> L10n.tr("正在读取 Agent")
                         managed && !on -> L10n.tr("启用 {0}", label)
                         managed && group == null -> L10n.tr("已启用")
                         operation?.requestId != null -> L10n.tr("正在切换配置")
+                        unauthenticatedEmpty -> L10n.tr("请在电脑上登录")
                         preview == null -> if (operation?.loading == true) L10n.tr("正在读取供应商") else L10n.tr("当前没有可用供应商")
                         agyLocked -> L10n.tr("请在电脑上登录")
                         preview.additive && preview.enabled -> L10n.tr("移出 {0}", preview.name)
@@ -213,7 +220,7 @@ internal fun ProviderDialScreen(state: RemoteState, hosts: List<HostSnapshot>, o
                     }
                     NeumorphActionButton(text = title, modifier = Modifier.fillMaxWidth().testTag("provider-apply"),
                         enabled = if (managed && !on) canEdit && write == null && row != null && !moving else canUse && preview != null && !agyLocked && (!preview.enabled || preview.additive),
-                        icon = if (managed && !on) Icons.Rounded.PowerSettingsNew else if (agyLocked) Icons.Rounded.Lock else if (preview?.enabled == true || managed && group == null) OrbisSymbols.Check else OrbisSymbols.SwapHoriz,
+                        icon = if (managed && !on) Icons.Rounded.PowerSettingsNew else if (agyLocked || unauthenticatedEmpty) Icons.Rounded.Lock else if (preview?.enabled == true || managed && group == null) OrbisSymbols.Check else OrbisSymbols.SwapHoriz,
                         onClick = {
                             if (managed && !on) { toggle(true); return@NeumorphActionButton }
                             val selected = preview ?: return@NeumorphActionButton

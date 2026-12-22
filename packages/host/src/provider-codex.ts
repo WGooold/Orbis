@@ -9,9 +9,46 @@ const text = (value: unknown): string => typeof value === "string" ? value : "";
 const reserved = new Set(["openai", "ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime"]);
 export type CodexPreferences = { commonConfig: string; commonCleared: boolean; preserveOfficialLogin: boolean };
 export const defaultCodexPreferences = (): CodexPreferences => ({ commonConfig: "", commonCleared: false, preserveOfficialLogin: false });
+export const isOpenAiOfficialBaseUrl = (url: string): boolean =>
+  /^https:\/\/api\.openai\.com(?:\/v1)?\/?$/iu.test(url.trim());
+export function codexEnvOverridesOfficial(env: NodeJS.ProcessEnv = process.env): boolean {
+  const base = (env.OPENAI_BASE_URL ?? "").trim();
+  return Boolean(base && !isOpenAiOfficialBaseUrl(base));
+}
 export function codexOfficial(config: Obj): boolean {
   const doc = parse(text(config.config));
-  return (!doc.model_provider || doc.model_provider === "openai") && !doc.openai_base_url && !doc.base_url;
+  if ((doc.model_provider && doc.model_provider !== "openai") || doc.openai_base_url || doc.base_url) return false;
+  const openaiBase = text(object(object(doc.model_providers).openai).base_url).trim();
+  return !openaiBase || isOpenAiOfficialBaseUrl(openaiBase);
+}
+export function codexHasAuthMaterial(auth: unknown): boolean {
+  if (!auth || typeof auth !== "object" || Array.isArray(auth)) return false;
+  const root = object(auth);
+  if (text(root.OPENAI_API_KEY).trim()) return true;
+  const tokens = object(root.tokens);
+  if (["access_token", "refresh_token", "id_token", "account_id"].some(key => text(tokens[key]).trim())) return true;
+  return Object.entries(root).some(([key, value]) =>
+    key !== "auth_mode" && key !== "tokens" && key !== "OPENAI_API_KEY" &&
+    value !== null && value !== "" && (typeof value !== "object" || Object.keys(object(value)).length > 0));
+}
+export function codexHasProviderConfig(configText: string): boolean {
+  if (!configText.trim()) return false;
+  const doc = parse(configText);
+  return Boolean(
+    text(doc.model_provider).trim() ||
+    text(doc.model).trim() ||
+    text(doc.base_url).trim() ||
+    text(doc.openai_base_url).trim() ||
+    text(doc.experimental_bearer_token).trim() ||
+    text(doc.model_catalog_json).trim() ||
+    text(doc.cli_auth_credentials_store).trim() ||
+    Object.keys(object(doc.model_providers)).length > 0,
+  );
+}
+export function codexHasNativeSetup(live: Obj, env: NodeJS.ProcessEnv = process.env): boolean {
+  return codexHasAuthMaterial(live.auth) ||
+    codexHasProviderConfig(text(live.config)) ||
+    Boolean(env.OPENAI_API_KEY?.trim() || env.OPENAI_BASE_URL?.trim() || env.CODEX_API_KEY?.trim());
 }
 export function codexToken(config: Obj): string {
   const doc = parse(text(config.config));
@@ -49,7 +86,7 @@ export function backfillCodex(live: Obj, template: Obj, common: string, useCommo
 export function prepareCodex(config: Obj, category: string | undefined, preferences: CodexPreferences, useCommon: boolean, live: Obj): { config: string; auth?: unknown } {
   let result = text(config.config);
   if (useCommon && preferences.commonConfig.trim()) result = mergeToml(result, preferences.commonConfig);
-  const official = category === "official" || (category === undefined && codexOfficial(config));
+  const official = codexOfficial(config) && (category === "official" || category === undefined);
   // The native file must never hold a top-level inline table; Codex splits those headers into invalid TOML.
   const finish = (extra: { auth?: unknown } = {}): { config: string; auth?: unknown } => ({ ...extra, config: normalizeTomlTables(result) });
   const key = codexToken(config);

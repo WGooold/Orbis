@@ -107,10 +107,17 @@ internal fun AgentStatusProviderCard(
                         if (hasQuota) SubscriptionRefreshGlyph(loading, pending = quota == null, tint = accent)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(state.providerNameForKind(kind), modifier = Modifier.weight(1f, fill = false),
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        val unauthenticated = state.providerAuthenticated[kind] == false
+                        val subtitle = if (current != null && unauthenticated) {
+                            "${current.name} · ${L10n.tr(if (current.official) "未登录" else "缺少凭据")}"
+                        } else {
+                            state.providerNameForKind(kind)
+                        }
+                        Text(subtitle, modifier = Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (unauthenticated) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 2, overflow = TextOverflow.Ellipsis)
-                        if (current?.official == true) Icon(OrbisSymbols.CheckCircle, contentDescription = L10n.tr("官方供应商"),
+                        if (current?.official == true && !unauthenticated) Icon(OrbisSymbols.CheckCircle, contentDescription = L10n.tr("官方供应商"),
                             tint = accent, modifier = Modifier.size(16.dp))
                     }
                 }

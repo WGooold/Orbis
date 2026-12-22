@@ -49,12 +49,14 @@ import { cliExposesAgent, hostCliProfile } from "./cli-profile.js";
 import { runPairingWindow } from "./cli-pair.js";
 import { checkCliUpdate, performCliUpdate, readCurrentCliVersion } from "./cli-update.js";
 import { runDesktopMcpCli } from "./desktop-mcp-stdio.js";
+import { runProvidersCli } from "./provider-cli-rpc.js";
 import { SessionSpawner } from "./spawner.js";
 
 const USAGE = `orbis —— 电脑侧的 Host 进程
 
   orbis pair                 打开配对窗口并打印二维码
   orbis host                 常驻运行，等待手机连接
+  orbis providers            查看与配置本机 Agent 供应商（支持运行中 Host 实时同步）
   orbis desktop-mcp          启动免域名本地 stdio 电脑屏幕控制 MCP（供 Codex/Claude/OpenCode 等本地 Agent 使用）
   orbis devices              列出已配对设备
   orbis devices revoke <id>  撤销一台设备
@@ -79,6 +81,10 @@ const USAGE = `orbis —— 电脑侧的 Host 进程
 async function main(): Promise<void> {
   if (process.argv[2] === "desktop-mcp") {
     await runDesktopMcpCli(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === "providers" || process.argv[2] === "provider") {
+    await runProvidersCli(process.argv.slice(3));
     return;
   }
   const parsed = parseArgs({

@@ -60,6 +60,7 @@ import {
 import { sharedViewBackend } from "./shared-session-view.js";
 import { KeyedLanes, ProviderLaunchGate, providerGroup } from "./launch-lanes.js";
 import type { ProviderSummary } from "./provider-manager.js";
+import { handleProviderLoopbackRpc } from "./provider-cli-rpc.js";
 import {
   HostResourceManager,
   type ResourceRuntimeSource,
@@ -3343,6 +3344,20 @@ export class HostService {
                   rawBody: input.rawBody,
                 });
               },
+            }
+          : {}),
+        ...(this.#options.providers
+          ? {
+              onProviderRpc: (input: unknown) =>
+                handleProviderLoopbackRpc(
+                  {
+                    providers: this.#options.providers!,
+                    changeProvider: (kind, work, mode) => this.changeProvider(kind, work, mode),
+                    announceProviderChange: kind => this.announceProviderChange(kind),
+                  },
+                  input,
+                  "live_host",
+                ),
             }
           : {}),
         onClaudeHook: async (input, signal) => this.#disabledSources.has("claude") || this.#providerFactsClosing ? {} : this.#claudeBridge.accept(input, signal),

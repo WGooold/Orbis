@@ -40,8 +40,13 @@ internal fun RemoteState.currentProviderForKind(kind: String): AgentProvider? {
 
 internal fun RemoteState.providerNameForKind(kind: String): String {
     currentProviderForKind(kind)?.let { return it.name }
-    if (providerCatalogProblems[kind] != null || providersForKind(kind).isEmpty()) return L10n.tr("尚未读取")
-    val enabled = providersForKind(kind).filter { it.enabled }
+    if (providerCatalogProblems[kind] != null) return L10n.tr("尚未读取")
+    val list = providersForKind(kind)
+    if (list.isEmpty()) {
+        if (providerAuthenticated[kind] == false) return L10n.tr("未登录")
+        return if (kind in providerCatalogs) L10n.tr("未配置") else L10n.tr("尚未读取")
+    }
+    val enabled = list.filter { it.enabled }
     return if (enabled.isEmpty()) L10n.tr("未启用供应商") else enabled.joinToString(L10n.tr("、")) { it.name }
 }
 

@@ -1953,6 +1953,8 @@ internal object LocalizationCatalog {
         "未收到电脑确认" to "No confirmation from the computer yet",
         "未核对" to "Not checked",
         "未生效" to "Not applied",
+        "未登录" to "Not signed in",
+        "未登录，请在电脑上登录" to "Not signed in — sign in on your computer",
         "未知" to "Unknown",
         "未知 channel" to "Unknown channel",
         "未知 channel：{0}" to "Unknown channel: {0}",
@@ -1998,10 +2000,10 @@ internal object LocalizationCatalog {
         "本机 deviceId {0}" to "Local deviceId {0}",
         "本机尚无缓存" to "No local cache yet",
         "本机文件已不存在，请重新下载" to "File is missing on this device. Download it again.",
-        "本机缓存" to "Local cache",
-        "本机缓存，可离线浏览，发送消息前需在电脑继续此会话" to "Local cache, available offline. Continue this session on the computer before sending messages.",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "本机缓存" to "Local cache",
+        "本机缓存，可离线浏览，发送消息前需在电脑继续此会话" to "Local cache, available offline. Continue this session on the computer before sending messages.",
         "本机还没有这个节点的对话缓存" to "No local conversation cache for this node",
         "本轮使用" to "This turn",
         "本轮已运行" to "This turn has been running for",
@@ -2150,10 +2152,10 @@ internal object LocalizationCatalog {
         "正在处理…" to "Processing…",
         "正在处理导入…" to "Processing import…",
         "正在安全配对…" to "Pairing securely…",
-        "正在导出，{0}" to "Exporting, {0}",
-        "正在工作树施工" to "Working in isolated worktree",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "正在导出，{0}" to "Exporting, {0}",
+        "正在工作树施工" to "Working in isolated worktree",
         "正在应用，等待电脑确认…" to "Applying. Waiting for the computer to confirm…",
         "正在建立安全通道" to "Establishing secure connection",
         "正在思考" to "Thinking",
@@ -2302,10 +2304,10 @@ internal object LocalizationCatalog {
         "深入" to "High",
         "深度未确认" to "Reasoning unconfirmed",
         "深色" to "Dark",
-        "添加到 Pi 配置，可与其他供应商同时启用。" to "Add to Pi configuration. Multiple providers can be enabled together.",
-        "添加到此 Bot 的负责目录" to "Add to this Bot’s assigned folders",
     )
     private fun part15(): Map<String, String> = mapOf(
+        "添加到 Pi 配置，可与其他供应商同时启用。" to "Add to Pi configuration. Multiple providers can be enabled together.",
+        "添加到此 Bot 的负责目录" to "Add to this Bot’s assigned folders",
         "添加工作渠道" to "Add work channel",
         "添加当前目录" to "Add current folder",
         "添加所选目录" to "Add selected folder",
@@ -2454,10 +2456,10 @@ internal object LocalizationCatalog {
         "留空则按首个项目目录自动命名" to "Leave empty to name after the first folder",
         "留空将自动生成" to "Auto-generated if left blank",
         "监听" to "Monitor",
-        "目录" to "Folder",
-        "目录不可读" to "Folder cannot be read",
     )
     private fun part16(): Map<String, String> = mapOf(
+        "目录" to "Folder",
+        "目录不可读" to "Folder cannot be read",
         "目录不存在，已定位到上一级" to "Not found, opened parent folder",
         "目录共 {0} 项，当前展示前 {1} 项，可通过搜索查找全部文件" to "Showing first {1} of {0} items; search to find any file",
         "目录分页失败：{0}" to "Folder pagination failed: {0}",
@@ -2606,10 +2608,10 @@ internal object LocalizationCatalog {
         "结果" to "Result",
         "结果被上限截断" to "Results truncated at the limit",
         "结项归档" to "Settle",
-        "给 Bot 发消息…" to "Message Bot…",
-        "给电脑总管发消息…" to "Message Host Bot…",
     )
     private fun part17(): Map<String, String> = mapOf(
+        "给 Bot 发消息…" to "Message Bot…",
+        "给电脑总管发消息…" to "Message Host Bot…",
         "继续" to "Continue",
         "继续编辑" to "Continue editing",
         "继续读取" to "Continue loading",
@@ -2623,6 +2625,8 @@ internal object LocalizationCatalog {
         "编辑这条消息并重新开始" to "Edit this message and restart",
         "缺少 OpenClaw Gateway 令牌。此连接由环境变量管理，请在电脑为 Orbis Host 设置 ORBIS_OPENCLAW_TOKEN，再重启 Host。" to "OpenClaw Gateway token missing. This connection is managed by environment variables. Set ORBIS_OPENCLAW_TOKEN for Orbis Host and restart Host.",
         "缺少 OpenClaw Gateway 令牌。请在电脑的 Orbis Host → OpenClaw 填入 Gateway 令牌并应用。" to "OpenClaw Gateway token missing. On your computer, open Orbis Host → OpenClaw, enter the Gateway token, and apply the change.",
+        "缺少凭据" to "Missing credentials",
+        "缺少凭据，请在电脑端配置" to "Missing credentials — configure on your computer",
         "缺席原因：" to "Reason for absence: ",
         "缺席没有给原因，不能当成 0 条" to "No reason for absence; cannot assume zero records",
         "缺席没有给原因，不能当成完整目录" to "No reason for absence; cannot assume a complete catalog",
@@ -2756,12 +2760,12 @@ internal object LocalizationCatalog {
         "请先绑定项目仓库。" to "Link a project repository first.",
         "请先读取并确认启动配置" to "Load and confirm the startup settings first.",
         "请先连接已配对的电脑" to "Connect to the paired computer first",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "请先退出 Claude Code 会话" to "Exit the Claude Code session first",
         "请先退出 Pi 会话" to "Exit the Pi session first",
         "请先配对电脑" to "Pair with your computer first",
         "请勾选该项目关联的 1 个或多个电脑文件夹" to "Select one or more computer folders for this project",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "请勿口述密码等敏感信息" to "Do not dictate passwords or other sensitive information",
         "请同时更新手机和电脑端 Orbis" to "Update Orbis on both your phone and computer",
         "请在电脑上启动 Orbis Host，打开后 APP 会自动重新连上" to "Start Orbis Host on the computer. The app will reconnect automatically.",
@@ -2908,12 +2912,12 @@ internal object LocalizationCatalog {
         "返回选项" to "Back to options",
         "还原 1x" to "Reset 1x",
         "还原识别原文" to "Restore original transcript",
+    )
+    private fun part19(): Map<String, String> = mapOf(
         "还有 {0} 个文件" to "{0} more files",
         "还有更新的没读" to "Newer records remain unread",
         "还有更早的历史" to "More history available",
         "还没有供应商" to "No providers yet",
-    )
-    private fun part19(): Map<String, String> = mapOf(
         "还没有可显示的会话" to "No sessions to display yet",
         "还没有已配对的电脑，无法下载" to "No paired computer. Cannot download.",
         "还没有已配对的电脑，无法继续下载" to "No paired computer. Cannot resume download.",
@@ -3060,12 +3064,12 @@ internal object LocalizationCatalog {
         "配置未发送，请检查连接" to "Configuration was not sent. Check your connection.",
         "配置未确认" to "Configuration unconfirmed",
         "配置未确认，请刷新核对" to "Configuration is unconfirmed. Refresh to check.",
+    )
+    private fun part20(): Map<String, String> = mapOf(
         "配置未确认，请检查连接" to "Configuration is unconfirmed. Check your connection.",
         "配置请求未发送，请检查连接后重试" to "The configuration request was not sent. Check the connection and try again.",
         "配额不可用" to "Quota unavailable",
         "配额数据格式无法识别，请升级 Host 后重试" to "Unrecognized quota format. Update Host and try again.",
-    )
-    private fun part20(): Map<String, String> = mapOf(
         "配额查询失败，请重试" to "Quota check failed. Try again.",
         "配额查询未发送，请重新连接" to "Quota request was not sent. Reconnect.",
         "配额查询超时，请稍后重试" to "Quota request timed out. Try again shortly.",

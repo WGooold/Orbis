@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { ProviderManager, type ProviderProfile } from "./provider-manager.js";
 import { publicProviderAuthentication, publicProviderHealth, publicProviderRouting, publicProviderUsage } from "./provider-public-state.js";
 import { defaultProxyPreferences } from "./provider-proxy-config.js";
+import { handleProviderLoopbackRpc } from "./provider-cli-rpc.js";
 
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -45,5 +46,104 @@ describe("provider public facts", () => {
     await writeFile(join(paths.codex, "auth.json"), "{}");
     await writeFile(join(paths.codex, "config.toml"), String(profile().config.config));
     expect(await manager.publicState("codex")).toMatchObject({ authenticated: false, authentication: { credentialPresent: false } });
+  });
+
+  it("does not misclassify ambient-only unauthenticated Codex config as an official profile and heals stale placeholders", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-ambient-codex-")); roots.push(root);
+    const stateDir = join(root, "state");
+    const paths = { codex: join(root, "codex"), pi: join(root, "pi"), dsh: join(root, "dsh") };
+    for (const path of Object.values(paths)) await mkdir(path, { recursive: true });
+    await mkdir(stateDir, { recursive: true });
+    const ambientToml = '[projects."C:\\\\Users\\\\demo\\\\.orbis\\\\bot\\\\home"]\ntrust_level = "trusted"\n\n[windows]\nsandbox = "unelevated"\n\n[mcp_servers.orbis-desktop]\ncommand = "orbis-desktop-mcp"\n';
+    await writeFile(join(paths.codex, "config.toml"), ambientToml);
+
+    const freshManager = new ProviderManager(stateDir, paths);
+    expect(await freshManager.list("codex")).toEqual([]);
+    expect(await freshManager.publicState("codex")).toMatchObject({
+      current: null,
+      profiles: [],
+      authenticated: false,
+      authentication: { availability: "ready", method: "none", credentialPresent: false },
+    });
+
+    // Simulate a legacy providers.json that previously auto-imported ambient-only config as category="official"
+    await writeFile(join(stateDir, "providers.json"), JSON.stringify({
+      version: 1,
+      providers: [{ id: "legacy-ambient", kind: "codex", name: "已导入的本机配置", category: "official", config: { auth: null, config: '[windows]\nsandbox = "unelevated"\n' } }],
+      current: { codex: "legacy-ambient" },
+    }));
+    const healedManager = new ProviderManager(stateDir, paths);
+    expect(await healedManager.list("codex")).toEqual([]);
+    expect(await healedManager.publicState("codex")).toMatchObject({ current: null, profiles: [], authenticated: false });
+  });
+
+  it("updates Codex official classification when native config switches externally to a proxy or overrides openai.base_url", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-codex-proxy-flip-")); roots.push(root);
+    const paths = { codex: join(root, "codex"), pi: join(root, "pi"), dsh: join(root, "dsh") };
+    for (const path of Object.values(paths)) await mkdir(path, { recursive: true });
+    await writeFile(join(paths.codex, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "oauth-tok", account_id: "acct" } }));
+    await writeFile(join(paths.codex, "config.toml"), "");
+    const manager = new ProviderManager(join(root, "state"), paths);
+    const initial = await manager.publicState("codex");
+    expect(initial).toMatchObject({
+      authenticated: true,
+      authentication: { method: "native_oauth", credentialPresent: true },
+      profiles: [{ name: "已导入的本机配置", official: true, subscriptionSupported: true }],
+    });
+
+    // External switch to third-party proxy in config.toml must clear sticky category="official"
+    await writeFile(
+      join(paths.codex, "config.toml"),
+      'model_provider = "relay"\nmodel = "gpt-5"\n[model_providers.relay]\nname = "relay"\nwire_api = "responses"\nbase_url = "https://relay.example.test/v1"\nexperimental_bearer_token = "sk-proxy-secret"\n',
+    );
+    const afterExternalProxy = await manager.publicState("codex");
+    expect(afterExternalProxy).toMatchObject({
+      authenticated: true,
+      authentication: { method: "api_key", credentialPresent: true },
+      profiles: [{ name: "已导入的本机配置", official: false, subscriptionSupported: false }],
+    });
+
+    // Overriding built-in [model_providers.openai].base_url is also non-official
+    await writeFile(
+      join(paths.codex, "config.toml"),
+      '[model_providers.openai]\nbase_url = "https://relay.example.test/v1"\n',
+    );
+    const afterOpenAiRouteOverride = await manager.publicState("codex");
+    expect(afterOpenAiRouteOverride.profiles?.[0]?.official).toBe(false);
+    expect(afterOpenAiRouteOverride.profiles?.[0]?.subscriptionSupported).toBe(false);
+  });
+
+  it("configures and activates a Codex proxy atomically through handleProviderLoopbackRpc without exposing secrets", async () => {
+    const root = await mkdtemp(join(tmpdir(), "orbis-provider-rpc-")); roots.push(root);
+    const paths = { codex: join(root, "codex"), pi: join(root, "pi"), dsh: join(root, "dsh") };
+    for (const path of Object.values(paths)) await mkdir(path, { recursive: true });
+    const manager = new ProviderManager(join(root, "state"), paths);
+    const announced: string[] = [];
+    const saved = await handleProviderLoopbackRpc(
+      { providers: manager, announceProviderChange: kind => announced.push(kind) },
+      {
+        action: "save",
+        kind: "codex",
+        id: "relay-1",
+        name: "Codex Relay",
+        activateNow: true,
+        fields: {
+          providerKey: "custom",
+          baseUrl: "https://relay.example.test/v1",
+          apiKey: "sk-rpc-secret",
+          model: "gpt-5",
+          api: "openai-responses",
+          reasoningEffort: "high",
+        },
+      },
+    );
+    expect(announced).toEqual(["codex"]);
+    expect(saved).toMatchObject({
+      ok: true,
+      kind: "codex",
+      providers: [{ id: "relay-1", name: "Codex Relay", enabled: true, official: false, subscriptionSupported: false }],
+      publicState: { current: "relay-1", authenticated: true, authentication: { method: "api_key", credentialPresent: true } },
+    });
+    expect(JSON.stringify(saved)).not.toContain("sk-rpc-secret");
   });
 });

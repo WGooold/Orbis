@@ -542,6 +542,9 @@ final class HostState: ObservableObject {
         providerCatalogProblem(for: kind) == nil &&
         providerSummary(for: kind)?["switching"].bool != true
     }
+    func providerAuthenticated(for kind: String) -> Bool? {
+        providerSummary(for: kind)?["authenticated"].bool
+    }
     func currentProvider(for kind: String) -> AgentProvider? {
         let enabled = providers(for: kind).filter(\.enabled)
         return enabled.first(where: \.globalDefault) ?? (enabled.count == 1 ? enabled.first : nil)
@@ -549,7 +552,12 @@ final class HostState: ObservableObject {
     func providerName(for kind: String) -> String {
         if let current = currentProvider(for: kind) { return current.name }
         if providerCatalogProblem(for: kind) != nil { return L10n.tr("尚未读取") }
-        let enabled = providers(for: kind).filter(\.enabled)
+        let list = providers(for: kind)
+        if list.isEmpty {
+            if providerAuthenticated(for: kind) == false { return L10n.tr("未登录") }
+            return providerSummary(for: kind) != nil ? L10n.tr("未配置") : L10n.tr("尚未读取")
+        }
+        let enabled = list.filter(\.enabled)
         return enabled.isEmpty ? L10n.tr("未启用供应商") : enabled.map(\.name).joined(separator: L10n.tr("、"))
     }
     func subscriptionQuota(for kind: String) -> ProviderQuotaSnapshot? {

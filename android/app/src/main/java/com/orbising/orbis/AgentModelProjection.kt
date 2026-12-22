@@ -235,9 +235,11 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         val rows = ((element as? JsonObject)?.get("providers") as? JsonArray) ?: return@let
         val current = mutableMapOf<String, String>()
         val catalogs = mutableMapOf<String, List<AgentProvider>>()
+        val authenticated = mutableMapOf<String, Boolean?>()
         val problems = mutableMapOf<String, String>()
         for (row in rows.filterIsInstance<JsonObject>()) {
             val kind = row.text("agentKind") ?: continue
+            authenticated[kind] = (row["authenticated"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull
             row.text("modelProvider")?.takeIf(String::isNotBlank)?.let { current[kind] = it }
             val profiles = row["profiles"] as? JsonArray
             if (profiles == null || row.text("availability")?.let { it != "ready" } == true ||
@@ -260,8 +262,8 @@ internal fun RemoteState.applyHostDomainProjection(domains: Map<String, AgentSta
         var providerState = state.agentProviders
         catalogs[providerState.kind]?.let { providers -> providerState = providerState.copy(providers = providers,
             loading = providerState.requestId != null || providerState.pendingRemovals.isNotEmpty()) }
-        state = state.copy(currentProviders = current, providerCatalogs = catalogs, providerCatalogProblems = problems,
-            agentProviders = providerState)
+        state = state.copy(currentProviders = current, providerCatalogs = catalogs, providerAuthenticated = authenticated,
+            providerCatalogProblems = problems, agentProviders = providerState)
         // The Host's provider projection is partial. Only a verified list for this Agent can invalidate its quota owner.
         for ((kind, providers) in catalogs) {
             val owner = state.subscriptionQuotas[kind]?.providerId ?: providerState.quotaProviderId?.takeIf {

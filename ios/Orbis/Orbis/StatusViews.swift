@@ -589,11 +589,14 @@ struct AgentProvidersView: View {
         let externalSubtitle: String? = if displayedNotice?.kind == kind, let s = displayedNotice?.status, s == "externalOn" || s == "externalOff" {
             s == "externalOn" ? "其他设备已启用" : "其他设备已停用"
         } else { nil }
+        let unauthenticatedReason: String? = if powered && online, let group, host.providerAuthenticated(for: group) == false {
+            L10n.tr((host.currentProvider(for: group)?.official ?? true) ? "未登录，请在电脑上登录" : "缺少凭据，请在电脑端配置")
+        } else { nil }
         let errorReason: String? = if kind == "codexDesktop" && powered && online && sourceStatus.1 == palette.error {
             owner.codexDesktop?.reason
         } else if kind == "agyDesktop" && powered && online && (sourceStatus.1 == palette.error || owner.agyDesktop?.reason.contains("首次启用插件") == true) {
             owner.agyDesktop?.reason
-        } else { nil }
+        } else { unauthenticatedReason }
         let pinRests = Dictionary(uniqueKeysWithValues: kinds.map { k in
             (k, ProviderDialGeometry.pinRest(pendingTarget: owner.agentDialChoice(k)?.target, enabled: rows.first { $0.id == k }?.enabled == true))
         })
@@ -655,7 +658,9 @@ struct AgentProvidersView: View {
                     .disabled(agyLocked || active || moving || !online || !host.canChangeProvider(for: provider.kind))
                     .accessibilityIdentifier("provider-action-" + provider.id)
             } else {
-                OrbisActionButton(title: L10n.tr(managed && group == nil ? "已启用" : host.providersLoading ? "正在读取供应商" : "当前没有可用供应商"), symbol: managed && group == nil ? "checkmark" : nil) {}.disabled(true)
+                let unauthenticatedEmpty = !(managed && group == nil) && !host.providersLoading && group.flatMap { host.providerAuthenticated(for: $0) } == false
+                OrbisActionButton(title: L10n.tr(managed && group == nil ? "已启用" : host.providersLoading ? "正在读取供应商" : unauthenticatedEmpty ? "请在电脑上登录" : "当前没有可用供应商"),
+                    symbol: managed && group == nil ? "checkmark" : unauthenticatedEmpty ? "lock" : nil) {}.disabled(true)
             }
             // Prompts share the line under the action with the position, so the first one stays in view
             // and any more only grow downward; nothing above the action ever moves for them.

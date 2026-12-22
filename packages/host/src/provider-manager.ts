@@ -8,7 +8,7 @@ import type { AgentKind, HostProviderSummary, SubscriptionQuota } from "@orbis/p
 import { backfillClaude, claudeOfficial, prepareClaude, validateClaudeConfig } from "./provider-claude.js";
 import { claudeSubscriptionCredentials, codexSubscriptionCredentials, querySubscriptionQuota } from "./subscription-quota.js";
 import { ProviderError } from "./provider-error.js";
-import { backfillCodex, codexOfficial, defaultCodexPreferences, extractCodexCommon, prepareCodex, type CodexPreferences } from "./provider-codex.js";
+import { backfillCodex, codexEnvOverridesOfficial, codexHasNativeSetup, codexOfficial, defaultCodexPreferences, extractCodexCommon, prepareCodex, type CodexPreferences } from "./provider-codex.js";
 import { validateUsageScript, type UsageScript } from "./provider-usage.js";
 import { backfillCatalog, catalogFilename, catalogSpecs, managedCatalogPath, prepareCatalog } from "./provider-catalog.js";
 import { CodexOAuthAccounts, managedAuthMarker, tokenClaims, type CodexNativeLoginInfo, type ManagedAuthMarker, type OAuthAccount } from "./provider-oauth.js";
@@ -83,16 +83,20 @@ function isJwtExpired(token: string, nowMs = Date.now()): boolean {
 function subscriptionSupported(profile: ProviderProfile): boolean {
   if (profile.kind === "claude") return claudeOfficial(profile.config);
   if (profile.kind !== "codex" || !codexOfficial(profile.config)) return false;
+  if (profile.authBinding?.authProvider === "codex_oauth") return true;
   const doc = parseToml(String(profile.config.config ?? ""));
-  const route = object(doc.model_providers) ? doc.model_providers.openai : undefined;
-  return !object(route) || !route.base_url;
+  const auth = object(profile.config.auth) ? profile.config.auth : {};
+  const tokens = object(auth.tokens) ? auth.tokens : {};
+  const hasOAuth = auth.auth_mode !== "apikey" && typeof tokens.access_token === "string" && Boolean(tokens.access_token.trim());
+  return hasOAuth || (process.platform === "darwin" && doc.cli_auth_credentials_store === "keyring");
 }
-function officialProvider(profile: ProviderProfile): boolean {
-  if (profile.category === "official" || profile.category === "cn_official") return true;
-  if (profile.kind === "claude") return claudeOfficial(profile.config);
+function officialProvider(profile: ProviderProfile, isActive = false): boolean {
+  if (profile.kind === "claude") {
+    return claudeOfficial(isActive ? { ...profile.config, env: { ...process.env, ...(object(profile.config.env) ? profile.config.env : {}) } } : profile.config);
+  }
   if (profile.kind === "kimiCode") return kimiOfficial(profile.config);
-  if (profile.kind === "codex") return codexOfficial(profile.config);
-  return false;
+  if (profile.kind === "codex") return codexOfficial(profile.config) && !(isActive && codexEnvOverridesOfficial());
+  return profile.category === "official" || profile.category === "cn_official";
 }
 export function providerMetadata(value: unknown): ProviderMetadata {
   if (!object(value)) throw new ProviderError("供应商信息必须是对象");
@@ -313,17 +317,27 @@ export class ProviderManager {
     } else {
       const active = store.providers.find(p => p.kind === kind && p.id === store.current[kind]);
       if (active && kind === "codex") {
-        const preferences = store.codexPreferences ??= defaultCodexPreferences();
-        if (active.commonConfigEnabled && !preferences.commonCleared) preferences.commonConfig = extractCodexCommon(live.config as string);
-        const config = backfillCodex(live, active.config, preferences.commonConfig, active.commonConfigEnabled === true);
-        if (object(live.nativeCatalog)) config.modelCatalog = backfillCatalog(live.nativeCatalog, active.config, live.config as string);
-        delete config.nativeCatalog;
-        if (active.authBinding) config.auth = {};
-        active.config = config;
+        if (active.name === "已导入的本机配置" && !active.authBinding && !codexHasNativeSetup(live) && !codexHasNativeSetup(active.config, {})) {
+          store.providers = store.providers.filter(p => !(p.kind === "codex" && p.id === active.id));
+          const next = store.providers.find(p => p.kind === "codex");
+          if (next) store.current.codex = next.id;
+          else delete store.current.codex;
+        } else {
+          const preferences = store.codexPreferences ??= defaultCodexPreferences();
+          if (active.commonConfigEnabled && !preferences.commonCleared) preferences.commonConfig = extractCodexCommon(live.config as string);
+          const config = backfillCodex(live, active.config, preferences.commonConfig, active.commonConfigEnabled === true);
+          if (object(live.nativeCatalog)) config.modelCatalog = backfillCatalog(live.nativeCatalog, active.config, live.config as string);
+          delete config.nativeCatalog;
+          if (active.authBinding) config.auth = {};
+          active.config = config;
+          if (!active.authBinding) {
+            active.category = codexOfficial(config) ? "official" : (active.category && active.category !== "official" ? active.category : "custom");
+          }
+        }
       }
       else if (active && kind === "claude") { active.config = backfillClaude(live, active.config); active.category = claudeOfficial(live) ? "official" : (active.category && active.category !== "official" ? active.category : "custom"); }
       else if (active) active.config = { ...live, env: active.config.env };
-      else if (kind === "claude" || (kind === "codex" && (live.config !== "" || live.auth !== null)) || (kind === "dsh" && live.patch !== "")) {
+      else if (kind === "claude" || (kind === "codex" && codexHasNativeSetup(live)) || (kind === "dsh" && live.patch !== "")) {
         const profile: ProviderProfile = { id: randomUUID(), kind, name: "已导入的本机配置", config: live };
         if (kind === "codex") {
           profile.category = codexOfficial(live) ? "official" : "custom";
@@ -346,7 +360,7 @@ export class ProviderManager {
       id: p.id, kind, name: p.name, category: p.category, notes: p.notes, websiteUrl: p.websiteUrl, icon: p.icon, sortIndex: p.sortIndex,
       enabled: additive(kind) ? Object.hasOwn(object(live.providers) ? live.providers : {}, p.id) : store.current[kind] === p.id,
       mode: additive(kind) ? "additive" : "exclusive",
-      official: officialProvider(p),
+      official: officialProvider(p, store.current[kind] === p.id),
       subscriptionSupported: store.current[kind] === p.id && subscriptionSupported(p),
       globalDefault: native ? p.id === native.defaultId : kind === "pi" && p.id === this.#piDefault,
       ...(p.authBinding ? { authProvider: p.authBinding.authProvider, ...(p.authBinding.accountId ? { accountId: p.authBinding.accountId } : {}) } : {}),
@@ -377,7 +391,16 @@ export class ProviderManager {
           : bindingProvider === "claude_oauth" ? (await this.#claudeOauth.list(this.paths.claude)).map(account => account.id)
           : []
       );
-      const authentication = publicProviderAuthentication(profile, accountIds, bindingProvider === "codex_oauth" ? await this.#oauth.defaultId() : undefined);
+      const hasAmbientCodexKey = Boolean(process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim());
+      const authentication = !profile && kind === "codex"
+        ? {
+            availability: "ready" as const,
+            method: hasAmbientCodexKey ? "api_key" as const : "none" as const,
+            credentialPresent: hasAmbientCodexKey,
+            bindingReady: null,
+            verified: null,
+          }
+        : publicProviderAuthentication(profile, accountIds, bindingProvider === "codex_oauth" ? await this.#oauth.defaultId() : undefined);
       const status = this.#proxy.publicStatus;
       await atomicWrite(this.#file, json(store));
       return { agentKind: kind, availability: "ready", current: selected?.id ?? null,
@@ -830,7 +853,7 @@ export class ProviderManager {
           profile.category = "official";
         }
       }
-      if (kind === "codex" && !profile.category) profile.category = codexOfficial(config) ? "official" : "custom";
+      if (kind === "codex" && !profile.authBinding) profile.category = codexOfficial(config) ? "official" : (profile.category && profile.category !== "official" ? profile.category : "custom");
       if (kind === "claude") profile.category = claudeOfficial(config) ? "official" : (profile.category && profile.category !== "official" ? profile.category : "custom");
       if (kind === "codex" && store.proxyPreferences?.queue.includes(profile.id)) proxyRoute(profile);
       if ((kind === "pi" || kind === "opencode") && (create || Object.hasOwn(profile.config, "name"))) profile.config.name = name.trim();

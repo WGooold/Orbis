@@ -2,7 +2,7 @@ import { parse as parseToml } from "smol-toml";
 import type {
   AgentKind, HostProviderAuthentication, HostProviderHealth, HostProviderRouting, HostProviderUsage,
 } from "@orbis/protocol";
-import { codexOfficial, codexToken } from "./provider-codex.js";
+import { codexEnvOverridesOfficial, codexOfficial, codexToken } from "./provider-codex.js";
 import { claudeOfficial } from "./provider-claude.js";
 import { providerFields } from "./provider-form.js";
 import type { ProxyPublicStatus } from "./codex-proxy.js";
@@ -25,14 +25,21 @@ export function publicProviderAuthentication(profile: ProviderProfile | undefine
   }
   if (profile.kind === "claude" && claudeOfficial(profile.config)) return { availability: "unknown", method: "native_oauth", credentialPresent: null, bindingReady: null, verified: null };
   if (profile.kind === "codex") {
-    const tokens = object(object(profile.config.auth).tokens);
-    if (codexOfficial(profile.config) && ["access_token", "refresh_token", "id_token", "account_id"].every(key => text(tokens[key]))) {
+    const auth = object(profile.config.auth);
+    const tokens = object(auth.tokens);
+    const doc = parseToml(text(profile.config.config));
+    const official = codexOfficial(profile.config) && !codexEnvOverridesOfficial();
+    if (official && auth.auth_mode !== "apikey" && text(tokens.access_token)) {
       return { availability: "ready", method: "native_oauth", credentialPresent: true, bindingReady: null, verified: null };
     }
-    const doc = parseToml(text(profile.config.config));
+    if (official && process.platform === "darwin" && text(doc.cli_auth_credentials_store) === "keyring") {
+      return { availability: "unknown", method: "native_oauth", credentialPresent: null, bindingReady: null, verified: null };
+    }
     const provider = object(object(doc.model_providers)[text(doc.model_provider)]);
     const envKey = text(provider.env_key);
-    const present = envKey ? !!process.env[envKey]?.trim() : !!codexToken(profile.config);
+    const ambientEnvPresent = (!text(doc.model_provider) || text(doc.model_provider) === "openai") &&
+      Boolean(process.env.OPENAI_API_KEY?.trim() || process.env.CODEX_API_KEY?.trim());
+    const present = envKey ? !!process.env[envKey]?.trim() : (!!codexToken(profile.config) || ambientEnvPresent);
     // Built-in providers may use OS credentials or credential helpers that this manager cannot inspect.
     if (["ollama", "lmstudio", "amazon-bedrock", "amazon-bedrock-runtime"].includes(text(doc.model_provider))) {
       return { availability: "unknown", method: "unknown", credentialPresent: null, bindingReady: null, verified: null };

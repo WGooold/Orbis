@@ -650,6 +650,7 @@ data class RemoteState(
     /** Native backend modelProvider keys, keyed by agentKind; never Host-managed profile ids. */
     val currentProviders: Map<String, String> = emptyMap(),
     val providerCatalogs: Map<String, List<AgentProvider>> = emptyMap(),
+    val providerAuthenticated: Map<String, Boolean?> = emptyMap(),
     val providerCatalogProblems: Map<String, String> = emptyMap(),
     val subscriptionQuotas: Map<String, ProviderQuotaSnapshot> = emptyMap(),
     val agentProviders: AgentProvidersState = AgentProvidersState(),
