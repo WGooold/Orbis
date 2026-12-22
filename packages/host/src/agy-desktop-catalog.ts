@@ -80,7 +80,7 @@ export function decodeAgyWorkspaceUri(uriOrPath: string): string | undefined {
   const trimmed = uriOrPath.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith("file://")) {
-    let normalizedUri = trimmed
+    const normalizedUri = trimmed
       .replace(/^file:\/\/\/([a-zA-Z])%3[aA](?=\/|$)/u, "file:///$1:")
       .replace(/^file:\/\/([a-zA-Z])%3[aA](?=\/|$)/u, "file:///$1:");
     try {
