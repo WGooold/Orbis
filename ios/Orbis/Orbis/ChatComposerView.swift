@@ -602,7 +602,8 @@ struct ChatComposerView: View, Equatable {
     @ViewBuilder
     private func chatVoiceStatusCapsule(palette p: OrbisPalette) -> some View {
         let isCancelling = voiceInput.isListening && voiceInput.captureMode == .hold && voiceInput.holdIntent == .cancel
-        let waveTint = isCancelling ? p.error : (voiceInput.isListening ? p.error : accent)
+        let activeTone = isCancelling ? p.error : accent
+        let effectiveVoiceLevel = CGFloat(isCancelling ? voiceInput.audioLevel * 0.22 : voiceInput.audioLevel)
 
         HStack(spacing: 8) {
             if let err = voiceInput.errorMessage {
@@ -665,56 +666,68 @@ struct ChatComposerView: View, Equatable {
                 } else if voiceInput.captureMode == .hold {
                     let isSendingDirect = voiceInput.holdAction == .sendDirect
                     let fullLiveDraft = (voiceInput.draft?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill(isCancelling ? p.error : accent)
+                                    .fill(activeTone)
                                     .frame(width: 7, height: 7)
                                 Text(L10n.tr("实时草稿"))
                                     .font(.orbisCaption(.semibold))
-                                    .foregroundStyle(isCancelling ? p.error : accent)
+                                    .foregroundStyle(activeTone)
                             }
                             Spacer(minLength: 4)
                             Text(voiceInput.language.badge)
                                 .font(.orbisCaption(.semibold))
                                 .foregroundStyle(accent)
-                                .padding(.horizontal, 6)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
                                 .background(p.base, in: Capsule())
+                                .overlay(Capsule().strokeBorder(p.outline.opacity(0.55), lineWidth: 0.8))
                             Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
                                 .font(.orbisCaption(.semibold).monospacedDigit())
                                 .foregroundStyle(p.secondary)
                         }
 
-                        ScrollViewReader { proxy in
-                            ScrollView(.vertical, showsIndicators: false) {
-                                Text(fullLiveDraft.isEmpty ? "\(L10n.tr("正在聆听，边说边出字…")) ▍" : "\(fullLiveDraft)▍")
-                                    .font(.orbisBody(fullLiveDraft.isEmpty ? .regular : .medium))
-                                    .foregroundStyle(fullLiveDraft.isEmpty ? p.secondary : p.text)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id("live-draft-bottom")
+                        VStack(alignment: .leading, spacing: 10) {
+                            ScrollViewReader { proxy in
+                                ScrollView(.vertical, showsIndicators: false) {
+                                    Text(fullLiveDraft.isEmpty ? "\(L10n.tr("正在聆听，边说边出字…")) ▍" : "\(fullLiveDraft)▍")
+                                        .font(.orbisBody(fullLiveDraft.isEmpty ? .regular : .medium))
+                                        .foregroundStyle(fullLiveDraft.isEmpty ? p.secondary : p.text)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id("live-draft-bottom")
+                                }
+                                .frame(minHeight: 38, maxHeight: 116)
+                                .onChange(of: fullLiveDraft) { _, _ in
+                                    proxy.scrollTo("live-draft-bottom", anchor: .bottom)
+                                }
                             }
-                            .frame(minHeight: 38, maxHeight: 116)
-                            .onChange(of: fullLiveDraft) { _, _ in
-                                proxy.scrollTo("live-draft-bottom", anchor: .bottom)
+
+                            HStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                OrbisLiveVoiceWaveView(
+                                    level: isCancelling ? voiceInput.audioLevel * 0.22 : voiceInput.audioLevel,
+                                    tint: activeTone,
+                                    barCount: 24,
+                                    barWidth: 3.0,
+                                    barSpacing: 2.6,
+                                    height: 28
+                                )
+                                Spacer(minLength: 0)
                             }
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(p.base.opacity(0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .padding(.vertical, 10)
+                        .neuSurface(inset: true, radius: 16, intensity: 0.55)
+                        .orbisAgentAuraWell(
+                            active: true,
+                            tint: activeTone,
+                            voiceLevel: effectiveVoiceLevel,
+                            radius: 16
+                        )
+                        .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("chat-voice-live-draft")
-
-                        HStack(spacing: 10) {
-                            Spacer(minLength: 0)
-                            OrbisLiveVoiceWaveView(
-                                level: isCancelling ? voiceInput.audioLevel * 0.25 : voiceInput.audioLevel,
-                                tint: isCancelling ? p.error : accent,
-                                barCount: 18,
-                                height: 24
-                            )
-                            Spacer(minLength: 0)
-                        }
 
                         HStack {
                             HStack(spacing: 4) {
@@ -727,11 +740,15 @@ struct ChatComposerView: View, Equatable {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             .background(isCancelling ? p.error : p.base, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isCancelling ? p.error : p.outline.opacity(0.55), lineWidth: 0.8)
+                            )
 
                             Spacer(minLength: 4)
                             Text(L10n.tr(isCancelling ? "松开手指即取消" : isSendingDirect ? "松手直接发送" : "松手转文字"))
                                 .font(.orbisCaption(.semibold))
-                                .foregroundStyle(isCancelling ? p.error : accent)
+                                .foregroundStyle(activeTone)
                             Spacer(minLength: 4)
 
                             if facts.canSend && !facts.preparing {
@@ -745,6 +762,10 @@ struct ChatComposerView: View, Equatable {
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(isSendingDirect ? accent : p.base, in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(isSendingDirect ? accent : p.outline.opacity(0.55), lineWidth: 0.8)
+                                )
                             }
                         }
                     }
@@ -782,7 +803,7 @@ struct ChatComposerView: View, Equatable {
                     OrbisLiveVoiceWaveView(
                         level: voiceInput.audioLevel,
                         tint: accent,
-                        barCount: 14,
+                        barCount: 16,
                         height: 26
                     )
                     Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
@@ -835,16 +856,9 @@ struct ChatComposerView: View, Equatable {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, voiceInput.isListening ? 8 : 5)
+        .padding(.vertical, voiceInput.isListening ? 10 : 6)
         .frame(minHeight: voiceInput.isListening ? 50 : 32)
-        .background(
-            isCancelling ? p.error.opacity(0.12) : p.lift,
-            in: RoundedRectangle(cornerRadius: voiceInput.isListening ? 22 : 16, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: voiceInput.isListening ? 22 : 16, style: .continuous)
-                .strokeBorder(isCancelling ? p.error.opacity(0.45) : p.outline.opacity(0.65), lineWidth: 0.9)
-        )
+        .orbisFrostedFloater(radius: voiceInput.isListening ? 22 : 16)
     }
 
     private func formatVoiceElapsed(_ seconds: Int) -> String {
@@ -877,13 +891,21 @@ struct ChatComposerView: View, Equatable {
                 hasText ? "按住 继续说话" : "按住 说话"
         )
         let labelColor: Color = !canTrigger ? p.faint : isCancelling ? p.error : isHolding ? accent : p.text
+        let pedalWaveLevel: Float = isCancelling ? voiceInput.audioLevel * 0.2 : voiceInput.audioLevel
         return ZStack {
-            HStack(spacing: 6) {
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 16, weight: .semibold))
+            HStack(spacing: 7) {
+                if isHolding {
+                    OrbisVoiceWaveformBars(level: pedalWaveLevel, tint: labelColor)
+                } else {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                }
                 Text(labelText)
                     .font(.orbisBody(.semibold))
                     .lineLimit(1)
+                if isHolding {
+                    OrbisVoiceWaveformBars(level: pedalWaveLevel, tint: labelColor)
+                }
             }
             .foregroundStyle(labelColor)
             .frame(maxWidth: .infinity)

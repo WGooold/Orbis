@@ -1,5 +1,6 @@
 package com.orbising.orbis
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -64,6 +65,7 @@ import kotlin.math.hypot
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -196,6 +198,121 @@ internal fun smoothVoiceAudioLevel(previous: Float, target: Float): Float {
     val clamped = target.coerceIn(0f, 1f)
     val alpha = if (clamped > previous) 0.52f else 0.24f
     return previous + (clamped - previous) * alpha
+}
+
+/**
+ * Auto-ranging acoustic voiceprint meter across heterogeneous Android OEM RecognitionServices:
+ * - Adapts online across negative dBFS (-55..0), AOSP relative dB (-2..+10), and 0..30 / 0..100 integer scales.
+ * - Synthesizes natural syllable-cadence energy impulses when an OEM service streams text partials
+ *   without emitting dynamic [RecognitionListener.onRmsChanged] samples, decaying smoothly on 90ms ticks.
+ */
+internal class OrbisAdaptiveVoiceMeter {
+    private var noiseFloor = Float.NaN
+    private var speechPeak = Float.NaN
+    private var firstRmsValue = Float.NaN
+    private var sawDynamicRms = false
+    private var lastDynamicRmsAtMs = -10_000L
+    private var syntheticImpulse = 0f
+    private var smoothedLevel = 0f
+
+    val currentLevel: Float
+        get() = smoothedLevel
+
+    fun reset(initialLevel: Float = 0.06f) {
+        noiseFloor = Float.NaN
+        speechPeak = Float.NaN
+        firstRmsValue = Float.NaN
+        sawDynamicRms = false
+        lastDynamicRmsAtMs = -10_000L
+        syntheticImpulse = initialLevel.coerceIn(0f, 1f)
+        smoothedLevel = syntheticImpulse
+    }
+
+    fun onRmsSample(rmsdB: Float, nowMs: Long): Float {
+        if (!rmsdB.isFinite()) return smoothedLevel
+        val sample = rmsdB.coerceIn(-90f, 120f)
+        if (firstRmsValue.isNaN()) {
+            firstRmsValue = sample
+        } else if (abs(sample - firstRmsValue) >= 0.35f) {
+            sawDynamicRms = true
+        }
+
+        if (noiseFloor.isNaN()) {
+            when {
+                sample < -5f -> {
+                    noiseFloor = sample.coerceAtLeast(-68f)
+                    speechPeak = (sample + 18f).coerceAtMost(-4f)
+                }
+                sample > 14f -> {
+                    noiseFloor = min(sample, 4f)
+                    speechPeak = max(sample * 1.25f, 28f)
+                }
+                else -> {
+                    noiseFloor = min(sample, -1.0f)
+                    speechPeak = max(sample + 6.0f, 8.5f)
+                }
+            }
+        } else {
+            noiseFloor = if (sample < noiseFloor) {
+                noiseFloor + (sample - noiseFloor) * 0.38f
+            } else {
+                noiseFloor + (sample - noiseFloor) * 0.022f
+            }
+            speechPeak = if (sample > speechPeak) {
+                speechPeak + (sample - speechPeak) * 0.52f
+            } else {
+                val minAllowedPeak = noiseFloor + minimumDynamicSpan(noiseFloor, speechPeak)
+                max(minAllowedPeak, speechPeak - (speechPeak - sample) * 0.015f)
+            }
+        }
+
+        val minSpan = minimumDynamicSpan(noiseFloor, speechPeak)
+        val effectivePeak = max(speechPeak, noiseFloor + minSpan)
+        val rawLinear = ((sample - noiseFloor) / (effectivePeak - noiseFloor)).coerceIn(0f, 1f)
+        val gatedLinear = ((rawLinear - 0.08f) / 0.92f).coerceIn(0f, 1f)
+        val perceptual = if (gatedLinear <= 0.01f) 0f else gatedLinear.pow(0.74f).coerceIn(0f, 1f)
+
+        if (sawDynamicRms) {
+            lastDynamicRmsAtMs = nowMs
+        }
+        val target = if (sawDynamicRms) {
+            max(perceptual, syntheticImpulse * 0.55f)
+        } else {
+            syntheticImpulse
+        }
+        syntheticImpulse *= 0.86f
+        smoothedLevel = smoothVoiceAudioLevel(smoothedLevel, target)
+        return smoothedLevel
+    }
+
+    fun onSpeechActivity(deltaChars: Int = 1, nowMs: Long): Float {
+        val boost = (0.48f + min(deltaChars.coerceAtLeast(1), 6) * 0.075f).coerceIn(0.48f, 0.94f)
+        syntheticImpulse = max(syntheticImpulse, boost)
+        val rmsRecentlyActive = sawDynamicRms && (nowMs - lastDynamicRmsAtMs) <= 220L
+        val target = if (rmsRecentlyActive) {
+            max(smoothedLevel, boost * 0.62f)
+        } else {
+            syntheticImpulse
+        }
+        smoothedLevel = smoothVoiceAudioLevel(smoothedLevel, target)
+        return smoothedLevel
+    }
+
+    fun onTickDecay(nowMs: Long): Float {
+        syntheticImpulse = (syntheticImpulse * 0.72f).let { if (it < 0.02f) 0f else it }
+        val rmsSilent = !sawDynamicRms || (nowMs - lastDynamicRmsAtMs) > 180L
+        if (rmsSilent) {
+            val target = max(0.02f, syntheticImpulse)
+            smoothedLevel = smoothVoiceAudioLevel(smoothedLevel, target)
+        }
+        return smoothedLevel
+    }
+
+    private fun minimumDynamicSpan(floor: Float, peak: Float): Float = when {
+        floor < -8f -> max(11f, abs(floor) * 0.22f)
+        peak > 16f -> max(18f, peak * 0.45f)
+        else -> 4.2f
+    }
 }
 
 internal enum class OrbisVoiceLanguage(
@@ -605,6 +722,8 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val accumulator = RemoteDesktopVoiceSegmentAccumulator()
+    private val voiceMeter = OrbisAdaptiveVoiceMeter()
+    private var lastMeteredPreviewLength = 0
 
     private var recognizer: SpeechRecognizer? = null
     private var pcmRecorder: OrbisInMemoryPcmRecorder? = null
@@ -638,9 +757,14 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
     private val elapsedTicker = object : Runnable {
         override fun run() {
             if (phase == VoiceCapturePhase.Listening) {
-                elapsedSeconds = ((SystemClock.uptimeMillis() - sessionStartedAtMs) / 1000L).toInt().coerceAtLeast(0)
-                audioLevel = smoothVoiceAudioLevel(audioLevel, 0.04f)
-                mainHandler.postDelayed(this, 250L)
+                val now = SystemClock.uptimeMillis()
+                elapsedSeconds = ((now - sessionStartedAtMs) / 1000L).toInt().coerceAtLeast(0)
+                if (activeCloudCredentials == null) {
+                    audioLevel = voiceMeter.onTickDecay(now)
+                } else {
+                    audioLevel = smoothVoiceAudioLevel(audioLevel, 0.03f)
+                }
+                mainHandler.postDelayed(this, 90L)
             }
         }
     }
@@ -729,7 +853,9 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         holdAction = ChatVoiceHoldAction.DropToDraft
         transcript = ""
         errorKey = null
-        audioLevel = 0.08f
+        voiceMeter.reset(0.06f)
+        lastMeteredPreviewLength = 0
+        audioLevel = voiceMeter.currentLevel
         elapsedSeconds = 0
         val now = SystemClock.uptimeMillis()
         sessionStartedAtMs = now
@@ -753,7 +879,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         usingCloudVoice = storedCloud != null
         phase = VoiceCapturePhase.Listening
         mainHandler.removeCallbacks(elapsedTicker)
-        mainHandler.postDelayed(elapsedTicker, 250L)
+        mainHandler.postDelayed(elapsedTicker, 90L)
 
         if (storedCloud != null) {
             val recorder = OrbisInMemoryPcmRecorder { targetLevel ->
@@ -1121,17 +1247,22 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
 
     override fun onBeginningOfSpeech() {
         markSegmentAlive()
-        lastSpeechActivityMs = SystemClock.uptimeMillis()
+        val now = SystemClock.uptimeMillis()
+        lastSpeechActivityMs = now
+        if (phase == VoiceCapturePhase.Listening) {
+            audioLevel = voiceMeter.onSpeechActivity(deltaChars = 2, nowMs = now)
+        }
     }
 
     override fun onRmsChanged(rmsdB: Float) {
         if (phase == VoiceCapturePhase.Listening) {
-            val normalized = normalizeSpeechRecognizerRms(rmsdB)
-            if (normalized > 0.12f) {
+            val now = SystemClock.uptimeMillis()
+            val metered = voiceMeter.onRmsSample(rmsdB, now)
+            if (metered > 0.14f) {
                 markSegmentAlive()
-                lastSpeechActivityMs = SystemClock.uptimeMillis()
+                lastSpeechActivityMs = now
             }
-            audioLevel = smoothVoiceAudioLevel(audioLevel, normalized)
+            audioLevel = metered
         }
     }
 
@@ -1143,8 +1274,15 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         val parts = extractLiveSpeechPartialParts(params)
         if (parts.isNotBlank) {
             markSegmentAlive()
-            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            lastSpeechActivityMs = now
             accumulator.updatePartialParts(parts)
+            val totalLen = accumulator.combinedTranscript.length
+            val delta = (totalLen - lastMeteredPreviewLength).coerceAtLeast(1)
+            lastMeteredPreviewLength = totalLen
+            if (phase == VoiceCapturePhase.Listening) {
+                audioLevel = voiceMeter.onSpeechActivity(deltaChars = delta, nowMs = now)
+            }
             publishLiveRecognizerPreview()
         }
     }
@@ -1154,8 +1292,15 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         val parts = extractLiveSpeechPartialParts(partialResults)
         if (parts.isNotBlank) {
             markSegmentAlive()
-            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            lastSpeechActivityMs = now
             accumulator.updatePartialParts(parts)
+            val totalLen = accumulator.combinedTranscript.length
+            val delta = (totalLen - lastMeteredPreviewLength).coerceAtLeast(1)
+            lastMeteredPreviewLength = totalLen
+            if (phase == VoiceCapturePhase.Listening) {
+                audioLevel = voiceMeter.onSpeechActivity(deltaChars = delta, nowMs = now)
+            }
             publishLiveRecognizerPreview()
         }
     }
@@ -1165,8 +1310,15 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         val parts = extractLiveSpeechPartialParts(segmentResults)
         if (parts.isNotBlank) {
             markSegmentAlive()
-            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            lastSpeechActivityMs = now
             accumulator.commitSegment(parts.combined)
+            val totalLen = accumulator.combinedTranscript.length
+            val delta = (totalLen - lastMeteredPreviewLength).coerceAtLeast(1)
+            lastMeteredPreviewLength = totalLen
+            if (phase == VoiceCapturePhase.Listening) {
+                audioLevel = voiceMeter.onSpeechActivity(deltaChars = delta, nowMs = now)
+            }
             publishLiveRecognizerPreview()
         }
     }
@@ -1489,9 +1641,11 @@ internal fun OrbisVoiceWaveformBars(
 private fun rememberVoiceBarWeights(): FloatArray = floatArrayOf(0.62f, 1.0f, 0.84f, 0.54f)
 
 /**
- * 60fps Symmetric Organic Acoustic Soundwave + Radial Breathing Glow (WeChat / Doubao grade).
- * - Gently breathes during thinking silence so the user feels the mic is alive and never cut off.
- * - Surges into multi-band symmetric traveling waves driven by real microphone [level] as soon as speech starts.
+ * ADR-0125 Tactile Porcelain & Living Ink 60fps Center-Outward Propagating Voiceprint.
+ * - Pure Living Ink capsule bars ("彩色只上墨", Hard Invariant #1: zero background oval/neon glow).
+ * - Center-outward acoustic ring buffer (36ms shift cadence + formant micro-variance) so every spoken
+ *   syllable visibly ripples outward across the recessed porcelain acoustic chamber.
+ * - Strict Reduce Motion & zero-background-compute compliance (Hard Invariants #3 & #4).
  */
 @Composable
 internal fun OrbisLiveVoiceWave(
@@ -1499,61 +1653,83 @@ internal fun OrbisLiveVoiceWave(
     color: Color,
     modifier: Modifier = Modifier,
     active: Boolean = true,
-    barCount: Int = 20,
-    barWidth: Dp = 3.2.dp,
-    barSpacing: Dp = 2.8.dp,
+    barCount: Int = 24,
+    barWidth: Dp = 3.0.dp,
+    barSpacing: Dp = 2.6.dp,
     height: Dp = 28.dp,
 ) {
-    val latestTarget by rememberUpdatedState(level.coerceIn(0f, 1f))
+    val safeCount = barCount.coerceIn(6, 32)
+    val halfSlots = (safeCount + 1) / 2
+    val clampedTarget = level.coerceIn(0f, 1f)
+    val latestTarget by rememberUpdatedState(clampedTarget)
+    val animationsEnabled = remember(active) { ValueAnimator.areAnimatorsEnabled() }
+    val history = remember(safeCount) { FloatArray(halfSlots) }
     var phaseSec by remember { mutableFloatStateOf(0f) }
-    var displayLevel by remember { mutableFloatStateOf(0f) }
+    var smoothedIn by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(active) {
-        if (!active) {
-            displayLevel = 0f
+    LaunchedEffect(active, animationsEnabled, safeCount) {
+        if (!active || !animationsEnabled) {
+            smoothedIn = 0f
+            history.fill(0f)
             return@LaunchedEffect
         }
         var startNs = 0L
+        var lastShiftNs = 0L
         while (true) {
             withFrameNanos { nowNs ->
                 if (startNs == 0L) startNs = nowNs
-                phaseSec = ((nowNs - startNs) / 1_000_000_000.0).toFloat()
+                val tSec = ((nowNs - startNs) / 1_000_000_000.0).toFloat()
                 val target = latestTarget
-                val alpha = if (target > displayLevel) 0.38f else 0.14f
-                displayLevel += (target - displayLevel) * alpha
+                val attack = if (target > smoothedIn) 0.56f else 0.22f
+                smoothedIn += (target - smoothedIn) * attack
+                if (lastShiftNs == 0L || nowNs - lastShiftNs >= 36_000_000L) {
+                    for (s in halfSlots - 1 downTo 1) {
+                        history[s] = history[s - 1] * 0.94f
+                    }
+                    history[0] = if (smoothedIn > 0.05f) {
+                        (smoothedIn * (0.76f + 0.24f * sin(tSec * 19.5f) * cos(tSec * 11.3f))).coerceIn(0f, 1f)
+                    } else {
+                        0f
+                    }
+                    lastShiftNs = nowNs
+                }
+                phaseSec = tSec
             }
         }
     }
 
-    val safeCount = barCount.coerceIn(6, 32)
     val totalWidth = barWidth * safeCount + barSpacing * (safeCount - 1)
     Canvas(modifier = modifier.size(width = totalWidth, height = height)) {
         val w = barWidth.toPx()
         val gap = barSpacing.toPx()
         val maxH = size.height
-        val minH = maxH * 0.16f
-        val half = (safeCount - 1) * 0.5f
-
-        if (displayLevel > 0.04f) {
-            drawOval(
-                color = color.copy(alpha = (0.06f + 0.16f * displayLevel).coerceIn(0f, 0.24f)),
-                topLeft = Offset(size.width * 0.12f, maxH * 0.10f),
-                size = Size(size.width * 0.76f, maxH * 0.80f),
-            )
-        }
+        val minH = max(w, maxH * 0.14f)
+        val center = (safeCount - 1) * 0.5f
+        val maxDist = max(1f, center)
+        val animPhase = phaseSec
 
         for (i in 0 until safeCount) {
-            val normDist = if (half > 0f) abs(i - half) / half else 0f
-            val envelope = exp(-2.2f * normDist * normDist)
-            val idleBreath = 0.16f + 0.07f * envelope * (0.5f + 0.5f * sin(phaseSec * 3.4f - normDist * 2.6f))
-            val wavePrimary = 0.5f + 0.5f * sin(phaseSec * 10.8f - normDist * 4.4f)
-            val waveHarmonic = 0.5f + 0.5f * cos(phaseSec * 16.2f + i * 0.92f)
-            val speechSurge = displayLevel * envelope * (0.34f + 0.44f * wavePrimary + 0.22f * waveHarmonic)
-            val fraction = (idleBreath + speechSurge * 0.92f).coerceIn(0.15f, 1.0f)
+            val dist = abs(i - center)
+            val normDist = (dist / maxDist).coerceIn(0f, 1f)
+            val envelope = exp(-1.55f * normDist * normDist)
+            val slot = dist.toInt().coerceIn(0, halfSlots - 1)
+
+            val fraction = if (!active) {
+                0.14f
+            } else if (!animationsEnabled) {
+                (0.16f + clampedTarget * envelope * 0.80f).coerceIn(0.14f, 1.0f)
+            } else {
+                val histVal = history[slot]
+                val formantVariance = 0.82f + 0.18f * cos(animPhase * 14.0f + i * 1.37f)
+                val idleBreath = 0.14f + 0.045f * envelope * (0.5f + 0.5f * sin(animPhase * 2.8f - normDist * 2.2f))
+                val voiceRidge = histVal * envelope * formantVariance * 0.96f
+                (idleBreath + voiceRidge).coerceIn(0.14f, 1.0f)
+            }
+
             val barH = (minH + (maxH - minH) * fraction).coerceIn(minH, maxH)
             val x = i * (w + gap)
             val y = (maxH - barH) * 0.5f
-            val barAlpha = (0.52f + 0.48f * fraction).coerceIn(0.45f, 1.0f)
+            val barAlpha = (0.38f + 0.62f * fraction).coerceIn(0.36f, 1.0f)
             drawRoundRect(
                 color = color.copy(alpha = barAlpha),
                 topLeft = Offset(x, y),
@@ -1974,6 +2150,8 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val accumulator = RemoteDesktopVoiceSegmentAccumulator()
+    private val voiceMeter = OrbisAdaptiveVoiceMeter()
+    private var lastMeteredPreviewLength = 0
 
     private var recognizer: SpeechRecognizer? = null
     private var pcmRecorder: OrbisInMemoryPcmRecorder? = null
@@ -1996,6 +2174,20 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     private var pendingCommitIntent: RemoteDesktopVoiceCommitIntent = RemoteDesktopVoiceCommitIntent.Inject
     private var onCommit: ((String, RemoteDesktopVoiceCommitIntent) -> Unit)? = null
     private var onAudioDuckingChanged: ((Boolean) -> Unit)? = null
+
+    private val meterDecayTicker = object : Runnable {
+        override fun run() {
+            if (phase == VoiceCapturePhase.Listening) {
+                val now = SystemClock.uptimeMillis()
+                audioLevel = if (activeCloudCredentials == null) {
+                    voiceMeter.onTickDecay(now)
+                } else {
+                    smoothVoiceAudioLevel(audioLevel, 0.03f)
+                }
+                mainHandler.postDelayed(this, 90L)
+            }
+        }
+    }
 
     private val finishFallbackRunnable = Runnable {
         if (phase == VoiceCapturePhase.Finishing && activeCloudCredentials == null) {
@@ -2063,7 +2255,9 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         pendingCommitIntent = RemoteDesktopVoiceCommitIntent.Inject
         liveDisplayText = ""
         errorKey = null
-        audioLevel = 0.08f
+        voiceMeter.reset(0.06f)
+        lastMeteredPreviewLength = 0
+        audioLevel = voiceMeter.currentLevel
         language = OrbisVoiceLanguage.load(appContext)
         activeWorkspaceContext = workspaceContext
         activeContextualStrings = buildOrbisVoiceContextualStrings(
@@ -2077,6 +2271,8 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
             ?.takeIf { it.config.isUsable && it.apiKey.isNotBlank() }
         activeCloudCredentials = storedCloud
         phase = VoiceCapturePhase.Listening
+        mainHandler.removeCallbacks(meterDecayTicker)
+        mainHandler.postDelayed(meterDecayTicker, 90L)
 
         if (storedCloud != null) {
             val recorder = OrbisInMemoryPcmRecorder { targetLevel ->
@@ -2148,6 +2344,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         pendingCommitIntent = intent
         phase = VoiceCapturePhase.Finishing
         audioLevel = 0f
+        mainHandler.removeCallbacks(meterDecayTicker)
 
         val cloudCreds = activeCloudCredentials
         val recorder = pcmRecorder
@@ -2344,17 +2541,22 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
 
     override fun onBeginningOfSpeech() {
         markSegmentAlive()
-        lastSpeechActivityMs = SystemClock.uptimeMillis()
+        val now = SystemClock.uptimeMillis()
+        lastSpeechActivityMs = now
+        if (phase == VoiceCapturePhase.Listening) {
+            audioLevel = voiceMeter.onSpeechActivity(deltaChars = 2, nowMs = now)
+        }
     }
 
     override fun onRmsChanged(rmsdB: Float) {
         if (phase == VoiceCapturePhase.Listening) {
-            val normalized = normalizeSpeechRecognizerRms(rmsdB)
-            if (normalized > 0.12f) {
+            val now = SystemClock.uptimeMillis()
+            val metered = voiceMeter.onRmsSample(rmsdB, now)
+            if (metered > 0.14f) {
                 markSegmentAlive()
-                lastSpeechActivityMs = SystemClock.uptimeMillis()
+                lastSpeechActivityMs = now
             }
-            audioLevel = smoothVoiceAudioLevel(audioLevel, normalized)
+            audioLevel = metered
         }
     }
 
@@ -2366,8 +2568,15 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         val parts = extractLiveSpeechPartialParts(params)
         if (parts.isNotBlank) {
             markSegmentAlive()
-            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            lastSpeechActivityMs = now
             accumulator.updatePartialParts(parts)
+            val totalLen = accumulator.combinedTranscript.length
+            val delta = (totalLen - lastMeteredPreviewLength).coerceAtLeast(1)
+            lastMeteredPreviewLength = totalLen
+            if (phase == VoiceCapturePhase.Listening) {
+                audioLevel = voiceMeter.onSpeechActivity(deltaChars = delta, nowMs = now)
+            }
             liveDisplayText = accumulator.livePreviewTranscript(activeWorkspaceContext)
         }
     }
@@ -2377,8 +2586,15 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         val parts = extractLiveSpeechPartialParts(partialResults)
         if (parts.isNotBlank) {
             markSegmentAlive()
-            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            lastSpeechActivityMs = now
             accumulator.updatePartialParts(parts)
+            val totalLen = accumulator.combinedTranscript.length
+            val delta = (totalLen - lastMeteredPreviewLength).coerceAtLeast(1)
+            lastMeteredPreviewLength = totalLen
+            if (phase == VoiceCapturePhase.Listening) {
+                audioLevel = voiceMeter.onSpeechActivity(deltaChars = delta, nowMs = now)
+            }
             liveDisplayText = accumulator.livePreviewTranscript(activeWorkspaceContext)
         }
     }
@@ -2388,8 +2604,15 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         val parts = extractLiveSpeechPartialParts(segmentResults)
         if (parts.isNotBlank) {
             markSegmentAlive()
-            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            val now = SystemClock.uptimeMillis()
+            lastSpeechActivityMs = now
             accumulator.commitSegment(parts.combined)
+            val totalLen = accumulator.combinedTranscript.length
+            val delta = (totalLen - lastMeteredPreviewLength).coerceAtLeast(1)
+            lastMeteredPreviewLength = totalLen
+            if (phase == VoiceCapturePhase.Listening) {
+                audioLevel = voiceMeter.onSpeechActivity(deltaChars = delta, nowMs = now)
+            }
             liveDisplayText = accumulator.livePreviewTranscript(activeWorkspaceContext)
         }
     }
@@ -2494,6 +2717,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
     private fun completeSession(error: String?) {
         cancelPendingSegmentTimers()
         mainHandler.removeCallbacks(finishFallbackRunnable)
+        mainHandler.removeCallbacks(meterDecayTicker)
         accumulator.commitSegment()
         val aligned = accumulator.alignedTranscript(activeWorkspaceContext)
         val intent = pendingCommitIntent

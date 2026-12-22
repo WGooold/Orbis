@@ -251,4 +251,54 @@ class VoiceTextCleanupRulesTest {
         assertEquals(1f, normalizeVoiceRmsLevel(-5f), 0.001f)
         org.junit.Assert.assertTrue(smoothVoiceAudioLevel(0f, 1f) in 0.5f..0.55f)
     }
+
+    @Test fun adaptiveVoiceMeterAutoRangesNegativeDbfsAospDbIntegerScaleAndTextFallback() {
+        // 1. Xiaomi HyperOS / OEM negative dBFS scale (-52 dBFS silence -> -24 dBFS speech -> -51 dBFS silence)
+        val negMeter = OrbisAdaptiveVoiceMeter()
+        negMeter.reset(0.06f)
+        val negSilence = negMeter.onRmsSample(-52f, nowMs = 100L)
+        org.junit.Assert.assertTrue("Initial silence stays low: $negSilence", negSilence < 0.12f)
+        val negSpeech1 = negMeter.onRmsSample(-28f, nowMs = 160L)
+        val negSpeech2 = negMeter.onRmsSample(-20f, nowMs = 220L)
+        org.junit.Assert.assertTrue("Negative dBFS speech surges vividly: $negSpeech1 -> $negSpeech2", negSpeech2 > 0.58f)
+        var negDecay = negSpeech2
+        for (step in 1..8) {
+            negDecay = negMeter.onRmsSample(-51f, nowMs = 220L + step * 60L)
+        }
+        org.junit.Assert.assertTrue("Returns cleanly to quiet floor after speech: $negDecay", negDecay < 0.16f)
+
+        // 2. Standard Google AOSP relative dB scale (-2 dB silence -> +7.5 dB speech)
+        val aospMeter = OrbisAdaptiveVoiceMeter()
+        aospMeter.reset(0.06f)
+        aospMeter.onRmsSample(-2f, nowMs = 100L)
+        val aospSpeech = aospMeter.onRmsSample(7.5f, nowMs = 170L)
+        org.junit.Assert.assertTrue("AOSP dB speech surges: $aospSpeech", aospSpeech > 0.45f)
+
+        // 3. OEM 0..100 integer RMS scale (2 silence -> 64 normal speech -> 4 quiet pause)
+        val intMeter = OrbisAdaptiveVoiceMeter()
+        intMeter.reset(0.06f)
+        intMeter.onRmsSample(2f, nowMs = 100L)
+        var intNormal = 0f
+        for (k in 1..3) {
+            intNormal = intMeter.onRmsSample(64f, nowMs = 100L + k * 35L)
+        }
+        var intQuiet = intNormal
+        for (k in 1..5) {
+            intQuiet = intMeter.onRmsSample(4f, nowMs = 220L + k * 35L)
+        }
+        org.junit.Assert.assertTrue("0..100 scale modulates dynamically ($intNormal vs $intQuiet)", intNormal > intQuiet + 0.35f)
+
+        // 4. OEM omits onRmsChanged (or emits flat 0f) while streaming partial characters
+        val fallbackMeter = OrbisAdaptiveVoiceMeter()
+        fallbackMeter.reset(0.06f)
+        fallbackMeter.onRmsSample(0f, nowMs = 100L)
+        fallbackMeter.onRmsSample(0f, nowMs = 160L)
+        val syllableSurge = fallbackMeter.onSpeechActivity(deltaChars = 3, nowMs = 210L)
+        org.junit.Assert.assertTrue("Streaming syllable activity drives voiceprint impulse: $syllableSurge", syllableSurge > 0.35f)
+        var cooled = syllableSurge
+        for (tick in 1..10) {
+            cooled = fallbackMeter.onTickDecay(nowMs = 210L + tick * 90L)
+        }
+        org.junit.Assert.assertTrue("Impulse decays smoothly during pause: $cooled", cooled < 0.12f)
+    }
 }

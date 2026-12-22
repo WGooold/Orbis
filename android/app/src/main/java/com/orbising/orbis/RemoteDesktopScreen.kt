@@ -2302,6 +2302,7 @@ internal fun RemoteDesktopScreen(
                         RemoteDesktopHoldToTalkBar(
                             phase = voiceController.phase,
                             holdIntent = voiceController.holdIntent,
+                            audioLevel = voiceController.audioLevel,
                             language = voiceController.language,
                             holdCallbacks = holdPedalCallbacks,
                             onCycleLanguage = {
@@ -2510,6 +2511,7 @@ internal fun RemoteDesktopScreen(
                                 RemoteDesktopHoldToTalkBar(
                                     phase = voiceController.phase,
                                     holdIntent = voiceController.holdIntent,
+                                    audioLevel = voiceController.audioLevel,
                                     language = voiceController.language,
                                     holdCallbacks = holdPedalCallbacks,
                                     onCycleLanguage = {
@@ -8146,7 +8148,7 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                             level = audioLevel,
                             color = waveColor,
                             active = true,
-                            barCount = 14,
+                            barCount = 16,
                             height = 24.dp,
                         )
                     }
@@ -8200,10 +8202,10 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                         )
                     } else {
                         OrbisLiveVoiceWave(
-                            level = if (cancelArmed) audioLevel * 0.25f else audioLevel,
+                            level = if (cancelArmed) audioLevel * 0.22f else audioLevel,
                             color = waveColor,
                             active = true,
-                            barCount = 16,
+                            barCount = 20,
                             height = 24.dp,
                         )
                     }
@@ -8236,6 +8238,7 @@ private fun RemoteDesktopHoldToTalkBar(
     holdCallbacks: OrbisVoiceGestureCallbacks,
     onCycleLanguage: () -> Unit,
     onClose: () -> Unit,
+    audioLevel: Float = 0f,
 ) {
     val isHolding = phase == VoiceCapturePhase.Listening
     val isCancelling = isHolding && holdIntent == RemoteDesktopVoiceCommitIntent.Cancel
@@ -8298,18 +8301,39 @@ private fun RemoteDesktopHoldToTalkBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    imageVector = RemoteDesktopSymbols.VoiceMic,
-                    contentDescription = null,
-                    tint = if (isCancelling) Color(0xFFF87171) else RemoteDesktopTokens.HudOnDark,
-                    modifier = Modifier.size(16.dp),
-                )
+                val pedalColor = if (isCancelling) Color(0xFFF87171) else RemoteDesktopTokens.HudOnDark
+                val pedalWaveLevel = if (isCancelling) audioLevel * 0.22f else audioLevel
+                if (isHolding) {
+                    OrbisVoiceWaveformBars(
+                        level = pedalWaveLevel,
+                        color = pedalColor,
+                        barWidth = 2.3.dp,
+                        barSpacing = 1.9.dp,
+                        height = 13.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = RemoteDesktopSymbols.VoiceMic,
+                        contentDescription = null,
+                        tint = pedalColor,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
                 Text(
                     text = pedalLabel,
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (isCancelling) Color(0xFFF87171) else RemoteDesktopTokens.HudOnDark,
+                    color = pedalColor,
                     maxLines = 1,
                 )
+                if (isHolding) {
+                    OrbisVoiceWaveformBars(
+                        level = pedalWaveLevel,
+                        color = pedalColor,
+                        barWidth = 2.3.dp,
+                        barSpacing = 1.9.dp,
+                        height = 13.dp,
+                    )
+                }
             }
         }
 

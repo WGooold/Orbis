@@ -5471,47 +5471,51 @@ struct OrbisLiveVoiceWaveView: View {
     @Environment(\.orbisReduceMotion) private var reduceMotion
     let level: Float
     let tint: Color
-    var barCount: Int = 18
-    var barWidth: CGFloat = 3.2
-    var barSpacing: CGFloat = 2.8
-    var height: CGFloat = 26
+    var barCount: Int = 24
+    var barWidth: CGFloat = 3.0
+    var barSpacing: CGFloat = 2.6
+    var height: CGFloat = 28
+    @State private var history: [Double] = Array(repeating: 0, count: 16)
+    @State private var lastShiftTime: TimeInterval = 0
+    @State private var smoothedIn: Double = 0
 
     var body: some View {
         let safeCount = min(max(barCount, 6), 32)
+        let halfSlots = (safeCount + 1) / 2
         let totalWidth = barWidth * CGFloat(safeCount) + barSpacing * CGFloat(safeCount - 1)
-        let clampedLevel = CGFloat(min(max(level, 0), 1))
+        let clampedLevel = Double(min(max(level, 0), 1))
 
         TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
-            let phaseSec = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
+            let nowSec = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, size in
                 let maxH = size.height
-                let minH = maxH * 0.16
-                let half = Double(safeCount - 1) * 0.5
+                let minH = max(barWidth, maxH * 0.14)
+                let center = Double(safeCount - 1) * 0.5
+                let maxDist = max(1.0, center)
 
-                if clampedLevel > 0.04 {
-                    let glowRect = CGRect(
-                        x: size.width * 0.12,
-                        y: maxH * 0.10,
-                        width: size.width * 0.76,
-                        height: maxH * 0.80
-                    )
-                    let glowAlpha = min(0.24, max(0.0, 0.06 + 0.16 * Double(clampedLevel)))
-                    context.fill(Path(ellipseIn: glowRect), with: .color(tint.opacity(glowAlpha)))
-                }
-
+                // Pure Living Ink capsule bars ("彩色只上墨", ADR-0125 Hard Invariant #1)
                 for i in 0..<safeCount {
-                    let normDist = half > 0 ? abs(Double(i) - half) / half : 0
-                    let envelope = exp(-2.2 * normDist * normDist)
-                    let idleBreath = 0.16 + 0.07 * envelope * (0.5 + 0.5 * sin(phaseSec * 3.4 - normDist * 2.6))
-                    let wavePrimary = 0.5 + 0.5 * sin(phaseSec * 10.8 - normDist * 4.4)
-                    let waveHarmonic = 0.5 + 0.5 * cos(phaseSec * 16.2 + Double(i) * 0.92)
-                    let speechSurge = Double(clampedLevel) * envelope * (0.34 + 0.44 * wavePrimary + 0.22 * waveHarmonic)
-                    let fraction = min(1.0, max(0.15, idleBreath + speechSurge * 0.92))
+                    let dist = abs(Double(i) - center)
+                    let normDist = min(1.0, max(0.0, dist / maxDist))
+                    let envelope = exp(-1.55 * normDist * normDist)
+                    let slot = min(halfSlots - 1, max(0, Int(dist)))
+
+                    let fraction: Double
+                    if reduceMotion {
+                        fraction = min(1.0, max(0.14, 0.16 + clampedLevel * envelope * 0.80))
+                    } else {
+                        let histVal = slot < history.count ? history[slot] : 0.0
+                        let formantVariance = 0.82 + 0.18 * cos(nowSec * 14.0 + Double(i) * 1.37)
+                        let idleBreath = 0.14 + 0.045 * envelope * (0.5 + 0.5 * sin(nowSec * 2.8 - normDist * 2.2))
+                        let voiceRidge = histVal * envelope * formantVariance * 0.96
+                        fraction = min(1.0, max(0.14, idleBreath + voiceRidge))
+                    }
+
                     let barH = min(maxH, max(minH, minH + (maxH - minH) * CGFloat(fraction)))
                     let x = CGFloat(i) * (barWidth + barSpacing)
                     let y = (maxH - barH) * 0.5
                     let rect = CGRect(x: x, y: y, width: barWidth, height: barH)
-                    let alpha = min(1.0, max(0.45, 0.52 + 0.48 * fraction))
+                    let alpha = min(1.0, max(0.36, 0.38 + 0.62 * fraction))
                     context.fill(
                         Path(roundedRect: rect, cornerRadius: barWidth * 0.5),
                         with: .color(tint.opacity(alpha))
@@ -5519,6 +5523,25 @@ struct OrbisLiveVoiceWaveView: View {
                 }
             }
             .frame(width: totalWidth, height: height)
+            .onChange(of: timeline.date) { _, nextDate in
+                guard !reduceMotion else { return }
+                let t = nextDate.timeIntervalSinceReferenceDate
+                let attack = clampedLevel > smoothedIn ? 0.56 : 0.22
+                smoothedIn += (clampedLevel - smoothedIn) * attack
+                if lastShiftTime == 0 || t - lastShiftTime >= 0.036 {
+                    if history.count < halfSlots {
+                        history = Array(repeating: 0, count: halfSlots)
+                    }
+                    for s in stride(from: halfSlots - 1, through: 1, by: -1) {
+                        history[s] = history[s - 1] * 0.94
+                    }
+                    let formant = smoothedIn > 0.06
+                        ? min(1.0, max(0.0, smoothedIn * (0.76 + 0.24 * sin(t * 19.5) * cos(t * 11.3))))
+                        : 0.0
+                    history[0] = formant
+                    lastShiftTime = t
+                }
+            }
         }
         .accessibilityHidden(true)
     }

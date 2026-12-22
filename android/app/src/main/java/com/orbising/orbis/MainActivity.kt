@@ -3565,307 +3565,316 @@ internal fun ChatScreen(
                                 sendArmed -> MaterialTheme.colorScheme.primary
                                 else -> MaterialTheme.colorScheme.primary
                             }
-                            Column(
+                            val effectiveVoiceLevel = if (cancelArmed) voiceInput.audioLevel * 0.22f else voiceInput.audioLevel
+
+                            OrbisFrostedFloaterSurface(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 14.dp, vertical = 4.dp)
-                                    .clip(RoundedCornerShape(22.dp))
-                                    .background(
-                                        when {
-                                            cancelArmed -> MaterialTheme.colorScheme.error.copy(alpha = 0.13f)
-                                            sendArmed -> MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                                            else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f)
-                                        },
-                                    )
-                                    .border(
-                                        1.dp,
-                                        when {
-                                            cancelArmed -> MaterialTheme.colorScheme.error.copy(alpha = 0.42f)
-                                            sendArmed -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
-                                            else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
-                                        },
-                                        RoundedCornerShape(22.dp),
-                                    )
-                                    .padding(horizontal = 14.dp, vertical = 10.dp)
                                     .testTag("voice-input-status"),
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                                shape = RoundedCornerShape(22.dp),
+                                shadowScale = 0.65f,
+                                contentPadding = 12.dp,
                             ) {
-                                if (isListening) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                    ) {
+                                Column(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    if (isListening) {
                                         Row(
+                                            modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Box(
-                                                Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(waveColor),
-                                            )
-                                            Text(
-                                                text = L10n.tr("实时草稿"),
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = waveColor,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        ) {
-                                            if (!voiceInput.usingCloudVoice) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                Box(
+                                                    Modifier
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(waveColor),
+                                                )
                                                 Text(
-                                                    text = voiceInput.language.badge,
-                                                    modifier = Modifier
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(MaterialTheme.colorScheme.surface)
-                                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    text = L10n.tr("实时草稿"),
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                    color = MaterialTheme.colorScheme.primary,
+                                                    color = waveColor,
                                                     maxLines = 1,
                                                 )
                                             }
-                                            Text(
-                                                text = timerText,
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                            )
-                                        }
-                                    }
-
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(14.dp))
-                                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.88f))
-                                            .border(0.8.dp, voicePalette.hairline, RoundedCornerShape(14.dp))
-                                            .padding(horizontal = 12.dp, vertical = 9.dp)
-                                            .testTag("chat-voice-live-draft"),
-                                    ) {
-                                        OrbisLiveVoiceDraftPreview(
-                                            spokenText = voiceInput.transcript,
-                                            prefixText = voiceInput.liveDraftPrefix,
-                                            suffixText = voiceInput.liveDraftSuffix,
-                                            unstableTailLength = voiceInput.liveUnstableTail.length,
-                                            placeholderText = L10n.tr(
-                                                if (voiceInput.usingCloudVoice) "正在录音，松手后转写…"
-                                                else "正在聆听，边说边出字…",
-                                            ),
-                                            active = true,
-                                            textColor = MaterialTheme.colorScheme.onSurface,
-                                            mutedColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            accentColor = waveColor,
-                                        )
-                                    }
-                                }
-
-                                if (isHoldMode) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        OrbisLiveVoiceWave(
-                                            level = if (cancelArmed) voiceInput.audioLevel * 0.25f else voiceInput.audioLevel,
-                                            color = waveColor,
-                                            active = true,
-                                            barCount = 20,
-                                            height = 26.dp,
-                                        )
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(14.dp))
-                                                .background(
-                                                    if (cancelArmed) MaterialTheme.colorScheme.error
-                                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f),
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                if (!voiceInput.usingCloudVoice) {
+                                                    Text(
+                                                        text = voiceInput.language.badge,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(voicePalette.material.base)
+                                                            .border(0.8.dp, voicePalette.hairline, RoundedCornerShape(8.dp))
+                                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                                Text(
+                                                    text = timerText,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = voicePalette.muted,
+                                                    maxLines = 1,
                                                 )
-                                                .padding(horizontal = 10.dp, vertical = 5.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Close,
-                                                contentDescription = null,
-                                                tint = if (cancelArmed) MaterialTheme.colorScheme.onError
-                                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Text(
-                                                text = L10n.tr(if (cancelArmed) "松开取消" else "左滑取消"),
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = if (cancelArmed) MaterialTheme.colorScheme.onError
-                                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 1,
-                                            )
+                                            }
                                         }
 
-                                        Text(
-                                            text = L10n.tr(
-                                                when {
-                                                    cancelArmed -> "松开手指即取消"
-                                                    sendArmed -> "松手直接发送"
-                                                    else -> "松手转文字"
-                                                },
-                                            ),
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = when {
-                                                cancelArmed -> MaterialTheme.colorScheme.error
-                                                sendArmed -> MaterialTheme.colorScheme.primary
-                                                else -> MaterialTheme.colorScheme.primary
-                                            },
-                                            maxLines = 1,
-                                        )
+                                        // ADR-0125 VITALITY-03: Tactile Porcelain Recessed Acoustic Chamber
+                                        // combining live character-streaming draft + 24-bar propagating voiceprint
+                                        // + voice-pressure inner-wall Living Ink aura!
+                                        NeumorphSurface(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .orbisAgentAuraWell(
+                                                    active = true,
+                                                    tint = waveColor,
+                                                    shape = RoundedCornerShape(16.dp),
+                                                    voiceLevel = effectiveVoiceLevel,
+                                                )
+                                                .testTag("chat-voice-live-draft"),
+                                            shape = RoundedCornerShape(16.dp),
+                                            style = NeumorphStyle.Pressed,
+                                            shadowScale = 0.5f,
+                                            contentPadding = 12.dp,
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                OrbisLiveVoiceDraftPreview(
+                                                    spokenText = voiceInput.transcript,
+                                                    prefixText = voiceInput.liveDraftPrefix,
+                                                    suffixText = voiceInput.liveDraftSuffix,
+                                                    unstableTailLength = voiceInput.liveUnstableTail.length,
+                                                    placeholderText = L10n.tr(
+                                                        if (voiceInput.usingCloudVoice) "正在录音，松手后转写…"
+                                                        else "正在聆听，边说边出字…",
+                                                    ),
+                                                    active = true,
+                                                    textColor = voicePalette.ink,
+                                                    mutedColor = voicePalette.muted,
+                                                    accentColor = waveColor,
+                                                )
+                                                if (isHoldMode) {
+                                                    Box(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        contentAlignment = Alignment.Center,
+                                                    ) {
+                                                        OrbisLiveVoiceWave(
+                                                            level = effectiveVoiceLevel,
+                                                            color = waveColor,
+                                                            active = true,
+                                                            barCount = 24,
+                                                            barWidth = 3.0.dp,
+                                                            barSpacing = 2.6.dp,
+                                                            height = 28.dp,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
 
-                                        val canDirectSendNow = ownsComposer && (runtime != null || launchOpen) &&
-                                            (!openClawComposer || runtime?.status != "running") &&
-                                            pendingMessageCommandId == null
-                                        if (canDirectSendNow) {
+                                    if (isHoldMode) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
                                             Row(
                                                 modifier = Modifier
                                                     .clip(RoundedCornerShape(14.dp))
                                                     .background(
-                                                        if (sendArmed) MaterialTheme.colorScheme.primary
-                                                        else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f),
+                                                        if (cancelArmed) MaterialTheme.colorScheme.error
+                                                        else voicePalette.material.base,
+                                                    )
+                                                    .border(
+                                                        0.8.dp,
+                                                        if (cancelArmed) MaterialTheme.colorScheme.error
+                                                        else voicePalette.hairline,
+                                                        RoundedCornerShape(14.dp),
                                                     )
                                                     .padding(horizontal = 10.dp, vertical = 5.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                             ) {
                                                 Icon(
-                                                    imageVector = Icons.Rounded.Send,
+                                                    imageVector = Icons.Rounded.Close,
                                                     contentDescription = null,
-                                                    tint = if (sendArmed) MaterialTheme.colorScheme.onPrimary
-                                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(13.dp),
+                                                    tint = if (cancelArmed) MaterialTheme.colorScheme.onError
+                                                    else voicePalette.muted,
+                                                    modifier = Modifier.size(14.dp),
                                                 )
                                                 Text(
-                                                    text = L10n.tr(
-                                                        when {
-                                                            sendArmed -> "松手发送"
-                                                            voiceHoldFromFullBar -> "右滑发送"
-                                                            else -> "上滑发送"
-                                                        },
-                                                    ),
+                                                    text = L10n.tr(if (cancelArmed) "松开取消" else "左滑取消"),
                                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                    color = if (sendArmed) MaterialTheme.colorScheme.onPrimary
-                                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    color = if (cancelArmed) MaterialTheme.colorScheme.onError
+                                                    else voicePalette.muted,
                                                     maxLines = 1,
                                                 )
                                             }
-                                        }
-                                    }
-                                } else if (isListening) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(32.dp)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
-                                                .clickable(role = Role.Button) {
-                                                    voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    voiceInput.cancel()
-                                                }
-                                                .testTag("chat-voice-cancel"),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Close,
-                                                contentDescription = L10n.tr("取消"),
-                                                tint = MaterialTheme.colorScheme.error,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
-                                        if (!voiceInput.usingCloudVoice) {
+
                                             Text(
-                                                text = voiceInput.language.badge,
+                                                text = L10n.tr(
+                                                    when {
+                                                        cancelArmed -> "松开手指即取消"
+                                                        sendArmed -> "松手直接发送"
+                                                        else -> "松手转文字"
+                                                    },
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = if (cancelArmed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                            )
+
+                                            val canDirectSendNow = ownsComposer && (runtime != null || launchOpen) &&
+                                                (!openClawComposer || runtime?.status != "running") &&
+                                                pendingMessageCommandId == null
+                                            if (canDirectSendNow) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(14.dp))
+                                                        .background(
+                                                            if (sendArmed) MaterialTheme.colorScheme.primary
+                                                            else voicePalette.material.base,
+                                                        )
+                                                        .border(
+                                                            0.8.dp,
+                                                            if (sendArmed) MaterialTheme.colorScheme.primary
+                                                            else voicePalette.hairline,
+                                                            RoundedCornerShape(14.dp),
+                                                        )
+                                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Send,
+                                                        contentDescription = null,
+                                                        tint = if (sendArmed) MaterialTheme.colorScheme.onPrimary
+                                                        else voicePalette.muted,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                    Text(
+                                                        text = L10n.tr(
+                                                            when {
+                                                                sendArmed -> "松手发送"
+                                                                voiceHoldFromFullBar -> "右滑发送"
+                                                                else -> "上滑发送"
+                                                            },
+                                                        ),
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = if (sendArmed) MaterialTheme.colorScheme.onPrimary
+                                                        else voicePalette.muted,
+                                                        maxLines = 1,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    } else if (isListening) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        ) {
+                                            Box(
                                                 modifier = Modifier
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(MaterialTheme.colorScheme.surface)
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
                                                     .clickable(role = Role.Button) {
                                                         voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                        voiceInput.cycleLanguage()
+                                                        voiceInput.cancel()
                                                     }
-                                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                                                    .semantics { contentDescription = L10n.tr(voiceInput.language.accessibilityKey) }
-                                                    .testTag("chat-voice-lang"),
-                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                                color = MaterialTheme.colorScheme.primary,
-                                            )
+                                                    .testTag("chat-voice-cancel"),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = L10n.tr("取消"),
+                                                    tint = MaterialTheme.colorScheme.error,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                            if (!voiceInput.usingCloudVoice) {
+                                                Text(
+                                                    text = voiceInput.language.badge,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(voicePalette.material.base)
+                                                        .clickable(role = Role.Button) {
+                                                            voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                            voiceInput.cycleLanguage()
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                        .semantics { contentDescription = L10n.tr(voiceInput.language.accessibilityKey) }
+                                                        .testTag("chat-voice-lang"),
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier.weight(1f),
+                                                horizontalArrangement = Arrangement.Center,
+                                                verticalAlignment = Alignment.CenterVertically,
+                                            ) {
+                                                OrbisLiveVoiceWave(
+                                                    level = voiceInput.audioLevel,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    active = true,
+                                                    barCount = 16,
+                                                    height = 26.dp,
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(32.dp)
+                                                    .clip(CircleShape)
+                                                    .background(MaterialTheme.colorScheme.primary)
+                                                    .clickable(role = Role.Button) {
+                                                        voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                        voiceInput.stop()
+                                                    }
+                                                    .testTag("chat-voice-done"),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Check,
+                                                    contentDescription = L10n.tr("完成"),
+                                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                                    modifier = Modifier.size(17.dp),
+                                                )
+                                            }
                                         }
+                                    } else {
                                         Row(
-                                            modifier = Modifier.weight(1f),
-                                            horizontalArrangement = Arrangement.Center,
+                                            modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                                         ) {
-                                            OrbisLiveVoiceWave(
-                                                level = voiceInput.audioLevel,
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
                                                 color = MaterialTheme.colorScheme.primary,
-                                                active = true,
-                                                barCount = 14,
-                                                height = 26.dp,
                                             )
-                                            Spacer(Modifier.width(8.dp))
                                             Text(
-                                                text = timerText,
+                                                text = L10n.tr("正在整理语音"),
+                                                modifier = Modifier.weight(1f),
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                color = MaterialTheme.colorScheme.onSurface,
                                                 maxLines = 1,
                                             )
                                         }
-                                        Box(
-                                            modifier = Modifier
-                                                .size(32.dp)
-                                                .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.primary)
-                                                .clickable(role = Role.Button) {
-                                                    voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                    voiceInput.stop()
-                                                }
-                                                .testTag("chat-voice-done"),
-                                            contentAlignment = Alignment.Center,
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = L10n.tr("完成"),
-                                                tint = MaterialTheme.colorScheme.onPrimary,
-                                                modifier = Modifier.size(17.dp),
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                    ) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            strokeWidth = 2.dp,
-                                            color = MaterialTheme.colorScheme.primary,
-                                        )
-                                        Text(
-                                            text = L10n.tr("正在整理语音"),
-                                            modifier = Modifier.weight(1f),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                        )
                                     }
                                 }
                             }
@@ -3876,89 +3885,87 @@ internal fun ChatScreen(
                                 voiceCleanupStatus != null -> L10n.tr(voiceCleanupStatus!!)
                                 else -> ""
                             }
-                            Row(
+                            OrbisFrostedFloaterSurface(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 14.dp, vertical = 2.dp)
-                                    .heightIn(min = 30.dp)
-                                    .clip(RoundedCornerShape(15.dp))
-                                    .background(
-                                        if (hasError) MaterialTheme.colorScheme.error.copy(alpha = 0.11f)
-                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                                    )
-                                    .border(
-                                        0.8.dp,
-                                        if (hasError) MaterialTheme.colorScheme.error.copy(alpha = 0.28f) else voicePalette.hairline,
-                                        RoundedCornerShape(15.dp),
-                                    )
-                                    .padding(horizontal = 12.dp, vertical = 4.dp)
                                     .testTag("voice-input-status"),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                shape = RoundedCornerShape(16.dp),
+                                shadowScale = 0.42f,
                             ) {
-                                Box(
-                                    Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary),
-                                )
-                                Text(
-                                    text = idleStatusLabel,
+                                Row(
                                     modifier = Modifier
-                                        .weight(1f)
-                                        .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (voiceInput.canRetryCloudVoice) {
-                                    Text(
-                                        text = L10n.tr("重转"),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(MaterialTheme.colorScheme.primary)
-                                            .clickable(role = Role.Button) {
-                                                voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                voiceInput.retryCloudTranscription()
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 2.dp)
-                                            .testTag("chat-voice-retry"),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                    )
-                                }
-                                if (voiceCleanupCleanedDraft == input && voiceCleanupRawDraft != null) {
-                                    Text(
-                                        text = L10n.tr("还原识别原文"),
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(MaterialTheme.colorScheme.surface)
-                                            .clickable(role = Role.Button) {
-                                                val original = voiceCleanupRawDraft ?: return@clickable
-                                                setComposerInput(original, voiceCleanupRawCursor)
-                                                model.saveDraft(runtimeId, original)
-                                                cancelVoiceCleanup()
-                                            }
-                                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                                            .testTag("voice-cleanup-restore"),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
-                                if (hasError) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = L10n.tr("关闭"),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier
-                                            .size(16.dp)
+                                        .fillMaxWidth()
+                                        .heightIn(min = 32.dp)
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Box(
+                                        Modifier
+                                            .size(6.dp)
                                             .clip(CircleShape)
-                                            .clickable(role = Role.Button) {
-                                                voicePermissionError = null
-                                                voiceInput.dismissError()
-                                            },
+                                            .background(if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary),
                                     )
+                                    Text(
+                                        text = idleStatusLabel,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasError) MaterialTheme.colorScheme.error else voicePalette.muted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (voiceInput.canRetryCloudVoice) {
+                                        Text(
+                                            text = L10n.tr("重转"),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(MaterialTheme.colorScheme.primary)
+                                                .clickable(role = Role.Button) {
+                                                    voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    voiceInput.retryCloudTranscription()
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                .testTag("chat-voice-retry"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                        )
+                                    }
+                                    if (voiceCleanupCleanedDraft == input && voiceCleanupRawDraft != null) {
+                                        Text(
+                                            text = L10n.tr("还原识别原文"),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(voicePalette.material.base)
+                                                .border(0.8.dp, voicePalette.hairline, RoundedCornerShape(8.dp))
+                                                .clickable(role = Role.Button) {
+                                                    val original = voiceCleanupRawDraft ?: return@clickable
+                                                    setComposerInput(original, voiceCleanupRawCursor)
+                                                    model.saveDraft(runtimeId, original)
+                                                    cancelVoiceCleanup()
+                                                }
+                                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                .testTag("voice-cleanup-restore"),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    if (hasError) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = L10n.tr("关闭"),
+                                            tint = voicePalette.muted,
+                                            modifier = Modifier
+                                                .size(16.dp)
+                                                .clip(CircleShape)
+                                                .clickable(role = Role.Button) {
+                                                    voicePermissionError = null
+                                                    voiceInput.dismissError()
+                                                },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -4303,29 +4310,45 @@ internal fun ChatScreen(
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Mic,
-                                    contentDescription = null,
-                                    tint = when {
-                                        !voiceButtonEnabled -> LocalOrbisPalette.current.faint
-                                        isHolding && voiceInput.holdCancelArmed -> MaterialTheme.colorScheme.error
-                                        isHolding -> MaterialTheme.colorScheme.primary
-                                        else -> MaterialTheme.colorScheme.onSurface
-                                    },
-                                    modifier = Modifier.size(19.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
+                                val pedalTint = when {
+                                    !voiceButtonEnabled -> LocalOrbisPalette.current.faint
+                                    isHolding && voiceInput.holdCancelArmed -> MaterialTheme.colorScheme.error
+                                    isHolding -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                }
+                                if (isHolding) {
+                                    OrbisVoiceWaveformBars(
+                                        level = if (voiceInput.holdCancelArmed) voiceInput.audioLevel * 0.2f else voiceInput.audioLevel,
+                                        color = pedalTint,
+                                        barWidth = 2.4.dp,
+                                        barSpacing = 2.0.dp,
+                                        height = 14.dp,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Mic,
+                                        contentDescription = null,
+                                        tint = pedalTint,
+                                        modifier = Modifier.size(19.dp),
+                                    )
+                                }
+                                Spacer(Modifier.width(7.dp))
                                 Text(
                                     text = barLabel,
                                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = when {
-                                        !voiceButtonEnabled -> LocalOrbisPalette.current.faint
-                                        isHolding && voiceInput.holdCancelArmed -> MaterialTheme.colorScheme.error
-                                        isHolding -> MaterialTheme.colorScheme.primary
-                                        else -> MaterialTheme.colorScheme.onSurface
-                                    },
+                                    color = pedalTint,
                                     maxLines = 1,
                                 )
+                                if (isHolding) {
+                                    Spacer(Modifier.width(7.dp))
+                                    OrbisVoiceWaveformBars(
+                                        level = if (voiceInput.holdCancelArmed) voiceInput.audioLevel * 0.2f else voiceInput.audioLevel,
+                                        color = pedalTint,
+                                        barWidth = 2.4.dp,
+                                        barSpacing = 2.0.dp,
+                                        height = 14.dp,
+                                    )
+                                }
                             }
                         }
                     }
