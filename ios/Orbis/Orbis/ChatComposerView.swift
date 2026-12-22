@@ -664,13 +664,46 @@ struct ChatComposerView: View, Equatable {
                     Spacer(minLength: 0)
                 } else if voiceInput.captureMode == .hold {
                     let isSendingDirect = voiceInput.holdAction == .sendDirect
-                    let liveSpeech = (voiceInput.draft?.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let fullLiveDraft = (voiceInput.draft?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(liveSpeech.isEmpty ? L10n.tr("正在聆听，请直接说话…") : liveSpeech)
-                            .font(.orbisBody(liveSpeech.isEmpty ? .regular : .medium))
-                            .foregroundStyle(liveSpeech.isEmpty ? p.secondary : p.text)
-                            .lineLimit(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(isCancelling ? p.error : accent)
+                                    .frame(width: 7, height: 7)
+                                Text(L10n.tr("实时草稿"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(isCancelling ? p.error : accent)
+                            }
+                            Spacer(minLength: 4)
+                            Text(voiceInput.language.badge)
+                                .font(.orbisCaption(.semibold))
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(p.base, in: Capsule())
+                            Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
+                                .font(.orbisCaption(.semibold).monospacedDigit())
+                                .foregroundStyle(p.secondary)
+                        }
+
+                        ScrollViewReader { proxy in
+                            ScrollView(.vertical, showsIndicators: false) {
+                                Text(fullLiveDraft.isEmpty ? "\(L10n.tr("正在聆听，边说边出字…")) ▍" : "\(fullLiveDraft)▍")
+                                    .font(.orbisBody(fullLiveDraft.isEmpty ? .regular : .medium))
+                                    .foregroundStyle(fullLiveDraft.isEmpty ? p.secondary : p.text)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .id("live-draft-bottom")
+                            }
+                            .frame(minHeight: 38, maxHeight: 116)
+                            .onChange(of: fullLiveDraft) { _, _ in
+                                proxy.scrollTo("live-draft-bottom", anchor: .bottom)
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(p.base.opacity(0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .accessibilityIdentifier("chat-voice-live-draft")
 
                         HStack(spacing: 10) {
                             Spacer(minLength: 0)
@@ -678,11 +711,8 @@ struct ChatComposerView: View, Equatable {
                                 level: isCancelling ? voiceInput.audioLevel * 0.25 : voiceInput.audioLevel,
                                 tint: isCancelling ? p.error : accent,
                                 barCount: 18,
-                                height: 26
+                                height: 24
                             )
-                            Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
-                                .font(.orbisCaption(.semibold).monospacedDigit())
-                                .foregroundStyle(p.secondary)
                             Spacer(minLength: 0)
                         }
 

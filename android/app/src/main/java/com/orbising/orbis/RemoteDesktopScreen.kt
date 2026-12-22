@@ -8074,13 +8074,19 @@ private fun RemoteDesktopVoiceFloatingCapsule(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (liveText.isNotEmpty()) {
-            Text(
-                text = liveText,
+        if (phase == VoiceCapturePhase.Listening || liveText.isNotEmpty()) {
+            OrbisLiveVoiceDraftPreview(
+                spokenText = liveText,
+                placeholderText = L10n.tr("正在聆听，边说边出字…"),
+                active = phase == VoiceCapturePhase.Listening,
+                textColor = RemoteDesktopTokens.HudOnDark,
+                mutedColor = RemoteDesktopTokens.HudOnDarkMuted,
+                accentColor = waveColor,
+                textStyle = MaterialTheme.typography.bodySmall,
+                maxHeight = 84.dp,
                 modifier = Modifier
-                    .fillMaxWidth()
                     .then(
-                        if (isHandsFree && phase == VoiceCapturePhase.Listening) {
+                        if (isHandsFree && phase == VoiceCapturePhase.Listening && liveText.isNotEmpty()) {
                             Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable(role = Role.Button) {
@@ -8091,10 +8097,6 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                             Modifier.padding(horizontal = 4.dp)
                         },
                     ),
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                color = RemoteDesktopTokens.HudOnDark,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
             )
         }
 

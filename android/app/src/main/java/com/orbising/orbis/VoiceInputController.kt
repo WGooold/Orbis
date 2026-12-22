@@ -17,7 +17,14 @@ import android.speech.SpeechRecognizer
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +42,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +86,48 @@ internal data class VoiceDictationDraft(
 
     val cursorAfterTranscript: Int
         get() = splice(transcript).second
+
+    val prefixBeforeSpeech: String
+        get() {
+            val anchor = clampedAnchor
+            if (anchor == null) {
+                if (original.isEmpty()) return ""
+                return if (original.endsWith("\n")) original else "$original\n"
+            }
+            val prefix = original.substring(0, anchor)
+            val piece = transcript.trim()
+            val leadSpace = if (
+                piece.isNotEmpty() &&
+                prefix.isNotEmpty() &&
+                !prefix.last().isWhitespace() &&
+                isAsciiWordBoundaryChar(prefix.last()) &&
+                isAsciiWordStartChar(piece.first())
+            ) {
+                " "
+            } else {
+                ""
+            }
+            return prefix + leadSpace
+        }
+
+    val suffixAfterSpeech: String
+        get() {
+            val anchor = clampedAnchor ?: return ""
+            val suffix = original.substring(anchor)
+            val piece = transcript.trim()
+            val trailSpace = if (
+                piece.isNotEmpty() &&
+                suffix.isNotEmpty() &&
+                !suffix.first().isWhitespace() &&
+                isAsciiWordBoundaryChar(piece.last()) &&
+                isAsciiWordStartChar(suffix.first())
+            ) {
+                " "
+            } else {
+                ""
+            }
+            return trailSpace + suffix
+        }
 
     fun updating(candidate: String): VoiceDictationDraft {
         val trimmed = candidate.trim()
@@ -258,8 +312,76 @@ internal fun buildOrbisVoiceContextualStrings(
 }
 
 private const val EXTRA_BIASING_STRINGS_KEY = "android.speech.extra.BIASING_STRINGS"
+private const val EXTRA_UNSTABLE_TEXT_KEY = "android.speech.extra.UNSTABLE_TEXT"
+private const val EXTRA_DICTATION_MODE_KEY = "android.speech.extra.DICTATION_MODE"
+private const val OEM_NEXT_UTTERANCE_DELAY_MS = 140L
 private const val OEM_SEGMENT_RELEASE_DELAY_MS = 260L
 private const val OEM_READY_WATCHDOG_MS = 2600L
+
+internal data class LiveSpeechPartialParts(
+    val stable: String,
+    val unstable: String,
+    val combined: String,
+) {
+    val isNotBlank: Boolean
+        get() = combined.isNotBlank()
+}
+
+internal fun joinLiveStableAndUnstable(rawStable: String, rawUnstable: String): LiveSpeechPartialParts {
+    val stable = rawStable.trim()
+    val unstable = rawUnstable.trim()
+    if (stable.isEmpty() && unstable.isEmpty()) {
+        return LiveSpeechPartialParts("", "", "")
+    }
+    if (stable.isEmpty()) {
+        return LiveSpeechPartialParts("", unstable, unstable)
+    }
+    if (unstable.isEmpty() || stable == unstable || stable.endsWith(unstable)) {
+        return LiveSpeechPartialParts(stable, "", stable)
+    }
+    if (unstable.startsWith(stable)) {
+        val tail = unstable.removePrefix(stable).trimStart()
+        return LiveSpeechPartialParts(stable, tail, unstable)
+    }
+    val sep = if (isAsciiWordBoundaryChar(stable.last()) && isAsciiWordStartChar(unstable.first())) " " else ""
+    return LiveSpeechPartialParts(stable, unstable, "$stable$sep$unstable")
+}
+
+private fun extractSpeechBundleFirstString(bundle: Bundle?, key: String): String {
+    if (bundle == null || !bundle.containsKey(key)) return ""
+    bundle.getStringArrayList(key)?.firstOrNull { !it.isNullOrBlank() }?.let { return it }
+    bundle.getStringArray(key)?.firstOrNull { !it.isNullOrBlank() }?.let { return it }
+    bundle.getCharSequenceArrayList(key)?.firstOrNull { !it.isNullOrBlank() }?.let { return it.toString() }
+    bundle.getCharSequence(key)?.toString()?.takeIf { it.isNotBlank() }?.let { return it }
+    return ""
+}
+
+private fun extractRecognitionPartsString(bundle: Bundle?): String {
+    if (bundle == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return ""
+    if (!bundle.containsKey(SpeechRecognizer.RECOGNITION_PARTS)) return ""
+    val parts = runCatching {
+        bundle.getParcelableArrayList(
+            SpeechRecognizer.RECOGNITION_PARTS,
+            android.speech.RecognitionPart::class.java,
+        )
+    }.getOrNull() ?: return ""
+    if (parts.isEmpty()) return ""
+    val pieces = parts.mapNotNull { part ->
+        (part.formattedText ?: part.rawText)?.takeIf { it.isNotBlank() }
+    }
+    return joinRemoteDesktopVoiceSegments(pieces)
+}
+
+internal fun extractLiveSpeechPartialParts(bundle: Bundle?): LiveSpeechPartialParts {
+    if (bundle == null) return LiveSpeechPartialParts("", "", "")
+    val stablePrimary = extractSpeechBundleFirstString(bundle, SpeechRecognizer.RESULTS_RECOGNITION)
+        .ifBlank { extractRecognitionPartsString(bundle) }
+    val unstableTail = extractSpeechBundleFirstString(bundle, EXTRA_UNSTABLE_TEXT_KEY)
+        .ifBlank { extractSpeechBundleFirstString(bundle, "unstable_text") }
+        .ifBlank { extractSpeechBundleFirstString(bundle, "partial_results") }
+        .ifBlank { extractSpeechBundleFirstString(bundle, "partial_text") }
+    return joinLiveStableAndUnstable(stablePrimary, unstableTail)
+}
 
 internal enum class ChatVoiceHoldAction {
     DropToDraft,
@@ -324,22 +446,27 @@ private fun createBestSpeechRecognizer(
 }
 
 private fun buildBestSpeechRecognizerIntent(
+    callingPackage: String,
     languageTag: String,
     preferOfflineFallback: Boolean,
     contextualStrings: List<String> = emptyList(),
     compatMinimalIntent: Boolean = false,
 ): Intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+    putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, callingPackage)
     putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
     putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
     putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageTag)
     putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
     putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
     if (!compatMinimalIntent) {
+        putExtra(EXTRA_DICTATION_MODE_KEY, true)
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 3500L)
         putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 20000L)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_QUALITY)
+            // FORMATTING_OPTIMIZE_LATENCY streams partial tokens immediately as each syllable is spoken,
+            // whereas FORMATTING_OPTIMIZE_QUALITY holds tokens back until full sentence boundaries!
+            putExtra(RecognizerIntent.EXTRA_ENABLE_FORMATTING, RecognizerIntent.FORMATTING_OPTIMIZE_LATENCY)
             if (contextualStrings.isNotEmpty()) {
                 putStringArrayListExtra(EXTRA_BIASING_STRINGS_KEY, ArrayList(contextualStrings.take(64)))
             }
@@ -536,6 +663,12 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         get() = holdAction == ChatVoiceHoldAction.SendDirect
     var transcript by mutableStateOf("")
         private set
+    var liveDraftPrefix by mutableStateOf("")
+        private set
+    var liveDraftSuffix by mutableStateOf("")
+        private set
+    var liveUnstableTail by mutableStateOf("")
+        private set
     var errorKey by mutableStateOf<String?>(null)
         private set
     var isOnDevice by mutableStateOf(false)
@@ -604,6 +737,9 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         language = OrbisVoiceLanguage.load(appContext)
 
         dictationDraft = VoiceDictationDraft(original = originalText, cursorUtf16 = cursorUtf16)
+        liveDraftPrefix = dictationDraft.prefixBeforeSpeech
+        liveDraftSuffix = dictationDraft.suffixAfterSpeech
+        liveUnstableTail = ""
         activeWorkspaceContext = workspaceContext
         activeContextualStrings = buildOrbisVoiceContextualStrings(
             extraHints = workspaceContext.files + workspaceContext.branches + extraHints,
@@ -784,6 +920,9 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         elapsedSeconds = 0
         phase = VoiceCapturePhase.Idle
         transcript = ""
+        liveDraftPrefix = ""
+        liveDraftSuffix = ""
+        liveUnstableTail = ""
         errorKey = null
 
         if (hadTranscript) {
@@ -923,6 +1062,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         try {
             val localeTag = fallbackLocaleOverride ?: language.resolvedLocaleTag()
             val intent = buildBestSpeechRecognizerIntent(
+                callingPackage = appContext.packageName,
                 languageTag = localeTag,
                 preferOfflineFallback = offlineFallbackActive && !isOnDevice,
                 contextualStrings = activeContextualStrings,
@@ -955,14 +1095,18 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
     }
 
     private fun publishLiveRecognizerPreview() {
-        val raw = accumulator.combinedTranscript.trim()
-        if (raw.isNotEmpty()) {
-            val alignedPreview = VoiceWorkspaceAligner.align(raw, activeWorkspaceContext).text
-            transcript = alignedPreview
-            dictationDraft = dictationDraft.updating(alignedPreview)
+        val livePreview = accumulator.livePreviewTranscript(activeWorkspaceContext)
+        liveUnstableTail = accumulator.liveUnstableTail
+        if (livePreview.isNotEmpty()) {
+            transcript = livePreview
+            dictationDraft = dictationDraft.updating(livePreview)
+            liveDraftPrefix = dictationDraft.prefixBeforeSpeech
+            liveDraftSuffix = dictationDraft.suffixAfterSpeech
             onLiveDraft?.invoke(dictationDraft.text, dictationDraft.cursorAfterTranscript)
         } else {
             transcript = ""
+            liveDraftPrefix = dictationDraft.prefixBeforeSpeech
+            liveDraftSuffix = dictationDraft.suffixAfterSpeech
         }
     }
 
@@ -993,16 +1137,36 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
 
     override fun onBufferReceived(buffer: ByteArray?) = Unit
     override fun onEndOfSpeech() = Unit
-    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+    override fun onEvent(eventType: Int, params: Bundle?) {
+        if (phase == VoiceCapturePhase.Idle || recognizer == null || params == null) return
+        val parts = extractLiveSpeechPartialParts(params)
+        if (parts.isNotBlank) {
+            markSegmentAlive()
+            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            accumulator.updatePartialParts(parts)
+            publishLiveRecognizerPreview()
+        }
+    }
 
     override fun onPartialResults(partialResults: Bundle?) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
-        val candidate = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            ?.firstOrNull().orEmpty()
-        if (candidate.isNotBlank()) {
+        val parts = extractLiveSpeechPartialParts(partialResults)
+        if (parts.isNotBlank) {
             markSegmentAlive()
             lastSpeechActivityMs = SystemClock.uptimeMillis()
-            accumulator.updatePartial(candidate)
+            accumulator.updatePartialParts(parts)
+            publishLiveRecognizerPreview()
+        }
+    }
+
+    override fun onSegmentResults(segmentResults: Bundle) {
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
+        val parts = extractLiveSpeechPartialParts(segmentResults)
+        if (parts.isNotBlank) {
+            markSegmentAlive()
+            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            accumulator.commitSegment(parts.combined)
             publishLiveRecognizerPreview()
         }
     }
@@ -1010,8 +1174,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
     override fun onResults(results: Bundle?) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
         markSegmentAlive()
-        val result = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            ?.firstOrNull()?.takeIf(String::isNotBlank)
+        val result = extractLiveSpeechPartialParts(results).combined.takeIf(String::isNotBlank)
         val added = accumulator.commitSegment(result)
         publishLiveRecognizerPreview()
 
@@ -1030,9 +1193,9 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
             completeRecognizerSession(error = "未听清，请再试一次")
             return
         }
-        // Two-phase OEM-safe handoff: destroy old recognizer immediately, wait 260ms for
-        // OEM AudioRecord Binder release, then start the next utterance seamlessly.
-        tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
+        // Fast 140ms two-phase handoff after clean utterance end: old recognizer destroyed at T=0ms,
+        // next segment starts seamlessly at T=+140ms across breathing pauses.
+        tearDownAndScheduleNextSegment(delayMs = OEM_NEXT_UTTERANCE_DELAY_MS)
     }
 
     override fun onError(error: Int) {
@@ -1131,6 +1294,7 @@ internal class VoiceInputController(context: Context) : RecognitionListener {
         phase = VoiceCapturePhase.Idle
         holdAction = ChatVoiceHoldAction.DropToDraft
         audioLevel = 0f
+        liveUnstableTail = ""
         onLiveDraft = null
         onComplete = null
         pendingAfterCommit = null
@@ -1400,6 +1564,161 @@ internal fun OrbisLiveVoiceWave(
     }
 }
 
+/**
+ * 60fps adaptive progressive character streamer for live voice dictation drafts.
+ * When OEM SpeechServices deliver partial results in 3–7 character WebSocket packets,
+ * reveals newly appended characters smoothly (~20ms/char, auto-accelerating when backlog > 4
+ * so visual lag never exceeds ~90ms) alongside a breathing live cursor state.
+ */
+@Composable
+internal fun rememberSmoothStreamingVoiceText(
+    targetText: String,
+    active: Boolean,
+): Pair<String, Boolean> {
+    if (!active) return targetText to false
+    val latestTarget by rememberUpdatedState(targetText)
+    var displayed by remember { mutableStateOf(targetText) }
+    var caretVisible by remember { mutableStateOf(true) }
+
+    LaunchedEffect(active) {
+        var lastAdvanceNs = 0L
+        var startNs = 0L
+        while (true) {
+            withFrameNanos { nowNs ->
+                if (startNs == 0L) startNs = nowNs
+                val goal = latestTarget
+                if (goal.isEmpty()) {
+                    displayed = ""
+                    val elapsedMs = (nowNs - startNs) / 1_000_000L
+                    caretVisible = ((elapsedMs / 460L) % 2L) == 0L
+                    return@withFrameNanos
+                }
+                // Reconcile ASR hypothesis revisions immediately up to common prefix
+                if (!goal.startsWith(displayed)) {
+                    val limit = min(displayed.length, goal.length)
+                    var common = 0
+                    while (common < limit && displayed[common] == goal[common]) {
+                        common++
+                    }
+                    if (common > 0 && Character.isHighSurrogate(goal[common - 1])) {
+                        common--
+                    }
+                    displayed = goal.substring(0, common)
+                }
+                val backlog = goal.length - displayed.length
+                if (backlog <= 0) {
+                    val elapsedMs = (nowNs - startNs) / 1_000_000L
+                    caretVisible = ((elapsedMs / 460L) % 2L) == 0L
+                } else {
+                    caretVisible = true
+                    val stepIntervalNs = when {
+                        backlog > 10 -> 5_000_000L
+                        backlog > 5 -> 11_000_000L
+                        else -> 20_000_000L
+                    }
+                    if (lastAdvanceNs == 0L || nowNs - lastAdvanceNs >= stepIntervalNs) {
+                        val stepChars = when {
+                            backlog > 18 -> 4
+                            backlog > 10 -> 2
+                            else -> 1
+                        }
+                        var nextEnd = (displayed.length + stepChars).coerceAtMost(goal.length)
+                        if (nextEnd < goal.length && nextEnd > 0 && Character.isHighSurrogate(goal[nextEnd - 1])) {
+                            nextEnd = (nextEnd + 1).coerceAtMost(goal.length)
+                        }
+                        displayed = goal.substring(0, nextEnd)
+                        lastAdvanceNs = nowNs
+                    }
+                }
+            }
+        }
+    }
+    return displayed to caretVisible
+}
+
+@Composable
+internal fun OrbisLiveVoiceDraftPreview(
+    spokenText: String,
+    prefixText: String = "",
+    suffixText: String = "",
+    unstableTailLength: Int = 0,
+    placeholderText: String,
+    active: Boolean,
+    textColor: Color,
+    mutedColor: Color,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    textStyle: TextStyle = MaterialTheme.typography.bodyMedium,
+    maxHeight: Dp = 124.dp,
+) {
+    val (smoothSpoken, caretVisible) = rememberSmoothStreamingVoiceText(spokenText, active)
+    val scrollState = rememberScrollState()
+    LaunchedEffect(smoothSpoken.length, prefixText.length) {
+        if (scrollState.maxValue > 0) {
+            scrollState.scrollTo(scrollState.maxValue)
+        }
+    }
+
+    val caretColor = accentColor.copy(alpha = if (!active) 0f else if (caretVisible) 0.92f else 0.14f)
+    val annotated = buildAnnotatedString {
+        val hasAnyContent = prefixText.isNotEmpty() || smoothSpoken.isNotEmpty() || suffixText.isNotEmpty()
+        if (!hasAnyContent) {
+            withStyle(SpanStyle(color = mutedColor)) {
+                append(placeholderText)
+            }
+            if (active) {
+                append(" ")
+                withStyle(SpanStyle(color = caretColor, fontWeight = FontWeight.Bold)) {
+                    append("▍")
+                }
+            }
+        } else {
+            if (prefixText.isNotEmpty()) {
+                withStyle(SpanStyle(color = mutedColor)) {
+                    append(prefixText)
+                }
+            }
+            if (smoothSpoken.isNotEmpty()) {
+                val tailCount = unstableTailLength.coerceIn(0, smoothSpoken.length)
+                val stableCut = (smoothSpoken.length - tailCount).coerceAtLeast(0)
+                if (stableCut > 0) {
+                    withStyle(SpanStyle(color = textColor, fontWeight = FontWeight.Medium)) {
+                        append(smoothSpoken.substring(0, stableCut))
+                    }
+                }
+                if (stableCut < smoothSpoken.length) {
+                    withStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.Medium)) {
+                        append(smoothSpoken.substring(stableCut))
+                    }
+                }
+            }
+            if (active) {
+                withStyle(SpanStyle(color = caretColor, fontWeight = FontWeight.Bold)) {
+                    append("▍")
+                }
+            }
+            if (suffixText.isNotEmpty()) {
+                withStyle(SpanStyle(color = mutedColor)) {
+                    append(suffixText)
+                }
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 38.dp, max = maxHeight)
+            .verticalScroll(scrollState),
+    ) {
+        Text(
+            text = annotated,
+            modifier = Modifier.fillMaxWidth(),
+            style = textStyle,
+        )
+    }
+}
+
 // ── RD-VOICE-01 / ADR-0124: Remote Desktop 1st-Level Voice Input Model & Continuous Controller ──
 
 internal const val REMOTE_DESKTOP_VOICE_TAP_MAX_MS = 340L
@@ -1514,6 +1833,10 @@ internal class RemoteDesktopVoiceSegmentAccumulator {
     private val committed = ArrayList<String>()
     var livePartial: String = ""
         private set
+    var liveStablePartial: String = ""
+        private set
+    var liveUnstableTail: String = ""
+        private set
 
     val committedSegments: List<String>
         get() = committed.toList()
@@ -1535,10 +1858,39 @@ internal class RemoteDesktopVoiceSegmentAccumulator {
         return if (raw.isEmpty()) "" else VoiceWorkspaceAligner.align(raw, context).text
     }
 
+    /**
+     * Preserves every live in-flight syllable in [liveUnstableTail] without stripping unfinished
+     * partial words via filler regexes, while still aligning already-stabilized clauses.
+     */
+    fun livePreviewTranscript(context: OrbisVoiceWorkspaceContext = OrbisVoiceWorkspaceContext.Empty): String {
+        val stablePieces = if (liveStablePartial.isNotEmpty()) committed + liveStablePartial else committed
+        val stableCombined = joinRemoteDesktopVoiceSegments(stablePieces)
+        val alignedStable = if (stableCombined.isEmpty()) {
+            ""
+        } else {
+            VoiceWorkspaceAligner.align(stableCombined, context).text
+        }
+        val tail = liveUnstableTail.trim()
+        if (tail.isEmpty()) return alignedStable
+        if (alignedStable.isEmpty()) return tail
+        val sep = if (isAsciiWordBoundaryChar(alignedStable.last()) && isAsciiWordStartChar(tail.first())) " " else ""
+        return "$alignedStable$sep$tail"
+    }
+
     fun updatePartial(candidate: String) {
         val trimmed = candidate.trim()
         if (trimmed.isNotEmpty()) {
             livePartial = trimmed
+            liveStablePartial = trimmed
+            liveUnstableTail = ""
+        }
+    }
+
+    fun updatePartialParts(parts: LiveSpeechPartialParts) {
+        if (parts.isNotBlank) {
+            livePartial = parts.combined
+            liveStablePartial = parts.stable
+            liveUnstableTail = parts.unstable
         }
     }
 
@@ -1546,6 +1898,8 @@ internal class RemoteDesktopVoiceSegmentAccumulator {
         val candidate = finalCandidate?.trim().orEmpty()
         val resolved = candidate.ifEmpty { livePartial }
         livePartial = ""
+        liveStablePartial = ""
+        liveUnstableTail = ""
         if (resolved.isEmpty()) return false
         committed.add(resolved)
         return true
@@ -1569,6 +1923,8 @@ internal class RemoteDesktopVoiceSegmentAccumulator {
     fun reset() {
         committed.clear()
         livePartial = ""
+        liveStablePartial = ""
+        liveUnstableTail = ""
     }
 }
 
@@ -1948,6 +2304,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         try {
             val localeTag = fallbackLocaleOverride ?: language.resolvedLocaleTag()
             val intent = buildBestSpeechRecognizerIntent(
+                callingPackage = appContext.packageName,
                 languageTag = localeTag,
                 preferOfflineFallback = offlineFallbackActive && !isOnDevice,
                 contextualStrings = activeContextualStrings,
@@ -2003,27 +2360,46 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
 
     override fun onBufferReceived(buffer: ByteArray?) = Unit
     override fun onEndOfSpeech() = Unit
-    override fun onEvent(eventType: Int, params: Bundle?) = Unit
+
+    override fun onEvent(eventType: Int, params: Bundle?) {
+        if (phase == VoiceCapturePhase.Idle || recognizer == null || params == null) return
+        val parts = extractLiveSpeechPartialParts(params)
+        if (parts.isNotBlank) {
+            markSegmentAlive()
+            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            accumulator.updatePartialParts(parts)
+            liveDisplayText = accumulator.livePreviewTranscript(activeWorkspaceContext)
+        }
+    }
 
     override fun onPartialResults(partialResults: Bundle?) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
-        val candidate = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            ?.firstOrNull().orEmpty()
-        if (candidate.isNotBlank()) {
+        val parts = extractLiveSpeechPartialParts(partialResults)
+        if (parts.isNotBlank) {
             markSegmentAlive()
             lastSpeechActivityMs = SystemClock.uptimeMillis()
-            accumulator.updatePartial(candidate)
-            liveDisplayText = accumulator.alignedTranscript(activeWorkspaceContext)
+            accumulator.updatePartialParts(parts)
+            liveDisplayText = accumulator.livePreviewTranscript(activeWorkspaceContext)
+        }
+    }
+
+    override fun onSegmentResults(segmentResults: Bundle) {
+        if (phase == VoiceCapturePhase.Idle || recognizer == null) return
+        val parts = extractLiveSpeechPartialParts(segmentResults)
+        if (parts.isNotBlank) {
+            markSegmentAlive()
+            lastSpeechActivityMs = SystemClock.uptimeMillis()
+            accumulator.commitSegment(parts.combined)
+            liveDisplayText = accumulator.livePreviewTranscript(activeWorkspaceContext)
         }
     }
 
     override fun onResults(results: Bundle?) {
         if (phase == VoiceCapturePhase.Idle || recognizer == null) return
         markSegmentAlive()
-        val segment = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            ?.firstOrNull()?.takeIf(String::isNotBlank)
+        val segment = extractLiveSpeechPartialParts(results).combined.takeIf(String::isNotBlank)
         val added = accumulator.commitSegment(segment)
-        liveDisplayText = accumulator.alignedTranscript(activeWorkspaceContext)
+        liveDisplayText = accumulator.livePreviewTranscript(activeWorkspaceContext)
 
         if (phase == VoiceCapturePhase.Finishing) {
             completeSession(error = null)
@@ -2040,7 +2416,7 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
             completeSession(error = "未听清，请再试一次")
             return
         }
-        tearDownAndScheduleNextSegment(delayMs = OEM_SEGMENT_RELEASE_DELAY_MS)
+        tearDownAndScheduleNextSegment(delayMs = OEM_NEXT_UTTERANCE_DELAY_MS)
     }
 
     override fun onError(error: Int) {

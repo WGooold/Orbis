@@ -1168,6 +1168,7 @@ internal object LocalizationCatalog {
         "定时触发" to "Scheduled",
         "定期巡看工作树测试与卡住的任务" to "Periodically checks worktree tests and stalled tasks",
         "定期检查工作树测试与停滞任务" to "Periodically check worktree tests and stalled tasks",
+        "实时草稿" to "Live Draft",
         "实现" to "Implementer",
         "审批处理者：未知。" to "Approval reviewer: unknown.",
         "审批处理者：未知（{0}）。" to "Approval reviewer: unknown ({0}).",
@@ -1240,9 +1241,9 @@ internal object LocalizationCatalog {
         "局域网发送队列已满" to "LAN send queue is full",
         "局域网密钥未建立" to "LAN key is not established",
         "局域网握手尚未完成" to "LAN handshake is incomplete",
-        "局域网握手状态无效" to "Invalid LAN handshake state",
     )
     private fun part8(): Map<String, String> = mapOf(
+        "局域网握手状态无效" to "Invalid LAN handshake state",
         "局域网连接已关闭" to "LAN connection closed",
         "展开" to "Expand",
         "展开交互" to "Expand interaction",
@@ -1392,9 +1393,9 @@ internal object LocalizationCatalog {
         "已有会话需要重新打开。" to "Existing sessions must be reopened.",
         "已有导入正在进行，请稍后重试" to "An import is in progress. Try again shortly.",
         "已核对" to "Checked",
-        "已派发任务" to "Dispatched tasks",
     )
     private fun part9(): Map<String, String> = mapOf(
+        "已派发任务" to "Dispatched tasks",
         "已淘汰 " to "Evicted ",
         "已添加到此 Bot 的负责目录" to "Folder assigned to this Bot",
         "已清空较早内容，当前只保留最近读取的 2 MiB。" to "Earlier content cleared. Only the most recent 2 MiB is kept.",
@@ -1544,9 +1545,9 @@ internal object LocalizationCatalog {
         "待发送的消息过多，请稍后重试。" to "Too many pending messages. Try again shortly.",
         "待同步" to "Out of sync",
         "待启动" to "Ready to start",
-        "待命" to "Standby",
     )
     private fun part10(): Map<String, String> = mapOf(
+        "待命" to "Standby",
         "待处理 {0} 项" to "{0} pending",
         "待处理 {0} 项，{1}" to "{0} pending, {1}",
         "待导入" to "Import inbox",
@@ -1696,9 +1697,9 @@ internal object LocalizationCatalog {
         "插入当前任务" to "Interrupt current task",
         "握手响应格式无效" to "Invalid handshake response format",
         "握手尚未完成" to "Handshake is incomplete",
-        "握手尚未完成，收到 bin" to "Received bin before handshake completed",
     )
     private fun part11(): Map<String, String> = mapOf(
+        "握手尚未完成，收到 bin" to "Received bin before handshake completed",
         "握手尚未完成，收到 data" to "Received data before handshake completed",
         "握手尚未完成，收到 ping" to "Received ping before handshake completed",
         "握手认证失败" to "Handshake authentication failed",
@@ -1848,9 +1849,9 @@ internal object LocalizationCatalog {
         "无法创建导出文件。" to "Could not create the export file.",
         "无法创建手机下载文件" to "Could not create the download file on the phone",
         "无法发送测试请求" to "Unable to send test request",
-        "无法启动相机，可返回粘贴配对内容。" to "Could not start the camera. Go back to paste the pairing data.",
     )
     private fun part12(): Map<String, String> = mapOf(
+        "无法启动相机，可返回粘贴配对内容。" to "Could not start the camera. Go back to paste the pairing data.",
         "无法定位目标路径" to "Cannot locate path",
         "无法打开网页，请在电脑端完成操作。" to "Could not open the webpage. Complete this action on the computer.",
         "无法打开链接，请重试" to "Could not open the link. Try again.",
@@ -2000,9 +2001,9 @@ internal object LocalizationCatalog {
         "未选择" to "Not selected",
         "未选择电脑" to "No computer selected",
         "未配对" to "Not paired",
-        "未配置" to "Not configured",
     )
     private fun part13(): Map<String, String> = mapOf(
+        "未配置" to "Not configured",
         "未配置模型，工作台与审批功能仍可正常使用" to "No model configured; workbench and approvals remain available",
         "未预先允许的操作直接拒绝" to "Operations without prior permission are rejected directly",
         "本地 Session 读取失败：{0}" to "Local session read failed: {0}",
@@ -2152,9 +2153,9 @@ internal object LocalizationCatalog {
         "正在上传 {0}" to "Uploading {0}",
         "正在上传 {0}/{1}" to "Uploading {0}/{1}",
         "正在下载" to "Downloading",
-        "正在下载 {0}/{1}" to "Downloading {0}/{1}",
     )
     private fun part14(): Map<String, String> = mapOf(
+        "正在下载 {0}/{1}" to "Downloading {0}/{1}",
         "正在下载更新…" to "Downloading update…",
         "正在下载更新（{0}%）" to "Downloading update ({0}%)",
         "正在使用" to "In use",
@@ -2197,6 +2198,7 @@ internal object LocalizationCatalog {
         "正在工作树施工" to "Working in isolated worktree",
         "正在应用，等待电脑确认…" to "Applying. Waiting for the computer to confirm…",
         "正在建立安全通道" to "Establishing secure connection",
+        "正在录音，松手后转写…" to "Recording, release to transcribe…",
         "正在思考" to "Thinking",
         "正在打包导出…" to "Preparing export…",
         "正在打开安装程序…" to "Opening installer…",
@@ -2219,6 +2221,7 @@ internal object LocalizationCatalog {
         "正在聆听 · 系统识别，不会自动发送" to "Listening · system recognition; nothing sends automatically",
         "正在聆听 · 结束后可编辑，不会自动发送" to "Listening · edit the text before sending; nothing sends automatically",
         "正在聆听，请直接说话…" to "Listening, speak now…",
+        "正在聆听，边说边出字…" to "Listening, streaming live…",
         "正在请求文件" to "Requesting file",
         "正在读取" to "Loading",
         "正在读取 Agent" to "Loading Agents",
@@ -2302,11 +2305,11 @@ internal object LocalizationCatalog {
         "没有文本差异" to "No text diff",
         "没有更早的历史" to "No earlier history",
         "没有记录" to "No records",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "没有记录（有缺口）" to "No records (has gaps)",
         "没有选中的历史窗口" to "No history window selected",
         "没读全" to "Partially loaded",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "沿右侧指针向外拉动" to "Pull the right-side pointer outward",
         "沿右侧指针向外拉动并松手以{0}" to "Pull the right-side pointer outward and release to {0}",
         "沿指针外拉以{0}" to "Pull the pointer outward to {0}",
@@ -2454,11 +2457,11 @@ internal object LocalizationCatalog {
         "电脑端已结束此交互" to "The computer ended this interaction",
         "电脑端执行失败" to "Execution failed on computer",
         "电脑端拒绝了请求（{0}）" to "Computer rejected the request ({0})",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "电脑端拒绝了请求（{0}）：{1}" to "Computer rejected the request ({0}): {1}",
         "电脑端拒绝了请求，但没有说明原因" to "Computer rejected the request without a reason",
         "电脑端拒绝了这条消息" to "Computer rejected this message",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "电脑端文件不可用" to "File unavailable on computer",
         "电脑端文件不存在或已被删除" to "File on the computer is missing or deleted",
         "电脑端文件大小无效" to "Invalid file size on computer",
@@ -2606,11 +2609,11 @@ internal object LocalizationCatalog {
         "等待拍板" to "Awaiting decision",
         "等待接入" to "Waiting for Agent",
         "等待更多输出" to "Waiting for more output",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "等待电脑确认已超过 75 秒，权限设置尚未确认；请检查当前权限后再决定是否重试" to "No confirmation after 75 seconds. Permissions remain unconfirmed. Check current permissions before retrying.",
         "等待电脑端交互" to "Waiting for computer interaction",
         "等待电脑端处理" to "Action needed on computer",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "等待电脑端处理，请检查 Claude Code 终端" to "Action needed on your computer. Check the Claude Code terminal.",
         "等待电脑连接" to "Waiting for the computer to connect",
         "等待电脑连接 · 上次同步 {0}" to "Waiting for computer · Last synced {0}",
@@ -2758,11 +2761,11 @@ internal object LocalizationCatalog {
         "记录" to "Record",
         "记录不完整" to "Incomplete capture",
         "记录不是对象" to "Record is not an object",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "记录缺少字段" to "Record is missing fields",
         "记录范围" to "Capture scope",
         "记录范围未确认" to "Record range unconfirmed",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "记录读取未发送，请连接电脑后重试" to "The records request was not sent. Connect to your computer and try again.",
         "记录读取未发送，请重新连接" to "Record request was not sent. Reconnect.",
         "记录读取超时，请重试" to "Record read timed out. Try again.",
@@ -2910,11 +2913,11 @@ internal object LocalizationCatalog {
         "轻点暂停" to "Tap to pause",
         "轻点查询当前订阅剩余配额" to "Tap to check remaining subscription quota",
         "轻点继续" to "Tap to resume",
+    )
+    private fun part19(): Map<String, String> = mapOf(
         "轻点翻面查看" to "Tap to flip",
         "轻点选择" to "Tap to select",
         "轻点重试" to "Tap to retry",
-    )
-    private fun part19(): Map<String, String> = mapOf(
         "载入更多文件" to "Load more files",
         "较早内容已清空" to "Earlier content cleared",
         "辅助子进程" to "Helper Processes",
@@ -3062,11 +3065,11 @@ internal object LocalizationCatalog {
         "选手" to "Contestant",
         "选择" to "Select",
         "选择 Codex 终端版或桌面版" to "Choose Codex terminal or desktop",
+    )
+    private fun part20(): Map<String, String> = mapOf(
         "选择下载" to "Select downloads",
         "选择会话" to "Select sessions",
         "选择供应商" to "Select provider",
-    )
-    private fun part20(): Map<String, String> = mapOf(
         "选择协作阵型" to "Choose formation",
         "选择卡片" to "Select cards",
         "选择发送目标" to "Choose destination",
@@ -3214,11 +3217,11 @@ internal object LocalizationCatalog {
         "预览请求未送达。" to "Preview request was not delivered.",
         "预览读取超时，请重试。" to "Preview read timed out. Try again.",
         "频道仅 @Bot 触发" to "Require @Bot mention in channels",
+    )
+    private fun part21(): Map<String, String> = mapOf(
         "飞书 / Lark" to "Feishu / Lark",
         "飞书邮箱" to "Feishu Mail",
         "驱动底座" to "Engine",
-    )
-    private fun part21(): Map<String, String> = mapOf(
         "驱动引擎" to "Agent engine",
         "驳回" to "Reject",
         "高画质" to "High quality",

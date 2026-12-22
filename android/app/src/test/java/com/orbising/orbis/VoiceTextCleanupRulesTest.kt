@@ -62,6 +62,35 @@ class VoiceTextCleanupRulesTest {
         assertEquals(RemoteDesktopVoiceCommitIntent.Inject, resolveRemoteDesktopHoldBarIntent(0f, 0f))
         assertEquals(RemoteDesktopVoiceCommitIntent.Cancel, resolveRemoteDesktopHoldBarIntent(-50f, 0f))
         assertEquals(RemoteDesktopVoiceCommitIntent.InjectAndEnter, resolveRemoteDesktopHoldBarIntent(50f, 0f))
+
+        // Live character-by-character partial extraction (RESULTS_RECOGNITION + UNSTABLE_TEXT):
+        val onlyUnstable = joinLiveStableAndUnstable("", "实时显示")
+        assertEquals("", onlyUnstable.stable)
+        assertEquals("实时显示", onlyUnstable.unstable)
+        assertEquals("实时显示", onlyUnstable.combined)
+
+        val splitClause = joinLiveStableAndUnstable("实时显示草稿，", "边说边出字")
+        assertEquals("实时显示草稿，", splitClause.stable)
+        assertEquals("边说边出字", splitClause.unstable)
+        assertEquals("实时显示草稿，边说边出字", splitClause.combined)
+
+        // Deduplicates OEMs that repeat cumulative prefix inside UNSTABLE_TEXT or RESULTS_RECOGNITION:
+        val cumulativeUnstable = joinLiveStableAndUnstable("实时显示", "实时显示草稿")
+        assertEquals("实时显示", cumulativeUnstable.stable)
+        assertEquals("草稿", cumulativeUnstable.unstable)
+        assertEquals("实时显示草稿", cumulativeUnstable.combined)
+
+        val cumulativeStable = joinLiveStableAndUnstable("实时显示草稿", "草稿")
+        assertEquals("实时显示草稿", cumulativeStable.stable)
+        assertEquals("", cumulativeStable.unstable)
+        assertEquals("实时显示草稿", cumulativeStable.combined)
+
+        val acc = RemoteDesktopVoiceSegmentAccumulator()
+        acc.updatePartialParts(joinLiveStableAndUnstable("", "嗯"))
+        // Unfinished live syllable "嗯" is NOT prematurely stripped before speech settles:
+        assertEquals("嗯", acc.livePreviewTranscript())
+        acc.updatePartialParts(joinLiveStableAndUnstable("嗯，帮我看看", "MainAct"))
+        assertEquals("帮我看看MainAct", acc.livePreviewTranscript())
     }
 
     @Test fun voiceLanguageDefaultsToChineseAndContextualHintsExtractWorkspaceIdentifiers() {

@@ -2730,7 +2730,6 @@ internal fun ChatScreen(
             onLiveDraft = { liveDraft, liveCursor ->
                 if (model.state.value.hostId == expectedHost && model.state.value.selectedRuntimeId == runtimeId && ownsCurrentComposer()) {
                     setComposerInput(liveDraft, liveCursor)
-                    model.saveDraft(runtimeId, liveDraft)
                 }
             },
             onComplete = { outcome, finalDraft, finalCursor, rawDraft ->
@@ -3592,18 +3591,77 @@ internal fun ChatScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 if (isListening) {
-                                    val liveSpeech = voiceInput.transcript.trim()
-                                    Text(
-                                        text = if (liveSpeech.isNotEmpty()) liveSpeech else L10n.tr("正在聆听，请直接说话…"),
+                                    Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontWeight = if (liveSpeech.isNotEmpty()) FontWeight.Medium else FontWeight.Normal,
-                                        ),
-                                        color = if (liveSpeech.isNotEmpty()) MaterialTheme.colorScheme.onSurface
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 4,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(waveColor),
+                                            )
+                                            Text(
+                                                text = L10n.tr("实时草稿"),
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = waveColor,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            if (!voiceInput.usingCloudVoice) {
+                                                Text(
+                                                    text = voiceInput.language.badge,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(MaterialTheme.colorScheme.surface)
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                            Text(
+                                                text = timerText,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                            )
+                                        }
+                                    }
+
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.88f))
+                                            .border(0.8.dp, voicePalette.hairline, RoundedCornerShape(14.dp))
+                                            .padding(horizontal = 12.dp, vertical = 9.dp)
+                                            .testTag("chat-voice-live-draft"),
+                                    ) {
+                                        OrbisLiveVoiceDraftPreview(
+                                            spokenText = voiceInput.transcript,
+                                            prefixText = voiceInput.liveDraftPrefix,
+                                            suffixText = voiceInput.liveDraftSuffix,
+                                            unstableTailLength = voiceInput.liveUnstableTail.length,
+                                            placeholderText = L10n.tr(
+                                                if (voiceInput.usingCloudVoice) "正在录音，松手后转写…"
+                                                else "正在聆听，边说边出字…",
+                                            ),
+                                            active = true,
+                                            textColor = MaterialTheme.colorScheme.onSurface,
+                                            mutedColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            accentColor = waveColor,
+                                        )
+                                    }
                                 }
 
                                 if (isHoldMode) {
@@ -3617,14 +3675,7 @@ internal fun ChatScreen(
                                             color = waveColor,
                                             active = true,
                                             barCount = 20,
-                                            height = 28.dp,
-                                        )
-                                        Spacer(Modifier.width(10.dp))
-                                        Text(
-                                            text = timerText,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
+                                            height = 26.dp,
                                         )
                                     }
 
