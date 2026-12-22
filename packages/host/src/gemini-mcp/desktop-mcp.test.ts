@@ -40,6 +40,7 @@ import {
   RemoteDesktopManager,
   type RemoteDesktopControlStatus,
 } from "../remote-desktop-manager.js";
+import { parseFreefallCommands } from "../desktop-mcp-runtime.js";
 import { LocalGeminiMcpServer } from "./http-handler.js";
 import { executeLocalMcpTool, MCP_TOOL_DEFINITIONS } from "./mcp-tools.js";
 
@@ -1094,6 +1095,39 @@ describe("Desktop Control MCP Tools (Gemini MCP & Orbis Bot Foreman MCP)", () =>
       background: true,
       via: "ax-press",
       element_id: "e1",
+    });
+
+    // 6. Real-world LLM ergonomics: condition-less delay wait, explicit px vs @norm coordinates, and launch_app window resolution
+    const delayWait = await executeLocalMcpTool(
+      "desktop_wait",
+      { seconds: 0.03 },
+      { desktopControl: desktop },
+    );
+    expect(delayWait.isError).toBeUndefined();
+    expect(JSON.parse((delayWait.content[0] as { type: "text"; text: string }).text)).toMatchObject({
+      ok: true,
+      condition: "delay",
+      matched: true,
+      timed_out: false,
+    });
+
+    const coordSteps = parseFreefallCommands(["click @480,220", "click px 350 230", "click 350px 230px"]);
+    expect(coordSteps).toEqual([
+      { type: "mouse", action: "click", button: "left", norm_x: 480, norm_y: 220 },
+      { type: "mouse", action: "click", button: "left", x: 350, y: 230 },
+      { type: "mouse", action: "click", button: "left", x: 350, y: 230 },
+    ]);
+
+    const launched = await executeLocalMcpTool(
+      "desktop_windows",
+      { action: "launch_app", app: "Terminal.app" },
+      { desktopControl: desktop },
+    );
+    expect(launched.isError).toBeUndefined();
+    expect(JSON.parse((launched.content[0] as { type: "text"; text: string }).text)).toMatchObject({
+      ok: true,
+      action: "launch_app",
+      window: { appName: "Terminal" },
     });
   });
 });

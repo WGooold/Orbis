@@ -349,8 +349,10 @@ describe("Local Agent Desktop Control MCP (stdio + loopback HTTP + ExtensionMana
     const codexDir = join(homeDir, ".codex");
     const claudeDir = join(homeDir, ".claude");
     const claudeMcpPath = join(homeDir, ".claude.json");
+    const piDir = join(homeDir, ".pi", "agent");
     await mkdir(codexDir, { recursive: true });
     await mkdir(claudeDir, { recursive: true });
+    await mkdir(piDir, { recursive: true });
 
     const winShim = await materializeLocalDesktopMcpShim({
       stateDir,
@@ -373,9 +375,9 @@ describe("Local Agent Desktop Control MCP (stdio + loopback HTTP + ExtensionMana
     const res = await ensureLocalDesktopMcpInExtensions({
       stateDir,
       extensions,
-      enabledTargets: { codex: true, claude: true },
+      enabledTargets: { codex: true, claude: true, pi: true },
     });
-    expect(res.appliedTargets).toEqual(expect.arrayContaining(["codex", "claude"]));
+    expect(res.appliedTargets).toEqual(expect.arrayContaining(["codex", "claude", "pi"]));
 
     const codexToml = await readFile(join(codexDir, "config.toml"), "utf8");
     expect(codexToml).toContain("[mcp_servers.orbis-desktop]");
@@ -384,8 +386,16 @@ describe("Local Agent Desktop Control MCP (stdio + loopback HTTP + ExtensionMana
     const claudeJson = JSON.parse(await readFile(claudeMcpPath, "utf8"));
     expect(claudeJson.mcpServers[LOCAL_DESKTOP_MCP_SERVER_ID].command).toBe(res.shimPath);
 
+    const piJson = JSON.parse(await readFile(join(piDir, "mcp.json"), "utf8"));
+    expect(piJson.mcpServers[LOCAL_DESKTOP_MCP_SERVER_ID]).toMatchObject({
+      command: res.shimPath,
+      enabled: true,
+      exposure: "direct",
+    });
+
     const snippets = formatLocalDesktopMcpConfigSnippets(res.shimPath);
     expect(snippets.claudeCliCommand).toContain("claude mcp add --transport stdio");
     expect(snippets.codexCliCommand).toContain("codex mcp add orbis-desktop");
+    expect(snippets.piCliCommand).toContain("pi mcp add --exposure direct orbis-desktop");
   });
 });

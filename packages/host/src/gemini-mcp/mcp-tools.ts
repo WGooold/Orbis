@@ -555,6 +555,10 @@ export const MCP_TOOL_DEFINITIONS = [
         url: { type: "string", description: "HTTP or HTTPS URL to open when action='open_url'" },
         app: { type: "string", description: "Application name, bundle ID, or executable path when action='launch_app'" },
         background: { type: "boolean", description: "Launch application in background without stealing foreground focus" },
+        wait_for_window: {
+          type: "boolean",
+          description: "Wait briefly (~1.5s max) for the newly launched/reused window to appear and return its window metadata inline (default true)",
+        },
       },
       required: ["action"],
     },
@@ -651,7 +655,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: "desktop_wait",
     description:
-      "Wait for a desktop region to visually change ('changed') or finish animating ('stable'), or wait for a native UI element/window matching text/role to appear ('ui_present') or disappear ('ui_absent'), returning a fresh screenshot on completion.",
+      "Wait for a desktop region to visually change ('changed') or finish animating ('stable'), wait for a native UI element/window matching text/role to appear ('ui_present') or disappear ('ui_absent'), or pause for a fixed delay ('delay' / duration_ms / seconds), optionally returning a fresh screenshot on completion.",
     annotations: {
       title: "Wait for Desktop Visual or UI State",
       readOnlyHint: true,
@@ -664,9 +668,11 @@ export const MCP_TOOL_DEFINITIONS = [
       properties: {
         condition: {
           type: "string",
-          enum: ["changed", "stable", "ui_present", "ui_absent"],
-          description: "Visual or UI condition to wait for",
+          enum: ["changed", "stable", "ui_present", "ui_absent", "delay"],
+          description: "Visual/UI condition to wait for, or 'delay' (optional when duration_ms or seconds is passed)",
         },
+        duration_ms: { type: "number", description: "Fixed delay in ms when condition is 'delay' or omitted (0-25000)" },
+        seconds: { type: "number", description: "Fixed delay in seconds when condition is 'delay' or omitted (0-25)" },
         display_id: { type: "string" },
         observation_id: { type: "string", description: "Optional baseline observation_id from desktop_screenshot" },
         region: {
@@ -688,7 +694,6 @@ export const MCP_TOOL_DEFINITIONS = [
         pid: { type: "number" },
         include_screenshot: { type: "boolean", description: "Include fresh screenshot image block (default true for visual waits)" },
       },
-      required: ["condition"],
     },
   },
   {
@@ -711,7 +716,7 @@ export const MCP_TOOL_DEFINITIONS = [
           maxItems: 24,
           items: { type: "string" },
           description:
-            "Freefall-style compact command lines or instant phrases: e.g. 'click #e1', 'type #e2 \"search\"', 'set #e2 \"val\"', 'press Enter', 'press cmd+k', 'click 480 220', 'scroll down 3', 'page down', 'next tab', 'zoom in', 'open \"Safari\"', 'point #e1 \"Click here\"', 'wait 250'",
+            "Freefall-style compact command lines or instant phrases: e.g. 'click #e1', 'set #e2 \"val\"', 'type #e2 \"search\"', 'press Enter', 'press cmd+k', 'click @480,220' (or 'click 480 220' normalized [0..1000]), 'click px 350 230' (logical pixels), 'scroll down 3', 'page down', 'next tab', 'zoom in', 'open \"Safari\"', 'point #e1 \"Click here\"', 'wait 250'",
         },
         steps: {
           type: "array",
@@ -2197,8 +2202,11 @@ export async function executeLocalMcpTool(
       if (!desktop.mcpWait) {
         throw new Error("desktop_wait is not available on this Host desktop controller");
       }
-      if (typeof args.condition !== "string") {
-        throw new Error("desktop_wait requires a condition");
+      if (
+        args.condition !== undefined &&
+        typeof args.condition !== "string"
+      ) {
+        throw new Error("desktop_wait condition must be a string");
       }
       const waited = await desktop.mcpWait(args as unknown as DesktopMcpWaitArgs, context.signal);
       if (waited.imageBase64 && waited.mimeType) {

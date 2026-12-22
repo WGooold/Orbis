@@ -694,6 +694,7 @@ export interface DesktopMcpWindowsArgs {
   url?: string;
   app?: string;
   background?: boolean;
+  wait_for_window?: boolean;
 }
 
 export interface DesktopMcpInspectArgs {
@@ -743,7 +744,9 @@ export interface DesktopMcpAnnotateArgs {
 }
 
 export interface DesktopMcpWaitArgs {
-  condition: "changed" | "stable" | "ui_present" | "ui_absent";
+  condition?: "changed" | "stable" | "ui_present" | "ui_absent" | "delay";
+  duration_ms?: number;
+  seconds?: number;
   display_id?: string;
   observation_id?: string;
   region?: DesktopHelperScreenshotRegion;
@@ -761,7 +764,7 @@ export interface DesktopMcpWaitOutput {
   matched: boolean;
   timedOut: boolean;
   elapsedMs: number;
-  condition: DesktopMcpWaitArgs["condition"];
+  condition: NonNullable<DesktopMcpWaitArgs["condition"]>;
   imageBase64?: string;
   mimeType?: "image/jpeg" | "image/png";
   metadata: Record<string, unknown>;
@@ -1180,10 +1183,53 @@ export function parseFreefallCommands(
         continue;
       }
 
+      // Support `@normX,normY` (from element_table), explicit logical pixels (`click px X Y` or `click Xpx Ypx`),
+      // and default `[0..1000]` normalized coordinates (`click X Y`).
+      const atCoordMatch = !tokens[1]?.quoted ? /^@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(tokens[1]?.text ?? "") : null;
+      if (atCoordMatch) {
+        out.push({
+          type: "mouse",
+          action: mouseAction,
+          button,
+          norm_x: Number(atCoordMatch[1]),
+          norm_y: Number(atCoordMatch[2]),
+        });
+        continue;
+      }
+
+      if (!tokens[1]?.quoted && /^(?:px|logical)$/i.test(tokens[1]?.text ?? "")) {
+        const lx = parseFiniteNum(tokens[2]);
+        const ly = parseFiniteNum(tokens[3]);
+        if (lx === undefined || ly === undefined) {
+          throw new Error(`Command #${idx + 1} ('${rawLine}'): expected 'click px X Y' with finite logical pixel coordinates`);
+        }
+        out.push({
+          type: "mouse",
+          action: mouseAction,
+          button,
+          x: lx,
+          y: ly,
+        });
+        continue;
+      }
+
+      const pxSuffixX = !tokens[1]?.quoted ? /^(-?\d+(?:\.\d+)?)px$/i.exec(tokens[1]?.text ?? "") : null;
+      const pxSuffixY = !tokens[2]?.quoted ? /^(-?\d+(?:\.\d+)?)px$/i.exec(tokens[2]?.text ?? "") : null;
+      if (pxSuffixX && pxSuffixY) {
+        out.push({
+          type: "mouse",
+          action: mouseAction,
+          button,
+          x: Number(pxSuffixX[1]),
+          y: Number(pxSuffixY[1]),
+        });
+        continue;
+      }
+
       const nx = parseFiniteNum(tokens[1]);
       const ny = parseFiniteNum(tokens[2]);
       if (nx === undefined || ny === undefined) {
-        throw new Error(`Command #${idx + 1} ('${rawLine}'): expected '#eN' or normalized 'X Y' in [0..1000]`);
+        throw new Error(`Command #${idx + 1} ('${rawLine}'): expected '#eN', '@normX,normY', 'px X Y', or normalized 'X Y' in [0..1000]`);
       }
       out.push({
         type: "mouse",

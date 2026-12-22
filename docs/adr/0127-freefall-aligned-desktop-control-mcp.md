@@ -33,7 +33,7 @@ Status: accepted
 
 - **`background: true`（及 `desktop_batch` 的 `mode: "background" | "drive" | "guide" | "dry_run"`）**：
   - **macOS（`orbis-desktop-helper.swift`）**：`background: true` 时绝不移动系统物理光标、绝不调用 `NSRunningApplication.activate` 抢占前台焦点；点击优先尝试目标控件 `AXPress` / `kAXFocusedAttribute`，鼠标、滚轮、按键与 Unicode 文本通过 `CGEvent.postToPid(targetPid)` 定向投递至目标进程（并记忆 `lastBackgroundPid` 供后续键盘事件沿用）；`launch_app` 使用 `NSWorkspace.OpenConfiguration.activates = false` 后台静默拉起应用。
-  - **Windows（`orbis_desktop_helper_win.cpp`）**：`background: true` 时跳过全局 `SendInput` 与 `SetForegroundWindow`，通过 `ChildWindowFromPointEx` / 焦点子窗口使用 `PostMessageW` 定向投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP`、`WM_MOUSEWHEEL`、`WM_CHAR` 与按键消息；`launch_app` 使用 `SW_SHOWNOACTIVATE`。
+  - **Windows（`orbis_desktop_helper_win.cpp`）**：`background: true` 时跳过全局 `SendInput` 与 `SetForegroundWindow`，通过多层递归 `ChildWindowFromPointEx` 直达深层叶节点子窗口（如 WinUI 3 记事本 `RichEditD2DPT` / 浏览器渲染子窗口）并使用 `PostMessageW` 定向投递 `WM_LBUTTONDOWN`/`WM_LBUTTONUP`、`WM_MOUSEWHEEL`、`WM_CHAR` 与按键消息；`launch_app` 使用 `SW_SHOWNOACTIVATE`。
   - **物理键鼠避让智能豁免**：`background: true` 模式下本机用户在其他窗口正常移动物理鼠标或打字不会误触发 `human_input_takeover` 中断后台批处理（仍可随时通过 `desktop_stop` 毫秒级急停）。
 - **高危会话与系统快捷键硬门禁（`checkForbiddenKeyChord`）**：
   - 全模式永久拦截锁屏/注销/强制退出组合键（macOS `ctrl+cmd+q`、`cmd+shift+q`、`cmd+opt+shift+q`、`cmd+opt+esc`；Windows `win+l`），返回 `session_chord_refused`；
@@ -43,7 +43,7 @@ Status: accepted
 
 - `desktop_batch` 在保留 `steps` JSON 数组的同时，新增 `commands: string[]` 行指令 DSL（可大幅降低模型输出 Token 与嵌套 JSON 出错率）：
   - **元素直指指令**：`click #e1`、`press #e1`、`focus #e2`、`set #e2 "value"`、`type #e2 "hello"`、`point #e1 "点击这里"` / `circle #e1 "提交"` / `box #e1`；
-  - **坐标与键鼠指令**：`click 480 220`、`double 480 220`、`right_click 480 220`、`move 480 220`、`drag 100 200 400 500`、`type "hello"`、`press Enter`、`press cmd+shift+p`、`open "Safari"`、`open "https://..."`、`activate "Chrome"`、`wait 250`；
+  - **坐标与键鼠指令**：`click 480 220` / `click @480,220`（`[0..1000]` 归一化坐标）、`click px 350 230` / `click 350px 230px`（显式逻辑像素坐标）、`double 480 220`、`right_click 480 220`、`move 480 220`、`drag 100 200 400 500`、`type "hello"`、`press Enter`、`press cmd+shift+p`、`open "Safari"`、`open "https://..."`、`activate "Chrome"`、`wait 250`；
   - **`instant.py` 自然快捷短语**：`scroll down [N]`、`scroll up [N]`、`page down`、`page up`、`half a page`、`next tab`、`previous tab`、`zoom in`、`zoom out`、`new tab`、`close tab`、`reload`、`find`、`go back`、`go forward`、`undo`、`redo`、`copy`、`paste`、`select all`（自动按目标宿主机 `darwin` / `win32` 映射 `cmd` 与 `ctrl`/`alt`）。
 
 ### 4. Z-Order 窗口遮挡栈防误点（`off_target_window`）
@@ -56,7 +56,10 @@ Status: accepted
 
 - **画面密码框自动涂黑（默认 `mask_secure_fields = true`）**：macOS 与 Windows 原生 Helper 在计算 `frameHash`、端侧 OCR 与图像编码前，自动扫描目标屏幕可见密码框（`AXSecureTextField` / `ES_PASSWORD` / `STATE_SYSTEM_PROTECTED`）并在像素缓冲区直接绘制深色遮罩块（`#111318`），从源头杜绝密码框内容或长度特征随截图外泄。
 - **按应用隐藏（`exclude_apps`）**：macOS 14+ 支持传入应用名或 Bundle ID 列表（如 `["1Password", "Keychain Access"]`），通过 `SCContentFilter(display:excludingApplications:exceptingWindows:)` 将指定敏感应用所有窗口从截图中原位隐去。
-- **热帧环与 `SCShareableContent` 短期缓存**：macOS Helper 在 `SCStream` 活跃时维护最近一帧 `CVPixelBuffer` 热缓存（`<250ms` 内无 `excludeApps` 请求直接内存裁切缩放免 IPC），并对 `SCShareableContent` 做 `500ms` 缓存复用，显著降低 `desktop_wait` 与连续截屏延迟。
+- **热帧环、Windows 静态桌面黑帧规避与本地 Agent 直连透传**：
+  - macOS Helper 在 `SCStream` 活跃时维护最近一帧 `CVPixelBuffer` 热缓存（`<250ms` 内无 `excludeApps` 请求直接内存裁切缩放免 IPC），并对 `SCShareableContent` 做 `500ms` 缓存复用；
+  - Windows Helper 严格拒绝 `IDXGIOutputDuplication::AcquireNextFrame` 中 `LastPresentTime == 0` 的空桌面通知帧，单次 `desktop_screenshot` 优先采用 `SRCCOPY | CAPTUREBLT` DWM 合成抓图（~6ms，保留 `WDA_EXCLUDEFROMCAPTURE` 标注隐身，彻底杜绝静态屏幕首次 `DuplicateOutput` 返回全黑帧），独占全屏 D3D 场景自动回退 DXGI；
+  - `ExtensionManager` 向 `Pi`（`~/.pi/agent/mcp.json`）同步 `orbis-desktop` 时默认写入 `"exposure": "direct"`，避免 `codemode` JS 包装层吞掉多模态截图 `ImageContent` 块与空耗工具发现轮次；`launch_app` 默认自动等待并返回新建/复用窗口元数据，`desktop_wait` 兼容无 `condition` 的纯延时调用（`duration_ms` / `seconds`）。
 
 ## 代码指针
 

@@ -1734,9 +1734,16 @@ public:
                 ~FrameReleaser() { if (dup) dup->ReleaseFrame(); }
             } releaser{duplication_.get()};
 
-            // Hardware cursor movements wake AcquireNextFrame with LastPresentTime == 0 && AccumulatedFrames == 0;
-            // release immediately and keep waiting until deadline so 60Hz touch/mouse input never starves VSync capture!
-            if (frameInfo.LastPresentTime.QuadPart == 0 && frameInfo.AccumulatedFrames == 0 && !forceEmitEvenIfCursorOnly) {
+            // Hardware cursor movements and initial DuplicateOutput notifications wake AcquireNextFrame with
+            // LastPresentTime == 0; per Microsoft DXGI spec, ppDesktopResource carries NO desktop pixels when
+            // LastPresentTime == 0 (even on frame 0), so never emit it as a desktop frame.
+            if (frameInfo.LastPresentTime.QuadPart == 0) {
+                if (std::chrono::steady_clock::now() < deadline) {
+                    continue;
+                }
+                return CaptureStatus::Unchanged;
+            }
+            if (frameInfo.AccumulatedFrames == 0 && !forceEmitEvenIfCursorOnly) {
                 if (std::chrono::steady_clock::now() < deadline) {
                     continue;
                 }
@@ -4355,21 +4362,68 @@ int maskWinVisiblePasswordFieldsInBgra(
 
 static std::atomic<HWND> gLastWinBackgroundHwnd{nullptr};
 
+HWND descendToLeafChildAtScreenPoint(HWND parent, POINT screenPt) {
+    if (!parent || !IsWindow(parent)) return parent;
+    HWND cur = parent;
+    for (int depth = 0; depth < 12; ++depth) {
+        POINT localPt = screenPt;
+        ScreenToClient(cur, &localPt);
+        HWND child = ChildWindowFromPointEx(cur, localPt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        if (!child || child == cur || !IsWindow(child)) break;
+        cur = child;
+    }
+    return cur;
+}
+
+HWND findPreferredBackgroundKeyChild(HWND topHwnd) {
+    if (!topHwnd || !IsWindow(topHwnd)) return topHwnd;
+    struct ChildSearch {
+        HWND bestEdit = nullptr;
+        HWND bestLeaf = nullptr;
+    } ctx;
+    EnumChildWindows(topHwnd, [](HWND child, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<ChildSearch*>(lp);
+        if (!IsWindowVisible(child) || !IsWindowEnabled(child)) return TRUE;
+        wchar_t cls[128]{};
+        GetClassNameW(child, cls, 127);
+        std::string clsLower = wideToUtf8(cls);
+        for (char& ch : clsLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (clsLower.find("richedit") != std::string::npos ||
+            clsLower == "edit" ||
+            clsLower.find("scintilla") != std::string::npos ||
+            clsLower.find("renderwidget") != std::string::npos) {
+            c->bestEdit = child;
+            return FALSE;
+        }
+        if (!GetWindow(child, GW_CHILD)) {
+            c->bestLeaf = child;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (ctx.bestEdit) return ctx.bestEdit;
+    if (ctx.bestLeaf) return ctx.bestLeaf;
+    return topHwnd;
+}
+
 HWND resolveWinTargetChildAtPoint(DWORD targetPid, POINT screenPt) {
-    if (HWND hit = WindowFromPoint(screenPt)) {
-        DWORD hitPid = 0;
-        GetWindowThreadProcessId(hit, &hitPid);
-        if (targetPid == 0 || hitPid == targetPid) {
-            return hit;
+    const bool hasRealPoint = (screenPt.x > -16000 && screenPt.y > -16000);
+    if (hasRealPoint) {
+        if (HWND hit = WindowFromPoint(screenPt)) {
+            DWORD hitPid = 0;
+            GetWindowThreadProcessId(hit, &hitPid);
+            if (targetPid == 0 || hitPid == targetPid) {
+                return descendToLeafChildAtScreenPoint(hit, screenPt);
+            }
         }
     }
     if (targetPid > 0) {
         struct FindCtx {
             DWORD pid;
             POINT pt;
+            bool hasPt;
             HWND best = nullptr;
             HWND anyTop = nullptr;
-        } ctx{targetPid, screenPt};
+        } ctx{targetPid, screenPt, hasRealPoint};
         EnumWindows([](HWND h, LPARAM lp) -> BOOL {
             auto* c = reinterpret_cast<FindCtx*>(lp);
             if (!IsWindowVisible(h)) return TRUE;
@@ -4377,17 +4431,21 @@ HWND resolveWinTargetChildAtPoint(DWORD targetPid, POINT screenPt) {
             GetWindowThreadProcessId(h, &p);
             if (p != c->pid) return TRUE;
             if (!c->anyTop) c->anyTop = h;
-            RECT r{};
-            if (GetWindowRect(h, &r) && PtInRect(&r, c->pt)) {
-                POINT clientPt = c->pt;
-                ScreenToClient(h, &clientPt);
-                HWND child = ChildWindowFromPointEx(h, clientPt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-                c->best = (child && IsWindow(child)) ? child : h;
-                return FALSE;
+            if (c->hasPt) {
+                RECT r{};
+                if (GetWindowRect(h, &r) && PtInRect(&r, c->pt)) {
+                    c->best = descendToLeafChildAtScreenPoint(h, c->pt);
+                    return FALSE;
+                }
             }
             return TRUE;
         }, reinterpret_cast<LPARAM>(&ctx));
-        return ctx.best ? ctx.best : ctx.anyTop;
+        if (ctx.best) return ctx.best;
+        if (ctx.anyTop) {
+            return hasRealPoint
+                ? descendToLeafChildAtScreenPoint(ctx.anyTop, screenPt)
+                : findPreferredBackgroundKeyChild(ctx.anyTop);
+        }
     }
     return gLastWinBackgroundHwnd.load(std::memory_order_relaxed);
 }
@@ -7222,18 +7280,36 @@ private:
         std::vector<uint8_t> bgra;
         bool captured = false;
 
-        // Use DXGI Desktop Duplication when capturing full monitor, with instant GDI BitBlt fallback
-        if (srcPhysX == disp->physLeft && srcPhysY == disp->physTop &&
+        auto isBgraNearlyAllZero = [](const std::vector<uint8_t>& buf) -> bool {
+            if (buf.size() < 4) return true;
+            const size_t totalPixels = buf.size() / 4;
+            const size_t stride = std::max<size_t>(1, totalPixels / 2048);
+            size_t nonBlack = 0;
+            for (size_t idx = 0; idx < totalPixels; idx += stride) {
+                const uint8_t* p = buf.data() + idx * 4;
+                if (p[0] > 2 || p[1] > 2 || p[2] > 2) {
+                    if (++nonBlack >= 4) return false;
+                }
+            }
+            return true;
+        };
+
+        // One-shot screenshots capture the composited DWM desktop directly via GDI BitBlt (SRCCOPY | CAPTUREBLT)
+        // in ~6ms — avoiding ephemeral DuplicateOutput black-frame / VSync timeout races on static desktops
+        // while preserving WDA_EXCLUDEFROMCAPTURE overlay invisibility — with DXGI fallback for exclusive D3D surfaces.
+        captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
+        if ((!captured || isBgraNearlyAllZero(bgra)) &&
+            srcPhysX == disp->physLeft && srcPhysY == disp->physTop &&
             srcPhysW == disp->physicalWidth && srcPhysH == disp->physicalHeight) {
             DxgiDuplicator dxgi;
             if (dxgi.init(disp->hMonitor)) {
-                if (dxgi.captureScaled(80, outW, outH, true, bgra) == CaptureStatus::FrameReady) {
+                std::vector<uint8_t> dxgiBgra;
+                if (dxgi.captureScaled(80, outW, outH, false, dxgiBgra) == CaptureStatus::FrameReady &&
+                    !isBgraNearlyAllZero(dxgiBgra)) {
+                    bgra = std::move(dxgiBgra);
                     captured = true;
                 }
             }
-        }
-        if (!captured) {
-            captured = captureGdiBitBlt(srcPhysX, srcPhysY, srcPhysW, srcPhysH, outW, outH, bgra, true);
         }
         if (!captured || bgra.empty()) {
             writer_.sendError(id, "screen_recording_denied");

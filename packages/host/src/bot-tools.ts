@@ -1228,12 +1228,17 @@ export function createBotForemanTools(cb: BotForemanToolCallbacks): AgentTool[] 
             description:
               "等待画面区域像素变化（changed）、动画静止稳定（stable），或等待指定文本/角色的 UI 控件/窗口出现（ui_present）或消失（ui_absent），完成后可直接带回最新截图。",
             parameters: Type.Object({
-              condition: Type.Union([
-                Type.Literal("changed"),
-                Type.Literal("stable"),
-                Type.Literal("ui_present"),
-                Type.Literal("ui_absent"),
-              ]),
+              condition: Type.Optional(
+                Type.Union([
+                  Type.Literal("changed"),
+                  Type.Literal("stable"),
+                  Type.Literal("ui_present"),
+                  Type.Literal("ui_absent"),
+                  Type.Literal("delay"),
+                ]),
+              ),
+              duration_ms: Type.Optional(Type.Number({ minimum: 0, maximum: 25000 })),
+              seconds: Type.Optional(Type.Number({ minimum: 0, maximum: 25 })),
               display_id: Type.Optional(Type.String()),
               observation_id: Type.Optional(Type.String()),
               region: Type.Optional(

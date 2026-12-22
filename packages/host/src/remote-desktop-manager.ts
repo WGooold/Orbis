@@ -3760,6 +3760,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
       if (action === "launch_app" && (!args.app || !args.app.trim())) {
         throw new Error("desktop_windows action='launch_app' requires a non-empty app name or path");
       }
+
+      let beforeWindowIds: Set<string> | undefined;
+      if (action === "launch_app" && args.wait_for_window !== false) {
+        try {
+          const before = await this.#helper.windows({ action: "list" });
+          beforeWindowIds = new Set((before.windows ?? []).map((w) => w.windowId));
+        } catch {
+          // Best-effort pre-launch window snapshot
+        }
+      }
+
       const res = await this.#helper.windows({
         action,
         ...(args.window_id !== undefined ? { windowId: args.window_id } : {}),
@@ -3772,12 +3783,57 @@ export class RemoteDesktopManager implements DesktopMcpController {
         ...(args.app !== undefined ? { app: args.app } : {}),
         ...(args.background !== undefined ? { background: args.background } : {}),
       });
+
+      let resolvedWindow = res.window;
+      if (action === "launch_app" && !resolvedWindow && args.wait_for_window !== false && beforeWindowIds) {
+        const rawStem = (args.app ?? "")
+          .trim()
+          .replace(/^.*[/\\]/, "")
+          .replace(/\.(?:exe|app|lnk|cmd|bat)$/i, "")
+          .toLowerCase();
+        const deadline = Date.now() + 1_500;
+        let reusedMatch: DesktopHelperWindowInfo | undefined;
+        while (true) {
+          signal?.throwIfAborted();
+          try {
+            const after = await this.#helper.windows({ action: "list" });
+            const list = after.windows ?? [];
+            const newlyCreated = list.find((w) => !w.isMinimized && !beforeWindowIds.has(w.windowId));
+            if (newlyCreated) {
+              resolvedWindow = newlyCreated;
+              break;
+            }
+            if (rawStem.length >= 2) {
+              const hit = list.find(
+                (w) =>
+                  !w.isMinimized &&
+                  (w.appName.toLowerCase().includes(rawStem) || w.title.toLowerCase().includes(rawStem)),
+              );
+              if (hit) {
+                reusedMatch = hit;
+                if (hit.isFocused || args.background) {
+                  resolvedWindow = hit;
+                  break;
+                }
+              }
+            }
+          } catch {
+            break;
+          }
+          if (Date.now() >= deadline) {
+            resolvedWindow = reusedMatch;
+            break;
+          }
+          await new Promise<void>((r) => setTimeout(r, 110));
+        }
+      }
+
       return {
         ok: true,
         action,
         ...(args.background ? { background: true } : {}),
         ...(res.windows ? { count: res.windows.length, windows: res.windows } : {}),
-        ...(res.window ? { window: res.window } : {}),
+        ...(resolvedWindow ? { window: resolvedWindow } : {}),
         ...(res.appliedBounds ? { applied_bounds: res.appliedBounds } : {}),
         ...(res.url ? { url: res.url } : {}),
         ...(res.app ? { app: res.app } : {}),
@@ -3832,6 +3888,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
           },
           this.#now(),
         );
+        const formatted = formatFreefallElementTable(snapshot, {
+          display: targetDisplay,
+          limit: Math.max(1, Math.min(250, snapshot.elements.length || 80)),
+        });
         return {
           ok: true,
           snapshot_id: snapshot.snapshotId,
@@ -3840,8 +3900,9 @@ export class RemoteDesktopManager implements DesktopMcpController {
           dialog_scoped: snapshot.dialogScoped,
           truncated: snapshot.truncated,
           element_count: snapshot.elements.length,
+          element_table: formatted.lines,
           elements: snapshot.elements,
-          usage: `Pass snapshot_id="${snapshot.snapshotId}" and element_id (e.g. "e1") to desktop_inspect (action='press' | 'focus' | 'set_value') or desktop_annotate.`,
+          usage: `Pass snapshot_id="${snapshot.snapshotId}" and element_id (e.g. "#e1") to desktop_batch(commands=['click #e1', 'set #e2 "text"']), desktop_inspect (action='press' | 'focus' | 'set_value'), or desktop_annotate.`,
         };
       }
 
@@ -4071,7 +4132,17 @@ export class RemoteDesktopManager implements DesktopMcpController {
       const { signal: opSignal, release } = this.#stopController.register(signal);
       try {
         opSignal.throwIfAborted();
-        const timeoutMs = Math.max(0, Math.min(25_000, Math.round(args.timeout_ms ?? 4_000)));
+        const explicitDelayMs =
+          typeof args.duration_ms === "number" && Number.isFinite(args.duration_ms)
+            ? args.duration_ms
+            : typeof args.seconds === "number" && Number.isFinite(args.seconds)
+              ? args.seconds * 1_000
+              : undefined;
+        const effectiveCondition: NonNullable<DesktopMcpWaitArgs["condition"]> =
+          args.condition ??
+          (explicitDelayMs !== undefined ? "delay" : args.text || args.role ? "ui_present" : "stable");
+
+        const timeoutMs = Math.max(0, Math.min(25_000, Math.round(args.timeout_ms ?? explicitDelayMs ?? 4_000)));
         const stableMs = Math.max(80, Math.min(5_000, Math.round(args.stable_ms ?? 350)));
         const pollMs = Math.max(40, Math.min(1_000, Math.round(args.poll_ms ?? 140)));
         const startedAt = this.#now();
@@ -4101,11 +4172,57 @@ export class RemoteDesktopManager implements DesktopMcpController {
             opSignal.addEventListener("abort", onAbort, { once: true });
           });
 
-        if (args.condition === "ui_present" || args.condition === "ui_absent") {
+        if (effectiveCondition === "delay") {
+          const delayMs = Math.max(0, Math.min(25_000, Math.round(explicitDelayMs ?? args.timeout_ms ?? 500)));
+          if (delayMs > 0) {
+            await sleepAbortable(delayMs);
+          }
+          const elapsedMs = Math.max(0, this.#now() - startedAt);
+          if (args.include_screenshot) {
+            const shot = await this.mcpScreenshot(
+              {
+                display_id: display.id,
+                ...(scopedRegion ? { region: scopedRegion } : {}),
+              },
+              opSignal,
+            );
+            return {
+              matched: true,
+              timedOut: false,
+              elapsedMs,
+              condition: "delay",
+              imageBase64: shot.imageBase64,
+              mimeType: shot.mimeType,
+              metadata: {
+                ...shot.metadata,
+                ok: true,
+                condition: "delay",
+                matched: true,
+                timed_out: false,
+                elapsed_ms: elapsedMs,
+              },
+            };
+          }
+          return {
+            matched: true,
+            timedOut: false,
+            elapsedMs,
+            condition: "delay",
+            metadata: {
+              ok: true,
+              condition: "delay",
+              matched: true,
+              timed_out: false,
+              elapsed_ms: elapsedMs,
+            },
+          };
+        }
+
+        if (effectiveCondition === "ui_present" || effectiveCondition === "ui_absent") {
           const needleText = (args.text ?? "").trim().toLowerCase();
           const needleRole = (args.role ?? "").trim().toLowerCase();
           if (!needleText && !needleRole) {
-            throw new Error(`desktop_wait condition='${args.condition}' requires text and/or role`);
+            throw new Error(`desktop_wait condition='${effectiveCondition}' requires text and/or role`);
           }
           if (!this.#helper.inspect && !this.#helper.windows) {
             throw new Error("desktop_wait UI condition requires helper inspect or windows support.");
@@ -4155,7 +4272,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               }
             }
 
-            if ((args.condition === "ui_present" && foundNow) || (args.condition === "ui_absent" && !foundNow)) {
+            if ((effectiveCondition === "ui_present" && foundNow) || (effectiveCondition === "ui_absent" && !foundNow)) {
               matched = true;
               break;
             }
@@ -4178,7 +4295,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
               matched,
               timedOut: !matched,
               elapsedMs,
-              condition: args.condition,
+              condition: effectiveCondition,
               imageBase64: shot.imageBase64,
               mimeType: shot.mimeType,
               metadata: {
@@ -4194,10 +4311,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
             matched,
             timedOut: !matched,
             elapsedMs,
-            condition: args.condition,
+            condition: effectiveCondition,
             metadata: {
               ok: true,
-              condition: args.condition,
+              condition: effectiveCondition,
               matched,
               timed_out: !matched,
               elapsed_ms: elapsedMs,
@@ -4235,7 +4352,7 @@ export class RemoteDesktopManager implements DesktopMcpController {
 
         while (true) {
           opSignal.throwIfAborted();
-          if (args.condition === "changed") {
+          if (effectiveCondition === "changed") {
             if (latestCapture.hash !== baselineHash) {
               matched = true;
               break;
@@ -4266,10 +4383,10 @@ export class RemoteDesktopManager implements DesktopMcpController {
             matched,
             timedOut: !matched,
             elapsedMs,
-            condition: args.condition,
+            condition: effectiveCondition,
             metadata: {
               ok: true,
-              condition: args.condition,
+              condition: effectiveCondition,
               matched,
               timed_out: !matched,
               elapsed_ms: elapsedMs,
@@ -4289,12 +4406,12 @@ export class RemoteDesktopManager implements DesktopMcpController {
           matched,
           timedOut: !matched,
           elapsedMs,
-          condition: args.condition,
+          condition: effectiveCondition,
           imageBase64: finalShot.imageBase64,
           mimeType: finalShot.mimeType,
           metadata: {
             ...finalShot.metadata,
-            wait_condition: args.condition,
+            wait_condition: effectiveCondition,
             wait_matched: matched,
             wait_timed_out: !matched,
             elapsed_ms: elapsedMs,

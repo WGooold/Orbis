@@ -1092,6 +1092,11 @@ async function writePiMcp(
     }
   }
 
+  const defaultExposureField =
+    id === "orbis-desktop" && preserved["exposure"] === undefined && preserved["toolExposure"] === undefined
+      ? { exposure: "direct" }
+      : {};
+
   const entry: Obj = spec.type === "stdio"
     ? {
         command: spec.command,
@@ -1099,6 +1104,7 @@ async function writePiMcp(
         ...(spec.cwd ? { cwd: spec.cwd } : {}),
         ...(spec.env && Object.keys(spec.env).length ? { env: spec.env } : {}),
         enabled: true,
+        ...defaultExposureField,
         ...preserved,
       }
     : {
@@ -1106,6 +1112,7 @@ async function writePiMcp(
         url: spec.url,
         ...(spec.headers && Object.keys(spec.headers).length ? { headers: spec.headers } : {}),
         enabled: true,
+        ...defaultExposureField,
         ...preserved,
       };
 

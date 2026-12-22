@@ -61,7 +61,7 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set([
 export const LOCAL_DESKTOP_MCP_INSTRUCTIONS = [
   "Orbis Local Desktop Control MCP (Freefall & Skydive-aligned Computer Use over local stdio — no domain or OAuth required):",
   "1. Same-turn Image + AX Element Table fusion: desktop_screenshot automatically returns snapshot_id + compact element_table lines (#e1..#eN Role \"Title\" @normX,normY) alongside the image, with visible password fields blacked out by default (and optional exclude_apps). You do NOT need a separate desktop_inspect round-trip before acting on #eN.",
-  "2. Prefer non-intrusive Background execution + compact line commands: pass background=true (or mode='background') and commands=['click #e1', 'type #e2 \"hello\"', 'press Enter', 'scroll down 3', 'next tab'] with observe_after=true to desktop_batch so actions execute via AX / PID-targeted events without hijacking the user's physical mouse or foreground focus.",
+  "2. Prefer non-intrusive Background execution + compact line commands: pass background=true (or mode='background') and commands=['click #e1', 'set #e2 \"hello\"', 'type #e2 \"hello\"', 'press Enter', 'scroll down 3', 'next tab'] with observe_after=true to desktop_batch so actions execute via AX / PID-targeted events without hijacking the user's physical mouse or foreground focus. Note: bare 'click X Y' uses [0..1000] normalized coordinates; use 'click px X Y' for logical window pixels (or '#eN' whenever available).",
   "3. Foreground Drive mode & safety: when background is false, clicks verify Z-order window occlusion (refusing off_target_window misclicks when a notification/popup covers the target), multi-step batches yield immediately on physical mouse/keyboard movement (human_input_takeover), session-lock/logout chords are blocked, and desktop_stop preempts any active batch/wait in <15ms.",
   "4. Visual Tutor / Guide mode: use desktop_annotate (or desktop_batch with mode='guide' and 'point #e1 \"Click here\"') to draw click-through, capture-excluded visual highlights on screen without touching the user's cursor.",
 ].join("\n");
@@ -857,6 +857,7 @@ export function formatLocalDesktopMcpConfigSnippets(shimPath: string): {
   codexToml: string;
   claudeCliCommand: string;
   codexCliCommand: string;
+  piCliCommand: string;
 } {
   const mcpJson = JSON.stringify(
     {
@@ -878,6 +879,7 @@ export function formatLocalDesktopMcpConfigSnippets(shimPath: string): {
     codexToml,
     claudeCliCommand: `claude mcp add --transport stdio --scope user ${LOCAL_DESKTOP_MCP_SERVER_ID} -- ${quoted}`,
     codexCliCommand: `codex mcp add ${LOCAL_DESKTOP_MCP_SERVER_ID} -- ${quoted}`,
+    piCliCommand: `pi mcp add --exposure direct ${LOCAL_DESKTOP_MCP_SERVER_ID} -- ${quoted}`,
   };
 }
 
