@@ -304,6 +304,21 @@ func resolveRemoteDesktopVoiceHoldIntent(
     return dist >= threshold ? .cancel : .inject
 }
 
+func resolveRemoteDesktopHoldBarIntent(
+    dx: Double,
+    dy: Double,
+    dockSide: Int = 1
+) -> RemoteDesktopVoiceCommitIntent {
+    let inwardDx = dockSide >= 0 ? -dx : dx
+    if inwardDx >= 46.0 || dy >= 52.0 {
+        return .cancel
+    }
+    if dy <= -42.0 || inwardDx <= -46.0 {
+        return .injectAndEnter
+    }
+    return .inject
+}
+
 fileprivate func isAsciiWordBoundaryScalar(_ scalar: UnicodeScalar) -> Bool {
     let v = scalar.value
     return (v >= 0x30 && v <= 0x39)
@@ -1266,6 +1281,17 @@ final class RemoteDesktopVoiceController {
     func updateHoldDrag(dx: CGFloat, dy: CGFloat, anchor: RemoteDesktopVoiceAnchor) -> Bool {
         guard isActive, captureMode == .hold, !isFinishing else { return false }
         let resolved = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: anchor)
+        if resolved != holdIntent {
+            holdIntent = resolved
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func updateHoldBarDrag(dx: CGFloat, dy: CGFloat, dockSide: Int = 1) -> Bool {
+        guard isActive, captureMode == .hold, !isFinishing else { return false }
+        let resolved = resolveRemoteDesktopHoldBarIntent(dx: Double(dx), dy: Double(dy), dockSide: dockSide)
         if resolved != holdIntent {
             holdIntent = resolved
             return true

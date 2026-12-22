@@ -59,9 +59,12 @@ class VoiceTextCleanupRulesTest {
         assertEquals(ChatVoiceHoldAction.DropToDraft, resolveChatVoiceHoldAction(52f, -10f, fromFullWidthBar = true, allowDirectSend = false))
         assertEquals(ChatVoiceHoldAction.SendDirect, resolveChatVoiceHoldAction(0f, -58f, fromFullWidthBar = false, allowDirectSend = true))
 
-        assertEquals(RemoteDesktopVoiceCommitIntent.Inject, resolveRemoteDesktopHoldBarIntent(0f, 0f))
-        assertEquals(RemoteDesktopVoiceCommitIntent.Cancel, resolveRemoteDesktopHoldBarIntent(-50f, 0f))
-        assertEquals(RemoteDesktopVoiceCommitIntent.InjectAndEnter, resolveRemoteDesktopHoldBarIntent(50f, 0f))
+        assertEquals(RemoteDesktopVoiceCommitIntent.Inject, resolveRemoteDesktopHoldBarIntent(0f, 0f, dockSide = 1))
+        assertEquals(RemoteDesktopVoiceCommitIntent.Cancel, resolveRemoteDesktopHoldBarIntent(-50f, 0f, dockSide = 1))
+        assertEquals(RemoteDesktopVoiceCommitIntent.InjectAndEnter, resolveRemoteDesktopHoldBarIntent(0f, -46f, dockSide = 1))
+        assertEquals(RemoteDesktopVoiceCommitIntent.Inject, resolveRemoteDesktopHoldBarIntent(0f, 0f, dockSide = -1))
+        assertEquals(RemoteDesktopVoiceCommitIntent.Cancel, resolveRemoteDesktopHoldBarIntent(50f, 0f, dockSide = -1))
+        assertEquals(RemoteDesktopVoiceCommitIntent.InjectAndEnter, resolveRemoteDesktopHoldBarIntent(0f, -46f, dockSide = -1))
 
         // Live character-by-character partial extraction (RESULTS_RECOGNITION + UNSTABLE_TEXT):
         val onlyUnstable = joinLiveStableAndUnstable("", "实时显示")

@@ -183,6 +183,16 @@ private struct RemoteDesktopSessionContent: View {
     @State private var voiceUndoReceipt: RemoteDesktopVoiceUndoReceipt? = nil
     @State private var voiceReceiptTask: Task<Void, Never>? = nil
     @State private var voiceTappedWhileHandsFree = false
+    @State private var voiceHoldBarOpen = false
+    @State private var voiceHoldFromThumbPad = false
+    @State private var voiceHoldSide: Int = {
+        let saved = UserDefaults.standard.integer(forKey: "orbis.rd.voiceHoldSide")
+        return saved < 0 ? -1 : 1
+    }()
+    @State private var voiceHoldBottomOffset: CGFloat = {
+        guard UserDefaults.standard.object(forKey: "orbis.rd.voiceHoldBottomOffset") != nil else { return 14 }
+        return min(220, max(0, CGFloat(UserDefaults.standard.double(forKey: "orbis.rd.voiceHoldBottomOffset"))))
+    }()
     @State private var handsFreeBackspaceEditingLiveBuffer = false
     @State private var miniEditBarOpen = false
     @State private var miniEditBarOffset: CGSize = .zero
@@ -747,8 +757,55 @@ private struct RemoteDesktopSessionContent: View {
         }
     }
 
+    private func setVoiceHoldSide(_ next: Int) {
+        let normalized = next < 0 ? -1 : 1
+        if voiceHoldSide != normalized {
+            voiceHoldSide = normalized
+            UserDefaults.standard.set(normalized, forKey: "orbis.rd.voiceHoldSide")
+        }
+    }
+
+    private func setVoiceHoldBottomOffset(_ next: CGFloat) {
+        let clamped = min(220, max(0, next))
+        voiceHoldBottomOffset = clamped
+        UserDefaults.standard.set(Double(clamped), forKey: "orbis.rd.voiceHoldBottomOffset")
+    }
+
+    private func handleThumbPadPressStart() {
+        guard desktop.controlEnabled, connected, desktopSupported, !voiceController.isActive else { return }
+        voiceHoldFromThumbPad = true
+        voiceTappedWhileHandsFree = false
+        armVoiceUndoReceipt(nil)
+        OrbisHaptics.selectionChanged()
+        store.refreshVoiceWorkspaceContext()
+        let hints = ([store.selectedHost?.hostName ?? ""] + store.runtimes.map(\.cwd)).filter { !$0.isEmpty }
+        voiceController.start(
+            mode: .hold,
+            contextualHints: hints,
+            workspaceContext: store.voiceWorkspaceContext(),
+            onAudioDuckingChanged: { [weak desktop] active in
+                desktop?.setVoiceCaptureDucking(active)
+            },
+            onCommit: { text, intent in
+                handleVoiceCommit(text: text, intent: intent)
+            }
+        )
+    }
+
+    private func handleThumbPadPressDrag(dx: CGFloat, dy: CGFloat) {
+        if voiceController.updateHoldBarDrag(dx: dx, dy: dy, dockSide: voiceHoldSide) {
+            OrbisHaptics.selectionChanged()
+        }
+    }
+
+    private func handleThumbPadPressRelease() {
+        guard voiceController.isActive, voiceController.captureMode == .hold else { return }
+        voiceController.finish(intent: voiceController.holdIntent)
+    }
+
     private func handleVoicePressStart(anchor: RemoteDesktopVoiceAnchor) {
         guard desktop.controlEnabled, connected, desktopSupported else { return }
+        voiceHoldFromThumbPad = false
         if voiceController.isActive {
             voiceTappedWhileHandsFree = (voiceController.captureMode == .handsFree && voiceController.isListening)
             return
@@ -757,10 +814,16 @@ private struct RemoteDesktopSessionContent: View {
         armVoiceUndoReceipt(nil)
         OrbisHaptics.selectionChanged()
         store.refreshVoiceWorkspaceContext()
-        let initialMode: RemoteDesktopVoiceCaptureMode = RemoteDesktopVoiceController.hasImmediatePermissions ? .hold : .handsFree
+        if !RemoteDesktopVoiceController.hasImmediatePermissions {
+            if anchor == .leftEdge { setVoiceHoldSide(-1) }
+            else if anchor == .rightEdge { setVoiceHoldSide(1) }
+            voiceHoldBarOpen = true
+            VoiceInputController.prewarmPermissionsIfNeeded()
+            return
+        }
         let hints = ([store.selectedHost?.hostName ?? ""] + store.runtimes.map(\.cwd)).filter { !$0.isEmpty }
         voiceController.start(
-            mode: initialMode,
+            mode: .hold,
             contextualHints: hints,
             workspaceContext: store.voiceWorkspaceContext(),
             onAudioDuckingChanged: { [weak desktop] active in
@@ -789,8 +852,21 @@ private struct RemoteDesktopSessionContent: View {
             return
         }
         guard voiceController.isActive, voiceController.captureMode == .hold else { return }
-        if shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: elapsedMs, maxDistPt: Double(maxDistPt)) {
-            voiceController.promoteToHandsFree()
+        if shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs: elapsedMs, maxDistPt: Double(maxDistPt)) &&
+            voiceController.liveDisplayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            voiceController.cancel()
+            let nextOpen = !voiceHoldBarOpen
+            if nextOpen {
+                if anchor == .leftEdge { setVoiceHoldSide(-1) }
+                else if anchor == .rightEdge { setVoiceHoldSide(1) }
+                if immersiveRequested && hudRailYRatio > 0.64 {
+                    hudRailYRatio = 0.42
+                    UserDefaults.standard.set(0.42, forKey: "orbis.rd.railYRatio")
+                }
+            }
+            withAnimation(motionAnimation) {
+                voiceHoldBarOpen = nextOpen
+            }
         } else {
             let resolved = resolveRemoteDesktopVoiceHoldIntent(dx: Double(dx), dy: Double(dy), anchor: anchor)
             voiceController.finish(intent: resolved)
@@ -906,9 +982,10 @@ private struct RemoteDesktopSessionContent: View {
     ) -> some View {
         let darkHud = darkHudPalette(for: palette)
         let showVoice = voiceController.isActive || voiceUndoReceipt != nil
+        let showHoldPad = voiceHoldBarOpen
         let showMiniBar = miniEditBarOpen && activePanel == .none
-        if desktop.controlEnabled && connected && desktopSupported && (showVoice || showMiniBar) {
-            VStack(spacing: 8) {
+        if desktop.controlEnabled && connected && desktopSupported && (showVoice || showHoldPad || showMiniBar) {
+            ZStack {
                 if showVoice {
                     RemoteDesktopVoiceCapsuleView(
                         palette: palette,
@@ -921,6 +998,8 @@ private struct RemoteDesktopSessionContent: View {
                         language: voiceController.language,
                         liveText: voiceController.liveDisplayText,
                         receipt: voiceUndoReceipt,
+                        fromThumbPad: voiceHoldFromThumbPad,
+                        thumbPadSide: voiceHoldSide,
                         onCycleLanguage: {
                             OrbisHaptics.selectionChanged()
                             _ = voiceController.cycleLanguage()
@@ -965,7 +1044,52 @@ private struct RemoteDesktopSessionContent: View {
                             armVoiceUndoReceipt(nil)
                         }
                     )
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .transition(.opacity)
+                }
+
+                if showHoldPad {
+                    RemoteDesktopThumbHoldPadView(
+                        isListening: voiceController.isListening,
+                        isFinishing: voiceController.isFinishing,
+                        holdIntent: voiceController.holdIntent,
+                        audioLevel: voiceController.audioLevel,
+                        language: voiceController.language,
+                        dockSide: voiceHoldSide,
+                        bottomOffset: voiceHoldBottomOffset,
+                        onBottomOffsetChange: { setVoiceHoldBottomOffset($0) },
+                        onFlipSide: {
+                            OrbisHaptics.selectionChanged()
+                            withAnimation(motionAnimation) {
+                                setVoiceHoldSide(-voiceHoldSide)
+                            }
+                        },
+                        onCycleLanguage: {
+                            OrbisHaptics.selectionChanged()
+                            _ = voiceController.cycleLanguage()
+                        },
+                        onClose: {
+                            OrbisHaptics.selectionChanged()
+                            voiceController.cancel()
+                            withAnimation(motionAnimation) {
+                                voiceHoldBarOpen = false
+                            }
+                        },
+                        onPressStart: { handleThumbPadPressStart() },
+                        onPressDrag: { dx, dy in handleThumbPadPressDrag(dx: dx, dy: dy) },
+                        onPressRelease: { handleThumbPadPressRelease() },
+                        onPressCancel: { handleVoicePressCancel() },
+                        onAccessibilityActivate: { handleVoiceAccessibilityActivate() }
+                    )
+                    .padding(.horizontal, isImmersive ? 10 : 4)
+                    .padding(.bottom, isImmersive ? (activePanel == .none ? 12 : 62) : 8)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: voiceHoldSide < 0 ? .bottomLeading : .bottomTrailing
+                    )
+                    .transition(.move(edge: voiceHoldSide < 0 ? .leading : .trailing).combined(with: .opacity))
                 }
 
                 if showMiniBar {
@@ -986,6 +1110,9 @@ private struct RemoteDesktopSessionContent: View {
                             }
                         }
                     )
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, isImmersive ? 12 : 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
             }
@@ -1013,11 +1140,9 @@ private struct RemoteDesktopSessionContent: View {
             }
 
             let activePortraitPanel: RemoteDesktopInputPanel = (inputPanel == .none && directKeyboardActive) ? .systemIme : inputPanel
-            ZStack(alignment: .bottom) {
+            ZStack {
                 canvasArea(palette: palette, isImmersive: false)
                 floatingEditingOverlays(palette: palette, activePanel: activePortraitPanel, isImmersive: false)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, desktop.controlEnabled ? 8 : 12)
@@ -1163,12 +1288,7 @@ private struct RemoteDesktopSessionContent: View {
                 )
             }
 
-            VStack {
-                Spacer(minLength: 0)
-                floatingEditingOverlays(palette: palette, activePanel: activePanel, isImmersive: true)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, activePanel == .none ? 12 : 62)
-            }
+            floatingEditingOverlays(palette: palette, activePanel: activePanel, isImmersive: true)
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
     }
@@ -6033,6 +6153,8 @@ private struct RemoteDesktopVoiceCapsuleView: View {
     let language: OrbisVoiceLanguage
     let liveText: String
     let receipt: RemoteDesktopVoiceUndoReceipt?
+    var fromThumbPad: Bool = true
+    var thumbPadSide: Int = 1
     var onCycleLanguage: () -> Void = {}
     let onHandsFreeCommit: (RemoteDesktopVoiceCommitIntent) -> Void
     var onHandsFreeBackspaceStart: (() -> Void)? = nil
@@ -6122,34 +6244,66 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                         .accessibilityLabel(L10n.tr("完成"))
                         .accessibilityIdentifier("remote-desktop-voice-inject")
                     } else {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(cancelArmed ? Color.white : RemoteDesktopGlassTokens.hudOnDarkMuted)
-                            .frame(width: cancelArmed ? 32 : 28, height: cancelArmed ? 32 : 28)
-                            .background(
-                                cancelArmed ? RemoteDesktopGlassTokens.hudDanger : Color.white.opacity(0.12),
-                                in: Circle()
-                            )
+                        let enterArmed = holdIntent == .injectAndEnter
+                        let cancelLabel = L10n.tr(
+                            cancelArmed ? "松开取消" : (fromThumbPad ? (thumbPadSide < 0 ? "右滑取消" : "左滑取消") : "松开取消")
+                        )
+                        VStack(spacing: 8) {
+                            if isFinishing {
+                                Text(L10n.tr("正在整理语音"))
+                                    .font(.orbisCaption())
+                                    .foregroundStyle(RemoteDesktopGlassTokens.hudOnDarkMuted)
+                                    .padding(.horizontal, 12)
+                            } else {
+                                OrbisLiveVoiceWaveView(
+                                    level: cancelArmed ? audioLevel * 0.22 : audioLevel,
+                                    tint: waveColor,
+                                    barCount: 24,
+                                    height: 26
+                                )
+                                .padding(.horizontal, 4)
+                            }
 
-                        if isFinishing {
-                            Text(L10n.tr("正在整理语音"))
-                                .font(.orbisCaption())
-                                .foregroundStyle(RemoteDesktopGlassTokens.hudOnDarkMuted)
-                                .padding(.horizontal, 12)
-                        } else {
-                            OrbisLiveVoiceWaveView(
-                                level: cancelArmed ? audioLevel * 0.25 : audioLevel,
-                                tint: waveColor,
-                                barCount: 16,
-                                height: 24
-                            )
-                            .padding(.horizontal, 4)
+                            HStack(spacing: 10) {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 10, weight: .bold))
+                                    Text(cancelLabel)
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundStyle(cancelArmed ? Color.white : RemoteDesktopGlassTokens.hudOnDarkMuted)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    cancelArmed ? RemoteDesktopGlassTokens.hudDanger : Color.white.opacity(0.10),
+                                    in: Capsule()
+                                )
+
+                                Spacer(minLength: 6)
+
+                                Text(L10n.tr(cancelArmed ? "松开取消" : enterArmed ? "松手并回车" : "松手上屏"))
+                                    .font(.orbisCaption(.semibold))
+                                    .foregroundStyle(
+                                        cancelArmed ? RemoteDesktopGlassTokens.hudDanger :
+                                            enterArmed ? Color(hex: 0x38BDF8) : RemoteDesktopGlassTokens.hudOnDark
+                                    )
+                                    .lineLimit(1)
+
+                                if fromThumbPad {
+                                    Spacer(minLength: 6)
+                                    Text("↑ " + L10n.tr(enterArmed ? "松手并回车" : "上滑回车"))
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(enterArmed ? Color(hex: 0x082F49) : RemoteDesktopGlassTokens.hudOnDarkMuted)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            enterArmed ? Color(hex: 0x38BDF8) : Color.white.opacity(0.10),
+                                            in: Capsule()
+                                        )
+                                }
+                            }
                         }
-
-                        Text(L10n.tr(cancelArmed ? "松开取消" : "松手输入"))
-                            .font(.orbisCaption(.semibold))
-                            .foregroundStyle(cancelArmed ? RemoteDesktopGlassTokens.hudDanger : RemoteDesktopGlassTokens.hudOnDark)
-                            .lineLimit(1)
+                        .frame(minWidth: 230, maxWidth: 340)
                     }
                 }
             }
@@ -6164,6 +6318,7 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                     )
             )
             .shadow(color: .black.opacity(0.38), radius: 14, y: 4)
+            .allowsHitTesting(isHandsFree)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("remote-desktop-voice-capsule")
         }
@@ -6214,6 +6369,197 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                 .frame(minHeight: 26)
                 .background(bg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
+    }
+}
+
+private struct RemoteDesktopThumbHoldPadView: View {
+    let isListening: Bool
+    let isFinishing: Bool
+    let holdIntent: RemoteDesktopVoiceCommitIntent
+    let audioLevel: Float
+    let language: OrbisVoiceLanguage
+    let dockSide: Int
+    let bottomOffset: CGFloat
+    let onBottomOffsetChange: (CGFloat) -> Void
+    let onFlipSide: () -> Void
+    let onCycleLanguage: () -> Void
+    let onClose: () -> Void
+    let onPressStart: () -> Void
+    let onPressDrag: (CGFloat, CGFloat) -> Void
+    let onPressRelease: () -> Void
+    let onPressCancel: () -> Void
+    let onAccessibilityActivate: () -> Void
+
+    @State private var dragStartOffset: CGFloat? = nil
+    @State private var didFlipInDrag = false
+
+    private var isCancelling: Bool { isListening && holdIntent == .cancel }
+    private var isEnterArmed: Bool { isListening && holdIntent == .injectAndEnter }
+
+    private var pedalLabel: String {
+        L10n.tr(
+            isFinishing ? "正在整理语音" :
+                isCancelling ? "松开 取消" :
+                isEnterArmed ? "松手 并回车" :
+                isListening ? "松手上屏" : "按住 说话"
+        )
+    }
+
+    private var pedalColor: Color {
+        if isCancelling { return Color(hex: 0xF87171) }
+        if isEnterArmed { return Color(hex: 0x7DD3FC) }
+        return RemoteDesktopGlassTokens.hudOnDark
+    }
+
+    @ViewBuilder
+    private var gripHandle: some View {
+        Button {
+            if !isListening { onFlipSide() }
+        } label: {
+            VStack(spacing: 3) {
+                ForEach(0..<3, id: \.self) { _ in
+                    Circle()
+                        .fill(Color.white.opacity(0.42))
+                        .frame(width: 3.5, height: 3.5)
+                }
+            }
+            .frame(width: 22, height: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.tr("拖动调高度，点击切换左右手"))
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 5)
+                .onChanged { value in
+                    if dragStartOffset == nil {
+                        dragStartOffset = bottomOffset
+                        didFlipInDrag = false
+                    }
+                    let base = dragStartOffset ?? bottomOffset
+                    onBottomOffsetChange(min(220, max(0, base - value.translation.height)))
+                    if !didFlipInDrag {
+                        if dockSide >= 0 && value.translation.width <= -62 {
+                            didFlipInDrag = true
+                            onFlipSide()
+                        } else if dockSide < 0 && value.translation.width >= 62 {
+                            didFlipInDrag = true
+                            onFlipSide()
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    dragStartOffset = nil
+                    didFlipInDrag = false
+                }
+        )
+    }
+
+    @ViewBuilder
+    private var closeButton: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(RemoteDesktopGlassTokens.hudOnDarkMuted)
+                .frame(width: 30, height: 30)
+                .background(Color.white.opacity(0.10), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isListening)
+        .accessibilityLabel(L10n.tr("关闭"))
+    }
+
+    @ViewBuilder
+    private var langChip: some View {
+        Button(action: onCycleLanguage) {
+            Text(language.badge)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(RemoteDesktopGlassTokens.hudOnDark)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 28)
+                .background(RemoteDesktopGlassTokens.hudButtonFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(isListening)
+        .accessibilityLabel(L10n.tr(language.accessibilityKey))
+        .accessibilityIdentifier("remote-desktop-hold-lang")
+    }
+
+    @ViewBuilder
+    private var holdPedal: some View {
+        let waveLevel: Float = isCancelling ? audioLevel * 0.22 : audioLevel
+        ZStack {
+            HStack(spacing: 6) {
+                if isListening {
+                    OrbisVoiceWaveformBars(level: waveLevel, tint: pedalColor)
+                } else {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                Text(pedalLabel)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                if isListening {
+                    OrbisVoiceWaveformBars(level: waveLevel, tint: pedalColor)
+                }
+            }
+            .foregroundStyle(pedalColor)
+            .padding(.horizontal, 14)
+            .frame(minWidth: 114, minHeight: 44)
+            .background(
+                isCancelling ? RemoteDesktopGlassTokens.hudDanger.opacity(0.30) :
+                    isEnterArmed ? Color(hex: 0x38BDF8).opacity(0.34) :
+                    isListening ? Color(hex: 0x38BDF8).opacity(0.24) : Color.white.opacity(0.15),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        isCancelling ? RemoteDesktopGlassTokens.hudDanger.opacity(0.62) :
+                            isListening ? Color(hex: 0x38BDF8).opacity(0.62) : Color.white.opacity(0.24),
+                        lineWidth: 1
+                    )
+            )
+
+            if !isFinishing {
+                RemoteDesktopVoiceTouchOverlay(
+                    accessibilityLabel: pedalLabel,
+                    accessibilityIdentifier: "remote-desktop-voice-hold-pedal",
+                    isSelected: isListening,
+                    onPressStart: onPressStart,
+                    onPressDrag: onPressDrag,
+                    onPressRelease: { _, _, _, _ in onPressRelease() },
+                    onPressCancel: onPressCancel,
+                    onAccessibilityActivate: onAccessibilityActivate
+                )
+            }
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .frame(height: 44)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if dockSide < 0 {
+                holdPedal
+                langChip
+                closeButton
+                gripHandle
+            } else {
+                gripHandle
+                closeButton
+                langChip
+                holdPedal
+            }
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 5)
+        .background(RemoteDesktopGlassTokens.hudDockFill, in: Capsule())
+        .overlay(Capsule().strokeBorder(RemoteDesktopGlassTokens.hudGlassBorder, lineWidth: 1))
+        .shadow(color: .black.opacity(0.38), radius: 14, y: 4)
+        .offset(y: -bottomOffset)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("remote-desktop-voice-hold-bar")
     }
 }
 #endif

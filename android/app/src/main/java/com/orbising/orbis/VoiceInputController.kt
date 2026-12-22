@@ -532,11 +532,13 @@ internal fun resolveChatVoiceHoldAction(
 internal fun resolveRemoteDesktopHoldBarIntent(
     dxDp: Float,
     dyDp: Float,
+    dockSide: Int = 1,
 ): RemoteDesktopVoiceCommitIntent {
-    if (dxDp <= -46f || (dyDp <= -58f && dxDp <= -14f)) {
+    val inwardDx = if (dockSide >= 0) -dxDp else dxDp
+    if (inwardDx >= 46f || dyDp >= 52f) {
         return RemoteDesktopVoiceCommitIntent.Cancel
     }
-    if (dxDp >= 46f || (dyDp <= -58f && dxDp >= 18f)) {
+    if (dyDp <= -42f || inwardDx <= -46f) {
         return RemoteDesktopVoiceCommitIntent.InjectAndEnter
     }
     return RemoteDesktopVoiceCommitIntent.Inject
@@ -2321,11 +2323,11 @@ internal class RemoteDesktopVoiceController(context: Context) : RecognitionListe
         return false
     }
 
-    fun updateHoldBarDrag(dx: Float, dy: Float): Boolean {
+    fun updateHoldBarDrag(dx: Float, dy: Float, dockSide: Int = 1): Boolean {
         if (phase != VoiceCapturePhase.Listening || captureMode != RemoteDesktopVoiceCaptureMode.Hold) {
             return false
         }
-        val next = resolveRemoteDesktopHoldBarIntent(dxDp = dx, dyDp = dy)
+        val next = resolveRemoteDesktopHoldBarIntent(dxDp = dx, dyDp = dy, dockSide = dockSide)
         if (next != holdIntent) {
             holdIntent = next
             return true

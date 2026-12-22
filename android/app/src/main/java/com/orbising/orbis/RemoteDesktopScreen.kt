@@ -1011,6 +1011,32 @@ internal fun RemoteDesktopScreen(
     var voiceReceiptSeq by remember { mutableIntStateOf(0) }
     var voicePressTappedHandsFree by remember { mutableStateOf(false) }
     var voiceHoldBarOpen by rememberSaveable { mutableStateOf(false) }
+    val voiceHoldPrefs = remember(context) {
+        context.applicationContext.getSharedPreferences("orbis_voice_prefs", Context.MODE_PRIVATE)
+    }
+    var voiceHoldSide by rememberSaveable {
+        mutableIntStateOf(
+            voiceHoldPrefs.getInt("orbis.rd.voiceHoldSide", 1).let { if (it < 0) -1 else 1 },
+        )
+    }
+    var voiceHoldBottomDp by rememberSaveable {
+        mutableFloatStateOf(
+            voiceHoldPrefs.getFloat("orbis.rd.voiceHoldBottomDp", 14f).coerceIn(0f, 220f),
+        )
+    }
+    var voiceHoldFromThumbPad by remember { mutableStateOf(false) }
+    val updateVoiceHoldSide: (Int) -> Unit = { next ->
+        val normalized = if (next < 0) -1 else 1
+        if (voiceHoldSide != normalized) {
+            voiceHoldSide = normalized
+            runCatching { voiceHoldPrefs.edit().putInt("orbis.rd.voiceHoldSide", normalized).apply() }
+        }
+    }
+    val updateVoiceHoldBottomDp: (Float) -> Unit = { next ->
+        val clamped = next.coerceIn(0f, 220f)
+        voiceHoldBottomDp = clamped
+        runCatching { voiceHoldPrefs.edit().putFloat("orbis.rd.voiceHoldBottomDp", clamped).apply() }
+    }
     var handsFreeBackspaceEditingLiveBuffer by remember { mutableStateOf(false) }
     var miniEditBarOpen by rememberSaveable { mutableStateOf(false) }
     var miniEditBarOffsetXDp by rememberSaveable { mutableFloatStateOf(0f) }
@@ -1421,6 +1447,7 @@ internal fun RemoteDesktopScreen(
         onPressStart = {
             hudRailInteractionTick++
             if (ui.controlEnabled && connected && supported && !voiceController.isActive) {
+                voiceHoldFromThumbPad = true
                 if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 } else {
@@ -1430,7 +1457,7 @@ internal fun RemoteDesktopScreen(
         },
         onPressDrag = { dxDp, dyDp ->
             hudRailInteractionTick++
-            if (voiceController.updateHoldBarDrag(dxDp, dyDp)) {
+            if (voiceController.updateHoldBarDrag(dxDp, dyDp, dockSide = voiceHoldSide)) {
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             }
         },
@@ -1452,11 +1479,14 @@ internal fun RemoteDesktopScreen(
             onPressStart = {
                 hudRailInteractionTick++
                 if (ui.controlEnabled && connected && supported) {
+                    voiceHoldFromThumbPad = false
                     if (voiceController.isActive) {
                         voicePressTappedHandsFree = voiceController.captureMode == RemoteDesktopVoiceCaptureMode.HandsFree &&
                             voiceController.phase == VoiceCapturePhase.Listening
                     } else if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                         voicePressTappedHandsFree = false
+                        if (anchor == RemoteDesktopVoiceAnchor.LeftEdge) updateVoiceHoldSide(-1)
+                        else if (anchor == RemoteDesktopVoiceAnchor.RightEdge) updateVoiceHoldSide(1)
                         voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                     } else {
                         voicePressTappedHandsFree = false
@@ -1482,10 +1512,21 @@ internal fun RemoteDesktopScreen(
                     if (shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs, maxDistDp) &&
                         voiceController.liveDisplayText.isBlank()
                     ) {
-                        // Authentic WeChat interaction: tapping the small mic icon toggles the
-                        // thumb-positioned "按住 说话" bar instead of abruptly leaving auto-recording on!
+                        // Tapping [🎤] opens the edge-docked thumb Hold-to-Talk pad on the same
+                        // side the thumb just tapped from (never stuck in the unreachable bottom-center!).
                         voiceController.cancel()
-                        voiceHoldBarOpen = !voiceHoldBarOpen
+                        val nextOpen = !voiceHoldBarOpen
+                        if (nextOpen) {
+                            when (anchor) {
+                                RemoteDesktopVoiceAnchor.LeftEdge -> updateVoiceHoldSide(-1)
+                                RemoteDesktopVoiceAnchor.RightEdge -> updateVoiceHoldSide(1)
+                                else -> {}
+                            }
+                            if (isImmersive && hudRailYRatio > 0.64f) {
+                                hudRailYRatio = 0.42f
+                            }
+                        }
+                        voiceHoldBarOpen = nextOpen
                     } else {
                         val resolved = resolveRemoteDesktopVoiceHoldIntent(dxDp, dyDp, anchor)
                         voiceController.finish(resolved)
@@ -2240,17 +2281,16 @@ internal fun RemoteDesktopScreen(
             val showVoiceCapsuleImmersive = voiceController.isActive || voiceUndoReceipt != null
             val showVoiceHoldBarImmersive = voiceHoldBarOpen
             val showMiniEditBarImmersive = miniEditBarOpen && !panelOpen
-            if (ui.controlEnabled && connected && supported && (showVoiceCapsuleImmersive || showVoiceHoldBarImmersive || showMiniEditBarImmersive)) {
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .then(if (panelOpen) Modifier.imePadding().padding(bottom = 58.dp) else Modifier.navigationBarsPadding().padding(bottom = 12.dp))
-                        .displayCutoutPadding()
-                        .padding(horizontal = 16.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (showVoiceCapsuleImmersive) {
+            if (ui.controlEnabled && connected && supported) {
+                // Eye Zone (Center): Live character-streaming draft + 20-bar Living Ink voiceprint
+                // floats in the center of the screen where the user's gaze already rests.
+                if (showVoiceCapsuleImmersive) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .displayCutoutPadding()
+                            .padding(horizontal = 24.dp, vertical = 16.dp),
+                    ) {
                         RemoteDesktopVoiceFloatingCapsule(
                             phase = voiceController.phase,
                             captureMode = voiceController.captureMode,
@@ -2259,6 +2299,8 @@ internal fun RemoteDesktopScreen(
                             audioLevel = voiceController.audioLevel,
                             liveText = voiceController.liveDisplayText,
                             receipt = voiceUndoReceipt,
+                            fromThumbPad = voiceHoldFromThumbPad,
+                            thumbPadSide = voiceHoldSide,
                             onCycleLanguage = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 voiceController.cycleLanguage()
@@ -2298,13 +2340,34 @@ internal fun RemoteDesktopScreen(
                             onDismissReceipt = { voiceUndoReceipt = null },
                         )
                     }
-                    if (showVoiceHoldBarImmersive) {
-                        RemoteDesktopHoldToTalkBar(
+                }
+
+                // Thumb Zone (Outer Left/Right Edge): Ergonomic Hold-to-Talk pedal hugged right to
+                // the user's holding thumb (never stuck in the unreachable bottom-center!).
+                if (showVoiceHoldBarImmersive) {
+                    Box(
+                        modifier = Modifier
+                            .align(if (voiceHoldSide < 0) Alignment.BottomStart else Alignment.BottomEnd)
+                            .then(
+                                if (panelOpen) Modifier.imePadding().padding(bottom = 58.dp)
+                                else Modifier.navigationBarsPadding().padding(bottom = 12.dp),
+                            )
+                            .displayCutoutPadding()
+                            .padding(horizontal = 10.dp),
+                    ) {
+                        RemoteDesktopThumbHoldPad(
                             phase = voiceController.phase,
                             holdIntent = voiceController.holdIntent,
                             audioLevel = voiceController.audioLevel,
                             language = voiceController.language,
+                            dockSide = voiceHoldSide,
+                            bottomOffsetDp = voiceHoldBottomDp,
                             holdCallbacks = holdPedalCallbacks,
+                            onBottomOffsetChange = updateVoiceHoldBottomDp,
+                            onFlipSide = {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                updateVoiceHoldSide(-voiceHoldSide)
+                            },
                             onCycleLanguage = {
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 voiceController.cycleLanguage()
@@ -2316,8 +2379,16 @@ internal fun RemoteDesktopScreen(
                             },
                         )
                     }
+                }
 
-                    if (showMiniEditBarImmersive) {
+                if (showMiniEditBarImmersive) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .displayCutoutPadding()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                    ) {
                         RemoteDesktopMiniEditBar(
                             offsetXDp = miniEditBarOffsetXDp,
                             offsetYDp = miniEditBarOffsetYDp,
@@ -2451,15 +2522,13 @@ internal fun RemoteDesktopScreen(
                     val showVoiceCapsulePortrait = voiceController.isActive || voiceUndoReceipt != null
                     val showVoiceHoldBarPortrait = voiceHoldBarOpen
                     val showMiniEditBarPortrait = miniEditBarOpen && !panelOpen
-                    if (ui.controlEnabled && connected && supported && (showVoiceCapsulePortrait || showVoiceHoldBarPortrait || showMiniEditBarPortrait)) {
-                        Column(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 8.dp, vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (showVoiceCapsulePortrait) {
+                    if (ui.controlEnabled && connected && supported) {
+                        if (showVoiceCapsulePortrait) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                            ) {
                                 RemoteDesktopVoiceFloatingCapsule(
                                     phase = voiceController.phase,
                                     captureMode = voiceController.captureMode,
@@ -2468,6 +2537,8 @@ internal fun RemoteDesktopScreen(
                                     audioLevel = voiceController.audioLevel,
                                     liveText = voiceController.liveDisplayText,
                                     receipt = voiceUndoReceipt,
+                                    fromThumbPad = voiceHoldFromThumbPad,
+                                    thumbPadSide = voiceHoldSide,
                                     onCycleLanguage = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         voiceController.cycleLanguage()
@@ -2507,13 +2578,27 @@ internal fun RemoteDesktopScreen(
                                     onDismissReceipt = { voiceUndoReceipt = null },
                                 )
                             }
-                            if (showVoiceHoldBarPortrait) {
-                                RemoteDesktopHoldToTalkBar(
+                        }
+
+                        if (showVoiceHoldBarPortrait) {
+                            Box(
+                                modifier = Modifier
+                                    .align(if (voiceHoldSide < 0) Alignment.BottomStart else Alignment.BottomEnd)
+                                    .padding(horizontal = 4.dp, vertical = 8.dp),
+                            ) {
+                                RemoteDesktopThumbHoldPad(
                                     phase = voiceController.phase,
                                     holdIntent = voiceController.holdIntent,
                                     audioLevel = voiceController.audioLevel,
                                     language = voiceController.language,
+                                    dockSide = voiceHoldSide,
+                                    bottomOffsetDp = voiceHoldBottomDp,
                                     holdCallbacks = holdPedalCallbacks,
+                                    onBottomOffsetChange = updateVoiceHoldBottomDp,
+                                    onFlipSide = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        updateVoiceHoldSide(-voiceHoldSide)
+                                    },
                                     onCycleLanguage = {
                                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                         voiceController.cycleLanguage()
@@ -2525,8 +2610,14 @@ internal fun RemoteDesktopScreen(
                                     },
                                 )
                             }
+                        }
 
-                            if (showMiniEditBarPortrait) {
+                        if (showMiniEditBarPortrait) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                            ) {
                                 RemoteDesktopMiniEditBar(
                                     offsetXDp = miniEditBarOffsetXDp,
                                     offsetYDp = miniEditBarOffsetYDp,
@@ -8039,6 +8130,8 @@ private fun RemoteDesktopVoiceFloatingCapsule(
     audioLevel: Float = 0f,
     liveText: String,
     receipt: RemoteDesktopVoiceUndoReceipt?,
+    fromThumbPad: Boolean = true,
+    thumbPadSide: Int = 1,
     onCycleLanguage: () -> Unit = {},
     onHandsFreeCommit: (RemoteDesktopVoiceCommitIntent) -> Unit,
     onHandsFreeBackspaceStart: () -> Unit = {},
@@ -8062,8 +8155,8 @@ private fun RemoteDesktopVoiceFloatingCapsule(
 
     Column(
         modifier = Modifier
-            .widthIn(min = 240.dp, max = 460.dp)
-            .shadow(14.dp, RoundedCornerShape(24.dp))
+            .widthIn(min = 246.dp, max = 360.dp)
+            .shadow(16.dp, RoundedCornerShape(24.dp))
             .clip(RoundedCornerShape(24.dp))
             .background(RemoteDesktopTokens.HudDockFill)
             .border(
@@ -8071,10 +8164,10 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                 if (cancelArmed) Color(0xFFEF4444).copy(alpha = 0.55f) else RemoteDesktopTokens.HudGlassBorder,
                 RoundedCornerShape(24.dp),
             )
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
             .testTag("remote-desktop-voice-capsule"),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         if (phase == VoiceCapturePhase.Listening || liveText.isNotEmpty()) {
             OrbisLiveVoiceDraftPreview(
@@ -8084,8 +8177,8 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                 textColor = RemoteDesktopTokens.HudOnDark,
                 mutedColor = RemoteDesktopTokens.HudOnDarkMuted,
                 accentColor = waveColor,
-                textStyle = MaterialTheme.typography.bodySmall,
-                maxHeight = 84.dp,
+                textStyle = MaterialTheme.typography.bodyMedium,
+                maxHeight = 108.dp,
                 modifier = Modifier
                     .then(
                         if (isHandsFree && phase == VoiceCapturePhase.Listening && liveText.isNotEmpty()) {
@@ -8172,26 +8265,16 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                     )
                 }
             } else {
-                Box(
-                    modifier = Modifier
-                        .size(if (cancelArmed) 32.dp else 28.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (cancelArmed) Color(0xFFEF4444)
-                            else Color.White.copy(alpha = 0.12f),
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = OrbisSymbols.Close,
-                        contentDescription = null,
-                        tint = if (cancelArmed) Color.White else RemoteDesktopTokens.HudOnDarkMuted,
-                        modifier = Modifier.size(15.dp),
-                    )
+                val enterArmed = holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter
+                val cancelHint = if (fromThumbPad) {
+                    L10n.tr(if (cancelArmed) "松开取消" else if (thumbPadSide < 0) "右滑取消" else "左滑取消")
+                } else {
+                    L10n.tr("松开取消")
                 }
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.Center,
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     if (phase == VoiceCapturePhase.Finishing) {
                         Text(
@@ -8205,41 +8288,101 @@ private fun RemoteDesktopVoiceFloatingCapsule(
                             level = if (cancelArmed) audioLevel * 0.22f else audioLevel,
                             color = waveColor,
                             active = true,
-                            barCount = 20,
-                            height = 24.dp,
+                            barCount = 24,
+                            height = 26.dp,
                         )
                     }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(
+                                    if (cancelArmed) Color(0xFFEF4444)
+                                    else Color.White.copy(alpha = 0.10f),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Icon(
+                                imageVector = OrbisSymbols.Close,
+                                contentDescription = null,
+                                tint = if (cancelArmed) Color.White else RemoteDesktopTokens.HudOnDarkMuted,
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Text(
+                                text = cancelHint,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (cancelArmed) Color.White else RemoteDesktopTokens.HudOnDarkMuted,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+
+                        Text(
+                            text = when {
+                                cancelArmed -> L10n.tr("松开取消")
+                                enterArmed -> L10n.tr("松手并回车")
+                                else -> L10n.tr("松手上屏")
+                            },
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = when {
+                                cancelArmed -> Color(0xFFF87171)
+                                enterArmed -> Color(0xFF38BDF8)
+                                else -> RemoteDesktopTokens.HudOnDark
+                            },
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+
+                        if (fromThumbPad) {
+                            Text(
+                                text = "↑ " + L10n.tr(if (enterArmed) "松手并回车" else "上滑回车"),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(11.dp))
+                                    .background(
+                                        if (enterArmed) Color(0xFF38BDF8)
+                                        else Color.White.copy(alpha = 0.10f),
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (enterArmed) Color(0xFF082F49) else RemoteDesktopTokens.HudOnDarkMuted,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        }
+                    }
                 }
-                Text(
-                    text = when {
-                        cancelArmed -> L10n.tr("松开取消")
-                        holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter -> L10n.tr("松手并回车")
-                        else -> L10n.tr("松手输入")
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = when {
-                        cancelArmed -> Color(0xFFF87171)
-                        holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter -> Color(0xFF38BDF8)
-                        else -> RemoteDesktopTokens.HudOnDark
-                    },
-                    maxLines = 1,
-                    softWrap = false,
-                )
             }
         }
     }
 }
 
 @Composable
-private fun RemoteDesktopHoldToTalkBar(
+private fun RemoteDesktopThumbHoldPad(
     phase: VoiceCapturePhase,
     holdIntent: RemoteDesktopVoiceCommitIntent,
     language: OrbisVoiceLanguage,
+    dockSide: Int,
+    bottomOffsetDp: Float,
     holdCallbacks: OrbisVoiceGestureCallbacks,
+    onBottomOffsetChange: (Float) -> Unit,
+    onFlipSide: () -> Unit,
     onCycleLanguage: () -> Unit,
     onClose: () -> Unit,
     audioLevel: Float = 0f,
 ) {
+    val density = LocalDensity.current.density.coerceAtLeast(1f)
+    val latestOffset by rememberUpdatedState(bottomOffsetDp)
+    val latestSide by rememberUpdatedState(dockSide)
+    val latestOnOffset by rememberUpdatedState(onBottomOffsetChange)
+    val latestOnFlip by rememberUpdatedState(onFlipSide)
+
     val isHolding = phase == VoiceCapturePhase.Listening
     val isCancelling = isHolding && holdIntent == RemoteDesktopVoiceCommitIntent.Cancel
     val isEnterArmed = isHolding && holdIntent == RemoteDesktopVoiceCommitIntent.InjectAndEnter
@@ -8248,52 +8391,116 @@ private fun RemoteDesktopHoldToTalkBar(
             phase == VoiceCapturePhase.Finishing -> "正在整理语音"
             isCancelling -> "松开 取消"
             isEnterArmed -> "松手 并回车"
-            isHolding -> "松开 上屏（右滑回车）"
+            isHolding -> "松手上屏"
             else -> "按住 说话"
         },
     )
 
-    Row(
-        modifier = Modifier
-            .widthIn(min = 250.dp, max = 380.dp)
-            .shadow(14.dp, RoundedCornerShape(26.dp))
-            .clip(RoundedCornerShape(26.dp))
-            .background(RemoteDesktopTokens.HudDockFill)
-            .border(1.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(26.dp))
-            .padding(horizontal = 8.dp, vertical = 6.dp)
-            .testTag("remote-desktop-voice-hold-bar"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
+    val dragAndFlipHandle: @Composable () -> Unit = {
+        Box(
+            modifier = Modifier
+                .size(width = 22.dp, height = 40.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .clickable(
+                    enabled = !isHolding,
+                    role = Role.Button,
+                    onClickLabel = L10n.tr("拖动调高度，点击切换左右手"),
+                    onClick = { latestOnFlip() },
+                )
+                .pointerInput(density) {
+                    var accumDxDp = 0f
+                    var baseOffsetDp = latestOffset
+                    var accumDyDp = 0f
+                    detectDragGestures(
+                        onDragStart = {
+                            accumDxDp = 0f
+                            accumDyDp = 0f
+                            baseOffsetDp = latestOffset
+                        },
+                    ) { change, dragAmount ->
+                        change.consume()
+                        accumDyDp -= dragAmount.y / density
+                        latestOnOffset((baseOffsetDp + accumDyDp).coerceIn(0f, 220f))
+                        accumDxDp += dragAmount.x / density
+                        if (latestSide >= 0 && accumDxDp <= -62f) {
+                            accumDxDp = 0f
+                            latestOnFlip()
+                        } else if (latestSide < 0 && accumDxDp >= 62f) {
+                            accumDxDp = 0f
+                            latestOnFlip()
+                        }
+                    }
+                }
+                .semantics { contentDescription = L10n.tr("拖动调高度，点击切换左右手") },
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(2.8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                repeat(3) {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 3.5.dp, height = 3.5.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.42f)),
+                    )
+                }
+            }
+        }
+    }
+
+    val closeButton: @Composable () -> Unit = {
+        Box(
+            modifier = Modifier
+                .size(30.dp)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.10f))
+                .clickable(enabled = !isHolding, role = Role.Button, onClick = onClose),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = OrbisSymbols.Close,
+                contentDescription = L10n.tr("关闭"),
+                tint = RemoteDesktopTokens.HudOnDarkMuted,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+    }
+
+    val langChip: @Composable () -> Unit = {
         VoiceCapsuleActionChip(
             label = language.badge,
             tag = "remote-desktop-hold-lang",
             contentDescription = L10n.tr(language.accessibilityKey),
             onClick = if (!isHolding) onCycleLanguage else null,
         )
+    }
 
+    val holdPedal: @Composable () -> Unit = {
         Box(
             modifier = Modifier
-                .weight(1f)
-                .height(42.dp)
-                .clip(RoundedCornerShape(21.dp))
+                .widthIn(min = 114.dp)
+                .height(44.dp)
+                .clip(RoundedCornerShape(22.dp))
                 .background(
                     when {
-                        isCancelling -> Color(0xFFEF4444).copy(alpha = 0.28f)
-                        isEnterArmed -> Color(0xFF38BDF8).copy(alpha = 0.30f)
-                        isHolding -> Color(0xFF38BDF8).copy(alpha = 0.22f)
-                        else -> Color.White.copy(alpha = 0.13f)
+                        isCancelling -> Color(0xFFEF4444).copy(alpha = 0.30f)
+                        isEnterArmed -> Color(0xFF38BDF8).copy(alpha = 0.34f)
+                        isHolding -> Color(0xFF38BDF8).copy(alpha = 0.24f)
+                        else -> Color.White.copy(alpha = 0.15f)
                     },
                 )
                 .border(
                     1.dp,
                     when {
-                        isCancelling -> Color(0xFFEF4444).copy(alpha = 0.55f)
-                        isHolding -> Color(0xFF38BDF8).copy(alpha = 0.55f)
-                        else -> Color.White.copy(alpha = 0.20f)
+                        isCancelling -> Color(0xFFEF4444).copy(alpha = 0.62f)
+                        isHolding -> Color(0xFF38BDF8).copy(alpha = 0.62f)
+                        else -> Color.White.copy(alpha = 0.24f)
                     },
-                    RoundedCornerShape(21.dp),
+                    RoundedCornerShape(22.dp),
                 )
+                .padding(horizontal = 14.dp)
                 .orbisVoiceGesture(enabled = phase != VoiceCapturePhase.Finishing, callbacks = holdCallbacks),
             contentAlignment = Alignment.Center,
         ) {
@@ -8301,7 +8508,11 @@ private fun RemoteDesktopHoldToTalkBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                val pedalColor = if (isCancelling) Color(0xFFF87171) else RemoteDesktopTokens.HudOnDark
+                val pedalColor = when {
+                    isCancelling -> Color(0xFFF87171)
+                    isEnterArmed -> Color(0xFF7DD3FC)
+                    else -> RemoteDesktopTokens.HudOnDark
+                }
                 val pedalWaveLevel = if (isCancelling) audioLevel * 0.22f else audioLevel
                 if (isHolding) {
                     OrbisVoiceWaveformBars(
@@ -8316,7 +8527,7 @@ private fun RemoteDesktopHoldToTalkBar(
                         imageVector = RemoteDesktopSymbols.VoiceMic,
                         contentDescription = null,
                         tint = pedalColor,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(17.dp),
                     )
                 }
                 Text(
@@ -8324,6 +8535,7 @@ private fun RemoteDesktopHoldToTalkBar(
                     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                     color = pedalColor,
                     maxLines = 1,
+                    softWrap = false,
                 )
                 if (isHolding) {
                     OrbisVoiceWaveformBars(
@@ -8336,21 +8548,32 @@ private fun RemoteDesktopHoldToTalkBar(
                 }
             }
         }
+    }
 
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.10f))
-                .clickable(role = Role.Button, onClick = onClose),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = OrbisSymbols.Close,
-                contentDescription = L10n.tr("关闭"),
-                tint = RemoteDesktopTokens.HudOnDarkMuted,
-                modifier = Modifier.size(15.dp),
-            )
+    Row(
+        modifier = Modifier
+            .offset { IntOffset(0, (-bottomOffsetDp * density).roundToInt()) }
+            .shadow(14.dp, RoundedCornerShape(27.dp))
+            .clip(RoundedCornerShape(27.dp))
+            .background(RemoteDesktopTokens.HudDockFill)
+            .border(1.dp, RemoteDesktopTokens.HudGlassBorder, RoundedCornerShape(27.dp))
+            .padding(horizontal = 7.dp, vertical = 5.dp)
+            .testTag("remote-desktop-voice-hold-bar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        // Mirror-order by thumb side so the large [按住 说话] pedal ALWAYS sits on the outer edge
+        // directly underneath the resting left/right thumb without reaching across utility buttons!
+        if (dockSide < 0) {
+            holdPedal()
+            langChip()
+            closeButton()
+            dragAndFlipHandle()
+        } else {
+            dragAndFlipHandle()
+            closeButton()
+            langChip()
+            holdPedal()
         }
     }
 }
