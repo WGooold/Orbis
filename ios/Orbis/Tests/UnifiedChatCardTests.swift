@@ -96,9 +96,11 @@ struct UnifiedChatCardTests {
         struct Fixture: Decodable { let steps: [[ChatContent]]; let expectedCards: [[String]] }
         let url = try #require(Bundle.module.url(forResource: "chat-card-layout", withExtension: "json", subdirectory: "Fixtures"))
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: url))
-        let expectedHidden = fixture.expectedCards
-            .map { card in card.filter { !$0.hasPrefix("tool:") } }
-            .filter { !$0.isEmpty }
+        let expectedHidden = [
+            fixture.expectedCards
+                .flatMap { $0 }
+                .filter { !$0.hasPrefix("tool:") && !$0.hasPrefix("thinking:") },
+        ].filter { !$0.isEmpty }
         func message(_ id: String, _ content: [ChatContent], role: String = "assistant") -> ChatMessage {
             ChatMessage(messageId: id, role: role, content: content, timestamp: 0, isError: nil)
         }
@@ -180,9 +182,79 @@ struct UnifiedChatCardTests {
         #expect(assistantCardContent(shownPreview[0].messages).tools.count == 1)
 
         let toolOnlyHistoryEntry = message("hist-tool-only", [
+            ChatContent(type: "thinking", text: "中间思考", toolName: nil, artifact: nil),
             ChatContent(type: "tool_call", text: nil, toolName: "read", artifact: nil, toolCallId: "hc-2"),
         ])
         #expect(historyEntryPreviewRows(toolOnlyHistoryEntry, showToolOutput: false).isEmpty)
+    }
+
+    // Scheme A default: serial thinking <-> tool loops and their concluding multi-paragraph prose
+    // coalesce into a single card with one unified process trace segment above prose, while
+    // showToolOutput == false ("完全不显示") strips both tools and intermediate thinking blocks.
+    @Test func serialThinkingAndToolLoopsCoalesceIntoSingleTraceCardAndHideCleanly() {
+        let steps: [[ChatContent]] = [
+            [ChatContent(type: "thinking", text: "step 1", toolName: nil, artifact: nil)],
+            [ChatContent(type: "tool_call", text: nil, toolName: "read_file", artifact: nil,
+                         toolCallId: "t1", arguments: .object(["path": .string("/repo/ios/Presentation.swift")]))],
+            [ChatContent(type: "thinking", text: "step 2", toolName: nil, artifact: nil)],
+            [ChatContent(type: "tool_call", text: nil, toolName: "mcp__orbis__search_files", artifact: nil,
+                         toolCallId: "t2", arguments: .object(["content_pattern": .string("showToolOutput")]))],
+            [ChatContent(type: "thinking", text: "step 3", toolName: nil, artifact: nil)],
+            [
+                ChatContent(type: "tool_call", text: nil, toolName: "edit_file", artifact: nil,
+                            toolCallId: "t3", arguments: .object(["path": .string("/repo/android/MessagePresentation.kt")])),
+                ChatContent(type: "tool_call", text: nil, toolName: "commandExecution", artifact: nil,
+                            toolCallId: "t4", arguments: .object(["command": .string("swift test --filter UnifiedChatCard")])),
+            ],
+            [
+                ChatContent(type: "text", text: "第一段结论。", toolName: nil, artifact: nil),
+                ChatContent(type: "text", text: "第二段结论。", toolName: nil, artifact: nil),
+            ],
+        ]
+        func message(_ id: String, _ content: [ChatContent]) -> ChatMessage {
+            ChatMessage(messageId: id, role: "assistant", content: content, timestamp: 0, isError: nil)
+        }
+        let perStep = steps.enumerated().map { message("s-\($0.offset)", $0.element) }
+        let perBlock = steps.flatMap { $0 }.enumerated().map { message("b-\($0.offset)", [$0.element]) }
+        let bundled = [message("all", steps.flatMap { $0 })]
+
+        for (backend, messages) in [("pi", perStep), ("dsh", bundled), ("claude", perBlock), ("codex", perBlock), ("codexDesktop", perStep)] {
+            let shown = chatRows(chatPresentation(messages, showToolOutput: true).messages, showToolOutput: true)
+            #expect(shown.count == 1, "\(backend) should coalesce into 1 card")
+            let segments = assistantCardSegments(shown[0].messages)
+            #expect(segments.count == 2, "\(backend)")
+            if case .process(_, let items) = segments[0] {
+                #expect(items.count == 7, "\(backend)")
+            } else {
+                Issue.record("Expected leading process segment for \(backend)")
+            }
+            if case .prose(_, let proseMsgs) = segments[1] {
+                #expect(proseMsgs.flatMap(\.content).compactMap(\.text) == ["第一段结论。", "第二段结论。"])
+            } else {
+                Issue.record("Expected concluding prose segment for \(backend)")
+            }
+
+            let hiddenPres = chatPresentation(messages, showToolOutput: false)
+            let hidden = chatRows(hiddenPres.messages, showToolOutput: false)
+            #expect(hidden.count == 1, "\(backend) hidden")
+            #expect(signature(hidden) == [["text:第一段结论。", "text:第二段结论。"]], "\(backend) hidden")
+        }
+
+        // Pure thinking + tool messages without prose are completely invisible when showToolOutput == false.
+        let processOnly = Array(perStep.dropLast())
+        #expect(!hasVisibleNonToolMessages(processOnly))
+
+        // Semantic descriptors & breakdown summary.
+        let dRead = describeChatTool(rawName: "read_file", arguments: .object(["path": .string("/repo/ios/Presentation.swift")]))
+        #expect(dRead.category == .read && dRead.target == "Presentation.swift")
+        let dSearch = describeChatTool(rawName: "mcp__orbis__search_files", inputText: #"{"content_pattern":"showToolOutput"}"#)
+        #expect(dSearch.category == .search && dSearch.target == "showToolOutput")
+        let dCmd = describeChatTool(rawName: "custom_mcp__srv:run_command", inputText: "swift test --filter UnifiedChatCard")
+        #expect(dCmd.category == .command && dCmd.target == "swift test --filter UnifiedChatCard")
+        let dBare = describeChatTool(rawName: "read")
+        #expect(dBare.singleLineTitle == "read")
+        let breakdown = summarizeChatToolBreakdown([dRead, dBare, dSearch, dCmd])
+        #expect(breakdown.contains("2") && breakdown.contains("1"))
     }
 
     @Test func blankTextMixedWithToolCallsProducesNoGhostRowAndNeverLeaksAcrossUserTurns() async {

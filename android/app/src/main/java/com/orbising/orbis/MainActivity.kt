@@ -357,6 +357,7 @@ private fun ToolDetailDialog(detail: ToolDetailView, model: RemoteViewModel, onE
         onClear = { model.readToolDetail(clear = true) },
         onFollow = { if (it) model.readToolDetail(follow = true) else model.stopToolFollow() },
         onExport = onExport,
+        onSelectPart = { model.changeToolPart(it) },
     )
 }
 
@@ -5695,6 +5696,7 @@ internal fun AssistantTurnCard(
         ReplyCardPart("${message.messageId}:$index:${block.type}", block.text.orEmpty())
     } } }
     val content = remember(messages) { assistantCardContent(messages) }
+    val segments = remember(messages) { assistantCardSegments(messages) }
     GrowingReplyCard(cardId, motionParts, messages.any { it.messageId in streamingMessageIds }, replyArrivals) {
         Column(Modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -5708,24 +5710,36 @@ internal fun AssistantTurnCard(
                     }
                 }
             }
-            content.prose.forEach { message ->
-                key(runtimeId, message.messageId) {
-                    CompositionLocalProvider(LocalStreamingText provides (message.messageId in streamingMessageIds)) {
-                    AssistantTurnMessage(
-                        runtimeId = runtimeId,
-                        message = message,
-                        toolActivities = toolActivities,
-                        toolResults = toolResults,
-                        downloads = downloads,
-                        downloadArtifact = downloadArtifact,
-                        downloadFile = downloadFile,
-                        openInWorkspace = openInWorkspace,
-                    )
+            segments.forEach { segment ->
+                key(runtimeId, segment.key) {
+                    when (segment) {
+                        is AssistantCardSegment.Process -> ChatActivityTrace(
+                            runtimeId = runtimeId,
+                            items = segment.items,
+                            activities = toolActivities,
+                            results = toolResults,
+                        )
+                        is AssistantCardSegment.Prose -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            segment.messages.forEach { message ->
+                                key(runtimeId, message.messageId) {
+                                    CompositionLocalProvider(LocalStreamingText provides (message.messageId in streamingMessageIds)) {
+                                        AssistantTurnMessage(
+                                            runtimeId = runtimeId,
+                                            message = message,
+                                            toolActivities = toolActivities,
+                                            toolResults = toolResults,
+                                            downloads = downloads,
+                                            downloadArtifact = downloadArtifact,
+                                            downloadFile = downloadFile,
+                                            openInWorkspace = openInWorkspace,
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if (content.tools.isNotEmpty()) ChatToolGroup(runtimeId, content.tools, toolActivities, toolResults,
-                downloads, downloadArtifact, downloadFile, openInWorkspace)
             if (openInWorkspace != null) {
                 val groups = remember(content.prose, streamingMessageIds, workspaceCwd) {
                     assistantCardWorkspaceDirectoryGroups(content.prose, streamingMessageIds, workspaceCwd)
@@ -5738,43 +5752,431 @@ internal fun AssistantTurnCard(
     }
 }
 
-/** S31: one bounded disclosure for a parallel tool batch, across all native message shapes. */
+private fun ChatToolCategory.iconVector(): ImageVector = when (this) {
+    ChatToolCategory.READ -> OrbisSymbols.Description
+    ChatToolCategory.EDIT, ChatToolCategory.WRITE -> OrbisSymbols.Edit
+    ChatToolCategory.SEARCH -> OrbisSymbols.Search
+    ChatToolCategory.LIST -> OrbisSymbols.Folder
+    ChatToolCategory.COMMAND -> OrbisSymbols.Terminal
+    ChatToolCategory.WEB -> OrbisSymbols.Cloud
+    ChatToolCategory.SUBAGENT -> OrbisSymbols.AccountTree
+    ChatToolCategory.OTHER -> OrbisSymbols.Build
+}
+
+/** Unified Scheme-A activity trace: merges consecutive thinking + tool steps into one compact capsule & flat semantic timeline. */
 @Composable
-private fun ChatToolGroup(
+private fun ChatActivityTrace(
     runtimeId: String,
-    calls: List<ChatCardTool>,
+    items: List<ChatProcessItem>,
     activities: Map<String, ToolActivity>,
     results: Map<String, ChatMessage>,
-    downloads: Map<String, ArtifactDownload>,
-    downloadArtifact: (RemoteArtifact) -> Unit,
-    downloadFile: (String) -> Unit,
-    openInWorkspace: ((String, Boolean) -> Unit)? = null,
 ) {
-    val id = calls.first().key
-    var expanded by rememberSaveable(id) { mutableStateOf(false) }
-    var visible by rememberSaveable(id) { mutableIntStateOf(CHAT_TOOL_PAGE_SIZE) }
-    val summaries = calls.map { call -> results[call.block.toolCallId]?.toolSummary
-        ?: activities[call.block.toolCallId]?.summary ?: call.block.summary }
-    val running = calls.indices.any { index -> summaries[index]?.let { it.phase !in setOf("finished", "cancelled") }
-        ?: (activities[calls[index].block.toolCallId]?.state?.let { it != "finished" } ?: (results[calls[index].block.toolCallId] == null)) }
-    val failed = summaries.any { it?.isError == true } || calls.any { results[it.block.toolCallId]?.isError == true }
-    val status = if (running) L10n.tr("执行中") else if (failed) L10n.tr("执行失败") else L10n.tr("已完成")
-    @Composable fun callView(call: ChatCardTool) {
-        androidx.compose.runtime.key(call.key) {
-            MessageBlocks(runtimeId, call.message.copy(content = listOf(call.block)), activities, results,
-                downloads, downloadArtifact, downloadFile, openInWorkspace = openInWorkspace)
+    if (items.isEmpty()) return
+    val openDetail = LocalToolDetailAction.current
+    val canRead = LocalToolContentAvailable.current
+    val palette = LocalOrbisPalette.current
+
+    fun summaryFor(call: ChatCardTool): ToolSummary? =
+        results[call.block.toolCallId]?.toolSummary
+            ?: activities[call.block.toolCallId]?.summary
+            ?: call.block.summary
+
+    fun descriptorFor(call: ChatCardTool): ChatToolDescriptor {
+        val sum = summaryFor(call)
+        val act = call.block.toolCallId?.let { activities[it] }
+        val res = call.block.toolCallId?.let { results[it] }
+        val rawName = sum?.toolName ?: call.block.toolName ?: act?.toolName ?: res?.toolName ?: call.message.toolName
+        val inputText = sum?.inputSummary?.text ?: call.block.arguments?.toString() ?: call.block.text
+        return describeChatTool(rawName, call.block.arguments, inputText)
+    }
+
+    fun isRunning(call: ChatCardTool): Boolean {
+        val sum = summaryFor(call)
+        if (sum != null) return sum.phase !in setOf("finished", "cancelled")
+        val act = call.block.toolCallId?.let { activities[it] }
+        if (act != null) return act.state != "finished"
+        return call.block.toolCallId == null && call.block.arguments == null && !call.block.text.isNullOrBlank()
+    }
+
+    fun isFailed(call: ChatCardTool): Boolean =
+        summaryFor(call)?.isError == true ||
+            call.block.toolCallId?.let { activities[it]?.isError } == true ||
+            call.block.toolCallId?.let { results[it]?.isError } == true
+
+    // Single thinking only
+    if (items.size == 1 && items[0] is ChatProcessItem.Thinking) {
+        CollapsedThinking((items[0] as ChatProcessItem.Thinking).text)
+        return
+    }
+
+    // Single tool only
+    if (items.size == 1 && items[0] is ChatProcessItem.Tool) {
+        val call = (items[0] as ChatProcessItem.Tool).call
+        val sum = summaryFor(call)
+        val desc = descriptorFor(call)
+        val act = call.block.toolCallId?.let { activities[it] }
+        val res = call.block.toolCallId?.let { results[it] }
+        val live = call.block.toolCallId == null && call.block.arguments == null && !call.block.text.isNullOrBlank()
+        Box(Modifier.fillMaxWidth().testTag("chat-tool-group")) {
+            if (sum != null) {
+                ToolSummaryDisclosure(
+                    summary = sum.copy(toolName = desc.singleLineTitle),
+                    canRead = canRead,
+                    onReadPart = { part -> openDetail(runtimeId, sum, part) },
+                )
+            } else {
+                CollapsedTool(
+                    toolName = desc.singleLineTitle,
+                    arguments = call.block.arguments?.toString() ?: call.block.text,
+                    activity = act,
+                    result = res,
+                    live = live,
+                    summary = null,
+                    canRead = canRead,
+                )
+            }
+        }
+        return
+    }
+
+    // Multi-step unified trace (2+ process items)
+    val traceKey = items.first().key
+    var expanded by rememberSaveable(traceKey) { mutableStateOf(false) }
+    var visible by rememberSaveable(traceKey) { mutableIntStateOf(CHAT_TOOL_PAGE_SIZE) }
+    val tools = items.filterIsInstance<ChatProcessItem.Tool>().map { it.call }
+    val descriptors = tools.map(::descriptorFor)
+    val breakdown = summarizeChatToolBreakdown(descriptors)
+    val anyRunning = tools.any(::isRunning)
+    val anyFailed = tools.any(::isFailed)
+    val totalDurationMs = tools.mapNotNull { summaryFor(it)?.durationMs }.sum()
+
+    data class HeaderModel(val icon: ImageVector, val primary: String, val secondary: String?, val isError: Boolean)
+    val header = when {
+        anyRunning -> {
+            when (val last = items.last()) {
+                is ChatProcessItem.Thinking -> HeaderModel(
+                    OrbisSymbols.Psychology, L10n.tr("思考中…"),
+                    if (tools.isNotEmpty()) L10n.tr("第 {0} 步", tools.size) else null, false,
+                )
+                is ChatProcessItem.Tool -> HeaderModel(
+                    descriptorFor(last.call).category.iconVector(),
+                    descriptorFor(last.call).singleLineTitle,
+                    L10n.tr("第 {0} 步", maxOf(1, tools.size)), false,
+                )
+            }
+        }
+        anyFailed -> HeaderModel(
+            OrbisSymbols.Error,
+            L10n.tr("{0} 步操作，执行失败", maxOf(1, tools.size)),
+            breakdown.ifEmpty { null },
+            true,
+        )
+        tools.isEmpty() -> HeaderModel(OrbisSymbols.Psychology, L10n.tr("思考过程"), null, false)
+        else -> HeaderModel(
+            OrbisSymbols.Build,
+            L10n.tr("已完成 {0} 步操作", tools.size),
+            breakdown.ifEmpty { null },
+            false,
+        )
+    }
+
+    val a11yDetail = header.secondary ?: when {
+        anyRunning -> L10n.tr("执行中")
+        anyFailed -> L10n.tr("执行失败")
+        else -> L10n.tr("已完成")
+    }
+
+    NeumorphSurface(
+        modifier = Modifier.fillMaxWidth().testTag("chat-tool-group"),
+        style = NeumorphStyle.Pressed,
+        shape = RoundedCornerShape(14.dp),
+        shadowScale = 0.35f,
+        contentInset = 12.dp,
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .semantics {
+                        contentDescription = L10n.tr(
+                            "{0}{1}，{2}",
+                            if (expanded) L10n.tr("收起") else L10n.tr("展开"),
+                            header.primary,
+                            a11yDetail,
+                        )
+                    }
+                    .orbisKeyboardFocus()
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                        role = androidx.compose.ui.semantics.Role.Button,
+                    ) { expanded = !expanded }
+                    .heightIn(min = 42.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    header.icon,
+                    contentDescription = null,
+                    tint = when {
+                        header.isError -> MaterialTheme.colorScheme.error
+                        anyRunning -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(
+                    header.primary,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (header.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                )
+                if (!header.secondary.isNullOrBlank()) {
+                    Text(
+                        header.secondary,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                if (totalDurationMs > 0L) {
+                    Text(
+                        String.format(L10n.locale, "%.1fs", totalDurationMs / 1000.0),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = palette.faint,
+                        maxLines = 1,
+                    )
+                }
+                Icon(
+                    if (expanded) Icons.Rounded.ExpandLess else OrbisSymbols.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+
+            OrbisCollapse(expanded) {
+                Column(
+                    Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Box(
+                        Modifier.fillMaxWidth().height(0.75.dp)
+                            .background(palette.hairline.copy(alpha = 0.55f)),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    items.take(visible).forEach { item ->
+                        key(item.key) {
+                            when (item) {
+                                is ChatProcessItem.Thinking -> TimelineThinkingRow(item.key, item.text)
+                                is ChatProcessItem.Tool -> {
+                                    val call = item.call
+                                    val sum = summaryFor(call)
+                                    val desc = descriptorFor(call)
+                                    val res = call.block.toolCallId?.let { results[it] }
+                                    val act = call.block.toolCallId?.let { activities[it] }
+                                    TimelineToolRow(
+                                        call = call,
+                                        descriptor = desc,
+                                        summary = sum,
+                                        activity = act,
+                                        result = res,
+                                        running = isRunning(call),
+                                        failed = isFailed(call),
+                                        canRead = canRead,
+                                        onOpenSheet = { s, part -> openDetail(runtimeId, s, part) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (visible < items.size) {
+                        NeumorphTextButton(
+                            L10n.tr("显示更多步骤（剩余 {0} 项）", items.size - visible),
+                            onClick = { visible += CHAT_TOOL_PAGE_SIZE },
+                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                        )
+                    }
+                }
+            }
         }
     }
-    if (calls.size == 1) { callView(calls.first()); return }
-    Column(Modifier.fillMaxWidth()) {
-        NeumorphTextButton(text = L10n.tr("{0} 次工具调用，{1}", calls.size, status),
-            icon = if (expanded) Icons.Rounded.ExpandLess else OrbisSymbols.KeyboardArrowDown,
-            onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth().testTag("chat-tool-group"))
-        OrbisCollapse(expanded) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                calls.take(visible).forEach { callView(it) }
-                if (visible < calls.size) NeumorphTextButton(L10n.tr("显示更多工具（剩余 {0} 项）", calls.size - visible),
-                    onClick = { visible += CHAT_TOOL_PAGE_SIZE }, modifier = Modifier.fillMaxWidth())
+}
+
+@Composable
+private fun TimelineThinkingRow(itemKey: String, text: String) {
+    var open by rememberSaveable(itemKey) { mutableStateOf(false) }
+    val palette = LocalOrbisPalette.current
+    val firstLine = remember(text) {
+        text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: L10n.tr("思考过程")
+    }
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(role = androidx.compose.ui.semantics.Role.Button) { open = !open }
+                .padding(horizontal = 4.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Icon(OrbisSymbols.Psychology, contentDescription = null, tint = palette.faint, modifier = Modifier.size(14.dp))
+            Text(L10n.tr("思考"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                firstLine,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                if (open) L10n.tr("收起") else L10n.tr("展开"),
+                style = MaterialTheme.typography.labelSmall,
+                color = palette.faint,
+            )
+        }
+        if (open) {
+            Row(Modifier.padding(start = 21.dp, bottom = 4.dp)) {
+                Box(Modifier.width(2.dp).heightIn(min = 16.dp).background(palette.hairline))
+                Spacer(Modifier.width(8.dp))
+                SelectionContainer {
+                    Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineToolRow(
+    call: ChatCardTool,
+    descriptor: ChatToolDescriptor,
+    summary: ToolSummary?,
+    activity: ToolActivity?,
+    result: ChatMessage?,
+    running: Boolean,
+    failed: Boolean,
+    canRead: Boolean,
+    onOpenSheet: (ToolSummary, String) -> Unit,
+) {
+    val palette = LocalOrbisPalette.current
+    val directPart = if (canRead && summary != null) preferredToolDetailPart(summary) else null
+    var inlineOpen by rememberSaveable(call.key) { mutableStateOf(false) }
+    val metaText = when {
+        running -> L10n.tr("执行中")
+        failed -> {
+            val code = summary?.exitCode
+            if (code != null && code != 0) L10n.tr("退出码 {0} · 失败", code) else L10n.tr("执行失败")
+        }
+        summary?.durationMs != null -> String.format(L10n.locale, "%.1fs", summary.durationMs / 1000.0)
+        else -> L10n.tr("已完成")
+    }
+
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                    if (summary != null && directPart != null) {
+                        onOpenSheet(summary, directPart)
+                    } else {
+                        inlineOpen = !inlineOpen
+                    }
+                }
+                .padding(horizontal = 4.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            Icon(
+                if (failed) OrbisSymbols.Error else descriptor.category.iconVector(),
+                contentDescription = null,
+                tint = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(14.dp),
+            )
+            if (!descriptor.target.isNullOrBlank()) {
+                Text(
+                    descriptor.verb,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                Text(
+                    descriptor.target,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    descriptor.baseName,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                metaText,
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                fontWeight = if (failed) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (failed) MaterialTheme.colorScheme.error else palette.faint,
+                maxLines = 1,
+            )
+            Icon(
+                if (directPart != null) OrbisSymbols.ChevronRight else if (inlineOpen) Icons.Rounded.ExpandLess else OrbisSymbols.KeyboardArrowDown,
+                contentDescription = null,
+                tint = if (failed) MaterialTheme.colorScheme.error else palette.faint,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+
+        if (directPart == null && inlineOpen) {
+            Column(
+                Modifier.fillMaxWidth().padding(start = 21.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (summary != null) {
+                    if (summary.durationMs != null || summary.exitCode != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            summary.durationMs?.let {
+                                Text(L10n.tr("耗时 {0} 秒", String.format(L10n.locale, "%.1f", it / 1000.0)),
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            summary.exitCode?.let {
+                                Text(L10n.tr("退出码 {0}", it),
+                                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    listOfNotNull(summary.inputSummary, summary.resultSummary, summary.errorSummary).forEach { part ->
+                        SelectionContainer {
+                            Text(part.text, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                    summary.contents.filter { it.availability != "absent" }.forEach { part ->
+                        NeumorphActionButton(
+                            text = L10n.tr("查看") + toolPartTitle(part.part),
+                            icon = OrbisSymbols.Search,
+                            onClick = { onOpenSheet(summary, part.part) },
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = canRead && part.readCapability != "none" && part.availability in setOf("readable", "pending"),
+                        )
+                    }
+                } else {
+                    val argsText = call.block.arguments?.toString() ?: call.block.text
+                    val resText = result?.content.orEmpty().mapNotNull { it.text }.joinToString("\n").trim().ifBlank { activity?.detail }
+                    listOfNotNull(argsText?.takeIf { it.isNotBlank() }, resText?.takeIf { it.isNotBlank() }).forEach { txt ->
+                        SelectionContainer {
+                            Text(txt, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                        }
+                    }
+                }
             }
         }
     }

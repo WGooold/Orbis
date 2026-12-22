@@ -11,8 +11,15 @@ struct ToolDetailView: View {
     let presentation: ToolContentReader.PresentationToken
     let context: ChatReadContext
     let title: String
+    var summary: ToolSummary? = nil
+    var onSelectPart: ((String) -> Void)? = nil
     private var admitsRead: Bool { reader.isCurrent(presentation) && context.admitsRead }
+    private var selectableParts: [ToolPart] {
+        summary?.contents.filter { $0.availability != "absent" } ?? []
+    }
     var body: some View {
+        let p = OrbisPalette(scheme)
+        let activePart = reader.locator?.part ?? "output"
         VStack(spacing: 16) {
             OrbisPageHeader(title: title, closes: true, back: {
                 if reader.isCurrent(presentation) { dismiss() } else { retire() }
@@ -21,10 +28,44 @@ struct ToolDetailView: View {
                     reader.isCurrent(presentation) ? reader.text : ""
                 }.disabled(reader.text.isEmpty)
             }
+            if let onSelectPart, selectableParts.count > 1 {
+                HStack(spacing: 8) {
+                    ForEach(selectableParts, id: \.part) { part in
+                        let selected = part.part == activePart
+                        let enabled = admitsRead && part.readCapability != "none" && ["readable", "pending"].contains(part.availability)
+                        Button {
+                            if !selected && enabled { onSelectPart(part.part) }
+                        } label: {
+                            Text(toolPartTitle(part.part))
+                                .font(.orbisCaption(selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? p.accent : p.secondary)
+                                .padding(.horizontal, 12).padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(selected ? p.accentSoft : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!enabled)
+                    }
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 24)
+            }
             HStack {
-                Text(toolPartTitle(reader.locator?.part ?? "output")).font(.orbisLabel(.semibold))
+                Text(toolPartTitle(activePart)).font(.orbisLabel(.semibold))
+                if let summary {
+                    if let duration = summary.durationMs {
+                        Text(String(format: "%.1fs", Double(duration) / 1000))
+                            .font(.orbisCaption(mono: true)).foregroundStyle(p.secondary)
+                    }
+                    if let code = summary.exitCode {
+                        Text(L10n.tr("退出码 {0}", code))
+                            .font(.orbisCaption(mono: true))
+                            .foregroundStyle(code == 0 ? p.secondary : p.error)
+                    }
+                }
                 Spacer()
-                Text(L10n.tr("已读取至 {0}", byteCount(reader.throughOffset))).font(.orbisCaption()).foregroundStyle(OrbisPalette(scheme).secondary)
+                Text(L10n.tr("已读取至 {0}", byteCount(reader.throughOffset))).font(.orbisCaption()).foregroundStyle(p.secondary)
             }.padding(.horizontal, 24)
             if reader.discardedPrefix { OrbisStatusWithInfo(title: L10n.tr("较早内容已清空"), message: L10n.tr("已清空较早内容，当前只保留最近读取的 2 MiB。")).padding(.horizontal, 24) }
             if !reader.gaps.isEmpty { OrbisStatusWithInfo(title: L10n.tr("内容不完整"), message: L10n.tr("来源存在不可恢复的内容缺口，当前读取范围不代表完整输出。"), error: true).padding(.horizontal, 24) }

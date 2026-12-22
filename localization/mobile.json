@@ -2937,5 +2937,22 @@
   "识别语言：英语": "Recognition language: English",
   "识别语言：跟随系统": "Recognition language: System",
   "草稿框": "Draft box",
-  "先编辑": "Edit"
+  "先编辑": "Edit",
+  "{0} 步操作，执行失败": "{0} steps, failed",
+  "写 {0} 文件": "{0} writes",
+  "写入": "Write",
+  "子任务": "Subagent",
+  "已完成 {0} 步操作": "Completed {0} steps",
+  "搜 {0} 处": "{0} searches",
+  "搜索": "Search",
+  "改 {0} 文件": "{0} edits",
+  "显示更多步骤（剩余 {0} 项）": "Show more steps ({0} remaining)",
+  "检索": "Fetch",
+  "浏览目录": "List",
+  "第 {0} 步": "Step {0}",
+  "读 {0} 文件": "{0} reads",
+  "读取": "Read",
+  "调 {0} 项": "{0} calls",
+  "跑 {0} 命令": "{0} commands",
+  "退出码 {0} · 失败": "Exit {0} · Failed"
 }

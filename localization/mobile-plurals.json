@@ -55,5 +55,13 @@
   "已引用 {0} 个文件": "Cited {0} file",
   "含 {0} 个较大依赖": "{0} large dependency",
   "共 {0} 项 · {1}": "{0} item · {1}",
-  "已输入 {0} 个文件到电脑": "Inserted {0} file on computer"
+  "已输入 {0} 个文件到电脑": "Inserted {0} file on computer",
+  "{0} 步操作，执行失败": "{0} step, failed",
+  "写 {0} 文件": "{0} write",
+  "已完成 {0} 步操作": "Completed {0} step",
+  "搜 {0} 处": "{0} search",
+  "改 {0} 文件": "{0} edit",
+  "读 {0} 文件": "{0} read",
+  "调 {0} 项": "{0} call",
+  "跑 {0} 命令": "{0} command"
 }

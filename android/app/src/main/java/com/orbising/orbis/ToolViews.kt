@@ -122,8 +122,15 @@ internal fun ToolDetailSheet(
     onClear: () -> Unit,
     onFollow: (Boolean) -> Unit,
     onExport: () -> Unit,
+    onSelectPart: ((String) -> Unit)? = null,
 ) {
     val loading = detail.requestId != null
+    val selectableParts = remember(detail.summary.contents) {
+        detail.summary.contents.filter { it.availability != "absent" }
+    }
+    val sheetDescriptor = remember(detail.summary.toolName, detail.summary.inputSummary) {
+        describeChatTool(detail.summary.toolName, inputText = detail.summary.inputSummary?.text)
+    }
     ModalBottomSheet(
         onDismissRequest = onClose,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -138,13 +145,57 @@ internal fun ToolDetailSheet(
             Row(Modifier.fillMaxWidth().then(sheetDragHandleModifier()).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 NeumorphIconButton(onClick = closeSheet, icon = OrbisSymbols.Close, contentDescription = L10n.tr("关闭"))
-                Text(detail.summary.toolName, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (onSelectPart != null) sheetDescriptor.singleLineTitle else detail.summary.toolName,
+                    Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
                 CopyIconButton(L10n.tr("复制已读取内容"), size = 40.dp, enabled = detail.text.isNotEmpty()) { detail.text }
+            }
+            if (onSelectPart != null && selectableParts.size > 1) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    selectableParts.forEach { part ->
+                        val selected = part.part == detail.part
+                        val enabled = part.readCapability != "none" && part.availability in setOf("readable", "pending") && !detail.exporting
+                        Box(
+                            Modifier
+                                .background(
+                                    color = if (selected) LocalOrbisPalette.current.accentSoft else androidx.compose.ui.graphics.Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp),
+                                )
+                                .clickable(enabled = enabled && !selected, role = Role.Tab) { onSelectPart(part.part) }
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                toolPartTitle(part.part),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
             Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(toolPartTitle(detail.part), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Text(toolPartTitle(detail.part), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                if (onSelectPart != null) {
+                    detail.summary.durationMs?.let {
+                        SummaryCaption(String.format(L10n.locale, "%.1fs", it / 1000.0))
+                    }
+                    detail.summary.exitCode?.let { code ->
+                        Text(
+                            L10n.tr("退出码 {0}", code),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (code == 0) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
                 SummaryCaption(L10n.tr("已读取至 {0}", formatByteCount(detail.offset)))
             }
             if (detail.gaps.isNotEmpty()) {

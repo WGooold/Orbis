@@ -100,9 +100,11 @@ class UnifiedChatCardTest {
             RemoteContent(type = block.getValue("type").jsonPrimitive.content, text = block["text"]?.jsonPrimitive?.content,
                 toolCallId = block["toolCallId"]?.jsonPrimitive?.content, toolName = block["toolName"]?.jsonPrimitive?.content)
         } }
-        val expectedHidden = fixture.getValue("expectedCards").jsonArray
-            .map { card -> card.jsonArray.map { it.jsonPrimitive.content }.filterNot { it.startsWith("tool:") } }
-            .filter { it.isNotEmpty() }
+        val expectedHidden = listOf(
+            fixture.getValue("expectedCards").jsonArray
+                .flatMap { card -> card.jsonArray.map { it.jsonPrimitive.content } }
+                .filterNot { it.startsWith("tool:") || it.startsWith("thinking:") },
+        ).filter { it.isNotEmpty() }
         val perStep = steps.mapIndexed { index, blocks -> ChatMessage("step-$index", "assistant", blocks, 0) }
         val perBlock = steps.flatten().mapIndexed { index, block -> ChatMessage("block-$index", "assistant", listOf(block), 0) }
         val bundled = listOf(ChatMessage("bundled", "assistant", steps.flatten(), 0))
@@ -183,5 +185,70 @@ class UnifiedChatCardTest {
             ChatPresentationRequest(ChatPresentationIdentity("host", "rt-3", "sess-3", 0), visibleProseTruncated, emptyMap(), emptyMap(), emptyMap(), showToolOutput = false)
         )
         assertEquals("prose-trunc" to 16384L, projProseTrunc.truncated)
+    }
+
+    // Scheme A default: serial thinking <-> tool loops and their concluding multi-paragraph prose
+    // coalesce into 1 single card with 1 unified process segment above prose across all backend packings,
+    // while showToolOutput == false ("完全不显示") strips both tools and intermediate thinking blocks.
+    @Test fun `serial thinking and tool loops coalesce into a single trace card and hide cleanly`() {
+        val steps = listOf(
+            listOf(RemoteContent("thinking", text = "step 1")),
+            listOf(RemoteContent("tool_call", toolCallId = "t1", toolName = "read_file",
+                arguments = buildJsonObject { put("path", "/repo/ios/Presentation.swift") })),
+            listOf(RemoteContent("thinking", text = "step 2")),
+            listOf(RemoteContent("tool_call", toolCallId = "t2", toolName = "mcp__orbis__search_files",
+                arguments = buildJsonObject { put("content_pattern", "showToolOutput") })),
+            listOf(RemoteContent("thinking", text = "step 3")),
+            listOf(
+                RemoteContent("tool_call", toolCallId = "t3", toolName = "edit_file",
+                    arguments = buildJsonObject { put("path", "/repo/android/MessagePresentation.kt") }),
+                RemoteContent("tool_call", toolCallId = "t4", toolName = "commandExecution",
+                    arguments = buildJsonObject { put("command", "swift test --filter UnifiedChatCard") }),
+            ),
+            listOf(
+                RemoteContent("text", text = "第一段结论。"),
+                RemoteContent("text", text = "第二段结论。"),
+            ),
+        )
+        val perStep = steps.mapIndexed { index, blocks -> ChatMessage("s-$index", "assistant", blocks, 0) }
+        val perBlock = steps.flatten().mapIndexed { index, block -> ChatMessage("b-$index", "assistant", listOf(block), 0) }
+        val bundled = listOf(ChatMessage("all", "assistant", steps.flatten(), 0))
+
+        for ((backend, messages) in listOf("pi" to perStep, "dsh" to bundled, "claude" to perBlock,
+                "codex" to perBlock, "codexDesktop" to perStep)) {
+            val shownPres = buildConversationPresentation(messages, showToolOutput = true)
+            val shown = buildChatListItems(shownPres.messages, showToolOutput = true)
+                .filterIsInstance<ChatListItem.AssistantTurn>()
+            assertEquals("$backend should coalesce into 1 card", 1, shown.size)
+            val segments = assistantCardSegments(shown.single().messages)
+            assertEquals(backend, 2, segments.size)
+            val proc = segments[0] as AssistantCardSegment.Process
+            assertEquals(backend, 7, proc.items.size)
+            val proseSeg = segments[1] as AssistantCardSegment.Prose
+            assertEquals(listOf("第一段结论。", "第二段结论。"), proseSeg.messages.flatMap { it.content }.mapNotNull { it.text })
+
+            val hiddenPres = buildConversationPresentation(messages, showToolOutput = false)
+            val hidden = buildChatListItems(hiddenPres.messages, showToolOutput = false)
+                .filterIsInstance<ChatListItem.AssistantTurn>()
+            assertEquals("$backend hidden", 1, hidden.size)
+            assertEquals(backend, listOf(listOf("text:第一段结论。", "text:第二段结论。")), signature(hidden))
+        }
+
+        val processOnly = perStep.dropLast(1)
+        assertFalse(hasVisibleNonToolMessages(processOnly))
+
+        val dRead = describeChatTool("read_file", buildJsonObject { put("path", "/repo/ios/Presentation.swift") })
+        assertEquals(ChatToolCategory.READ, dRead.category)
+        assertEquals("Presentation.swift", dRead.target)
+        val dSearch = describeChatTool("mcp__orbis__search_files", inputText = """{"content_pattern":"showToolOutput"}""")
+        assertEquals(ChatToolCategory.SEARCH, dSearch.category)
+        assertEquals("showToolOutput", dSearch.target)
+        val dCmd = describeChatTool("custom_mcp__srv:run_command", inputText = "swift test --filter UnifiedChatCard")
+        assertEquals(ChatToolCategory.COMMAND, dCmd.category)
+        assertEquals("swift test --filter UnifiedChatCard", dCmd.target)
+        val dBare = describeChatTool("read")
+        assertEquals("read", dBare.singleLineTitle)
+        val breakdown = summarizeChatToolBreakdown(listOf(dRead, dBare, dSearch, dCmd))
+        assertTrue(breakdown.contains("2") && breakdown.contains("1"))
     }
 }

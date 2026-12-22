@@ -6,6 +6,7 @@ import ImageIO
 struct ChatToolPresentation {
     let context: ChatReadContext
     let token: ToolContentReader.PresentationToken
+    var summary: ToolSummary? = nil
 }
 
 struct ChatEntryPresentation {
@@ -20,6 +21,7 @@ private struct ChatToolSheet: View {
     let title: String
     let onDismiss: () -> Void
     let onReplace: () -> Void
+    var onSelectPart: ((String) -> Void)? = nil
     @State private var open = true
     var body: some View {
         Color.clear.frame(width: 0, height: 0)
@@ -28,7 +30,8 @@ private struct ChatToolSheet: View {
                 onDismiss()
             }, retireIndependently: true) {
                 ToolDetailView(reader: presentation.context.connection.toolContent,
-                    presentation: presentation.token, context: presentation.context, title: title).orbisSheet([.large])
+                    presentation: presentation.token, context: presentation.context, title: title,
+                    summary: presentation.summary, onSelectPart: onSelectPart).orbisSheet([.large])
                     .modifier(ChatToolReplacementProbe(token: presentation.token, onReplace: onReplace))
             }
     }
@@ -60,7 +63,8 @@ struct ChatTranscriptInteractionHost: View {
                 case .tool(let value, let title):
                     ChatToolSheet(presentation: value, title: title,
                         onDismiss: { state.dismiss(presentation) },
-                        onReplace: { state.replaceTool(presentation) }).id(value.token)
+                        onReplace: { state.replaceTool(presentation) },
+                        onSelectPart: { part in state.selectToolPart(presentation, part: part) }).id(value.token)
                 case .entry(let value):
                     ChatEntrySheet(presentation: value) { state.dismiss(presentation) }
                         .id(value.handle.requestId)
@@ -142,10 +146,17 @@ struct ChatMessageRow: View, Equatable {
                         }
                     } else {
                         let content = assistantCardContent(row.messages)
-                        ForEach(content.prose) { message in
-                            MessageContentView(message: message, toolResults: toolResults, streaming: streamingMessageIds.contains(message.messageId), readContext: readContext)
+                        let segments = assistantCardSegments(row.messages)
+                        ForEach(segments) { segment in
+                            switch segment {
+                            case .process(_, let items):
+                                ChatActivityTrace(items: items, results: toolResults, prepared: toolText, readContext: readContext)
+                            case .prose(_, let messages):
+                                ForEach(messages) { message in
+                                    MessageContentView(message: message, toolResults: toolResults, streaming: streamingMessageIds.contains(message.messageId), readContext: readContext)
+                                }
+                            }
                         }
-                        if !content.tools.isEmpty { ChatToolGroup(calls: content.tools, results: toolResults, prepared: toolText, readContext: readContext) }
                         workspaceDirectoryCards(content.prose)
                     }
                     if row.isUser && !uploads.isEmpty { PendingAttachments(tasks: uploads) }
@@ -368,42 +379,427 @@ private struct PendingSendStatus: View {
     }
 }
 
-/// A batch remains one compact group even if a backend uses one message per call.
-private struct ChatToolGroup: View {
+/// Unified Scheme-A activity trace: merges consecutive thinking and tool-call steps into one
+/// compact disclosure header and a flat 1-level semantic timeline without nested heavy boxes.
+private struct ChatActivityTrace: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.orbisAppearance) private var visualStyle
+    @Environment(\.orbisReduceMotion) private var reduced
+    @Environment(\.chatReadingInteraction) private var readingInteraction
+    @Environment(\.chatTranscriptInteractionState) private var interactions
     @Environment(\.chatTranscriptRowInteraction) private var rowInteraction
-    let calls: [ChatCardTool]
+    let items: [ChatProcessItem]
     let results: [String: ChatMessage]
     let prepared: [String: PreparedChatToolText]
     let readContext: ChatReadContext?
+    @State private var localExpanded = false
     @State private var visible = chatToolPageSize
-    private func summary(_ call: ChatCardTool) -> ToolSummary? { call.block.toolCallId.flatMap { results[$0]?.toolSummary } ?? call.block.summary }
-    private var phase: String {
-        let running = calls.contains { call in
-            if let value = summary(call) { return !["finished", "cancelled"].contains(value.phase) }
-            return call.block.toolCallId.flatMap { results[$0] } == nil
-        }
-        if running { return L10n.tr("执行中") }
-        if calls.contains(where: { summary($0)?.isError == true || $0.block.toolCallId.flatMap { results[$0]?.isError } == true }) { return L10n.tr("执行失败") }
-        return L10n.tr("已完成")
+    @State private var localDisclosures: Set<String> = []
+    @State private var localPresentation: ChatToolPresentation?
+    @State private var localPresentationTitle: String = ""
+
+    private var tools: [ChatCardTool] {
+        items.compactMap { if case .tool(let call) = $0 { return call } else { return nil } }
     }
-    var body: some View {
-        let visible = rowInteraction?.visibleTools ?? self.visible
-        if calls.count == 1 {
-            MessageContentView(message: calls[0].displayMessage, toolResults: results, preparedTool: prepared[calls[0].id], readContext: readContext)
+
+    private func summary(for call: ChatCardTool) -> ToolSummary? {
+        call.block.toolCallId.flatMap { results[$0]?.toolSummary } ?? call.block.summary
+    }
+
+    private func descriptor(for call: ChatCardTool) -> ChatToolDescriptor {
+        let sum = summary(for: call)
+        let res = call.block.toolCallId.flatMap { results[$0] }
+        let rawName = sum?.toolName ?? call.block.toolName ?? res?.toolName ?? call.message.toolName
+        let inputText = sum?.inputSummary?.text ?? prepared[call.id]?.arguments ?? call.block.text
+        return describeChatTool(rawName: rawName, arguments: call.block.arguments, inputText: inputText)
+    }
+
+    private func isRunning(_ call: ChatCardTool) -> Bool {
+        if let sum = summary(for: call) { return !["finished", "cancelled"].contains(sum.phase) }
+        if call.block.toolCallId == nil && call.block.arguments == nil && call.block.text?.isEmpty == false { return true }
+        return false
+    }
+
+    private func isFailed(_ call: ChatCardTool) -> Bool {
+        summary(for: call)?.isError == true || call.block.toolCallId.flatMap { results[$0]?.isError } == true
+    }
+
+    private var anyRunning: Bool { tools.contains(where: isRunning) }
+    private var anyFailed: Bool { tools.contains(where: isFailed) }
+
+    private var totalDurationSeconds: Double? {
+        let ms = tools.compactMap { summary(for: $0)?.durationMs }.reduce(0, +)
+        return ms > 0 ? Double(ms) / 1000.0 : nil
+    }
+
+    private func subExpanded(_ key: String) -> Bool {
+        if let persisted = rowInteraction?.disclosure(key) { return persisted.expanded }
+        return localDisclosures.contains(key)
+    }
+
+    private func toggleSubExpanded(_ key: String) {
+        readingInteraction()
+        if let persisted = rowInteraction?.disclosure(key) {
+            persisted.expanded.toggle()
+        } else if localDisclosures.contains(key) {
+            localDisclosures.remove(key)
         } else {
-            CompactDisclosure(title: L10n.tr("{0} 次工具调用", calls.count), detail: phase, symbol: "wrench.and.screwdriver", persistenceKey: "tool-group") {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(calls.prefix(visible))) { call in
-                        MessageContentView(message: call.displayMessage, toolResults: results, preparedTool: prepared[call.id], readContext: readContext)
+            localDisclosures.insert(key)
+        }
+    }
+
+    private func openToolSheet(summary: ToolSummary, part: String, title: String, key: String) {
+        guard let tool = summary.tool, let readContext, readContext.canRead,
+              let token = readContext.openTool(ToolLocator(tool: tool, part: part)) else { return }
+        let value = ChatToolPresentation(context: readContext, token: token, summary: summary)
+        if let interactions, let rowInteraction {
+            interactions.presentTool(value, title: title,
+                source: .init(rowID: rowInteraction.rowID, contentID: "tool:" + key))
+        } else {
+            localPresentationTitle = title
+            localPresentation = value
+        }
+    }
+
+    var body: some View {
+        Group {
+            if items.count == 1, case .thinking(let id, let text) = items[0] {
+                CompactDisclosure(title: L10n.tr("思考过程"), symbol: "sparkles", persistenceKey: id) {
+                    Text(text).font(.orbisLabel()).textSelection(.enabled)
+                }
+            } else if items.count == 1, case .tool(let call) = items[0] {
+                singleToolDisclosure(call)
+            } else {
+                multiStepTrace
+            }
+        }
+        .background {
+            if let presentation = localPresentation {
+                ChatToolSheet(presentation: presentation, title: localPresentationTitle, onDismiss: {
+                    if self.localPresentation?.token == presentation.token { self.localPresentation = nil }
+                }, onReplace: {
+                    let reader = presentation.context.connection.toolContent
+                    guard reader.isCurrent(presentation.token), let locator = reader.locator,
+                          let next = presentation.context.openTool(locator) else { return }
+                    self.localPresentation = ChatToolPresentation(context: presentation.context, token: next, summary: presentation.summary)
+                }, onSelectPart: { part in
+                    guard let summary = presentation.summary, let tool = summary.tool,
+                          let next = presentation.context.openTool(ToolLocator(tool: tool, part: part)) else { return }
+                    self.localPresentation = ChatToolPresentation(context: presentation.context, token: next, summary: summary)
+                }).id(presentation.token)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func singleToolDisclosure(_ call: ChatCardTool) -> some View {
+        let desc = descriptor(for: call)
+        let key = call.block.toolCallId.map { "call:" + $0 } ?? call.id
+        let res = call.block.toolCallId.flatMap { results[$0] }
+        if let sum = summary(for: call) {
+            let phaseText: String = {
+                switch sum.phase {
+                case "started", "running": return L10n.tr("执行中")
+                case "cancelled": return L10n.tr("已取消")
+                default: return sum.isError == true ? L10n.tr("执行失败") : L10n.tr("已完成")
+                }
+            }()
+            CompactDisclosure(
+                title: desc.singleLineTitle,
+                detail: phaseText,
+                symbol: sum.isError == true ? "exclamationmark.circle" : desc.category.symbolName,
+                persistenceKey: "tool-summary:" + key
+            ) {
+                inlineToolSummaryBody(summary: sum, call: call, key: key)
+            }.accessibilityIdentifier("chat-tool-group")
+        } else {
+            let live = call.block.toolCallId == nil && call.block.arguments == nil && call.block.text?.isEmpty == false
+            let status = res?.isError == true ? L10n.tr("执行失败") : (live ? L10n.tr("参数接收中") : L10n.tr("已完成"))
+            CompactDisclosure(
+                title: desc.singleLineTitle,
+                detail: status,
+                symbol: res?.isError == true ? "exclamationmark.circle" : desc.category.symbolName,
+                persistenceKey: key
+            ) {
+                legacyToolInlineBody(call: call, result: res)
+            }.accessibilityIdentifier("chat-tool-group")
+        }
+    }
+
+    private var multiStepTrace: some View {
+        let p = OrbisPalette(scheme)
+        let persisted = rowInteraction?.disclosure("tool-group")
+        let expanded = persisted?.expanded ?? localExpanded
+        let visibleCount = rowInteraction?.visibleTools ?? visible
+        let descriptors = tools.map(descriptor(for:))
+        let breakdown = summarizeChatToolBreakdown(descriptors)
+        let toolCount = tools.count
+
+        let headerInfo: (symbol: String, primary: String, secondary: String?, isErr: Bool) = {
+            if anyRunning {
+                if let last = items.last {
+                    switch last {
+                    case .thinking:
+                        return ("sparkles", L10n.tr("思考中…"), toolCount > 0 ? L10n.tr("第 {0} 步", toolCount) : nil, false)
+                    case .tool(let call):
+                        return (descriptor(for: call).category.symbolName, descriptor(for: call).singleLineTitle, L10n.tr("第 {0} 步", max(1, toolCount)), false)
                     }
-                    if visible < calls.count {
-                        OrbisActionButton(title: L10n.tr("显示更多工具（剩余 {0} 项）", calls.count - visible)) {
+                }
+            }
+            if anyFailed {
+                return ("exclamationmark.circle", L10n.tr("{0} 步操作，执行失败", max(1, toolCount)), breakdown.isEmpty ? nil : breakdown, true)
+            }
+            if toolCount == 0 {
+                return ("sparkles", L10n.tr("思考过程"), nil, false)
+            }
+            return ("wrench.and.screwdriver", L10n.tr("已完成 {0} 步操作", toolCount), breakdown.isEmpty ? nil : breakdown, false)
+        }()
+
+        let a11yDetail = headerInfo.secondary ?? (anyRunning ? L10n.tr("执行中") : (anyFailed ? L10n.tr("执行失败") : L10n.tr("已完成")))
+
+        return VStack(alignment: .leading, spacing: 0) {
+            OrbisMotionButton {
+                readingInteraction()
+                if let persisted { persisted.expanded.toggle() }
+                else { localExpanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: headerInfo.symbol)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(headerInfo.isErr ? p.error : (anyRunning ? p.accent : p.secondary))
+                        .frame(width: 16)
+                    Text(headerInfo.primary)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(headerInfo.isErr ? p.error : p.text)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if let sec = headerInfo.secondary, !sec.isEmpty {
+                        Text(sec)
+                            .foregroundStyle(p.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 0)
+                    if let secs = totalDurationSeconds {
+                        Text(String(format: "%.1fs", secs))
+                            .font(.orbisCaption(mono: true))
+                            .foregroundStyle(p.faint)
+                    }
+                    Image(systemName: "chevron.down")
+                        .imageScale(.small)
+                        .foregroundStyle(p.secondary)
+                        .rotationEffect(.degrees(expanded ? 180 : 0))
+                        .animation(reduced ? nil : .orbisCollapse, value: expanded)
+                }
+                .font(.orbisLabel())
+                .frame(minHeight: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("chat-tool-group")
+            .accessibilityLabel("\(expanded ? L10n.tr("收起") : L10n.tr("展开"))\(headerInfo.primary)，\(a11yDetail)")
+
+            OrbisCollapse(expanded: expanded) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Rectangle().fill(p.outline.opacity(0.45)).frame(height: 0.75).padding(.bottom, 3)
+                    ForEach(Array(items.prefix(visibleCount))) { item in
+                        switch item {
+                        case .thinking(let id, let text):
+                            timelineThinkingRow(id: id, text: text, palette: p)
+                        case .tool(let call):
+                            timelineToolRow(call: call, palette: p)
+                        }
+                    }
+                    if visibleCount < items.count {
+                        OrbisActionButton(title: L10n.tr("显示更多步骤（剩余 {0} 项）", items.count - visibleCount)) {
                             if let rowInteraction { rowInteraction.visibleTools += chatToolPageSize }
-                            else { self.visible += chatToolPageSize }
+                            else { visible += chatToolPageSize }
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 10)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .neuSurface(inset: true, radius: 13, intensity: 0.4)
+    }
+
+    @ViewBuilder
+    private func timelineThinkingRow(id: String, text: String, palette p: OrbisPalette) -> some View {
+        let key = "tl-think:" + id
+        let open = subExpanded(key)
+        let firstLine = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { !$0.isEmpty } ?? L10n.tr("思考过程")
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                toggleSubExpanded(key)
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.faint)
+                        .frame(width: 16)
+                    Text(L10n.tr("思考"))
+                        .font(.orbisCaption(.semibold))
+                        .foregroundStyle(p.secondary)
+                    Text(firstLine)
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(open ? L10n.tr("收起") : L10n.tr("展开"))
+                        .font(.orbisCaption())
+                        .foregroundStyle(p.faint)
+                }
+                .padding(.vertical, 5)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if open {
+                Text(text)
+                    .font(.orbisCaption())
+                    .foregroundStyle(p.secondary)
+                    .textSelection(.enabled)
+                    .padding(.leading, 10)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(p.outline).frame(width: 2)
+                    }
+                    .padding(.leading, 22)
+                    .padding(.bottom, 4)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timelineToolRow(call: ChatCardTool, palette p: OrbisPalette) -> some View {
+        let desc = descriptor(for: call)
+        let sum = summary(for: call)
+        let res = call.block.toolCallId.flatMap { results[$0] }
+        let failed = isFailed(call)
+        let running = isRunning(call)
+        let key = call.block.toolCallId.map { "call:" + $0 } ?? call.id
+        let directPart = (readContext?.canRead == true) ? sum.flatMap(preferredToolDetailPart) : nil
+        let inlineKey = "tl-tool:" + key
+        let inlineOpen = subExpanded(inlineKey)
+
+        let metaText: String = {
+            if running { return L10n.tr("执行中") }
+            if failed {
+                if let code = sum?.exitCode, code != 0 { return L10n.tr("退出码 {0} · 失败", code) }
+                return L10n.tr("执行失败")
+            }
+            if let ms = sum?.durationMs {
+                return String(format: "%.1fs", Double(ms) / 1000.0)
+            }
+            return L10n.tr("已完成")
+        }()
+
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                if let sum, let part = directPart {
+                    openToolSheet(summary: sum, part: part, title: desc.singleLineTitle, key: key)
+                } else {
+                    toggleSubExpanded(inlineKey)
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: failed ? "exclamationmark.circle" : desc.category.symbolName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(failed ? p.error : p.accent)
+                        .frame(width: 16)
+                    if let target = desc.target, !target.isEmpty {
+                        Text(desc.verb)
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(p.secondary)
+                        Text(target)
+                            .font(.orbisCaption(mono: true))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else {
+                        Text(desc.baseName)
+                            .font(.orbisCaption(.semibold, mono: true))
+                            .foregroundStyle(p.text)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    HStack(spacing: 3) {
+                        Text(metaText)
+                            .font(.orbisCaption(failed ? .semibold : .regular, mono: !failed && !running))
+                            .foregroundStyle(failed ? p.error : p.faint)
+                        Image(systemName: directPart != nil ? "chevron.right" : (inlineOpen ? "chevron.up" : "chevron.down"))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(failed ? p.error : p.faint)
+                    }
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(desc.singleLineTitle)，\(metaText)")
+
+            if directPart == nil && inlineOpen {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let sum {
+                        inlineToolSummaryBody(summary: sum, call: call, key: key)
+                    } else {
+                        legacyToolInlineBody(call: call, result: res)
+                    }
+                }
+                .padding(.leading, 23)
+                .padding(.bottom, 6)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineToolSummaryBody(summary: ToolSummary, call: ChatCardTool, key: String) -> some View {
+        let p = OrbisPalette(scheme)
+        let title = descriptor(for: call).singleLineTitle
+        VStack(alignment: .leading, spacing: 10) {
+            if summary.durationMs != nil || summary.exitCode != nil {
+                HStack {
+                    if let duration = summary.durationMs { Text(String(format: L10n.tr("耗时 %.1f 秒"), Double(duration) / 1000)) }
+                    if let code = summary.exitCode { Text(L10n.tr("退出码 {0}", code)) }
+                }.font(.orbisCaption()).foregroundStyle(.secondary)
+            }
+            ForEach(Array([summary.inputSummary, summary.resultSummary, summary.errorSummary].compactMap { $0 }.enumerated()), id: \.offset) { _, part in
+                Text(part.text).font(.orbisCaption(mono: true)).textSelection(.enabled)
+                if part.omitted { Text(L10n.tr("已省略部分内容")).font(.orbisCaption()).foregroundStyle(p.secondary) }
+            }
+            if summary.tool != nil, let readContext {
+                ForEach(summary.contents, id: \.part) { part in
+                    if part.availability != "absent" {
+                        OrbisActionButton(title: L10n.tr("查看") + toolPartTitle(part.part), symbol: "doc.text.magnifyingglass") {
+                            openToolSheet(summary: summary, part: part.part, title: title, key: key)
+                        }.disabled(!readContext.canRead || part.readCapability == "none" || !["readable", "pending"].contains(part.availability))
+                        if ["temporarily-unavailable", "unrecoverable"].contains(part.availability) {
+                            Text(part.availability == "unrecoverable" ? L10n.tr("此部分内容已无法恢复") : L10n.tr("来源暂时无法提供此部分内容"))
+                                .font(.orbisCaption()).foregroundStyle(.secondary)
                         }
                     }
                 }
-            }.accessibilityIdentifier("chat-tool-group")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func legacyToolInlineBody(call: ChatCardTool, result: ChatMessage?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let arguments = prepared[call.id]?.arguments ?? toolArgumentsText(call.block), !arguments.isEmpty {
+                Text(arguments).font(.orbisCaption(mono: true)).textSelection(.enabled)
+            }
+            if let result {
+                Text(prepared[call.id]?.result ?? fullMessageText(result)).font(.orbisCaption(mono: true)).textSelection(.enabled)
+            }
         }
     }
 }

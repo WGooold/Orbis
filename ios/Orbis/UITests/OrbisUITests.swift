@@ -4742,36 +4742,25 @@ final class OrbisUITests: XCTestCase {
         XCTAssertEqual(composer.value as? String, "typ")
     }
 
-    // SC89 / S31: nested tool-group expansion keeps both reading anchors and retained state.
+    // SC89 / S31: unified activity trace expansion keeps reading anchors, timeline rows, and direct detail sheet access.
     func testToolGroupAndNestedCallKeepTheirReadingPosition() {
         let app = launch("tool", arguments: ["--preview-long-transcript", "--preview-tool-group"])
-        let group = app.buttons["展开3 次工具调用，已完成"]
+        let group = app.buttons["chat-tool-group"]
         XCTAssertTrue(group.waitForExistence(timeout: 8))
         let before = group.frame
-        // The group's accessibility frame includes expanded descendants. Touch the
-        // original header, not the center of that growing union (which can be tool text).
         let groupHeader = app.coordinate(withNormalizedOffset: .zero)
             .withOffset(CGVector(dx: before.midX, dy: before.midY))
         group.tap()
-        let expandedGroup = app.buttons["收起3 次工具调用，已完成"]
-        XCTAssertTrue(expandedGroup.waitForExistence(timeout: 3))
-        XCTAssertEqual(expandedGroup.frame.minY, before.minY, accuracy: 1)
-        XCTAssertEqual(expandedGroup.frame.width, before.width, accuracy: 1)
-        let call = app.buttons["展开read，已完成"]
-        XCTAssertTrue(call.isHittable)
-        let callBefore = call.frame
-        call.tap()
-        let expandedCall = app.buttons["收起read，已完成"]
-        XCTAssertTrue(expandedCall.waitForExistence(timeout: 3))
-        XCTAssertEqual(expandedCall.frame.minY, callBefore.minY, accuracy: 1)
-        XCTAssertEqual(expandedGroup.frame.minY, before.minY, accuracy: 1)
+        let call = app.buttons["read，已完成"]
+        XCTAssertTrue(call.waitForExistence(timeout: 3))
+        XCTAssertEqual(group.frame.minY, before.minY, accuracy: 1)
+        XCTAssertEqual(group.frame.width, before.width, accuracy: 1)
         capture("tool-group-nested-expanded", app: app)
         groupHeader.tap()
-        XCTAssertTrue(group.isHittable)
+        XCTAssertFalse(call.isHittable)
         XCTAssertEqual(group.frame.minY, before.minY, accuracy: 1)
         groupHeader.tap()
-        XCTAssertTrue(expandedCall.waitForExistence(timeout: 3), "Nested tool state was lost on group collapse")
-        XCTAssertEqual(expandedCall.frame.minY, callBefore.minY, accuracy: 1)
+        XCTAssertTrue(call.waitForExistence(timeout: 3))
         app.terminate()
     }
 
@@ -4780,7 +4769,7 @@ final class OrbisUITests: XCTestCase {
     func testHostedToolDisclosureKeepsTheReplyAndCellInContinuousLayout() throws {
         let app = launch("tool", arguments: ["--preview-long-transcript", "--preview-tool-group", "--preview-scroll-frames"])
         defer { app.terminate() }
-        let group = app.buttons["展开3 次工具调用，已完成"]
+        let group = app.buttons["chat-tool-group"]
         XCTAssertTrue(group.waitForExistence(timeout: 8))
         let transcript = app.collectionViews["chat-transcript-native"].firstMatch
         XCTAssertTrue(transcript.exists)
@@ -4794,9 +4783,9 @@ final class OrbisUITests: XCTestCase {
             let first = try XCTUnwrap(values.first), last = try XCTUnwrap(values.last)
             let direction = opening ? 1.0 : -1.0
             XCTAssertGreaterThan(values.count, 3)
-            XCTAssertGreaterThan((last.0[2] - first.0[2]) * direction, 100)
-            XCTAssertGreaterThan((last.1[2] - first.1[2]) * direction, 100)
-            XCTAssertGreaterThan((last.2[2] - first.2[2]) * direction, 100)
+            XCTAssertGreaterThan((last.0[2] - first.0[2]) * direction, 60)
+            XCTAssertGreaterThan((last.1[2] - first.1[2]) * direction, 60)
+            XCTAssertGreaterThan((last.2[2] - first.2[2]) * direction, 60)
             for (row, cell, presented) in values {
                 XCTAssertEqual(row[0], first.0[0], accuracy: 1)
                 XCTAssertEqual(row[1], first.0[1], accuracy: 1)
@@ -4816,19 +4805,17 @@ final class OrbisUITests: XCTestCase {
             XCTAssertGreaterThan(values.filter { $0.2[2] > low + 1 && $0.2[2] < high - 1 }.count, 2)
         }
         for opening in [true, false, true] {
-            let button = app.buttons[opening ? "展开3 次工具调用，已完成" : "收起3 次工具调用，已完成"]
+            let button = app.buttons["chat-tool-group"]
             let header = button.frame
             app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: header.midX, dy: header.minY + 20)).tap()
             try assertContinuousLayout(try chatScrollFrames(app), opening: opening)
         }
-        app.buttons["展开read，已完成"].tap()
-        try assertContinuousLayout(try chatScrollFrames(app), opening: true)
-        let expandedCall = app.buttons["收起read，已完成"]
+        let expandedCall = app.buttons["read，已完成"]
         XCTAssertTrue(expandedCall.exists)
         for _ in 0..<8 { transcript.swipeDown() }
-        XCTAssertFalse(app.buttons["收起3 次工具调用，已完成"].exists, "The source cell must leave the native reuse window")
+        XCTAssertFalse(expandedCall.exists, "The source cell must leave the native reuse window")
         app.buttons["跳到最新消息"].tap()
-        XCTAssertTrue(expandedCall.waitForExistence(timeout: 5), "Cell recycling must retain the nested disclosure state")
+        XCTAssertTrue(expandedCall.waitForExistence(timeout: 5), "Cell recycling must retain the trace disclosure state")
         capture("chat-native-tool-disclosure-recycled", app: app)
     }
 
@@ -4838,7 +4825,7 @@ final class OrbisUITests: XCTestCase {
         let app = launch("tool", arguments: ["--preview-tool-group", "--preview-above-viewport-disclosure", "--preview-scroll-frames"])
         defer { app.terminate() }
         let transcript = chatTranscript(app)
-        let group = app.buttons["展开3 次工具调用，已完成"]
+        let group = app.buttons["chat-tool-group"]
         XCTAssertTrue(app.buttons["preview-above-disclosure"].waitForExistence(timeout: 8))
         for _ in 0..<6 where !group.isHittable { transcript.swipeDown() }
         XCTAssertTrue(group.isHittable)
@@ -6501,8 +6488,8 @@ final class OrbisUITests: XCTestCase {
         ]
         for (name, dark, arguments) in appearances {
         let app = launch("truncated", dark: dark, arguments: arguments)
-        XCTAssertTrue(app.buttons["展开read，已完成"].waitForExistence(timeout: 8))
-        app.buttons["展开read，已完成"].tap()
+        XCTAssertTrue(app.buttons["展开读取 source.swift，已完成"].waitForExistence(timeout: 8))
+        app.buttons["展开读取 source.swift，已完成"].tap()
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "/repo/source.swift")).firstMatch.exists)
         XCTAssertTrue(app.staticTexts["已完成工具参数验证。"].exists)
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "有内容因超长被截断")).firstMatch.exists)

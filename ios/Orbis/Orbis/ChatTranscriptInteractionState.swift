@@ -94,7 +94,16 @@ final class ChatTranscriptInteractionState {
         let reader = value.context.connection.toolContent
         guard reader.isCurrent(value.token), let locator = reader.locator,
               let token = value.context.openTool(locator) else { return }
-        presentTool(ChatToolPresentation(context: value.context, token: token),
+        presentTool(ChatToolPresentation(context: value.context, token: token, summary: value.summary),
+                    title: title, source: expected.source)
+    }
+
+    func selectToolPart(_ expected: Presentation, part: String) {
+        guard presentations.contains(where: { $0.id == expected.id }),
+              case .tool(let value, let title) = expected.detail,
+              let summary = value.summary, let tool = summary.tool,
+              let token = value.context.openTool(ToolLocator(tool: tool, part: part)) else { return }
+        presentTool(ChatToolPresentation(context: value.context, token: token, summary: summary),
                     title: title, source: expected.source)
     }
 

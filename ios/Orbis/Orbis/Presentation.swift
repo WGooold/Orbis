@@ -850,13 +850,29 @@ struct ChatTranscript {
                let cached = previous?.toolTextByRow[row.id] {
                 toolText[row.id] = cached
             } else {
+                let oldRow = previousByID[row.id]
+                let oldBlocks: [String: ChatContent] = oldRow.map { prev in
+                    Dictionary(prev.messages.flatMap { m in
+                        m.content.enumerated().compactMap { i, b -> (String, ChatContent)? in
+                            guard ["tool_call", "toolCall"].contains(b.type) else { return nil }
+                            return (ChatCardTool(message: m, block: b, index: i).id, b)
+                        }
+                    }, uniquingKeysWith: { _, last in last })
+                } ?? [:]
+                let oldResults = previous?.toolResultsByRow[row.id] ?? [:]
+                let oldPrepared = previous?.toolTextByRow[row.id] ?? [:]
                 var prepared: [String: PreparedChatToolText] = [:]
                 for message in row.messages {
                     for (index, block) in message.content.enumerated() where ["tool_call", "toolCall"].contains(block.type) {
                         let result = block.toolCallId.flatMap { owned[$0] }
                         guard block.summary == nil, result?.toolSummary == nil else { continue }
                         let id = ChatCardTool(message: message, block: block, index: index).id
-                        prepared[id] = prepareToolText(block, result)
+                        let oldResult = block.toolCallId.flatMap { oldResults[$0] }
+                        if oldBlocks[id] == block, oldResult == result, let cached = oldPrepared[id] {
+                            prepared[id] = cached
+                        } else {
+                            prepared[id] = prepareToolText(block, result)
+                        }
                     }
                 }
                 toolText[row.id] = prepared
@@ -880,9 +896,11 @@ struct ChatTranscript {
 }
 
 /// S31: use visible reasoning/text/tool steps, independently of native turn and message packing.
+/// Consecutive process blocks (thinking + tool_call) stay in one unified trace card together with their
+/// concluding prose; when showToolOutput == false ("完全不显示"), all process blocks are omitted cleanly.
 func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = [:], previous: [ChatRow] = [], showToolOutput: Bool = true) -> [ChatRow] {
     var rows: [ChatRow] = [], pending: [ChatMessage] = [], completed = Set<String>(), orphanCompleted = Set<String>()
-    var cardId: String?, hasTools = false, hasText = false, proseCount = 0
+    var cardId: String?, hasText = false, hasToolsAfterText = false, proseCount = 0
     let starts = Set(previous.filter { !$0.isUser }.map(\.id))
     func flush() {
         if !pending.isEmpty {
@@ -890,10 +908,10 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
             orphanCompleted = []
             var row = ChatRow(messages: pending)
             row.cardId = cardId; row.completedMessageIds = allCompleted
-            row.copyText = pending.map(\.text).joined(separator: "\n\n")
+            row.copyText = pending.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
             rows.append(row)
         }
-        pending = []; completed = []; cardId = nil; hasTools = false; hasText = false; proseCount = 0
+        pending = []; completed = []; cardId = nil; hasText = false; hasToolsAfterText = false; proseCount = 0
     }
     func drainOrphanCompletedToLastRow() {
         guard !orphanCompleted.isEmpty else { return }
@@ -909,18 +927,25 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
     func isToolBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
         message.role == "tool" || ["tool_call", "toolCall"].contains(block.type)
     }
-    func isSubstantiveNonToolBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
-        !isToolBlock(message, block) && (block.artifact != nil || block.type == "render" || block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    func isThinkingBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        !isToolBlock(message, block) && block.type == "thinking" && block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+    func isSubstantiveProseBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        !isToolBlock(message, block) && block.type != "thinking" && (block.artifact != nil || block.type == "render" || block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    }
+    func isVisibleBlock(_ message: ChatMessage, _ block: ChatContent) -> Bool {
+        showToolOutput ? (isToolBlock(message, block) || isThinkingBlock(message, block) || isSubstantiveProseBlock(message, block))
+                       : isSubstantiveProseBlock(message, block)
     }
     func append(_ message: ChatMessage, _ start: Int, _ end: Int) {
         let slice = Array(message.content[start..<end])
-        let visible = showToolOutput ? slice : slice.filter { isSubstantiveNonToolBlock(message, $0) }
+        let visible = slice.filter { isVisibleBlock(message, $0) }
         if visible.isEmpty && (!message.content.isEmpty || (!showToolOutput && (message.role == "tool" || message.toolSummary != nil))) {
             if !showToolOutput && end == message.content.count { orphanCompleted.insert(message.messageId) }
             return
         }
         if cardId == nil {
-            let firstVisible = showToolOutput ? start : ((start..<end).first { isSubstantiveNonToolBlock(message, message.content[$0]) } ?? start)
+            let firstVisible = (start..<end).first { isVisibleBlock(message, message.content[$0]) } ?? start
             cardId = partId(message, firstVisible)
         }
         if visible.count == message.content.count && (showToolOutput || message.toolSummary == nil) {
@@ -942,16 +967,21 @@ func chatRows(_ messages: [ChatMessage], turnIdsByMessageId: [String: String] = 
         }
         var start = 0
         for (index, block) in message.content.enumerated() {
+            if !isVisibleBlock(message, block) { continue }
             let tool = isToolBlock(message, block)
-            if !tool && !isSubstantiveNonToolBlock(message, block) { continue }
+            let thinking = isThinkingBlock(message, block)
             let attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             let knownStart = starts.contains(partId(message, index)) && (!pending.isEmpty || start < index)
-            if knownStart || !tool && (hasTools || block.type == "thinking" && hasText || (!attachment && proseCount >= chatCardProseLimit)) {
+            if knownStart || !tool && (hasToolsAfterText || (thinking && hasText) || (!thinking && !attachment && proseCount >= chatCardProseLimit)) {
                 if start < index { append(message, start, index) }
                 flush(); start = index
             }
-            if tool { hasTools = true } else if !attachment { proseCount += 1 }
-            if block.type == "text" && !tool && block.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false { hasText = true }
+            if tool {
+                if hasText { hasToolsAfterText = true }
+            } else if !thinking {
+                if !attachment { proseCount += 1 }
+                hasText = true
+            }
         }
         append(message, start, message.content.count)
     }
@@ -996,6 +1026,246 @@ func assistantCardContent(_ messages: [ChatMessage]) -> (prose: [ChatMessage], t
         }
     }
     return (prose, tools)
+}
+
+enum ChatProcessItem: Identifiable {
+    case thinking(id: String, text: String)
+    case tool(ChatCardTool)
+    var id: String {
+        switch self {
+        case .thinking(let id, _): return id
+        case .tool(let call): return call.id
+        }
+    }
+}
+
+enum AssistantCardSegment: Identifiable {
+    case process(id: String, items: [ChatProcessItem])
+    case prose(id: String, messages: [ChatMessage])
+    var id: String {
+        switch self {
+        case .process(let id, _): return "process:" + id
+        case .prose(let id, _): return "prose:" + id
+        }
+    }
+}
+
+/// Preserves chronological process runs (thinking + tool calls) relative to prose blocks within one card.
+func assistantCardSegments(_ messages: [ChatMessage]) -> [AssistantCardSegment] {
+    var segments: [AssistantCardSegment] = []
+    var processBuffer: [ChatProcessItem] = []
+    var proseBuffer: [ChatMessage] = []
+
+    func flushProcess() {
+        guard let first = processBuffer.first else { return }
+        segments.append(.process(id: first.id, items: processBuffer))
+        processBuffer = []
+    }
+    func flushProse() {
+        guard let first = proseBuffer.first else { return }
+        segments.append(.prose(id: first.messageId, messages: proseBuffer))
+        proseBuffer = []
+    }
+
+    for message in messages {
+        if let summary = message.toolSummary, !message.content.contains(where: { ["tool_call", "toolCall"].contains($0.type) }) {
+            flushProse()
+            let synthetic = ChatContent(type: "tool_call", text: nil, toolName: message.toolName ?? summary.toolName,
+                                        artifact: nil, summary: summary, toolCallId: message.toolCallId ?? summary.tool?.toolCallId)
+            processBuffer.append(.tool(ChatCardTool(message: message, block: synthetic, index: 0)))
+        }
+        var currentProseBlocks: [ChatContent] = []
+        var firstProseIndex = 0
+        func flushMessageProseSlice() {
+            guard !currentProseBlocks.isEmpty else { return }
+            if currentProseBlocks.count == message.content.count && message.toolSummary == nil {
+                proseBuffer.append(message)
+            } else {
+                proseBuffer.append(ChatMessage(
+                    messageId: firstProseIndex == 0 ? message.messageId : "\(message.messageId):prose:\(firstProseIndex)",
+                    role: message.role, content: currentProseBlocks, timestamp: message.timestamp, isError: message.isError
+                ))
+            }
+            currentProseBlocks = []
+        }
+        for (index, block) in message.content.enumerated() {
+            if ["tool_call", "toolCall"].contains(block.type) {
+                flushMessageProseSlice()
+                flushProse()
+                processBuffer.append(.tool(ChatCardTool(message: message, block: block, index: index)))
+            } else if block.type == "thinking" {
+                let text = block.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !text.isEmpty else { continue }
+                flushMessageProseSlice()
+                flushProse()
+                processBuffer.append(.thinking(id: "\(message.messageId):thinking:\(index)", text: block.text ?? text))
+            } else {
+                flushProcess()
+                if currentProseBlocks.isEmpty { firstProseIndex = index }
+                currentProseBlocks.append(block)
+            }
+        }
+        flushMessageProseSlice()
+    }
+    flushProcess()
+    flushProse()
+    return segments
+}
+
+enum ChatToolCategory: Equatable {
+    case read, edit, write, search, list, command, web, subagent, other
+
+    var symbolName: String {
+        switch self {
+        case .read: return "doc.text"
+        case .edit, .write: return "pencil.line"
+        case .search: return "magnifyingglass"
+        case .list: return "folder"
+        case .command: return "terminal"
+        case .web: return "globe"
+        case .subagent: return "person.2"
+        case .other: return "wrench.and.screwdriver"
+        }
+    }
+}
+
+struct ChatToolDescriptor: Equatable {
+    let category: ChatToolCategory
+    let baseName: String
+    let verb: String
+    let target: String?
+
+    var singleLineTitle: String {
+        if let target, !target.isEmpty {
+            return category == .other ? "\(verb) \(target)" : "\(verb) \(target)"
+        }
+        return baseName.isEmpty ? L10n.tr("工具") : baseName
+    }
+}
+
+private let prioritizedToolInputKeys = [
+    "path", "file_path", "TargetFile", "AbsolutePath", "filename", "file",
+    "command", "cmd", "CommandLine", "content_pattern", "pattern", "query", "Query",
+    "DirectoryPath", "SearchDirectory", "SearchPath", "url", "description", "role",
+]
+
+private func cleanBaseToolName(_ raw: String) -> String {
+    var name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let colon = name.lastIndex(of: ":") {
+        name = String(name[name.index(after: colon)...])
+    }
+    if name.hasPrefix("mcp__"), let range = name.range(of: "__", options: .backwards) {
+        let suffix = String(name[range.upperBound...])
+        if !suffix.isEmpty { name = suffix }
+    }
+    return name
+}
+
+private func extractPrimaryToolTarget(arguments: RemoteJSONValue?, inputText: String?) -> String? {
+    if case .object(let dict) = arguments {
+        for key in prioritizedToolInputKeys {
+            if case .string(let val)? = dict[key] {
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        for key in dict.keys.sorted() {
+            if case .string(let val)? = dict[key] {
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+    }
+    guard let raw = inputText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    if raw.first == "{", let data = raw.data(using: .utf8),
+       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        for key in prioritizedToolInputKeys {
+            if let val = (json[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                return val
+            }
+        }
+        for key in json.keys.sorted() {
+            if let val = (json[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !val.isEmpty {
+                return val
+            }
+        }
+    }
+    return raw.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty }
+}
+
+private func concisePathTarget(_ raw: String?) -> String? {
+    guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+    let normalized = value.replacingOccurrences(of: "\\", with: "/").trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    guard !normalized.isEmpty else { return value }
+    let last = normalized.split(separator: "/").last.map(String.init) ?? normalized
+    return last.isEmpty ? normalized : last
+}
+
+private func singleLineClipped(_ raw: String?, limit: Int = 48) -> String? {
+    guard let value = raw?.components(separatedBy: .newlines).map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) else {
+        return nil
+    }
+    if value.count <= limit { return value }
+    return String(value.prefix(limit - 1)) + "…"
+}
+
+func describeChatTool(rawName: String?, arguments: RemoteJSONValue? = nil, inputText: String? = nil) -> ChatToolDescriptor {
+    let base = cleanBaseToolName(rawName ?? "")
+    let lower = base.lowercased()
+    let extracted = extractPrimaryToolTarget(arguments: arguments, inputText: inputText)
+    switch lower {
+    case "read", "read_file", "view_file", "read_image", "load_file", "cat", "head", "tail":
+        return ChatToolDescriptor(category: .read, baseName: base, verb: L10n.tr("读取"), target: concisePathTarget(extracted) ?? singleLineClipped(extracted))
+    case "edit", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch", "filechange", "patch":
+        return ChatToolDescriptor(category: .edit, baseName: base, verb: L10n.tr("编辑"), target: concisePathTarget(extracted) ?? singleLineClipped(extracted))
+    case "write", "write_file", "write_to_file":
+        return ChatToolDescriptor(category: .write, baseName: base, verb: L10n.tr("写入"), target: concisePathTarget(extracted) ?? singleLineClipped(extracted))
+    case "search", "search_files", "grep", "grep_search", "find", "find_by_name", "glob":
+        return ChatToolDescriptor(category: .search, baseName: base, verb: L10n.tr("搜索"), target: singleLineClipped(extracted, limit: 44))
+    case "list_dir", "list_directory", "ls":
+        return ChatToolDescriptor(category: .list, baseName: base, verb: L10n.tr("浏览目录"), target: concisePathTarget(extracted) ?? singleLineClipped(extracted, limit: 36))
+    case "bash", "exec", "commandexecution", "run_command", "execute_bash", "shell", "terminal":
+        return ChatToolDescriptor(category: .command, baseName: base, verb: L10n.tr("执行"), target: singleLineClipped(extracted, limit: 52))
+    case "web_search", "google_search", "browse", "fetch", "webfetch", "websearch":
+        return ChatToolDescriptor(category: .web, baseName: base, verb: L10n.tr("检索"), target: singleLineClipped(extracted, limit: 44))
+    case "collabagenttoolcall", "subagent", "invoke_subagent", "task", "agent":
+        return ChatToolDescriptor(category: .subagent, baseName: base, verb: L10n.tr("子任务"), target: singleLineClipped(extracted, limit: 44))
+    default:
+        let fallbackVerb = base.isEmpty ? L10n.tr("工具") : base
+        return ChatToolDescriptor(category: .other, baseName: fallbackVerb, verb: fallbackVerb, target: singleLineClipped(extracted, limit: 40))
+    }
+}
+
+func summarizeChatToolBreakdown(_ descriptors: [ChatToolDescriptor]) -> String {
+    var reads = 0, edits = 0, writes = 0, searches = 0, commands = 0, others = 0
+    for d in descriptors {
+        switch d.category {
+        case .read, .list: reads += 1
+        case .edit: edits += 1
+        case .write: writes += 1
+        case .search, .web: searches += 1
+        case .command: commands += 1
+        case .subagent, .other: others += 1
+        }
+    }
+    var parts: [String] = []
+    if reads > 0 { parts.append(L10n.tr("读 {0} 文件", reads)) }
+    if searches > 0 { parts.append(L10n.tr("搜 {0} 处", searches)) }
+    if edits > 0 { parts.append(L10n.tr("改 {0} 文件", edits)) }
+    if writes > 0 { parts.append(L10n.tr("写 {0} 文件", writes)) }
+    if commands > 0 { parts.append(L10n.tr("跑 {0} 命令", commands)) }
+    if others > 0 { parts.append(L10n.tr("调 {0} 项", others)) }
+    return parts.joined(separator: " · ")
+}
+
+func preferredToolDetailPart(_ summary: ToolSummary) -> String? {
+    let available = summary.contents.filter {
+        $0.availability != "absent" && $0.readCapability != "none" && ["readable", "pending"].contains($0.availability)
+    }
+    for candidate in ["output", "result", "arguments"] {
+        if available.contains(where: { $0.part == candidate }) { return candidate }
+    }
+    return available.first?.part
 }
 
 func assistantCardWorkspaceDirectoryGroups(prose: [ChatMessage], streamingMessageIds: Set<String>, cwd: String) -> [WorkspaceDirectoryGroup] {

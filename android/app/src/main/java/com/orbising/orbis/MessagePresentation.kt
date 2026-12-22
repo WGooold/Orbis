@@ -103,8 +103,8 @@ internal fun buildChatListItems(
 ): List<ChatListItem> {
     val items = mutableListOf<ChatListItem>()
     var assistantMessages = mutableListOf<ChatMessage>()
-    var hasTools = false
     var hasText = false
+    var hasToolsAfterText = false
     var proseCount = 0
     var cardKey: String? = null
     val completed = linkedSetOf<String>()
@@ -128,7 +128,7 @@ internal fun buildChatListItems(
             items += reused ?: ChatListItem.AssistantTurn(assistantMessages.toList(), key = key, completedMessageIds = allCompleted.toSet())
             assistantMessages = mutableListOf()
         }
-        completed.clear(); cardKey = null; hasTools = false; hasText = false; proseCount = 0
+        completed.clear(); cardKey = null; hasText = false; hasToolsAfterText = false; proseCount = 0
     }
 
     fun drainOrphanCompletedToLastTurn() {
@@ -158,18 +158,26 @@ internal fun buildChatListItems(
     fun isToolBlock(message: ChatMessage, block: RemoteContent): Boolean =
         message.role == "tool" || block.type in setOf("tool_call", "toolCall")
 
-    fun isSubstantiveNonToolBlock(message: ChatMessage, block: RemoteContent): Boolean =
-        !isToolBlock(message, block) && (block.artifact != null || block.type == "render" || !block.text.isNullOrBlank())
+    fun isThinkingBlock(message: ChatMessage, block: RemoteContent): Boolean =
+        !isToolBlock(message, block) && block.type == "thinking" && !block.text.isNullOrBlank()
+
+    fun isSubstantiveProseBlock(message: ChatMessage, block: RemoteContent): Boolean =
+        !isToolBlock(message, block) && block.type != "thinking" &&
+            (block.artifact != null || block.type == "render" || !block.text.isNullOrBlank())
+
+    fun isVisibleBlock(message: ChatMessage, block: RemoteContent): Boolean =
+        if (showToolOutput) isToolBlock(message, block) || isThinkingBlock(message, block) || isSubstantiveProseBlock(message, block)
+        else isSubstantiveProseBlock(message, block)
 
     fun append(message: ChatMessage, start: Int, end: Int) {
         val slice = message.content.subList(start, end)
-        val visible = if (showToolOutput) slice else slice.filter { isSubstantiveNonToolBlock(message, it) }
+        val visible = slice.filter { isVisibleBlock(message, it) }
         if (visible.isEmpty() && (message.content.isNotEmpty() || (!showToolOutput && (message.role == "tool" || message.toolSummary != null)))) {
             if (!showToolOutput && end == message.content.size) orphanCompleted += message.messageId
             return
         }
         if (cardKey == null) {
-            val firstVisible = if (showToolOutput) start else (start until end).firstOrNull { isSubstantiveNonToolBlock(message, message.content[it]) } ?: start
+            val firstVisible = (start until end).firstOrNull { isVisibleBlock(message, message.content[it]) } ?: start
             cardKey = partKey(message, firstVisible)
         }
         assistantMessages += if (visible.size == message.content.size && (showToolOutput || message.toolSummary == null)) message
@@ -194,18 +202,22 @@ internal fun buildChatListItems(
         }
         var start = 0
         message.content.forEachIndexed { index, block ->
+            if (!isVisibleBlock(message, block)) return@forEachIndexed
             val tool = isToolBlock(message, block)
-            if (!tool && !isSubstantiveNonToolBlock(message, block)) return@forEachIndexed
+            val thinking = isThinkingBlock(message, block)
             val attachment = (block.type == "render" && block.renderKind == "file_reference") || block.type == "artifact"
             val knownStart = partKey(message, index) in reusableTurns && (assistantMessages.isNotEmpty() || start < index)
-            if (knownStart || !tool && (hasTools || block.type == "thinking" && hasText || (!attachment && proseCount >= CHAT_CARD_PROSE_LIMIT))) {
+            if (knownStart || !tool && (hasToolsAfterText || (thinking && hasText) || (!thinking && !attachment && proseCount >= CHAT_CARD_PROSE_LIMIT))) {
                 if (start < index) append(message, start, index)
                 flushAssistantMessages()
                 start = index
             }
-            if (tool) hasTools = true
-            else if (!attachment) proseCount++
-            if (block.type == "text" && !tool && !block.text.isNullOrBlank()) hasText = true
+            if (tool) {
+                if (hasText) hasToolsAfterText = true
+            } else if (!thinking) {
+                if (!attachment) proseCount++
+                hasText = true
+            }
         }
         append(message, start, message.content.size)
     }
@@ -220,7 +232,7 @@ internal data class ChatCardTool(val message: ChatMessage, val block: RemoteCont
 
 internal data class AssistantCardContent(val prose: List<ChatMessage>, val tools: List<ChatCardTool>)
 
-/** Group tools across native message boundaries; the card grouper guarantees they are a tail. */
+/** Group tools across native message boundaries. */
 internal fun assistantCardContent(messages: List<ChatMessage>): AssistantCardContent {
     val tools = mutableListOf<ChatCardTool>()
     val prose = messages.mapNotNull { message ->
@@ -232,6 +244,230 @@ internal fun assistantCardContent(messages: List<ChatMessage>): AssistantCardCon
         if (content.isEmpty()) null else if (content.size == message.content.size) message else message.copy(content = content)
     }
     return AssistantCardContent(prose, tools)
+}
+
+internal sealed interface ChatProcessItem {
+    val key: String
+    data class Thinking(override val key: String, val text: String) : ChatProcessItem
+    data class Tool(val call: ChatCardTool) : ChatProcessItem {
+        override val key: String get() = call.key
+    }
+}
+
+internal sealed interface AssistantCardSegment {
+    val key: String
+    data class Process(override val key: String, val items: List<ChatProcessItem>) : AssistantCardSegment
+    data class Prose(override val key: String, val messages: List<ChatMessage>) : AssistantCardSegment
+}
+
+internal fun assistantCardSegments(messages: List<ChatMessage>): List<AssistantCardSegment> {
+    val segments = mutableListOf<AssistantCardSegment>()
+    var processBuffer = mutableListOf<ChatProcessItem>()
+    var proseBuffer = mutableListOf<ChatMessage>()
+
+    fun flushProcess() {
+        val first = processBuffer.firstOrNull() ?: return
+        segments += AssistantCardSegment.Process("process:${first.key}", processBuffer.toList())
+        processBuffer = mutableListOf()
+    }
+    fun flushProse() {
+        val first = proseBuffer.firstOrNull() ?: return
+        segments += AssistantCardSegment.Prose("prose:${first.messageId}", proseBuffer.toList())
+        proseBuffer = mutableListOf()
+    }
+
+    for (message in messages) {
+        val summary = message.toolSummary
+        if (summary != null && message.content.none { it.type in setOf("tool_call", "toolCall") }) {
+            flushProse()
+            val synthetic = RemoteContent(
+                type = "tool_call",
+                toolCallId = message.toolCallId ?: summary.tool.toolCallId,
+                toolName = message.toolName ?: summary.toolName,
+                summary = summary,
+            )
+            processBuffer += ChatProcessItem.Tool(ChatCardTool(message, synthetic, 0))
+        }
+        var currentProseBlocks = mutableListOf<RemoteContent>()
+        var firstProseIndex = 0
+        fun flushMessageProseSlice() {
+            if (currentProseBlocks.isEmpty()) return
+            proseBuffer += if (currentProseBlocks.size == message.content.size && message.toolSummary == null) message
+            else message.copy(
+                messageId = if (firstProseIndex == 0) message.messageId else "${message.messageId}:prose:$firstProseIndex",
+                content = currentProseBlocks.toList(),
+                toolSummary = null,
+            )
+            currentProseBlocks = mutableListOf()
+        }
+        message.content.forEachIndexed { index, block ->
+            when {
+                block.type in setOf("tool_call", "toolCall") -> {
+                    flushMessageProseSlice()
+                    flushProse()
+                    processBuffer += ChatProcessItem.Tool(ChatCardTool(message, block, index))
+                }
+                block.type == "thinking" -> {
+                    val text = block.text?.trim().orEmpty()
+                    if (text.isNotEmpty()) {
+                        flushMessageProseSlice()
+                        flushProse()
+                        processBuffer += ChatProcessItem.Thinking("${message.messageId}:thinking:$index", block.text ?: text)
+                    }
+                }
+                else -> {
+                    flushProcess()
+                    if (currentProseBlocks.isEmpty()) firstProseIndex = index
+                    currentProseBlocks += block
+                }
+            }
+        }
+        flushMessageProseSlice()
+    }
+    flushProcess()
+    flushProse()
+    return segments
+}
+
+internal enum class ChatToolCategory {
+    READ, EDIT, WRITE, SEARCH, LIST, COMMAND, WEB, SUBAGENT, OTHER
+}
+
+internal data class ChatToolDescriptor(
+    val category: ChatToolCategory,
+    val baseName: String,
+    val verb: String,
+    val target: String?,
+) {
+    val singleLineTitle: String
+        get() = if (!target.isNullOrBlank()) "$verb $target" else baseName.ifBlank { L10n.tr("工具") }
+}
+
+private val PRIORITIZED_TOOL_INPUT_KEYS = listOf(
+    "path", "file_path", "TargetFile", "AbsolutePath", "filename", "file",
+    "command", "cmd", "CommandLine", "content_pattern", "pattern", "query", "Query",
+    "DirectoryPath", "SearchDirectory", "SearchPath", "url", "description", "role",
+)
+
+private fun cleanBaseToolName(raw: String): String {
+    var name = raw.trim()
+    val colon = name.lastIndexOf(':')
+    if (colon >= 0 && colon + 1 < name.length) name = name.substring(colon + 1)
+    if (name.startsWith("mcp__")) {
+        val lastSep = name.lastIndexOf("__")
+        if (lastSep >= 0 && lastSep + 2 < name.length) name = name.substring(lastSep + 2)
+    }
+    return name
+}
+
+private fun extractPrimaryToolTarget(arguments: kotlinx.serialization.json.JsonElement?, inputText: String?): String? {
+    val obj = arguments as? kotlinx.serialization.json.JsonObject
+    if (obj != null) {
+        for (key in PRIORITIZED_TOOL_INPUT_KEYS) {
+            val prim = obj[key] as? kotlinx.serialization.json.JsonPrimitive
+            val str = prim?.takeIf { it.isString }?.content?.trim()
+            if (!str.isNullOrEmpty()) return str
+        }
+        for (key in obj.keys.sorted()) {
+            val prim = obj[key] as? kotlinx.serialization.json.JsonPrimitive
+            val str = prim?.takeIf { it.isString }?.content?.trim()
+            if (!str.isNullOrEmpty()) return str
+        }
+    }
+    val raw = inputText?.trim().orEmpty()
+    if (raw.isEmpty()) return null
+    if (raw.startsWith("{")) {
+        val parsed = runCatching { toolJson.parseToJsonElement(raw) as? kotlinx.serialization.json.JsonObject }.getOrNull()
+        if (parsed != null) {
+            for (key in PRIORITIZED_TOOL_INPUT_KEYS) {
+                val prim = parsed[key] as? kotlinx.serialization.json.JsonPrimitive
+                val str = prim?.takeIf { it.isString }?.content?.trim()
+                if (!str.isNullOrEmpty()) return str
+            }
+            for (key in parsed.keys.sorted()) {
+                val prim = parsed[key] as? kotlinx.serialization.json.JsonPrimitive
+                val str = prim?.takeIf { it.isString }?.content?.trim()
+                if (!str.isNullOrEmpty()) return str
+            }
+        }
+    }
+    return raw.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+}
+
+private fun concisePathTarget(raw: String?): String? {
+    val value = raw?.trim().orEmpty()
+    if (value.isEmpty()) return null
+    val normalized = value.replace('\\', '/').trim('/')
+    if (normalized.isEmpty()) return value
+    return normalized.substringAfterLast('/').ifEmpty { normalized }
+}
+
+private fun singleLineClipped(raw: String?, limit: Int = 48): String? {
+    val first = raw?.lineSequence()?.map { it.trim() }?.firstOrNull { it.isNotEmpty() } ?: return null
+    return if (first.length <= limit) first else first.take(limit - 1) + "…"
+}
+
+internal fun describeChatTool(
+    rawName: String?,
+    arguments: kotlinx.serialization.json.JsonElement? = null,
+    inputText: String? = null,
+): ChatToolDescriptor {
+    val base = cleanBaseToolName(rawName.orEmpty())
+    val extracted = extractPrimaryToolTarget(arguments, inputText)
+    return when (base.lowercase()) {
+        "read", "read_file", "view_file", "read_image", "load_file", "cat", "head", "tail" ->
+            ChatToolDescriptor(ChatToolCategory.READ, base, L10n.tr("读取"), concisePathTarget(extracted) ?: singleLineClipped(extracted))
+        "edit", "edit_file", "replace_file_content", "multi_replace_file_content", "apply_patch", "filechange", "patch" ->
+            ChatToolDescriptor(ChatToolCategory.EDIT, base, L10n.tr("编辑"), concisePathTarget(extracted) ?: singleLineClipped(extracted))
+        "write", "write_file", "write_to_file" ->
+            ChatToolDescriptor(ChatToolCategory.WRITE, base, L10n.tr("写入"), concisePathTarget(extracted) ?: singleLineClipped(extracted))
+        "search", "search_files", "grep", "grep_search", "find", "find_by_name", "glob" ->
+            ChatToolDescriptor(ChatToolCategory.SEARCH, base, L10n.tr("搜索"), singleLineClipped(extracted, 44))
+        "list_dir", "list_directory", "ls" ->
+            ChatToolDescriptor(ChatToolCategory.LIST, base, L10n.tr("浏览目录"), concisePathTarget(extracted) ?: singleLineClipped(extracted, 36))
+        "bash", "exec", "commandexecution", "run_command", "execute_bash", "shell", "terminal" ->
+            ChatToolDescriptor(ChatToolCategory.COMMAND, base, L10n.tr("执行"), singleLineClipped(extracted, 52))
+        "web_search", "google_search", "browse", "fetch", "webfetch", "websearch" ->
+            ChatToolDescriptor(ChatToolCategory.WEB, base, L10n.tr("检索"), singleLineClipped(extracted, 44))
+        "collabagenttoolcall", "subagent", "invoke_subagent", "task", "agent" ->
+            ChatToolDescriptor(ChatToolCategory.SUBAGENT, base, L10n.tr("子任务"), singleLineClipped(extracted, 44))
+        else -> {
+            val fallback = base.ifBlank { L10n.tr("工具") }
+            ChatToolDescriptor(ChatToolCategory.OTHER, fallback, fallback, singleLineClipped(extracted, 40))
+        }
+    }
+}
+
+internal fun summarizeChatToolBreakdown(descriptors: List<ChatToolDescriptor>): String {
+    var reads = 0; var edits = 0; var writes = 0; var searches = 0; var commands = 0; var others = 0
+    for (d in descriptors) {
+        when (d.category) {
+            ChatToolCategory.READ, ChatToolCategory.LIST -> reads++
+            ChatToolCategory.EDIT -> edits++
+            ChatToolCategory.WRITE -> writes++
+            ChatToolCategory.SEARCH, ChatToolCategory.WEB -> searches++
+            ChatToolCategory.COMMAND -> commands++
+            ChatToolCategory.SUBAGENT, ChatToolCategory.OTHER -> others++
+        }
+    }
+    val parts = mutableListOf<String>()
+    if (reads > 0) parts += L10n.tr("读 {0} 文件", reads)
+    if (searches > 0) parts += L10n.tr("搜 {0} 处", searches)
+    if (edits > 0) parts += L10n.tr("改 {0} 文件", edits)
+    if (writes > 0) parts += L10n.tr("写 {0} 文件", writes)
+    if (commands > 0) parts += L10n.tr("跑 {0} 命令", commands)
+    if (others > 0) parts += L10n.tr("调 {0} 项", others)
+    return parts.joinToString(" · ")
+}
+
+internal fun preferredToolDetailPart(summary: ToolSummary): String? {
+    val available = summary.contents.filter {
+        it.availability != "absent" && it.readCapability != "none" && it.availability in setOf("readable", "pending")
+    }
+    for (candidate in listOf("output", "result", "arguments")) {
+        if (available.any { it.part == candidate }) return candidate
+    }
+    return available.firstOrNull()?.part
 }
 
 internal fun assistantCardWorkspaceDirectoryGroups(
