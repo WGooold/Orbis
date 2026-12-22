@@ -703,4 +703,12 @@ class SessionGraphTest {
         val graph = fixtureGraph("session-1", mapOf("tail" to entry("tail", null)), SessionBranchCursor("tail"))
         assertEquals(FirstPageOutcome.LOADED, firstPageOutcome(graph, hasAnyLocalData = false))
     }
+
+    @Test
+    fun `tcpNoDelaySocketFactory enables TCP_NODELAY on created sockets`() {
+        val factory = tcpNoDelaySocketFactory()
+        factory.createSocket().use { socket ->
+            assertTrue(socket.tcpNoDelay)
+        }
+    }
 }

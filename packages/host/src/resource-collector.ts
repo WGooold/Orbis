@@ -5,6 +5,7 @@ import { basename } from "node:path";
 import { promisify } from "node:util";
 import type { HostMemoryMetricKind, HostResourcePlatform } from "@orbis/protocol";
 import type { ProcessIdentity } from "./owned-processes.js";
+import { resolveDesktopHelperExecutable } from "./remote-desktop-helper-client.js";
 
 const execute = promisify(execFile);
 const EXEC_OPTIONS = { windowsHide: true, timeout: 4_000, maxBuffer: 8 * 1024 * 1024 };
@@ -37,6 +38,7 @@ export type ResourceCollectorDependencies = {
   loadAvg1m?: () => number;
   exec?: (file: string, args: readonly string[], timeoutMs?: number) => Promise<string>;
   readText?: (path: string) => Promise<string>;
+  resolveHelperExecutable?: () => string | undefined;
 };
 
 export function normalizeResourcePlatform(platform: NodeJS.Platform): HostResourcePlatform {
@@ -230,10 +232,12 @@ export class HostResourceCollector {
   readonly #loadAvg1m: () => number;
   readonly #exec: (file: string, args: readonly string[], timeoutMs?: number) => Promise<string>;
   readonly #readText: (path: string) => Promise<string>;
+  readonly #resolveHelperExecutable: () => string | undefined;
   readonly #winCpu = new Map<string, { cpuMs: number; at: number }>();
   #cachedSample: { at: number; sample: HostSystemSample } | undefined;
   #inFlight: Promise<HostSystemSample> | undefined;
   #darwinAvailableCache: { at: number; bytes: number } | undefined;
+  #cachedHelperPath: string | null | undefined;
 
   constructor(deps: ResourceCollectorDependencies = {}) {
     this.#platform = deps.platform ?? process.platform;
@@ -251,6 +255,41 @@ export class HostResourceCollector {
       return stdout;
     });
     this.#readText = deps.readText ?? (path => readFile(path, "utf8"));
+    this.#resolveHelperExecutable = deps.resolveHelperExecutable
+      ?? (deps.exec === undefined ? () => resolveDesktopHelperExecutable({ platform: this.#platform }) : () => undefined);
+  }
+
+  #helperExecutable(): string | undefined {
+    if (this.#cachedHelperPath === undefined) {
+      this.#cachedHelperPath = this.#resolveHelperExecutable() ?? null;
+    }
+    return this.#cachedHelperPath ?? undefined;
+  }
+
+  async #sampleWindowsProcessesRaw(): Promise<string> {
+    const helper = this.#helperExecutable();
+    if (helper) {
+      try {
+        const out = await this.#exec(helper, ["--sample-processes"], 2_500);
+        if (out.trim().startsWith("[")) return out;
+      } catch {
+        this.#cachedHelperPath = null;
+      }
+    }
+    return this.#exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SAMPLE_SCRIPT], 6_000).catch(() => "[]");
+  }
+
+  async #sampleDarwinFootprintsRaw(): Promise<string> {
+    const helper = this.#helperExecutable();
+    if (helper) {
+      try {
+        const out = await this.#exec(helper, ["--sample-footprints"], 1_500);
+        if (out.includes("PID MEM")) return out;
+      } catch {
+        this.#cachedHelperPath = null;
+      }
+    }
+    return this.#exec("/usr/bin/top", ["-l", "1", "-s", "0", "-stats", "pid,mem"], 2_500).catch(() => "");
   }
 
   invalidate(): void {
@@ -279,7 +318,7 @@ export class HostResourceCollector {
     const platform = normalizeResourcePlatform(this.#platform);
 
     if (this.#platform === "win32") {
-      const stdout = await this.#exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SAMPLE_SCRIPT], 6_000).catch(() => "[]");
+      const stdout = await this.#sampleWindowsProcessesRaw();
       const processes = parseWindowsProcessJson(stdout, this.#winCpu, timestamp);
       const totalCpu = processes.reduce((sum, row) => sum + row.cpuPercent, 0);
       return {
@@ -298,7 +337,7 @@ export class HostResourceCollector {
     if (this.#platform === "darwin") {
       const [psStdout, topStdout, availableBytes] = await Promise.all([
         psPromise,
-        this.#exec("/usr/bin/top", ["-l", "1", "-s", "0", "-stats", "pid,mem"], 2_500).catch(() => ""),
+        this.#sampleDarwinFootprintsRaw(),
         this.#readDarwinAvailableBytes(timestamp, totalBytes),
       ]);
       const footprints = topStdout ? parseDarwinTopFootprintOutput(topStdout) : undefined;

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import OrbisCore
 
@@ -525,6 +526,34 @@ struct SessionHistoryTests {
         #expect(reads.demands["runtime"] == newer)
         reads.finish("source", phase: .failed)
         #expect(reads.operations["source"]?.phase == .succeeded)
+    }
+
+    @Test func sqliteWalNormalPragmasAndPreparedStatementCacheSurviveRepeatedBatchesAndRollbacks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        do {
+            let worker = SessionHistoryWorker(root: root), pairing = host(), generation = UUID()
+            worker.setGeneration(generation, host: pairing)
+            _ = try await worker.ingest(host: pairing, sessionId: "s", event: try packet(Array(1...60), seq: 1), activate: true, generation: generation)
+            // Trigger a rollback inside ingest (stale seq < previous.sourceSeq) and verify cached statements stay clean for subsequent writes.
+            let stalePacket = try packet([1, 2], seq: 0)
+            await #expect(throws: SessionHistoryError.self) {
+                _ = try await worker.ingest(host: pairing, sessionId: "s", event: stalePacket, activate: true, generation: generation)
+            }
+            let updated = try await worker.ingest(host: pairing, sessionId: "s", event: try packet(Array(1...65), seq: 2), activate: true, generation: generation)
+            #expect(updated.page.entries.last?.entryId == "e65")
+
+            var inspectConn: OpaquePointer?
+            let dbPath = root.appendingPathComponent("history.sqlite3").path
+            #expect(sqlite3_open_v2(dbPath, &inspectConn, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+            defer { sqlite3_close(inspectConn) }
+            var stmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(inspectConn, "PRAGMA journal_mode", -1, &stmt, nil) == SQLITE_OK)
+            #expect(sqlite3_step(stmt) == SQLITE_ROW)
+            let mode = String(cString: sqlite3_column_text(stmt, 0)).lowercased()
+            sqlite3_finalize(stmt)
+            #expect(mode == "wal")
+        }
     }
 
 }

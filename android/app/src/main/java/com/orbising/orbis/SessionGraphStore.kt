@@ -3,6 +3,7 @@ package com.orbising.orbis
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.database.sqlite.SQLiteStatement
 import java.io.File
 import java.util.ArrayDeque
 import java.security.MessageDigest
@@ -106,7 +107,8 @@ class SessionGraphStore(
         require(sessionId.isNotBlank()) { "session_id_required" }
         turnTimings.forEach(::validateTurnTiming)
         if (writeGuard?.invoke() == false) throw SessionGraphStoreException(STALE_SESSION_GRAPH_WRITE)
-        val database = database(device).writableDatabase
+        val graphDb = database(device)
+        val database = graphDb.writableDatabase
         database.beginTransaction()
         try {
             if (writeGuard?.invoke() == false) throw SessionGraphStoreException(STALE_SESSION_GRAPH_WRITE)
@@ -129,54 +131,69 @@ class SessionGraphStore(
                         arrayOf(sessionId, source.epoch))
                 }
             }
+            val entryLookupCache = HashMap<String, OptionalEntry>()
+            val sourceSeqCache = HashMap<String, Long>()
+            fun cachedFind(id: String): SessionGraphEntry? {
+                val hit = entryLookupCache[id]
+                if (hit != null) return hit.entry
+                val loaded = find(database, sessionId, id)
+                entryLookupCache[id] = OptionalEntry(loaded)
+                return loaded
+            }
+            fun cachedSourceSeq(id: String): Long =
+                sourceSeqCache.getOrPut(id) { storedSourceSeq(database, sessionId, id) }
+
             val batch = validateCanonicalEntries(entries, { null })
             val effective = batch.values.map { entry ->
-                if (source != null && source.seq < storedSourceSeq(database, sessionId, entry.entryId))
-                    find(database, sessionId, entry.entryId) ?: entry else entry
+                if (source != null && source.seq < cachedSourceSeq(entry.entryId))
+                    cachedFind(entry.entryId) ?: entry else entry
             }
             val received = validateCanonicalEntries(
                 effective,
-                lookup = { find(database, sessionId, it) },
+                lookup = ::cachedFind,
                 parentOf = { id ->
                     // Only the unversioned immutable path can stop at a previously verified
                     // ancestor. Authority corrections must check the complete affected chain.
-                    if (source == null && storedDepth(database, sessionId, id) != null) null else storedParent(database, sessionId, id)
+                    if (source == null && storedDepth(database, sessionId, id) != null) null
+                    else entryLookupCache[id]?.let { if (it.entry != null) it.entry.parentId else null }
+                        ?: storedParent(database, sessionId, id)
                 },
                 authoritative = source != null,
             )
             val corrected = received.values.any { entry ->
-                find(database, sessionId, entry.entryId)?.let { it != entry } == true
+                cachedFind(entry.entryId)?.let { it != entry } == true
             }
             if (corrected) {
                 // Parent corrections invalidate every depth derived from the previous graph.
                 database.execSQL("UPDATE session_entries SET verified_depth = NULL WHERE session_id = ?", arrayOf(sessionId))
                 database.delete("session_sync_progress", "session_id = ?", arrayOf(sessionId))
             }
+            val upsertEntryStmt = graphDb.upsertEntryStatement(database)
             for (entry in received.values) {
-                val existing = find(database, sessionId, entry.entryId)
+                val existing = cachedFind(entry.entryId)
                 if (existing == entry) {
-                    if (source != null) database.execSQL(
-                        "UPDATE session_entries SET source_seq = MAX(source_seq, ?) WHERE session_id = ? AND entry_id = ?",
-                        arrayOf(source.seq, sessionId, entry.entryId))
+                    if (source != null) {
+                        database.execSQL(
+                            "UPDATE session_entries SET source_seq = MAX(source_seq, ?) WHERE session_id = ? AND entry_id = ?",
+                            arrayOf(source.seq, sessionId, entry.entryId))
+                        val prevSeq = sourceSeqCache[entry.entryId]
+                        if (prevSeq != null && source.seq > prevSeq) sourceSeqCache[entry.entryId] = source.seq
+                    }
                     continue
                 }
-                database.execSQL(
-                    """
-                    INSERT OR REPLACE INTO session_entries(
-                        session_id, entry_id, parent_id, type, timestamp, payload, legacy_format, source_seq
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-                    """.trimIndent(),
-                    arrayOf<Any?>(
-                        sessionId,
-                        entry.entryId,
-                        entry.parentId,
-                        entry.type,
-                        entry.timestamp,
-                        json.encodeToString(entry.data),
-                        source?.seq ?: -1L,
-                    ),
-                )
+                upsertEntryStmt.clearBindings()
+                upsertEntryStmt.bindString(1, sessionId)
+                upsertEntryStmt.bindString(2, entry.entryId)
+                if (entry.parentId == null) upsertEntryStmt.bindNull(3) else upsertEntryStmt.bindString(3, entry.parentId)
+                upsertEntryStmt.bindString(4, entry.type)
+                upsertEntryStmt.bindString(5, entry.timestamp)
+                upsertEntryStmt.bindString(6, json.encodeToString(entry.data))
+                upsertEntryStmt.bindLong(7, source?.seq ?: -1L)
+                upsertEntryStmt.executeInsert()
+                entryLookupCache[entry.entryId] = OptionalEntry(entry)
+                sourceSeqCache[entry.entryId] = source?.seq ?: -1L
             }
+            val upsertTimingStmt = graphDb.upsertTimingStatement(database)
             for (timing in turnTimings) {
                 val existing = findStoredTiming(database, sessionId, timing.turnId)
                 if (source != null && source.seq < storedTimingSourceSeq(database, sessionId, timing.turnId)) continue
@@ -187,25 +204,19 @@ class SessionGraphStore(
                         arrayOf(source.seq, sessionId, timing.turnId))
                     continue
                 }
-                database.execSQL(
-                    """
-                    INSERT OR REPLACE INTO session_turn_timings(session_id, turn_id, payload, updated_at, source_seq)
-                    VALUES (?, ?, ?, ?, ?)
-                    """.trimIndent(),
-                    arrayOf<Any?>(
-                        sessionId,
-                        timing.turnId,
-                        json.encodeToString(merged),
-                        System.currentTimeMillis(),
-                        source?.seq ?: -1L,
-                    ),
-                )
+                upsertTimingStmt.clearBindings()
+                upsertTimingStmt.bindString(1, sessionId)
+                upsertTimingStmt.bindString(2, timing.turnId)
+                upsertTimingStmt.bindString(3, json.encodeToString(merged))
+                upsertTimingStmt.bindLong(4, System.currentTimeMillis())
+                upsertTimingStmt.bindLong(5, source?.seq ?: -1L)
+                upsertTimingStmt.executeInsert()
             }
             // 被盘上更新版本顶掉的线上条目不能带走它那一行显示结果：条目与解释必须始终同源。
             val superseded = batch.keys.filterTo(mutableSetOf()) { entryId ->
-                source != null && source.seq < storedSourceSeq(database, sessionId, entryId)
+                source != null && source.seq < cachedSourceSeq(entryId)
             }
-            writeDisplay(database, sessionId, display, superseded)
+            writeDisplay(graphDb, database, sessionId, display, superseded)
             if (leafId != null) {
                 val storedLeaf = findStored(database, sessionId, leafId)
                 if (storedLeaf == null) throw SessionGraphStoreException("leaf_not_found")
@@ -801,22 +812,23 @@ class SessionGraphStore(
      * 否则渲染出来的正文会与已提交的历史对不上。
      */
     private fun writeDisplay(
+        graphDb: GraphDatabase,
         database: SQLiteDatabase,
         sessionId: String,
         display: DisplayBatch?,
         superseded: Set<String> = emptySet(),
     ) {
         if (display == null || !supportsDisplayProjection(display.projectionVersion)) return
+        val stmt = graphDb.upsertDisplayStatement(database)
         for (row in display.entries) {
             if (row.displayId.isBlank()) continue
             if (row.entryId != null && row.entryId in superseded) continue
-            database.execSQL(
-                """
-                INSERT OR REPLACE INTO session_display_entries(session_id, display_id, entry_id, payload)
-                VALUES (?, ?, ?, ?)
-                """.trimIndent(),
-                arrayOf<Any?>(sessionId, row.displayId, row.entryId, json.encodeToString(row)),
-            )
+            stmt.clearBindings()
+            stmt.bindString(1, sessionId)
+            stmt.bindString(2, row.displayId)
+            if (row.entryId == null) stmt.bindNull(3) else stmt.bindString(3, row.entryId)
+            stmt.bindString(4, json.encodeToString(row))
+            stmt.executeInsert()
         }
         database.execSQL(
             """
@@ -923,6 +935,8 @@ class SessionGraphStore(
         .digest(value.toByteArray(Charsets.UTF_8))
         .joinToString("") { byte -> "%02x".format(byte) }
 
+    private class OptionalEntry(val entry: SessionGraphEntry?)
+
     private data class StoredEntry(
         val sessionId: String,
         val entryId: String,
@@ -946,6 +960,66 @@ class SessionGraphStore(
         context: Context,
         name: String,
     ) : SQLiteOpenHelper(context, name, null, DATABASE_VERSION) {
+        private var cachedDb: SQLiteDatabase? = null
+        private var cachedUpsertEntryStmt: SQLiteStatement? = null
+        private var cachedUpsertTimingStmt: SQLiteStatement? = null
+        private var cachedUpsertDisplayStmt: SQLiteStatement? = null
+
+        init {
+            setWriteAheadLoggingEnabled(true)
+        }
+
+        override fun onConfigure(database: SQLiteDatabase) {
+            super.onConfigure(database)
+            if (!database.isReadOnly) {
+                database.enableWriteAheadLogging()
+                database.rawQuery("PRAGMA synchronous = NORMAL", null).close()
+                database.rawQuery("PRAGMA temp_store = MEMORY", null).close()
+            }
+        }
+
+        private fun ensureStatementsFor(database: SQLiteDatabase) {
+            if (cachedDb !== database) {
+                closeStatements()
+                cachedDb = database
+            }
+        }
+
+        fun upsertEntryStatement(database: SQLiteDatabase): SQLiteStatement {
+            ensureStatementsFor(database)
+            return cachedUpsertEntryStmt ?: database.compileStatement(
+                "INSERT OR REPLACE INTO session_entries(session_id, entry_id, parent_id, type, timestamp, payload, legacy_format, source_seq) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+            ).also { cachedUpsertEntryStmt = it }
+        }
+
+        fun upsertTimingStatement(database: SQLiteDatabase): SQLiteStatement {
+            ensureStatementsFor(database)
+            return cachedUpsertTimingStmt ?: database.compileStatement(
+                "INSERT OR REPLACE INTO session_turn_timings(session_id, turn_id, payload, updated_at, source_seq) VALUES (?, ?, ?, ?, ?)",
+            ).also { cachedUpsertTimingStmt = it }
+        }
+
+        fun upsertDisplayStatement(database: SQLiteDatabase): SQLiteStatement {
+            ensureStatementsFor(database)
+            return cachedUpsertDisplayStmt ?: database.compileStatement(
+                "INSERT OR REPLACE INTO session_display_entries(session_id, display_id, entry_id, payload) VALUES (?, ?, ?, ?)",
+            ).also { cachedUpsertDisplayStmt = it }
+        }
+
+        private fun closeStatements() {
+            runCatching { cachedUpsertEntryStmt?.close() }
+            runCatching { cachedUpsertTimingStmt?.close() }
+            runCatching { cachedUpsertDisplayStmt?.close() }
+            cachedUpsertEntryStmt = null
+            cachedUpsertTimingStmt = null
+            cachedUpsertDisplayStmt = null
+            cachedDb = null
+        }
+
+        override fun close() {
+            closeStatements()
+            super.close()
+        }
         override fun onCreate(database: SQLiteDatabase) {
             database.execSQL("CREATE TABLE session_access(session_id TEXT PRIMARY KEY)")
             database.execSQL(

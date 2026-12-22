@@ -44,6 +44,11 @@
 #include <oleacc.h>
 #include <sddl.h>
 #include <aclapi.h>
+#include <tlhelp32.h>
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <psapi.h>
 
 #ifndef PIPE_REJECT_REMOTE_CLIENTS
 #define PIPE_REJECT_REMOTE_CLIENTS 0x00000008
@@ -8970,10 +8975,144 @@ std::optional<int> tryRunViaDesktopServiceProxy() {
     return 0;
 }
 
+std::string escapeSampleJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char ch : s) {
+        switch (ch) {
+            case '"': out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\b': out.append("\\b"); break;
+            case '\f': out.append("\\f"); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            default:
+                if (ch < 0x20) {
+                    char hex[8]{};
+                    std::snprintf(hex, sizeof(hex), "\\u%04x", static_cast<unsigned int>(ch));
+                    out.append(hex);
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+int printSampleProcessesJson() {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+    // Offset between Win32 FILETIME epoch (1601-01-01 UTC) and .NET DateTime.Ticks epoch (0001-01-01 UTC) in 100-ns ticks.
+    constexpr uint64_t kFileTimeToDotNetTicksOffset = 504911232000000000ULL;
+
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (!Process32FirstW(snap, &pe)) {
+        CloseHandle(snap);
+        return 1;
+    }
+
+    std::string out;
+    out.reserve(65536);
+    out.push_back('[');
+    bool first = true;
+
+    do {
+        const DWORD pid = pe.th32ProcessID;
+        if (pid == 0) continue;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if (!hProc) continue;
+
+        FILETIME ftCreate{}, ftExit{}, ftKernel{}, ftUser{};
+        if (!GetProcessTimes(hProc, &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+            CloseHandle(hProc);
+            continue;
+        }
+        const uint64_t createTicks =
+            (static_cast<uint64_t>(ftCreate.dwHighDateTime) << 32) | static_cast<uint64_t>(ftCreate.dwLowDateTime);
+        if (createTicks == 0) {
+            CloseHandle(hProc);
+            continue;
+        }
+        const uint64_t dotNetTicks = createTicks + kFileTimeToDotNetTicksOffset;
+        const uint64_t kernelTicks =
+            (static_cast<uint64_t>(ftKernel.dwHighDateTime) << 32) | static_cast<uint64_t>(ftKernel.dwLowDateTime);
+        const uint64_t userTicks =
+            (static_cast<uint64_t>(ftUser.dwHighDateTime) << 32) | static_cast<uint64_t>(ftUser.dwLowDateTime);
+        const double cpuMs = static_cast<double>(kernelTicks + userTicks) / 10000.0;
+
+        wchar_t pathBuf[4096]{};
+        DWORD pathLen = static_cast<DWORD>(std::size(pathBuf) - 1);
+        std::wstring fullPath;
+        if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &pathLen) && pathLen > 0) {
+            fullPath.assign(pathBuf, pathLen);
+        }
+
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        uint64_t workingSet = 0;
+        uint64_t privateBytes = 0;
+        if (K32GetProcessMemoryInfo(hProc, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+            workingSet = static_cast<uint64_t>(pmc.WorkingSetSize);
+            privateBytes = static_cast<uint64_t>(pmc.PrivateUsage);
+        }
+        CloseHandle(hProc);
+
+        std::wstring nameWide(pe.szExeFile);
+        const size_t dotPos = nameWide.find_last_of(L'.');
+        if (dotPos != std::wstring::npos && _wcsicmp(nameWide.c_str() + dotPos, L".exe") == 0) {
+            nameWide.erase(dotPos);
+        }
+        const std::string exeUtf8 = wideToUtf8(!fullPath.empty() ? fullPath : std::wstring(pe.szExeFile));
+        if (exeUtf8.empty()) continue;
+        const std::string nameUtf8 = wideToUtf8(nameWide);
+
+        if (!first) out.push_back(',');
+        first = false;
+        char numBuf[256]{};
+        std::snprintf(
+            numBuf,
+            sizeof(numBuf),
+            "{\"pid\":%lu,\"parent\":%lu,\"started\":\"%llu\",",
+            static_cast<unsigned long>(pid),
+            static_cast<unsigned long>(pe.th32ParentProcessID),
+            static_cast<unsigned long long>(dotNetTicks));
+        out.append(numBuf);
+        out.append("\"executable\":\"");
+        out.append(escapeSampleJsonString(exeUtf8));
+        out.append("\",\"hasFullPath\":");
+        out.append(!fullPath.empty() ? "true" : "false");
+        out.append(",\"name\":\"");
+        out.append(escapeSampleJsonString(nameUtf8));
+        std::snprintf(
+            numBuf,
+            sizeof(numBuf),
+            "\",\"workingSet\":%llu,\"privateBytes\":%llu,\"cpuMs\":%.3f}",
+            static_cast<unsigned long long>(workingSet),
+            static_cast<unsigned long long>(privateBytes),
+            cpuMs);
+        out.append(numBuf);
+    } while (Process32NextW(snap, &pe));
+
+    CloseHandle(snap);
+    out.append("]\n");
+    _setmode(_fileno(stdout), _O_BINARY);
+    std::fwrite(out.data(), 1, out.size(), stdout);
+    std::fflush(stdout);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--sample-processes") == 0) {
+            return printSampleProcessesJson();
+        }
         if (std::strcmp(argv[i], "--install-service") == 0) {
             return installOrUpdateDesktopService(false);
         }

@@ -1,20 +1,53 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
+import { resolveDesktopHelperExecutable } from "./remote-desktop-helper-client.js";
 
 const execute = promisify(execFile);
 export type ProcessIdentity = { pid: number; parent: number; started: string; executable: string };
 const options = { windowsHide: true, timeout: 5_000, maxBuffer: 4 * 1024 * 1024 };
 
+let cachedWinHelperPath: string | null | undefined;
+
+export function parseWindowsNativeProcessTableJson(stdout: string): ProcessIdentity[] {
+  const value: unknown = JSON.parse(stdout || "[]");
+  const rows = Array.isArray(value) ? value : [value];
+  const out: ProcessIdentity[] = [];
+  for (const raw of rows) {
+    if (!raw || typeof raw !== "object") continue;
+    const rec = raw as { pid?: unknown; parent?: unknown; started?: unknown; executable?: unknown; hasFullPath?: unknown };
+    if (
+      rec.hasFullPath !== false &&
+      typeof rec.pid === "number" && Number.isSafeInteger(rec.pid) && rec.pid > 0 &&
+      typeof rec.parent === "number" && Number.isSafeInteger(rec.parent) && rec.parent >= 0 &&
+      typeof rec.started === "string" && rec.started.length > 0 &&
+      typeof rec.executable === "string" && rec.executable.length > 0
+    ) {
+      out.push({ pid: rec.pid, parent: rec.parent, started: rec.started, executable: rec.executable });
+    }
+  }
+  return out;
+}
+
 /** HOST-EXIT-01: ownership uses a captured creation time and executable, never a process name. */
 export async function processTable(): Promise<ProcessIdentity[]> {
   if (process.platform === "win32") {
+    if (cachedWinHelperPath === undefined) {
+      cachedWinHelperPath = resolveDesktopHelperExecutable({ platform: "win32" }) ?? null;
+    }
+    if (cachedWinHelperPath) {
+      try {
+        const { stdout } = await execute(cachedWinHelperPath, ["--sample-processes"], { ...options, timeout: 2_500 });
+        if (stdout.trim().startsWith("[")) {
+          return parseWindowsNativeProcessTableJson(stdout);
+        }
+      } catch {
+        cachedWinHelperPath = null;
+      }
+    }
     const { stdout } = await execute("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
       "@(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath | Where-Object { $_.ExecutablePath -and $_.CreationDate } | ForEach-Object { @{ pid=[int]$_.ProcessId; parent=[int]$_.ParentProcessId; started=$_.CreationDate.ToUniversalTime().Ticks.ToString(); executable=$_.ExecutablePath } }) | ConvertTo-Json -Compress"], options);
-    const value: unknown = JSON.parse(stdout || "[]");
-    const rows = Array.isArray(value) ? value : [value];
-    return rows.filter((row): row is ProcessIdentity => row && Number.isSafeInteger(row.pid) && Number.isSafeInteger(row.parent)
-      && typeof row.started === "string" && typeof row.executable === "string");
+    return parseWindowsNativeProcessTableJson(stdout);
   }
   const { stdout } = await execute("/bin/ps", ["-axo", "pid=,ppid=,uid=,lstart=,stat=,comm="], options);
   return stdout.split("\n").flatMap(line => {

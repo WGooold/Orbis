@@ -16,7 +16,11 @@ import {
   parseNetstatListeningPid,
   parseSsListeningPid,
 } from "./loopback-listener-pid.js";
-import type { ProcessIdentity } from "./owned-processes.js";
+import {
+  parseWindowsNativeProcessTableJson,
+  sameProcess,
+  type ProcessIdentity,
+} from "./owned-processes.js";
 import {
   HostResourceCollector,
   parseDarwinMemoryPressure,
@@ -833,5 +837,136 @@ describe("loopback-listener-pid helpers", () => {
     alive = false;
     await cache.resolveUrl("ws://127.0.0.1:18789");
     expect(calls).toBe(2);
+  });
+});
+
+describe("native helper process sampling fast path & fallback", () => {
+  it("uses orbis-desktop-helper --sample-footprints on macOS and falls back to /usr/bin/top on failure", async () => {
+    const calls: string[] = [];
+    let helperFails = false;
+    let now = 1_000;
+    const collector = new HostResourceCollector({
+      platform: "darwin",
+      uid: 501,
+      now: () => now,
+      totalMem: () => 16 * 1024 ** 3,
+      freeMem: () => 8 * 1024 ** 3,
+      cpuCount: () => 8,
+      loadAvg1m: () => 1.25,
+      resolveHelperExecutable: () => "/opt/orbis/orbis-desktop-helper",
+      exec: async (file, args) => {
+        calls.push(`${file} ${args.join(" ")}`);
+        if (file === "/bin/ps") {
+          return "  500     1   501   3.5  40960 Tue Dec 22 10:00:00 2026 S    /usr/local/bin/node\n";
+        }
+        if (file === "/usr/bin/memory_pressure") {
+          return "System-wide memory free percentage: 60%\n";
+        }
+        if (file === "/opt/orbis/orbis-desktop-helper") {
+          if (helperFails) throw new Error("helper missing");
+          return "PID MEM\n500 52428800B\n";
+        }
+        if (file === "/usr/bin/top") {
+          return "PID MEM\n500 48M\n";
+        }
+        return "";
+      },
+    });
+
+    const first = await collector.sample(0);
+    expect(first.metricKind).toBe("footprint");
+    expect(first.processes[0]?.memoryBytes).toBe(52_428_800);
+    expect(calls.some(c => c.includes("--sample-footprints"))).toBe(true);
+    expect(calls.some(c => c.startsWith("/usr/bin/top"))).toBe(false);
+
+    helperFails = true;
+    now += 5_000;
+    calls.length = 0;
+    const second = await collector.sample(0);
+    expect(second.metricKind).toBe("footprint");
+    expect(second.processes[0]?.memoryBytes).toBe(48 * 1024 * 1024);
+    expect(calls.some(c => c.startsWith("/usr/bin/top"))).toBe(true);
+  });
+
+  it("uses orbis-desktop-helper.exe --sample-processes on Windows with exact .NET Ticks parity and falls back cleanly", async () => {
+    const calls: string[] = [];
+    let helperFails = false;
+    let now = 10_000;
+    const nativeJson = JSON.stringify([
+      {
+        pid: 4200,
+        parent: 1000,
+        started: "639337248000000000",
+        executable: "C:\\Program Files\\nodejs\\node.exe",
+        hasFullPath: true,
+        name: "node",
+        workingSet: 104_857_600,
+        privateBytes: 83_886_080,
+        cpuMs: 250.5,
+      },
+      {
+        pid: 4,
+        parent: 0,
+        started: "639337200000000000",
+        executable: "System",
+        hasFullPath: false,
+        name: "System",
+        workingSet: 262_144,
+        privateBytes: 65_536,
+        cpuMs: 1200.0,
+      },
+    ]);
+
+    const tableRows = parseWindowsNativeProcessTableJson(nativeJson);
+    expect(tableRows).toEqual([
+      {
+        pid: 4200,
+        parent: 1000,
+        started: "639337248000000000",
+        executable: "C:\\Program Files\\nodejs\\node.exe",
+      },
+    ]);
+
+    const collector = new HostResourceCollector({
+      platform: "win32",
+      now: () => now,
+      totalMem: () => 32 * 1024 ** 3,
+      freeMem: () => 16 * 1024 ** 3,
+      cpuCount: () => 16,
+      resolveHelperExecutable: () => "C:\\Orbis\\orbis-desktop-helper.exe",
+      exec: async (file, args) => {
+        calls.push(file);
+        if (file.endsWith("orbis-desktop-helper.exe")) {
+          if (helperFails) throw new Error("spawn ENOENT");
+          expect(args).toEqual(["--sample-processes"]);
+          return nativeJson;
+        }
+        return JSON.stringify([
+          {
+            pid: 4200,
+            parent: 1000,
+            started: "639337248000000000",
+            executable: "C:\\Program Files\\nodejs\\node.exe",
+            name: "node",
+            workingSet: 110_000_000,
+            privateBytes: 90_000_000,
+            cpuMs: 450.5,
+          },
+        ]);
+      },
+    });
+
+    const first = await collector.sample(0);
+    expect(calls).toEqual(["C:\\Orbis\\orbis-desktop-helper.exe"]);
+    const sampledNode = first.processes.find(p => p.pid === 4200)!;
+    expect(sameProcess(sampledNode, tableRows[0]!)).toBe(true);
+    expect(sampledNode.memoryBytes).toBe(104_857_600);
+
+    helperFails = true;
+    now += 1_000;
+    const second = await collector.sample(0);
+    expect(calls.at(-1)).toBe("powershell.exe");
+    const fallbackNode = second.processes.find(p => p.pid === 4200)!;
+    expect(fallbackNode.cpuPercent).toBe(20);
   });
 });

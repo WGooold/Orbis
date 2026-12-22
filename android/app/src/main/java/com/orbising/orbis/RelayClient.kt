@@ -29,10 +29,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Socket
 import java.net.URI
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 /** Latest implemented revision. Connection wire versions are selected separately (ADR-0064). */
 internal const val PROTOCOL_VERSION = 19
@@ -146,8 +148,25 @@ private class E2eSession(val options: E2eConnectOptions) {
     val room: String get() = options.hostId
 }
 
+internal fun tcpNoDelaySocketFactory(delegate: SocketFactory = SocketFactory.getDefault()): SocketFactory =
+    object : SocketFactory() {
+        private fun configure(socket: Socket): Socket {
+            runCatching { socket.tcpNoDelay = true }
+            return socket
+        }
+
+        override fun createSocket(): Socket = configure(delegate.createSocket())
+        override fun createSocket(host: String?, port: Int): Socket = configure(delegate.createSocket(host, port))
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            configure(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress?, port: Int): Socket = configure(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            configure(delegate.createSocket(address, port, localAddress, localPort))
+    }
+
 class RelayClient internal constructor(
     private val http: OkHttpClient = OkHttpClient.Builder()
+        .socketFactory(tcpNoDelaySocketFactory())
         .pingInterval(30, TimeUnit.SECONDS)
         .build(),
     private val json: Json = Json { ignoreUnknownKeys = true },

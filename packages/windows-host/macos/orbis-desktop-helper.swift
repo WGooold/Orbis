@@ -4364,6 +4364,50 @@ private final class HelperServer: @unchecked Sendable {
 
 // MARK: - Entry Point
 
+private func runSampleFootprintsCli() -> Int32 {
+    let estimatedBytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+    guard estimatedBytes > 0 else { return 1 }
+    let capacity = Int(estimatedBytes) / MemoryLayout<pid_t>.stride + 128
+    var pids = [pid_t](repeating: 0, count: capacity)
+    let actualBytes = pids.withUnsafeMutableBytes { rawBuf -> Int32 in
+        guard let base = rawBuf.baseAddress else { return -1 }
+        return proc_listpids(UInt32(PROC_ALL_PIDS), 0, base, Int32(rawBuf.count))
+    }
+    guard actualBytes > 0 else { return 1 }
+    let count = min(pids.count, Int(actualBytes) / MemoryLayout<pid_t>.stride)
+    let callerUid = Darwin.getuid()
+    var out = "PID MEM\n"
+    out.reserveCapacity(count * 20)
+    var emitted = 0
+    for i in 0..<count {
+        let pid = pids[i]
+        if pid <= 0 { continue }
+        var bsdInfo = proc_bsdinfo()
+        let bsdSize = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(MemoryLayout<proc_bsdinfo>.stride))
+        if bsdSize == Int32(MemoryLayout<proc_bsdinfo>.stride), bsdInfo.pbi_uid != callerUid {
+            continue
+        }
+        var usage = rusage_info_v2()
+        let rc = withUnsafeMutablePointer(to: &usage) { ptr -> Int32 in
+            ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rebound in
+                // proc_pid_rusage takes `rusage_info_t *` (which is `void **`)
+                return Darwin.proc_pid_rusage(pid, RUSAGE_INFO_V2, rebound)
+            }
+        }
+        if rc == 0 {
+            out.append("\(pid) \(usage.ri_phys_footprint)B\n")
+            emitted += 1
+        }
+    }
+    guard emitted > 0 else { return 1 }
+    FileHandle.standardOutput.write(Data(out.utf8))
+    return 0
+}
+
+if CommandLine.arguments.contains("--sample-footprints") {
+    exit(runSampleFootprintsCli())
+}
+
 if CommandLine.arguments.contains("--self-test-encode") {
     exit(runSelfTestEncode())
 }
