@@ -318,6 +318,7 @@ type QueuedWorkerLaunchSpec = {
 };
 
 type PersistedItemMeta = {
+  orchestrator?: "bot" | "gemini_mcp";
   pendingWorkerPrompt?: string | PendingWorkerLaunch;
   neverStarted?: boolean;
   readOnly?: boolean;
@@ -679,6 +680,8 @@ export class BotManager {
   #disposed = false;
   #conversation = 0;
   readonly #ownerTurn = new AsyncLocalStorage<OwnerTurnContext>();
+  readonly #externalCaller = new AsyncLocalStorage<"gemini_mcp">();
+  #externalOrchestrationEnabled = false;
   #activeOwnerTurn: OwnerTurnContext | undefined;
   #activeConnectorTurn: ActiveTurnConnectorContext | undefined;
   #activeTurnKind: "owner" | "background" | null = null;
@@ -1177,6 +1180,299 @@ export class BotManager {
     return ownerTurn !== undefined
       ? this.#ownerTurn.run(ownerTurn, runWithConnector)
       : runWithConnector();
+  }
+
+  #isWorkbenchActive(ledger: PersistedBotLedger | undefined): boolean {
+    return Boolean(ledger && (ledger.enabled || this.#externalOrchestrationEnabled));
+  }
+
+  get externalOrchestrationEnabled(): boolean {
+    return this.#externalOrchestrationEnabled;
+  }
+
+  setExternalOrchestrationEnabled(enabled: boolean): void {
+    if (this.#externalOrchestrationEnabled === enabled) return;
+    this.#externalOrchestrationEnabled = enabled;
+    if (this.#disposed) return;
+    if (enabled && this.#callbacks) {
+      void this.#recoverEvents().catch(() => undefined);
+      void this.#reconcileQueuedDependents().catch(() => undefined);
+    } else if (!enabled && !this.#ledgerCache?.enabled) {
+      this.#clearEdges();
+    }
+  }
+
+  async runAsExternalOrchestrator<T>(
+    fn: (callbacks: BotForemanToolCallbacks) => Promise<T>,
+  ): Promise<T> {
+    if (this.#disposed) throw new BotError("服务已关闭");
+    if (!this.#externalOrchestrationEnabled) {
+      throw new BotError("Gemini MCP 的 Agent 编排调度当前未开启");
+    }
+    const callbacks = this.#createForemanToolCallbacks();
+    return this.#externalCaller.run("gemini_mcp", () => this.#ownerTurn.exit(() => fn(callbacks)));
+  }
+
+  async waitWorkers(
+    args: {
+      itemIds?: readonly string[];
+      waitMode?: "any" | "all";
+      timeoutMs?: number;
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<{
+    ok: true;
+    botId: string;
+    timedOut: boolean;
+    reason: "settled" | "needs_attention" | "timeout" | "no_active_workers";
+    waitMode: "any" | "all";
+    elapsedMs: number;
+    allSettled: boolean;
+    runningIds: string[];
+    attentionIds: string[];
+    completedIds: string[];
+    failedIds: string[];
+    missingIds: string[];
+    items: Array<Record<string, unknown>>;
+  }> {
+    if (this.#disposed) throw new BotError("服务已关闭");
+    signal?.throwIfAborted();
+    const startedAt = Date.now();
+    const waitMode: "any" | "all" = args.waitMode === "all" ? "all" : "any";
+    const timeoutMs = Math.min(
+      Math.max(typeof args.timeoutMs === "number" && Number.isFinite(args.timeoutMs) ? Math.floor(args.timeoutMs) : 25_000, 100),
+      45_000,
+    );
+    const explicitIds = Array.isArray(args.itemIds)
+      ? [...new Set(args.itemIds.map((id) => (typeof id === "string" ? id.trim() : "")).filter(Boolean))]
+      : [];
+
+    const readTargetState = async (targetIds: readonly string[]) => {
+      const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
+      const scoped = ledger.items.filter((i) => this.#canManageItem(ledger, i) || (i.status === "failed" && !i.branch));
+      const byId = new Map(scoped.map((i) => [i.id, i]));
+      const settledById = new Map((ledger.settledRecords ?? []).map((r) => [r.id, r]));
+
+      const runningIds: string[] = [];
+      const attentionIds: string[] = [];
+      const completedIds: string[] = [];
+      const failedIds: string[] = [];
+      const missingIds: string[] = [];
+
+      const formatItem = (item: BotDispatchItem): Record<string, unknown> => {
+        const meta = internal.itemMeta[item.id];
+        const displayText = (text: string) => (meta?.workerToken ? workerDisplayText(text, meta) : text);
+        return {
+          itemId: item.id,
+          found: true,
+          title: item.title,
+          agentKind: item.agentKind,
+          origin: item.origin ?? "dispatched",
+          status: item.status,
+          repoPath: item.repoPath,
+          cwd: item.cwd,
+          branch: item.branch,
+          runtimeId: item.runtimeId,
+          sessionId: item.sessionId,
+          round: item.round ?? 1,
+          ...(item.activitySummary ? { activitySummary: item.activitySummary } : {}),
+          summary: item.summary === null ? null : displayText(item.summary),
+          ...(meta?.lastTurnOutput
+            ? { lastTurnOutput: displayText(meta.lastTurnOutput).slice(0, 4096) }
+            : {}),
+          ...(item.changedFilesCount !== undefined
+            ? {
+                changedFilesCount: item.changedFilesCount,
+                diffAdditions: item.diffAdditions ?? 0,
+                diffDeletions: item.diffDeletions ?? 0,
+              }
+            : {}),
+          ...(meta?.diffStatLines?.length ? { diffStatLines: meta.diffStatLines.slice(0, 16) } : {}),
+          ...(meta?.binding?.blocked ? { blockedConfig: meta.binding.blocked } : {}),
+          pendingPrompt: item.pendingPrompt,
+          pendingAction: item.pendingAction ?? null,
+          updatedAt: item.updatedAt,
+        };
+      };
+
+      const effectiveIds =
+        targetIds.length > 0
+          ? targetIds
+          : scoped.filter((i) => i.status === "running" || i.status === "needs_you").map((i) => i.id);
+
+      if (effectiveIds.length === 0) {
+        return {
+          noActive: true,
+          ready: true,
+          reason: "no_active_workers" as const,
+          allSettled: true,
+          runningIds,
+          attentionIds,
+          completedIds,
+          failedIds,
+          missingIds,
+          items: scoped.slice(0, 12).map(formatItem),
+        };
+      }
+
+      const items: Array<Record<string, unknown>> = [];
+      for (const id of effectiveIds) {
+        const live = byId.get(id);
+        if (live) {
+          if (live.status === "running") runningIds.push(id);
+          else if (live.status === "needs_you") attentionIds.push(id);
+          else if (live.status === "completed") completedIds.push(id);
+          else if (live.status === "failed") failedIds.push(id);
+          items.push(formatItem(live));
+          continue;
+        }
+        const settled = settledById.get(id);
+        if (settled) {
+          completedIds.push(id);
+          items.push({
+            itemId: settled.id,
+            found: true,
+            title: settled.title,
+            status: "completed",
+            settled: true,
+            summary: settled.summary,
+            settledAt: settled.settledAt,
+          });
+          continue;
+        }
+        missingIds.push(id);
+        items.push({ itemId: id, found: false, status: "not_found" });
+      }
+
+      const allSettled = runningIds.length === 0 && attentionIds.length === 0;
+      const hasAttention = attentionIds.length > 0;
+      const hasAnyProgress = completedIds.length > 0 || failedIds.length > 0 || missingIds.length > 0;
+      const ready = hasAttention || allSettled || (waitMode === "any" && hasAnyProgress);
+      const reason: "settled" | "needs_attention" = hasAttention ? "needs_attention" : "settled";
+
+      return {
+        noActive: false,
+        ready,
+        reason,
+        allSettled,
+        runningIds,
+        attentionIds,
+        completedIds,
+        failedIds,
+        missingIds,
+        items,
+      };
+    };
+
+    const initial = await readTargetState(explicitIds);
+    const lockedIds =
+      explicitIds.length > 0
+        ? explicitIds
+        : initial.items
+            .map((entry) => (typeof entry.itemId === "string" ? entry.itemId : ""))
+            .filter(Boolean);
+
+    if (initial.ready) {
+      return {
+        ok: true,
+        botId: this.#botId,
+        timedOut: false,
+        reason: initial.reason,
+        waitMode,
+        elapsedMs: Date.now() - startedAt,
+        allSettled: initial.allSettled,
+        runningIds: initial.runningIds,
+        attentionIds: initial.attentionIds,
+        completedIds: initial.completedIds,
+        failedIds: initial.failedIds,
+        missingIds: initial.missingIds,
+        items: initial.items,
+      };
+    }
+
+    return await new Promise((resolvePromise, rejectPromise) => {
+      let settled = false;
+      let checking = false;
+      let dirtyWhileChecking = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let unsubscribe: (() => void) | undefined;
+
+      const cleanup = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        unsubscribe?.();
+        unsubscribe = undefined;
+        signal?.removeEventListener("abort", onAbort);
+      };
+
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        rejectPromise(signal?.reason instanceof Error ? signal.reason : new Error("wait_workers aborted"));
+      };
+
+      const evaluateNow = async (forceTimeout = false) => {
+        if (settled) return;
+        if (checking && !forceTimeout) {
+          dirtyWhileChecking = true;
+          return;
+        }
+        checking = true;
+        try {
+          do {
+            dirtyWhileChecking = false;
+            const snap = await readTargetState(lockedIds);
+            if (settled) return;
+            if (snap.ready || forceTimeout) {
+              settled = true;
+              cleanup();
+              const timedOut = !snap.ready && forceTimeout;
+              resolvePromise({
+                ok: true,
+                botId: this.#botId,
+                timedOut,
+                reason: timedOut ? "timeout" : snap.reason,
+                waitMode,
+                elapsedMs: Date.now() - startedAt,
+                allSettled: snap.allSettled,
+                runningIds: snap.runningIds,
+                attentionIds: snap.attentionIds,
+                completedIds: snap.completedIds,
+                failedIds: snap.failedIds,
+                missingIds: snap.missingIds,
+                items: snap.items,
+              });
+              return;
+            }
+          } while (dirtyWhileChecking && !settled);
+        } catch (err) {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            rejectPromise(err);
+          }
+        } finally {
+          checking = false;
+        }
+      };
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      unsubscribe = this.subscribe(() => {
+        void evaluateNow(false);
+      });
+      timer = setTimeout(() => {
+        void evaluateNow(true);
+      }, timeoutMs);
+      timer.unref?.();
+      void evaluateNow(false);
+    });
   }
 
   async recordExternalEngineSession(engineSessionId: string, adapter = this.#activeAdapter): Promise<void> {
@@ -2039,7 +2335,7 @@ export class BotManager {
   }
 
   #isWorkbenchWorkerItem(ledger: PersistedBotLedger, item: BotDispatchItem): boolean {
-    if (!ledger.enabled || item.origin === "watched") return false;
+    if (!this.#isWorkbenchActive(ledger) || item.origin === "watched") return false;
     if (this.#isPathWithinProjectScope(item.repoPath, ledger) && this.#isPathWithinProjectScope(item.cwd, ledger)) {
       return true;
     }
@@ -2216,6 +2512,8 @@ export class BotManager {
     await this.#connectors.sync(ledger.enabled).catch(() => undefined);
     if (ledger.enabled && this.#callbacks) {
       this.#schedules.start();
+    }
+    if (this.#isWorkbenchActive(ledger) && this.#callbacks) {
       await this.#recoverEvents();
       await this.#reconcileQueuedDependents();
     }
@@ -2224,7 +2522,7 @@ export class BotManager {
   async #reconcileQueuedDependents(): Promise<void> {
     if (!this.#callbacks || this.#disposed) return;
     const [ledger, internal] = await Promise.all([this.#loadLedgerWithWatches(), this.#loadInternalState()]);
-    if (!ledger.enabled) return;
+    if (!this.#isWorkbenchActive(ledger)) return;
     let dirty = false;
     let changed = false;
     for (const candidate of [...ledger.items]) {
@@ -3109,9 +3407,9 @@ export class BotManager {
     const PROBE_TTL_MS = 10 * 60_000;
     const PROBE_FAIL_RETRY_MS = 15_000;
     const cb = this.#callbacks;
-    if (!cb?.workerLaunchOptions || this.#disposed || !ledger.enabled) return false;
+    if (!cb?.workerLaunchOptions || this.#disposed || !this.#isWorkbenchActive(ledger)) return false;
     let anyDiscovered = false;
-    while (!this.#disposed && this.#callbacks === cb && ledger.enabled) {
+    while (!this.#disposed && this.#callbacks === cb && this.#isWorkbenchActive(ledger)) {
       const missing = this.#needsCatalogWarmup(targets);
       if (missing.length === 0) return anyDiscovered;
       if (this.#catalogWarmupInFlight) {
@@ -3175,7 +3473,7 @@ export class BotManager {
   }
 
   #scheduleBackgroundCatalogWarmup(targets: readonly AgentKind[], ledger: PersistedBotLedger): void {
-    if (this.#disposed || !ledger.enabled || !this.#callbacks?.workerLaunchOptions) return;
+    if (this.#disposed || !this.#isWorkbenchActive(ledger) || !this.#callbacks?.workerLaunchOptions) return;
     const missing = this.#needsCatalogWarmup(targets).filter((k) => !this.#catalogWarmupPendingKinds.has(k));
     if (missing.length === 0) return;
     const epoch = this.#authorizationEpoch;
@@ -3556,7 +3854,11 @@ export class BotManager {
         await this.#ledgerTail;
         const dirs = ledger.projectDirs;
         const turn = this.#ownerTurn.getStore();
-        const valid = () => Boolean(turn) && turn!.conversation === this.#conversation && ledger.enabled && !this.#disposed;
+        const isExternalMcp = this.#externalCaller.getStore() === "gemini_mcp" && this.#externalOrchestrationEnabled;
+        const valid = () =>
+          (isExternalMcp || (Boolean(turn) && turn!.conversation === this.#conversation && ledger.enabled)) &&
+          this.#isWorkbenchActive(ledger) &&
+          !this.#disposed;
         const proposalSessions = archived && turn?.proposal?.kind === "archive" ? turn.proposal.sessions : undefined;
         const available = cb?.listCatalogSessions && proposalSessions?.length && valid()
           ? await this.#ordinarySessions(ledger, cb).catch(() => []) : [];
@@ -3569,12 +3871,12 @@ export class BotManager {
             outcome = { status: "skipped", reason: "当前操作轮次已变化或 Bot 已停用" };
           } else if (!AgentKindSchema.safeParse(agentKind).success || typeof sessionId !== "string" || !sessionId.trim() || sessionId.length > 256) {
             outcome = { status: "skipped", reason: "缺少明确的 agentKind 和 sessionId" };
-          } else if (!cb?.setSessionArchived || this.#disposed || this.#callbacks !== cb || !ledger.enabled || dirs !== ledger.projectDirs) {
+          } else if (!cb?.setSessionArchived || this.#disposed || this.#callbacks !== cb || !this.#isWorkbenchActive(ledger) || dirs !== ledger.projectDirs) {
             outcome = { status: "skipped", reason: "归档能力不可用或 Bot 权限已变化" };
           } else {
             const tail = this.#ledgerTail;
             await tail;
-            const inScope = (cwd: string) => valid() && !this.#disposed && this.#callbacks === cb && ledger.enabled &&
+            const inScope = (cwd: string) => valid() && !this.#disposed && this.#callbacks === cb && this.#isWorkbenchActive(ledger) &&
               dirs === ledger.projectDirs && tail === this.#ledgerTail && this.#isPathWithinProjectScope(cwd, ledger);
             try {
               const current = expected && available.find(s => suggestionKey(s) === suggestionKey(expected));
@@ -4330,7 +4632,7 @@ export class BotManager {
     if (!cb?.workerLaunchOptions) throw new BotError("启动目录不可用");
     const path = realpathSync(cwd);
     const check = () => {
-      if (!ledger.enabled || this.#disposed || this.#callbacks !== cb ||
+      if (!this.#isWorkbenchActive(ledger) || this.#disposed || this.#callbacks !== cb ||
           epoch !== this.#authorizationEpoch || !this.#effectiveDispatchableAgents(ledger).includes(kind) ||
           realpathSync(cwd) !== path || this.#isInsideBotHome(path) || !this.#isPathWithinProjectScope(path, ledger)) {
         throw new BotError("派工目录、权限或 Agent 已不可用");
@@ -4370,7 +4672,7 @@ export class BotManager {
     else if (input.timing != null && input.timing !== "normal") throw new BotError("变更时机无效");
     const changing = !!(request.model || request.thinking || request.permission);
     const requireCurrent = () => {
-      if (this.#disposed || cb !== this.#callbacks || !ledger.enabled || epoch !== this.#authorizationEpoch ||
+      if (this.#disposed || cb !== this.#callbacks || !this.#isWorkbenchActive(ledger) || epoch !== this.#authorizationEpoch ||
           !this.#canManageItem(ledger, item) || item.runtimeId !== runtimeId || item.sessionId !== sessionId || item.agentKind !== agentKind ||
           realpathSync(item.cwd) !== cwd || this.#isInsideBotHome(cwd) || !this.#isPathWithinProjectScope(cwd, ledger) ||
           internal.itemMeta[item.id] !== meta || this.#preparingWorkers.has(item.id)) throw new BotError("工人身份、范围或轮次已变化");
@@ -4449,7 +4751,7 @@ export class BotManager {
     const cb = this.#callbacks;
     if (!cb) throw new BotError("电脑端服务未就绪");
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
-    if (!ledger.enabled || this.#disposed) throw new BotError("Bot 当前已停用或不可用");
+    if (!this.#isWorkbenchActive(ledger) || this.#disposed) throw new BotError("Bot 当前已停用或不可用");
     const owner = this.#ownerTurn.getStore();
     if (owner && owner.conversation !== this.#conversation) {
       throw new BotError("派单轮次已失效");
@@ -4481,7 +4783,7 @@ export class BotManager {
     let agentKind: AgentKind | null;
     if (args.agentKind === undefined) {
       quotasByKind = await this.#getDispatchableQuotaMap(dispatchable);
-      if (!ledger.enabled || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
+      if (!this.#isWorkbenchActive(ledger) || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
         throw new BotError("派单轮次已失效");
       }
       dispatchable = this.#effectiveDispatchableAgents(ledger);
@@ -4593,7 +4895,7 @@ export class BotManager {
     if (targetQuotaKind && !quotasByKind.has(targetQuotaKind)) {
       const targetEntry = await this.#getAgentQuota(targetQuotaKind);
       if (targetEntry) quotasByKind.set(targetQuotaKind, targetEntry);
-      if (!ledger.enabled || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
+      if (!this.#isWorkbenchActive(ledger) || this.#disposed || this.#callbacks !== cb || (owner && owner.conversation !== this.#conversation)) {
         throw new BotError("派单轮次已失效");
       }
       dispatchable = this.#effectiveDispatchableAgents(ledger);
@@ -4817,6 +5119,7 @@ export class BotManager {
         if (ledger.items.some((i) => i.id === queuedItem.id)) throw new BotError("任务已登记");
         const { kept } = this.#trimLedgerItems(ledger, [queuedItem, ...ledger.items]);
         internal.itemMeta[queuedItem.id] = {
+          ...(this.#externalCaller.getStore() === "gemini_mcp" ? { orchestrator: "gemini_mcp" as const } : {}),
           workerToken: randomBytes(12).toString("hex"),
           taskPrompt: promptBody.slice(0, MAX_WORKER_PROMPT_CHARS),
           ...(readOnly ? { readOnly: true } : {}),
@@ -4865,6 +5168,7 @@ export class BotManager {
 
     const item = await this.#launchWorkerItem(ledger, internal, {
       id: itemId,
+      ...(this.#externalCaller.getStore() === "gemini_mcp" ? { orchestrator: "gemini_mcp" as const } : {}),
       ...(owner ? { conversation: owner.conversation } : {}),
       title,
       repoPath,
@@ -4971,7 +5275,7 @@ export class BotManager {
     }
     const current = () =>
       (!owner || owner.conversation === this.#conversation) &&
-      ledger.enabled && !this.#disposed && this.#callbacks === cb &&
+      this.#isWorkbenchActive(ledger) && !this.#disposed && this.#callbacks === cb &&
       ledger.items.includes(item) && internal.itemMeta[item.id] === meta && this.#canManageItem(ledger, item) &&
       epoch === this.#authorizationEpoch && !meta.stopped && !meta.turnId && !meta.previousTurns?.length;
 
@@ -5250,11 +5554,14 @@ export class BotManager {
       (!errMsg || !/(权限|管辖范围|配置|binding|model|thinking)/i.test(errMsg));
 
     try {
-      if (meta && promptCommandId) {
-        meta.claudePrompt = { commandId: promptCommandId };
+      if (meta) {
+        meta.orchestrator = this.#externalCaller.getStore() === "gemini_mcp" ? "gemini_mcp" : "bot";
+      }
+      if (meta && (promptCommandId || this.#externalCaller.getStore() === "gemini_mcp")) {
+        if (promptCommandId) meta.claudePrompt = { commandId: promptCommandId };
         await this.#saveInternalState(internal);
       }
-      if (!this.#canManageItem(ledger, item) || this.#callbacks !== cb || !ledger.enabled) {
+      if (!this.#canManageItem(ledger, item) || this.#callbacks !== cb || !this.#isWorkbenchActive(ledger)) {
         return { ok: false, error: "任务已不可用" };
       }
       const needsResume = !runtimeId || cb.runtimeStatus(runtimeId, sessionId) === "offline";
@@ -6902,7 +7209,7 @@ export class BotManager {
       this.#activeEngineKind = nextEngineKind!;
       this.#activeAdapterBuiltWithoutHost = nextEngineKind! !== "orbis" && this.#callbacks === undefined;
     }
-    if (changes.enabled === false) this.#clearEdges();
+    if (changes.enabled === false && !this.#externalOrchestrationEnabled) this.#clearEdges();
     return { status: "applied", ...(engineKindChanged ? { engineKindChanged: true } : {}) };
   }
 
@@ -7118,6 +7425,7 @@ export class BotManager {
     internal: PersistedBotInternalState,
     spec: {
       id: string;
+      orchestrator?: "bot" | "gemini_mcp";
       conversation?: number;
       title: string;
       repoPath: string;
@@ -7190,7 +7498,7 @@ export class BotManager {
       const requireCurrent = () => {
         checkPermission?.();
         if (spec.conversation !== undefined && spec.conversation !== this.#conversation) throw new BotError("派单轮次已过期");
-        if (this.#disposed || this.#callbacks !== cb || !ledger.enabled) throw new BotError("Bot 已停用");
+        if (this.#disposed || this.#callbacks !== cb || !this.#isWorkbenchActive(ledger)) throw new BotError("Bot 已停用");
         this.#requireProjectScope(ledger, spec.repoPath, spec.explicitCwd);
         if (!spec.explicitCwd && spec.branch && (initialRoot !== ledger.worktreeRoot || (ledger.projectDirs?.length && !checkedWorktree))) {
           throw new BotError("工作树范围已变更，请重试");
@@ -7276,6 +7584,7 @@ export class BotManager {
           if (ledger.items.some(i => i.id === item.id)) throw new BotError("任务已登记");
           const { kept, dropped } = this.#trimLedgerItems(ledger, [item, ...ledger.items]);
           internal.itemMeta[item.id] = {
+            ...(spec.orchestrator ? { orchestrator: spec.orchestrator } : {}),
             ...(activated.binding ? { binding: activated.binding } : {}),
             workerToken,
             taskPrompt: spec.prompt.slice(0, MAX_WORKER_PROMPT_CHARS),
@@ -7550,7 +7859,7 @@ export class BotManager {
   }
 
   #syncProgress(ledger: PersistedBotLedger) {
-    if (this.#disposed || !ledger.enabled || !this.#callbacks) return;
+    if (this.#disposed || !this.#isWorkbenchActive(ledger) || !this.#callbacks) return;
     for (const [id, watch] of this.#progress) {
       const item = watch.item;
       if (!ledger.items.includes(item) || item.runtimeId !== id || item.sessionId !== watch.sessionId ||
@@ -7568,7 +7877,7 @@ export class BotManager {
         const turnId = this.#internalCache?.itemMeta[item.id]?.turnId;
         watch = new WorkerProgress(item, item.sessionId, item.round ?? 1, turnId, () => {
           const meta = this.#internalCache?.itemMeta[item.id];
-          return this.#disposed || !ledger.enabled || item.status !== "running" || !!item.pendingAction ||
+          return this.#disposed || !this.#isWorkbenchActive(ledger) || item.status !== "running" || !!item.pendingAction ||
             !!item.pendingPrompt || !!meta?.approval || !!meta?.activeQuestion || !!meta?.finished ||
             !!this.#callbacks?.hasKnownWorkerWait?.(id, item.sessionId, turnId);
         }, () => this.#callbacks?.runtimeStatus(id, null) === "running", () => {
@@ -7625,7 +7934,7 @@ export class BotManager {
         if (timers.get(kind) !== timer) return;
         this.#cancelEdges(item, kind);
         const ledger = this.#ledgerCache;
-        if (this.#disposed || !ledger?.enabled || !ledger.items.includes(item) ||
+        if (this.#disposed || !this.#isWorkbenchActive(ledger) || !ledger!.items.includes(item) ||
             this.#internalCache?.itemMeta[item.id] !== meta || meta.activeQuestion ||
             item.runtimeId !== runtimeId || item.sessionId !== sessionId || item.round !== round ||
             (turnId !== undefined && meta.turnId !== turnId) ||
@@ -7640,6 +7949,7 @@ export class BotManager {
 
   #remindApproval(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
     meta: PersistedItemMeta, req?: BotPendingApproval) {
+    if (meta.orchestrator === "gemini_mcp") return;
     const binding = meta.approval;
     if (binding?.phase !== "manual") return;
     const key = binding.key;
@@ -7693,6 +8003,7 @@ export class BotManager {
     item.pendingAction = action;
     recordActivity(item, "待审批");
     await this.#commitEvent(ledger, internal, item);
+    if (meta.orchestrator === "gemini_mcp") return;
     if (req && !requiresOriginalRequest(req) && ledger.allowApprovalDelegation && this.#canManageItem(ledger, item)) {
       const request = { itemId: item.id, actionRequestId: action.requestId, kind: req.kind, toolName: req.toolName,
         title, description: req.description, options: req.kind === "select" ? req.options : action.options };
@@ -7786,7 +8097,7 @@ export class BotManager {
       this.#ledgerCache?.items.find(i => update.sessionId && i.sessionId === update.sessionId && i.agentKind === update.agentKind);
     const queuedMeta = queuedItem && this.#internalCache?.itemMeta[queuedItem.id];
     let generation = queuedMeta ? this.#turnSummaryGeneration.get(queuedMeta) ?? 0 : 0;
-    if (update.turnStarted && update.turnId && !this.#disposed && this.#ledgerCache?.enabled && queuedItem && queuedMeta &&
+    if (update.turnStarted && update.turnId && !this.#disposed && this.#isWorkbenchActive(this.#ledgerCache) && queuedItem && queuedMeta &&
         (!update.agentKind || queuedItem.agentKind === update.agentKind) && (!update.sessionId || queuedItem.sessionId === update.sessionId) &&
         (!update.cwd || queuedItem.cwd === update.cwd) && queuedMeta.turnId !== update.turnId && !queuedMeta.previousTurns?.includes(update.turnId)) {
       this.#turnSummaryGeneration.set(queuedMeta, ++generation);
@@ -7800,7 +8111,7 @@ export class BotManager {
       const match = ledger.items.find(i => i.runtimeId === update.runtimeId) ?? ledger.items.find(i =>
         !!update.sessionId && update.sessionId === i.sessionId && update.agentKind === i.agentKind &&
         (i.origin === "watched" || !i.runtimeId || (update.online && update.cwd === i.cwd && this.#callbacks?.runtimeStatus(i.runtimeId, null) === "offline")));
-      if (!ledger.enabled || !match || (update.agentKind && match.agentKind !== update.agentKind)) return;
+      if (!this.#isWorkbenchActive(ledger) || !match || (update.agentKind && match.agentKind !== update.agentKind)) return;
       if (match.origin !== "watched" && update.sessionId && match.sessionId && match.sessionId !== update.sessionId) return;
 
       let item = match;
@@ -8046,7 +8357,7 @@ export class BotManager {
             meta.approval || item.pendingAction || item.status !== "running") return;
         const requests = await this.#approvals(item);
         if (requests?.length) await this.#routeApproval(ledger, internal, item, meta, {}, requests);
-        if (this.#disposed || !ledger.enabled || meta.approval || item.status !== "running" ||
+        if (this.#disposed || !this.#isWorkbenchActive(ledger) || meta.approval || item.status !== "running" ||
             this.#callbacks?.runtimeStatus(item.runtimeId, item.sessionId) !== "idle") return;
         await this.#finishObservedTurn(ledger, internal, item, meta, false, meta.finished?.summary, meta.finished?.completedTurnId, generation, meta.lastTurnOutput);
       });
@@ -8061,8 +8372,8 @@ export class BotManager {
       const pending = meta.pendingTurnSummary;
       if (!pending) continue;
       const item = ledger?.items.find(i => i.id === id);
-      if (!this.#disposed && ledger?.enabled && item && !meta.stopped && !item.summary && item.status === "completed" &&
-          this.#canManageItem(ledger, item) && item.sessionId === pending.sessionId && item.cwd === pending.cwd &&
+      if (!this.#disposed && this.#isWorkbenchActive(ledger) && item && !meta.stopped && !item.summary && item.status === "completed" &&
+          this.#canManageItem(ledger!, item) && item.sessionId === pending.sessionId && item.cwd === pending.cwd &&
           meta.turnId === pending.turnId && (item.round ?? 1) === pending.round) continue;
       this.#cancelTurnSummary(id);
       delete meta.pendingTurnSummary;
@@ -8074,7 +8385,7 @@ export class BotManager {
   #turnGuard(ledger: PersistedBotLedger, item: BotDispatchItem, meta: PersistedItemMeta, generation: number) {
     const { round, sessionId, cwd } = item;
     const { turnId } = meta;
-    return () => !this.#disposed && ledger.enabled && this.#internalCache?.itemMeta[item.id] === meta &&
+    return () => !this.#disposed && this.#isWorkbenchActive(ledger) && this.#internalCache?.itemMeta[item.id] === meta &&
       (this.#turnSummaryGeneration.get(meta) ?? 0) === generation && this.#canManageItem(ledger, item) &&
       item.round === round && item.sessionId === sessionId && item.cwd === cwd && meta.turnId === turnId && !meta.stopped;
   }
@@ -8087,7 +8398,7 @@ export class BotManager {
   #scheduleTurnSummary(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem, meta: PersistedItemMeta): void {
     const pending = meta.pendingTurnSummary;
     const delay = pending && TURN_SUMMARY_RETRY_MS[pending.attempts];
-    if (this.#disposed || !ledger.enabled || !pending || delay === undefined || this.#turnSummaryTimers.has(item.id)) return;
+    if (this.#disposed || !this.#isWorkbenchActive(ledger) || !pending || delay === undefined || this.#turnSummaryTimers.has(item.id)) return;
     const generation = this.#turnSummaryGeneration.get(meta) ?? 0;
     const timer = setTimeout(() => void this.#serialize(async () => {
       if (this.#turnSummaryTimers.get(item.id) !== timer) return;
@@ -8117,7 +8428,7 @@ export class BotManager {
   async #retryTurnSummary(ledger: PersistedBotLedger, internal: PersistedBotInternalState, item: BotDispatchItem,
     meta: PersistedItemMeta, pending: NonNullable<PersistedItemMeta["pendingTurnSummary"]>, generation: number): Promise<void> {
     const guard = this.#turnGuard(ledger, item, meta, generation);
-    const current = () => !this.#disposed && ledger.enabled && this.#internalCache?.itemMeta[item.id] === meta &&
+    const current = () => !this.#disposed && this.#isWorkbenchActive(ledger) && this.#internalCache?.itemMeta[item.id] === meta &&
       this.#canManageItem(ledger, item) && item.status === "completed" && !item.summary && meta.pendingTurnSummary === pending &&
       meta.turnId === pending.turnId && item.sessionId === pending.sessionId && item.cwd === pending.cwd && (item.round ?? 1) === pending.round;
     const validLease = () => {
@@ -8271,7 +8582,7 @@ export class BotManager {
       );
       const requireCurrent = () => {
         checkPermission?.();
-        if (this.#disposed || this.#callbacks !== cb || !ledger.enabled) throw new BotError("Bot 已停用");
+        if (this.#disposed || this.#callbacks !== cb || !this.#isWorkbenchActive(ledger)) throw new BotError("Bot 已停用");
         if (!ledger.items.includes(item) || internal.itemMeta[item.id] !== meta || meta.stopped) {
           throw new BotError("排队任务已取消或状态已变更");
         }
@@ -8486,7 +8797,7 @@ export class BotManager {
     const internal = await this.#loadInternalState();
     const meta = internal.itemMeta[item.id];
     const cascade = await this.#cascadeDependentItems(ledger, internal, item.id, failed ? "failed" : "completed");
-    if (!current()) return;
+    if (!current() || meta?.orchestrator === "gemini_mcp") return;
 
     const scopedItems = ledger.items.filter((i) => this.#canManageItem(ledger, i));
     const activeWorkersCount = scopedItems.filter((i) => !this.#isItemWorkbenchTerminal(i)).length;
@@ -8569,7 +8880,7 @@ export class BotManager {
     const [ledger, internal] = await Promise.all([this.#loadLedger(), this.#loadInternalState()]);
     const item = ledger.items.find(i => i.id === itemId);
     const meta = item ? internal.itemMeta[item.id] : undefined;
-    if (!item || !meta || !ledger.enabled || !this.#canManageItem(ledger, item)) {
+    if (!item || !meta || !this.#isWorkbenchActive(ledger) || !this.#canManageItem(ledger, item)) {
       return { ok: false, error: `Unknown or unavailable item: ${itemId}` };
     }
     if (!meta.workerToken || flags.token !== meta.workerToken) return { ok: false, error: "Invalid worker token" };
@@ -8601,14 +8912,16 @@ export class BotManager {
       };
       recordActivity(item, "工人提问 · 待答复");
       await this.#commitEvent(ledger, internal, item);
-      await this.#wakeOrPublish(
-        ledger,
-        "decision",
-        item.id,
-        item.pendingAction.requestId,
-        `任务 ${item.id} 工人提问：${question.slice(0, 120)}`,
-        `[后台事件：工人提问] itemId=${item.id} (${item.title})，requestId=${item.pendingAction.requestId}，问题：${question}${options.length ? `，选项：${options.join(" | ")}` : ""}。若是执行细节请直接用 resolve_approval 或 send_to_worker 答复；若涉及用户授权或重大取舍，按异步决策卡规则请用户拍板。`,
-      );
+      if (meta.orchestrator !== "gemini_mcp") {
+        await this.#wakeOrPublish(
+          ledger,
+          "decision",
+          item.id,
+          item.pendingAction.requestId,
+          `任务 ${item.id} 工人提问：${question.slice(0, 120)}`,
+          `[后台事件：工人提问] itemId=${item.id} (${item.title})，requestId=${item.pendingAction.requestId}，问题：${question}${options.length ? `，选项：${options.join(" | ")}` : ""}。若是执行细节请直接用 resolve_approval 或 send_to_worker 答复；若涉及用户授权或重大取舍，按异步决策卡规则请用户拍板。`,
+        );
+      }
       return { ok: true, text: `Question recorded for [${item.id}]`, data: { itemId: item.id, question, options } };
     }
 

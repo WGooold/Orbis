@@ -5369,6 +5369,43 @@ ApplicationWindow {
                                     }
                                 }
 
+                                Rectangle { Layout.fillWidth: true; height: 1; color: Theme.hairline }
+
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 16
+                                    ColumnLayout {
+                                        Layout.fillWidth: true; spacing: 5
+                                        Label {
+                                            text: "Agent 编排调度"
+                                            color: Theme.ink; font.pixelSize: Theme.label; font.weight: Font.DemiBold
+                                        }
+                                        Label {
+                                            id: orchestrationStatus
+                                            objectName: "geminiMcpAgentOrchestrationStatus"
+                                            Layout.fillWidth: true; wrapMode: Text.Wrap; textFormat: Text.PlainText
+                                            font.pixelSize: 12
+                                            color: host.geminiMcpAgentOrchestrationEnabled ? Theme.success : Theme.inkMuted
+                                            text: host.geminiMcpAgentOrchestrationEnabled
+                                                ? "已开启 · 允许调度本机编码 Agent 与工作台任务"
+                                                : "未开启 · 仅提供基础文件、命令与桌面工具"
+                                        }
+                                        Label {
+                                            Layout.fillWidth: true; wrapMode: Text.Wrap
+                                            text: "开启后，已授权客户端可像 Orbis Bot 一样巡检仓库与配额、在隔离工作树中派发与协同 Claude / Codex / Pi 等本机 Agent，进度同步至工作台。"
+                                            color: Theme.inkMuted; font.pixelSize: 12
+                                        }
+                                    }
+                                    AgentLatch {
+                                        objectName: "toggleGeminiMcpAgentOrchestrationBtn"
+                                        Accessible.name: "Agent 编排调度"
+                                        Accessible.description: orchestrationStatus.text
+                                        ToolTip.text: powered ? "关闭 Agent 编排调度" : "开启 Agent 编排调度"
+                                        powered: host.geminiMcpAgentOrchestrationEnabled
+                                        enabled: host.bridgeReady && !host.busy
+                                        onClicked: host.setGeminiMcpAgentOrchestrationEnabled(!powered)
+                                    }
+                                }
+
                                 RowLayout {
                                     visible: host.geminiMcpEnabled && host.geminiMcpUrl.length === 0 && (host.geminiMcpState === "connecting" || host.geminiMcpState === "issuing_cert")
                                     Layout.fillWidth: true; spacing: 10

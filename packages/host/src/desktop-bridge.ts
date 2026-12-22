@@ -72,6 +72,9 @@ input.on("line", line => {
         case "initialize": result = await runtime.initialize({
           claudeIntegrationEnabled: p.claudeIntegrationEnabled !== false,
           geminiMcpAdminEnabled: p.geminiMcpAdminEnabled === true,
+          ...(typeof p.geminiMcpAgentOrchestrationEnabled === "boolean"
+            ? { geminiMcpAgentOrchestrationEnabled: p.geminiMcpAgentOrchestrationEnabled }
+            : {}),
           dshEnabled: p.dshEnabled === true, codexEnabled: p.codexEnabled === true,
           piIntegrationEnabled: p.piIntegrationEnabled === true, legacyClaudeEnabled: p.legacyClaudeEnabled === true,
           ...(typeof p.legacyKimiEnabled === "boolean" ? { kimiCodeEnabled: p.legacyKimiEnabled } : {}),
@@ -220,6 +223,7 @@ input.on("line", line => {
         case "geminiMcp.setAdminEnabled": result = await runtime.setGeminiMcpAdminEnabled(p.enabled === true); break;
         case "geminiMcp.cancelAdminAuthorization": result = await runtime.cancelGeminiMcpAdminAuthorization(); break;
         case "geminiMcp.setEnabled": result = await runtime.setGeminiMcpEnabled(p.enabled === true); break;
+        case "geminiMcp.setAgentOrchestrationEnabled": result = await runtime.setGeminiMcpAgentOrchestrationEnabled(p.enabled === true); break;
         case "geminiMcp.regeneratePairingCode": result = await runtime.regenerateGeminiMcpPairingCode(); break;
         case "geminiMcp.revokeGrants": result = await runtime.revokeGeminiMcpGrants(); break;
         case "geminiMcp.revokeClient": result = await runtime.revokeGeminiMcpClient(typeof p.clientId === "string" ? p.clientId : ""); break;

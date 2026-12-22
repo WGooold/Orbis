@@ -199,9 +199,26 @@ private slots:
         auto *adminToggle = findVisualItem(window->contentItem(), "toggleGeminiMcpAdminBtn");
         auto *adminLabel = findVisualItem(window->contentItem(), "geminiMcpAdminStatus");
         auto *standardBtn = findVisualItem(window->contentItem(), "geminiMcpUseStandardBtn");
+        auto *orchestrationToggle = findVisualItem(window->contentItem(), "toggleGeminiMcpAgentOrchestrationBtn");
+        auto *orchestrationLabel = findVisualItem(window->contentItem(), "geminiMcpAgentOrchestrationStatus");
         QVERIFY(adminToggle && adminToggle->isVisible() && !adminToggle->isEnabled());
         QVERIFY(adminLabel && adminLabel->property("text").toString().contains("未开启"));
         QVERIFY(standardBtn && !standardBtn->isVisible());
+        QVERIFY2(orchestrationToggle && orchestrationToggle->isVisible() && orchestrationToggle->isEnabled(),
+                 "Gemini MCP Agent orchestration toggle must be visible and interactive even before tunnel enablement");
+        QVERIFY(!controller.geminiMcpAgentOrchestrationEnabled());
+        QVERIFY(!orchestrationToggle->property("powered").toBool());
+        QVERIFY(orchestrationLabel && orchestrationLabel->property("text").toString().contains("未开启"));
+        QVERIFY(QMetaObject::invokeMethod(orchestrationToggle, "clicked"));
+        QTRY_VERIFY(controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        QVERIFY(orchestrationToggle->property("powered").toBool());
+        QVERIFY(orchestrationLabel->property("text").toString().contains("已开启"));
+        QVERIFY(controller.m_settings.value("geminiMcpAgentOrchestrationEnabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(orchestrationToggle, "clicked"));
+        QTRY_VERIFY(!controller.geminiMcpAgentOrchestrationEnabled() && !controller.busy());
+        QVERIFY(!orchestrationToggle->property("powered").toBool());
+        QVERIFY(orchestrationLabel->property("text").toString().contains("未开启"));
+        QVERIFY(!controller.m_settings.value("geminiMcpAgentOrchestrationEnabled").toBool());
         QVERIFY(!controller.geminiMcpAdminEnabled());
         QCOMPARE(controller.geminiMcpAdminState(), QString("off"));
         QCOMPARE(controller.geminiMcpEnabled(), false);
