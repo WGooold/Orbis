@@ -110,6 +110,15 @@ constexpr uint8_t kPacketKindMedia = 2;
 constexpr uint8_t kPacketKindAudio = 3;
 constexpr uint8_t kCodecH264 = 1;
 constexpr uint8_t kCodecJpeg = 2;
+constexpr uint8_t kCodecPngTile = 3;
+constexpr uint32_t kTileSeqFlag = 0x80000000U;
+constexpr size_t kLosslessTileHeaderBytes = 12;
+constexpr int kLosslessCellPx = 256;
+constexpr int kLosslessCollarPx = 16;
+constexpr int kLosslessFeatherPx = 12;
+constexpr size_t kLosslessMaxBytesPerCell = 28 * 1024;
+constexpr uint64_t kLosslessStillnessMs = 200;
+constexpr std::array<uint8_t, 12> kFeatherAlphaLut = {1, 11, 30, 54, 83, 113, 142, 172, 201, 225, 244, 254};
 constexpr uint8_t kAudioCodecImaAdpcm = 1;
 constexpr size_t kMaxPacketPayloadBytes = 8'388'608;
 constexpr size_t kOrbdHeaderBytes = 20;
@@ -1695,6 +1704,9 @@ public:
             lastDuplicateHr_ = dupHr;
             return false;
         }
+        DXGI_OUTDUPL_DESC duplDesc{};
+        duplication_->GetDesc(&duplDesc);
+        rotation_ = duplDesc.Rotation;
         return true;
     }
 
@@ -1703,16 +1715,60 @@ public:
     LUID adapterLuid() const { return adapterLuid_; }
     UINT vendorId() const { return vendorId_; }
     HRESULT lastDuplicateHr() const { return lastDuplicateHr_; }
+    DXGI_MODE_ROTATION rotation() const { return rotation_; }
+
+    static RECT transformDxgiRectToDesktop(
+        const RECT& r,
+        DXGI_MODE_ROTATION rot,
+        int desktopW,
+        int desktopH) {
+        RECT out{};
+        switch (rot) {
+            case DXGI_MODE_ROTATION_ROTATE90:
+                out.left = r.top;
+                out.top = desktopH - r.right;
+                out.right = r.bottom;
+                out.bottom = desktopH - r.left;
+                break;
+            case DXGI_MODE_ROTATION_ROTATE180:
+                out.left = desktopW - r.right;
+                out.top = desktopH - r.bottom;
+                out.right = desktopW - r.left;
+                out.bottom = desktopH - r.top;
+                break;
+            case DXGI_MODE_ROTATION_ROTATE270:
+                out.left = desktopW - r.bottom;
+                out.top = r.left;
+                out.right = desktopW - r.top;
+                out.bottom = r.right;
+                break;
+            case DXGI_MODE_ROTATION_IDENTITY:
+            case DXGI_MODE_ROTATION_UNSPECIFIED:
+            default:
+                out = r;
+                break;
+        }
+        if (out.left > out.right) std::swap(out.left, out.right);
+        if (out.top > out.bottom) std::swap(out.top, out.bottom);
+        out.left = std::clamp<LONG>(out.left, 0, desktopW);
+        out.top = std::clamp<LONG>(out.top, 0, desktopH);
+        out.right = std::clamp<LONG>(out.right, out.left, desktopW);
+        out.bottom = std::clamp<LONG>(out.bottom, out.top, desktopH);
+        return out;
+    }
 
     // Pure-VRAM capture: copies the desktop texture into a persistent GPU texture (<0.08ms)
     // and immediately releases the DXGI frame lock so DWM composition never stalls.
+    // Optionally collects read-only rotation-normalized DXGI DirtyRects + MoveRects metadata.
     CaptureStatus captureGpuTexture(
         DWORD timeoutMs,
         bool forceEmitEvenIfCursorOnly,
         ID3D11Texture2D*& outGpuTex,
         int& outSrcW,
-        int& outSrcH) {
+        int& outSrcH,
+        std::vector<RECT>* outDirtyRects = nullptr) {
         outGpuTex = nullptr;
+        if (outDirtyRects) outDirtyRects->clear();
         if (!duplication_) return CaptureStatus::LostOrUnsupported;
 
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
@@ -1795,6 +1851,75 @@ public:
             outGpuTex = gpuCopyTex_.get();
             outSrcW = static_cast<int>(desc.Width);
             outSrcH = static_cast<int>(desc.Height);
+
+            if (outDirtyRects && frameInfo.TotalMetadataBufferSize > 0) {
+                const UINT hintBytes = std::min<UINT>(frameInfo.TotalMetadataBufferSize, 256 * 1024);
+                // 1. Read-only MoveRects (both source and destination become dirty relative to prior video frame)
+                if (moveMetaBuf_.size() < hintBytes) {
+                    moveMetaBuf_.resize(hintBytes);
+                }
+                UINT moveBytesReq = 0;
+                HRESULT mhr = duplication_->GetFrameMoveRects(
+                    static_cast<UINT>(moveMetaBuf_.size()),
+                    reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(moveMetaBuf_.data()),
+                    &moveBytesReq);
+                if (mhr == DXGI_ERROR_MORE_DATA && moveBytesReq > 0 && moveBytesReq <= 512 * 1024) {
+                    moveMetaBuf_.resize(moveBytesReq);
+                    mhr = duplication_->GetFrameMoveRects(
+                        static_cast<UINT>(moveMetaBuf_.size()),
+                        reinterpret_cast<DXGI_OUTDUPL_MOVE_RECT*>(moveMetaBuf_.data()),
+                        &moveBytesReq);
+                }
+                if (SUCCEEDED(mhr) && moveBytesReq >= sizeof(DXGI_OUTDUPL_MOVE_RECT)) {
+                    const size_t moveCount = moveBytesReq / sizeof(DXGI_OUTDUPL_MOVE_RECT);
+                    const auto* moves = reinterpret_cast<const DXGI_OUTDUPL_MOVE_RECT*>(moveMetaBuf_.data());
+                    for (size_t i = 0; i < moveCount; ++i) {
+                        const RECT& rawDst = moves[i].DestinationRect;
+                        const RECT dstR = transformDxgiRectToDesktop(rawDst, rotation_, outSrcW, outSrcH);
+                        if (dstR.right > dstR.left && dstR.bottom > dstR.top) {
+                            outDirtyRects->push_back(dstR);
+                        }
+                        const RECT rawSrc{
+                            moves[i].SourcePoint.x,
+                            moves[i].SourcePoint.y,
+                            moves[i].SourcePoint.x + (rawDst.right - rawDst.left),
+                            moves[i].SourcePoint.y + (rawDst.bottom - rawDst.top),
+                        };
+                        const RECT srcR = transformDxgiRectToDesktop(rawSrc, rotation_, outSrcW, outSrcH);
+                        if (srcR.right > srcR.left && srcR.bottom > srcR.top) {
+                            outDirtyRects->push_back(srcR);
+                        }
+                    }
+                }
+
+                // 2. Read-only DirtyRects
+                if (dirtyMetaBuf_.size() < hintBytes) {
+                    dirtyMetaBuf_.resize(hintBytes);
+                }
+                UINT dirtyBytesReq = 0;
+                HRESULT dhr = duplication_->GetFrameDirtyRects(
+                    static_cast<UINT>(dirtyMetaBuf_.size()),
+                    reinterpret_cast<RECT*>(dirtyMetaBuf_.data()),
+                    &dirtyBytesReq);
+                if (dhr == DXGI_ERROR_MORE_DATA && dirtyBytesReq > 0 && dirtyBytesReq <= 512 * 1024) {
+                    dirtyMetaBuf_.resize(dirtyBytesReq);
+                    dhr = duplication_->GetFrameDirtyRects(
+                        static_cast<UINT>(dirtyMetaBuf_.size()),
+                        reinterpret_cast<RECT*>(dirtyMetaBuf_.data()),
+                        &dirtyBytesReq);
+                }
+                if (SUCCEEDED(dhr) && dirtyBytesReq >= sizeof(RECT)) {
+                    const size_t rectCount = dirtyBytesReq / sizeof(RECT);
+                    const auto* rects = reinterpret_cast<const RECT*>(dirtyMetaBuf_.data());
+                    for (size_t i = 0; i < rectCount; ++i) {
+                        const RECT tr = transformDxgiRectToDesktop(rects[i], rotation_, outSrcW, outSrcH);
+                        if (tr.right > tr.left && tr.bottom > tr.top) {
+                            outDirtyRects->push_back(tr);
+                        }
+                    }
+                }
+            }
+
             return CaptureStatus::FrameReady;
         }
     }
@@ -1928,6 +2053,9 @@ private:
     LUID adapterLuid_{};
     UINT vendorId_ = 0;
     HRESULT lastDuplicateHr_ = S_OK;
+    DXGI_MODE_ROTATION rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+    std::vector<uint8_t> dirtyMetaBuf_;
+    std::vector<uint8_t> moveMetaBuf_;
 };
 
 bool captureGdiBitBlt(
@@ -3345,6 +3473,7 @@ public:
         const int reqBitrate = std::clamp(params.find("bitrateKbps") ? params.find("bitrateKbps")->asInt(2400) : 2400, 100, 100000);
         const int reqQuality = std::clamp(params.find("quality") ? params.find("quality")->asInt(68) : 68, 15, 95);
         const bool reqAudio = params.find("audio") ? params.find("audio")->asBool(true) : true;
+        const bool reqLosslessTiles = params.find("losslessTiles") ? params.find("losslessTiles")->asBool(false) : false;
 
         auto [outW, outH] = computeScaledDimensions(disp->physicalWidth, disp->physicalHeight, reqMaxDim, true);
         std::string activeCodec = reqCodec;
@@ -3374,6 +3503,7 @@ public:
             forceKeyframe_ = true;
             seq_ = 0;
             audioEnabled_ = reqAudio;
+            losslessTilesEnabled_ = reqLosslessTiles;
         }
 
         running_.store(true);
@@ -3438,6 +3568,9 @@ public:
                 audioToggle = nextAudio;
             }
         }
+        if (const auto* lt = params.find("losslessTiles"); lt && lt->isBool()) {
+            losslessTilesEnabled_ = lt->asBool(false);
+        }
         if (const auto* kf = params.find("requestKeyframe"); kf && kf->asBool()) {
             forceKeyframe_ = true;
         }
@@ -3490,7 +3623,77 @@ private:
     uint64_t appliedGeneration_ = 0;
     bool forceKeyframe_ = true;
     bool audioEnabled_ = true;
+    bool losslessTilesEnabled_ = false;
     uint32_t seq_ = 0;
+
+    static bool encodeFeatheredTilePngWin(
+        const uint8_t* canvasBgra,
+        int canvasW,
+        int canvasH,
+        int tileX,
+        int tileY,
+        int tileW,
+        int tileH,
+        const CLSID& pngClsid,
+        std::vector<uint8_t>& outPngBytes) {
+        outPngBytes.clear();
+        if (!canvasBgra || tileW < 1 || tileH < 1) return false;
+        const bool featherLeft = tileX > 0;
+        const bool featherTop = tileY > 0;
+        const bool featherRight = (tileX + tileW) < canvasW;
+        const bool featherBottom = (tileY + tileH) < canvasH;
+
+        const int stride = tileW * 4;
+        std::vector<uint8_t> argbPixels(static_cast<size_t>(stride) * static_cast<size_t>(tileH));
+        for (int ly = 0; ly < tileH; ++ly) {
+            int minDist = kLosslessFeatherPx;
+            if (featherTop && ly < minDist) minDist = ly;
+            if (featherBottom) {
+                const int db = (tileH - 1) - ly;
+                if (db < minDist) minDist = db;
+            }
+            const uint8_t* srcRow =
+                canvasBgra + static_cast<size_t>(tileY + ly) * static_cast<size_t>(canvasW) * 4;
+            uint8_t* dstRow = argbPixels.data() + static_cast<size_t>(ly) * static_cast<size_t>(stride);
+            for (int lx = 0; lx < tileW; ++lx) {
+                int d = minDist;
+                if (featherLeft && lx < d) d = lx;
+                if (featherRight) {
+                    const int dr = (tileW - 1) - lx;
+                    if (dr < d) d = dr;
+                }
+                const size_t sOff = static_cast<size_t>(tileX + lx) * 4;
+                const size_t dOff = static_cast<size_t>(lx) * 4;
+                // GDI+ PixelFormat32bppARGB uses straight (unpremultiplied) BGRA byte order on little-endian x86_64
+                dstRow[dOff + 0] = srcRow[sOff + 0];
+                dstRow[dOff + 1] = srcRow[sOff + 1];
+                dstRow[dOff + 2] = srcRow[sOff + 2];
+                dstRow[dOff + 3] = (d >= kLosslessFeatherPx)
+                    ? 255
+                    : kFeatherAlphaLut[static_cast<size_t>(std::max(0, d))];
+            }
+        }
+
+        Gdiplus::Bitmap bmp(tileW, tileH, stride, PixelFormat32bppARGB, argbPixels.data());
+        if (bmp.GetLastStatus() != Gdiplus::Ok) return false;
+        ComPtr<IStream> stream;
+        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, stream.put())) || !stream) return false;
+        if (bmp.Save(stream.get(), &pngClsid, nullptr) != Gdiplus::Ok) return false;
+        HGLOBAL hg = nullptr;
+        if (FAILED(GetHGlobalFromStream(stream.get(), &hg)) || !hg) return false;
+        STATSTG stg{};
+        if (FAILED(stream->Stat(&stg, STATFLAG_NONAME)) ||
+            stg.cbSize.QuadPart <= 8 ||
+            stg.cbSize.QuadPart > kMaxMediaFrameBytes) {
+            return false;
+        }
+        const void* ptr = GlobalLock(hg);
+        if (!ptr) return false;
+        outPngBytes.resize(static_cast<size_t>(stg.cbSize.QuadPart));
+        std::memcpy(outPngBytes.data(), ptr, outPngBytes.size());
+        GlobalUnlock(hg);
+        return true;
+    }
 
     std::string detectCursorShape(HCURSOR hCur) const {
         static const HCURSOR kIBeam = LoadCursorW(nullptr, IDC_IBEAM);
@@ -3580,6 +3783,58 @@ private:
         int appliedFps = 0;
         int stillRefinementRemaining = 0;
         int consecutiveEncodeFailures = 0;
+        CLSID pngClsid{};
+        const bool hasPngEncoder = findGdiplusEncoderClsid(L"image/png", pngClsid);
+        std::vector<RECT> dxgiDirtyRects;
+        std::vector<uint8_t> dirtyCells;
+        std::vector<uint8_t> losslessBgra;
+        std::vector<uint8_t> tilePngBytes;
+        std::vector<uint8_t> tilePayloadBuf;
+        int gridCols = 0;
+        int gridRows = 0;
+        bool losslessPending = false;
+        uint64_t lastMotionMs = 0;
+        std::optional<uint32_t> lastEmittedVideoSeq;
+        uint32_t tileSeqCounter = 0;
+
+        auto ensureDirtyGrid = [&](int w, int h, bool markAllDirty) {
+            const int cols = (w + kLosslessCellPx - 1) / kLosslessCellPx;
+            const int rows = (h + kLosslessCellPx - 1) / kLosslessCellPx;
+            const size_t count = static_cast<size_t>(std::max(1, cols * rows));
+            if (cols != gridCols || rows != gridRows || dirtyCells.size() != count) {
+                gridCols = cols;
+                gridRows = rows;
+                dirtyCells.assign(count, markAllDirty ? 1 : 0);
+            } else if (markAllDirty) {
+                std::fill(dirtyCells.begin(), dirtyCells.end(), 1);
+            }
+        };
+
+        auto markDirtyRectsScaled = [&](const std::vector<RECT>& rects, int srcW, int srcH, int dstW, int dstH) {
+            ensureDirtyGrid(dstW, dstH, false);
+            if (rects.empty() || srcW <= 0 || srcH <= 0) {
+                std::fill(dirtyCells.begin(), dirtyCells.end(), 1);
+                return;
+            }
+            const double sx = static_cast<double>(dstW) / static_cast<double>(srcW);
+            const double sy = static_cast<double>(dstH) / static_cast<double>(srcH);
+            for (const RECT& r : rects) {
+                if (r.right <= r.left || r.bottom <= r.top) continue;
+                const int px0 = std::clamp(static_cast<int>(std::floor(r.left * sx)), 0, dstW - 1);
+                const int py0 = std::clamp(static_cast<int>(std::floor(r.top * sy)), 0, dstH - 1);
+                const int px1 = std::clamp(static_cast<int>(std::ceil(r.right * sx)), px0 + 1, dstW);
+                const int py1 = std::clamp(static_cast<int>(std::ceil(r.bottom * sy)), py0 + 1, dstH);
+                const int cx0 = std::clamp(px0 / kLosslessCellPx, 0, gridCols - 1);
+                const int cy0 = std::clamp(py0 / kLosslessCellPx, 0, gridRows - 1);
+                const int cx1 = std::clamp((px1 - 1) / kLosslessCellPx, cx0, gridCols - 1);
+                const int cy1 = std::clamp((py1 - 1) / kLosslessCellPx, cy0, gridRows - 1);
+                for (int cy = cy0; cy <= cy1; ++cy) {
+                    for (int cx = cx0; cx <= cx1; ++cx) {
+                        dirtyCells[static_cast<size_t>(cy * gridCols + cx)] = 1;
+                    }
+                }
+            }
+        };
 
         while (running_.load()) {
             syncThreadInputDesktop(false);
@@ -3589,6 +3844,7 @@ private:
             int outW = 1920, outH = 1080, fps = 30, bitrate = 2400, quality = 68;
             bool needRebuild = false;
             bool forceKeyframe = false;
+            bool losslessTiles = false;
             {
                 std::lock_guard<std::mutex> lock(cfgMu_);
                 disp = display_;
@@ -3598,6 +3854,7 @@ private:
                 fps = maxFps_;
                 bitrate = bitrateKbps_;
                 quality = quality_;
+                losslessTiles = losslessTilesEnabled_;
                 if (appliedGeneration_ != configGeneration_) {
                     appliedGeneration_ = configGeneration_;
                     needRebuild = true;
@@ -3606,6 +3863,15 @@ private:
                     forceKeyframe = true;
                     forceKeyframe_ = false;
                 }
+            }
+
+            if (needRebuild) {
+                ensureDirtyGrid(outW, outH, true);
+                losslessPending = true;
+                lastEmittedVideoSeq.reset();
+            } else if (forceKeyframe) {
+                ensureDirtyGrid(outW, outH, true);
+                losslessPending = true;
             }
 
             if (needRebuild) {
@@ -3695,7 +3961,13 @@ private:
                 ID3D11Texture2D* gpuTex = nullptr;
                 int srcW = 0, srcH = 0;
                 const DWORD waitMs = hasEverCaptured ? 3 : 40;
-                const auto st = dxgi.captureGpuTexture(waitMs, !hasEverCaptured, gpuTex, srcW, srcH);
+                const auto st = dxgi.captureGpuTexture(
+                    waitMs,
+                    !hasEverCaptured,
+                    gpuTex,
+                    srcW,
+                    srcH,
+                    losslessTiles ? &dxgiDirtyRects : nullptr);
                 if (st == CaptureStatus::LostOrUnsupported) {
                     if (forceKeyframe) {
                         std::lock_guard<std::mutex> lock(cfgMu_);
@@ -3714,6 +3986,11 @@ private:
                     hasEverCaptured = true;
                     stillRefinementRemaining = forceKeyframe ? 3 : 6;
                     lastRefinementMs = monotonicMillis();
+                    lastMotionMs = lastRefinementMs;
+                    if (losslessTiles) {
+                        markDirtyRectsScaled(dxgiDirtyRects, srcW, srcH, outW, outH);
+                        losslessPending = true;
+                    }
                     attemptedEncode = true;
                     encoded = h264->encodeTexture(gpuTex, dxgi, forceKeyframe);
                 } else if (!hasEverCaptured) {
@@ -3722,10 +3999,18 @@ private:
                         hasEverCaptured = true;
                         stillRefinementRemaining = 2;
                         lastRefinementMs = monotonicMillis();
+                        lastMotionMs = lastRefinementMs;
+                        if (losslessTiles) {
+                            ensureDirtyGrid(outW, outH, true);
+                            losslessPending = true;
+                        }
                         attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
                     }
                 } else if (forceKeyframe) {
+                    stillRefinementRemaining = 2;
+                    lastRefinementMs = monotonicMillis();
+                    lastMotionMs = lastRefinementMs;
                     if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
                         attemptedEncode = true;
                         encoded = h264->encodeTexture(lastGpu, dxgi, true);
@@ -3733,16 +4018,155 @@ private:
                         attemptedEncode = true;
                         encoded = h264->encodeBgra(cachedBgra.data(), true);
                     }
+                } else if (
+                    losslessTiles &&
+                    hasPngEncoder &&
+                    losslessPending &&
+                    stillRefinementRemaining == 0 &&
+                    lastEmittedVideoSeq.has_value() &&
+                    (monotonicMillis() - lastMotionMs >= kLosslessStillnessMs)) {
+                    ensureDirtyGrid(outW, outH, false);
+                    const bool havePixels = [&]() -> bool {
+                        if (ID3D11Texture2D* lastGpu = dxgi.lastGpuTexture()) {
+                            return dxgi.readbackScaledBgra(lastGpu, outW, outH, losslessBgra);
+                        }
+                        if (static_cast<int>(cachedBgra.size()) == outW * outH * 4) {
+                            losslessBgra = cachedBgra;
+                            return true;
+                        }
+                        return false;
+                    }();
+                    if (havePixels) {
+                        const uint32_t baseVideoSeq = *lastEmittedVideoSeq;
+                        int emittedBoxes = 0;
+                        bool anyRemainingDirty = false;
+                        for (int cy = 0; cy < gridRows && emittedBoxes < 4; ++cy) {
+                            for (int cx = 0; cx < gridCols && emittedBoxes < 4; ++cx) {
+                                if (!dirtyCells[static_cast<size_t>(cy * gridCols + cx)]) continue;
+                                int endCx = cx;
+                                while ((endCx + 1) < gridCols &&
+                                       (endCx + 1 - cx) < 4 &&
+                                       dirtyCells[static_cast<size_t>(cy * gridCols + (endCx + 1))]) {
+                                    ++endCx;
+                                }
+                                int endCy = cy;
+                                while ((endCy + 1) < gridRows && (endCy + 1 - cy) < 4) {
+                                    bool rowAllDirty = true;
+                                    for (int tx = cx; tx <= endCx; ++tx) {
+                                        if (!dirtyCells[static_cast<size_t>((endCy + 1) * gridCols + tx)]) {
+                                            rowAllDirty = false;
+                                            break;
+                                        }
+                                    }
+                                    if (!rowAllDirty) break;
+                                    ++endCy;
+                                }
+                                for (int ty = cy; ty <= endCy; ++ty) {
+                                    for (int tx = cx; tx <= endCx; ++tx) {
+                                        dirtyCells[static_cast<size_t>(ty * gridCols + tx)] = 0;
+                                    }
+                                }
+                                ++emittedBoxes;
+
+                                const int rx0 = cx * kLosslessCellPx;
+                                const int ry0 = cy * kLosslessCellPx;
+                                const int rx1 = std::min(outW, (endCx + 1) * kLosslessCellPx);
+                                const int ry1 = std::min(outH, (endCy + 1) * kLosslessCellPx);
+                                const int tileX = std::max(0, rx0 - kLosslessCollarPx);
+                                const int tileY = std::max(0, ry0 - kLosslessCollarPx);
+                                const int tileW = std::min(outW, rx1 + kLosslessCollarPx) - tileX;
+                                const int tileH = std::min(outH, ry1 + kLosslessCollarPx) - tileY;
+                                if (tileW < 8 || tileH < 8) continue;
+
+                                const double areaCells = std::max(
+                                    1.0,
+                                    (static_cast<double>(tileW) * static_cast<double>(tileH)) /
+                                        static_cast<double>(kLosslessCellPx * kLosslessCellPx));
+                                const size_t maxAllowedPng = std::min<size_t>(
+                                    kMaxMediaFrameBytes - kOrbdHeaderBytes - kLosslessTileHeaderBytes,
+                                    static_cast<size_t>(std::ceil(areaCells * static_cast<double>(kLosslessMaxBytesPerCell))));
+                                if (!encodeFeatheredTilePngWin(
+                                        losslessBgra.data(),
+                                        outW,
+                                        outH,
+                                        tileX,
+                                        tileY,
+                                        tileW,
+                                        tileH,
+                                        pngClsid,
+                                        tilePngBytes) ||
+                                    tilePngBytes.size() > maxAllowedPng) {
+                                    // High-entropy photo circuit-breaker: skip oversized photographic region cleanly.
+                                    continue;
+                                }
+
+                                tilePayloadBuf.resize(kLosslessTileHeaderBytes + tilePngBytes.size());
+                                tilePayloadBuf[0] = static_cast<uint8_t>((baseVideoSeq >> 24) & 0xFF);
+                                tilePayloadBuf[1] = static_cast<uint8_t>((baseVideoSeq >> 16) & 0xFF);
+                                tilePayloadBuf[2] = static_cast<uint8_t>((baseVideoSeq >> 8) & 0xFF);
+                                tilePayloadBuf[3] = static_cast<uint8_t>(baseVideoSeq & 0xFF);
+                                tilePayloadBuf[4] = static_cast<uint8_t>((tileX >> 8) & 0xFF);
+                                tilePayloadBuf[5] = static_cast<uint8_t>(tileX & 0xFF);
+                                tilePayloadBuf[6] = static_cast<uint8_t>((tileY >> 8) & 0xFF);
+                                tilePayloadBuf[7] = static_cast<uint8_t>(tileY & 0xFF);
+                                tilePayloadBuf[8] = static_cast<uint8_t>((tileW >> 8) & 0xFF);
+                                tilePayloadBuf[9] = static_cast<uint8_t>(tileW & 0xFF);
+                                tilePayloadBuf[10] = static_cast<uint8_t>((tileH >> 8) & 0xFF);
+                                tilePayloadBuf[11] = static_cast<uint8_t>(tileH & 0xFF);
+                                std::memcpy(
+                                    tilePayloadBuf.data() + kLosslessTileHeaderBytes,
+                                    tilePngBytes.data(),
+                                    tilePngBytes.size());
+
+                                tileSeqCounter = (tileSeqCounter + 1) & 0x7FFFFFFFU;
+                                if (tileSeqCounter == 0) tileSeqCounter = 1;
+                                const uint32_t tileFrameSeq = kTileSeqFlag | tileSeqCounter;
+                                const uint32_t tsTile = static_cast<uint32_t>(monotonicMillis() & 0xFFFFFFFFULL);
+                                writer_.sendMedia(
+                                    kCodecPngTile,
+                                    false,
+                                    outW,
+                                    outH,
+                                    disp.scalePercent(),
+                                    tileFrameSeq,
+                                    tsTile,
+                                    tilePayloadBuf.data(),
+                                    tilePayloadBuf.size());
+                            }
+                        }
+                        for (uint8_t flag : dirtyCells) {
+                            if (flag != 0) {
+                                anyRemainingDirty = true;
+                                break;
+                            }
+                        }
+                        losslessPending = anyRemainingDirty;
+                        if (anyRemainingDirty) {
+                            lastMotionMs = monotonicMillis() - (kLosslessStillnessMs - 45);
+                        }
+                    } else {
+                        losslessPending = false;
+                    }
+                    nextFrameDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(losslessPending ? 16 : 8);
+                    continue;
                 } else if (h264->isHardware() && dxgi.lastGpuTexture() != nullptr) {
                     // Constant-cadence VRAM P_SKIP pacing (<0.2ms GPU, ~300-800B slice, 0% CPU):
-                    // run full cadence during the 6-frame static refinement window, then pace idle motionless
-                    // P_SKIP keepalives at <= 30fps when target fps > 60 so 120Hz idle GPU power stays near zero!
+                    // run full cadence during the 6-frame static refinement window, then pause idle P_SKIP
+                    // once Build-to-Lossless still overlays have settled so `seq` stays locked to `baseVideoSeq`
+                    // (0 B/s idle motionless video bandwidth and 0 premature overlay teardown).
                     if (stillRefinementRemaining > 0) {
                         --stillRefinementRemaining;
                         isStaticRefinement = true;
                         lastRefinementMs = monotonicMillis();
                         attemptedEncode = true;
                         encoded = h264->encodeTexture(dxgi.lastGpuTexture(), dxgi, false);
+                    } else if (
+                        losslessTiles &&
+                        hasPngEncoder &&
+                        lastMotionMs > 0 &&
+                        (monotonicMillis() - lastMotionMs >= kLosslessStillnessMs)) {
+                        nextFrameDue = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+                        continue;
                     } else if (fps <= 60 || (monotonicMillis() - lastFrameMs >= 33)) {
                         lastRefinementMs = monotonicMillis();
                         attemptedEncode = true;
@@ -3799,6 +4223,7 @@ private:
                             ts32,
                             encoded->data.data(),
                             encoded->data.size())) {
+                        lastEmittedVideoSeq = curSeq;
                         std::lock_guard<std::mutex> lock(cfgMu_);
                         ++seq_;
                     } else {

@@ -21,11 +21,14 @@ import {
   HOST_FEATURE_REMOTE_DESKTOP,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+  REMOTE_DESKTOP_TILE_SEQ_FLAG,
   decodeArtifactChunkFrame,
   decodeRemoteDesktopAudioPacket,
+  decodeRemoteDesktopLosslessTilePayload,
   decodeRemoteDesktopMediaFrame,
   encodeImaAdpcmStereo,
   encodeRemoteDesktopAudioPacket,
+  encodeRemoteDesktopLosslessTilePayload,
   encodeRemoteDesktopMediaFrame,
   type EnvelopeV2,
   type RelayToDeviceMessage,
@@ -1489,6 +1492,174 @@ describe("RemoteDesktopManager session lifecycle, pre-seal frame drop, IDR recov
       expect(h.manager.getStatus().activeDevices[0]?.targetFps).toBe(30);
     } finally {
       phoneUdp.close();
+      await h.manager.close();
+    }
+  });
+
+  it("negotiates DPLPMTUD 1472B padded PING/PONG + 1432B slices with <480ms blackhole step-down and isolates Build-to-Lossless png_tile from v0.1.35 peers", async () => {
+    const h = await createHarness({ path: "lan", enableUdp: true });
+    const mobileLegacySock = createSocket("udp4");
+    const mobileModernSock = createSocket("udp4");
+    await new Promise<void>((res) => mobileLegacySock.bind(0, "127.0.0.1", () => res()));
+    await new Promise<void>((res) => mobileModernSock.bind(0, "127.0.0.1", () => res()));
+    const legacyPort = (mobileLegacySock.address() as { port: number }).port;
+    const modernPort = (mobileModernSock.address() as { port: number }).port;
+
+    const modernPongs: Buffer[] = [];
+    const modernMediaDatagrams: Buffer[] = [];
+    mobileModernSock.on("message", (msg) => {
+      if (msg[4] === 2) modernPongs.push(Buffer.from(msg));
+      else if (msg[4] === 3) modernMediaDatagrams.push(Buffer.from(msg));
+    });
+
+    try {
+      // 1. Released v0.1.35 client (no supportsLosslessTiles, no maxUdpDatagramBytes):
+      //    udpOffer MUST omit maxUdpDatagramBytes for z.strictObject backward compatibility!
+      await h.manager.handleDeviceMessage("dev-legacy", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-legacy",
+        sessionId: "orbis-desktop:legacy-v0135-peer",
+        quality: "sharp",
+        controlEnabled: false,
+        udpCandidates: [{ address: "127.0.0.1", port: legacyPort, family: "ipv4" }],
+      });
+      const legacyState = h.sentMessages
+        .filter((m) => m.deviceId === "dev-legacy" && m.message.type === "host.desktop.state")
+        .at(-1)?.message;
+      expect(legacyState?.type === "host.desktop.state" && legacyState.udpOffer?.maxUdpDatagramBytes).toBeUndefined();
+      expect(h.helper.startedStreams.at(-1)?.losslessTiles).toBeFalsy();
+
+      // 2. Modern client opting into Build-to-Lossless + DPLPMTUD (1472B):
+      await h.manager.handleDeviceMessage("dev-modern", {
+        type: "host.desktop.start",
+        protocolVersion: PROTOCOL_VERSION,
+        requestId: "req-modern",
+        sessionId: "orbis-desktop:modern-lossless-pmtud",
+        quality: "sharp",
+        controlEnabled: false,
+        supportsLosslessTiles: true,
+        maxUdpDatagramBytes: 1472,
+        udpCandidates: [{ address: "127.0.0.1", port: modernPort, family: "ipv4" }],
+      });
+      expect(h.helper.configuredStreams.some((c) => c.losslessTiles === true)).toBe(true);
+      const modernState = h.sentMessages
+        .filter((m) => m.deviceId === "dev-modern" && m.message.type === "host.desktop.state")
+        .at(-1)?.message;
+      const modernOffer = modernState?.type === "host.desktop.state" ? modernState.udpOffer : undefined;
+      expect(modernOffer?.maxUdpDatagramBytes).toBe(1472);
+      const hostPort = modernOffer!.candidates[0]!.port;
+
+      // Step 1: Send padded 1472B DPLPMTUD PING -> Host echoes 1472B PONG while keeping baseline 1200B until downlink is confirmed!
+      const paddedPing = encodeUdpHandshakePing(modernOffer!.sessionKey, modernOffer!.token, 9, {
+        verifiedMaxDatagramBytes: 1200,
+        padToDatagramBytes: 1472,
+      });
+      expect(paddedPing.byteLength).toBe(1472);
+      mobileModernSock.send(paddedPing, hostPort, "127.0.0.1");
+      await vi.waitFor(() => expect(modernPongs.some((p) => p.byteLength === 1472)).toBe(true));
+      const pong1472 = modernPongs.find((p) => p.byteLength === 1472)!;
+      expect(decodeUdpHandshakePong(pong1472, modernOffer!.sessionKey, modernOffer!.token).clientSeq).toBe(9);
+
+      // Step 2: Client confirms bidirectional 1472B delivery via unpadded PING ('M','T' = 1472) -> Host lifts slice to 1432B!
+      const confirmPing = encodeUdpHandshakePing(modernOffer!.sessionKey, modernOffer!.token, 10, {
+        verifiedMaxDatagramBytes: 1472,
+      });
+      expect(confirmPing.byteLength).toBeLessThanOrEqual(1200);
+      mobileModernSock.send(confirmPing, hostPort, "127.0.0.1");
+      await vi.waitFor(() =>
+        expect(
+          modernPongs.some(
+            (p) =>
+              p.byteLength < 1200 &&
+              decodeUdpHandshakePong(p, modernOffer!.sessionKey, modernOffer!.token).clientSeq === 10,
+          ),
+        ).toBe(true),
+      );
+
+      // Emit a 13,500B H.264 IDR keyframe: at 1432B extended slice (+20B ORBD = 13,520B), this fits in 10 UDP packets (vs 12 at 1160B)!
+      modernMediaDatagrams.length = 0;
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 1,
+        timestampMs: 100,
+        data: new Uint8Array(13_500).fill(0x65),
+      });
+      await vi.waitFor(() => expect(modernMediaDatagrams.length).toBe(10));
+      expect(Math.max(...modernMediaDatagrams.map((d) => d.byteLength))).toBe(1472);
+
+      // ACK seq=1 on modern client so credit is clean, then emit Build-to-Lossless png_tile referencing baseVideoSeq=1!
+      await h.manager.handleDeviceMessage("dev-modern", {
+        type: "host.desktop.frame.ack",
+        protocolVersion: PROTOCOL_VERSION,
+        sessionId: "orbis-desktop:modern-lossless-pmtud",
+        lastSeq: 1,
+        decodeMs: 4,
+      });
+      const legacyBinBeforeTile = h.sentBinaries.filter((b) => b.deviceId === "dev-legacy").length;
+      modernMediaDatagrams.length = 0;
+      const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+      h.helper.emitFrame({
+        codec: "png_tile",
+        keyframe: false,
+        seq: (REMOTE_DESKTOP_TILE_SEQ_FLAG | 1) >>> 0,
+        timestampMs: 320,
+        data: encodeRemoteDesktopLosslessTilePayload({
+          baseVideoSeq: 1,
+          tileX: 64,
+          tileY: 64,
+          tileW: 256,
+          tileH: 256,
+          pngData: pngBytes,
+        }),
+      });
+      await vi.waitFor(() => expect(modernMediaDatagrams.length).toBe(1));
+      // Legacy v0.1.35 session NEVER receives codec=3 png_tile!
+      expect(h.sentBinaries.filter((b) => b.deviceId === "dev-legacy").length).toBe(legacyBinBeforeTile);
+      const tileChunk = decodeUdpMediaChunk(modernMediaDatagrams[0]!, modernOffer!.sessionKey);
+      expect((tileChunk.frameSeq & REMOTE_DESKTOP_TILE_SEQ_FLAG) !== 0).toBe(true);
+      const decodedTileOrbd = decodeRemoteDesktopMediaFrame(tileChunk.slice);
+      expect(decodedTileOrbd.codec).toBe("png_tile");
+      expect(decodeRemoteDesktopLosslessTilePayload(decodedTileOrbd.data).baseVideoSeq).toBe(1);
+
+      // Next H.264 P-frame MUST keep contiguous video seq = 2 (zero sequence gap caused by png_tile!)
+      // Simulate mid-session MTU blackhole (>1200B dropped for 3 un-ACKed frames over 500ms) -> auto step-down to <=1200B!
+      modernMediaDatagrams.length = 0;
+      for (const vSeq of [2, 3, 4]) {
+        h.helper.emitFrame({
+          codec: "h264",
+          keyframe: false,
+          seq: vSeq,
+          timestampMs: 320 + vSeq * 16,
+          data: new Uint8Array(3_000).fill(0x41),
+        });
+        h.advanceClock(170);
+        mobileModernSock.send(
+          encodeUdpHandshakePing(modernOffer!.sessionKey, modernOffer!.token, 30 + vSeq),
+          hostPort,
+          "127.0.0.1",
+        );
+        await new Promise((r) => setTimeout(r, 8));
+      }
+      await vi.waitFor(() => expect(modernMediaDatagrams.length).toBeGreaterThanOrEqual(6));
+      expect(decodeUdpMediaChunk(modernMediaDatagrams[0]!, modernOffer!.sessionKey).frameSeq).toBe(2);
+
+      // Recovery IDR frame after >220ms un-ACKed window MUST automatically step back down to <= 1200B baseline datagrams!
+      expect(h.helper.configuredStreams.some((c) => c.requestKeyframe === true)).toBe(true);
+      modernMediaDatagrams.length = 0;
+      h.helper.emitFrame({
+        codec: "h264",
+        keyframe: true,
+        seq: 5,
+        timestampMs: 1_200,
+        data: new Uint8Array(3_000).fill(0x65),
+      });
+      await vi.waitFor(() => expect(modernMediaDatagrams.length).toBe(3));
+      expect(Math.max(...modernMediaDatagrams.map((d) => d.byteLength))).toBeLessThanOrEqual(1200);
+    } finally {
+      mobileLegacySock.close();
+      mobileModernSock.close();
       await h.manager.close();
     }
   });

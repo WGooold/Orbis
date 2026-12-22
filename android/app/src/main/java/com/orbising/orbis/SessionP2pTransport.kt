@@ -34,6 +34,7 @@ internal const val SESSION_P2P_ID_PREFIX = "orbis-p2p:"
 internal const val SESSION_P2P_MAX_FRAME_BYTES = 4 * 1024 * 1024
 internal const val SESSION_P2P_KCP_HEADER_BYTES = 24
 internal const val SESSION_P2P_KCP_DEFAULT_MTU = 1164
+internal const val SESSION_P2P_KCP_MAX_MTU = 1436
 internal const val SESSION_P2P_KCP_DEFAULT_MSS = SESSION_P2P_KCP_DEFAULT_MTU - SESSION_P2P_KCP_HEADER_BYTES // 1140
 internal const val SESSION_P2P_KCP_CMD_PUSH = 81
 internal const val SESSION_P2P_KCP_CMD_ACK = 82
@@ -60,7 +61,7 @@ private fun timeDiff32(later: Int, earlier: Int): Int = later - earlier
  */
 internal class SessionP2pKcp(
     val conv: Int,
-    val mtu: Int = SESSION_P2P_KCP_DEFAULT_MTU,
+    mtu: Int = SESSION_P2P_KCP_DEFAULT_MTU,
     val sndWnd: Int = 256,
     val rcvWnd: Int = 256,
     val intervalMs: Int = 10,
@@ -69,6 +70,11 @@ internal class SessionP2pKcp(
     val noCongestionControl: Boolean = false,
     private val onOutput: (ByteArray) -> Unit,
 ) {
+    var mtu: Int = mtu
+        private set
+    var mss: Int = mtu - SESSION_P2P_KCP_HEADER_BYTES
+        private set
+
     private class SendSegment(
         val sn: Int,
         var ts: Int,
@@ -88,16 +94,15 @@ internal class SessionP2pKcp(
 
     init {
         require(conv != 0) { "KCP conv must be non-zero" }
-        require(mtu in (SESSION_P2P_KCP_HEADER_BYTES + 64)..1400) { "Invalid KCP MTU: $mtu" }
+        require(mtu in (SESSION_P2P_KCP_HEADER_BYTES + 64)..SESSION_P2P_KCP_MAX_MTU) { "Invalid KCP MTU: $mtu" }
     }
 
-    val mss: Int = mtu - SESSION_P2P_KCP_HEADER_BYTES
     private val sndQueue = ArrayDeque<ByteArray>()
     private val sndBuf = ArrayList<SendSegment>()
     private val rcvBuf = ArrayList<RecvSegment>()
     private val rcvQueue = ArrayDeque<ByteArray>()
     private val ackList = ArrayDeque<AckEntry>()
-    private val outBuf = ByteArray(mtu)
+    private val outBuf = ByteArray(SESSION_P2P_KCP_MAX_MTU)
 
     private var sndUna = 0
     private var sndNxt = 0
@@ -123,6 +128,14 @@ internal class SessionP2pKcp(
         private set
 
     val srttMs: Int get() = rxSrtt
+
+    fun setMtu(nextMtu: Int) {
+        require(nextMtu in (SESSION_P2P_KCP_HEADER_BYTES + 64)..SESSION_P2P_KCP_MAX_MTU) { "Invalid KCP MTU: $nextMtu" }
+        if (nextMtu == mtu) return
+        mtu = nextMtu
+        mss = nextMtu - SESSION_P2P_KCP_HEADER_BYTES
+        incr = cwnd * mss
+    }
 
     fun hasPendingWork(): Boolean =
         !isDeadLink && (
@@ -272,7 +285,7 @@ internal class SessionP2pKcp(
         fun emitSegment(cmd: Int, sn: Int, ts: Int, payload: ByteArray? = null) {
             val payloadLen = payload?.size ?: 0
             val total = SESSION_P2P_KCP_HEADER_BYTES + payloadLen
-            if (outLen + total > mtu) {
+            if (outLen > 0 && outLen + total > max(mtu, total)) {
                 flushOut()
             }
             outView.putInt(outLen, conv)
@@ -565,6 +578,7 @@ internal class SessionP2pTransport(
     private val deviceId: String,
     private val pskRoot: ByteArray,
     private val relayUrl: String?,
+    private val supportsDplpmtud: Boolean = false,
     private val bindPhysicalSocket: ((DatagramSocket) -> Boolean)? = null,
     private val resolveOnPhysicalNetwork: ((String) -> InetAddress?)? = null,
     private val sendRelaySignaling: (JsonObject) -> Unit,
@@ -610,6 +624,14 @@ internal class SessionP2pTransport(
         onMediaFrame = {},
         onAudioPacket = {},
         onKcpPacket = { pkt -> handleInboundKcp(pkt) },
+        onVerifiedMtuChanged = { verifiedBytes ->
+            synchronized(lock) {
+                if (!closed) {
+                    val nextMtu = (verifiedBytes - 36).coerceIn(SESSION_P2P_KCP_DEFAULT_MTU, SESSION_P2P_KCP_MAX_MTU)
+                    kcp?.setMtu(nextMtu)
+                }
+            }
+        },
         onUdpInactive = { fail("udp_liveness_timeout") },
         onSrflxUpdated = { cands, natKind, portDelta ->
             val shouldPush = synchronized(lock) { !closed && cands.isNotEmpty() }
@@ -622,6 +644,7 @@ internal class SessionP2pTransport(
                         put("candidates", encodeP2pCandidatesArray(cands))
                         if (natKind != "unknown") put("natKind", natKind)
                         if (portDelta != null) put("portDelta", portDelta)
+                        if (supportsDplpmtud) put("maxUdpDatagramBytes", ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
                     },
                 )
             }
@@ -651,6 +674,7 @@ internal class SessionP2pTransport(
                     put("candidates", encodeP2pCandidatesArray(candidates))
                     if (natKind != "unknown") put("natKind", natKind)
                     if (portDelta != null) put("portDelta", portDelta)
+                    if (supportsDplpmtud) put("maxUdpDatagramBytes", ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
                 },
             )
             // Handshake deadline: if P2P cannot complete HS1..HS3 within 6s (e.g. dual hard_sym), quietly stay on Relay
@@ -672,6 +696,7 @@ internal class SessionP2pTransport(
         val candidates = decodeP2pCandidatesArray(message["candidates"] as? JsonArray)
         val natKind = message["natKind"]?.jsonPrimitive?.contentOrNull
         val portDelta = message["portDelta"]?.jsonPrimitive?.intOrNull
+        val maxUdpDatagramBytes = message["maxUdpDatagramBytes"]?.jsonPrimitive?.intOrNull
 
         val offer = RemoteDesktopUdpOffer(
             sessionKey = sessionKey,
@@ -680,6 +705,7 @@ internal class SessionP2pTransport(
             natKind = natKind,
             portDelta = portDelta,
             supportsDirectControl = true,
+            maxUdpDatagramBytes = maxUdpDatagramBytes,
         )
         synchronized(lock) {
             if (closed) return
@@ -705,6 +731,7 @@ internal class SessionP2pTransport(
         if (candidates.isEmpty()) return
         val natKind = message["natKind"]?.jsonPrimitive?.contentOrNull
         val portDelta = message["portDelta"]?.jsonPrimitive?.intOrNull
+        val maxUdpDatagramBytes = message["maxUdpDatagramBytes"]?.jsonPrimitive?.intOrNull
         val updated = synchronized(lock) {
             if (closed) return
             val base = currentOffer ?: return
@@ -712,6 +739,7 @@ internal class SessionP2pTransport(
                 candidates = candidates,
                 natKind = natKind ?: base.natKind,
                 portDelta = portDelta ?: base.portDelta,
+                maxUdpDatagramBytes = maxUdpDatagramBytes ?: base.maxUdpDatagramBytes,
             )
             currentOffer = next
             next

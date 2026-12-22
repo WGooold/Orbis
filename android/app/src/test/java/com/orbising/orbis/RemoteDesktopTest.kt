@@ -1866,6 +1866,125 @@ class RemoteDesktopTest {
         }
     }
 
+    @Test
+    fun losslessTileCodecDplpmtudNegotiationAndDynamicKcpMtuMaintainV0135Compat() {
+        val sid = "orbis-desktop:android-deep-upgrades-1"
+
+        // 1. v0.1.35 backward compatibility: omit supportsLosslessTiles & maxUdpDatagramBytes unless negotiated
+        val legacyStart = buildHostDesktopStartPayload(sessionId = sid)
+        assertNull(legacyStart["supportsLosslessTiles"])
+        assertNull(legacyStart["maxUdpDatagramBytes"])
+
+        val modernStart = buildHostDesktopStartPayload(
+            sessionId = sid,
+            supportsLosslessTiles = true,
+            maxUdpDatagramBytes = 1472,
+        )
+        assertEquals(true, modernStart["supportsLosslessTiles"]?.jsonPrimitive?.boolean)
+        assertEquals(1472, modernStart["maxUdpDatagramBytes"]?.jsonPrimitive?.int)
+
+        // 2. ORBD codec=3 ("png_tile") + 12B tile subheader round-trip and bounds validation
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 11, 22, 33, 44)
+        val tilePayload = encodeRemoteDesktopLosslessTilePayload(
+            RemoteDesktopLosslessTilePayload(
+                baseVideoSeq = 108L,
+                tileX = 120,
+                tileY = 240,
+                tileW = 512,
+                tileH = 256,
+                pngBytes = pngBytes,
+            ),
+            canvasWidth = 1920,
+            canvasHeight = 1080,
+        )
+        val encodedOrbd = encodeRemoteDesktopMediaFrame(
+            RemoteDesktopMediaFrame(
+                codec = "png_tile",
+                keyframe = true,
+                width = 1920,
+                height = 1080,
+                scalePercent = 200,
+                seq = REMOTE_DESKTOP_TILE_SEQ_FLAG or 3L,
+                timestampMs = 5555L,
+                data = tilePayload,
+            ),
+        )
+        assertEquals(3, encodedOrbd[4].toInt() and 0xFF)
+        assertEquals(0, encodedOrbd[5].toInt() and 0xFF)
+        val decodedOrbd = decodeRemoteDesktopMediaFrame(encodedOrbd)
+        assertEquals("png_tile", decodedOrbd.codec)
+        assertFalse(decodedOrbd.keyframe)
+        assertEquals(REMOTE_DESKTOP_TILE_SEQ_FLAG or 3L, decodedOrbd.seq)
+        val decodedTile = decodeRemoteDesktopLosslessTilePayload(
+            decodedOrbd.data,
+            canvasWidth = decodedOrbd.width,
+            canvasHeight = decodedOrbd.height,
+        )
+        assertEquals(108L, decodedTile.baseVideoSeq)
+        assertEquals(120, decodedTile.tileX)
+        assertEquals(240, decodedTile.tileY)
+        assertEquals(512, decodedTile.tileW)
+        assertEquals(256, decodedTile.tileH)
+        assertArrayEquals(pngBytes, decodedTile.pngBytes)
+
+        assertThrowsIllegalArg {
+            encodeRemoteDesktopLosslessTilePayload(
+                RemoteDesktopLosslessTilePayload(1L, 1800, 0, 256, 256, pngBytes),
+                canvasWidth = 1920,
+                canvasHeight = 1080,
+            )
+        }
+
+        // 3. OrbuFrameReassembler high-bit tile sequence isolation (tile chunks never block H.264 video frames)
+        val reassembler = OrbuFrameReassembler()
+        assertNull(
+            reassembler.offer(
+                OrbuDecodedPacket.MediaChunk(
+                    frameSeq = REMOTE_DESKTOP_TILE_SEQ_FLAG or 1L,
+                    chunkIdx = 0,
+                    chunkCount = 2,
+                    payload = byteArrayOf(1, 2, 3),
+                ),
+                nowMs = 1_000L,
+            ),
+        )
+        assertFalse(reassembler.hasOlderIncompleteFrame(12L))
+
+        // 4. Padded 1472B DPLPMTUD ORBU probe + 1436B KCP datagram + dynamic SessionP2pKcp.setMtu step-up/step-down
+        val key = ByteArray(32) { (it * 5 + 1).toByte() }
+        val tok = "tok-android-pmtud".toByteArray(Charsets.UTF_8)
+        val paddedProbe = encodeOrbuProbePacket(
+            sessionKey = key,
+            tokenBytes = tok,
+            clientSeq = 23L,
+            verifiedMaxDatagramBytes = 1472,
+            padToDatagramBytes = 1472,
+        )
+        assertEquals(1472, paddedProbe.size)
+        val openedProbe = decodeOrbuPacket(key, paddedProbe) as OrbuDecodedPacket.Control
+        assertTrue(openedProbe.plaintext.size >= tok.size + 8)
+        assertEquals(0x4D.toByte(), openedProbe.plaintext[tok.size + 4])
+        assertEquals(0x54.toByte(), openedProbe.plaintext[tok.size + 5])
+
+        val kcpOut = ArrayList<ByteArray>()
+        val kcpTx = SessionP2pKcp(conv = 0x55667788) { pkt -> kcpOut.add(pkt) }
+        val kcpRx = SessionP2pKcp(conv = 0x55667788) { }
+        kcpTx.setMtu(1436)
+        kcpRx.setMtu(1436)
+        val largeMsg = ByteArray(2650) { (it * 11).toByte() }
+        kcpTx.send(largeMsg)
+        kcpTx.setMtu(1164)
+        kcpTx.flush(100L)
+        for (kcpPkt in kcpOut) {
+            assertTrue(kcpPkt.size <= 1436)
+            val wrapped = encodeOrbuKcpPacket(key, kcpPkt)
+            assertTrue(wrapped.size <= ORBU_MAX_EXTENDED_DATAGRAM_BYTES)
+            val unwrapped = decodeOrbuPacket(key, wrapped) as OrbuDecodedPacket.Kcp
+            kcpRx.input(unwrapped.compoundKcp, 100L)
+        }
+        assertArrayEquals(largeMsg, kcpRx.recv())
+    }
+
     private fun assertThrowsIllegalArg(block: () -> Unit) {
         var threw = false
         try {

@@ -1734,4 +1734,78 @@ struct RemoteDesktopTests {
         #expect(batch1.first?["modifiers"] == nil)
         desktop.exitScreen()
     }
+
+    @Test("Deep Upgrades: ORBD codec=3 lossless still-tile framing, high-bit reassembler isolation, padded DPLPMTUD ping/pong, and KCP setMtu")
+    func losslessTileCodecDplpmtudPaddingAndKcpDynamicMtu() throws {
+        // 1. ORBD codec=3 lossless PNG tile round-trip & geometry bounds check
+        let pngData = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xaa, 0xbb, 0xcc, 0xdd])
+        let tilePayload = RemoteDesktopLosslessTilePayload(
+            baseVideoSeq: 77,
+            tileX: 64,
+            tileY: 128,
+            tileW: 256,
+            tileH: 256,
+            pngData: pngData
+        )
+        let encodedTileData = try tilePayload.encode()
+        let tileFrame = RemoteDesktopMediaFrame(
+            codec: .h264,
+            isLosslessTile: true,
+            keyframe: true, // normalized to false when isLosslessTile == true
+            width: 1920,
+            height: 1080,
+            scalePercent: 200,
+            seq: remoteDesktopTileSeqFlag | 5,
+            timestampMs: 4321,
+            data: encodedTileData
+        )
+        let rawOrbd = try tileFrame.encode()
+        #expect(rawOrbd[4] == 3)
+        #expect(rawOrbd[5] == 0)
+        let decodedOrbd = try RemoteDesktopMediaFrame.decode(rawOrbd)
+        #expect(decodedOrbd.isLosslessTile)
+        #expect(!decodedOrbd.keyframe)
+        #expect(decodedOrbd.seq == (remoteDesktopTileSeqFlag | 5))
+        let decodedTile = try decodedOrbd.losslessTilePayload()
+        #expect(decodedTile == tilePayload)
+
+        // 2. High-bit tile sequence in UDP reassembler NEVER blocks older/newer H.264 video frames
+        let reassembler = RemoteDesktopUdpReassembler()
+        #expect(reassembler.ingest(.init(frameSeq: remoteDesktopTileSeqFlag | 1, chunkIndex: 0, chunkCount: 2, payload: Data([1])), nowNs: 1_000_000) == nil)
+        #expect(!reassembler.hasOlderInFlightFrame(before: 10))
+
+        // 3. Padded 1472B DPLPMTUD ORBU PING/PONG with 'M','T' trailer
+        let key = SymmetricKey(data: Data(repeating: 0x5a, count: 32))
+        let paddedPing = try RemoteDesktopUdpPacket.encodePing(
+            token: "tok-dplpmtud-2026",
+            key: key,
+            clientSeq: 19,
+            verifiedMaxDatagramBytes: 1472,
+            padToDatagramBytes: 1472
+        )
+        #expect(paddedPing.count == 1472)
+        let openedPing = try RemoteDesktopUdpPacket.decodeHandshakeWithSeq(
+            paddedPing,
+            expectedType: RemoteDesktopUdpPacket.pingType,
+            key: key,
+            expectedToken: "tok-dplpmtud-2026"
+        )
+        #expect(openedPing.clientSeq == 19)
+
+        // 4. Dynamic KCP MTU step-up (1436B) and step-down (1164B) without losing queued segments
+        var sentPackets: [Data] = []
+        let kcpTx = SessionP2PKcp(conv: 0x99887766) { pkt in sentPackets.append(pkt) }
+        let kcpRx = SessionP2PKcp(conv: 0x99887766) { _ in }
+        kcpTx.setMtu(1436)
+        kcpRx.setMtu(1436)
+        let payload = Data((0..<2600).map { UInt8(($0 * 13) & 0xff) })
+        kcpTx.send(payload)
+        kcpTx.setMtu(1164)
+        kcpTx.flush(nowMs: 100)
+        for pkt in sentPackets {
+            #expect(pkt.count <= 1436)
+            _ = kcpRx.input(pkt, nowMs: 100)
+        }
+        #expect(kcpRx.recv() == payload)
+    }
 }

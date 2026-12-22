@@ -1,9 +1,12 @@
 import { randomBytes } from "node:crypto";
 import {
   KCP_DEFAULT_INTERVAL_MS,
+  KCP_DEFAULT_MTU,
+  KCP_MAX_MTU,
   KcpSession,
   LengthPrefixedFrameDecoder,
   PROTOCOL_VERSION,
+  REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES,
   RelayWireProtocolVersionSchema,
   V2FrameSchema,
   encodeLengthPrefixedFrame,
@@ -171,7 +174,18 @@ export class SessionP2pManager {
         livenessTimeoutMs: DEFAULT_SESSION_P2P_IDLE_LIVENESS_MS,
         now: this.#now,
         ...(relayUrl ? { relayUrl } : {}),
+        ...(request.maxUdpDatagramBytes !== undefined
+          ? { peerMaxDatagramBytes: request.maxUdpDatagramBytes }
+          : {}),
         ...this.#options.udpOptions,
+        onMtuUpdated: (effectiveDatagramBytes) => {
+          if (!entryRef || entryRef.closed) return;
+          const nextKcpMtu = Math.min(
+            KCP_MAX_MTU,
+            Math.max(KCP_DEFAULT_MTU, effectiveDatagramBytes - 36),
+          );
+          entryRef.kcp.setMtu(nextKcpMtu);
+        },
         onActivated: () => {
           if (entryRef && !entryRef.closed) {
             entryRef.lastKcpInboundAt = this.#now();
@@ -187,6 +201,9 @@ export class SessionP2pManager {
             candidates: offer.candidates,
             ...(offer.natKind ? { natKind: offer.natKind } : {}),
             ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
+            ...(offer.maxUdpDatagramBytes !== undefined
+              ? { maxUdpDatagramBytes: offer.maxUdpDatagramBytes }
+              : {}),
           });
         },
         onKcpPacket: (compoundKcp) => {
@@ -278,6 +295,9 @@ export class SessionP2pManager {
       candidates: offer.candidates,
       ...(offer.natKind ? { natKind: offer.natKind } : {}),
       ...(offer.portDelta !== undefined ? { portDelta: offer.portDelta } : {}),
+      ...(offer.maxUdpDatagramBytes !== undefined
+        ? { maxUdpDatagramBytes: offer.maxUdpDatagramBytes }
+        : {}),
     });
 
     udp.punchCandidates(request.candidates, {
@@ -301,6 +321,9 @@ export class SessionP2pManager {
     if (this.#closed) return;
     const entry = this.#sessions.get(deviceId);
     if (entry && !entry.closed && entry.sessionId === message.sessionId) {
+      if (message.maxUdpDatagramBytes !== undefined) {
+        entry.udp.setPeerMaxDatagramBytes(message.maxUdpDatagramBytes);
+      }
       entry.udp.punchCandidates(message.candidates, {
         ...(message.natKind ? { natKind: message.natKind } : {}),
         ...(message.portDelta !== undefined ? { portDelta: message.portDelta } : {}),
@@ -436,6 +459,11 @@ export class SessionP2pManager {
     const now = this.#now();
     if (entry.kcp.pendingBytes > 0) {
       entry.outboundStallSince ??= now;
+      if (now - entry.outboundStallSince >= Math.floor(DEFAULT_SESSION_P2P_ACTIVE_STALL_MS * 0.45)) {
+        if (entry.udp.effectiveMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES) {
+          entry.udp.stepDownToBaselineMtu();
+        }
+      }
       if (now - entry.outboundStallSince >= DEFAULT_SESSION_P2P_ACTIVE_STALL_MS) {
         this.#destroyEntry(entry.deviceId, entry, true, "timeout", true);
         return;

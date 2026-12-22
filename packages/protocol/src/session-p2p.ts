@@ -1,5 +1,7 @@
 import { z } from "zod";
 import {
+  REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES,
+  REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
   RemoteDesktopNatKindSchema,
   RemoteDesktopUdpCandidateSchema,
 } from "./remote-desktop.js";
@@ -27,6 +29,12 @@ export const HostP2pOpenRequestSchema = z.strictObject({
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
+  maxUdpDatagramBytes: z
+    .number()
+    .int()
+    .min(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+    .max(REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES)
+    .optional(),
 });
 export type HostP2pOpenRequest = z.infer<typeof HostP2pOpenRequestSchema>;
 
@@ -45,6 +53,12 @@ export const HostP2pOfferMessageSchema = z.strictObject({
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
+  maxUdpDatagramBytes: z
+    .number()
+    .int()
+    .min(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+    .max(REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES)
+    .optional(),
 });
 export type HostP2pOfferMessage = z.infer<typeof HostP2pOfferMessageSchema>;
 
@@ -56,6 +70,12 @@ export const HostP2pCandidatesMessageSchema = z.strictObject({
   candidates: z.array(RemoteDesktopUdpCandidateSchema).max(16),
   natKind: RemoteDesktopNatKindSchema.optional(),
   portDelta: z.number().int().min(-64).max(64).optional(),
+  maxUdpDatagramBytes: z
+    .number()
+    .int()
+    .min(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES)
+    .max(REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES)
+    .optional(),
 });
 export type HostP2pCandidatesMessage = z.infer<typeof HostP2pCandidatesMessageSchema>;
 
@@ -85,6 +105,10 @@ export const KCP_HEADER_BYTES = 24;
  * `1200 B - (8 B ORBU header + 12 B GCM nonce + 16 B GCM tag) = 1164 B`.
  */
 export const KCP_DEFAULT_MTU = 1164;
+/** Maximum KCP MTU after RFC 8899 DPLPMTUD verifies `1452 B` IPv6 (`1452 - 36 = 1416 B`). */
+export const KCP_IPV6_MAX_MTU = 1416;
+/** Maximum KCP MTU after RFC 8899 DPLPMTUD verifies `1472 B` IPv4 (`1472 - 36 = 1436 B`). */
+export const KCP_MAX_MTU = 1436;
 export const KCP_DEFAULT_MSS = KCP_DEFAULT_MTU - KCP_HEADER_BYTES; // 1140 bytes
 export const KCP_CMD_PUSH = 81;
 export const KCP_CMD_ACK = 82;
@@ -143,8 +167,8 @@ function timeDiff32(later: number, earlier: number): number {
  */
 export class KcpSession {
   readonly conv: number;
-  readonly mtu: number;
-  readonly mss: number;
+  #mtu: number;
+  #mss: number;
   readonly sndWnd: number;
   readonly rcvWnd: number;
   readonly intervalMs: number;
@@ -185,12 +209,12 @@ export class KcpSession {
       throw new Error("KCP conv must be a non-zero uint32");
     }
     const mtu = options.mtu ?? KCP_DEFAULT_MTU;
-    if (mtu < KCP_HEADER_BYTES + 64 || mtu > 1400) {
+    if (mtu < KCP_HEADER_BYTES + 64 || mtu > KCP_MAX_MTU) {
       throw new Error(`Invalid KCP MTU: ${mtu}`);
     }
     this.conv = conv;
-    this.mtu = mtu;
-    this.mss = mtu - KCP_HEADER_BYTES;
+    this.#mtu = mtu;
+    this.#mss = mtu - KCP_HEADER_BYTES;
     this.sndWnd = Math.max(8, options.sndWnd ?? KCP_DEFAULT_SND_WND);
     this.rcvWnd = Math.max(16, options.rcvWnd ?? KCP_DEFAULT_RCV_WND);
     this.intervalMs = Math.max(5, options.intervalMs ?? KCP_DEFAULT_INTERVAL_MS);
@@ -199,9 +223,32 @@ export class KcpSession {
     this.noCongestionControl = options.noCongestionControl ?? false;
     this.#ssthresh = Math.max(KCP_THRESH_INIT, Math.floor(this.sndWnd / 2));
     this.#cwnd = Math.min(32, this.sndWnd);
-    this.#incr = this.#cwnd * this.mss;
+    this.#incr = this.#cwnd * this.#mss;
     this.#onOutput = options.onOutput;
-    this.#outBuf = Buffer.allocUnsafe(this.mtu);
+    this.#outBuf = Buffer.allocUnsafe(KCP_MAX_MTU);
+  }
+
+  get mtu(): number {
+    return this.#mtu;
+  }
+
+  get mss(): number {
+    return this.#mss;
+  }
+
+  /**
+   * Dynamically adjusts KCP coalescing/segmentation MTU (`1164..1436 B`) after RFC 8899 DPLPMTUD
+   * verification or automatic step-down on blackhole detection without dropping in-flight segments.
+   */
+  setMtu(nextMtu: number): void {
+    const clamped = Math.trunc(nextMtu);
+    if (clamped < KCP_HEADER_BYTES + 64 || clamped > KCP_MAX_MTU) {
+      throw new Error(`Invalid KCP MTU: ${nextMtu}`);
+    }
+    if (clamped === this.#mtu) return;
+    this.#mtu = clamped;
+    this.#mss = clamped - KCP_HEADER_BYTES;
+    this.#incr = this.#cwnd * this.#mss;
   }
 
   /** Unacknowledged + unsent payload bytes currently buffered in KCP (`PathSink.backlog()`). */
@@ -421,7 +468,7 @@ export class KcpSession {
     const emitSegment = (cmd: number, sn: number, ts: number, payload?: Uint8Array) => {
       const payloadLen = payload?.byteLength ?? 0;
       const total = KCP_HEADER_BYTES + payloadLen;
-      if (outLen + total > this.mtu) {
+      if (outLen > 0 && outLen + total > Math.max(this.#mtu, total)) {
         flushOut();
       }
       this.#outBuf.writeUInt32LE(this.conv, outLen);

@@ -556,4 +556,57 @@ struct SessionHistoryTests {
         }
     }
 
+    @Test func migratesLegacyV1DatabaseToWithoutRowidEntryEdgesAndPreservesAncestryQueries() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let dbPath = root.appendingPathComponent("history.sqlite3").path
+        let pairing = host(), generation = UUID()
+
+        // 1. Seed canonical rows using SessionHistoryWorker, then downgrade on-disk schema to legacy user_version=1 WITHOUT entry_edges
+        do {
+            let seeder = SessionHistoryWorker(root: root)
+            seeder.setGeneration(generation, host: pairing)
+            var raw = try #require(JSONSerialization.jsonObject(with: try packet([1, 2, 3, 4])) as? [String: Any])
+            var disp = try #require(raw["display"] as? [String: Any])
+            disp["windowStart"] = "e3"
+            raw["display"] = disp
+            _ = try await seeder.ingest(
+                host: pairing,
+                sessionId: "s-v1",
+                event: try JSONSerialization.data(withJSONObject: raw),
+                activate: true,
+                generation: generation
+            )
+        }
+        do {
+            var legacyConn: OpaquePointer?
+            #expect(sqlite3_open_v2(dbPath, &legacyConn, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK)
+            defer { sqlite3_close(legacyConn) }
+            #expect(sqlite3_exec(legacyConn, "DROP INDEX IF EXISTS entry_edge_parents; DROP TABLE IF EXISTS entry_edges; PRAGMA user_version=1;", nil, nil, nil) == SQLITE_OK)
+        }
+
+        // 2. Opening a fresh SessionHistoryWorker triggers automatic user_version 1 -> 2 backfill into WITHOUT ROWID entry_edges!
+        let worker = SessionHistoryWorker(root: root)
+        let loaded = try await worker.page(host: pairing, sessionId: "s-v1", leafId: "e4", limit: 10)
+        #expect(loaded.entries.map(\.entryId) == ["e1", "e2", "e3", "e4"])
+        let excluded = try await worker.excludedDisplayEntries(host: pairing, sessionId: "s-v1", entryIds: ["e1", "e2", "e3", "e4", "live"])
+        #expect(excluded == ["e1", "e2"])
+
+        var verifyConn: OpaquePointer?
+        #expect(sqlite3_open_v2(dbPath, &verifyConn, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+        defer { sqlite3_close(verifyConn) }
+        var verStmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(verifyConn, "PRAGMA user_version", -1, &verStmt, nil) == SQLITE_OK)
+        #expect(sqlite3_step(verStmt) == SQLITE_ROW)
+        #expect(sqlite3_column_int64(verStmt, 0) == 2)
+        sqlite3_finalize(verStmt)
+
+        var ddlStmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(verifyConn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='entry_edges'", -1, &ddlStmt, nil) == SQLITE_OK)
+        #expect(sqlite3_step(ddlStmt) == SQLITE_ROW)
+        let ddl = String(cString: sqlite3_column_text(ddlStmt, 0)).uppercased()
+        sqlite3_finalize(ddlStmt)
+        #expect(ddl.contains("WITHOUT ROWID"))
+    }
+
 }

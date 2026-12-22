@@ -122,7 +122,7 @@ class SessionGraphStore(
                 if (epoch != source.epoch) {
                     require(activateSource) { "source_epoch_not_accepted" }
                     for (table in listOf(
-                        "session_entries", "session_cursors", "session_turn_timings", "session_sync_progress",
+                        "session_entries", "session_entry_edges", "session_cursors", "session_turn_timings", "session_sync_progress",
                         "session_display_entries", "session_display_windows",
                     )) {
                         database.delete(table, "session_id = ?", arrayOf(sessionId))
@@ -166,21 +166,27 @@ class SessionGraphStore(
             if (corrected) {
                 // Parent corrections invalidate every depth derived from the previous graph.
                 database.execSQL("UPDATE session_entries SET verified_depth = NULL WHERE session_id = ?", arrayOf(sessionId))
+                database.execSQL("UPDATE session_entry_edges SET verified_depth = NULL WHERE session_id = ?", arrayOf(sessionId))
                 database.delete("session_sync_progress", "session_id = ?", arrayOf(sessionId))
             }
             val upsertEntryStmt = graphDb.upsertEntryStatement(database)
+            val upsertEdgeStmt = graphDb.upsertEdgeStatement(database)
             for (entry in received.values) {
                 val existing = cachedFind(entry.entryId)
                 if (existing == entry) {
                     if (source != null) {
                         database.execSQL(
                             "UPDATE session_entries SET source_seq = MAX(source_seq, ?) WHERE session_id = ? AND entry_id = ?",
-                            arrayOf(source.seq, sessionId, entry.entryId))
+                            arrayOf<Any>(source.seq, sessionId, entry.entryId))
+                        database.execSQL(
+                            "UPDATE session_entry_edges SET source_seq = MAX(source_seq, ?) WHERE session_id = ? AND entry_id = ?",
+                            arrayOf<Any>(source.seq, sessionId, entry.entryId))
                         val prevSeq = sourceSeqCache[entry.entryId]
                         if (prevSeq != null && source.seq > prevSeq) sourceSeqCache[entry.entryId] = source.seq
                     }
                     continue
                 }
+                val seqVal = source?.seq ?: -1L
                 upsertEntryStmt.clearBindings()
                 upsertEntryStmt.bindString(1, sessionId)
                 upsertEntryStmt.bindString(2, entry.entryId)
@@ -188,10 +194,18 @@ class SessionGraphStore(
                 upsertEntryStmt.bindString(4, entry.type)
                 upsertEntryStmt.bindString(5, entry.timestamp)
                 upsertEntryStmt.bindString(6, json.encodeToString(entry.data))
-                upsertEntryStmt.bindLong(7, source?.seq ?: -1L)
+                upsertEntryStmt.bindLong(7, seqVal)
                 upsertEntryStmt.executeInsert()
+
+                upsertEdgeStmt.clearBindings()
+                upsertEdgeStmt.bindString(1, sessionId)
+                upsertEdgeStmt.bindString(2, entry.entryId)
+                if (entry.parentId == null) upsertEdgeStmt.bindNull(3) else upsertEdgeStmt.bindString(3, entry.parentId)
+                upsertEdgeStmt.bindLong(4, seqVal)
+                upsertEdgeStmt.executeInsert()
+
                 entryLookupCache[entry.entryId] = OptionalEntry(entry)
-                sourceSeqCache[entry.entryId] = source?.seq ?: -1L
+                sourceSeqCache[entry.entryId] = seqVal
             }
             val upsertTimingStmt = graphDb.upsertTimingStatement(database)
             for (timing in turnTimings) {
@@ -230,7 +244,7 @@ class SessionGraphStore(
                 )
             }
             val coverageIds = if (corrected) database.rawQuery(
-                "SELECT entry_id FROM session_entries WHERE session_id = ? AND parent_id IS NULL", arrayOf(sessionId),
+                "SELECT entry_id FROM session_entry_edges WHERE session_id = ? AND parent_id IS NULL", arrayOf(sessionId),
             ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } } else received.keys
             promoteCoverage(database, sessionId, coverageIds, leafId)
             database.execSQL("INSERT OR IGNORE INTO session_access VALUES(?)", arrayOf(sessionId))
@@ -439,7 +453,7 @@ class SessionGraphStore(
     }
 
     private fun deleteSession(database: SQLiteDatabase, sessionId: String) {
-        for (table in listOf("session_entries", "session_cursors", "session_turn_timings", "session_sync_progress",
+        for (table in listOf("session_entries", "session_entry_edges", "session_cursors", "session_turn_timings", "session_sync_progress",
             "session_legacy_entries", "session_display_entries", "session_display_windows", "codex_canonical_rebuilds",
             "session_cache_epochs", "session_access")) {
             database.delete(table, "session_id = ?", arrayOf(sessionId))
@@ -479,7 +493,7 @@ class SessionGraphStore(
             """
             SELECT c.leaf_id
             FROM session_cursors c
-            JOIN session_entries e
+            JOIN session_entry_edges e
               ON e.session_id = c.session_id AND e.entry_id = c.leaf_id
             WHERE c.session_id = ?
             """.trimIndent(),
@@ -532,7 +546,7 @@ class SessionGraphStore(
                 arrayOf<Any>(archive.toString(), System.currentTimeMillis(), sessionId, format),
             )
         }
-        for (table in listOf("session_entries", "session_turn_timings", "session_cursors", "session_sync_progress")) {
+        for (table in listOf("session_entries", "session_entry_edges", "session_turn_timings", "session_cursors", "session_sync_progress")) {
             db.delete(table, "session_id = ?", arrayOf(sessionId))
         }
         return true
@@ -581,7 +595,7 @@ class SessionGraphStore(
     ).use { if (it.moveToFirst()) it.getString(0) else null }
 
     private fun storedSourceSeq(db: SQLiteDatabase, sessionId: String, id: String): Long = db.rawQuery(
-        "SELECT source_seq FROM session_entries WHERE session_id = ? AND entry_id = ?", arrayOf(sessionId, id),
+        "SELECT source_seq FROM session_entry_edges WHERE session_id = ? AND entry_id = ?", arrayOf(sessionId, id),
     ).use { if (it.moveToFirst()) it.getLong(0) else -1L }
 
     private fun storedTimingSourceSeq(db: SQLiteDatabase, sessionId: String, id: String): Long = db.rawQuery(
@@ -603,7 +617,7 @@ class SessionGraphStore(
         while (true) {
             if (!visited.add(current)) throw SessionGraphStoreException("cycle_detected")
             val row = db.rawQuery(
-                "SELECT parent_id FROM session_entries WHERE session_id = ? AND entry_id = ?",
+                "SELECT parent_id FROM session_entry_edges WHERE session_id = ? AND entry_id = ?",
                 arrayOf(sessionId, current),
             ).use { if (it.moveToFirst()) Pair(true, it.getStringOrNull(0)) else Pair(false, null) }
             if (!row.first) return SessionSyncGap(continuousLeaf(db, sessionId), current)
@@ -617,12 +631,12 @@ class SessionGraphStore(
     ).use { if (it.moveToFirst()) it.getString(0) else null }
 
     private fun storedParent(db: SQLiteDatabase, sessionId: String, id: String): String? = db.rawQuery(
-        "SELECT parent_id FROM session_entries WHERE session_id = ? AND entry_id = ?",
+        "SELECT parent_id FROM session_entry_edges WHERE session_id = ? AND entry_id = ?",
         arrayOf(sessionId, id),
     ).use { if (it.moveToFirst()) it.getStringOrNull(0) else null }
 
     private fun storedDepth(db: SQLiteDatabase, sessionId: String, id: String): Int? = db.rawQuery(
-        "SELECT verified_depth FROM session_entries WHERE session_id = ? AND entry_id = ?",
+        "SELECT verified_depth FROM session_entry_edges WHERE session_id = ? AND entry_id = ?",
         arrayOf(sessionId, id),
     ).use { if (it.moveToFirst() && !it.isNull(0)) it.getInt(0) else null }
 
@@ -648,12 +662,16 @@ class SessionGraphStore(
             val parent = storedParent(db, sessionId, id)
             val depth = if (parent == null) 0 else (storedDepth(db, sessionId, parent) ?: continue) + 1
             db.execSQL(
+                "UPDATE session_entry_edges SET verified_depth = ? WHERE session_id = ? AND entry_id = ?",
+                arrayOf<Any>(depth, sessionId, id),
+            )
+            db.execSQL(
                 "UPDATE session_entries SET verified_depth = ? WHERE session_id = ? AND entry_id = ?",
-                arrayOf(depth, sessionId, id),
+                arrayOf<Any>(depth, sessionId, id),
             )
             if (depth > candidateDepth) { candidate = id; candidateDepth = depth }
             db.rawQuery(
-                "SELECT entry_id FROM session_entries WHERE session_id = ? AND parent_id = ? AND verified_depth IS NULL",
+                "SELECT entry_id FROM session_entry_edges WHERE session_id = ? AND parent_id = ? AND verified_depth IS NULL",
                 arrayOf(sessionId, id),
             ).use { while (it.moveToNext()) queue.addLast(it.getString(0)) }
         }
@@ -797,7 +815,7 @@ class SessionGraphStore(
             // 后者留着只会渲染出一片空白——已知来源状态还会让后端回 unchanged，永远补不上显示结果，
             // 所以整段作废，让下一次同步重新拿。
             val cached = database.rawQuery(
-                "SELECT 1 FROM session_entries WHERE session_id = ? LIMIT 1", arrayOf(sessionId),
+                "SELECT 1 FROM session_entry_edges WHERE session_id = ? LIMIT 1", arrayOf(sessionId),
             ).use { it.moveToFirst() }
             if (!cached) return false
         }
@@ -842,7 +860,7 @@ class SessionGraphStore(
     @Synchronized
     fun contains(device: DeviceCredential, sessionId: String, entryId: String): Boolean =
         database(device).readableDatabase.rawQuery(
-            "SELECT 1 FROM session_entries WHERE session_id = ? AND entry_id = ? LIMIT 1",
+            "SELECT 1 FROM session_entry_edges WHERE session_id = ? AND entry_id = ? LIMIT 1",
             arrayOf(sessionId, entryId),
         ).use { it.moveToFirst() }
 
@@ -962,6 +980,7 @@ class SessionGraphStore(
     ) : SQLiteOpenHelper(context, name, null, DATABASE_VERSION) {
         private var cachedDb: SQLiteDatabase? = null
         private var cachedUpsertEntryStmt: SQLiteStatement? = null
+        private var cachedUpsertEdgeStmt: SQLiteStatement? = null
         private var cachedUpsertTimingStmt: SQLiteStatement? = null
         private var cachedUpsertDisplayStmt: SQLiteStatement? = null
 
@@ -992,6 +1011,13 @@ class SessionGraphStore(
             ).also { cachedUpsertEntryStmt = it }
         }
 
+        fun upsertEdgeStatement(database: SQLiteDatabase): SQLiteStatement {
+            ensureStatementsFor(database)
+            return cachedUpsertEdgeStmt ?: database.compileStatement(
+                "INSERT INTO session_entry_edges(session_id, entry_id, parent_id, verified_depth, source_seq) VALUES (?, ?, ?, NULL, ?) ON CONFLICT(session_id, entry_id) DO UPDATE SET parent_id = excluded.parent_id, source_seq = excluded.source_seq",
+            ).also { cachedUpsertEdgeStmt = it }
+        }
+
         fun upsertTimingStatement(database: SQLiteDatabase): SQLiteStatement {
             ensureStatementsFor(database)
             return cachedUpsertTimingStmt ?: database.compileStatement(
@@ -1008,9 +1034,11 @@ class SessionGraphStore(
 
         private fun closeStatements() {
             runCatching { cachedUpsertEntryStmt?.close() }
+            runCatching { cachedUpsertEdgeStmt?.close() }
             runCatching { cachedUpsertTimingStmt?.close() }
             runCatching { cachedUpsertDisplayStmt?.close() }
             cachedUpsertEntryStmt = null
+            cachedUpsertEdgeStmt = null
             cachedUpsertTimingStmt = null
             cachedUpsertDisplayStmt = null
             cachedDb = null
@@ -1067,6 +1095,7 @@ class SessionGraphStore(
             upgradeCodexRebuildTable(database)
             createCacheEpochTable(database)
             createDisplayTables(database)
+            createEntryEdgesTable(database)
         }
 
         override fun onUpgrade(database: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -1149,6 +1178,26 @@ class SessionGraphStore(
                     UNION SELECT session_id FROM session_legacy_entries) s
                     LEFT JOIN session_cursors c USING(session_id) ORDER BY c.updated_at""")
             }
+            if (oldVersion < 10) {
+                createEntryEdgesTable(database)
+                database.execSQL("""INSERT OR REPLACE INTO session_entry_edges(
+                    session_id, entry_id, parent_id, verified_depth, source_seq
+                ) SELECT session_id, entry_id, parent_id, verified_depth, source_seq FROM session_entries""")
+            }
+        }
+
+        private fun createEntryEdgesTable(database: SQLiteDatabase) {
+            database.execSQL("""CREATE TABLE IF NOT EXISTS session_entry_edges(
+                session_id TEXT NOT NULL,
+                entry_id TEXT NOT NULL,
+                parent_id TEXT,
+                verified_depth INTEGER,
+                source_seq INTEGER NOT NULL DEFAULT -1,
+                PRIMARY KEY(session_id, entry_id)
+            ) WITHOUT ROWID""")
+            database.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_session_entry_edges_parent ON session_entry_edges(session_id, parent_id)",
+            )
         }
 
         private fun createCacheEpochTable(database: SQLiteDatabase) {
@@ -1191,7 +1240,7 @@ class SessionGraphStore(
     }
 
     private companion object {
-        const val DATABASE_VERSION = 9
+        const val DATABASE_VERSION = 10
         const val DEFAULT_MAX_ENTRIES = 2_000
         const val MAX_TRAVERSAL_ENTRIES = 100_000
         const val MAX_TITLE_SCAN_ENTRIES = 2_000

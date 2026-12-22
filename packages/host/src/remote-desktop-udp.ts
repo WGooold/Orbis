@@ -6,6 +6,9 @@ import { networkInterfaces } from "node:os";
 import {
   DEFAULT_CHINA_STUN_SERVERS,
   NAT_PMP_PORT,
+  REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES,
+  REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+  REMOTE_DESKTOP_UDP_MAX_IPV6_DATAGRAM_BYTES,
   classifyDualStunSamples,
   decodeNatPmpExternalAddressResponse,
   decodeNatPmpUdpMappingResponse,
@@ -39,11 +42,18 @@ export const REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES = 12;
 export const REMOTE_DESKTOP_UDP_NONCE_BYTES = 12;
 export const REMOTE_DESKTOP_UDP_TAG_BYTES = 16;
 export const REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES = 1160;
+export const REMOTE_DESKTOP_UDP_MAX_EXTENDED_SLICE_BYTES =
+  REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES -
+  REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES -
+  REMOTE_DESKTOP_UDP_NONCE_BYTES -
+  REMOTE_DESKTOP_UDP_TAG_BYTES; // 1432 bytes
 export const REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES =
   REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES +
   REMOTE_DESKTOP_UDP_NONCE_BYTES +
   REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES +
-  REMOTE_DESKTOP_UDP_TAG_BYTES; // 1200 bytes MTU-safe
+  REMOTE_DESKTOP_UDP_TAG_BYTES; // 1200 bytes MTU-safe baseline
+export const REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_0 = 0x4d; // 'M'
+export const REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_1 = 0x54; // 'T'
 export const REMOTE_DESKTOP_UDP_MAX_CHUNKS = 4095;
 export const REMOTE_DESKTOP_UDP_RETRANSMIT_CACHE_CHUNKS = 2048;
 export const REMOTE_DESKTOP_UDP_PACER_THRESHOLD_CHUNKS = 48;
@@ -838,10 +848,18 @@ function hasOrbuMagic(buf: Uint8Array): boolean {
  * Nonce : 12B random
  * Body  : AES-256-GCM(key, aad="ORBU\x01\0\0\0", plaintext=tokenUtf8 + uint32BE(clientSeq)) + 16B tag
  */
+export interface EncodeUdpHandshakePingOptions {
+  /** Verified end-to-end max UDP datagram size (`1200..1472`) reported by client DPLPMTUD. */
+  verifiedMaxDatagramBytes?: number;
+  /** Optional target wire datagram length (`<= 1472`) for padded RFC 8899 DPLPMTUD probing. */
+  padToDatagramBytes?: number;
+}
+
 export function encodeUdpHandshakePing(
   sessionKeyBase64Url: string | Uint8Array,
   token: string,
   clientSeq = 1,
+  options?: EncodeUdpHandshakePingOptions,
 ): Buffer {
   const key = typeof sessionKeyBase64Url === "string"
     ? Buffer.from(sessionKeyBase64Url, "base64url")
@@ -855,9 +873,36 @@ export function encodeUdpHandshakePing(
 
   const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
   const tokenBytes = Buffer.from(token, "utf8");
-  const plaintext = Buffer.allocUnsafe(tokenBytes.length + 4);
+  const hasVerifiedMtu =
+    options?.verifiedMaxDatagramBytes !== undefined || options?.padToDatagramBytes !== undefined;
+  const verifiedMtu = Math.min(
+    REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+    Math.max(
+      REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES,
+      Math.trunc(options?.verifiedMaxDatagramBytes ?? REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES),
+    ),
+  );
+  const minPlaintextLen = tokenBytes.length + 4 + (hasVerifiedMtu ? 4 : 0);
+  const overheadBytes =
+    REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES +
+    REMOTE_DESKTOP_UDP_NONCE_BYTES +
+    REMOTE_DESKTOP_UDP_TAG_BYTES;
+  let targetPlaintextLen = minPlaintextLen;
+  if (options?.padToDatagramBytes !== undefined) {
+    const clampedTarget = Math.min(
+      REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+      Math.max(minPlaintextLen + overheadBytes, Math.trunc(options.padToDatagramBytes)),
+    );
+    targetPlaintextLen = Math.max(minPlaintextLen, clampedTarget - overheadBytes);
+  }
+  const plaintext = Buffer.alloc(targetPlaintextLen, 0);
   tokenBytes.copy(plaintext, 0);
   plaintext.writeUInt32BE(clientSeq >>> 0, tokenBytes.length);
+  if (hasVerifiedMtu) {
+    plaintext[tokenBytes.length + 4] = REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_0;
+    plaintext[tokenBytes.length + 5] = REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_1;
+    plaintext.writeUInt16BE(verifiedMtu, tokenBytes.length + 6);
+  }
 
   const cipher = createCipheriv("aes-256-gcm", key, nonce);
   cipher.setAAD(header);
@@ -873,7 +918,7 @@ export function decodeUdpHandshakePong(
   datagram: Uint8Array,
   sessionKeyBase64Url: string | Uint8Array,
   expectedToken: string,
-): { clientSeq: number } {
+): { clientSeq: number; datagramBytes: number; verifiedMaxDatagramBytes?: number } {
   const key = typeof sessionKeyBase64Url === "string"
     ? Buffer.from(sessionKeyBase64Url, "base64url")
     : Buffer.from(sessionKeyBase64Url);
@@ -881,6 +926,7 @@ export function decodeUdpHandshakePong(
   const buf = Buffer.isBuffer(datagram) ? datagram : Buffer.from(datagram.buffer, datagram.byteOffset, datagram.byteLength);
   if (
     buf.length < REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES + REMOTE_DESKTOP_UDP_TAG_BYTES ||
+    buf.length > REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES ||
     !hasOrbuMagic(buf) ||
     buf[4] !== REMOTE_DESKTOP_UDP_KIND_PONG ||
     buf[5] !== 0 ||
@@ -910,29 +956,51 @@ export function decodeUdpHandshakePong(
   if (!parsed) {
     throw new Error("UDP pong token mismatch");
   }
-  return { clientSeq: parsed.clientSeq };
+  return {
+    clientSeq: parsed.clientSeq,
+    datagramBytes: buf.length,
+    ...(parsed.verifiedMaxDatagramBytes !== undefined
+      ? { verifiedMaxDatagramBytes: parsed.verifiedMaxDatagramBytes }
+      : {}),
+  };
+}
+
+function parseHandshakeRest(
+  rest: Buffer,
+): { clientSeq: number; verifiedMaxDatagramBytes?: number } {
+  const clientSeq = rest.length >= 4 ? rest.readUInt32BE(0) : 0;
+  if (
+    rest.length >= 8 &&
+    rest[4] === REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_0 &&
+    rest[5] === REMOTE_DESKTOP_UDP_DPLPMTUD_MAGIC_1
+  ) {
+    const mtu = rest.readUInt16BE(6);
+    if (
+      mtu >= REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
+      mtu <= REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES
+    ) {
+      return { clientSeq, verifiedMaxDatagramBytes: mtu };
+    }
+  }
+  return { clientSeq };
 }
 
 function verifyHandshakePlaintext(
   plaintext: Buffer,
   expectedToken: string,
-): { clientSeq: number } | undefined {
+): { clientSeq: number; verifiedMaxDatagramBytes?: number } | undefined {
   const utf8Token = Buffer.from(expectedToken, "utf8");
   if (plaintext.length >= utf8Token.length) {
     const candidate = plaintext.subarray(0, utf8Token.length);
     if (timingSafeEqual(candidate, utf8Token)) {
-      const rest = plaintext.subarray(utf8Token.length);
-      const clientSeq = rest.length >= 4 ? rest.readUInt32BE(0) : 0;
-      return { clientSeq };
+      return parseHandshakeRest(plaintext.subarray(utf8Token.length));
     }
   }
   const rawToken = Buffer.from(expectedToken, "base64url");
   if (rawToken.length >= 12 && plaintext.length >= rawToken.length) {
     const candidate = plaintext.subarray(0, rawToken.length);
     if (timingSafeEqual(candidate, rawToken)) {
-      const rest = plaintext.subarray(rawToken.length);
-      const clientSeq = rest.length >= 4 ? rest.readUInt32BE(0) : 0;
-      return { clientSeq };
+      return parseHandshakeRest(plaintext.subarray(rawToken.length));
     }
   }
   return undefined;
@@ -1180,7 +1248,7 @@ export function decodeUdpMediaChunk(
   const minBytes = REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES + REMOTE_DESKTOP_UDP_NONCE_BYTES + 1 + REMOTE_DESKTOP_UDP_TAG_BYTES;
   if (
     buf.length < minBytes ||
-    buf.length > REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES ||
+    buf.length > REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES ||
     !hasOrbuMagic(buf) ||
     buf[4] !== REMOTE_DESKTOP_UDP_KIND_MEDIA
   ) {
@@ -1258,11 +1326,12 @@ export function decodeUdpAudioDatagram(
 }
 
 /**
- * Encrypts a compound KCP datagram (`24..1164 B`) inside an `"ORBU"` `kind=8` AES-256-GCM UDP packet (`<= 1200 B`).
+ * Encrypts a compound KCP datagram (`24..1436 B`) inside an `"ORBU"` `kind=8` AES-256-GCM UDP packet (`<= 1472 B`).
  */
 export function encodeUdpKcpDatagram(
   sessionKeyBase64Url: string | Uint8Array,
   compoundKcpBytes: Uint8Array,
+  maxDatagramBytes = REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
 ): Buffer {
   const key = typeof sessionKeyBase64Url === "string"
     ? Buffer.from(sessionKeyBase64Url, "base64url")
@@ -1270,8 +1339,12 @@ export function encodeUdpKcpDatagram(
   if (key.length !== 32) {
     throw new Error("UDP session key must be 32 bytes");
   }
+  const clampedMaxDatagram = Math.min(
+    REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+    Math.max(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES, Math.trunc(maxDatagramBytes)),
+  );
   const maxPlaintext =
-    REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES -
+    clampedMaxDatagram -
     REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES -
     REMOTE_DESKTOP_UDP_NONCE_BYTES -
     REMOTE_DESKTOP_UDP_TAG_BYTES;
@@ -1311,7 +1384,7 @@ export function decodeUdpKcpDatagram(
     REMOTE_DESKTOP_UDP_TAG_BYTES;
   if (
     buf.length < minBytes ||
-    buf.length > REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES ||
+    buf.length > REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES ||
     !hasOrbuMagic(buf) ||
     buf[4] !== REMOTE_DESKTOP_UDP_KIND_KCP ||
     buf[5] !== 0 ||
@@ -1506,6 +1579,10 @@ export interface RemoteDesktopUdpTransportOptions {
   stallTimeoutMs?: number;
   /** Injectable clock for deterministic liveness testing. */
   now?: () => number;
+  /** Maximum UDP datagram byte size advertised by the remote peer (`1200..1472`; defaults to `1200` for v0.1.35 compatibility). */
+  peerMaxDatagramBytes?: number;
+  /** Invoked whenever RFC 8899 DPLPMTUD verification or fast blackhole step-down updates the effective UDP datagram size. */
+  onMtuUpdated?: (effectiveMaxDatagramBytes: number) => void;
   /** Invoked when a valid authenticated UDP handshake ping locks onto the mobile peer. */
   onActivated?: (peer: RemoteDesktopUdpPeerEndpoint) => void;
   /** Invoked when asynchronous STUN `srflx` discovery adds new public candidates or refines NAT classification. */
@@ -1589,6 +1666,8 @@ export class RemoteDesktopUdpTransport {
   #lastMediaProgressAt = 0;
   #firstUdpFrameSeq: number | null = null;
   #lastUdpAckedSeq = -1;
+  #peerMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
+  #effectiveMaxDatagramBytes = REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES;
   readonly #penalizedPeers = new Map<string, { untilMs: number; strikes: number }>();
   #watchdogTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -1604,6 +1683,12 @@ export class RemoteDesktopUdpTransport {
     this.#sessionKeyBase64Url = this.#key.toString("base64url");
     this.#token = randomBytes(16).toString("base64url");
     this.#mediaNoncePrefix = randomBytes(4);
+    if (options.peerMaxDatagramBytes !== undefined) {
+      this.#peerMaxDatagramBytes = Math.min(
+        REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+        Math.max(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES, Math.trunc(options.peerMaxDatagramBytes)),
+      );
+    }
   }
 
   static async create(options: RemoteDesktopUdpTransportOptions = {}): Promise<RemoteDesktopUdpTransport> {
@@ -1646,6 +1731,55 @@ export class RemoteDesktopUdpTransport {
     return this.#peer ? { ...this.#peer } : undefined;
   }
 
+  get peerMaxDatagramBytes(): number {
+    return this.#peerMaxDatagramBytes;
+  }
+
+  get effectiveMaxDatagramBytes(): number {
+    return this.#effectiveMaxDatagramBytes;
+  }
+
+  get effectiveMaxSliceBytes(): number {
+    return (
+      this.#effectiveMaxDatagramBytes -
+      REMOTE_DESKTOP_UDP_MEDIA_HEADER_BYTES -
+      REMOTE_DESKTOP_UDP_NONCE_BYTES -
+      REMOTE_DESKTOP_UDP_TAG_BYTES
+    );
+  }
+
+  /**
+   * Updates the remote peer's declared maximum UDP datagram capacity (`1200..1472 B`).
+   * Actual outbound media/KCP payload sizing stays at `1200 B` until end-to-end `DF=1` DPLPMTUD
+   * probes verify a larger path MTU.
+   */
+  setPeerMaxDatagramBytes(bytes: number | undefined): void {
+    if (bytes === undefined || !Number.isFinite(bytes)) return;
+    const clamped = Math.min(
+      REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+      Math.max(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES, Math.trunc(bytes)),
+    );
+    this.#peerMaxDatagramBytes = clamped;
+    if (this.#effectiveMaxDatagramBytes > clamped) {
+      this.#setEffectiveMaxDatagramBytes(clamped);
+    }
+  }
+
+  #setEffectiveMaxDatagramBytes(nextBytes: number): void {
+    const familyCap =
+      this.#peer?.family === "ipv6"
+        ? REMOTE_DESKTOP_UDP_MAX_IPV6_DATAGRAM_BYTES
+        : REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES;
+    const clamped = Math.min(
+      this.#peerMaxDatagramBytes,
+      familyCap,
+      Math.max(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES, Math.trunc(nextBytes)),
+    );
+    if (clamped === this.#effectiveMaxDatagramBytes) return;
+    this.#effectiveMaxDatagramBytes = clamped;
+    this.#options.onMtuUpdated?.(clamped);
+  }
+
   get offer(): RemoteDesktopUdpOffer {
     return {
       sessionKey: this.#sessionKeyBase64Url,
@@ -1654,6 +1788,9 @@ export class RemoteDesktopUdpTransport {
       ...(this.#natKind !== "unknown" ? { natKind: this.#natKind } : {}),
       ...(this.#portDelta !== undefined ? { portDelta: this.#portDelta } : {}),
       supportsDirectControl: true,
+      ...(this.#peerMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
+        ? { maxUdpDatagramBytes: REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES }
+        : {}),
     };
   }
 
@@ -2101,7 +2238,7 @@ export class RemoteDesktopUdpTransport {
   sendMediaFrame(
     frameSeq: number,
     rawOrbdPayload: Uint8Array,
-    options?: { keyframe?: boolean; targetBitrateKbps?: number },
+    options?: { keyframe?: boolean; targetBitrateKbps?: number; trackAck?: boolean },
   ): boolean {
     if (!this.isActive || !this.checkLiveness()) return false;
     if (rawOrbdPayload.byteLength < 1) return false;
@@ -2113,6 +2250,7 @@ export class RemoteDesktopUdpTransport {
         rawOrbdPayload[1] === 0x52 &&
         rawOrbdPayload[2] === 0x42 &&
         rawOrbdPayload[3] === 0x44 &&
+        rawOrbdPayload[4] !== 3 &&
         rawOrbdPayload[5] === 1);
 
     if (isKeyframe && this.#pendingPacedChunks.length > 0) {
@@ -2130,12 +2268,14 @@ export class RemoteDesktopUdpTransport {
     }
 
     const peer = this.#peer!;
-    const chunkCount = Math.ceil(rawOrbdPayload.byteLength / REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES);
+    const sliceLimitBytes = this.effectiveMaxSliceBytes;
+    const chunkCount = Math.ceil(rawOrbdPayload.byteLength / sliceLimitBytes);
     if (chunkCount < 1 || chunkCount > REMOTE_DESKTOP_UDP_MAX_CHUNKS) {
       return false;
     }
 
-    if (this.#firstUdpFrameSeq === null) {
+    const shouldTrackAck = options?.trackAck ?? (frameSeq < 0x8000_0000);
+    if (shouldTrackAck && this.#firstUdpFrameSeq === null) {
       this.#firstUdpFrameSeq = frameSeq;
     }
 
@@ -2151,7 +2291,7 @@ export class RemoteDesktopUdpTransport {
       // so a 200-chunk IDR drains smoothly in ~20-30ms without overflowing 32-64 KB ISP / Wi-Fi upload buffers.
       const targetKbps = Math.max(4_000, Math.min(100_000, options?.targetBitrateKbps ?? 28_000));
       const pacingMbps = Math.max(20, Math.min(180, (targetKbps * 1.65) / 1_000));
-      const chunksPer2Ms = Math.round(((pacingMbps * 1_000_000) / 8) * 0.002 / REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES);
+      const chunksPer2Ms = Math.round(((pacingMbps * 1_000_000) / 8) * 0.002 / this.#effectiveMaxDatagramBytes);
       this.#paceBatchChunks = Math.max(6, Math.min(36, chunksPer2Ms));
       this.#paceIntervalMs = 2;
     }
@@ -2160,8 +2300,8 @@ export class RemoteDesktopUdpTransport {
     const immediateLimit = useMicroPacer ? thresholdChunks : chunkCount;
 
     for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
-      const sliceStart = chunkIndex * REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES;
-      const sliceEnd = Math.min(rawOrbdPayload.byteLength, sliceStart + REMOTE_DESKTOP_UDP_MAX_SLICE_BYTES);
+      const sliceStart = chunkIndex * sliceLimitBytes;
+      const sliceEnd = Math.min(rawOrbdPayload.byteLength, sliceStart + sliceLimitBytes);
       const ownedSlice = this.#cacheMediaSlice(
         frameSeq,
         chunkIndex,
@@ -2187,11 +2327,13 @@ export class RemoteDesktopUdpTransport {
       this.#scheduleNextPacedBatch();
     }
 
-    this.#unackedUdpFrames.set(frameSeq, this.#now());
-    while (this.#unackedUdpFrames.size > 128) {
-      const oldestSeq = this.#unackedUdpFrames.keys().next().value;
-      if (oldestSeq === undefined) break;
-      this.#unackedUdpFrames.delete(oldestSeq);
+    if (shouldTrackAck) {
+      this.#unackedUdpFrames.set(frameSeq, this.#now());
+      while (this.#unackedUdpFrames.size > 128) {
+        const oldestSeq = this.#unackedUdpFrames.keys().next().value;
+        if (oldestSeq === undefined) break;
+        this.#unackedUdpFrames.delete(oldestSeq);
+      }
     }
 
     return true;
@@ -2396,7 +2538,11 @@ export class RemoteDesktopUdpTransport {
     const socket = this.#socketForAddress(this.#peer.address);
     if (!socket) return false;
     try {
-      const packet = encodeUdpKcpDatagram(this.#key, compoundKcpBytes);
+      const packet = encodeUdpKcpDatagram(
+        this.#key,
+        compoundKcpBytes,
+        REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+      );
       this.#transmitDatagram(socket, packet, this.#peer.port, this.#peer.address);
       return true;
     } catch {
@@ -2405,8 +2551,16 @@ export class RemoteDesktopUdpTransport {
   }
 
   /**
+   * Immediately steps effective outbound UDP datagram size back down to `1200 B` baseline
+   * (RFC 8899 blackhole recovery) without tearing down the active P2P session.
+   */
+  stepDownToBaselineMtu(): void {
+    this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
+  }
+
+  /**
    * Evaluates 4s idle liveness, fast active-stream stall failover, and asymmetric media-blackhole
-   * failover (when 60B PING/mouse packets still arrive from the client, but 1200B outbound video
+   * failover (when 60B PING/mouse packets still arrive from the client, but 1200..1472B outbound video
    * datagrams are blackholed/dropped so decoded media ACKs stop advancing).
    */
   checkLiveness(): boolean {
@@ -2420,6 +2574,17 @@ export class RemoteDesktopUdpTransport {
       const oldestSentAt = this.#unackedUdpFrames.values().next().value;
       if (oldestSentAt !== undefined) {
         const oldestAge = now - oldestSentAt;
+        const fastLan = this.#peer ? this.#isFastLanPeer(this.#peer.address) : false;
+        const mtuStepDownMs = fastLan
+          ? 220
+          : Math.min(480, Math.max(220, Math.floor(this.#stallTimeoutMs * 0.45)));
+        if (
+          this.#effectiveMaxDatagramBytes > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES &&
+          oldestAge >= mtuStepDownMs &&
+          now - this.#lastMediaProgressAt >= mtuStepDownMs
+        ) {
+          this.stepDownToBaselineMtu();
+        }
         if (
           this.#unackedUdpFrames.size >= REMOTE_DESKTOP_UDP_STALL_MIN_UNACKED_FRAMES &&
           now - this.#lastVerifiedAt >= this.#stallTimeoutMs &&
@@ -3091,7 +3256,7 @@ export class RemoteDesktopUdpTransport {
       REMOTE_DESKTOP_UDP_TAG_BYTES;
     if (
       msg.length < minControlBytes ||
-      msg.length > REMOTE_DESKTOP_UDP_MAX_DATAGRAM_BYTES ||
+      msg.length > REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES ||
       !hasOrbuMagic(msg)
     ) {
       return;
@@ -3306,7 +3471,16 @@ export class RemoteDesktopUdpTransport {
         candidatePathPriorityRank(cleanAddr) <= candidatePathPriorityRank(this.#peer.address));
 
     if (kind === REMOTE_DESKTOP_UDP_KIND_PING) {
-      this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket);
+      const echoBytes =
+        msg.length > REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
+          ? Math.min(
+              family === "ipv6"
+                ? REMOTE_DESKTOP_UDP_MAX_IPV6_DATAGRAM_BYTES
+                : REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES,
+              msg.length,
+            )
+          : undefined;
+      this.#sendPong(cleanAddr, rinfo.port, verified.clientSeq, rxSocket, echoBytes);
     }
 
     if (!shouldNominate) {
@@ -3319,6 +3493,15 @@ export class RemoteDesktopUdpTransport {
     this.#lastVerifiedAt = now;
     if (!wasActive || peerChanged) {
       this.#lastMediaProgressAt = now;
+      if (peerChanged) {
+        this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
+      }
+    }
+    if (
+      verified.verifiedMaxDatagramBytes !== undefined &&
+      msg.length <= REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES
+    ) {
+      this.#setEffectiveMaxDatagramBytes(verified.verifiedMaxDatagramBytes);
     }
     this.#active = true;
     this.#clearPunchBurstTimers();
@@ -3328,15 +3511,28 @@ export class RemoteDesktopUdpTransport {
     }
   }
 
-  #sendPong(address: string, port: number, clientSeq: number, preferredSocket?: DgramSocket): void {
-    this.#sendSeqReply(REMOTE_DESKTOP_UDP_KIND_PONG, address, port, clientSeq, preferredSocket);
+  #sendPong(
+    address: string,
+    port: number,
+    clientSeq: number,
+    preferredSocket?: DgramSocket,
+    padToDatagramBytes?: number,
+  ): void {
+    this.#sendSeqReply(REMOTE_DESKTOP_UDP_KIND_PONG, address, port, clientSeq, preferredSocket, padToDatagramBytes);
   }
 
   #sendControlAck(address: string, port: number, controlSeq: number, preferredSocket?: DgramSocket): void {
     this.#sendSeqReply(REMOTE_DESKTOP_UDP_KIND_CONTROL_ACK, address, port, controlSeq, preferredSocket);
   }
 
-  #sendSeqReply(kind: number, address: string, port: number, seq: number, preferredSocket?: DgramSocket): void {
+  #sendSeqReply(
+    kind: number,
+    address: string,
+    port: number,
+    seq: number,
+    preferredSocket?: DgramSocket,
+    padToDatagramBytes?: number,
+  ): void {
     const socket = preferredSocket ?? this.#socketForAddress(address);
     if (this.#closed || !socket) return;
     const header = Buffer.alloc(REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES);
@@ -3345,7 +3541,16 @@ export class RemoteDesktopUdpTransport {
 
     const nonce = randomBytes(REMOTE_DESKTOP_UDP_NONCE_BYTES);
     const tokenBytes = Buffer.from(this.#token, "utf8");
-    const plaintext = Buffer.allocUnsafe(tokenBytes.length + 4);
+    const minPlaintextLen = tokenBytes.length + 4;
+    const overhead =
+      REMOTE_DESKTOP_UDP_HANDSHAKE_HEADER_BYTES +
+      REMOTE_DESKTOP_UDP_NONCE_BYTES +
+      REMOTE_DESKTOP_UDP_TAG_BYTES;
+    const targetPlaintextLen =
+      padToDatagramBytes !== undefined && padToDatagramBytes > minPlaintextLen + overhead
+        ? Math.min(REMOTE_DESKTOP_UDP_MAX_EXTENDED_DATAGRAM_BYTES - overhead, padToDatagramBytes - overhead)
+        : minPlaintextLen;
+    const plaintext = Buffer.alloc(targetPlaintextLen, 0);
     tokenBytes.copy(plaintext, 0);
     plaintext.writeUInt32BE(seq >>> 0, tokenBytes.length);
 
@@ -3370,6 +3575,7 @@ export class RemoteDesktopUdpTransport {
     this.#firstUdpFrameSeq = null;
     this.#lastUdpAckedSeq = -1;
     this.#lastMediaProgressAt = 0;
+    this.#setEffectiveMaxDatagramBytes(REMOTE_DESKTOP_UDP_BASELINE_DATAGRAM_BYTES);
     this.#clearPendingPacer();
     this.#chunkCache.clear();
     this.#unackedUdpFrames.clear();

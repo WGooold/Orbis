@@ -256,6 +256,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     private var p2pRetryTask: Task<Void, Never>?
     private var foregroundActive = true
     private var sessionP2PNegotiated = false
+    private var sessionP2PDplpmtudSupported = false
     private var activePath: String?
     private let inbound = InboundFrameLanes()
     private var deliveryTask: Task<Void, Never>?
@@ -345,6 +346,7 @@ final class RelayTransport: NSObject, OrbisTransport {
         p2pRetryTask?.cancel(); p2pRetryTask = nil
         stopP2PTransport(sendCloseNotice: false, reason: "disconnect")
         sessionP2PNegotiated = false
+        sessionP2PDplpmtudSupported = false
         reconnectTask?.cancel(); reconnectTask = nil
         timeoutTask?.cancel(); timeoutTask = nil
         let pending = pairingContinuation
@@ -361,6 +363,7 @@ final class RelayTransport: NSObject, OrbisTransport {
     private func resetChannel() {
         bootstrapReady = false; relayAllowsExternalImports = false; relayFilePreviewFeatures = []
         sessionP2PNegotiated = false
+        sessionP2PDplpmtudSupported = false
         p2pRetryTask?.cancel(); p2pRetryTask = nil
         if p2p?.isReady != true {
             stopP2PTransport(sendCloseNotice: false, reason: "relay_reset")
@@ -760,7 +763,8 @@ final class RelayTransport: NSObject, OrbisTransport {
             hostId: hostId,
             deviceId: fromId,
             root: root,
-            relayUrl: credential?.relayUrl
+            relayUrl: credential?.relayUrl,
+            supportsDplpmtud: sessionP2PDplpmtudSupported
         )
         directP2P.sendRelaySignaling = { [weak self] payload in
             _ = self?.sendRelay(payload)
@@ -842,6 +846,7 @@ final class RelayTransport: NSObject, OrbisTransport {
             return true
         case "device.ready":
             let hostFeatures = message["hostFeatures"] as? [String] ?? []
+            sessionP2PDplpmtudSupported = hostFeatures.contains(hostUdpDplpmtudFeature)
             if !hostFeatures.contains(hostSessionP2PFeature) {
                 sessionP2PNegotiated = false
                 p2pRetryTask?.cancel(); p2pRetryTask = nil

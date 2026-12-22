@@ -2,10 +2,12 @@ import CryptoKit
 import Foundation
 
 let hostSessionP2PFeature = "host.p2p.v1"
+let hostUdpDplpmtudFeature = "host.udp.pmtud.v1"
 let sessionP2PIdPrefix = "orbis-p2p:"
 let sessionP2PMaxFrameBytes = 4 * 1024 * 1024
 let sessionP2PKcpHeaderBytes = 24
 let sessionP2PKcpDefaultMtu = 1164
+let sessionP2PKcpMaxMtu = 1436
 let sessionP2PKcpDefaultMss = sessionP2PKcpDefaultMtu - sessionP2PKcpHeaderBytes // 1140
 let sessionP2PKcpCmdPush: UInt8 = 81
 let sessionP2PKcpCmdAck: UInt8 = 82
@@ -84,8 +86,8 @@ final class SessionP2PKcp {
     }
 
     let conv: UInt32
-    let mtu: Int
-    let mss: Int
+    private(set) var mtu: Int
+    private(set) var mss: Int
     let sndWnd: UInt32
     let rcvWnd: UInt32
     let intervalMs: UInt32
@@ -134,7 +136,7 @@ final class SessionP2PKcp {
         onOutput: @escaping (Data) -> Void
     ) {
         precondition(conv != 0, "KCP conv must be non-zero")
-        precondition((sessionP2PKcpHeaderBytes + 64...1400).contains(mtu), "Invalid KCP MTU")
+        precondition((sessionP2PKcpHeaderBytes + 64...sessionP2PKcpMaxMtu).contains(mtu), "Invalid KCP MTU")
         self.conv = conv
         self.mtu = mtu
         self.mss = mtu - sessionP2PKcpHeaderBytes
@@ -145,12 +147,20 @@ final class SessionP2PKcp {
         self.deadLink = deadLink
         self.noCongestionControl = noCongestionControl
         self.onOutput = onOutput
-        self.outBuf = [UInt8](repeating: 0, count: mtu)
+        self.outBuf = [UInt8](repeating: 0, count: sessionP2PKcpMaxMtu)
         self.ssthresh = max(Self.threshMin, sndWnd / 2)
         let initCwnd = min(32, sndWnd)
         self.cwnd = initCwnd
         self.incr = Int(initCwnd) * (mtu - sessionP2PKcpHeaderBytes)
         self.rmtWnd = rcvWnd
+    }
+
+    func setMtu(_ nextMtu: Int) {
+        precondition((sessionP2PKcpHeaderBytes + 64...sessionP2PKcpMaxMtu).contains(nextMtu), "Invalid KCP MTU")
+        guard nextMtu != mtu else { return }
+        mtu = nextMtu
+        mss = nextMtu - sessionP2PKcpHeaderBytes
+        incr = Int(cwnd) * mss
     }
 
     var hasPendingWork: Bool {
@@ -304,7 +314,7 @@ final class SessionP2PKcp {
         func emitSegment(cmd: UInt8, sn: UInt32, ts: UInt32, payload: Data? = nil) {
             let payloadLen = payload?.count ?? 0
             let total = sessionP2PKcpHeaderBytes + payloadLen
-            if outLen + total > mtu {
+            if outLen > 0 && outLen + total > max(mtu, total) {
                 flushOut()
             }
             writeUInt32LE(conv, into: &outBuf, at: outLen)
@@ -617,6 +627,7 @@ final class P2PSessionTransport {
     private let deviceId: String
     private let root: Data
     private let relayUrl: String?
+    private let supportsDplpmtud: Bool
     private let udpClient = RemoteDesktopUdpClient()
     private let outboundEncoding = OutboundEncodingQueue()
     private let frameDecoder = SessionP2PFrameDecoder()
@@ -637,15 +648,23 @@ final class P2PSessionTransport {
     private var tickTask: Task<Void, Never>?
     private var lastKcpInboundNs: UInt64 = 0
 
-    init(hostId: String, deviceId: String, root: Data, relayUrl: String?) {
+    init(hostId: String, deviceId: String, root: Data, relayUrl: String?, supportsDplpmtud: Bool = false) {
         self.hostId = hostId
         self.deviceId = deviceId
         self.root = root
         self.relayUrl = relayUrl
+        self.supportsDplpmtud = supportsDplpmtud
 
         udpClient.livenessTimeoutNs = 3_600_000_000
         udpClient.steadyKeepaliveTickInterval = 5
         udpClient.relayUrlProvider = { [relayUrl] in relayUrl }
+        udpClient.onVerifiedMtuChanged = { [weak self] verifiedBytes in
+            Task { @MainActor [weak self] in
+                guard let self, !self.closed else { return }
+                let nextKcpMtu = min(sessionP2PKcpMaxMtu, max(sessionP2PKcpDefaultMtu, verifiedBytes - 36))
+                self.kcp?.setMtu(nextKcpMtu)
+            }
+        }
         udpClient.onLocalCandidatesRefreshed = { [weak self] candidates, natKind, portDelta in
             Task { @MainActor [weak self] in
                 guard let self, !self.closed, !candidates.isEmpty else { return }
@@ -657,6 +676,9 @@ final class P2PSessionTransport {
                 ]
                 if natKind != "unknown" { msg["natKind"] = natKind }
                 if let portDelta { msg["portDelta"] = portDelta }
+                if self.supportsDplpmtud {
+                    msg["maxUdpDatagramBytes"] = RemoteDesktopUdpPacket.maxExtendedDatagramBytes
+                }
                 self.sendRelaySignaling?(msg)
             }
         }
@@ -696,6 +718,9 @@ final class P2PSessionTransport {
                 ]
                 if natKind != "unknown" { openMsg["natKind"] = natKind }
                 if let portDelta { openMsg["portDelta"] = portDelta }
+                if self.supportsDplpmtud {
+                    openMsg["maxUdpDatagramBytes"] = RemoteDesktopUdpPacket.maxExtendedDatagramBytes
+                }
                 self.sendRelaySignaling?(openMsg)
             }
         }
@@ -714,13 +739,15 @@ final class P2PSessionTransport {
         guard !candidates.isEmpty else { return }
         let natKind = message["natKind"] as? String
         let portDelta = (message["portDelta"] as? NSNumber)?.intValue
+        let maxUdpDatagramBytes = (message["maxUdpDatagramBytes"] as? NSNumber)?.intValue
         let offer = RemoteDesktopUdpOffer(
             sessionKey: sessionKey,
             token: token,
             candidates: candidates,
             natKind: natKind,
             portDelta: portDelta,
-            supportsDirectControl: true
+            supportsDirectControl: true,
+            maxUdpDatagramBytes: maxUdpDatagramBytes
         )
         currentOffer = offer
         if kcp == nil {
@@ -746,7 +773,8 @@ final class P2PSessionTransport {
             candidates: candidates,
             natKind: (message["natKind"] as? String) ?? base.natKind,
             portDelta: (message["portDelta"] as? NSNumber)?.intValue ?? base.portDelta,
-            supportsDirectControl: true
+            supportsDirectControl: true,
+            maxUdpDatagramBytes: (message["maxUdpDatagramBytes"] as? NSNumber)?.intValue ?? base.maxUdpDatagramBytes
         )
         currentOffer = updated
         udpClient.connect(offer: updated)

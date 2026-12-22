@@ -965,6 +965,10 @@ internal fun RemoteDesktopScreen(
     val ui by (controller?.uiState?.collectAsState() ?: remember { mutableStateOf(RemoteDesktopUiState()) })
     val remoteCursor by (controller?.cursorState?.collectAsState() ?: remember { mutableStateOf(null) })
     val jpegBitmap by (controller?.jpegFrame?.collectAsState() ?: remember { mutableStateOf(null) })
+    val losslessTiles: List<RemoteDesktopRenderedLosslessTile> by (
+        controller?.losslessTiles?.collectAsState()
+            ?: remember { mutableStateOf(emptyList<RemoteDesktopRenderedLosslessTile>()) }
+        )
 
     val connected = state.e2eReady && (state.connection == RelayConnection.ONLINE || state.path == "lan" || state.path == "p2p")
     val supported = state.supportsRemoteDesktop
@@ -1852,6 +1856,7 @@ internal fun RemoteDesktopScreen(
                         isDirectPath = ui.isUdpTransport || state.path == "lan",
                         remoteCursor = remoteCursor,
                         jpegBitmap = jpegBitmap,
+                        losslessTiles = losslessTiles,
                         controller = controller,
                         isImmersive = true,
                         isMacHost = isMacHost,
@@ -2434,6 +2439,7 @@ internal fun RemoteDesktopScreen(
                             isDirectPath = ui.isUdpTransport || state.path == "lan",
                             remoteCursor = remoteCursor,
                             jpegBitmap = jpegBitmap,
+                            losslessTiles = losslessTiles,
                             controller = controller,
                             isImmersive = false,
                             isMacHost = isMacHost,
@@ -3745,6 +3751,7 @@ private fun RemoteDesktopViewport(
     isDirectPath: Boolean = false,
     remoteCursor: RemoteDesktopCursorStateUi?,
     jpegBitmap: androidx.compose.ui.graphics.ImageBitmap?,
+    losslessTiles: List<RemoteDesktopRenderedLosslessTile> = emptyList(),
     controller: RemoteDesktopController?,
     isImmersive: Boolean,
     isMacHost: Boolean = false,
@@ -4694,7 +4701,9 @@ private fun RemoteDesktopViewport(
                                             return true
                                         }
 
-                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                                            currentController?.onSurfaceTexturePresented()
+                                        }
                                     }
                                 }
                             },
@@ -4754,6 +4763,29 @@ private fun RemoteDesktopViewport(
                                 dstOffset = IntOffset.Zero,
                                 dstSize = IntSize(size.width.roundToInt().coerceAtLeast(1), size.height.roundToInt().coerceAtLeast(1)),
                             )
+                        }
+                    }
+
+                    val tiles = losslessTiles
+                    if (tiles.isNotEmpty()) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            val boxW = size.width.coerceAtLeast(1f)
+                            val boxH = size.height.coerceAtLeast(1f)
+                            for (tile in tiles) {
+                                val cw = tile.canvasWidth.coerceAtLeast(1).toFloat()
+                                val ch = tile.canvasHeight.coerceAtLeast(1).toFloat()
+                                val leftPx = ((tile.tileX.toFloat() / cw) * boxW).roundToInt()
+                                val topPx = ((tile.tileY.toFloat() / ch) * boxH).roundToInt()
+                                val rightPx = (((tile.tileX + tile.tileW).toFloat() / cw) * boxW).roundToInt()
+                                val bottomPx = (((tile.tileY + tile.tileH).toFloat() / ch) * boxH).roundToInt()
+                                val drawW = (rightPx - leftPx).coerceAtLeast(1)
+                                val drawH = (bottomPx - topPx).coerceAtLeast(1)
+                                drawImage(
+                                    image = tile.image,
+                                    dstOffset = IntOffset(leftPx, topPx),
+                                    dstSize = IntSize(drawW, drawH),
+                                )
+                            }
                         }
                     }
                 }

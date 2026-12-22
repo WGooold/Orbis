@@ -4440,11 +4440,31 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
     private let contentContainer = UIView()
     private let imageLayer = CALayer()
     private let videoLayer = AVSampleBufferDisplayLayer()
+    private let tileOverlayLayer = CALayer()
     private let cursorView = RemoteDesktopCursorOverlayUIView()
+
+    private struct ActiveLosslessTileEntry {
+        let baseVideoSeq: UInt32
+        let canvasWidth: Int
+        let canvasHeight: Int
+        let tileX: Int
+        let tileY: Int
+        let tileW: Int
+        let tileH: Int
+        let pixelBytes: Int
+        let layer: CALayer
+    }
 
     private weak var controller: RemoteDesktopController?
     private var frameObserverToken: UUID?
+    private var tileObserverToken: UUID?
     private var renderedSessionId: String?
+    private var renderedVideoSeq: UInt32?
+    private var activeTileBaseVideoSeq: UInt32?
+    private var activeLosslessTiles: [ActiveLosslessTileEntry] = []
+    private var activeLosslessTileBytes: Int = 0
+    private static let maxActiveLosslessTiles = 16
+    private static let maxActiveLosslessTileBytes = 8 * 1024 * 1024
     private var foregroundObserver: NSObjectProtocol?
     private var onZoomChanged: ((CGFloat) -> Void)?
 
@@ -4504,6 +4524,10 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         videoLayer.isHidden = true
         contentContainer.layer.addSublayer(videoLayer)
 
+        tileOverlayLayer.backgroundColor = UIColor.clear.cgColor
+        tileOverlayLayer.masksToBounds = true
+        contentContainer.layer.addSublayer(tileOverlayLayer)
+
         cursorView.isUserInteractionEnabled = false
         contentContainer.addSubview(cursorView)
 
@@ -4533,6 +4557,17 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
                 }
             }
         }
+        if let tileTok = tileObserverToken, let ctrl = controller {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    ctrl.removeLosslessTileObserver(tileTok)
+                }
+            } else {
+                Task { @MainActor [weak ctrl] in
+                    ctrl?.removeLosslessTileObserver(tileTok)
+                }
+            }
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -4550,6 +4585,10 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             self.controller?.removeFrameRenderObserver(prevToken)
             frameObserverToken = nil
         }
+        if let prevTileTok = tileObserverToken {
+            self.controller?.removeLosslessTileObserver(prevTileTok)
+            tileObserverToken = nil
+        }
         self.controller = controller
         self.onZoomChanged = onZoomChanged
 
@@ -4560,6 +4599,10 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         frameObserverToken = controller.addFrameRenderObserver { [weak self] decoded in
             guard let self else { return }
             self.renderDecodedFrame(decoded)
+        }
+        tileObserverToken = controller.addLosslessTileObserver { [weak self] tile in
+            guard let self else { return }
+            self.renderLosslessTile(tile)
         }
 
         if let activeSid = controller.activeSessionId,
@@ -4582,12 +4625,21 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
             controller?.removeFrameRenderObserver(token)
             frameObserverToken = nil
         }
+        if let tileTok = tileObserverToken {
+            controller?.removeLosslessTileObserver(tileTok)
+            tileObserverToken = nil
+        }
         renderedSessionId = nil
+        renderedVideoSeq = nil
         controller = nil
         onZoomChanged = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clearLosslessTilesInTransaction()
         imageLayer.contents = nil
         videoLayer.flushAndRemoveImage()
         videoLayer.isHidden = true
+        CATransaction.commit()
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -4617,8 +4669,10 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         }
         if controller.activeSessionId == nil && renderedSessionId != nil {
             renderedSessionId = nil
+            renderedVideoSeq = nil
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            clearLosslessTilesInTransaction()
             imageLayer.contents = nil
             if !videoLayer.isHidden {
                 videoLayer.flushAndRemoveImage()
@@ -4652,6 +4706,103 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         updateCursorOverlayPosition()
     }
 
+    private func clearLosslessTilesInTransaction() {
+        guard !activeLosslessTiles.isEmpty else {
+            activeTileBaseVideoSeq = nil
+            activeLosslessTileBytes = 0
+            return
+        }
+        for entry in activeLosslessTiles {
+            entry.layer.removeFromSuperlayer()
+        }
+        activeLosslessTiles.removeAll(keepingCapacity: true)
+        activeLosslessTileBytes = 0
+        activeTileBaseVideoSeq = nil
+    }
+
+    private func layoutLosslessTileSublayersInTransaction(fitted: CGRect) {
+        guard fitted.width > 0, fitted.height > 0 else { return }
+        for entry in activeLosslessTiles {
+            guard entry.canvasWidth > 0, entry.canvasHeight > 0 else { continue }
+            let sx = fitted.width / CGFloat(entry.canvasWidth)
+            let sy = fitted.height / CGFloat(entry.canvasHeight)
+            entry.layer.frame = CGRect(
+                x: CGFloat(entry.tileX) * sx,
+                y: CGFloat(entry.tileY) * sy,
+                width: CGFloat(entry.tileW) * sx,
+                height: CGFloat(entry.tileH) * sy
+            )
+        }
+    }
+
+    private func renderLosslessTile(_ tile: RemoteDesktopVideoDecoder.DecodedLosslessTile) {
+        guard renderedSessionId == tile.sessionId,
+              renderedVideoSeq == tile.baseVideoSeq,
+              tile.canvasWidth > 0,
+              tile.canvasHeight > 0 else {
+            return
+        }
+        let fitted = fittedRect
+        guard fitted.width > 0, fitted.height > 0 else { return }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if activeTileBaseVideoSeq != tile.baseVideoSeq {
+            clearLosslessTilesInTransaction()
+            activeTileBaseVideoSeq = tile.baseVideoSeq
+        }
+
+        // Remove any older tile occupying the exact same rectangle so repeated stillness passes never stack layers
+        activeLosslessTiles.removeAll { existing in
+            if existing.tileX == tile.tileX &&
+                existing.tileY == tile.tileY &&
+                existing.tileW == tile.tileW &&
+                existing.tileH == tile.tileH {
+                existing.layer.removeFromSuperlayer()
+                activeLosslessTileBytes = max(0, activeLosslessTileBytes - existing.pixelBytes)
+                return true
+            }
+            return false
+        }
+
+        let newBytes = max(1, tile.tileW * tile.tileH * 4)
+        while !activeLosslessTiles.isEmpty &&
+            (activeLosslessTiles.count >= Self.maxActiveLosslessTiles ||
+                activeLosslessTileBytes + newBytes > Self.maxActiveLosslessTileBytes) {
+            let evicted = activeLosslessTiles.removeFirst()
+            evicted.layer.removeFromSuperlayer()
+            activeLosslessTileBytes = max(0, activeLosslessTileBytes - evicted.pixelBytes)
+        }
+
+        let sub = CALayer()
+        sub.contentsGravity = .resize
+        sub.magnificationFilter = .trilinear
+        sub.minificationFilter = .trilinear
+        sub.contents = tile.cgImage
+        let sx = fitted.width / CGFloat(tile.canvasWidth)
+        let sy = fitted.height / CGFloat(tile.canvasHeight)
+        sub.frame = CGRect(
+            x: CGFloat(tile.tileX) * sx,
+            y: CGFloat(tile.tileY) * sy,
+            width: CGFloat(tile.tileW) * sx,
+            height: CGFloat(tile.tileH) * sy
+        )
+        tileOverlayLayer.addSublayer(sub)
+        activeLosslessTiles.append(ActiveLosslessTileEntry(
+            baseVideoSeq: tile.baseVideoSeq,
+            canvasWidth: tile.canvasWidth,
+            canvasHeight: tile.canvasHeight,
+            tileX: tile.tileX,
+            tileY: tile.tileY,
+            tileW: tile.tileW,
+            tileH: tile.tileH,
+            pixelBytes: newBytes,
+            layer: sub
+        ))
+        activeLosslessTileBytes += newBytes
+        CATransaction.commit()
+    }
+
     private func renderDecodedFrame(_ decoded: RemoteDesktopVideoDecoder.DecodedDesktopFrame) {
         let nextSize = CGSize(width: decoded.width, height: decoded.height)
         if nextSize.width > 0 && nextSize.height > 0 && videoSize != nextSize {
@@ -4662,9 +4813,14 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
 
         let sessionChanged = renderedSessionId != decoded.sessionId
         renderedSessionId = decoded.sessionId
+        renderedVideoSeq = decoded.seq
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        // Atomic zero-ghost invalidation inside the exact same CATransaction as AVSampleBufferDisplayLayer.enqueue!
+        if sessionChanged || activeTileBaseVideoSeq != decoded.seq {
+            clearLosslessTilesInTransaction()
+        }
         if decoded.codec == .h264, let sampleBuffer = decoded.displaySampleBuffer {
             imageLayer.contents = nil
             if sessionChanged
@@ -4696,6 +4852,8 @@ private final class RemoteDesktopCanvasUIView: UIView, UIGestureRecognizerDelega
         CATransaction.setDisableActions(true)
         imageLayer.frame = fitted
         videoLayer.frame = fitted
+        tileOverlayLayer.frame = fitted
+        layoutLosslessTileSublayersInTransaction(fitted: fitted)
         CATransaction.commit()
         clampTranslation()
         if controlEnabled && scale > 1.001 && !isPinching {

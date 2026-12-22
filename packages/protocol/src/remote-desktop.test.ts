@@ -1,18 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
   DeviceE2ePayloadSchema,
+  HOST_FEATURE_DESKTOP_LOSSLESS,
   HOST_FEATURE_REMOTE_DESKTOP,
+  HOST_FEATURE_UDP_DPLPMTUD,
+  KcpSession,
   PROTOCOL_VERSION,
   REMOTE_DESKTOP_BINARY_RUNTIME_ID,
+  REMOTE_DESKTOP_TILE_SEQ_FLAG,
   REMOTE_DESKTOP_TRANSFER_PREFIX,
   RelayToDeviceMessageSchema,
   decodeArtifactChunkFrame,
   decodeImaAdpcmPayload,
   decodeRemoteDesktopAudioPacket,
+  decodeRemoteDesktopLosslessTilePayload,
   decodeRemoteDesktopMediaFrame,
   encodeArtifactChunkFrame,
   encodeImaAdpcmStereo,
   encodeRemoteDesktopAudioPacket,
+  encodeRemoteDesktopLosslessTilePayload,
   encodeRemoteDesktopMediaFrame,
   isRemoteDesktopAudioPacket,
   isRemoteDesktopTransferId,
@@ -282,5 +288,110 @@ describe("remote-desktop protocol contract (ADR-0120)", () => {
       pasted: true,
     });
     expect(res.type === "host.desktop.clipboard.result" && res.pasted).toBe(true);
+  });
+
+  it("validates Build-to-Lossless ORBD codec=3 png_tile framing, negotiated DPLPMTUD fields, and KcpSession.setMtu step-up/step-down", () => {
+    expect(HOST_FEATURE_DESKTOP_LOSSLESS).toBe("host.desktop.lossless.v1");
+    expect(HOST_FEATURE_UDP_DPLPMTUD).toBe("host.udp.pmtud.v1");
+
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const tilePayload = encodeRemoteDesktopLosslessTilePayload({
+      baseVideoSeq: 42,
+      tileX: 128,
+      tileY: 256,
+      tileW: 512,
+      tileH: 384,
+      pngData: pngBytes,
+    });
+    const tileFrame = encodeRemoteDesktopMediaFrame({
+      codec: "png_tile",
+      keyframe: true, // must normalize to false for png_tile
+      width: 1920,
+      height: 1080,
+      scalePercent: 200,
+      seq: (REMOTE_DESKTOP_TILE_SEQ_FLAG | 7) >>> 0,
+      timestampMs: 9_876,
+      data: tilePayload,
+    });
+    const decodedFrame = decodeRemoteDesktopMediaFrame(tileFrame);
+    expect(decodedFrame.codec).toBe("png_tile");
+    expect(decodedFrame.keyframe).toBe(false);
+    expect(decodedFrame.seq).toBe((REMOTE_DESKTOP_TILE_SEQ_FLAG | 7) >>> 0);
+    const decodedTile = decodeRemoteDesktopLosslessTilePayload(
+      decodedFrame.data,
+      decodedFrame.width,
+      decodedFrame.height,
+    );
+    expect(decodedTile).toEqual({
+      baseVideoSeq: 42,
+      tileX: 128,
+      tileY: 256,
+      tileW: 512,
+      tileH: 384,
+      pngData: pngBytes,
+    });
+
+    // Reject out-of-bounds tile geometry and non-PNG payload magic
+    const oobTilePayload = encodeRemoteDesktopLosslessTilePayload({
+      baseVideoSeq: 1,
+      tileX: 1800,
+      tileY: 0,
+      tileW: 256,
+      tileH: 256,
+      pngData: pngBytes,
+    });
+    expect(() => decodeRemoteDesktopLosslessTilePayload(oobTilePayload, 1920, 1080)).toThrow();
+    expect(() =>
+      encodeRemoteDesktopMediaFrame({
+        codec: "png_tile",
+        keyframe: false,
+        width: 1920,
+        height: 1080,
+        scalePercent: 200,
+        seq: (REMOTE_DESKTOP_TILE_SEQ_FLAG | 8) >>> 0,
+        timestampMs: 1_000,
+        data: oobTilePayload,
+      }),
+    ).toThrow();
+    expect(() =>
+      encodeRemoteDesktopLosslessTilePayload({
+        baseVideoSeq: 1,
+        tileX: 0,
+        tileY: 0,
+        tileW: 64,
+        tileH: 64,
+        pngData: Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9]),
+      }),
+    ).toThrow();
+
+    // Negotiated optional schema fields on start / configure / udpOffer
+    const start = DeviceE2ePayloadSchema.parse({
+      type: "host.desktop.start",
+      protocolVersion: PROTOCOL_VERSION,
+      requestId: "req-lossless-pmtud",
+      sessionId: "orbis-desktop:550e8400-e29b-41d4-a716-446655440000",
+      supportsLosslessTiles: true,
+      maxUdpDatagramBytes: 1472,
+    });
+    expect(start.type === "host.desktop.start" && start.supportsLosslessTiles).toBe(true);
+    expect(start.type === "host.desktop.start" && start.maxUdpDatagramBytes).toBe(1472);
+
+    // KCP dynamic MTU step-up (1164 -> 1436) and safe step-down (1436 -> 1164) with queued large segments
+    const sentA: Uint8Array[] = [];
+    const sentB: Uint8Array[] = [];
+    const kcpA = new KcpSession({ conv: 0x11223344, onOutput: (d) => sentA.push(Uint8Array.from(d)) });
+    const kcpB = new KcpSession({ conv: 0x11223344, onOutput: (d) => sentB.push(Uint8Array.from(d)) });
+    kcpA.setMtu(1436);
+    kcpB.setMtu(1436);
+    const bigPayload = new Uint8Array(2800).map((_, i) => (i * 17) & 0xff);
+    kcpA.send(bigPayload);
+    // Step down BEFORE retransmission completes: already-queued 1412B MSS segments must still flush intact!
+    kcpA.setMtu(1164);
+    kcpA.flush(100);
+    for (const pkt of sentA.splice(0)) {
+      expect(pkt.byteLength).toBeLessThanOrEqual(1436);
+      kcpB.input(pkt, 100);
+    }
+    expect(Uint8Array.from(kcpB.recv()!)).toEqual(bigPayload);
   });
 });
