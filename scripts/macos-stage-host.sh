@@ -22,6 +22,7 @@ trap finish EXIT
 started=$SECONDS
 cp -R "$build/Orbis Host.app" "$app"
 "$QT_ROOT_DIR/bin/macdeployqt" "$app" -qmldir="$GITHUB_WORKSPACE/packages/windows-host/src/qml" -verbose=1
+node scripts/prune-deployed-qt.mjs "$app" --qml-source "$GITHUB_WORKSPACE/packages/windows-host/src/qml"
 resources="$app/Contents/Resources"
 node scripts/package-host-runtime.mjs "$resources/runtime"
 chmod +x "$resources/runtime/node/node"

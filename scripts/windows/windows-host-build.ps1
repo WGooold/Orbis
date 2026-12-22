@@ -79,6 +79,8 @@ try {
             Copy-Item -LiteralPath "$buildDir\orbis-desktop-helper.exe" -Destination $stage
             & "$QtRoot\bin\windeployqt.exe" --release --compiler-runtime --no-translations --verbose 0 --qmldir "$repoRoot\packages\windows-host\src\qml" "$stage\OrbisHost.exe"
             if ($LASTEXITCODE -ne 0) { throw 'Qt deployment failed' }
+            node scripts/prune-deployed-qt.mjs "$stage" --qml-source "$repoRoot\packages\windows-host\src\qml"
+            if ($LASTEXITCODE -ne 0) { throw 'Qt bundle pruning failed' }
             node scripts/package-host-runtime.mjs "$stage\runtime"
             if ($LASTEXITCODE -ne 0) { throw 'Runtime packaging failed' }
             # Codex Desktop 包装器的入口必须是 PE（桌面版不带 shell 启动 CLI），

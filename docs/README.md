@@ -6,6 +6,7 @@ This directory is organized by authority and maintenance horizon. The root `READ
 
 ## Current references
 
+- [ADR-0128](adr/0128-host-package-footprint-and-self-verifying-pruning.md)：Host 发行包体积无损收敛与自检裁剪守卫（`HOST-SLIM-01`–`04`）；第三方 `node_modules` 编译期死重过滤（完整保留上游许可与 `@orbis/*` `.js.map` / `claude-mod` `.ts` / 内置 `npm`）、带 QML 源码守卫与 Mach-O `otool -L` / PE 导入表自检的 Qt 冗余样式与孤立模块裁剪、以及 QuickJS Release Sync 单变体直连，macOS Release `OrbisHost.app` 实测从 `520.13 MiB`（`23,777` 文件 / `137` Mach-O）降至 `340.03 MiB`（`9,330` 文件 / `86` Mach-O，`-34.6%`）。
 - [ADR-0127](adr/0127-freefall-aligned-desktop-control-mcp.md)：对齐 Freefall 的同轮次 AX 无障碍树融合、后台窗口 PID 模式、`line`/`instant` 轨迹 DSL、遮挡守卫与密码框像素脱敏。
 - [ADR-0126](adr/0126-multi-account-automatic-subscription-switching.md)：跨 7 类订阅 Agent 家族的 Host 多账号自动轮换引擎、分池冷却自愈、Orbis Bot 派单前预故障转移与桌面端自动切号控制。
 - [ADR-0125](adr/0125-tactile-porcelain-and-living-ink-vitality.md)：活瓷与灵墨——新拟物灵动化五项材质与物理动效规范（`VITALITY-01`–`05`，规范见[设计规范 v1.4](design/orbis-design-system.md)与[交互实验场](design/orbis-motion-lab.html)）；涵盖 1px 同心釉面微倒角与指针追光、轨道共享凹槽滑移与键帽微过冲弹簧（`k=420, ζ=0.74`）、Agent 活跃凹槽内壁呼吸渗墨与语音实时声压凹陷、18ms 琴键微错峰与 40% 磁吸上膛、以及根底板置顶素瓷微噪点与外轮廓挖空投影的半透磨砂玉瞬态浮层；三端已合入并通过模拟器自动验证，待用户安装验收。

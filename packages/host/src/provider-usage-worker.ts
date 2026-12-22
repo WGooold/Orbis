@@ -1,9 +1,9 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { getQuickJS } from "quickjs-emscripten";
+import { newQuickJSWASMModuleFromVariant } from "quickjs-emscripten-core";
 
 // User code executes in QuickJS with no Node globals, filesystem or network bindings.
 const data = workerData as { code: string; response?: unknown };
-const engine = await getQuickJS();
+const engine = await newQuickJSWASMModuleFromVariant(import("@jitl/quickjs-wasmfile-release-sync"));
 const runtime = engine.newRuntime();
 runtime.setMemoryLimit(16 * 1024 * 1024);
 runtime.setMaxStackSize(256 * 1024);

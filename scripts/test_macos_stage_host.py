@@ -41,7 +41,15 @@ class MacHostStageTests(unittest.TestCase):
             [[ "$1" == .artifacts/host/OrbisHost.app && -d "$1" ]]
             exit "$PACKAGE_STATUS"
             ''')
-            stub('node', 'mkdir -p "$2/node"; touch "$2/node/node"')
+            stub('node', '''
+            if [[ "$1" == "scripts/prune-deployed-qt.mjs" ]]; then
+              [[ "$2" == .artifacts/host/OrbisHost.app && -d "$2" ]]
+              touch "$2/Contents/Resources/.qt-pruned"
+              exit 0
+            fi
+            mkdir -p "$2/node"
+            touch "$2/node/node"
+            ''')
             result = subprocess.run(['bash', SCRIPT, 'build'], cwd=root, timeout=12, capture_output=True,
                                     text=True, env=dict(os.environ, PATH=f'{root}/bin:/usr/bin:/bin',
                                     QT_ROOT_DIR=temp, GITHUB_WORKSPACE=temp, TEST_STATUS=str(tests),
@@ -50,6 +58,7 @@ class MacHostStageTests(unittest.TestCase):
             self.assertIn('CTest diagnostics', result.stdout)
             self.assertTrue((root / 'joined').exists())
             if not package:
+                self.assertTrue((root / '.artifacts/host/OrbisHost.app/Contents/Resources/.qt-pruned').is_file())
                 self.assertTrue((root / '.artifacts/host/OrbisHost.app/Contents/Resources/LICENSE').is_file())
                 self.assertFalse((root / 'build/Orbis Host.app/Contents/Resources/LICENSE').exists())
 
