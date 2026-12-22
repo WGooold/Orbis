@@ -344,9 +344,7 @@ private fun OrbisCloudVoiceSettingsSheet(
 
     OrbisChoiceSheet(title = L10n.tr("语音输入"), onDismiss = onDismiss) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(

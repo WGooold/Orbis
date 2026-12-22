@@ -2051,6 +2051,7 @@ internal object LocalizationCatalog {
         "来源暂时无法提供这部分内容。" to "Source cannot currently provide this content.",
         "来源未报告" to "Not reported by source",
         "来自：{0}" to "From: {0}",
+        "松开取消" to "Release to cancel",
         "松手上屏" to "Release to insert",
         "松手以确认切换" to "Release to confirm the switch",
         "松手停用" to "Release to disable",
@@ -2061,6 +2062,8 @@ internal object LocalizationCatalog {
         "松手启用" to "Release to enable",
         "松手查看" to "Release for info",
         "松手确认" to "Release to review",
+        "松手落字" to "Release to insert",
+        "松手输入" to "Release to type",
         "松手退出" to "Release to leave",
         "查找" to "Find",
         "查看" to "View",
@@ -2150,11 +2153,11 @@ internal object LocalizationCatalog {
         "正在创建会话…" to "Creating session…",
         "正在刷新" to "Refreshing",
         "正在加载会话" to "Loading sessions",
+    )
+    private fun part14(): Map<String, String> = mapOf(
         "正在加载会话…" to "Loading sessions…",
         "正在加载依赖…" to "Loading dependencies…",
         "正在加载更早的历史…" to "Loading earlier history…",
-    )
-    private fun part14(): Map<String, String> = mapOf(
         "正在加载预览" to "Loading preview",
         "正在压缩上下文。" to "Context is being compacted.",
         "正在发送" to "Sending",
@@ -2302,11 +2305,11 @@ internal object LocalizationCatalog {
         "流畅" to "Smooth",
         "浅色" to "Light",
         "测试" to "Test",
+    )
+    private fun part15(): Map<String, String> = mapOf(
         "测试中…" to "Testing…",
         "测试连接" to "Test connection",
         "浏览此会话历史并回退到指定位置" to "Browse this session's history and rewind to a point",
-    )
-    private fun part15(): Map<String, String> = mapOf(
         "浏览电脑文件" to "Browse computer files",
         "浏览电脑目录" to "Browse computer folders",
         "浏览电脑目录…" to "Browse computer folders…",
@@ -2454,11 +2457,11 @@ internal object LocalizationCatalog {
         "电脑端未能确认 OpenClaw 配置，请检查电脑端 Orbis 后重试" to "Your computer could not confirm the OpenClaw configuration. Check Orbis on your computer and try again.",
         "电脑端正在处理，请稍后重试。" to "Computer is processing. Try again shortly.",
         "电脑端正在统计，请稍后重试" to "Computer is checking changes. Try again shortly.",
+    )
+    private fun part16(): Map<String, String> = mapOf(
         "电脑端没有接受这条消息" to "Computer did not accept this message",
         "电脑端版本较旧，更新后才能发送" to "Update Orbis on the computer to send this",
         "电脑端状态格式无法识别，请重新读取" to "Unrecognized computer state format. Reload.",
-    )
-    private fun part16(): Map<String, String> = mapOf(
         "电脑端管理" to "Managed on computer",
         "电脑端缺少屏幕录制权限" to "Screen Recording permission is required on your computer",
         "电脑端缺少辅助功能操控权限" to "Accessibility permission is required on your computer",
@@ -2606,11 +2609,11 @@ internal object LocalizationCatalog {
         "类型变化" to "Type changed",
         "粘贴" to "Paste",
         "粘贴电脑端二维码的 JSON 内容" to "Paste the QR code's JSON from the computer",
+    )
+    private fun part17(): Map<String, String> = mapOf(
         "粘贴配对二维码内容" to "Paste pairing QR code data",
         "系统免费识别" to "System Speech (Free)",
         "系统语言为中文时使用简体中文，其他未支持的语言使用英文。" to "Uses your preferred supported language. Falls back to English.",
-    )
-    private fun part17(): Map<String, String> = mapOf(
         "组合键" to "Shortcuts",
         "终端与孤儿进程" to "Terminals & Orphans",
         "终端中断" to "Interrupt (^C)",
@@ -2758,11 +2761,11 @@ internal object LocalizationCatalog {
         "识别语言：跟随系统" to "Recognition language: System",
         "诊断记录" to "Diagnostics",
         "该 Session 当前由在线 Runtime 打开，请从 Runtime 列表进入" to "This session is open in an online runtime. Open it from the runtime list.",
+    )
+    private fun part18(): Map<String, String> = mapOf(
         "该 Session 没有可用的本地历史缓存" to "No local history cache for this session",
         "该会话没有可用的本地历史缓存" to "No local history cache is available for this session",
         "该协作组已结项" to "This collaboration group is settled",
-    )
-    private fun part18(): Map<String, String> = mapOf(
         "该历史窗口已关闭" to "This history window is closed",
         "该工具所属会话当前未连接，无法读取未缓存的详情" to "This tool's session is disconnected. Uncached details cannot be loaded.",
         "该节点没有可预览的消息内容。" to "No message content to preview at this node.",
@@ -2910,11 +2913,11 @@ internal object LocalizationCatalog {
         "输入路径跳转" to "Go to path",
         "输入针对此文件的问题…" to "Ask a question about this file…",
         "输出" to "Output",
+    )
+    private fun part19(): Map<String, String> = mapOf(
         "过大" to "Too large",
         "运行" to "Run",
         "运行中" to "Running",
-    )
-    private fun part19(): Map<String, String> = mapOf(
         "运行中 {0}" to "Running {0}",
         "运行中 · {0}" to "Running · {0}",
         "运行中 · {0} 个子任务" to "Running · {0} subtasks",
@@ -3062,11 +3065,11 @@ internal object LocalizationCatalog {
         "选择这个目录" to "Choose this directory",
         "选用" to "Select",
         "逐次确认" to "Ask each time",
+    )
+    private fun part20(): Map<String, String> = mapOf(
         "通知状态待核对" to "Notification status needs checking",
         "邮箱" to "Email",
         "邮箱地址" to "Email address",
-    )
-    private fun part20(): Map<String, String> = mapOf(
         "邮箱服务商" to "Email provider",
         "部分会话暂不支持远程关闭，或可用命令尚未就绪，请稍后重试。" to "Some sessions cannot be closed remotely, or commands are not ready. Try again shortly.",
         "部分历史未加载" to "Earlier history not loaded",
@@ -3214,11 +3217,11 @@ internal object LocalizationCatalog {
         "（{0}）" to " ({0})",
         "（上传已取消）" to " (upload cancelled)",
         "（当前）" to " (current)",
+    )
+    private fun part21(): Map<String, String> = mapOf(
         "）" to ")",
         "，" to ", ",
         "，{0}" to ", {0}",
-    )
-    private fun part21(): Map<String, String> = mapOf(
         "，当前" to ", current",
         "，有待确认" to ", awaiting confirmation",
         "，未确认" to ", Unconfirmed",

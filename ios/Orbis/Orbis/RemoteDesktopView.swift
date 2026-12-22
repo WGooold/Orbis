@@ -732,12 +732,12 @@ private struct RemoteDesktopSessionContent: View {
         case .inject:
             OrbisHaptics.selectionChanged()
             desktop.sendText(text)
-            armVoiceUndoReceipt(RemoteDesktopVoiceUndoReceipt.make(injectedText: text, enterAppended: false))
+            armVoiceUndoReceipt(nil)
         case .injectAndEnter:
             OrbisHaptics.commit()
             desktop.sendText(text)
             desktop.sendKeyPress("Enter")
-            armVoiceUndoReceipt(RemoteDesktopVoiceUndoReceipt.make(injectedText: text, enterAppended: true))
+            armVoiceUndoReceipt(nil)
         case .stageInQuickText:
             OrbisHaptics.selectionChanged()
             armVoiceUndoReceipt(nil)
@@ -5467,6 +5467,63 @@ private struct RemoteDesktopGlyph: View {
 
 // MARK: - RD-VOICE-01: Immediate Touch Surface & Floating Voice Capsule
 
+struct OrbisLiveVoiceWaveView: View {
+    @Environment(\.orbisReduceMotion) private var reduceMotion
+    let level: Float
+    let tint: Color
+    var barCount: Int = 18
+    var barWidth: CGFloat = 3.2
+    var barSpacing: CGFloat = 2.8
+    var height: CGFloat = 26
+
+    var body: some View {
+        let safeCount = min(max(barCount, 6), 32)
+        let totalWidth = barWidth * CGFloat(safeCount) + barSpacing * CGFloat(safeCount - 1)
+        let clampedLevel = CGFloat(min(max(level, 0), 1))
+
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { timeline in
+            let phaseSec = reduceMotion ? 0.0 : timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, size in
+                let maxH = size.height
+                let minH = maxH * 0.16
+                let half = Double(safeCount - 1) * 0.5
+
+                if clampedLevel > 0.04 {
+                    let glowRect = CGRect(
+                        x: size.width * 0.12,
+                        y: maxH * 0.10,
+                        width: size.width * 0.76,
+                        height: maxH * 0.80
+                    )
+                    let glowAlpha = min(0.24, max(0.0, 0.06 + 0.16 * Double(clampedLevel)))
+                    context.fill(Path(ellipseIn: glowRect), with: .color(tint.opacity(glowAlpha)))
+                }
+
+                for i in 0..<safeCount {
+                    let normDist = half > 0 ? abs(Double(i) - half) / half : 0
+                    let envelope = exp(-2.2 * normDist * normDist)
+                    let idleBreath = 0.16 + 0.07 * envelope * (0.5 + 0.5 * sin(phaseSec * 3.4 - normDist * 2.6))
+                    let wavePrimary = 0.5 + 0.5 * sin(phaseSec * 10.8 - normDist * 4.4)
+                    let waveHarmonic = 0.5 + 0.5 * cos(phaseSec * 16.2 + Double(i) * 0.92)
+                    let speechSurge = Double(clampedLevel) * envelope * (0.34 + 0.44 * wavePrimary + 0.22 * waveHarmonic)
+                    let fraction = min(1.0, max(0.15, idleBreath + speechSurge * 0.92))
+                    let barH = min(maxH, max(minH, minH + (maxH - minH) * CGFloat(fraction)))
+                    let x = CGFloat(i) * (barWidth + barSpacing)
+                    let y = (maxH - barH) * 0.5
+                    let rect = CGRect(x: x, y: y, width: barWidth, height: barH)
+                    let alpha = min(1.0, max(0.45, 0.52 + 0.48 * fraction))
+                    context.fill(
+                        Path(roundedRect: rect, cornerRadius: barWidth * 0.5),
+                        with: .color(tint.opacity(alpha))
+                    )
+                }
+            }
+            .frame(width: totalWidth, height: height)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 struct OrbisVoiceWaveformBars: View {
     @Environment(\.orbisReduceMotion) private var reduceMotion
     let level: Float
@@ -5965,23 +6022,52 @@ private struct RemoteDesktopVoiceCapsuleView: View {
     let onDismissReceipt: () -> Void
 
     var body: some View {
-        let waveColor = isFinishing
-            ? palette.accent
-            : (holdIntent == .cancel ? RemoteDesktopGlassTokens.hudDanger.opacity(0.75) : RemoteDesktopGlassTokens.hudDanger)
+        let isHandsFree = captureMode == .handsFree
+        let cancelArmed = !isHandsFree && holdIntent == .cancel
+        let waveColor: Color = cancelArmed
+            ? RemoteDesktopGlassTokens.hudDanger
+            : (isFinishing ? palette.accent : Color(hex: 0x38BDF8))
 
-        Group {
-            if isActive && captureMode == .handsFree {
-                VStack(alignment: .leading, spacing: 7) {
-                    HStack(spacing: 8) {
-                        OrbisVoiceWaveformBars(level: audioLevel, tint: waveColor, isFinishing: isFinishing)
+        if isActive {
+            VStack(spacing: 6) {
+                if !liveText.isEmpty {
+                    if isHandsFree && !isFinishing {
+                        Button {
+                            onHandsFreeCommit(.stageInQuickText)
+                        } label: {
+                            Text(liveText)
+                                .font(.orbisCaption(.medium))
+                                .foregroundStyle(RemoteDesktopGlassTokens.hudOnDark)
+                                .lineLimit(3)
+                                .frame(maxWidth: 320, alignment: .leading)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(liveText)
+                            .font(.orbisCaption(.medium))
+                            .foregroundStyle(RemoteDesktopGlassTokens.hudOnDark)
+                            .lineLimit(3)
+                            .frame(maxWidth: 320, alignment: .leading)
+                            .padding(.horizontal, 4)
+                    }
+                }
 
-                        Text(liveText.isEmpty ? L10n.tr(isFinishing ? "正在整理语音" : "聆听中…") : liveText)
-                            .font(.orbisCaption(liveText.isEmpty ? .regular : .medium))
-                            .foregroundStyle(liveText.isEmpty ? RemoteDesktopGlassTokens.hudOnDarkMuted : RemoteDesktopGlassTokens.hudOnDark)
-                            .lineLimit(2)
-                            .frame(maxWidth: 260, alignment: .leading)
-
-                        Spacer(minLength: 4)
+                HStack(spacing: 10) {
+                    if isHandsFree {
+                        Button {
+                            onHandsFreeCommit(.cancel)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(RemoteDesktopGlassTokens.hudDanger)
+                                .frame(width: 32, height: 32)
+                                .background(RemoteDesktopGlassTokens.hudDanger.opacity(0.20), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("取消"))
+                        .accessibilityIdentifier("remote-desktop-voice-cancel")
 
                         capsuleChip(
                             label: language.badge,
@@ -5989,129 +6075,75 @@ private struct RemoteDesktopVoiceCapsuleView: View {
                             id: "remote-desktop-voice-lang",
                             action: !isFinishing ? onCycleLanguage : nil
                         )
-                    }
 
-                    HStack(spacing: 6) {
-                        capsuleChip(label: L10n.tr("取消"), danger: true, id: "remote-desktop-voice-cancel") {
-                            onHandsFreeCommit(.cancel)
-                        }
-                        capsuleChip(label: L10n.tr("先编辑"), id: "remote-desktop-voice-edit") {
-                            onHandsFreeCommit(.stageInQuickText)
-                        }
-                        Spacer(minLength: 4)
-                        RemoteDesktopProgressiveRepeatChip(
-                            label: "⌫",
-                            minWidth: 36,
-                            minHeight: 30,
-                            fontSize: 13,
-                            cornerRadius: 9,
-                            highlighted: true,
-                            accent: false,
-                            darkHud: darkHud,
-                            accessibilityLabel: L10n.tr("退格"),
-                            id: "remote-desktop-voice-backspace",
-                            onPressStart: onHandsFreeBackspaceStart,
-                            onStep: onHandsFreeBackspaceStep
-                        )
-                        capsuleChip(label: L10n.tr("上屏"), highlighted: true, id: "remote-desktop-voice-inject") {
-                            onHandsFreeCommit(.inject)
-                        }
-                        capsuleChip(
-                            label: "↵",
-                            highlighted: true,
-                            accent: true,
-                            accessibilityLabel: L10n.tr("发送并回车"),
-                            id: "remote-desktop-voice-enter"
-                        ) {
-                            onHandsFreeCommit(.injectAndEnter)
-                        }
-                    }
-                }
-            } else {
-                HStack(spacing: 8) {
-                    if isActive {
-                        OrbisVoiceWaveformBars(level: audioLevel, tint: waveColor, isFinishing: isFinishing)
-
-                        Text(liveText.isEmpty ? L10n.tr(isFinishing ? "正在整理语音" : "聆听中…") : liveText)
-                            .font(.orbisCaption(liveText.isEmpty ? .regular : .medium))
-                            .foregroundStyle(liveText.isEmpty ? RemoteDesktopGlassTokens.hudOnDarkMuted : RemoteDesktopGlassTokens.hudOnDark)
-                            .lineLimit(2)
-                            .frame(maxWidth: 230, alignment: .leading)
-
-                        HStack(spacing: 6) {
-                            if holdIntent == .cancel {
-                                capsuleChip(label: L10n.tr("松手取消"), highlighted: true, danger: true, action: nil)
-                            } else {
-                                Text(L10n.tr("滑开取消"))
-                                    .font(.orbisCaption())
-                                    .foregroundStyle(RemoteDesktopGlassTokens.hudOnDarkMuted)
-                                    .lineLimit(1)
-                                capsuleChip(label: L10n.tr("松手上屏"), highlighted: true, accent: true, action: nil)
-                            }
-                        }
-                    } else if let receipt {
-                        if !receipt.text.isEmpty {
-                            Text(receipt.text)
+                        if isFinishing {
+                            Text(L10n.tr("正在整理语音"))
                                 .font(.orbisCaption())
-                                .foregroundStyle(darkHud.secondary)
-                                .lineLimit(1)
-                                .frame(maxWidth: 160, alignment: .leading)
+                                .foregroundStyle(RemoteDesktopGlassTokens.hudOnDarkMuted)
+                                .padding(.horizontal, 12)
+                        } else {
+                            OrbisLiveVoiceWaveView(level: audioLevel, tint: waveColor, barCount: 14, height: 24)
+                                .padding(.horizontal, 4)
                         }
 
-                        HStack(spacing: 5) {
-                            if receipt.canBackspaceUndo {
-                                capsuleChip(label: L10n.tr("撤回"), id: "remote-desktop-voice-undo") {
-                                    onUndoReceipt(receipt)
-                                }
-                            }
-                            if receipt.canAppendEnter {
-                                capsuleChip(label: L10n.tr("回车"), highlighted: true, accent: true, id: "remote-desktop-voice-append-enter") {
-                                    onAppendEnter()
-                                }
-                            }
-                            if receipt.canCopyText {
-                                capsuleChip(label: L10n.tr("写剪贴板"), id: "remote-desktop-voice-copy-pc") {
-                                    onCopyReceiptToHost(receipt)
-                                }
-                            }
-                            RemoteDesktopProgressiveRepeatChip(
-                                label: "⌫",
-                                minWidth: 36,
-                                minHeight: 30,
-                                fontSize: 13,
-                                cornerRadius: 9,
-                                highlighted: true,
-                                accent: false,
-                                darkHud: darkHud,
-                                accessibilityLabel: L10n.tr("退格"),
-                                id: "remote-desktop-voice-receipt-backspace",
-                                onRelease: onReceiptBackspaceRelease,
-                                onStep: onReceiptBackspaceStep
-                            )
-                            Button(action: onDismissReceipt) {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(darkHud.secondary)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(L10n.tr("关闭"))
+                        Button {
+                            onHandsFreeCommit(.inject)
+                        } label: {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(palette.onAccent)
+                                .frame(width: 32, height: 32)
+                                .background(palette.accent, in: Circle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(L10n.tr("完成"))
+                        .accessibilityIdentifier("remote-desktop-voice-inject")
+                    } else {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(cancelArmed ? Color.white : RemoteDesktopGlassTokens.hudOnDarkMuted)
+                            .frame(width: cancelArmed ? 32 : 28, height: cancelArmed ? 32 : 28)
+                            .background(
+                                cancelArmed ? RemoteDesktopGlassTokens.hudDanger : Color.white.opacity(0.12),
+                                in: Circle()
+                            )
+
+                        if isFinishing {
+                            Text(L10n.tr("正在整理语音"))
+                                .font(.orbisCaption())
+                                .foregroundStyle(RemoteDesktopGlassTokens.hudOnDarkMuted)
+                                .padding(.horizontal, 12)
+                        } else {
+                            OrbisLiveVoiceWaveView(
+                                level: cancelArmed ? audioLevel * 0.25 : audioLevel,
+                                tint: waveColor,
+                                barCount: 16,
+                                height: 24
+                            )
+                            .padding(.horizontal, 4)
+                        }
+
+                        Text(L10n.tr(cancelArmed ? "松开取消" : "松手输入"))
+                            .font(.orbisCaption(.semibold))
+                            .foregroundStyle(cancelArmed ? RemoteDesktopGlassTokens.hudDanger : RemoteDesktopGlassTokens.hudOnDark)
+                            .lineLimit(1)
                     }
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(RemoteDesktopGlassTokens.hudDockFill, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(
+                        cancelArmed ? RemoteDesktopGlassTokens.hudDanger.opacity(0.55) : RemoteDesktopGlassTokens.hudGlassBorder,
+                        lineWidth: 0.95
+                    )
+            )
+            .shadow(color: .black.opacity(0.38), radius: 14, y: 4)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("remote-desktop-voice-capsule")
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(RemoteDesktopGlassTokens.hudDockFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(RemoteDesktopGlassTokens.hudGlassBorder, lineWidth: 0.85)
-        )
-        .shadow(color: .black.opacity(0.38), radius: 12, y: 4)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier(isActive ? "remote-desktop-voice-capsule" : "remote-desktop-voice-receipt")
     }
 
     @ViewBuilder

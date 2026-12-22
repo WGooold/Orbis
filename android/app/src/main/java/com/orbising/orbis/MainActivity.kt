@@ -3537,127 +3537,210 @@ internal fun ChatScreen(
                     if (showVoiceStatusCapsule) {
                         val voicePalette = LocalOrbisPalette.current
                         val hasError = voicePermissionError != null || voiceInput.errorKey != null
-                        val cancelArmed = voiceInput.phase == VoiceCapturePhase.Listening &&
-                            voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold &&
-                            voiceInput.holdCancelArmed
+                        val isListening = voiceInput.phase == VoiceCapturePhase.Listening
+                        val isFinishing = voiceInput.phase == VoiceCapturePhase.Finishing
+                        val isHoldMode = isListening && voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold
+                        val cancelArmed = isHoldMode && voiceInput.holdCancelArmed
                         val timerText = remember(voiceInput.elapsedSeconds) {
                             val mins = voiceInput.elapsedSeconds / 60
                             val secs = voiceInput.elapsedSeconds % 60
                             "%d:%02d".format(mins, secs)
                         }
-                        val statusLabel = when {
-                            voicePermissionError != null -> L10n.tr(voicePermissionError!!)
-                            voiceInput.errorKey != null -> L10n.tr(voiceInput.errorKey!!)
-                            voiceInput.phase == VoiceCapturePhase.Finishing -> L10n.tr("正在整理语音")
-                            cancelArmed -> L10n.tr("本次语音将丢弃")
-                            voiceInput.phase == VoiceCapturePhase.Listening &&
-                                voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold ->
-                                "${L10n.tr("滑开取消 · 松手落字")} · $timerText"
-                            voiceInput.phase == VoiceCapturePhase.Listening ->
-                                "${L10n.tr("正在听")} · $timerText"
-                            voiceCleanupStatus != null -> L10n.tr(voiceCleanupStatus!!)
-                            else -> L10n.tr("聆听中…")
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 3.dp)
-                                .heightIn(min = 34.dp)
-                                .clip(RoundedCornerShape(17.dp))
-                                .background(
-                                    when {
-                                        hasError || cancelArmed -> MaterialTheme.colorScheme.error.copy(alpha = 0.11f)
-                                        voiceInput.phase != VoiceCapturePhase.Idle -> MaterialTheme.colorScheme.primary.copy(alpha = 0.09f)
-                                        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f)
-                                    },
-                                )
-                                .border(
-                                    0.8.dp,
-                                    when {
-                                        hasError || cancelArmed -> MaterialTheme.colorScheme.error.copy(alpha = 0.28f)
-                                        voiceInput.phase != VoiceCapturePhase.Idle -> MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)
-                                        else -> voicePalette.hairline
-                                    },
-                                    RoundedCornerShape(17.dp),
-                                )
-                                .padding(horizontal = 12.dp, vertical = 5.dp)
-                                .testTag("voice-input-status"),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (voiceInput.phase == VoiceCapturePhase.Listening) {
-                                OrbisVoiceWaveformBars(
-                                    level = voiceInput.audioLevel,
-                                    color = if (cancelArmed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
+
+                        if (isListening || isFinishing) {
+                            val waveColor = if (cancelArmed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                                    .heightIn(min = 52.dp)
+                                    .clip(RoundedCornerShape(22.dp))
+                                    .background(
+                                        if (cancelArmed) MaterialTheme.colorScheme.error.copy(alpha = 0.13f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.88f),
+                                    )
+                                    .border(
+                                        1.dp,
+                                        if (cancelArmed) MaterialTheme.colorScheme.error.copy(alpha = 0.38f)
+                                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.26f),
+                                        RoundedCornerShape(22.dp),
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 8.dp)
+                                    .testTag("voice-input-status"),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (isHoldMode) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(if (cancelArmed) 34.dp else 30.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (cancelArmed) MaterialTheme.colorScheme.error
+                                                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f),
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = null,
+                                            tint = if (cancelArmed) MaterialTheme.colorScheme.onError
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier.weight(1f),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        OrbisLiveVoiceWave(
+                                            level = if (cancelArmed) voiceInput.audioLevel * 0.25f else voiceInput.audioLevel,
+                                            color = waveColor,
+                                            active = true,
+                                            barCount = 18,
+                                            height = 26.dp,
+                                        )
+                                    }
+                                    Text(
+                                        text = if (cancelArmed) L10n.tr("松开取消") else "${L10n.tr("松手落字")} $timerText",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = if (cancelArmed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                    )
+                                } else if (isListening) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.error.copy(alpha = 0.12f))
+                                            .clickable(role = Role.Button) {
+                                                voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                voiceInput.cancel()
+                                            }
+                                            .testTag("chat-voice-cancel"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Close,
+                                            contentDescription = L10n.tr("取消"),
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                    if (!voiceInput.usingCloudVoice) {
+                                        Text(
+                                            text = voiceInput.language.badge,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .clickable(role = Role.Button) {
+                                                    voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    voiceInput.cycleLanguage()
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                .semantics { contentDescription = L10n.tr(voiceInput.language.accessibilityKey) }
+                                                .testTag("chat-voice-lang"),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.weight(1f),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        OrbisLiveVoiceWave(
+                                            level = voiceInput.audioLevel,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            active = true,
+                                            barCount = 14,
+                                            height = 26.dp,
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = timerText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .size(32.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary)
+                                            .clickable(role = Role.Button) {
+                                                voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                voiceInput.stop()
+                                            }
+                                            .testTag("chat-voice-done"),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = L10n.tr("完成"),
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
+                                } else {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = L10n.tr("正在整理语音"),
+                                        modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        } else {
+                            val idleStatusLabel = when {
+                                voicePermissionError != null -> L10n.tr(voicePermissionError!!)
+                                voiceInput.errorKey != null -> L10n.tr(voiceInput.errorKey!!)
+                                voiceCleanupStatus != null -> L10n.tr(voiceCleanupStatus!!)
+                                else -> ""
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 2.dp)
+                                    .heightIn(min = 30.dp)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(
+                                        if (hasError) MaterialTheme.colorScheme.error.copy(alpha = 0.11f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                    )
+                                    .border(
+                                        0.8.dp,
+                                        if (hasError) MaterialTheme.colorScheme.error.copy(alpha = 0.28f) else voicePalette.hairline,
+                                        RoundedCornerShape(15.dp),
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                                    .testTag("voice-input-status"),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 Box(
                                     Modifier
-                                        .size(7.dp)
+                                        .size(6.dp)
                                         .clip(CircleShape)
                                         .background(if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary),
                                 )
-                            }
-
-                            Text(
-                                text = statusLabel,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (hasError || cancelArmed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-
-                            if (voiceInput.phase == VoiceCapturePhase.Listening &&
-                                voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.HandsFree
-                            ) {
-                                if (!voiceInput.usingCloudVoice) {
-                                    Text(
-                                        text = voiceInput.language.badge,
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .background(MaterialTheme.colorScheme.surface)
-                                            .clickable(role = Role.Button) {
-                                                voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                                voiceInput.cycleLanguage()
-                                            }
-                                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                                            .semantics { contentDescription = L10n.tr(voiceInput.language.accessibilityKey) }
-                                            .testTag("chat-voice-lang"),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
-                                }
                                 Text(
-                                    text = L10n.tr("取消"),
+                                    text = idleStatusLabel,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable(role = Role.Button) {
-                                            voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            voiceInput.cancel()
-                                        }
-                                        .padding(horizontal = 7.dp, vertical = 2.dp)
-                                        .testTag("chat-voice-cancel"),
+                                        .weight(1f)
+                                        .semantics { liveRegion = androidx.compose.ui.semantics.LiveRegionMode.Polite },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.error,
+                                    color = if (hasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                                Text(
-                                    text = L10n.tr("完成"),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(MaterialTheme.colorScheme.primary)
-                                        .clickable(role = Role.Button) {
-                                            voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                            voiceInput.stop()
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 2.dp)
-                                        .testTag("chat-voice-done"),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                            } else if (voiceInput.phase == VoiceCapturePhase.Idle) {
                                 if (voiceInput.canRetryCloudVoice) {
                                     Text(
                                         text = L10n.tr("重转"),
@@ -3743,8 +3826,8 @@ internal fun ChatScreen(
                             attachedUploads.none { it.status == "failed" || it.status == "cancelled" }
                     }
                     var composerActivation by remember { mutableIntStateOf(0) }
-                    val onPrimaryComposerAction: () -> Unit = submit@{
-                        if (!ownsCurrentComposer()) return@submit
+                    val executePrimaryComposerSendOrAbort: () -> Unit = exec@{
+                        if (!ownsCurrentComposer()) return@exec
                         composerActivation++
                         when (composerMode) {
                             ComposerAction.Abort -> {
@@ -3754,7 +3837,7 @@ internal fun ChatScreen(
 
                             ComposerAction.Send -> {
                                 val selectedCommand = slashCommands.find { it.name == selectedSlashCommandName }
-                                val slash = parseSlashInvocation(input)
+                                val slash = parseSlashInvocation(composerValue.text)
                                 if (selectedCommand != null && slash?.first == selectedCommand.name) {
                                     showDeliveryChoices = false
                                     // ADR-0049 §6.1：产生对话的 Slash 与消息一样，气泡立即出现、输入框清空。
@@ -3767,9 +3850,6 @@ internal fun ChatScreen(
                                     } else if (model.producesMessage(selectedCommand, runtime)) {
                                         submitMessage(executeSlash(selectedCommand.name, slash.second))
                                     } else if (OperationKinds.isConfigSetting(selectedCommand.name) && slash.second.isNotBlank()) {
-                                        // Config owns its receipt and confirmation in the ledger. It can also
-                                        // accept an unchanged/coalesced choice without creating a command.
-                                        // Leave the composer usable; new messages wait on the config ledger.
                                         if (executeSlash(selectedCommand.name, slash.second) != null) {
                                             actionHaptic()
                                             model.clearComposerError(runtimeId)
@@ -3789,6 +3869,15 @@ internal fun ChatScreen(
                                 }
                             }
                         }
+                    }
+                    val onPrimaryComposerAction: () -> Unit = submit@{
+                        if (!ownsCurrentComposer()) return@submit
+                        if (composerMode == ComposerAction.Send && voiceInput.phase == VoiceCapturePhase.Listening) {
+                            voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            voiceInput.stop(onAfterCommit = { executePrimaryComposerSendOrAbort() })
+                            return@submit
+                        }
+                        executePrimaryComposerSendOrAbort()
                     }
                     val attachmentButton: @Composable (Modifier) -> Unit = { boxModifier ->
                         Box(boxModifier) {
@@ -3827,50 +3916,48 @@ internal fun ChatScreen(
                     val composerFieldInteractive = (runtime != null || launchOpen) &&
                         voiceInput.phase != VoiceCapturePhase.Finishing &&
                         !(voiceInput.phase == VoiceCapturePhase.Listening && voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold)
-                    val chatVoiceGestureCallbacks = remember(voiceButtonEnabled, runtimeId, sessionId, state.hostId) {
-                        OrbisVoiceGestureCallbacks(
-                            onPressStart = {
-                                if (voiceButtonEnabled) {
-                                    if (voiceInput.phase == VoiceCapturePhase.Listening) {
-                                        voicePressTappedHandsFree = voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.HandsFree
-                                    } else {
-                                        voicePressTappedHandsFree = false
-                                        requestVoicePermission(RemoteDesktopVoiceCaptureMode.Hold)
-                                    }
-                                }
-                            },
-                            onPressDrag = { dxDp, dyDp ->
-                                if (!voicePressTappedHandsFree && voiceInput.updateHoldDrag(dxDp, dyDp)) {
-                                    voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                }
-                            },
-                            onPressRelease = { elapsedMs, maxDistDp, _, _ ->
-                                if (voicePressTappedHandsFree) {
+                    val chatVoiceGestureCallbacks = OrbisVoiceGestureCallbacks(
+                        onPressStart = {
+                            if (voiceButtonEnabled) {
+                                if (voiceInput.phase == VoiceCapturePhase.Listening) {
+                                    voicePressTappedHandsFree = voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.HandsFree
+                                } else {
                                     voicePressTappedHandsFree = false
-                                    if (maxDistDp < 24f) {
-                                        voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        voiceInput.stop()
-                                    }
-                                } else if (voiceInput.phase == VoiceCapturePhase.Listening &&
-                                    voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold
-                                ) {
-                                    if (shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs, maxDistDp)) {
-                                        voiceInput.promoteToHandsFree()
-                                    } else {
-                                        voiceInput.stop()
-                                    }
+                                    requestVoicePermission(RemoteDesktopVoiceCaptureMode.Hold)
                                 }
-                            },
-                            onPressCancel = {
+                            }
+                        },
+                        onPressDrag = { dxDp, dyDp ->
+                            if (!voicePressTappedHandsFree && voiceInput.updateHoldDrag(dxDp, dyDp)) {
+                                voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        },
+                        onPressRelease = { elapsedMs, maxDistDp, _, _ ->
+                            if (voicePressTappedHandsFree) {
                                 voicePressTappedHandsFree = false
-                                if (voiceInput.phase == VoiceCapturePhase.Listening &&
-                                    voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold
-                                ) {
-                                    voiceInput.cancel()
+                                if (maxDistDp < 24f) {
+                                    voiceHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    voiceInput.stop()
                                 }
-                            },
-                        )
-                    }
+                            } else if (voiceInput.phase == VoiceCapturePhase.Listening &&
+                                voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold
+                            ) {
+                                if (shouldPromoteRemoteDesktopVoiceTapToHandsFree(elapsedMs, maxDistDp)) {
+                                    voiceInput.promoteToHandsFree()
+                                } else {
+                                    voiceInput.stop()
+                                }
+                            }
+                        },
+                        onPressCancel = {
+                            voicePressTappedHandsFree = false
+                            if (voiceInput.phase == VoiceCapturePhase.Listening &&
+                                voiceInput.captureMode == RemoteDesktopVoiceCaptureMode.Hold
+                            ) {
+                                voiceInput.cancel()
+                            }
+                        },
+                    )
                     val voiceButton: @Composable () -> Unit = {
                         val active = voiceInput.phase == VoiceCapturePhase.Listening
                         val desc = L10n.tr(

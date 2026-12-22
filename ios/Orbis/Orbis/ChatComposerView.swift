@@ -565,30 +565,48 @@ struct ChatComposerView: View, Equatable {
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.tr("关闭"))
             } else if voiceInput.isListening || voiceInput.isFinishing {
-                OrbisVoiceWaveformBars(
-                    level: voiceInput.audioLevel,
-                    tint: waveTint,
-                    isFinishing: voiceInput.isFinishing
-                )
-
                 if voiceInput.isFinishing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(accent)
                     Text(L10n.tr("正在整理语音"))
                         .font(.orbisCaption(.medium))
                         .foregroundStyle(p.secondary)
                     Spacer(minLength: 0)
                 } else if voiceInput.captureMode == .hold {
-                    Text(L10n.tr(isCancelling ? "松手取消" : "正在听"))
-                        .font(.orbisCaption(.semibold))
-                        .foregroundStyle(isCancelling ? p.error : p.text)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(isCancelling ? Color.white : p.secondary)
+                        .frame(width: isCancelling ? 32 : 28, height: isCancelling ? 32 : 28)
+                        .background(isCancelling ? p.error : p.base, in: Circle())
+
                     Spacer(minLength: 4)
-                    Text(L10n.tr(isCancelling ? "本次语音将丢弃" : "滑开取消 · 松手落字"))
-                        .font(.orbisCaption())
-                        .foregroundStyle(isCancelling ? p.error : p.secondary)
+                    OrbisLiveVoiceWaveView(
+                        level: isCancelling ? voiceInput.audioLevel * 0.25 : voiceInput.audioLevel,
+                        tint: waveTint,
+                        barCount: 16,
+                        height: 26
+                    )
+                    Spacer(minLength: 4)
+
+                    Text(isCancelling ? L10n.tr("松开取消") : "\(L10n.tr("松手落字")) \(formatVoiceElapsed(voiceInput.elapsedSeconds))")
+                        .font(.orbisCaption(.semibold).monospacedDigit())
+                        .foregroundStyle(isCancelling ? p.error : accent)
                         .lineLimit(1)
                 } else {
-                    Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
-                        .font(.orbisCaption(.semibold).monospacedDigit())
-                        .foregroundStyle(p.text)
+                    Button {
+                        OrbisHaptics.selectionChanged()
+                        cancelVoiceInputRestoringDraft()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(p.error)
+                            .frame(width: 30, height: 30)
+                            .background(p.error.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("取消"))
+                    .accessibilityIdentifier("chat-voice-cancel")
 
                     Button {
                         OrbisHaptics.selectionChanged()
@@ -597,8 +615,8 @@ struct ChatComposerView: View, Equatable {
                         Text(voiceInput.language.badge)
                             .font(.orbisCaption(.semibold))
                             .foregroundStyle(accent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
                             .background(p.base, in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -606,33 +624,29 @@ struct ChatComposerView: View, Equatable {
                     .accessibilityIdentifier("chat-voice-lang")
 
                     Spacer(minLength: 4)
-
-                    Button {
-                        OrbisHaptics.selectionChanged()
-                        cancelVoiceInputRestoringDraft()
-                    } label: {
-                        Text(L10n.tr("取消"))
-                            .font(.orbisCaption(.semibold))
-                            .foregroundStyle(p.error)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(p.base, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("chat-voice-cancel")
+                    OrbisLiveVoiceWaveView(
+                        level: voiceInput.audioLevel,
+                        tint: accent,
+                        barCount: 14,
+                        height: 26
+                    )
+                    Text(formatVoiceElapsed(voiceInput.elapsedSeconds))
+                        .font(.orbisCaption(.medium).monospacedDigit())
+                        .foregroundStyle(p.secondary)
+                    Spacer(minLength: 4)
 
                     Button {
                         OrbisHaptics.selectionChanged()
                         finishVoiceInput()
                     } label: {
-                        Text(L10n.tr("完成"))
-                            .font(.orbisCaption(.semibold))
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(p.onAccent)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(accent, in: Capsule())
+                            .frame(width: 30, height: 30)
+                            .background(accent, in: Circle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(L10n.tr("完成"))
                     .accessibilityIdentifier("chat-voice-done")
                 }
             } else if let status = voiceCleanupStatus {
@@ -665,16 +679,16 @@ struct ChatComposerView: View, Equatable {
                 .accessibilityLabel(L10n.tr("关闭"))
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 6)
-        .frame(minHeight: 34)
+        .padding(.horizontal, 12)
+        .padding(.vertical, voiceInput.isListening ? 8 : 5)
+        .frame(minHeight: voiceInput.isListening ? 50 : 32)
         .background(
             isCancelling ? p.error.opacity(0.12) : p.lift,
-            in: Capsule()
+            in: RoundedRectangle(cornerRadius: voiceInput.isListening ? 22 : 16, style: .continuous)
         )
         .overlay(
-            Capsule()
-                .strokeBorder(isCancelling ? p.error.opacity(0.45) : p.outline.opacity(0.65), lineWidth: 0.85)
+            RoundedRectangle(cornerRadius: voiceInput.isListening ? 22 : 16, style: .continuous)
+                .strokeBorder(isCancelling ? p.error.opacity(0.45) : p.outline.opacity(0.65), lineWidth: 0.9)
         )
     }
 
