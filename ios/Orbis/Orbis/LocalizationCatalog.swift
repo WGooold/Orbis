@@ -1811,6 +1811,7 @@ enum LocalizationCatalog {
         "显示工具与细节": "Show tools and details",
         "显示工具栏": "Show toolbar",
         "显示工具调用输出": "Show tool call output",
+        "显示思考与工具调用": "Show reasoning and tool calls",
         "显示投影版本不匹配（Host：{0}），请更新 App": "Presentation version mismatch (Host: {0}). Update the app.",
         "显示更多工具（剩余 {0} 项）": "Show more tools ({0} remaining)",
         "显示更多步骤（剩余 {0} 项）": "Show more steps ({0} remaining)",

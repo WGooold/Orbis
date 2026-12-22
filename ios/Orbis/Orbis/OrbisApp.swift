@@ -25,6 +25,7 @@ struct OrbisApp: App {
     @Environment(\.scenePhase) private var scenePhase
     init() {
         OrbisAppearance.migrate()
+        OrbisChatPreferences.migrate()
         AppLocalization.shared.configure()
         #if DEBUG
         if PushLifecycleProbe.phase != nil {

@@ -32,17 +32,25 @@ internal object AppAppearance {
 /** Chat display preferences update mounted transcripts in place without disturbing live connections. */
 internal object AppChatPreferences {
     const val PREFERENCES = "orbis-chat-preferences"
-    const val SHOW_TOOL_OUTPUT_KEY = "showToolOutput"
+    const val SHOW_TOOL_OUTPUT_KEY = "showProcessTrace"
+    internal const val LEGACY_SHOW_TOOL_OUTPUT_KEY = "showToolOutput"
     private var showToolOutputState by mutableStateOf(true)
     val showToolOutput: Boolean get() = showToolOutputState
     private var preferences: android.content.SharedPreferences? = null
     fun configure(context: Context) {
-        preferences = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
-        showToolOutputState = preferences?.getBoolean(SHOW_TOOL_OUTPUT_KEY, true) ?: true
+        val prefs = context.applicationContext.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
+        preferences = prefs
+        if (prefs.contains(LEGACY_SHOW_TOOL_OUTPUT_KEY)) {
+            prefs.edit().remove(LEGACY_SHOW_TOOL_OUTPUT_KEY).apply()
+        }
+        showToolOutputState = prefs.getBoolean(SHOW_TOOL_OUTPUT_KEY, true)
     }
     fun setShowToolOutput(enabled: Boolean) {
         showToolOutputState = enabled
-        preferences?.edit()?.putBoolean(SHOW_TOOL_OUTPUT_KEY, enabled)?.apply()
+        preferences?.edit()
+            ?.putBoolean(SHOW_TOOL_OUTPUT_KEY, enabled)
+            ?.remove(LEGACY_SHOW_TOOL_OUTPUT_KEY)
+            ?.apply()
     }
 }
 

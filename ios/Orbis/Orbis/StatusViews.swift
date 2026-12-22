@@ -98,7 +98,7 @@ struct ConnectionStatusView: View {
                     }
                     StatusSection(title: L10n.tr("外观"), verticalPadding: 16) { appearancePicker }
                     StatusSection(title: L10n.tr("对话"), verticalPadding: 8) {
-                        let showToolOutputTitle = L10n.tr("显示工具调用输出")
+                        let showToolOutputTitle = L10n.tr("显示思考与工具调用")
                         HStack(spacing: 12) {
                             Text(showToolOutputTitle)
                                 .font(.orbisBody(.semibold))

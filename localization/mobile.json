@@ -2954,5 +2954,6 @@
   "读取": "Read",
   "调 {0} 项": "{0} calls",
   "跑 {0} 命令": "{0} commands",
-  "退出码 {0} · 失败": "Exit {0} · Failed"
+  "退出码 {0} · 失败": "Exit {0} · Failed",
+  "显示思考与工具调用": "Show reasoning and tool calls"
 }

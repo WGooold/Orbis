@@ -156,10 +156,15 @@ struct UnifiedChatCardTests {
         let shownTools = shownPub.transcript.rows.filter { !$0.isUser }.reduce(0) { $0 + assistantCardContent($1.messages).tools.count }
         #expect(shownTools == 3)
 
-        // Preference helper defaults to true and persists false/true cleanly in isolated UserDefaults.
+        // Preference helper defaults to true (new compact unified trace mode), ignores/cleans legacy
+        // pre-compact-trace "orbis.showToolOutput = false", and persists false/true cleanly in isolated UserDefaults.
         let suiteName = "orbis.test.toolOutput.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: OrbisChatPreferences.legacyShowToolOutputKey)
+        #expect(OrbisChatPreferences.showToolOutput(in: defaults) == true)
+        OrbisChatPreferences.migrate(defaults)
+        #expect(defaults.object(forKey: OrbisChatPreferences.legacyShowToolOutputKey) == nil)
         #expect(OrbisChatPreferences.showToolOutput(in: defaults) == true)
         OrbisChatPreferences.setShowToolOutput(false, in: defaults)
         #expect(OrbisChatPreferences.showToolOutput(in: defaults) == false)

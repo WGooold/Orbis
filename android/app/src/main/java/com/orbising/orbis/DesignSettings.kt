@@ -206,7 +206,7 @@ internal fun DesignSettingsScreen(state: RemoteState, onBack: () -> Unit, root: 
             SettingsGroup(L10n.tr("外观")) { AppearancePicker() }
 
             SettingsListGroup(L10n.tr("对话"), tag = "settings-conversation-group") {
-                val showToolOutputTitle = L10n.tr("显示工具调用输出")
+                val showToolOutputTitle = L10n.tr("显示思考与工具调用")
                 Row(
                     Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,

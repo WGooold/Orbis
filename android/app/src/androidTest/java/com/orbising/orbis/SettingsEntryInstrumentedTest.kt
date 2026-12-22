@@ -81,6 +81,11 @@ class SettingsEntryInstrumentedTest {
         try {
             AppLocalization.configure(app)
             AppLocalization.select(AppLanguage.Chinese)
+            app.getSharedPreferences(AppChatPreferences.PREFERENCES, Context.MODE_PRIVATE)
+                .edit()
+                .remove(AppChatPreferences.SHOW_TOOL_OUTPUT_KEY)
+                .putBoolean(AppChatPreferences.LEGACY_SHOW_TOOL_OUTPUT_KEY, false)
+                .commit()
             AppChatPreferences.configure(app)
             assertTrue(AppChatPreferences.showToolOutput)
             compose.setContent {
@@ -88,7 +93,7 @@ class SettingsEntryInstrumentedTest {
                     StatusScreen(RemoteState(hostId = "host", hostName = "Work"), model, model.pairingStatus(), onBack = {})
                 }
             }
-            compose.onNodeWithText("显示工具调用输出").performScrollTo().assertIsDisplayed()
+            compose.onNodeWithText("显示思考与工具调用").performScrollTo().assertIsDisplayed()
             val toggle = compose.onNodeWithTag("settings-show-tool-output").performScrollTo().assertIsDisplayed()
             toggle.assertIsOn()
             toggle.performClick()

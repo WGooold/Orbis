@@ -655,13 +655,18 @@ enum OrbisAppearance: String, CaseIterable {
 }
 
 enum OrbisChatPreferences {
-    static let showToolOutputKey = "orbis.showToolOutput"
+    static let showToolOutputKey = "orbis.showProcessTrace"
+    static let legacyShowToolOutputKey = "orbis.showToolOutput"
+    static func migrate(_ defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: legacyShowToolOutputKey)
+    }
     static func showToolOutput(in defaults: UserDefaults? = .standard) -> Bool {
         guard let defaults else { return true }
         return defaults.object(forKey: showToolOutputKey) as? Bool ?? true
     }
     static func setShowToolOutput(_ enabled: Bool, in defaults: UserDefaults = .standard) {
         defaults.set(enabled, forKey: showToolOutputKey)
+        defaults.removeObject(forKey: legacyShowToolOutputKey)
     }
 }
 
