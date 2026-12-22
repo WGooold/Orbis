@@ -111,17 +111,16 @@ describe("prune-deployed-qt", () => {
         join(contents, "Resources", "qml", "QtQuick", "Controls", "Material", "libqtquickcontrols2materialstyleplugin.dylib"),
       );
 
-      const fakeOtool = join(root, "fake-otool.sh");
+      const fakeOtool = join(root, "fake-otool.mjs");
       await writeFile(
         fakeOtool,
         [
-          "#!/bin/sh",
-          "for f in \"$@\"; do",
-          "  [ \"$f\" = \"-L\" ] && continue",
-          "  printf '%s:\\n' \"$f\"",
-          "  printf '\\t@rpath/QtCore.framework/Versions/A/QtCore (compatibility version 6.0.0, current version 6.8.3)\\n'",
-          "  printf '\\t@rpath/QtDBus.framework/Versions/A/QtDBus (compatibility version 6.0.0, current version 6.8.3)\\n'",
-          "done",
+          "for (const f of process.argv.slice(2)) {",
+          "  if (f === '-L') continue;",
+          "  process.stdout.write(`${f}:\\n`);",
+          "  process.stdout.write('\\t@rpath/QtCore.framework/Versions/A/QtCore (compatibility version 6.0.0, current version 6.8.3)\\n');",
+          "  process.stdout.write('\\t@rpath/QtDBus.framework/Versions/A/QtDBus (compatibility version 6.0.0, current version 6.8.3)\\n');",
+          "}",
         ].join("\n"),
       );
       await chmod(fakeOtool, 0o755);
@@ -145,12 +144,11 @@ describe("prune-deployed-qt", () => {
       await writeFile(
         fakeOtool,
         [
-          "#!/bin/sh",
-          "for f in \"$@\"; do",
-          "  [ \"$f\" = \"-L\" ] && continue",
-          "  printf '%s:\\n' \"$f\"",
-          "  printf '\\t@rpath/QtSql.framework/Versions/A/QtSql (compatibility version 6.0.0, current version 6.8.3)\\n'",
-          "done",
+          "for (const f of process.argv.slice(2)) {",
+          "  if (f === '-L') continue;",
+          "  process.stdout.write(`${f}:\\n`);",
+          "  process.stdout.write('\\t@rpath/QtSql.framework/Versions/A/QtSql (compatibility version 6.0.0, current version 6.8.3)\\n');",
+          "}",
         ].join("\n"),
       );
       await expect(pruneDeployedQt(app, { qmlSourceDir: realQmlSourceDir, otoolPath: fakeOtool }))

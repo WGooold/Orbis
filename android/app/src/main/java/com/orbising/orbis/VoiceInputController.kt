@@ -1967,33 +1967,86 @@ internal fun joinRemoteDesktopVoiceSegments(segments: List<String>): String {
     return out.toString()
 }
 
+private fun isGraphemeTrailingExtendOrModifier(cp: Int): Boolean {
+    if (cp == 0x200D || cp == 0x20E3) return true
+    if (cp in 0xFE00..0xFE0F || cp in 0xE0100..0xE01EF) return true
+    if (cp in 0x1F3FB..0x1F3FF || cp in 0xE0020..0xE007F) return true
+    return when (Character.getType(cp).toByte()) {
+        Character.NON_SPACING_MARK,
+        Character.COMBINING_SPACING_MARK,
+        Character.ENCLOSING_MARK,
+        -> true
+        else -> false
+    }
+}
+
+private fun isRegionalIndicatorCodePoint(cp: Int): Boolean = cp in 0x1F1E6..0x1F1FF
+
+/**
+ * Coalesces raw [BreakIterator] character boundaries so UAX #29 GB11 ZWJ emoji sequences,
+ * skin-tone modifiers, variation selectors, keycaps, and regional-indicator flag pairs
+ * stay a single extended grapheme cluster on pre-JDK-20 JVMs (e.g. CI JDK 17) and older Android ICU.
+ */
+internal fun coalesceExtendedGraphemeBoundaries(normalized: String, rawBoundaries: IntArray): IntArray {
+    if (normalized.isEmpty()) return intArrayOf(0)
+    val out = IntArray(rawBoundaries.size + 2)
+    var size = 0
+    out[size++] = 0
+    for (idx in rawBoundaries) {
+        if (idx <= 0 || idx >= normalized.length) continue
+        if (idx <= out[size - 1]) continue
+        val prevCp = Character.codePointBefore(normalized, idx)
+        val nextCp = Character.codePointAt(normalized, idx)
+        if (prevCp == 0x200D || isGraphemeTrailingExtendOrModifier(nextCp)) {
+            continue
+        }
+        if (isRegionalIndicatorCodePoint(prevCp) && isRegionalIndicatorCodePoint(nextCp)) {
+            var riRun = 0
+            var cursor = idx
+            while (cursor > 0) {
+                val cp = Character.codePointBefore(normalized, cursor)
+                if (!isRegionalIndicatorCodePoint(cp)) break
+                riRun++
+                cursor -= Character.charCount(cp)
+            }
+            if (riRun % 2 == 1) continue
+        }
+        out[size++] = idx
+    }
+    if (out[size - 1] != normalized.length) {
+        out[size++] = normalized.length
+    }
+    return out.copyOf(size)
+}
+
+internal fun remoteDesktopGraphemeBoundaries(normalized: String): IntArray {
+    if (normalized.isEmpty()) return intArrayOf(0)
+    val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
+    iterator.setText(normalized)
+    val raw = ArrayList<Int>(normalized.length + 1)
+    var boundary = iterator.first()
+    while (boundary != BreakIterator.DONE) {
+        raw.add(boundary)
+        boundary = iterator.next()
+    }
+    val arr = IntArray(raw.size)
+    for (i in raw.indices) arr[i] = raw[i]
+    return coalesceExtendedGraphemeBoundaries(normalized, arr)
+}
+
 internal fun countRemoteDesktopGraphemeBackspaces(text: String): Int {
     val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
     if (normalized.isEmpty()) return 0
-    val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
-    iterator.setText(normalized)
-    var count = 0
-    var boundary = iterator.first()
-    while (boundary != BreakIterator.DONE) {
-        val next = iterator.next()
-        if (next != BreakIterator.DONE) {
-            count++
-        }
-        boundary = next
-    }
-    return count
+    return (remoteDesktopGraphemeBoundaries(normalized).size - 1).coerceAtLeast(0)
 }
 
 internal fun dropLastRemoteDesktopGrapheme(text: String): String {
     val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
     if (normalized.isEmpty()) return ""
-    val iterator = BreakIterator.getCharacterInstance(Locale.ROOT)
-    iterator.setText(normalized)
-    val end = iterator.last()
-    if (end <= 0) return ""
-    val prev = iterator.previous()
-    if (prev == BreakIterator.DONE || prev <= 0) return ""
-    return normalized.substring(0, prev)
+    val boundaries = remoteDesktopGraphemeBoundaries(normalized)
+    if (boundaries.size <= 2) return ""
+    val prev = boundaries[boundaries.size - 2]
+    return if (prev <= 0) "" else normalized.substring(0, prev)
 }
 
 internal fun remoteDesktopProgressiveRepeatDelayMs(holdElapsedMs: Long): Long = when {

@@ -239,7 +239,10 @@ export async function verifyMacOsMachOLinkage(appPath, { otoolPath = "/usr/bin/o
   await collectPluginDylibs(join(contents, "PlugIns"));
   if (binaries.length === 0) return;
 
-  const { stdout } = await execFileAsync(otoolPath, ["-L", ...binaries], { maxBuffer: 16 * 1024 * 1024 });
+  const isNodeScript = /\.(?:m?js|cjs)$/iu.test(otoolPath);
+  const { stdout } = isNodeScript
+    ? await execFileAsync(process.execPath, [otoolPath, "-L", ...binaries], { maxBuffer: 16 * 1024 * 1024 })
+    : await execFileAsync(otoolPath, ["-L", ...binaries], { maxBuffer: 16 * 1024 * 1024 });
   let currentBinary = "";
   const unresolved = [];
   for (const line of stdout.split(/\r?\n/u)) {

@@ -143,6 +143,18 @@ class VoiceTextCleanupRulesTest {
         org.junit.Assert.assertTrue(receipt.canBackspaceUndo)
         org.junit.Assert.assertTrue(receipt.canAppendEnter)
 
+        // Simulate pre-JDK-20 BreakIterator that splits after ZWJ (0x200D) and across flag/skin-tone code points:
+        val zwjSample = "你好👨‍👩‍👧‍👦🇨🇳👍🏽a"
+        val rawCodePointOffsets = buildList {
+            var idx = 0
+            add(0)
+            while (idx < zwjSample.length) {
+                idx += Character.charCount(Character.codePointAt(zwjSample, idx))
+                add(idx)
+            }
+        }.toIntArray()
+        assertEquals(6, coalesceExtendedGraphemeBoundaries(zwjSample, rawCodePointOffsets).size - 1)
+
         val submitted = RemoteDesktopVoiceUndoReceipt.create("ls -la", enterAppended = true)!!
         org.junit.Assert.assertFalse(submitted.canBackspaceUndo)
         org.junit.Assert.assertFalse(submitted.canAppendEnter)
