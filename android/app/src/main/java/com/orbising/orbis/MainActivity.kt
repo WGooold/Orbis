@@ -6013,33 +6013,41 @@ private fun TimelineThinkingRow(itemKey: String, text: String) {
     val firstLine = remember(text) {
         text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() } ?: L10n.tr("思考过程")
     }
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth()
-                .clickable(role = androidx.compose.ui.semantics.Role.Button) { open = !open }
+                .clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                    role = androidx.compose.ui.semantics.Role.Button,
+                ) { open = !open }
                 .padding(horizontal = 4.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Icon(OrbisSymbols.Psychology, contentDescription = null, tint = palette.faint, modifier = Modifier.size(14.dp))
             Text(L10n.tr("思考"), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(
-                firstLine,
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!open) {
+                Text(
+                    firstLine,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
             Text(
                 if (open) L10n.tr("收起") else L10n.tr("展开"),
                 style = MaterialTheme.typography.labelSmall,
                 color = palette.faint,
             )
         }
-        if (open) {
-            Row(Modifier.padding(start = 21.dp, bottom = 4.dp)) {
-                Box(Modifier.width(2.dp).heightIn(min = 16.dp).background(palette.hairline))
+        OrbisCollapse(open) {
+            Row(Modifier.height(androidx.compose.foundation.layout.IntrinsicSize.Min).padding(start = 21.dp, top = 2.dp, bottom = 5.dp)) {
+                Box(Modifier.width(2.dp).fillMaxHeight().background(palette.hairline))
                 Spacer(Modifier.width(8.dp))
                 SelectionContainer {
                     Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -6074,10 +6082,14 @@ private fun TimelineToolRow(
         else -> L10n.tr("已完成")
     }
 
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth()
-                .clickable(role = androidx.compose.ui.semantics.Role.Button) {
+                .clickable(
+                    interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                    indication = null,
+                    role = androidx.compose.ui.semantics.Role.Button,
+                ) {
                     if (summary != null && directPart != null) {
                         onOpenSheet(summary, directPart)
                     } else {
@@ -6135,9 +6147,9 @@ private fun TimelineToolRow(
             )
         }
 
-        if (directPart == null && inlineOpen) {
+        OrbisCollapse(directPart == null && inlineOpen) {
             Column(
-                Modifier.fillMaxWidth().padding(start = 21.dp, bottom = 6.dp),
+                Modifier.fillMaxWidth().padding(start = 21.dp, top = 2.dp, bottom = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (summary != null) {

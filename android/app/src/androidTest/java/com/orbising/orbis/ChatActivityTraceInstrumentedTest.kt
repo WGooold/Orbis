@@ -64,7 +64,7 @@ class ChatActivityTraceInstrumentedTest {
         val messages = listOf(
             ChatMessage("u1", "user", listOf(RemoteContent("text", "统一折叠工具调用并支持完全不显示")), 1000),
             ChatMessage("a1", "assistant", listOf(
-                RemoteContent("thinking", "先核对双端 chatRows 的分组边界。"),
+                RemoteContent("thinking", "先核对双端 chatRows 的分组边界。\n再确认展开后不重复首行，且左侧引用竖线完整对齐多行思考文本。"),
                 RemoteContent("tool_call", toolCallId = "t-read", toolName = "read", summary = readSummary),
             ), 1001),
             ChatMessage("a2", "assistant", listOf(
@@ -119,6 +119,13 @@ class ChatActivityTraceInstrumentedTest {
             compose.onNodeWithText("MessagePresentation.kt", substring = true).assertIsDisplayed()
             compose.onNodeWithText("先核对双端 chatRows 的分组边界。", substring = true).assertIsDisplayed()
             capture("compact-trace-expanded-android")
+
+            // Expand inline thinking row to inspect expanded quote bar & text layout, then collapse back.
+            compose.onNodeWithText("先核对双端 chatRows 的分组边界。", substring = true).performClick()
+            compose.waitForIdle()
+            capture("compact-trace-thinking-open-android")
+            compose.onNodeWithText("收起").performClick()
+            compose.waitForIdle()
 
             // 3. 1-tap on a timeline tool row invokes LocalToolDetailAction with preferred part ("output").
             compose.onNodeWithText("Presentation.swift", substring = true).performClick()

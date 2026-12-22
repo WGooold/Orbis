@@ -96,6 +96,19 @@ class SettingsEntryInstrumentedTest {
             compose.onNodeWithText("显示思考与工具调用").performScrollTo().assertIsDisplayed()
             val toggle = compose.onNodeWithTag("settings-show-tool-output").performScrollTo().assertIsDisplayed()
             toggle.assertIsOn()
+            val targetContext = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation().targetContext
+            compose.waitForIdle()
+            File(targetContext.getExternalFilesDir(null), "settings-process-trace-zh-android.png").outputStream().use {
+                compose.onRoot().captureToImage().asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+            compose.runOnIdle { AppLocalization.select(AppLanguage.English) }
+            compose.waitForIdle()
+            compose.onNodeWithText("Show reasoning and tool calls").assertIsDisplayed()
+            File(targetContext.getExternalFilesDir(null), "settings-process-trace-en-android.png").outputStream().use {
+                compose.onRoot().captureToImage().asAndroidBitmap().compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            }
+            compose.runOnIdle { AppLocalization.select(AppLanguage.Chinese) }
+            compose.waitForIdle()
             toggle.performClick()
             compose.runOnIdle {
                 assertEquals(false, AppChatPreferences.showToolOutput)

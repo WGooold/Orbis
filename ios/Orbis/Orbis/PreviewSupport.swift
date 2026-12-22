@@ -3381,7 +3381,7 @@ private final class PreviewTransport: OrbisTransport {
                 return ["type": "tool_call", "toolCallId": callID, "toolName": name, "summary": value]
             }
             let processBlocks: [[String: Any]] = if ProcessInfo.processInfo.arguments.contains("--preview-tool-thinking-loop") {
-                [["type": "thinking", "text": "先定位入口与类型定义。"]] +
+                [["type": "thinking", "text": "先定位入口与类型定义。\n再按目录收敛需要检查的源文件范围，避免无关扫描。"]] +
                     Array(calls.prefix(2)) +
                     [["type": "thinking", "text": "核对检索结果并运行回归脚本。"]] +
                     Array(calls.dropFirst(2))

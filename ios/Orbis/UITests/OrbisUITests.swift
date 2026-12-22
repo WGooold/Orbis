@@ -4782,6 +4782,13 @@ final class OrbisUITests: XCTestCase {
         XCTAssertTrue(thinkingRow.exists, "Timeline must keep thinking steps inline inside the unified trace")
         capture("compact-trace-expanded-ios", app: app)
 
+        // Expand inline thinking row to inspect typography, left accent bar, and wrapping, then collapse back.
+        thinkingRow.tap()
+        let expandedThinkingText = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "再按目录收敛需要检查的源文件范围")).firstMatch
+        XCTAssertTrue(expandedThinkingText.waitForExistence(timeout: 3))
+        capture("compact-trace-thinking-open-ios", app: app)
+        thinkingRow.tap()
+
         // 1-tap on a readable timeline tool row opens the detail sheet directly.
         readRow.tap()
         XCTAssertTrue(app.buttons["读取下一页"].waitForExistence(timeout: 5))
@@ -4789,7 +4796,7 @@ final class OrbisUITests: XCTestCase {
         app.buttons["关闭"].firstMatch.tap()
         XCTAssertTrue(app.buttons["历史与分支"].waitForExistence(timeout: 3))
 
-        // Switch off "显示工具调用输出" ("完全不显示") and verify both tool calls AND intermediate thinking disappear.
+        // Switch off "显示思考与工具调用" ("完全不显示") and verify both tool calls AND intermediate thinking disappear.
         app.buttons["返回"].firstMatch.tap()
         let settingsTab = app.buttons["root-tab-settings"]
         XCTAssertTrue(settingsTab.waitForExistence(timeout: 4))
@@ -4799,6 +4806,8 @@ final class OrbisUITests: XCTestCase {
         let toggle = app.descendants(matching: .any)["settings-show-tool-output"].firstMatch
         for _ in 0..<5 where !toggle.isHittable { settings.swipeUp() }
         XCTAssertTrue(toggle.waitForExistence(timeout: 3))
+        XCTAssertTrue(toggle.label.contains("显示思考与工具调用"), "Unexpected settings toggle label: \(toggle.label)")
+        capture("compact-trace-settings-zh-ios", app: app)
         toggle.tap()
 
         app.buttons["root-tab-chat"].tap()

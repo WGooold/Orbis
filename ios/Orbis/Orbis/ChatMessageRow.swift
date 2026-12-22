@@ -634,7 +634,7 @@ private struct ChatActivityTrace: View {
         let firstLine = text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty } ?? L10n.tr("思考过程")
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
                 toggleSubExpanded(key)
             } label: {
@@ -646,33 +646,39 @@ private struct ChatActivityTrace: View {
                     Text(L10n.tr("思考"))
                         .font(.orbisCaption(.semibold))
                         .foregroundStyle(p.secondary)
-                    Text(firstLine)
-                        .font(.orbisCaption())
-                        .foregroundStyle(p.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    if !open {
+                        Text(firstLine)
+                            .font(.orbisCaption())
+                            .foregroundStyle(p.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                     Spacer(minLength: 4)
                     Text(open ? L10n.tr("收起") : L10n.tr("展开"))
                         .font(.orbisCaption())
                         .foregroundStyle(p.faint)
                 }
+                .transaction { $0.animation = nil }
                 .padding(.vertical, 5)
                 .padding(.horizontal, 4)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("\(open ? L10n.tr("收起") : L10n.tr("展开"))\(L10n.tr("思考"))，\(firstLine)")
 
-            if open {
+            OrbisCollapse(expanded: open) {
                 Text(text)
                     .font(.orbisCaption())
                     .foregroundStyle(p.secondary)
                     .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
                         Rectangle().fill(p.outline).frame(width: 2)
                     }
                     .padding(.leading, 22)
-                    .padding(.bottom, 4)
+                    .padding(.top, 2)
+                    .padding(.bottom, 5)
             }
         }
     }
@@ -746,16 +752,20 @@ private struct ChatActivityTrace: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(desc.singleLineTitle)，\(metaText)")
 
-            if directPart == nil && inlineOpen {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let sum {
-                        inlineToolSummaryBody(summary: sum, call: call, key: key)
-                    } else {
-                        legacyToolInlineBody(call: call, result: res)
+            if directPart == nil {
+                OrbisCollapse(expanded: inlineOpen) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let sum {
+                            inlineToolSummaryBody(summary: sum, call: call, key: key)
+                        } else {
+                            legacyToolInlineBody(call: call, result: res)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 23)
+                    .padding(.top, 2)
+                    .padding(.bottom, 6)
                 }
-                .padding(.leading, 23)
-                .padding(.bottom, 6)
             }
         }
     }
