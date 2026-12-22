@@ -3380,8 +3380,16 @@ private final class PreviewTransport: OrbisTransport {
                 locator["toolCallId"] = callID; value["tool"] = locator
                 return ["type": "tool_call", "toolCallId": callID, "toolName": name, "summary": value]
             }
+            let processBlocks: [[String: Any]] = if ProcessInfo.processInfo.arguments.contains("--preview-tool-thinking-loop") {
+                [["type": "thinking", "text": "先定位入口与类型定义。"]] +
+                    Array(calls.prefix(2)) +
+                    [["type": "thinking", "text": "核对检索结果并运行回归脚本。"]] +
+                    Array(calls.dropFirst(2))
+            } else {
+                calls
+            }
             let transcript = history + [message("m1", role: "user", text: "检查项目中的源文件。"), ["messageId": "m2", "role": "assistant", "timestamp": 1793232000001,
-                "content": calls + [["type": "text", "text": "源文件检查完成。展开工具可查看摘要和按需读取完整输出。"]]]]
+                "content": processBlocks + [["type": "text", "text": "源文件检查完成。展开工具可查看摘要和按需读取完整输出。"]]]]
             if ProcessInfo.processInfo.arguments.contains("--preview-above-viewport-disclosure") {
                 return transcript + [message("native-reader-user", role: "user", text: "上方展开阅读锚点"),
                     message("native-reader-reply", role: "assistant", text: (1...24).map { "保留阅读正文 \($0)" }.joined(separator: "\n\n"))]

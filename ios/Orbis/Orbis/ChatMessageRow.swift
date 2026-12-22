@@ -511,7 +511,7 @@ private struct ChatActivityTrace: View {
                 persistenceKey: "tool-summary:" + key
             ) {
                 inlineToolSummaryBody(summary: sum, call: call, key: key)
-            }.accessibilityIdentifier("chat-tool-group")
+            }
         } else {
             let live = call.block.toolCallId == nil && call.block.arguments == nil && call.block.text?.isEmpty == false
             let status = res?.isError == true ? L10n.tr("执行失败") : (live ? L10n.tr("参数接收中") : L10n.tr("已完成"))
@@ -522,7 +522,7 @@ private struct ChatActivityTrace: View {
                 persistenceKey: key
             ) {
                 legacyToolInlineBody(call: call, result: res)
-            }.accessibilityIdentifier("chat-tool-group")
+            }
         }
     }
 

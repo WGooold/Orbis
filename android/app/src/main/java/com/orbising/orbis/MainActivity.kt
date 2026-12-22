@@ -332,8 +332,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val LocalToolDetailAction = staticCompositionLocalOf<(String, ToolSummary, String) -> Unit> { { _, _, _ -> } }
-private val LocalToolContentAvailable = staticCompositionLocalOf { false }
+internal val LocalToolDetailAction = staticCompositionLocalOf<(String, ToolSummary, String) -> Unit> { { _, _, _ -> } }
+internal val LocalToolContentAvailable = staticCompositionLocalOf { false }
 
 @Composable
 private fun ToolDetailDialog(detail: ToolDetailView, model: RemoteViewModel, onExport: () -> Unit) {
@@ -5817,24 +5817,22 @@ private fun ChatActivityTrace(
         val act = call.block.toolCallId?.let { activities[it] }
         val res = call.block.toolCallId?.let { results[it] }
         val live = call.block.toolCallId == null && call.block.arguments == null && !call.block.text.isNullOrBlank()
-        Box(Modifier.fillMaxWidth().testTag("chat-tool-group")) {
-            if (sum != null) {
-                ToolSummaryDisclosure(
-                    summary = sum.copy(toolName = desc.singleLineTitle),
-                    canRead = canRead,
-                    onReadPart = { part -> openDetail(runtimeId, sum, part) },
-                )
-            } else {
-                CollapsedTool(
-                    toolName = desc.singleLineTitle,
-                    arguments = call.block.arguments?.toString() ?: call.block.text,
-                    activity = act,
-                    result = res,
-                    live = live,
-                    summary = null,
-                    canRead = canRead,
-                )
-            }
+        if (sum != null) {
+            ToolSummaryDisclosure(
+                summary = sum.copy(toolName = desc.singleLineTitle),
+                canRead = canRead,
+                onReadPart = { part -> openDetail(runtimeId, sum, part) },
+            )
+        } else {
+            CollapsedTool(
+                toolName = desc.singleLineTitle,
+                arguments = call.block.arguments?.toString() ?: call.block.text,
+                activity = act,
+                result = res,
+                live = live,
+                summary = null,
+                canRead = canRead,
+            )
         }
         return
     }
@@ -5887,7 +5885,7 @@ private fun ChatActivityTrace(
     }
 
     NeumorphSurface(
-        modifier = Modifier.fillMaxWidth().testTag("chat-tool-group"),
+        modifier = Modifier.fillMaxWidth(),
         style = NeumorphStyle.Pressed,
         shape = RoundedCornerShape(14.dp),
         shadowScale = 0.35f,
@@ -5896,6 +5894,7 @@ private fun ChatActivityTrace(
         Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
             Row(
                 Modifier.fillMaxWidth()
+                    .testTag("chat-tool-group")
                     .semantics {
                         contentDescription = L10n.tr(
                             "{0}{1}，{2}",

@@ -4764,6 +4764,68 @@ final class OrbisUITests: XCTestCase {
         app.terminate()
     }
 
+    func testCompactActivityTraceOneTapSheetAndCompleteHide() {
+        let app = launch("tool", arguments: ["--preview-tool-group", "--preview-tool-thinking-loop", "--preview-reset-design"])
+        defer { app.terminate() }
+        let group = app.buttons["chat-tool-group"]
+        XCTAssertTrue(group.waitForExistence(timeout: 8))
+        XCTAssertTrue(group.label.contains("已完成 3 步操作"), "Unexpected trace label: \(group.label)")
+        XCTAssertTrue(group.label.contains("读 1 文件"), "Unexpected breakdown label: \(group.label)")
+        let reply = app.staticTexts["源文件检查完成。展开工具可查看摘要和按需读取完整输出。"]
+        XCTAssertTrue(reply.exists)
+        capture("compact-trace-collapsed-ios", app: app)
+
+        group.tap()
+        let readRow = app.buttons["read，已完成"]
+        XCTAssertTrue(readRow.waitForExistence(timeout: 3))
+        let thinkingRow = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "先定位入口与类型定义。")).firstMatch
+        XCTAssertTrue(thinkingRow.exists, "Timeline must keep thinking steps inline inside the unified trace")
+        capture("compact-trace-expanded-ios", app: app)
+
+        // 1-tap on a readable timeline tool row opens the detail sheet directly.
+        readRow.tap()
+        XCTAssertTrue(app.buttons["读取下一页"].waitForExistence(timeout: 5))
+        capture("compact-trace-sheet-ios", app: app)
+        app.buttons["关闭"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["历史与分支"].waitForExistence(timeout: 3))
+
+        // Switch off "显示工具调用输出" ("完全不显示") and verify both tool calls AND intermediate thinking disappear.
+        app.buttons["返回"].firstMatch.tap()
+        let settingsTab = app.buttons["root-tab-settings"]
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 4))
+        settingsTab.tap()
+        let settings = app.descendants(matching: .any)["settings-page"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 4))
+        let toggle = app.descendants(matching: .any)["settings-show-tool-output"].firstMatch
+        for _ in 0..<5 where !toggle.isHittable { settings.swipeUp() }
+        XCTAssertTrue(toggle.waitForExistence(timeout: 3))
+        toggle.tap()
+
+        app.buttons["root-tab-chat"].tap()
+        let runtime = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "对齐移动端的使用体验")).firstMatch
+        XCTAssertTrue(runtime.waitForExistence(timeout: 4))
+        runtime.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["chat-tool-group"].exists, "Tool activity trace must be completely hidden")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "先定位入口与类型定义。")).firstMatch.exists,
+                       "Inline thinking steps must be hidden when showToolOutput is off")
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "思考过程")).firstMatch.exists,
+                       "Orphan intermediate thinking disclosures must also be hidden when showToolOutput is off")
+        capture("compact-trace-complete-hide-ios", app: app)
+
+        // Restore "显示工具调用输出" ON and confirm the unified trace returns cleanly (keeping UserDefaults clean for later tests).
+        app.buttons["返回"].firstMatch.tap()
+        XCTAssertTrue(settingsTab.waitForExistence(timeout: 4))
+        settingsTab.tap()
+        for _ in 0..<5 where !toggle.isHittable { settings.swipeUp() }
+        XCTAssertTrue(toggle.waitForExistence(timeout: 3))
+        toggle.tap()
+        app.buttons["root-tab-chat"].tap()
+        XCTAssertTrue(runtime.waitForExistence(timeout: 4))
+        runtime.tap()
+        XCTAssertTrue(app.buttons["chat-tool-group"].waitForExistence(timeout: 5))
+    }
+
     // IOS-CHAT-13: independent hosts must resize their actual native cells through
     // the disclosure's intermediate heights and retain state after cell recycling.
     func testHostedToolDisclosureKeepsTheReplyAndCellInContinuousLayout() throws {
@@ -6492,7 +6554,7 @@ final class OrbisUITests: XCTestCase {
         app.buttons["展开读取 source.swift，已完成"].tap()
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "/repo/source.swift")).firstMatch.exists)
         XCTAssertTrue(app.staticTexts["已完成工具参数验证。"].exists)
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "有内容因超长被截断")).firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["内容已截断"].exists)
         capture("tool-arguments-truncated-" + name, app: app)
         app.buttons["full-entry-truncated-message"].tap()
         XCTAssertTrue(app.staticTexts["完整返回内容：这条消息已按需从电脑取回。"].waitForExistence(timeout: 5))
